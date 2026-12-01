@@ -22,11 +22,11 @@ impl<'a> Analyzer<'a> {
             Expr::CompoundIdentifier(parts) => {
                 if parts.len() == 2 {
                     let qualifier = parts[0].value.to_lowercase();
-                    let col_name = parts[1].value.to_lowercase();
+                    let col_name = quoted_sql_name(&parts[1]);
                     self.resolve_column_in_scope(&col_name, Some(&qualifier), scope)
                 } else if parts.len() >= 3 {
                     let qualifier = parts[parts.len() - 2].value.to_lowercase();
-                    let col_name = parts[parts.len() - 1].value.to_lowercase();
+                    let col_name = quoted_sql_name(&parts[parts.len() - 1]);
                     self.resolve_column_in_scope(&col_name, Some(&qualifier), scope)
                 } else {
                     // Unreachable via `Parser::parse_sql` -- sqlparser never emits a
@@ -333,6 +333,11 @@ impl<'a> Analyzer<'a> {
                     let name = pluralize(&expr_to_name(left));
                     self.register_param(pos, Some(name), Some(array_type), false, None);
                 }
+                // A cast operand (`$1::text[]`) needs the same array
+                // registration `AnyOp` does; without this the placeholder was
+                // never added to the signature and the emitted SQL referenced
+                // a parameter that did not exist (#295).
+                self.collect_param_from_any(right, &left_ti, &expr_to_name(left));
                 TypeInfo::new("bool", false)
             }
 
@@ -762,6 +767,50 @@ impl<'a> Analyzer<'a> {
             "to_date" => TypeInfo::new("date", first_arg_nullable),
             "to_char" => TypeInfo::new("string", first_arg_nullable),
 
+            // PostgreSQL full-text search. `tsvector`/`tsquery` have text
+            // input/output representations and the neutral vocabulary has no
+            // dedicated spelling for either, so both map to `string`; a
+            // backend can still install custom parsers. `ts_rank` is `real`,
+            // i.e. `float32`. All are strict, so nullability follows the
+            // arguments. These were previously rejected as unknown functions
+            // when projected (#300).
+            "to_tsvector"
+            | "to_tsquery"
+            | "plainto_tsquery"
+            | "phraseto_tsquery"
+            | "websearch_to_tsquery"
+            | "setweight" => TypeInfo::new("string", self.any_arg_nullable(func, scope)),
+            "ts_rank" | "ts_rank_cd" => TypeInfo::new("float32", self.any_arg_nullable(func, scope)),
+
+            // PostgreSQL jsonpath. `jsonb_path_query`/`_first` are `SETOF
+            // jsonb` / `jsonb`, and `jsonb_path_exists` is `boolean`. A path
+            // may match nothing, so the JSON results are nullable regardless
+            // of the arguments. `_exists` is strict.
+            "jsonb_path_query" | "jsonb_path_query_first" => TypeInfo::new("json", true),
+            "jsonb_path_exists" => TypeInfo::new("bool", self.any_arg_nullable(func, scope)),
+
+            // `SETOF text` for the `*_text` variants of the JSON array
+            // expanders; a JSON `null` element still expands to SQL `NULL`.
+            "json_array_elements_text" | "jsonb_array_elements_text" => TypeInfo::new("string", true),
+
+            // Polymorphic: the result column shares the widened type of the
+            // first two arguments, exactly like the FROM-side handler in
+            // `scope.rs` (#300, #123).
+            "generate_series" => {
+                let args = self.get_function_args(func);
+                let mut result_type = "unknown".to_string();
+                for arg in args.iter().take(2) {
+                    let ti = self.infer_expr_type(arg, scope);
+                    result_type = widen_neutral_type(&result_type, &ti.neutral_type);
+                }
+                let result_type = if result_type == "unknown" {
+                    "int32".to_string()
+                } else {
+                    result_type
+                };
+                TypeInfo::new(result_type, false)
+            }
+
             "row_number" | "rank" | "dense_rank" | "cume_dist" | "ntile" | "percent_rank" => {
                 TypeInfo::new("int64", false)
             }
@@ -958,6 +1007,7 @@ impl<'a> Analyzer<'a> {
             }
             "array_position" => TypeInfo::new("int32", true),
             "array_to_string" => TypeInfo::new("string", true),
+            "string_to_array" => TypeInfo::new("array<string>", self.any_arg_nullable(func, scope)),
             "unnest" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
                 let inner = if ti.neutral_type.starts_with("array<") && ti.neutral_type.ends_with('>') {
@@ -1504,7 +1554,7 @@ pub(super) fn match_catalog_function<'a>(
     })
 }
 
-fn array_element_type(neutral_type: &str) -> Option<&str> {
+pub(super) fn array_element_type(neutral_type: &str) -> Option<&str> {
     neutral_type.strip_prefix("array<")?.strip_suffix('>')
 }
 
@@ -1697,6 +1747,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            type_overrides: AHashMap::new(),
         }
     }
 
@@ -3291,5 +3342,44 @@ mod tests {
                 nullable_from_join: false,
             }],
         }
+    }
+
+    /// #300: full-text search, jsonpath and set/array builtins that used to
+    /// fall through to `UNKNOWN_FUNCTION`.
+    #[test]
+    fn test_postgres_builtins_have_neutral_types() {
+        let catalog = empty_catalog();
+        for (fname, expected) in [
+            ("to_tsvector", "string"),
+            ("to_tsquery", "string"),
+            ("plainto_tsquery", "string"),
+            ("websearch_to_tsquery", "string"),
+            ("setweight", "string"),
+            ("ts_rank", "float32"),
+            ("ts_rank_cd", "float32"),
+            ("jsonb_path_query", "json"),
+            ("jsonb_path_query_first", "json"),
+            ("jsonb_path_exists", "bool"),
+            ("jsonb_array_elements_text", "string"),
+            ("jsonb_array_elements", "json"),
+            ("string_to_array", "array<string>"),
+        ] {
+            let mut analyzer = make_analyzer(&catalog);
+            let func = make_func(fname, vec![col_expr("c"), col_expr("d")]);
+            let ti = analyzer.infer_function_type(&func, &scope_with_column("string"));
+            assert_eq!(ti.neutral_type, expected, "{fname} return type");
+        }
+    }
+
+    /// #300: `generate_series` in a select list widens the same way its FROM
+    /// handler does instead of falling through to `UNKNOWN_FUNCTION`.
+    #[test]
+    fn test_generate_series_in_select_list_widens_arguments() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let func = make_func("generate_series", vec![int_literal(), int_literal()]);
+        let ti = analyzer.infer_function_type(&func, &empty_scope());
+        assert_eq!(ti.neutral_type, "int32");
+        assert!(!ti.nullable);
     }
 }

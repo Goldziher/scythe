@@ -1,6 +1,7 @@
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
-    self, BinaryOperator, Expr, GroupByExpr, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, Value,
+    self, BinaryOperator, Expr, GroupByExpr, Ident, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor,
+    Value,
 };
 
 use crate::dialect::SqlDialect;
@@ -275,6 +276,31 @@ pub(super) fn assignment_target_name(target: &ast::AssignmentTarget) -> String {
     }
 }
 
+/// The SQL name an identifier denotes: a quoted identifier keeps its literal
+/// casing, an unquoted one is folded to lowercase. Shared by every path that
+/// turns an AST identifier into a column or parameter name (#296).
+pub(super) fn quoted_sql_name(ident: &Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_lowercase()
+    }
+}
+
+/// Whether a projected expression's SQL name came from a quoted identifier.
+/// Only the final identifier part matters: `t."createdAt"` is quoted even
+/// though the qualifier is not.
+pub(super) fn expr_is_quoted(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(ident) => ident.quote_style.is_some(),
+        Expr::CompoundIdentifier(parts) => parts.last().is_some_and(|ident| ident.quote_style.is_some()),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+            expr_is_quoted(inner)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn expr_to_name(expr: &Expr) -> String {
     match expr {
         Expr::Identifier(ident) => {
@@ -284,10 +310,16 @@ pub(super) fn expr_to_name(expr: &Expr) -> String {
                 ident.value.to_lowercase()
             }
         }
-        Expr::CompoundIdentifier(parts) => parts
-            .last()
-            .map(|i| i.value.to_lowercase())
-            .unwrap_or_else(|| "unknown".to_string()),
+        Expr::CompoundIdentifier(parts) => parts.last().map_or_else(
+            || "unknown".to_string(),
+            |ident| {
+                if ident.quote_style.is_some() {
+                    ident.value.clone()
+                } else {
+                    ident.value.to_lowercase()
+                }
+            },
+        ),
         Expr::Function(func) => object_name_to_string(&func.name).to_lowercase(),
         Expr::Cast { expr: inner, .. } => expr_to_name(inner),
         Expr::Nested(inner) => expr_to_name(inner),
@@ -576,7 +608,7 @@ pub(super) fn is_comparable_types(a: &str, b: &str) -> bool {
     false
 }
 
-pub(super) fn neutral_to_sql_label(neutral: &str) -> &str {
+pub fn neutral_to_sql_label(neutral: &str) -> &str {
     match neutral {
         "int16" => "smallint",
         "int32" => "integer",

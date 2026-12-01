@@ -133,6 +133,7 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "deprecated",
     "group_by",
     "optional",
+    "type",
 ];
 
 /// Maximum Levenshtein edit distance at which an unrecognised annotation name is flagged as a

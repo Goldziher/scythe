@@ -4,7 +4,9 @@ use sqlparser::ast::{self, JoinOperator, TableFactor};
 use crate::catalog::FunctionReturn;
 use crate::errors::ScytheError;
 
-use super::expressions::{catalog_call_arguments_from_args, catalog_function_return_neutral, match_catalog_function};
+use super::expressions::{
+    array_element_type, catalog_call_arguments_from_args, catalog_function_return_neutral, match_catalog_function,
+};
 use super::helpers::{
     UNRESOLVED_EXPR_MARKER, function_arg_exprs, object_name_to_string, unresolved_type_error, widen_neutral_type,
 };
@@ -108,6 +110,7 @@ impl<'a> Analyzer<'a> {
                                 raw_sql_type,
                                 sql_type_to_neutral(&c.sql_type, self.catalog).into_owned(),
                                 c.nullable,
+                                c.quoted,
                             )
                         })
                         .collect()
@@ -121,6 +124,11 @@ impl<'a> Analyzer<'a> {
                         "unnest",
                         "jsonb_array_elements",
                         "json_array_elements",
+                        "jsonb_array_elements_text",
+                        "json_array_elements_text",
+                        "jsonb_path_query",
+                        "jsonb_path_query_first",
+                        "jsonb_path_exists",
                         "jsonb_each",
                         "json_each",
                         "jsonb_each_text",
@@ -151,6 +159,13 @@ impl<'a> Analyzer<'a> {
                             "jsonb_array_elements" | "json_array_elements" => {
                                 vec![ScopeColumn::new("value", "json", true)]
                             }
+                            "jsonb_array_elements_text" | "json_array_elements_text" => {
+                                vec![ScopeColumn::new("value", "string", true)]
+                            }
+                            "jsonb_path_query" | "jsonb_path_query_first" => {
+                                vec![ScopeColumn::new("jsonb_path_query", "json", true)]
+                            }
+                            "jsonb_path_exists" => vec![ScopeColumn::new("jsonb_path_exists", "bool", false)],
                             "jsonb_each" | "json_each" => vec![
                                 ScopeColumn::new("key", "string", false),
                                 ScopeColumn::new("value", "json", true),
@@ -161,6 +176,26 @@ impl<'a> Analyzer<'a> {
                             ],
                             "jsonb_object_keys" | "json_object_keys" => {
                                 vec![ScopeColumn::new("jsonb_object_keys", "string", false)]
+                            }
+                            // Dialects that parse `unnest(...)` as a table
+                            // function rather than `TableFactor::UNNEST`.
+                            // The element type comes from the array argument,
+                            // not a hardcoded type (#299).
+                            "unnest" => {
+                                let arg_exprs: &[ast::FunctionArg] =
+                                    args.as_ref().map(|a| a.args.as_slice()).unwrap_or(&[]);
+                                function_arg_exprs(arg_exprs)
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, expr)| {
+                                        let ti = self.infer_expr_type(expr, &*scope);
+                                        let element = array_element_type(&ti.neutral_type)
+                                            .unwrap_or(UNRESOLVED_EXPR_MARKER)
+                                            .to_string();
+                                        let name = if index == 0 { "unnest" } else { "unnest_2" };
+                                        ScopeColumn::new(name, element, true)
+                                    })
+                                    .collect()
                             }
                             _ => Vec::new(),
                         }
@@ -189,6 +224,7 @@ impl<'a> Analyzer<'a> {
                     pending_nested: Vec::new(),
                     next_nested_id: self.next_nested_id,
                     resolved_placeholders: AHashMap::new(),
+                    type_overrides: self.type_overrides.clone(),
                 };
                 let sub_cols = sub_analyzer.analyze_query(subquery)?;
 
@@ -238,7 +274,7 @@ impl<'a> Analyzer<'a> {
                     self.add_table_factor_to_scope(&join.relation, scope, join_nullable)?;
                 }
             }
-            TableFactor::TableFunction { alias, .. } | TableFactor::UNNEST { alias, .. } => {
+            TableFactor::TableFunction { alias, .. } => {
                 let alias_name = alias
                     .as_ref()
                     .map(|a| a.name.value.to_lowercase())
@@ -247,6 +283,70 @@ impl<'a> Analyzer<'a> {
                     alias: alias_name.clone(),
                     table_name: alias_name,
                     columns: Vec::new(),
+                    nullable_from_join,
+                });
+            }
+            TableFactor::UNNEST {
+                alias,
+                array_exprs,
+                with_offset,
+                with_offset_alias,
+                with_ordinality,
+            } => {
+                // `FROM unnest(...)` arrives here (not as a generic table
+                // function), and the columns it produces are the element
+                // types of its array arguments -- one per argument -- plus
+                // the ordinality/offset columns. The previous arm pushed an
+                // empty column list, so any reference to a column of the
+                // unnested relation failed with UNKNOWN_COLUMN (#299).
+                let alias_name = alias
+                    .as_ref()
+                    .map(|a| a.name.value.to_lowercase())
+                    .unwrap_or_else(|| "unnest".to_string());
+
+                let mut columns: Vec<ScopeColumn> = array_exprs
+                    .iter()
+                    .map(|expr| {
+                        let ti = self.infer_expr_type(expr, &*scope);
+                        let element = array_element_type(&ti.neutral_type)
+                            .unwrap_or(UNRESOLVED_EXPR_MARKER)
+                            .to_string();
+                        ScopeColumn::new("unnest", element, true)
+                    })
+                    .collect();
+
+                if *with_ordinality {
+                    columns.push(ScopeColumn::new("ordinality", "int64", false));
+                }
+                if *with_offset {
+                    let name = with_offset_alias
+                        .as_ref()
+                        .map(|ident| ident.value.to_lowercase())
+                        .unwrap_or_else(|| "offset".to_string());
+                    columns.push(ScopeColumn::new(name, "int64", false));
+                }
+
+                if let Some(alias) = alias {
+                    if !alias.columns.is_empty() {
+                        if alias.columns.len() != columns.len() {
+                            return Err(ScytheError::column_count_mismatch(alias.columns.len(), columns.len()));
+                        }
+                        for (column, alias_column) in columns.iter_mut().zip(&alias.columns) {
+                            column.name = alias_column.name.value.to_lowercase();
+                        }
+                    } else if columns.len() == 1 {
+                        // PostgreSQL names a single scalar-returning set
+                        // function's only column after the table alias when
+                        // no column list is given, so `SELECT x FROM
+                        // unnest(...) AS x` must resolve `x`.
+                        columns[0].name = alias_name.clone();
+                    }
+                }
+
+                scope.sources.push(ScopeSource {
+                    alias: alias_name.clone(),
+                    table_name: alias_name,
+                    columns,
                     nullable_from_join,
                 });
             }
@@ -270,6 +370,13 @@ impl<'a> Analyzer<'a> {
                     // codegen unexplained if it's ever selected (#223).
                     "unnest" => vec![ScopeColumn::new("unnest", UNRESOLVED_EXPR_MARKER, true)],
                     "jsonb_array_elements" | "json_array_elements" => vec![ScopeColumn::new("value", "json", true)],
+                    "jsonb_array_elements_text" | "json_array_elements_text" => {
+                        vec![ScopeColumn::new("value", "string", true)]
+                    }
+                    "jsonb_path_query" | "jsonb_path_query_first" => {
+                        vec![ScopeColumn::new("jsonb_path_query", "json", true)]
+                    }
+                    "jsonb_path_exists" => vec![ScopeColumn::new("jsonb_path_exists", "bool", false)],
                     "jsonb_each" | "json_each" => vec![
                         ScopeColumn::new("key", "string", false),
                         ScopeColumn::new("value", "json", true),
@@ -346,6 +453,7 @@ impl<'a> Analyzer<'a> {
                         raw_sql_type,
                         sql_type_to_neutral(&c.sql_type, self.catalog).into_owned(),
                         c.nullable,
+                        c.quoted,
                     )
                 })
                 .collect();
@@ -429,6 +537,7 @@ impl<'a> Analyzer<'a> {
                                 field.sql_type.clone(),
                                 sql_type_to_neutral(&field.sql_type, self.catalog).into_owned(),
                                 field.nullable,
+                                false,
                             )
                         })
                         .collect()
@@ -437,7 +546,13 @@ impl<'a> Analyzer<'a> {
                     if let Some(error) = unresolved_type_error(&neutral_type, "function result", bare_name) {
                         return Err(error);
                     }
-                    vec![ScopeColumn::from_catalog(bare_name, sql_type, neutral_type, true)]
+                    vec![ScopeColumn::from_catalog(
+                        bare_name,
+                        sql_type,
+                        neutral_type,
+                        true,
+                        false,
+                    )]
                 }
             }
             FunctionReturn::Table { columns } => columns
@@ -448,6 +563,7 @@ impl<'a> Analyzer<'a> {
                         column.sql_type.clone(),
                         sql_type_to_neutral(&column.sql_type, self.catalog).into_owned(),
                         column.nullable,
+                        false,
                     )
                 })
                 .collect(),
@@ -489,6 +605,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            type_overrides: AHashMap::new(),
         }
     }
 
@@ -728,5 +845,77 @@ mod tests {
         let scope = analyzer.build_scope_from_from(&from).unwrap();
         assert_eq!(scope.sources.len(), 1);
         assert!(scope.sources[0].columns.iter().any(|c| c.name == "value"));
+    }
+
+    /// #299 form 1: `unnest(...) AS t(x)` -- the column alias list names the
+    /// element column and the element type comes from the array argument.
+    #[test]
+    fn test_unnest_single_array_with_column_alias() {
+        let catalog = make_catalog(&[]);
+        let mut analyzer = make_analyzer(&catalog);
+        let from = parse_from("SELECT t.x FROM unnest(ARRAY['a','b']) AS t(x)");
+        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let source = &scope.sources[0];
+        assert_eq!(source.alias, "t");
+        assert_eq!(source.columns.len(), 1);
+        assert_eq!(source.columns[0].name, "x");
+        assert_eq!(source.columns[0].neutral_type, "string");
+    }
+
+    /// #299 form 2: the multi-array form, one element column per argument.
+    #[test]
+    fn test_unnest_multi_array_column_aliases() {
+        let catalog = make_catalog(&[]);
+        let mut analyzer = make_analyzer(&catalog);
+        let from = parse_from("SELECT t.a, t.b FROM unnest(ARRAY['a'], ARRAY['b']) AS t(a, b)");
+        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let source = &scope.sources[0];
+        assert_eq!(source.columns.len(), 2);
+        assert_eq!(source.columns[0].name, "a");
+        assert_eq!(source.columns[0].neutral_type, "string");
+        assert_eq!(source.columns[1].name, "b");
+        assert_eq!(source.columns[1].neutral_type, "string");
+    }
+
+    /// #299 form 3: `WITH ORDINALITY` appends a `bigint` (`int64`) column.
+    #[test]
+    fn test_unnest_with_ordinality() {
+        let catalog = make_catalog(&[]);
+        let mut analyzer = make_analyzer(&catalog);
+        let from = parse_from("SELECT t.x, t.n FROM unnest(ARRAY['a','b']) WITH ORDINALITY AS t(x, n)");
+        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let source = &scope.sources[0];
+        assert_eq!(source.columns.len(), 2);
+        assert_eq!(source.columns[0].name, "x");
+        assert_eq!(source.columns[1].name, "n");
+        assert_eq!(source.columns[1].neutral_type, "int64");
+        assert!(!source.columns[1].base_nullable);
+    }
+
+    /// #299 form 4: no column alias list, so the table alias names the single
+    /// scalar column.
+    #[test]
+    fn test_unnest_without_column_alias_uses_table_alias() {
+        let catalog = make_catalog(&[]);
+        let mut analyzer = make_analyzer(&catalog);
+        let from = parse_from("SELECT x FROM unnest(ARRAY['a','b']) AS x");
+        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let source = &scope.sources[0];
+        assert_eq!(source.alias, "x");
+        assert_eq!(source.columns.len(), 1);
+        assert_eq!(source.columns[0].name, "x");
+        assert_eq!(source.columns[0].neutral_type, "string");
+    }
+
+    /// The element type survives a cast array argument (`$1::text[]`).
+    #[test]
+    fn test_unnest_cast_array_parameter_element_type() {
+        let catalog = make_catalog(&[]);
+        let mut analyzer = make_analyzer(&catalog);
+        let from = parse_from("SELECT t.x FROM unnest($1::text[]) AS t(x)");
+        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let source = &scope.sources[0];
+        assert_eq!(source.columns[0].name, "x");
+        assert_eq!(source.columns[0].neutral_type, "string");
     }
 }

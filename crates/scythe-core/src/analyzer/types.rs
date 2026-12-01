@@ -236,6 +236,14 @@ pub struct AnalyzedColumn {
     /// requires every field to be visible at the call site.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub untyped_literal: bool,
+    /// Whether the output column's name came from a quoted SQL identifier.
+    ///
+    /// A quoted identifier keeps its literal casing at runtime (a driver
+    /// returns the label exactly as written), so a field-case transform must
+    /// not rename it -- `SELECT "createdAt"` is keyed `createdAt` by
+    /// node-postgres, not `created_at` (#296).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub quoted: bool,
 }
 
 impl AnalyzedColumn {
@@ -258,6 +266,7 @@ impl AnalyzedColumn {
             sql_type,
             source_relation: type_info.source_relation,
             untyped_literal: type_info.untyped_literal,
+            quoted: false,
         }
     }
 }
@@ -311,6 +320,10 @@ pub(super) struct ScopeColumn {
     /// `jsonb_each`'s `key`/`value`) never originate a bare literal, so both
     /// leave this `false`.
     pub(super) untyped_literal: bool,
+    /// Whether this column's name came from a quoted SQL identifier. Carried
+    /// through scope construction so a quoted `SELECT *` column keeps its
+    /// literal casing instead of being field-case-transformed (#296).
+    pub(super) quoted: bool,
 }
 
 impl ScopeColumn {
@@ -325,6 +338,7 @@ impl ScopeColumn {
             neutral_type,
             base_nullable,
             untyped_literal: false,
+            quoted: false,
         }
     }
 
@@ -335,6 +349,7 @@ impl ScopeColumn {
         sql_type: impl Into<String>,
         neutral_type: impl Into<String>,
         base_nullable: bool,
+        quoted: bool,
     ) -> Self {
         Self {
             name: name.into(),
@@ -342,6 +357,7 @@ impl ScopeColumn {
             neutral_type: neutral_type.into(),
             base_nullable,
             untyped_literal: false,
+            quoted,
         }
     }
 
@@ -360,6 +376,7 @@ impl ScopeColumn {
             neutral_type: col.neutral_type.clone(),
             base_nullable: col.nullable,
             untyped_literal: col.untyped_literal,
+            quoted: col.quoted,
         }
     }
 }
@@ -523,6 +540,11 @@ pub(super) struct Analyzer<'a> {
     /// `pending_nested` is: a subquery's placeholder spans live in a
     /// disjoint region of the source text, so merging can never collide.
     pub(super) resolved_placeholders: AHashMap<Span, i64>,
+    /// Output-column neutral-type overrides from `-- @type <col> = <neutral>`
+    /// annotations, keyed by the column name the annotation targets. Applied
+    /// before unresolved-column rejection so the escape hatch can rescue a
+    /// column the analyzer could not type on its own (#300).
+    pub(super) type_overrides: AHashMap<String, String>,
 }
 
 impl<'a> Analyzer<'a> {

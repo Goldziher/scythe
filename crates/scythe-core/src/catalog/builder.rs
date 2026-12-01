@@ -496,6 +496,7 @@ fn add_relations(catalog: &mut Catalog, definitions: Vec<RelationDefinition>) ->
                 nullable: column.nullable,
                 default: column.default,
                 primary_key: column.primary_key,
+                quoted: false,
             });
         }
 

@@ -8,6 +8,7 @@ mod statements;
 mod type_conversion;
 mod types;
 
+pub use helpers::neutral_to_sql_label;
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,
@@ -28,7 +29,75 @@ use helpers::{
 };
 use types::Analyzer;
 
+/// The scalar neutral types a `-- @type` override may name. Container forms
+/// (`array<...>`) and nominal forms (`enum::...`, `composite::...`,
+/// `json_typed<...>`) are validated separately below.
+const TYPE_OVERRIDE_SCALARS: &[&str] = &[
+    "bool",
+    "int16",
+    "int32",
+    "int64",
+    "float32",
+    "float64",
+    "string",
+    "bytes",
+    "uuid",
+    "decimal",
+    "date",
+    "time",
+    "time_tz",
+    "datetime",
+    "datetime_tz",
+    "interval",
+    "json",
+    "json_array",
+    "inet",
+];
+
+/// Reject an `-- @type` value that is not a neutral type the codegen layer can
+/// resolve. Without this the annotation would parse cleanly and then fail much
+/// later as an `INTERNAL_ERROR` in whatever backend happened to run first.
+fn validate_type_override(column: &str, neutral_type: &str) -> Result<(), ScytheError> {
+    let is_scalar = TYPE_OVERRIDE_SCALARS.contains(&neutral_type);
+    let is_array = neutral_type
+        .strip_prefix("array<")
+        .and_then(|inner| inner.strip_suffix('>'))
+        .is_some_and(|inner| TYPE_OVERRIDE_SCALARS.contains(&inner));
+    let is_nominal = ["enum::", "composite::", "json_typed<", "json_nested<"]
+        .iter()
+        .any(|prefix| neutral_type.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()));
+
+    if is_scalar || is_array || is_nominal {
+        return Ok(());
+    }
+
+    Err(ScytheError::invalid_annotation(format!(
+        "@type {column} = {neutral_type} is not a recognised neutral type; use a scalar \
+         (e.g. string, int64, float64, json), array<scalar>, enum::<name>, composite::<name>, \
+         or json_typed<<type>>"
+    )))
+}
+
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
+    // `@type` is deliberately not a typed `Annotations` field: it is read
+    // from the custom-annotation escape hatch so adding it cannot break every
+    // downstream `Annotations { .. }` literal. A missing `=` or a blank side
+    // is ignored here and caught by the unknown-column check below if it
+    // silently names nothing.
+    let type_mappings: Vec<(String, String)> = query
+        .annotations
+        .custom
+        .iter()
+        .filter(|annotation| annotation.name == "type")
+        .filter_map(|annotation| annotation.value.split_once('='))
+        .map(|(column, neutral_type)| (column.trim().to_string(), neutral_type.trim().to_string()))
+        .filter(|(column, neutral_type)| !column.is_empty() && !neutral_type.is_empty())
+        .collect();
+
+    for (column, neutral_type) in &type_mappings {
+        validate_type_override(column, neutral_type)?;
+    }
+
     let mut analyzer = Analyzer {
         catalog,
         params: Vec::new(),
@@ -38,7 +107,10 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         pending_nested: Vec::new(),
         next_nested_id: 0,
         resolved_placeholders: AHashMap::new(),
+        type_overrides: AHashMap::new(),
     };
+
+    analyzer.type_overrides = type_mappings.iter().cloned().collect();
 
     let (columns, _) = analyzer.analyze_statement(&query.stmt)?;
 
@@ -56,6 +128,14 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         }
         if let Some(mapping) = query.annotations.json_mappings.iter().find(|m| m.column == col.name) {
             col.neutral_type = format!("json_typed<{}>", mapping.rust_type);
+        }
+    }
+
+    for (column, _) in &type_mappings {
+        if !columns.iter().any(|output| output.name == *column) {
+            return Err(ScytheError::invalid_annotation(format!(
+                "@type references unknown output column '{column}'"
+            )));
         }
     }
 
@@ -2516,5 +2596,53 @@ SELECT id, moods FROM t WHERE id = $1;",
         let expanded = analyze(&catalog, &from_query).expect("named composite should expand in FROM");
         assert_eq!(expanded.columns[0].neutral_type, "int64");
         assert_eq!(expanded.columns[1].neutral_type, "string");
+    }
+
+    /// #300: an `@type` override replaces the inferred neutral type of the
+    /// named output column.
+    #[test]
+    fn should_apply_type_override_to_output_column() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name RankUsers\n-- @returns :many\n-- @type score = float64\nSELECT id, score FROM users;",
+        )
+        .expect("query should parse");
+        let result = analyze(&catalog, &query).expect("valid override should analyze");
+        let score = result
+            .columns
+            .iter()
+            .find(|column| column.name == "score")
+            .expect("score column");
+        assert_eq!(score.neutral_type, "float64");
+    }
+
+    /// The escape hatch must rescue a column the analyzer could not type.
+    #[test]
+    fn should_apply_type_override_to_unresolved_column() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name CustomRank\n-- @returns :many\n-- @type rank = float64\nSELECT my_unknown_rank(name) AS rank FROM users;",
+        )
+        .expect("query should parse");
+        let result = analyze(&catalog, &query).expect("@type must suppress the unknown-function rejection");
+        assert_eq!(result.columns[0].neutral_type, "float64");
+    }
+
+    #[test]
+    fn should_reject_invalid_type_override_value() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Bad\n-- @returns :many\n-- @type id = nonsense\nSELECT id FROM users;").unwrap();
+        let error = analyze(&catalog, &query).expect_err("an invalid neutral type must fail early");
+        assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
+    }
+
+    #[test]
+    fn should_reject_type_override_for_unknown_column() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Bad\n-- @returns :many\n-- @type missing = string\nSELECT id FROM users;").unwrap();
+        let error = analyze(&catalog, &query).expect_err("an unknown column must be reported");
+        assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
     }
 }

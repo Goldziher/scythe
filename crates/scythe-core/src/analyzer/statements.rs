@@ -52,6 +52,22 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Apply `-- @type <column> = <neutral>` overrides to a projection before
+    /// unresolved-column rejection. Matching by output column name is
+    /// deliberate: the annotation is an escape hatch the user wrote down, and
+    /// it can name a column the analyzer could not type at all (#300).
+    fn apply_type_overrides(&self, columns: &mut [AnalyzedColumn]) {
+        if self.type_overrides.is_empty() {
+            return;
+        }
+        for column in columns {
+            if let Some(neutral_type) = self.type_overrides.get(&column.name) {
+                column.neutral_type.clone_from(neutral_type);
+                column.untyped_literal = false;
+            }
+        }
+    }
+
     pub(super) fn analyze_query(&mut self, query: &ast::Query) -> Result<Vec<AnalyzedColumn>, ScytheError> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
@@ -331,24 +347,30 @@ impl<'a> Analyzer<'a> {
                     self.collect_params_from_where(expr, &scope);
                     let ti = self.infer_expr_type(expr, &scope);
                     let name = expr_to_name(expr);
-                    columns.push(AnalyzedColumn::from_type_info(name, ti));
+                    let mut column = AnalyzedColumn::from_type_info(name, ti);
+                    column.quoted = expr_is_quoted(expr);
+                    columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     self.collect_params_from_where(expr, &scope);
                     let ti = self.infer_expr_type(expr, &scope);
-                    columns.push(AnalyzedColumn::from_type_info(alias.value.to_lowercase(), ti));
+                    let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
+                    column.quoted = alias.quote_style.is_some();
+                    columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
                     self.collect_params_from_where(expr, &scope);
                     let ti = self.infer_expr_type(expr, &scope);
                     for alias in aliases {
-                        columns.push(AnalyzedColumn::from_type_info(alias.value.to_lowercase(), ti.clone()));
+                        let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti.clone());
+                        column.quoted = alias.quote_style.is_some();
+                        columns.push(column);
                     }
                 }
                 SelectItem::Wildcard(_) => {
                     for source in &scope.sources {
                         for col in &source.columns {
-                            columns.push(AnalyzedColumn::from_type_info(
+                            let mut column = AnalyzedColumn::from_type_info(
                                 col.name.clone(),
                                 TypeInfo::from_scope_column(
                                     col.sql_type.clone(),
@@ -359,7 +381,9 @@ impl<'a> Analyzer<'a> {
                                     &source.table_name,
                                     col.untyped_literal,
                                 ),
-                            ));
+                            );
+                            column.quoted = col.quoted;
+                            columns.push(column);
                         }
                     }
                 }
@@ -373,7 +397,7 @@ impl<'a> Analyzer<'a> {
                     for source in &scope.sources {
                         if source.alias == qualifier || source.table_name == qualifier {
                             for col in &source.columns {
-                                columns.push(AnalyzedColumn::from_type_info(
+                                let mut column = AnalyzedColumn::from_type_info(
                                     col.name.clone(),
                                     TypeInfo::from_scope_column(
                                         col.sql_type.clone(),
@@ -384,7 +408,9 @@ impl<'a> Analyzer<'a> {
                                         &source.table_name,
                                         col.untyped_literal,
                                     ),
-                                ));
+                                );
+                                column.quoted = col.quoted;
+                                columns.push(column);
                             }
                         }
                     }
@@ -400,6 +426,7 @@ impl<'a> Analyzer<'a> {
             self.collect_params_from_where(having, &scope);
         }
 
+        self.apply_type_overrides(&mut columns);
         reject_unresolved_columns(&columns)?;
 
         // `SELECT u.id, p.id FROM users u JOIN posts p ...` is an ordinary
@@ -613,16 +640,22 @@ impl<'a> Analyzer<'a> {
                 SelectItem::UnnamedExpr(expr) => {
                     let ti = self.infer_expr_type(expr, &scope);
                     let name = expr_to_name(expr);
-                    columns.push(AnalyzedColumn::from_type_info(name, ti));
+                    let mut column = AnalyzedColumn::from_type_info(name, ti);
+                    column.quoted = expr_is_quoted(expr);
+                    columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     let ti = self.infer_expr_type(expr, &scope);
-                    columns.push(AnalyzedColumn::from_type_info(alias.value.to_lowercase(), ti));
+                    let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
+                    column.quoted = alias.quote_style.is_some();
+                    columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
                     let ti = self.infer_expr_type(expr, &scope);
                     for alias in aliases {
-                        columns.push(AnalyzedColumn::from_type_info(alias.value.to_lowercase(), ti.clone()));
+                        let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti.clone());
+                        column.quoted = alias.quote_style.is_some();
+                        columns.push(column);
                     }
                 }
                 SelectItem::Wildcard(_) => {
@@ -634,6 +667,7 @@ impl<'a> Analyzer<'a> {
                                 neutral_type: col.neutral_type.clone(),
                                 nullable: col.base_nullable,
                                 source_relation: Some(source.table_name.clone()),
+                                quoted: col.quoted,
                                 ..Default::default()
                             });
                         }
@@ -655,6 +689,7 @@ impl<'a> Analyzer<'a> {
                                     neutral_type: col.neutral_type.clone(),
                                     nullable: col.base_nullable,
                                     source_relation: Some(source.table_name.clone()),
+                                    quoted: col.quoted,
                                     ..Default::default()
                                 });
                             }
@@ -670,6 +705,7 @@ impl<'a> Analyzer<'a> {
         // projection does. Running only one of the two paths through these is
         // how RETURNING came to report `INTERNAL_ERROR` for a misspelled
         // column (#173).
+        self.apply_type_overrides(&mut columns);
         reject_unresolved_columns(&columns)?;
         disambiguate_duplicate_names(
             columns
@@ -704,6 +740,7 @@ mod union_sql_type_tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            type_overrides: AHashMap::new(),
         }
     }
 

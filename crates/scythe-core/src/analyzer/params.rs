@@ -192,6 +192,21 @@ impl<'a> Analyzer<'a> {
                 }
                 self.collect_param_from_any(right, &left_ti, &expr_to_name(left));
             }
+            Expr::AllOp { left, right, .. } => {
+                let left_ti = self.infer_expr_type(left, scope);
+                if let Expr::Value(vws) = right.as_ref()
+                    && let Some(p) = value_is_placeholder(vws)
+                    && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
+                {
+                    let array_type = format!("array<{}>", left_ti.neutral_type);
+                    let name = pluralize(&expr_to_name(left));
+                    self.register_param(pos, Some(name), Some(array_type), false, None);
+                }
+                // `ALL` mirrors `ANY`; a cast array operand (`$1::text[]`)
+                // registers through this walk instead of the bare-`$1` branch
+                // above (#295).
+                self.collect_param_from_any(right, &left_ti, &expr_to_name(left));
+            }
             Expr::In {
                 target: InTarget::Subquery(subquery),
                 ..
@@ -427,7 +442,7 @@ mod tests {
     use super::*;
     use crate::catalog::Catalog;
     use ahash::AHashMap;
-    use sqlparser::ast::{Ident, InTarget, Value, ValueWithSpan};
+    use sqlparser::ast::{ArrayElemTypeDef, CastKind, DataType, Ident, InTarget, Value, ValueWithSpan};
     use sqlparser::tokenizer::{Location, Span};
 
     fn empty_catalog() -> Catalog {
@@ -444,6 +459,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            type_overrides: AHashMap::new(),
         }
     }
 
@@ -569,6 +585,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            type_overrides: AHashMap::new(),
         };
         let scope = Scope {
             sources: vec![ScopeSource {
@@ -615,6 +632,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            type_overrides: AHashMap::new(),
         };
         let scope = Scope {
             sources: vec![ScopeSource {
@@ -651,6 +669,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            type_overrides: AHashMap::new(),
         };
         let scope = Scope {
             sources: vec![ScopeSource {
@@ -911,5 +930,34 @@ mod tests {
         assert_eq!(analyzer.params[0].position, 1);
         assert_eq!(analyzer.params[0].name, Some("name".to_string()));
         assert_eq!(analyzer.params[0].neutral_type, Some("string".to_string()));
+    }
+
+    /// #295: `<> ALL($1::text[])` is an `AllOp` whose right operand is a
+    /// `Cast`, not a bare `$1`. Before the `AllOp` arm called
+    /// `collect_param_from_any`, the placeholder was never registered and the
+    /// generated function omitted the argument while the SQL kept `$1`.
+    #[test]
+    fn test_collect_params_from_where_all_op_registers_cast_array() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let scope = Scope { sources: Vec::new() };
+        let expr = Expr::AllOp {
+            left: Box::new(Expr::Identifier(Ident::new("id"))),
+            compare_op: BinaryOperator::NotEq,
+            right: Box::new(Expr::Cast {
+                kind: CastKind::DoubleColon,
+                expr: Box::new(placeholder_expr("$1")),
+                data_type: DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(DataType::Text), None)),
+                format: None,
+            }),
+        };
+        analyzer.collect_params_from_where(&expr, &scope);
+        assert_eq!(
+            analyzer.params.len(),
+            1,
+            "a cast array operand of ALL must register its placeholder, not drop it"
+        );
+        assert_eq!(analyzer.params[0].position, 1);
+        assert_eq!(analyzer.params[0].neutral_type, Some("array<string>".to_string()));
     }
 }

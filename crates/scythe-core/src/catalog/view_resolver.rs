@@ -98,6 +98,7 @@ impl Catalog {
                         nullable: analyzed.nullable,
                         default: None,
                         primary_key: false,
+                        quoted: vc.name.quote_style.is_some(),
                     }
                 })
                 .collect();
@@ -137,6 +138,7 @@ impl Catalog {
                 nullable: c.nullable,
                 default: None,
                 primary_key: false,
+                quoted: c.quoted,
             })
             .collect())
     }

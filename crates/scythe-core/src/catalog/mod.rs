@@ -143,6 +143,10 @@ pub struct Column {
     pub nullable: bool,
     pub default: Option<String>,
     pub primary_key: bool,
+    /// Whether the DDL declared this column with a quoted identifier. A
+    /// quoted identifier keeps its literal casing in the driver's row keys,
+    /// unlike an unquoted one folded to lowercase (#296).
+    pub quoted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1068,6 +1072,7 @@ impl Catalog {
                     nullable,
                     default,
                     primary_key,
+                    quoted: col_def.name.quote_style.is_some(),
                 });
             }
 
@@ -1176,6 +1181,7 @@ impl Catalog {
                         nullable,
                         default,
                         primary_key,
+                        quoted: column_def.name.quote_style.is_some(),
                     });
                 }
                 AlterTableOperation::DropColumn { column_names, .. } => {
