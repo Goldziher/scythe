@@ -24,7 +24,10 @@ INVOCATION_DIR="$PWD"
 REPO_ROOT="$(cd "$PACKAGE_DIR/../.." && pwd)"
 LICENSE_FILE="$REPO_ROOT/LICENSE"
 
-VERSION="$(node -p "require('$PACKAGE_DIR/package.json').version")"
+# ~keep Resolve through the package directory instead of interpolating an
+# ~keep absolute path: Git Bash on Windows reports `/d/a/...`, which Node cannot
+# ~keep resolve. `cd` plus a relative require works on every runner.
+VERSION="$(cd "$PACKAGE_DIR" && node -p "require('./package.json').version")"
 
 # platform-package-dir:release-triple
 TARGETS=(
@@ -74,16 +77,17 @@ done
 # Every platform package and every optionalDependencies pin must carry the
 # umbrella's version, or the umbrella would install binaries from another release.
 check_versions() {
-  node - "$PACKAGE_DIR" "$VERSION" "${TARGETS[@]}" <<'JS'
+  (
+    cd "$PACKAGE_DIR" && node - . "$VERSION" "${TARGETS[@]}" <<'JS'
 const path = require("node:path");
 const [root, version, ...targets] = process.argv.slice(2);
-const umbrella = require(path.join(root, "package.json"));
+const umbrella = require(path.resolve(root, "package.json"));
 const pins = umbrella.optionalDependencies || {};
 const errors = [];
 const names = new Set();
 for (const target of targets) {
   const dir = target.split(":")[0];
-  const pkg = require(path.join(root, "platforms", dir, "package.json"));
+  const pkg = require(path.resolve(root, "platforms", dir, "package.json"));
   names.add(pkg.name);
   if (pkg.version !== version) errors.push(`${pkg.name} is ${pkg.version}, expected ${version}`);
   if (pins[pkg.name] !== version) errors.push(`optionalDependencies pins ${pkg.name}@${pins[pkg.name]}, expected ${version}`);
@@ -96,6 +100,7 @@ if (errors.length > 0) {
   process.exit(1);
 }
 JS
+  )
 }
 
 sha256_check() {

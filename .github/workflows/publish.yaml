@@ -876,7 +876,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+          # ~keep Use the workflow's commit for the packaging scripts: a dispatch
+          # ~keep re-runs the fixed script against an older tag's published artifacts.
+          ref: ${{ github.sha }}
 
       - uses: xberg-io/actions/setup-mise@v1
         with:
@@ -1161,7 +1163,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+          # ~keep Use the workflow's commit for the packaging scripts: a dispatch
+          # ~keep re-runs the fixed script against an older tag's published artifacts.
+          ref: ${{ github.sha }}
 
       # ~keep pnpm publishes through npm's OIDC trusted publishing with no registry .npmrc.
       - uses: xberg-io/actions/setup-mise@v1
@@ -1265,7 +1269,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+          # ~keep Use the workflow's commit for the packaging scripts: a dispatch
+          # ~keep re-runs the fixed script against an older tag's published artifacts.
+          ref: ${{ github.sha }}
 
       - uses: xberg-io/actions/setup-mise@v1
         with:
