@@ -34,7 +34,7 @@ const ROW_HELPER_DEF: &str = concat!(
     "def _scythe_row(row: dict[str, Any] | tuple[Any, ...]) -> dict[str, Any]:\n",
     "    \"\"\"Index a Snowflake row by its lower-case column name.\"\"\"\n",
     "    if isinstance(row, dict):\n",
-    "        return {str(key).lower(): value for key, value in row.items()}\n",
+    "        return {key.lower(): value for key, value in row.items()}\n",
     "    raise TypeError(\"snowflake DictCursor returned a positional row\")\n",
 );
 

@@ -17,7 +17,7 @@ class ScytheNoRowsError(Exception):
 def _scythe_row(row: dict[str, Any] | tuple[Any, ...]) -> dict[str, Any]:
     """Index a Snowflake row by its lower-case column name."""
     if isinstance(row, dict):
-        return {str(key).lower(): value for key, value in row.items()}
+        return {key.lower(): value for key, value in row.items()}
     raise TypeError("snowflake DictCursor returned a positional row")
 
 
