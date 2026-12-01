@@ -387,7 +387,11 @@ jobs:
   generated-freshness:
     name: "Validate: Generated Integration Code"
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # ~keep A cold `cargo build --release -p scythe-cli` (the duckdb crate) took
+    # ~keep 20 minutes while five release-canary builds shared the runner pool,
+    # ~keep so the job was cancelled mid-build. The work itself is unchanged;
+    # ~keep give the build enough headroom to finish.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@v1
