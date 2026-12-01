@@ -8,9 +8,15 @@ const { test } = require("node:test");
 const INSTALL_SCRIPT = path.join(__dirname, "..", "install.js");
 
 function runInstall(env) {
+  // Isolate the test from the caller's environment: the smoke job runs
+  // `SCYTHE_SKIP_DOWNLOAD=1 pnpm test`, and inheriting that would make the
+  // `SCYTHE_BINARY` case take the skip branch instead of the one under test.
+  const inherited = { ...process.env };
+  delete inherited.SCYTHE_SKIP_DOWNLOAD;
+  delete inherited.SCYTHE_BINARY;
   return spawnSync(process.execPath, [INSTALL_SCRIPT], {
     encoding: "utf8",
-    env: { ...process.env, ...env },
+    env: { ...inherited, ...env },
   });
 }
 
