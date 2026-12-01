@@ -1,0 +1,29 @@
+{
+  "name": "scythe-cli-darwin-x64",
+  "version": "0.0.0",
+  "description": "The macOS (Intel) scythe binary and parser helpers for scythe-cli. Not useful on its own.",
+  "homepage": "https://goldziher.github.io/scythe",
+  "bugs": "https://github.com/Goldziher/scythe/issues",
+  "license": "MIT",
+  "author": "Na'aman Hirschfeld",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Goldziher/scythe.git",
+    "directory": "release/npm/platforms/darwin-x64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "bin/"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  }
+}

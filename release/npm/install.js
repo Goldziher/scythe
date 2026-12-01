@@ -1,38 +1,32 @@
 #!/usr/bin/env node
 "use strict";
 
+// Postinstall download FALLBACK. The primary source of the scythe binary is
+// the platform package npm installs from `optionalDependencies` (see
+// index.js); when one resolved, this script does nothing and needs no
+// network. It downloads only when no platform package is present: optional
+// dependencies were skipped, or the host has no platform package (musl Linux,
+// Windows arm64). A failed download never fails `npm install`; the launcher
+// then prints the install hint.
+
 const os = require("node:os");
 
 const pkg = require("./package.json");
-const { resolveTarget, isMuslLinux } = require("./lib/platform");
-const { cachedBinaryPath, isUsableCachedBinary } = require("./lib/cache");
-const { assertRealVersion } = require("./lib/version");
+const { downloadedBinaryPath, resolvePlatformBinary } = require("./index.js");
+const { isUsableCachedBinary } = require("./lib/cache");
 const { parseChecksums, expectedChecksum, verifyChecksum } = require("./lib/checksum");
 const { downloadBuffer, downloadText } = require("./lib/download");
 const { extractTarGz, extractZip } = require("./lib/extract");
-const { hasMatchingPathBinary } = require("./lib/preinstalled");
+const { resolveTarget, isMuslLinux } = require("./lib/platform");
+const { assertRealVersion } = require("./lib/version");
 
 const REPO = "https://github.com/Goldziher/scythe";
 
 const log = (message) => process.stderr.write(message);
 
-async function main() {
-  if (process.env.SCYTHE_SKIP_DOWNLOAD === "1") {
-    process.stderr.write("scythe-cli: SCYTHE_SKIP_DOWNLOAD=1 set, skipping binary download.\n");
-    return;
-  }
-  if (process.env.SCYTHE_BINARY) {
-    process.stderr.write(`scythe-cli: SCYTHE_BINARY=${process.env.SCYTHE_BINARY} set, skipping binary download.\n`);
-    return;
-  }
-
+async function installBinary() {
   const version = pkg.version;
   assertRealVersion(version);
-
-  if (hasMatchingPathBinary(version)) {
-    process.stderr.write(`scythe-cli: found scythe ${version} already on PATH, skipping download.\n`);
-    return;
-  }
 
   const { target, archiveExt, binaryName } = resolveTarget({
     platform: process.platform,
@@ -40,12 +34,11 @@ async function main() {
     isMusl: () => (process.platform === "linux" ? isMuslLinux(() => process.report.getReport()) : false),
   });
 
-  const destPath = cachedBinaryPath({
+  const destPath = downloadedBinaryPath({
     env: process.env,
     platform: process.platform,
     homedir: os.homedir(),
-    version,
-    binaryName,
+    packageVersion: version,
   });
 
   if (isUsableCachedBinary(destPath, process.platform)) {
@@ -80,13 +73,34 @@ async function main() {
   process.stderr.write(`scythe-cli: installed scythe ${version} to ${destPath}\n`);
 }
 
-async function run() {
-  try {
-    await main();
-  } catch (err) {
-    process.stderr.write(`${err.message}\n`);
-    process.exit(1);
+async function main() {
+  if (process.env.SCYTHE_SKIP_DOWNLOAD === "1") {
+    process.stderr.write("scythe-cli: SCYTHE_SKIP_DOWNLOAD=1 set, skipping binary download.\n");
+    return;
   }
+  if (process.env.SCYTHE_BINARY) {
+    process.stderr.write(`scythe-cli: SCYTHE_BINARY=${process.env.SCYTHE_BINARY} set, skipping binary download.\n`);
+    return;
+  }
+  if (resolvePlatformBinary() !== null) {
+    // The platform package supplied the binary; nothing to download.
+    return;
+  }
+
+  process.stderr.write(
+    "scythe-cli: no platform package installed for this host; downloading the release binary instead.\n",
+  );
+  await installBinary();
+}
+
+function run() {
+  main().catch((error) => {
+    // Exit 0 on purpose: a missing binary is reported by the launcher at run
+    // time with the reinstall hint, and failing here would abort the whole
+    // install, leaving the user unable to even set SCYTHE_BINARY.
+    process.stderr.write(`scythe-cli: fallback download failed: ${error.message}\n`);
+    process.stderr.write("scythe-cli: the `scythe` command will report how to install the binary when run.\n");
+  });
 }
 
 queueMicrotask(run);

@@ -1,65 +1,32 @@
 #!/usr/bin/env node
 "use strict";
 
-/*
- * Committed shim: npm creates the `bin/scythe` symlink at *install* time,
- * before `postinstall` (install.js) has downloaded the real binary. The
- * `bin` target must therefore exist in the package as committed source --
- * this file is it. It resolves and execs the real, platform-specific
- * scythe binary, forwarding argv and the process exit code.
- */
+// Committed launcher stub. The native executable comes from the matching
+// platform package (an optionalDependency), from SCYTHE_BINARY, or, when no
+// platform package was installed, from the binary the postinstall download
+// fallback placed in the cache. Keeping the npm `bin` entry a script means the
+// published tarball stays platform-neutral and npm can generate its Windows
+// .cmd shim. This file resolves and execs the binary, forwarding argv and the
+// process exit code.
 
 const { spawnSync } = require("node:child_process");
-const os = require("node:os");
 
-const pkg = require("../package.json");
-const { cachedBinaryPath, isUsableCachedBinary } = require("../lib/cache");
-const { resolveTarget } = require("../lib/platform");
+const { missingBinaryMessage, resolveBinaryPath } = require("../index.js");
 
-function resolveBinaryPath() {
-  if (process.env.SCYTHE_BINARY) {
-    return process.env.SCYTHE_BINARY;
-  }
+const executable = resolveBinaryPath();
 
-  const { binaryName } = resolveTarget({
-    platform: process.platform,
-    arch: process.arch,
-    isMusl: () => false,
-  });
-
-  return cachedBinaryPath({
-    env: process.env,
-    platform: process.platform,
-    homedir: os.homedir(),
-    version: pkg.version,
-    binaryName,
-  });
+if (executable === null) {
+  process.stderr.write(`${missingBinaryMessage()}\n`);
+  process.exit(1);
 }
 
-function main() {
-  const binaryPath = resolveBinaryPath();
+const result = spawnSync(executable, process.argv.slice(2), { stdio: "inherit" });
 
-  // An explicit SCYTHE_BINARY is the user's own choice of file and is run as
-  // given; only the managed cache path is held to the completeness check.
-  if (!process.env.SCYTHE_BINARY && !isUsableCachedBinary(binaryPath, process.platform)) {
-    process.stderr.write(
-      `scythe-cli: no usable scythe binary was found at ${binaryPath}.\n` +
-        "It should have been downloaded by the postinstall script. Try:\n" +
-        "  npm rebuild scythe-cli\n" +
-        "or reinstall the package. If this persists, set SCYTHE_BINARY to point at a " +
-        "scythe binary on disk, or install scythe with cargo instead.\n",
-    );
-    process.exit(1);
-  }
-
-  const result = spawnSync(binaryPath, process.argv.slice(2), { stdio: "inherit" });
-
-  if (result.error) {
-    process.stderr.write(`scythe-cli: failed to launch ${binaryPath}: ${result.error.message}\n`);
-    process.exit(1);
-  }
-
-  process.exit(result.status ?? 1);
+if (result.error) {
+  process.stderr.write(`scythe-cli: failed to launch ${executable}: ${result.error.message}\n`);
+  process.exit(1);
 }
 
-main();
+// A child killed by a signal reports status null; surface that as a failure
+// rather than exiting 0.
+process.exit(result.status === null ? 1 : result.status);

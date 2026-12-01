@@ -1,0 +1,32 @@
+{
+  "name": "scythe-cli-linux-arm64-gnu",
+  "version": "0.0.0",
+  "description": "The Linux arm64 (glibc) scythe binary and parser helpers for scythe-cli. Not useful on its own.",
+  "homepage": "https://goldziher.github.io/scythe",
+  "bugs": "https://github.com/Goldziher/scythe/issues",
+  "license": "MIT",
+  "author": "Na'aman Hirschfeld",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Goldziher/scythe.git",
+    "directory": "release/npm/platforms/linux-arm64-gnu"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "bin/"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  }
+}

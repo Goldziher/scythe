@@ -1,0 +1,29 @@
+{
+  "name": "scythe-cli-win32-x64",
+  "version": "0.0.0",
+  "description": "The Windows x64 scythe binary for scythe-cli. Not useful on its own.",
+  "homepage": "https://goldziher.github.io/scythe",
+  "bugs": "https://github.com/Goldziher/scythe/issues",
+  "license": "MIT",
+  "author": "Na'aman Hirschfeld",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Goldziher/scythe.git",
+    "directory": "release/npm/platforms/win32-x64"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "bin/"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  }
+}
