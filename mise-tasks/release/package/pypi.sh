@@ -28,4 +28,7 @@ if [ "${usage_no_fallback:-false}" = "true" ]; then
   args+=(--no-fallback)
 fi
 
-python3 release/pypi/build_wheels.py "${args[@]}"
+# ~keep build_wheels.py invokes `python -m build --no-isolation`, so the
+# ~keep interpreter needs `build` and `hatchling`; uv provides a throwaway
+# ~keep environment instead of requiring them in the pinned toolchain.
+uv run --no-project --with build --with hatchling python release/pypi/build_wheels.py "${args[@]}"
