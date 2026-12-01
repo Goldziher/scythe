@@ -186,6 +186,13 @@ jobs:
           pnpm exec tsc --noEmit
           pnpm exec tsx test.ts
 
+      - name: Test typescript-pg-regressions
+        working-directory: integration_tests/typescript-pg-regressions
+        run: |
+          pnpm install
+          pnpm exec tsc --noEmit
+          pnpm exec tsx test.ts
+
       - name: Test typescript-pg-camel
         working-directory: integration_tests/typescript-pg-camel
         run: |

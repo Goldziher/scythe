@@ -117,7 +117,7 @@ run = "cargo build --release -p scythe-cli"
 description = "Regenerate code for all backends"
 depends = ["build:scythe"]
 shell = "bash -euo pipefail -c"
-env = { HAND_MAINTAINED = "kotlin-jdbc-ext php-pdo-namespace rust-sqlx-nested-json" }
+env = { HAND_MAINTAINED = "kotlin-jdbc-ext php-pdo-namespace rust-sqlx-nested-json typescript-pg-regressions" }
 run = """
 target_dir="${CARGO_TARGET_DIR:-target}"
 case "$target_dir" in
@@ -195,6 +195,18 @@ run = [
 [tasks."test:typescript-pg"]
 description = "Run typescript-pg integration test"
 dir = "{{config_root}}/typescript-pg"
+run = [
+  'pnpm install --frozen-lockfile',
+  'pnpm exec tsc --noEmit',
+  'pnpm exec tsx test.ts',
+]
+
+# Hand-maintained harness for the node-postgres runtime gaps: int8 and date
+# parsing, jsonb array binding, quoted mixed-case keys, @optional casts,
+# UNNEST columns, FTS/jsonpath builtins, batch savepoints, and Pool handles.
+[tasks."test:typescript-pg-regressions"]
+description = "Run the typescript-pg runtime regression harness"
+dir = "{{config_root}}/typescript-pg-regressions"
 run = [
   'pnpm install --frozen-lockfile',
   'pnpm exec tsc --noEmit',

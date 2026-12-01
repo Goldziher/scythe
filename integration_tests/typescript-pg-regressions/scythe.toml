@@ -1,0 +1,12 @@
+[scythe]
+version = "1"
+
+[[sql]]
+name = "regressions"
+engine = "postgresql"
+schema = ["schema.sql"]
+queries = ["queries/*.sql"]
+
+[[sql.gen]]
+backend = "typescript-pg"
+output = "generated"
