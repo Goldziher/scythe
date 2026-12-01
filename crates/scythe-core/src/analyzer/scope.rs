@@ -40,6 +40,24 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Register a placeholder used as an `unnest(...)` array argument. The
+    /// parameter's type is the array type inferred for the argument, and an
+    /// `ARRAY[$1, $2]` constructor registers each element at the element type.
+    fn register_unnest_array_placeholder(&mut self, expr: &ast::Expr, neutral_type: &str) {
+        match expr {
+            ast::Expr::Cast { expr: inner, .. } => self.collect_param_type_from_cast(inner, neutral_type),
+            ast::Expr::Value(_) => self.collect_param_type_from_cast(expr, neutral_type),
+            ast::Expr::Nested(inner) => self.register_unnest_array_placeholder(inner, neutral_type),
+            ast::Expr::Array(array) => {
+                let element_type = array_element_type(neutral_type).unwrap_or(neutral_type);
+                for element in &array.elem {
+                    self.collect_param_type_from_cast(element, element_type);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn build_scope_from_from(&mut self, from: &[ast::TableWithJoins]) -> Result<Scope, ScytheError> {
         let mut scope = Scope { sources: Vec::new() };
 
@@ -308,6 +326,11 @@ impl<'a> Analyzer<'a> {
                     .iter()
                     .map(|expr| {
                         let ti = self.infer_expr_type(expr, &*scope);
+                        // A placeholder in FROM (`unnest($1::text[])`) is not
+                        // reached by `collect_params_from_where`, which only
+                        // walks the projection and WHERE. Register it here or
+                        // the generated function omits the argument (#299).
+                        self.register_unnest_array_placeholder(expr, &ti.neutral_type);
                         let element = array_element_type(&ti.neutral_type)
                             .unwrap_or(UNRESOLVED_EXPR_MARKER)
                             .to_string();
@@ -917,5 +940,8 @@ mod tests {
         let source = &scope.sources[0];
         assert_eq!(source.columns[0].name, "x");
         assert_eq!(source.columns[0].neutral_type, "string");
+        assert_eq!(analyzer.params.len(), 1, "the FROM placeholder must be registered");
+        assert_eq!(analyzer.params[0].position, 1);
+        assert_eq!(analyzer.params[0].neutral_type.as_deref(), Some("array<string>"));
     }
 }

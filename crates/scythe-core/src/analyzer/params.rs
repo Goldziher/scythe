@@ -417,7 +417,11 @@ impl<'a> Analyzer<'a> {
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
                     let neutral = datatype_to_neutral(data_type, self.catalog);
-                    self.register_param(pos, None, Some(neutral), false, None);
+                    // A cast array (`$1::text[]`) is the same `IN`-style
+                    // binding as the bare form, so give it the same
+                    // pluralized name instead of falling back to `p1` (#295).
+                    let name = neutral.starts_with("array<").then(|| pluralize(left_name));
+                    self.register_param(pos, name, Some(neutral), false, None);
                 }
             }
             Expr::Nested(inner) => self.collect_param_from_any(inner, left_ti, left_name),

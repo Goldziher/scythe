@@ -779,19 +779,34 @@ impl<'a> Analyzer<'a> {
             | "plainto_tsquery"
             | "phraseto_tsquery"
             | "websearch_to_tsquery"
-            | "setweight" => TypeInfo::new("string", self.any_arg_nullable(func, scope)),
-            "ts_rank" | "ts_rank_cd" => TypeInfo::new("float32", self.any_arg_nullable(func, scope)),
+            | "setweight" => {
+                self.register_function_arg_types(func, &["string", "string"]);
+                TypeInfo::new("string", self.any_arg_nullable(func, scope))
+            }
+            "ts_rank" | "ts_rank_cd" => {
+                self.register_function_arg_types(func, &["string", "string"]);
+                TypeInfo::new("float32", self.any_arg_nullable(func, scope))
+            }
 
             // PostgreSQL jsonpath. `jsonb_path_query`/`_first` are `SETOF
             // jsonb` / `jsonb`, and `jsonb_path_exists` is `boolean`. A path
             // may match nothing, so the JSON results are nullable regardless
             // of the arguments. `_exists` is strict.
-            "jsonb_path_query" | "jsonb_path_query_first" => TypeInfo::new("json", true),
-            "jsonb_path_exists" => TypeInfo::new("bool", self.any_arg_nullable(func, scope)),
+            "jsonb_path_query" | "jsonb_path_query_first" => {
+                self.register_function_arg_types(func, &["json", "string"]);
+                TypeInfo::new("json", true)
+            }
+            "jsonb_path_exists" => {
+                self.register_function_arg_types(func, &["json", "string"]);
+                TypeInfo::new("bool", self.any_arg_nullable(func, scope))
+            }
 
             // `SETOF text` for the `*_text` variants of the JSON array
             // expanders; a JSON `null` element still expands to SQL `NULL`.
-            "json_array_elements_text" | "jsonb_array_elements_text" => TypeInfo::new("string", true),
+            "json_array_elements_text" | "jsonb_array_elements_text" => {
+                self.register_function_arg_types(func, &["json"]);
+                TypeInfo::new("string", true)
+            }
 
             // Polymorphic: the result column shares the widened type of the
             // first two arguments, exactly like the FROM-side handler in
@@ -1007,7 +1022,10 @@ impl<'a> Analyzer<'a> {
             }
             "array_position" => TypeInfo::new("int32", true),
             "array_to_string" => TypeInfo::new("string", true),
-            "string_to_array" => TypeInfo::new("array<string>", self.any_arg_nullable(func, scope)),
+            "string_to_array" => {
+                self.register_function_arg_types(func, &["string", "string"]);
+                TypeInfo::new("array<string>", self.any_arg_nullable(func, scope))
+            }
             "unnest" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
                 let inner = if ti.neutral_type.starts_with("array<") && ti.neutral_type.ends_with('>') {
@@ -1111,6 +1129,24 @@ impl<'a> Analyzer<'a> {
         match &func.args {
             ast::FunctionArguments::List(arg_list) => function_arg_exprs(&arg_list.args),
             _ => Vec::new(),
+        }
+    }
+
+    /// Give a bare placeholder argument the type the function signature
+    /// expects. `infer_expr_type` registers a bare `$N` with no type (it has
+    /// nothing to infer from), so `plainto_tsquery('english', $1)` used to
+    /// reach codegen as `unknown` -- the exact shape #300 reports. Values are
+    /// aligned positionally; a trailing variable-arity slot is not modelled,
+    /// which is sufficient for the fixed-signature builtins this is used for.
+    fn register_function_arg_types(&mut self, func: &ast::Function, types: &[&str]) {
+        let args = self.get_function_args(func);
+        for (arg, neutral_type) in args.iter().zip(types) {
+            if let Expr::Value(vws) = arg
+                && let Some(placeholder) = value_is_placeholder(vws)
+                && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)
+            {
+                self.register_param(position, None, Some((*neutral_type).to_string()), false, None);
+            }
         }
     }
 
