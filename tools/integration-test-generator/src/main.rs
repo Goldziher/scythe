@@ -26,6 +26,18 @@ struct Cli {
     #[arg(long)]
     skip_existing: bool,
 
+    /// Overwrite an existing dependency manifest (`go.mod`, `package.json`,
+    /// `pyproject.toml`, `Cargo.toml`, ...) from its template.
+    ///
+    /// Off by default: those manifests are owned by their ecosystem's package
+    /// manager, which also owns the committed lockfile. Regenerating them from
+    /// a static template reverts dependency bumps and desynchronizes the
+    /// lockfile, which is how `generated-freshness` came to fail on every
+    /// backend after a dependabot run. A new project (no manifest on disk)
+    /// still gets one.
+    #[arg(long)]
+    force_deps: bool,
+
     /// Only generate for these backends (comma-separated). If empty, generate all.
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
@@ -1524,8 +1536,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(&test_path, test_content)?;
 
         if env.get_template(&outputs.dep_template).is_ok() {
-            let dep_content = render_template(&env, &outputs.dep_template, &context)?;
-            fs::write(output_dir.join(outputs.dep_filename), dep_content)?;
+            let dep_path = output_dir.join(outputs.dep_filename);
+            if cli.force_deps || !dep_path.exists() {
+                let dep_content = render_template(&env, &outputs.dep_template, &context)?;
+                fs::write(dep_path, dep_content)?;
+            } else {
+                eprintln!(
+                    "keep (package-manager owned): {}/{}",
+                    backend.name, outputs.dep_filename
+                );
+            }
         }
 
         for (tmpl, filename) in &outputs.extra {
