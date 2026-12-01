@@ -7,31 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-01
+
+### Added
+
+- `typescript-pg` accepts `bigint = "string" | "number" | "bigint"` for
+  `int8` values. The default, `string`, matches node-postgres, which returns
+  `int8` (`COUNT(*)`, `SUM(int)`, `row_number()`, `BIGINT` columns) as a
+  string; `number` accepts the precision loss, and `bigint` emits a
+  `types.setTypeParser` helper for OIDs 20 and 1016 (issue #293).
+- `typescript-pg` accepts `batch_transaction = "savepoint" | "begin" | "none"`
+  for `:batch`. The default, `savepoint`, joins the caller's transaction
+  instead of committing it (issue #297).
+- The `-- @type <column> = <neutral_type>` annotation overrides an output
+  column's inferred type, including a column the analyzer could not type on
+  its own (issue #300).
+- PostgreSQL full-text search, jsonpath and set/array builtins are known
+  functions: `to_tsvector`, `to_tsquery`, `plainto_tsquery`,
+  `websearch_to_tsquery`, `setweight`, `ts_rank`, `ts_rank_cd`,
+  `jsonb_path_query`, `jsonb_path_query_first`, `jsonb_path_exists`,
+  `jsonb_array_elements_text`, `string_to_array`, and `generate_series` in a
+  select list (issue #300).
+- npm ships five platform packages (`scythe-cli-<platform>`) and PyPI ships a
+  platform wheel per release target, each containing the full release archive
+  (binary, parser helpers, manifest and notices). Installation needs no
+  GitHub download and no proxy; the registry's integrity hashes cover the
+  binaries. A download fallback remains for hosts no platform covers (musl
+  Linux, Windows arm64). `scythe audit --cluster-scope` now finds its parser
+  helpers when installed from npm or PyPI.
+- A hand-maintained `typescript-pg-regressions` integration harness exercises
+  the runtime behaviour of the fixes below against a real database.
+
 ### Changed
 
-- Minimum supported versions raised: Node.js 22, PHP 8.3, Elixir 1.17, Go 1.27, Java 25.
-- Python 3.11 is now the minimum supported version; Python 3.10 reached end of life.
-
-## [0.20.3] - 2026-10-31
-
-### Changed
-
+- Minimum supported versions raised: Node.js 22, PHP 8.3, Elixir 1.17, Go
+  1.27, Java 25. Python 3.11 is now the minimum supported version; Python 3.10
+  reached end of life.
+- `typescript-pg` emits types that match node-postgres at runtime: `int64` is
+  `string` (see `bigint`), `date` is `Date`, and `JSON`/`JSONB` is `unknown`
+  (it can be an object, array, or scalar; `@json` still gives a typed object)
+  (issues #293, #294, #301).
+- Generated `typescript-pg` functions take `Pick<PoolClient, "query">` instead
+  of `PoolClient`, so a `Pool`, `Client`, or pooled client all work (issue
+  #303).
+- A quoted SQL identifier keeps its literal casing in generated field names;
+  `SELECT "createdAt"` is keyed `createdAt`, not `created_at` (issue #296).
 - Development tasks run with mise instead of go-task. `mise.toml` and
   `mise.lock` pin every tool at the xberg-io/toolchains baseline, with Rust
-  still pinned by `rust-toolchain.toml` (now 1.99.1). Every Taskfile task keeps
-  its name (`mise run test`, `mise run version:sync 0.20.3`); the integration
-  tasks live in `integration_tests/mise.toml` and run from that directory.
-  `pnpm` moves to 12.15.0 and every integration lockfile is relocked for it.
-- CI installs its tools with `setup-mise` and runs the mise tasks, gains a
-  toolchain baseline gate, runs its macOS jobs on `macos-26` and
-  `macos-26-intel`, and pins every action to a tag. A publish dispatched for a
-  tag that predates `mise-tasks/version/check.sh` skips that check with a
-  notice.
-- Governance and plugin bundles are regenerated with ai-rulez 5.9.8, which
-  writes its index lists with `-` markers. ai-rulez is no longer pinned
-  anywhere: tasks, the MCP server and the hook source follow its latest
-  release. `version:sync` now relocks the plugin root before regenerating the
-  bundles.
+  still pinned by `rust-toolchain.toml`. Integration tasks live in
+  `integration_tests/mise.toml` and run from that directory.
+- CI installs its tools with `setup-mise`, runs its macOS jobs on `macos-26`
+  and `macos-26-intel`, and pins every action to a tag.
+- Governance and plugin bundles are regenerated with ai-rulez, which is no
+  longer pinned anywhere: tasks, the MCP server and the hook source follow its
+  latest release.
+- `generate:scaffolding` no longer rewrites an existing dependency manifest
+  (`go.mod`, `package.json`, `pom.xml`, `pyproject.toml`, ...). Those are owned
+  by their package manager, which also owns the committed lockfile;
+  `--force-deps` restores the template-driven behaviour.
+
+### Fixed
+
+- `<> ALL($1::text[])` registers its parameter, like `ANY` (issue #295).
+- Columns of `unnest(...)` in `FROM` resolve from the array element type,
+  including the multi-array, `WITH ORDINALITY`, aliased-column and bare-alias
+  forms (issue #299).
+- `@optional` rewrites type their placeholder for PostgreSQL
+  (`($1::text IS NULL OR …)`), instead of failing with "could not determine
+  data type of parameter" (issue #298).
+- A JSON parameter is JSON-encoded before binding, so a JS array round-trips
+  through `jsonb` instead of being sent as a PostgreSQL array literal (issue
+  #301).
+- The `:one`/`:opt` contract is documented correctly across the TypeScript,
+  Python, C#, Java and Kotlin pages: `:one` throws (or raises) on a missing
+  row, and `:opt` is the nullable variant (issue #302).
+- The Snowflake row adapter no longer calls `str()` on an already-`str` key,
+  which a newer pyrefly flagged.
+- The published crate manifests no longer repeat `license-file` alongside
+  `license` or `homepage` alongside `documentation`, which Cargo 1.100 warns
+  on.
+
+### Upgrade notes
+
+- `typescript-pg` `int64` is now `string`. Set `bigint = "number"` to keep the
+  old type, or `bigint = "bigint"` to install a `setTypeParser` helper.
+- `typescript-pg` `date` is now `Date`; `JSON`/`JSONB` is `unknown`. Use
+  `@json` for a typed object.
+- `:batch` now uses a savepoint by default and expects the caller's
+  transaction. Set `batch_transaction = "begin"` for the old standalone
+  behaviour, or `"none"` to leave transaction control to the caller.
+- A quoted column's field name keeps its literal casing, so a schema that
+  relied on the previous snake_case rename must alias the column in SQL or set
+  `field_case = "camelCase"`.
 
 ## [0.20.2] - 2026-10-31
 

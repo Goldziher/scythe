@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:595bd7f8580d20a833ba4b277dc90e723c25526fd63223d41d5f669347c9f457
-Source-Hash: blake3:0feb5ede68bb43341aa002c05d3a21d5cf01d190e7a98ade5d857a0a2cf0a903
+Content-Hash: blake3:bb5ee856370821a085904bf78b545164cbea702af3ce194a2c25afa5a9754056
+Source-Hash: blake3:66addde0c9972bb03439a558a216e38604c34df913148aeeffc451193f9af49c
 Schema-Version: v1
 -->
 
@@ -354,7 +354,7 @@ drift = "off"           # skip schema drift checking
 ```yaml
 repos:
   - repo: https://github.com/Goldziher/scythe
-    rev: v0.20.3
+    rev: v0.21.0
     hooks:
       - id: scythe-fmt       # Format SQL files
       - id: scythe-lint      # Lint SQL with auto-fix

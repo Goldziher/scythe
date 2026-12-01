@@ -187,7 +187,7 @@ jobs:
           pnpm exec tsx test.ts
 
       - name: Test typescript-pg-regressions
-        working-directory: integration_tests/typescript-pg-regressions
+        working-directory: integration_tests/regressions/typescript-pg
         run: |
           pnpm install
           pnpm exec tsc --noEmit

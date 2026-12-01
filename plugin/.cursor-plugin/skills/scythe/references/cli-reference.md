@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:f97aa47aa4eb45155c22e732317bc14b3ba49833454d533ebce3dc193dccc368
-Source-Hash: blake3:0feb5ede68bb43341aa002c05d3a21d5cf01d190e7a98ade5d857a0a2cf0a903
+Content-Hash: blake3:aacd0f735df46732b1751c5edaa1f2829c29e71e55f551093dfed69210033cc4
+Source-Hash: blake3:66addde0c9972bb03439a558a216e38604c34df913148aeeffc451193f9af49c
 Schema-Version: v1
 -->
 
@@ -182,7 +182,7 @@ scythe migrate sqlc.yaml                 # Migrate from sqlc
 ```yaml
 repos:
   - repo: https://github.com/Goldziher/scythe
-    rev: v0.20.3
+    rev: v0.21.0
     hooks:
       - id: scythe-fmt
       - id: scythe-lint

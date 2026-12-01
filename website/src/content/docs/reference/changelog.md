@@ -9,10 +9,44 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-01
+
+### Added
+
+- `typescript-pg` `bigint` option (`string`, `number`, `bigint`) for `int8`
+  values, and a `batch_transaction` option (`savepoint`, `begin`, `none`).
+- `-- @type <column> = <neutral_type>` overrides an output column's type.
+- PostgreSQL full-text search, jsonpath and set/array builtins resolve,
+  including `generate_series` in a select list.
+- npm platform packages and PyPI platform wheels ship the full release
+  archive (binary, parser helpers, manifest) with no download step.
+- A live `typescript-pg-regressions` integration harness.
+
 ### Changed
 
-- Minimum supported versions raised: Node.js 22, PHP 8.3, Elixir 1.17, Go 1.27, Java 25.
-- Python 3.11 is now the minimum supported version; Python 3.10 reached end of life.
+- Minimum supported versions: Node.js 22, PHP 8.3, Elixir 1.17, Go 1.27,
+  Java 25; Python 3.11.
+- `typescript-pg` matches node-postgres at runtime: `int64` is `string`,
+  `date` is `Date`, `JSON`/`JSONB` is `unknown`; query handles accept any
+  `Pick<PoolClient, "query">` (so a `Pool` works).
+- Quoted SQL identifiers keep their literal casing in generated fields.
+- `generate:scaffolding` preserves existing package-manager manifests.
+
+### Fixed
+
+- `ALL($1::text[])` parameters, `unnest(...)` columns, `@optional`
+  placeholder casts, JSON parameter binding, and `:one`/`:opt` documentation.
+- Removed a redundant `str()` in the Snowflake row adapter and redundant
+  Cargo manifest metadata that newer toolchains warn on.
+
+## [0.20.2] - 2026-10-31
+
+### Changed
+
+- `duckdb` and `libduckdb-sys` move to the `1.20000` caret range; the
+  DuckDB 1.2 binary sizes are re-baselined.
+- The `python-snowflake` backend reads rows by projected column name through
+  `DictCursor`, type-checking against connector 4.x and 5.x.
 
 ## [0.20.1] - 2026-10-27
 
