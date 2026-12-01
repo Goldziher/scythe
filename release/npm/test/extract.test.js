@@ -59,15 +59,20 @@ async function makeTarGz(t, files) {
   return Buffer.concat(chunks);
 }
 
-test("extractTarGz publishes the binary complete and already executable", async (t) => {
-  const archive = await makeTarGz(t, { LICENSE: "MIT", scythe: "#!/bin/sh\necho scythe\n" });
-  const dest = path.join(tempDir(t), "0.13.0", "scythe");
+// The mode is POSIX-only; Windows reports no executable bit.
+test(
+  "extractTarGz publishes the binary complete and already executable",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const archive = await makeTarGz(t, { LICENSE: "MIT", scythe: "#!/bin/sh\necho scythe\n" });
+    const dest = path.join(tempDir(t), "0.13.0", "scythe");
 
-  await extractTarGz(archive, "scythe", dest, 0o755);
+    await extractTarGz(archive, "scythe", dest, 0o755);
 
-  assert.equal(fs.readFileSync(dest, "utf8"), "#!/bin/sh\necho scythe\n");
-  assert.equal(fs.statSync(dest).mode & 0o777, 0o755, "the binary must never be published without its mode");
-});
+    assert.equal(fs.readFileSync(dest, "utf8"), "#!/bin/sh\necho scythe\n");
+    assert.equal(fs.statSync(dest).mode & 0o777, 0o755, "the binary must never be published without its mode");
+  },
+);
 
 test("extractTarGz replaces a truncated cache entry and leaves no scratch files", async (t) => {
   const archive = await makeTarGz(t, { scythe: "complete-binary" });

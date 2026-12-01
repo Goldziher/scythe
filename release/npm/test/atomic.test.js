@@ -63,7 +63,9 @@ test("writeAtomic leaves no destination and no scratch file when the write fails
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
-test("writeAtomic applies the mode before publishing", async (t) => {
+// POSIX permission bits are not meaningful on Windows; the mode application
+// is covered on Linux and macOS.
+test("writeAtomic applies the mode before publishing", { skip: process.platform === "win32" }, async (t) => {
   const dest = path.join(tempDir(t), "scythe");
   await writeAtomic(dest, (temp) => fsp.writeFile(temp, "binary"), 0o755);
   assert.equal(fs.statSync(dest).mode & 0o777, 0o755);

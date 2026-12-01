@@ -168,22 +168,28 @@ test("resolveBinaryPath prefers the platform package over the download cache", (
   assert.equal(resolved, path.join(path.dirname(packageJson), "bin", "scythe"));
 });
 
-test("resolveBinaryPath falls back to a downloaded binary in the cache", (t) => {
-  const cacheRoot = tempDir(t);
-  const cached = path.join(cacheRoot, "9.9.9", "scythe");
-  fs.mkdirSync(path.dirname(cached), { recursive: true });
-  fs.writeFileSync(cached, "binary", { mode: 0o755 });
+// The cache completeness check consults the POSIX executable bit for a
+// "linux" host, which Windows cannot represent; covered on Linux and macOS.
+test(
+  "resolveBinaryPath falls back to a downloaded binary in the cache",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const cacheRoot = tempDir(t);
+    const cached = path.join(cacheRoot, "9.9.9", "scythe");
+    fs.mkdirSync(path.dirname(cached), { recursive: true });
+    fs.writeFileSync(cached, "binary", { mode: 0o755 });
 
-  const resolved = resolveBinaryPath({
-    platform: "linux",
-    arch: "x64",
-    libc: "musl",
-    env: { SCYTHE_CACHE_DIR: cacheRoot },
-    packageVersion: "9.9.9",
-  });
+    const resolved = resolveBinaryPath({
+      platform: "linux",
+      arch: "x64",
+      libc: "musl",
+      env: { SCYTHE_CACHE_DIR: cacheRoot },
+      packageVersion: "9.9.9",
+    });
 
-  assert.equal(resolved, cached);
-});
+    assert.equal(resolved, cached);
+  },
+);
 
 test("resolveBinaryPath returns null when neither source has a usable binary", (t) => {
   const resolved = resolveBinaryPath({

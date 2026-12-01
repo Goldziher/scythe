@@ -68,7 +68,9 @@ function tempDir(t) {
   return dir;
 }
 
-test("isUsableCachedBinary accepts a complete, executable binary", (t) => {
+// The "linux" branch checks the POSIX executable bit, which Windows does not
+// report; the same assertion is covered on Linux and macOS.
+test("isUsableCachedBinary accepts a complete, executable binary", { skip: process.platform === "win32" }, (t) => {
   const file = path.join(tempDir(t), "scythe");
   fs.writeFileSync(file, "binary", { mode: 0o755 });
   assert.equal(isUsableCachedBinary(file, "linux"), true);

@@ -262,7 +262,13 @@ test("loadCaBundle reports an unreadable CA bundle instead of silently ignoring 
   const missing = path.join(os.tmpdir(), "scythe-cli-no-such-ca.pem");
   assert.throws(
     () => loadCaBundle({ npm_config_cafile: missing }),
-    new RegExp(`failed to read CA bundle ${missing}`, "u"),
+    (error) => {
+      // A Windows path contains backslashes, which are regex escapes; assert on
+      // the literal string instead of building a pattern from the path.
+      assert.match(error.message, /failed to read CA bundle/u);
+      assert.ok(error.message.includes(missing), `expected ${error.message} to name ${missing}`);
+      return true;
+    },
   );
 });
 
