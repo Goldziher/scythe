@@ -110,6 +110,61 @@ jobs:
             echo "::notice::v$version predates mise-tasks/version/check.sh; skipped it. The Cargo.toml check above still ran."
           fi
 
+      # The npm platform packages and the umbrella's exact optionalDependencies
+      # pins are real published artifacts, so a pin that disagrees with a
+      # manifest installs a binary from another release. The committed values
+      # are 0.0.0 placeholders; the publish jobs stamp them, so this checks that
+      # every surface agrees with the umbrella rather than with the tag.
+      - name: Verify the wrapper version surfaces agree
+        run: |
+          set -euo pipefail
+
+          # ~keep A dispatched tag can predate the platform packages entirely; its
+          # ~keep tree has no per-platform manifests to compare.
+          if ! compgen -G 'release/npm/platforms/*/package.json' >/dev/null; then
+            echo "::notice::v${{ steps.version.outputs.version }} predates the npm platform packages; skipped the wrapper version check"
+            exit 0
+          fi
+
+          umbrella=release/npm/package.json
+          jq -e '.optionalDependencies | length > 0' "$umbrella" >/dev/null || {
+            echo "::error::$umbrella pins no platform packages"
+            exit 1
+          }
+          base_version="$(jq -er '.version' "$umbrella")"
+          pin_names="$(jq -r '.optionalDependencies | keys[]' "$umbrella" | sort)"
+
+          manifest_names="$(
+            for manifest in release/npm/platforms/*/package.json; do
+              name="$(jq -er '.name' "$manifest")"
+              platform_version="$(jq -er '.version' "$manifest")"
+              pin="$(jq -er --arg name "$name" '.optionalDependencies[$name] // empty' "$umbrella")"
+              if [ "$platform_version" != "$base_version" ] || [ "$pin" != "$base_version" ]; then
+                echo "::error::$manifest is $platform_version and pinned as '$pin'; expected $base_version" >&2
+                exit 1
+              fi
+              echo "$name"
+            done | sort
+          )"
+          if [ "$pin_names" != "$manifest_names" ]; then
+            echo "::error::optionalDependencies and the platform packages disagree:"
+            diff <(echo "$pin_names") <(echo "$manifest_names") >&2 || true
+            exit 1
+          fi
+
+          pyproject_version="$(grep -E '^version = "' release/pypi/pyproject.toml | head -1 | cut -d'"' -f2)"
+          init_version="$(grep -E '^__version__ = "' release/pypi/src/scythe_sql/__init__.py | cut -d'"' -f2)"
+          if [ "$pyproject_version" != "$init_version" ]; then
+            echo "::error::release/pypi pyproject.toml has $pyproject_version but __init__.py has $init_version"
+            exit 1
+          fi
+          grep -qE '^dynamic = \["dependencies"\]$' release/pypi/pyproject.toml || {
+            echo "::error::release/pypi/pyproject.toml must declare dynamic dependencies for the fallback wheel's certifi"
+            exit 1
+          }
+
+          echo "✓ npm umbrella, $(echo "$manifest_names" | wc -l | tr -d ' ') platform package(s) and PyPI placeholders agree"
+
       - name: Detect already-published versions
         id: published
         run: |
@@ -790,8 +845,8 @@ jobs:
     name: Smoke test npm/PyPI wrappers
     needs: [meta, finalize_release]
     # ~keep Must run *before* publishing: a smoke test that runs after publish tells you about a
-    # package you can no longer unpublish. Gate on release_assets not having failed (same
-    # idempotent-rerun reasoning as verify-binstall above), not on a plain `needs:`.
+    # ~keep package you can no longer unpublish. Gate on release_assets not having failed (same
+    # ~keep idempotent-rerun reasoning as verify-binstall above), not on a plain `needs:`.
     #
     # Run when *either* registry still needs publishing, not just npm. Both publish jobs
     # require this job to have succeeded, so gating it on npm alone would deadlock the
@@ -811,6 +866,11 @@ jobs:
         shell: bash
     env:
       VERSION: ${{ needs.meta.outputs.version }}
+      RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+      # ~keep Archives before 0.20.0 carry no parser helpers; the packaging asserts
+      # ~keep them only from that release on, so an old tag stays re-publishable.
+      SCYTHE_ALLOW_MISSING_HELPERS: ${{ needs.meta.outputs.release_has_helpers == 'true' && '0' || '1' }}
+      EXPECT_HELPERS: ${{ needs.meta.outputs.release_has_helpers }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -824,96 +884,260 @@ jobs:
           tools: pnpm node=22 uv python=3.12
           config-ref: ${{ github.sha }}
 
-      - name: Build and install npm wrapper
+      - name: Resolve the host platform package and release archive
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux)
+              triple=x86_64-unknown-linux-gnu
+              package=scythe-cli-linux-x64-gnu
+              platform_dir=linux-x64-gnu
+              ;;
+            macOS)
+              if [ "$(uname -m)" = "arm64" ]; then
+                triple=aarch64-apple-darwin
+                package=scythe-cli-darwin-arm64
+                platform_dir=darwin-arm64
+              else
+                triple=x86_64-apple-darwin
+                package=scythe-cli-darwin-x64
+                platform_dir=darwin-x64
+              fi
+              ;;
+            Windows)
+              triple=x86_64-pc-windows-msvc
+              package=scythe-cli-win32-x64
+              platform_dir=win32-x64
+              ;;
+            *)
+              echo "::error::unexpected runner OS $RUNNER_OS"
+              exit 1
+              ;;
+          esac
+          case "$triple" in
+            *windows*) archive="scythe-${triple}.zip" ;;
+            *) archive="scythe-${triple}.tar.gz" ;;
+          esac
+          {
+            echo "TRIPLE=$triple"
+            echo "PLATFORM_PACKAGE=$package"
+            echo "PLATFORM_DIR=$platform_dir"
+            echo "ARCHIVE=$archive"
+          } >> "$GITHUB_ENV"
+          echo "host platform package: $package ($triple)"
+
+      - name: Download the host release archive and the checksums
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$ARCHIVE" --pattern "scythe_${VERSION}_checksums.txt" --dir artifacts --clobber
+          ls -l artifacts
+
+      - name: Pack the umbrella and the host platform package
         working-directory: release/npm
         run: |
           set -euo pipefail
-          node -e 'const fs = require("node:fs"); const p = JSON.parse(fs.readFileSync("package.json")); p.version = process.env.VERSION; fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");'
-          # pnpm rejects a CRLF bin shebang (ERR_PNPM_BIN_CRLF) and a Windows checkout adds CR.
+          node set-version.js "$VERSION"
+          # ~keep pnpm rejects a CRLF bin shebang (ERR_PNPM_BIN_CRLF) and a Windows
+          # ~keep checkout adds CR. The attribute asks for LF; normalise anyway.
           node -e 'const fs=require("node:fs");const f="bin/scythe";fs.writeFileSync(f,fs.readFileSync(f,"utf8").replace(/\r\n/g,"\n"))'
-          pnpm pack
-          tarball="$(ls ./*.tgz)"
-          smoke_dir="$RUNNER_TEMP/scythe-pnpm-smoke"
-          mkdir -p "$smoke_dir"
-          # pnpm 12 rejects this postinstall (ERR_PNPM_IGNORED_BUILDS); the verify step runs it.
-          pnpm --dir "$smoke_dir" add --ignore-scripts "$PWD/$tarball"
-          printf '%s\n' "$smoke_dir/node_modules" > pnpm-smoke-root.txt
+          bash stage-binaries.sh --artifacts "$GITHUB_WORKSPACE/artifacts" --only "$TRIPLE"
 
-      - name: Verify the npm shim reports the exact tag version and forwards the exit code
-        # Invokes the committed bin/scythe shim, not the downloaded binary directly, so this
-        # also proves argument and exit-code forwarding. Retries absorb CDN propagation delay
-        # for release assets that were just published by the `release_assets` job.
+          # The resolver/fallback unit tests, including the case where no platform
+          # package is installed and the cached download is the only candidate.
+          pnpm test
+
+          pnpm pack >/dev/null
+          (cd "platforms/$PLATFORM_DIR" && pnpm pack >/dev/null)
+          # ~keep Explicit globs rather than `ls`: the package name and the runner temp
+          # ~keep path can hold characters shellcheck rightly refuses to parse from ls.
+          shopt -s nullglob
+          umbrella_tgz=(./*.tgz)
+          platform_tgz=(./platforms/"$PLATFORM_DIR"/*.tgz)
+          [ "${#umbrella_tgz[@]}" -eq 1 ] || {
+            echo "::error::expected one umbrella tarball, found ${#umbrella_tgz[@]}"
+            exit 1
+          }
+          [ "${#platform_tgz[@]}" -eq 1 ] || {
+            echo "::error::expected one platform tarball, found ${#platform_tgz[@]}"
+            exit 1
+          }
+          {
+            echo "UMBRELLA_TGZ=$PWD/${umbrella_tgz[0]}"
+            echo "PLATFORM_TGZ=$PWD/${platform_tgz[0]}"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the npm wrapper offline and assert the helpers travel with the binary
         run: |
           set -euo pipefail
-          global_root="$(cat release/npm/pnpm-smoke-root.txt)"
-          shim="$global_root/scythe-cli/bin/scythe"
+          smoke="$RUNNER_TEMP/scythe-npm-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          (cd "$smoke" && npm init -y >/dev/null 2>&1)
 
-          for attempt in $(seq 1 10); do
-            if (cd "$global_root/scythe-cli" && node install.js) \
-              && output="$(node "$shim" --version 2>&1)"; then
-              echo "$output"
-              if [[ "$output" == *"$VERSION"* ]]; then
-                echo "npm wrapper OK: $output"
-                break
-              fi
-            fi
-            if [ "$attempt" -eq 10 ]; then
-              echo "npm wrapper never reported version $VERSION (last output: ${output:-<none>})" >&2
+          # ~keep --no-optional keeps the registry from supplying a platform package and
+          # ~keep --ignore-scripts keeps the download fallback from running, so only the
+          # ~keep local platform tarball can provide the binary. That is what makes this
+          # ~keep an offline install rather than a download.
+          (cd "$smoke" && npm install --ignore-scripts --no-optional --no-audit --no-fund "$UMBRELLA_TGZ")
+          (cd "$smoke" && npm install --ignore-scripts --no-audit --no-fund "$PLATFORM_TGZ")
+
+          shim="$(cd "$smoke" && node -p "require.resolve('scythe-cli/bin/scythe').replace(/\\\\/g, '/')")"
+          cache="$RUNNER_TEMP/scythe-npm-cache"
+          rm -rf "$cache" && mkdir -p "$cache"
+
+          output="$(SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 node "$shim" --version 2>&1)"
+          echo "$output"
+          case "$output" in
+            *"$VERSION"*) ;;
+            *)
+              echo "::error::the npm shim did not report $VERSION (output: $output)"
               exit 1
-            fi
-            echo "retrying (attempt $attempt)..."
-            sleep 10
-          done
-
-          if node "$shim" this-is-not-a-real-subcommand >/dev/null 2>&1; then
-            echo "expected non-zero exit code from an invalid subcommand" >&2
+              ;;
+          esac
+          if [ -n "$(ls -A "$cache")" ]; then
+            echo "::error::the npm shim downloaded a binary instead of using the platform package"
+            exit 1
+          fi
+          if SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 node "$shim" this-is-not-a-real-subcommand >/dev/null 2>&1; then
+            echo "::error::expected non-zero exit code from an invalid subcommand"
             exit 1
           fi
 
-      - name: Build and install PyPI wrapper
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            binary_member="scythe.exe"
+            helper_member="PARSER_HELPERS_UNAVAILABLE.txt"
+          else
+            binary_member="scythe"
+            helper_member="scythe-pg15-parser,scythe-pg18-parser,pg-parser-manifest.json"
+          fi
+          if [ "$EXPECT_HELPERS" = "true" ]; then
+            required="$binary_member,$helper_member"
+          else
+            required="$binary_member"
+          fi
+          SMOKE="$smoke" PLATFORM_PACKAGE="$PLATFORM_PACKAGE" REQUIRED="$required" node - <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const dir = path.dirname(
+            require.resolve(`${process.env.PLATFORM_PACKAGE}/package.json`, { paths: [process.env.SMOKE] }),
+          );
+          const missing = process.env.REQUIRED.split(",").filter((name) => !fs.existsSync(path.join(dir, "bin", name)));
+          if (missing.length > 0) {
+            console.error(`the platform package is missing ${missing.join(", ")} in ${path.join(dir, "bin")}`);
+            process.exit(1);
+          }
+          console.log(`platform package carries ${process.env.REQUIRED}`);
+          JS
+
+      - name: Build the host platform wheel and the download-fallback wheel
         working-directory: release/pypi
         run: |
           set -euo pipefail
-          uv run python scripts/set_version.py "$VERSION"
-          uv build --wheel
-          wheel="$(ls dist/*.whl)"
+          python_bin="$(command -v python3 || command -v python)"
+          "$python_bin" scripts/set_version.py "$VERSION"
+          uv venv .build-venv
+          if [ -x .build-venv/bin/python ]; then build_py=.build-venv/bin/python; else build_py=.build-venv/Scripts/python.exe; fi
+          uv pip install --python "$build_py" build hatchling
+          "$build_py" build_wheels.py --artifacts "$GITHUB_WORKSPACE/artifacts" --only "$TRIPLE" --no-fallback --out dist-host
+          "$build_py" build_wheels.py --artifacts "$GITHUB_WORKSPACE/artifacts" --only fallback --out dist-fallback
 
-          uv venv .smoke-venv
-          if [ -x .smoke-venv/bin/python ]; then
-            pybin=.smoke-venv/bin/python
-            scythe_bin=.smoke-venv/bin/scythe
-          else
-            pybin=.smoke-venv/Scripts/python.exe
-            scythe_bin=.smoke-venv/Scripts/scythe.exe
-          fi
-
-          uv pip install --python "$pybin" "$wheel"
-          echo "scythe_bin=$PWD/$scythe_bin" >> "$GITHUB_ENV"
-
-      - name: Verify the PyPI console script reports the exact tag version and forwards the exit code
-        # Invokes the installed `scythe` console script (scythe_sql.cli:main), which
-        # downloads-then-execs the real binary on first run -- same argument/exit-code
-        # forwarding guarantee as the npm shim. Retries absorb CDN propagation delay.
+      - name: Install the platform wheel offline and assert the helpers travel with the binary
+        working-directory: release/pypi
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 10); do
-            if output="$("$scythe_bin" --version 2>&1)"; then
-              echo "$output"
-              if [[ "$output" == *"$VERSION"* ]]; then
-                echo "PyPI wrapper OK: $output"
-                break
-              fi
-            fi
-            if [ "$attempt" -eq 10 ]; then
-              echo "PyPI wrapper never reported version $VERSION (last output: ${output:-<none>})" >&2
-              exit 1
-            fi
-            echo "retrying (attempt $attempt)..."
-            sleep 10
-          done
+          uv venv .smoke-platform
+          if [ -x .smoke-platform/bin/python ]; then
+            pybin=.smoke-platform/bin/python
+            scythe_bin=.smoke-platform/bin/scythe
+          else
+            pybin=.smoke-platform/Scripts/python.exe
+            scythe_bin=.smoke-platform/Scripts/scythe.exe
+          fi
+          uv pip install --python "$pybin" --no-index --no-deps dist-host/*.whl
 
-          if "$scythe_bin" this-is-not-a-real-subcommand >/dev/null 2>&1; then
-            echo "expected non-zero exit code from an invalid subcommand" >&2
+          cache="$RUNNER_TEMP/scythe-py-cache"
+          rm -rf "$cache" && mkdir -p "$cache"
+          output="$(SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 "$scythe_bin" --version 2>&1)"
+          echo "$output"
+          case "$output" in
+            *"$VERSION"*) ;;
+            *)
+              echo "::error::the PyPI console script did not report $VERSION (output: $output)"
+              exit 1
+              ;;
+          esac
+          if [ -n "$(ls -A "$cache")" ]; then
+            echo "::error::the PyPI console script downloaded a binary instead of using the platform wheel"
+            exit 1
+          fi
+
+          "$pybin" - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import scythe_sql
+
+          bin_dir = Path(scythe_sql.__file__).resolve().parent / "bin"
+          binary = "scythe.exe" if os.name == "nt" else "scythe"
+          helpers = (
+              ("PARSER_HELPERS_UNAVAILABLE.txt",)
+              if os.name == "nt"
+              else ("scythe-pg15-parser", "scythe-pg18-parser", "pg-parser-manifest.json")
+          )
+          required = (binary, *helpers) if os.environ.get("EXPECT_HELPERS") == "true" else (binary,)
+          missing = [name for name in required if not (bin_dir / name).exists()]
+          if missing:
+              sys.exit(f"the platform wheel is missing {missing} in {bin_dir}")
+          print(f"platform wheel carries {', '.join(required)}")
+          PY
+
+          if SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 "$scythe_bin" this-is-not-a-real-subcommand >/dev/null 2>&1; then
+            echo "::error::expected non-zero exit code from an invalid subcommand"
+            exit 1
+          fi
+
+      - name: Prove the fallback wheel resolves to the downloader
+        working-directory: release/pypi
+        run: |
+          set -euo pipefail
+          uv venv .smoke-fallback
+          if [ -x .smoke-fallback/bin/python ]; then
+            pybin=.smoke-fallback/bin/python
+            scythe_bin=.smoke-fallback/bin/scythe
+          else
+            pybin=.smoke-fallback/Scripts/python.exe
+            scythe_bin=.smoke-fallback/Scripts/scythe.exe
+          fi
+          uv pip install --python "$pybin" --no-index --no-deps dist-fallback/*.whl
+
+          "$pybin" -c 'from scythe_sql.cli import bundled_binary; assert bundled_binary() is None, "the fallback wheel must carry no binary"; print("fallback wheel carries no binary")'
+
+          # ~keep SCYTHE_SKIP_DOWNLOAD makes the downloader fail before any network
+          # ~keep access, so reaching its message proves the fallback wheel took the
+          # ~keep downloader path instead of finding a bundled binary.
+          cache="$RUNNER_TEMP/scythe-py-fallback-cache"
+          rm -rf "$cache" && mkdir -p "$cache"
+          set +e
+          output="$(SCYTHE_CACHE_DIR="$cache" SCYTHE_SKIP_DOWNLOAD=1 "$scythe_bin" --version 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the fallback wheel ran a binary without a platform wheel"
+            exit 1
+          fi
+          case "$output" in
+            *SCYTHE_SKIP_DOWNLOAD*) ;;
+            *)
+              echo "::error::the fallback wheel did not reach the downloader"
+              exit 1
+              ;;
+          esac
+          if [ -n "$(ls -A "$cache")" ]; then
+            echo "::error::the fallback wheel reached the network despite SCYTHE_SKIP_DOWNLOAD"
             exit 1
           fi
 
@@ -927,6 +1151,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # npm trusted publishing exchanges this OIDC token for a publish credential;
+      # no NODE_AUTH_TOKEN is used.
       id-token: write
     steps:
       - name: Checkout
@@ -942,24 +1168,83 @@ jobs:
           tools: pnpm node=22
           config-ref: ${{ github.sha }}
 
-      - name: Set package version
-        working-directory: release/npm
-        run: node -e 'const fs = require("node:fs"); const p = JSON.parse(fs.readFileSync("package.json")); p.version = process.env.VERSION; fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");'
+      - name: Download the published release archives
         env:
-          VERSION: ${{ needs.meta.outputs.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # ~keep Fetch what is attached to the release rather than rebuilding, so the
+          # ~keep binaries in the platform packages are byte-identical to the archives
+          # ~keep the release checksums describe.
+          gh release download "${{ needs.meta.outputs.tag }}" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'scythe-*.tar.gz' --pattern 'scythe-*.zip' --pattern 'scythe_*_checksums.txt' \
+            --dir artifacts --clobber
+          ls -l artifacts
 
-      - name: Publish to npm
+      - name: Set the release version on every npm manifest
         working-directory: release/npm
-        # This repository has no NPM_TOKEN, so publishing goes through npm's OIDC
-        # trusted publishing: pnpm exchanges the job's id-token for a short-lived
-        # publish token. No step writes an .npmrc. NODE_AUTH_TOKEN is still cleared
-        # and unset so a token set on the runner or the job cannot take precedence
-        # over OIDC.
+        env:
+          # ~keep set-version.js stamps the umbrella, every platform package and the
+          # ~keep optionalDependencies pins, then refuses to finish unless they agree.
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: node set-version.js "$VERSION"
+
+      - name: Verify and stage the release archives into the platform packages
+        # Checks every archive against scythe_<version>_checksums.txt before unpacking.
+        env:
+          SCYTHE_ALLOW_MISSING_HELPERS: ${{ needs.meta.outputs.release_has_helpers == 'true' && '0' || '1' }}
+        run: ./release/npm/stage-binaries.sh --artifacts artifacts
+
+      - name: Publish the platform packages, then the umbrella package
         env:
           NODE_AUTH_TOKEN: ""
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
+          set -euo pipefail
           unset NODE_AUTH_TOKEN
-          pnpm publish --provenance --access public --no-git-checks
+          case "$VERSION" in
+            *-rc.* | *-beta* | *-alpha*) npm_tag=beta ;;
+            *) npm_tag=latest ;;
+          esac
+
+          publish_one() {
+            local dir="$1" name published status err
+            name="$(jq -r '.name' "$dir/package.json")"
+            [ "$(jq -r '.version' "$dir/package.json")" = "$VERSION" ] || {
+              echo "::error::$dir/package.json is not version $VERSION"
+              exit 1
+            }
+            # Skip a version a previous run already published; any lookup failure
+            # other than "package not found" stops the job.
+            err="$(mktemp)"
+            status=0
+            published="$(npm view "${name}@${VERSION}" version 2>"$err")" || status=$?
+            if [ "$status" -eq 0 ] && [ "$published" = "$VERSION" ]; then
+              echo "· ${name}@${VERSION} is already published; skipping"
+              return 0
+            fi
+            if [ "$status" -ne 0 ] && ! grep -q E404 "$err"; then
+              cat "$err" >&2
+              echo "::error::could not check whether ${name}@${VERSION} is published"
+              exit 1
+            fi
+            echo "→ publishing ${name}@${VERSION} (--tag ${npm_tag})"
+            pnpm publish "$dir" --provenance --access public --tag "$npm_tag" --no-git-checks
+          }
+
+          # Platform packages first: with `set -e` a failed one aborts the step
+          # before the umbrella is published, so `latest` never points at an
+          # umbrella whose pinned platform packages do not exist.
+          platforms=(release/npm/platforms/*/)
+          expected="$(jq -er '.optionalDependencies | length | select(. > 0)' release/npm/package.json)"
+          [ "${#platforms[@]}" -eq "$expected" ] || {
+            echo "::error::${#platforms[@]} platform packages, but the umbrella pins $expected"
+            exit 1
+          }
+          for dir in "${platforms[@]}"; do
+            publish_one "${dir%/}"
+          done
+          publish_one release/npm
 
   publish_pypi:
     name: Publish PyPI
@@ -986,19 +1271,46 @@ jobs:
           tools: uv python=3.12
           config-ref: ${{ github.sha }}
 
-      - name: Set package version
+      - name: Set the release version
         working-directory: release/pypi
         run: python3 scripts/set_version.py "${{ needs.meta.outputs.version }}"
 
-      - name: Build
+      - name: Download the published release archives
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "${{ needs.meta.outputs.tag }}" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'scythe-*.tar.gz' --pattern 'scythe-*.zip' --pattern 'scythe_*_checksums.txt' \
+            --dir artifacts --clobber
+          ls -l artifacts
+
+      - name: Build the platform wheels and the download-fallback wheel
+        # build_wheels.py checks every archive against the release checksums before unpacking.
+        env:
+          SCYTHE_ALLOW_MISSING_HELPERS: ${{ needs.meta.outputs.release_has_helpers == 'true' && '0' || '1' }}
         working-directory: release/pypi
-        run: uv build
+        run: |
+          set -euo pipefail
+          uv venv .build-venv
+          uv pip install --python .build-venv/bin/python build hatchling
+          .build-venv/bin/python build_wheels.py --artifacts "$GITHUB_WORKSPACE/artifacts" --out dist
+          # Five platform wheels plus the py3-none-any fallback; no sdist.
+          count="$(find dist -maxdepth 1 -name '*.whl' | wc -l)"
+          [ "$count" -eq 6 ] || {
+            echo "::error::expected 6 wheels, built $count"
+            exit 1
+          }
+          if find dist -maxdepth 1 -name '*.tar.gz' | grep -q .; then
+            echo "::error::release/pypi/dist must not contain an sdist"
+            exit 1
+          fi
+          ls -l dist
 
       - name: Publish to PyPI
+        # Trusted publishing (OIDC). skip-existing lets a re-run finish a partially
+        # uploaded release.
         uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: release/pypi/dist
-          # The meta job's pypi_exists probe is a single check with a race window
-          # against index propagation and re-runs. Without this, an upload that
-          # loses that race fails the job with a 400 instead of no-opping.
           skip-existing: true
