@@ -947,7 +947,9 @@ jobs:
 
           # The resolver/fallback unit tests, including the case where no platform
           # package is installed and the cached download is the only candidate.
-          pnpm test
+          # ~keep pnpm 12 installs the dependencies before running the script, which
+          # ~keep would trigger the postinstall fallback download; skip it here.
+          SCYTHE_SKIP_DOWNLOAD=1 pnpm test
 
           pnpm pack >/dev/null
           (cd "platforms/$PLATFORM_DIR" && pnpm pack >/dev/null)
