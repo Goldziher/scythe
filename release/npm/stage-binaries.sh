@@ -70,6 +70,14 @@ done
 [ -n "$MODE" ] && [ -n "$ARG" ] || usage
 [ "$MODE" != "--local" ] || [ -z "$ONLY" ] || usage
 
+# ~keep Git Bash hands over a Windows path (`D:\a\...`, and `$GITHUB_WORKSPACE`
+# ~keep is exactly that). The rest of this script treats `/...` as absolute, so
+# ~keep convert first; `cygpath` only exists on MSYS/Cygwin and leaves a POSIX
+# ~keep path unchanged.
+if command -v cygpath >/dev/null 2>&1; then
+  ARG="$(cygpath -u "$ARG")"
+fi
+
 # Resolve the caller's path against the directory the script was invoked from,
 # before anything changes directory.
 [[ "$ARG" == /* ]] || ARG="$INVOCATION_DIR/$ARG"
@@ -147,9 +155,17 @@ verify_archive() {
 
 zip_extract() {
   local archive="$1" dest="$2"
-  local python_bin
+  local python_bin archive_arg dest_arg
   python_bin="$(command -v python3 || command -v python)"
-  "$python_bin" -m zipfile -e "$archive" "$dest"
+  archive_arg="$archive"
+  dest_arg="$dest"
+  # ~keep Python is a native Windows binary under Git Bash: it cannot open an
+  # ~keep MSYS `/d/...` path, so hand it the Windows spelling.
+  if command -v cygpath >/dev/null 2>&1; then
+    archive_arg="$(cygpath -w "$archive")"
+    dest_arg="$(cygpath -w "$dest")"
+  fi
+  "$python_bin" -m zipfile -e "$archive_arg" "$dest_arg"
 }
 
 prepare_dest() {
