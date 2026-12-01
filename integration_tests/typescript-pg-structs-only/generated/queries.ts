@@ -124,7 +124,7 @@ export interface GetUserOrdersRow {
 /** Row type for CountUsersByStatus queries. */
 export interface CountUsersByStatusRow {
 	status: UserStatus;
-	user_count: number;
+	user_count: string;
 }
 
 

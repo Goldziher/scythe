@@ -53,7 +53,7 @@ export interface CreateOrderRow {
 
 /** Fetch a single CreateOrderRow. */
 export async function createOrder(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 	total: string,
 	notes: string | null,
@@ -79,7 +79,7 @@ export interface GetOrdersByUserRow {
 
 /** Fetch all GetOrdersByUserRow rows. */
 export async function getOrdersByUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<GetOrdersByUserRow[]> {
 	const { rows } = await client.query<GetOrdersByUserRow>(
@@ -96,7 +96,7 @@ export interface GetOrderTotalRow {
 
 /** Fetch a single GetOrderTotalRow. */
 export async function getOrderTotal(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<GetOrderTotalRow> {
 	const { rows } = await client.query<GetOrderTotalRow>(
@@ -117,7 +117,7 @@ export interface GetOrderWeightTotalRow {
 
 /** Fetch a single GetOrderWeightTotalRow. */
 export async function getOrderWeightTotal(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<GetOrderWeightTotalRow> {
 	const { rows } = await client.query<GetOrderWeightTotalRow>(
@@ -133,7 +133,7 @@ export async function getOrderWeightTotal(
 
 /** Execute a query and return the number of affected rows. */
 export async function deleteOrdersByUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<number> {
 	const result = await client.query(
@@ -154,7 +154,7 @@ export interface GetUserByIdRow {
 
 /** Fetch a single GetUserByIdRow. */
 export async function getUserById(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserByIdRow> {
 	const { rows } = await client.query<GetUserByIdRow>(
@@ -177,7 +177,7 @@ export interface ListActiveUsersRow {
 
 /** Fetch all ListActiveUsersRow rows. */
 export async function listActiveUsers(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	status: UserStatus,
 ): Promise<ListActiveUsersRow[]> {
 	const { rows } = await client.query<ListActiveUsersRow>(
@@ -198,7 +198,7 @@ export interface CreateUserRow {
 
 /** Fetch a single CreateUserRow. */
 export async function createUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	name: string,
 	email: string | null,
 	status: UserStatus,
@@ -216,7 +216,7 @@ export async function createUser(
 
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	email: string,
 	id: number,
 ): Promise<void> {
@@ -228,7 +228,7 @@ export async function updateUserEmail(
 
 /** Execute a query returning no rows. */
 export async function deleteUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<void> {
 	await client.query(`DELETE FROM users WHERE id = $1`, [id]);
@@ -244,7 +244,7 @@ export interface GetUserOrdersRow {
 
 /** Fetch all GetUserOrdersRow rows. */
 export async function getUserOrders(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	status: UserStatus,
 ): Promise<GetUserOrdersRow[]> {
 	const { rows } = await client.query<GetUserOrdersRow>(
@@ -260,12 +260,12 @@ WHERE u.status = $1`,
 /** Row type for CountUsersByStatus queries. */
 export interface CountUsersByStatusRow {
 	status: UserStatus;
-	user_count: number;
+	user_count: string;
 }
 
 /** Fetch a single CountUsersByStatusRow. */
 export async function countUsersByStatus(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	status: UserStatus,
 ): Promise<CountUsersByStatusRow> {
 	const { rows } = await client.query<CountUsersByStatusRow>(
@@ -288,7 +288,7 @@ export interface GetUserWithTagsRow {
 
 /** Fetch all GetUserWithTagsRow rows. */
 export async function getUserWithTags(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserWithTagsRow[]> {
 	const { rows } = await client.query<GetUserWithTagsRow>(
@@ -311,7 +311,7 @@ export interface SearchUsersRow {
 
 /** Fetch all SearchUsersRow rows. */
 export async function searchUsers(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	name: string,
 ): Promise<SearchUsersRow[]> {
 	const { rows } = await client.query<SearchUsersRow>(
@@ -423,7 +423,7 @@ export interface GetUserProfileRow {
 
 /** Fetch a single GetUserProfileRow. */
 export async function getUserProfile(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserProfileRow> {
 	const { rows } = await client.query<GetUserProfileRow>(
@@ -447,7 +447,7 @@ export interface RoundTripUserAddressRow {
 
 /** Fetch a single RoundTripUserAddressRow. */
 export async function roundTripUserAddress(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	address: UserAddress | null,
 ): Promise<RoundTripUserAddressRow> {
 	const { rows } = await client.query<RoundTripUserAddressRow>(
@@ -473,7 +473,7 @@ export interface GetUserAsJsonRow {
 
 /** Fetch a single GetUserAsJsonRow. */
 export async function getUserAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserAsJsonRow> {
 	const { rows } = await client.query<GetUserAsJsonRow>(
@@ -494,7 +494,7 @@ export interface GetUsersAsJsonRow {
 
 /** Fetch a single GetUsersAsJsonRow. */
 export async function getUsersAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 ): Promise<GetUsersAsJsonRow> {
 	const { rows } = await client.query<GetUsersAsJsonRow>(
 		`SELECT jsonb_agg(u.* ORDER BY u.id) AS payload FROM users u`,
@@ -513,7 +513,7 @@ export interface GetUserOrdersAsJsonRow {
 
 /** Fetch a single GetUserOrdersAsJsonRow. */
 export async function getUserOrdersAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserOrdersAsJsonRow> {
 	const { rows } = await client.query<GetUserOrdersAsJsonRow>(

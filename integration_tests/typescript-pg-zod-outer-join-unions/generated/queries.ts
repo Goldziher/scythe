@@ -58,7 +58,7 @@ export type CreateOrderRow = z.infer<typeof CreateOrderRowSchema>;
 
 /** Fetch a single CreateOrderRow. */
 export async function createOrder(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 	total: string,
 	notes: string | null,
@@ -86,7 +86,7 @@ export type GetOrdersByUserRow = z.infer<typeof GetOrdersByUserRowSchema>;
 
 /** Fetch all GetOrdersByUserRow rows. */
 export async function getOrdersByUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<GetOrdersByUserRow[]> {
 	const { rows } = await client.query<GetOrdersByUserRow>(
@@ -105,7 +105,7 @@ export type GetOrderTotalRow = z.infer<typeof GetOrderTotalRowSchema>;
 
 /** Fetch a single GetOrderTotalRow. */
 export async function getOrderTotal(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<GetOrderTotalRow> {
 	const { rows } = await client.query<GetOrderTotalRow>(
@@ -128,7 +128,7 @@ export type GetOrderWeightTotalRow = z.infer<typeof GetOrderWeightTotalRowSchema
 
 /** Fetch a single GetOrderWeightTotalRow. */
 export async function getOrderWeightTotal(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<GetOrderWeightTotalRow> {
 	const { rows } = await client.query<GetOrderWeightTotalRow>(
@@ -144,7 +144,7 @@ export async function getOrderWeightTotal(
 
 /** Execute a query and return the number of affected rows. */
 export async function deleteOrdersByUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	user_id: number,
 ): Promise<number> {
 	const result = await client.query(
@@ -167,7 +167,7 @@ export type GetUserByIdRow = z.infer<typeof GetUserByIdRowSchema>;
 
 /** Fetch a single GetUserByIdRow. */
 export async function getUserById(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserByIdRow> {
 	const { rows } = await client.query<GetUserByIdRow>(
@@ -192,7 +192,7 @@ export type ListActiveUsersRow = z.infer<typeof ListActiveUsersRowSchema>;
 
 /** Fetch all ListActiveUsersRow rows. */
 export async function listActiveUsers(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	status: UserStatus,
 ): Promise<ListActiveUsersRow[]> {
 	const { rows } = await client.query<ListActiveUsersRow>(
@@ -215,7 +215,7 @@ export type CreateUserRow = z.infer<typeof CreateUserRowSchema>;
 
 /** Fetch a single CreateUserRow. */
 export async function createUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	name: string,
 	email: string | null,
 	status: UserStatus,
@@ -233,7 +233,7 @@ export async function createUser(
 
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	email: string,
 	id: number,
 ): Promise<void> {
@@ -245,7 +245,7 @@ export async function updateUserEmail(
 
 /** Execute a query returning no rows. */
 export async function deleteUser(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<void> {
 	await client.query(`DELETE FROM users WHERE id = $1`, [id]);
@@ -261,7 +261,7 @@ export type GetUserOrdersRow = z.infer<typeof GetUserOrdersRowSchema>;
 
 /** Fetch all GetUserOrdersRow rows. */
 export async function getUserOrders(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	status: UserStatus,
 ): Promise<GetUserOrdersRow[]> {
 	const { rows } = await client.query<GetUserOrdersRow>(
@@ -277,14 +277,14 @@ WHERE u.status = $1`,
 /** Row type for CountUsersByStatus queries. */
 export const CountUsersByStatusRowSchema = z.object({
 	status: UserStatusSchema,
-	user_count: z.number(),
+	user_count: z.string(),
 });
 
 export type CountUsersByStatusRow = z.infer<typeof CountUsersByStatusRowSchema>;
 
 /** Fetch a single CountUsersByStatusRow. */
 export async function countUsersByStatus(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	status: UserStatus,
 ): Promise<CountUsersByStatusRow> {
 	const { rows } = await client.query<CountUsersByStatusRow>(
@@ -309,7 +309,7 @@ export type GetUserWithTagsRow = z.infer<typeof GetUserWithTagsRowSchema>;
 
 /** Fetch all GetUserWithTagsRow rows. */
 export async function getUserWithTags(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserWithTagsRow[]> {
 	const { rows } = await client.query<GetUserWithTagsRow>(
@@ -334,7 +334,7 @@ export type SearchUsersRow = z.infer<typeof SearchUsersRowSchema>;
 
 /** Fetch all SearchUsersRow rows. */
 export async function searchUsers(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	name: string,
 ): Promise<SearchUsersRow[]> {
 	const { rows } = await client.query<SearchUsersRow>(
@@ -448,7 +448,7 @@ export type GetUserProfileRow = z.infer<typeof GetUserProfileRowSchema>;
 
 /** Fetch a single GetUserProfileRow. */
 export async function getUserProfile(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserProfileRow> {
 	const { rows } = await client.query<GetUserProfileRow>(
@@ -474,7 +474,7 @@ export type RoundTripUserAddressRow = z.infer<typeof RoundTripUserAddressRowSche
 
 /** Fetch a single RoundTripUserAddressRow. */
 export async function roundTripUserAddress(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	address: UserAddress | null,
 ): Promise<RoundTripUserAddressRow> {
 	const { rows } = await client.query<RoundTripUserAddressRow>(
@@ -502,7 +502,7 @@ export type GetUserAsJsonRow = z.infer<typeof GetUserAsJsonRowSchema>;
 
 /** Fetch a single GetUserAsJsonRow. */
 export async function getUserAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserAsJsonRow> {
 	const { rows } = await client.query<GetUserAsJsonRow>(
@@ -525,7 +525,7 @@ export type GetUsersAsJsonRow = z.infer<typeof GetUsersAsJsonRowSchema>;
 
 /** Fetch a single GetUsersAsJsonRow. */
 export async function getUsersAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 ): Promise<GetUsersAsJsonRow> {
 	const { rows } = await client.query<GetUsersAsJsonRow>(
 		`SELECT jsonb_agg(u.* ORDER BY u.id) AS payload FROM users u`,
@@ -546,7 +546,7 @@ export type GetUserOrdersAsJsonRow = z.infer<typeof GetUserOrdersAsJsonRowSchema
 
 /** Fetch a single GetUserOrdersAsJsonRow. */
 export async function getUserOrdersAsJson(
-	client: PoolClient,
+	client: Pick<PoolClient, "query">,
 	id: number,
 ): Promise<GetUserOrdersAsJsonRow> {
 	const { rows } = await client.query<GetUserOrdersAsJsonRow>(
