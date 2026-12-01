@@ -71,14 +71,14 @@ named-argument -- see the `:one` example below.
 There is no `CancellationToken` parameter anywhere in the generated API -- no backend source file
 emits one.
 
-### `:one` -- returns `Task<Row?>`, null on no rows
+### `:one` -- returns `Task<Row>`, throws on no rows
 
 ```csharp
-public static async Task<GetUserRow?> GetUser(NpgsqlConnection conn, int id) {
+public static async Task<GetUserRow> GetUser(NpgsqlConnection conn, int id) {
     await using var cmd = new NpgsqlCommand("SELECT id, name, email, created_at FROM users WHERE id = @p1", conn);
     cmd.Parameters.AddWithValue("p1", id);
     await using var reader = await cmd.ExecuteReaderAsync();
-    if (!await reader.ReadAsync()) return null;
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("GetUser expected exactly one row but found none");
     return new GetUserRow(
         reader.GetInt32(0),
         reader.GetString(1),

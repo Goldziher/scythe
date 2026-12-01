@@ -85,7 +85,7 @@ chained call: `cur = await conn.execute(...)` followed by `row = await cur.fetch
 ### `:one`
 
 ```python
-async def get_user(conn: AsyncConnection, *, id: int) -> GetUserRow | None:
+async def get_user(conn: AsyncConnection, *, id: int) -> GetUserRow:
     """Execute GetUser query."""
     cur = await conn.execute(
         """SELECT id, name, email, created_at FROM users WHERE id = %(id)s""",
@@ -93,7 +93,7 @@ async def get_user(conn: AsyncConnection, *, id: int) -> GetUserRow | None:
     )
     row = await cur.fetchone()
     if row is None:
-        return None
+        raise ScytheNoRowsError("GetUser: no rows returned")
     return GetUserRow(
         id=row[0],
         name=row[1],
@@ -135,14 +135,14 @@ underlying driver call (`conn.fetchrow(sql, id)`) are positional.
 ### `:one`
 
 ```python
-async def get_user(conn: Connection, *, id: int) -> GetUserRow | None:
+async def get_user(conn: Connection, *, id: int) -> GetUserRow:
     """Execute GetUser query."""
     row = await conn.fetchrow(
         """SELECT id, name, email, created_at FROM users WHERE id = $1""",
         id,
     )
     if row is None:
-        return None
+        raise ScytheNoRowsError("GetUser: no rows returned")
     return GetUserRow(
         id=row["id"],
         name=row["name"],

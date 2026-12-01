@@ -84,13 +84,13 @@ data class GetUserRow(
 )
 ```
 
-### `:one` -- returns `T?`, null on no rows
+### `:one` -- returns `T`, throws on no rows
 
 ```kotlin
 fun getUser(
     conn: Connection,
     id: Int,
-): GetUserRow? {
+): GetUserRow {
     conn.prepareStatement("SELECT id, name, email, created_at FROM users WHERE id = ?").use { ps ->
         ps.setInt(1, id)
         ps.executeQuery().use { rs ->
@@ -104,7 +104,7 @@ fun getUser(
                     created_at = rs.getObject("created_at", OffsetDateTime::class.java),
                 )
             } else {
-                null
+                throw NoSuchElementException("getUser: no rows returned")
             }
         }
     }

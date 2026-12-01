@@ -60,12 +60,17 @@ export interface ListUsersRow {
 }
 ```
 
-Note: generated field names mirror the SQL column names in `snake_case` by default -- set
-[`field_case = "camelCase"`](#options) to rename them. Function names (`getUser`, `listUsers`) are
-`camelCase`, per `fn_case`.
+Note: generated field names mirror the SQL column names. Under the default `snake_case`, a
+*quoted* identifier keeps its literal casing (`SELECT "createdAt"` produces `createdAt`), because
+that is the key the driver returns; an unquoted identifier is folded and transformed as usual. Set
+[`field_case = "camelCase"`](#options) to rename unquoted fields. Function names (`getUser`,
+`listUsers`) are `camelCase`, per `fn_case`.
 
-Every `:one` query on every TypeScript backend returns `Promise<Row | null>` and ends
-`return rows[0] ?? null;` -- none return a bare `Promise<Row>`.
+A `:one` query means exactly one row: the function returns `Promise<Row>` and throws
+`new Error("no row found for query: <Name>")` when it is missing. Use `:opt` when zero rows is a
+valid outcome -- it returns `Promise<Row | null>` and ends `return rows[0] ?? null;`. Generated
+functions take a queryable handle (`Pick<PoolClient, "query">` for `pg`, the driver's equivalent
+elsewhere), so a `Pool`, `Client`, or pooled client all work.
 
 ## postgres.js
 
@@ -81,8 +86,28 @@ import type { Sql } from "postgres";
 export async function getUser(
   sql: Sql,
   id: number,
-): Promise<GetUserRow | null> {
+): Promise<GetUserRow> {
   const rows = await sql<GetUserRow[]>`
+    SELECT id, name, email, created_at FROM users WHERE id = ${id}
+  `;
+  const row = rows[0];
+  if (row === undefined) {
+    throw new Error("no row found for query: GetUser");
+  }
+  return row;
+}
+```
+
+### `:opt`
+
+`-- @returns :opt` accepts zero or one row and is the nullable spelling:
+
+```typescript
+export async function findUser(
+  sql: Sql,
+  id: number,
+): Promise<FindUserRow | null> {
+  const rows = await sql<FindUserRow[]>`
     SELECT id, name, email, created_at FROM users WHERE id = ${id}
   `;
   return rows[0] ?? null;
@@ -119,8 +144,10 @@ export async function createUser(
 
 ## pg (node-postgres)
 
-Uses `$N` positional parameters with `client.query()`. The handle type is `PoolClient` (via
-`import type { PoolClient } from "pg"`), not `Client`.
+Uses `$N` positional parameters with `client.query()`. Generated functions take
+`Pick<PoolClient, "query">` (via `import type { PoolClient } from "pg"`), so a `Pool`, `Client`, or
+`PoolClient` all satisfy it -- a one-off query no longer needs `pool.connect()` / `release()`
+boilerplate.
 
 ### `:one`
 
@@ -128,11 +155,30 @@ Uses `$N` positional parameters with `client.query()`. The handle type is `PoolC
 import type { PoolClient } from "pg";
 
 export async function getUser(
-  client: PoolClient,
+  client: Pick<PoolClient, "query">,
   id: number,
-): Promise<GetUserRow | null> {
+): Promise<GetUserRow> {
   const { rows } = await client.query<GetUserRow>(
-    "SELECT id, name, email, created_at FROM users WHERE id = $1",
+    `SELECT id, name, email, created_at FROM users WHERE id = $1`,
+    [id],
+  );
+  const row = rows[0];
+  if (row === undefined) {
+    throw new Error("no row found for query: GetUser");
+  }
+  return row;
+}
+```
+
+### `:opt`
+
+```typescript
+export async function findUser(
+  client: Pick<PoolClient, "query">,
+  id: number,
+): Promise<FindUserRow | null> {
+  const { rows } = await client.query<FindUserRow>(
+    `SELECT id, name, email, created_at FROM users WHERE id = $1`,
     [id],
   );
   return rows[0] ?? null;
@@ -143,11 +189,11 @@ export async function getUser(
 
 ```typescript
 export async function listUsers(
-  client: PoolClient,
+  client: Pick<PoolClient, "query">,
   limit: number,
 ): Promise<ListUsersRow[]> {
   const { rows } = await client.query<ListUsersRow>(
-    "SELECT id, name FROM users ORDER BY name LIMIT $1",
+    `SELECT id, name FROM users ORDER BY name LIMIT $1`,
     [limit],
   );
   return rows;
@@ -158,7 +204,7 @@ export async function listUsers(
 
 ```typescript
 export async function createUser(
-  client: PoolClient,
+  client: Pick<PoolClient, "query">,
   name: string,
   email: string | null,
 ): Promise<void> {
@@ -214,9 +260,13 @@ import { type QueryExecutorProvider, sql } from "kysely";
 export async function getUser(
   db: QueryExecutorProvider,
   id: number,
-): Promise<GetUserRow | null> {
+): Promise<GetUserRow> {
   const result = await sql<GetUserRow>`SELECT id, name, email, created_at FROM users WHERE id = ${id}`.execute(db);
-  return result.rows[0] ?? null;
+  const row = result.rows[0];
+  if (row === undefined) {
+    throw new Error("no row found for query: GetUser");
+  }
+  return row;
 }
 ```
 
@@ -271,7 +321,9 @@ export type GetUserOrdersRow = {
 | `row_type` | `interface`, `zod` | `interface` | Emit plain TypeScript interfaces or Zod schemas + inferred types |
 | `outer_join_unions` | `true`, `false` | `false` | Discriminated unions for outer-join nullability instead of independent optionals |
 | `structs_only` | `true`, `false` | `false` | Emit only row types (interfaces/Zod schemas, enums, composites) -- no query functions, no driver import |
-| `field_case` | `snake_case`, `camelCase` | `snake_case` | Case convention for generated row/interface field names and function parameter names |
+| `field_case` | `snake_case`, `camelCase` | `snake_case` | Case convention for generated row/interface field names and function parameter names. Quoted SQL identifiers keep their literal casing either way |
+| `bigint` (`typescript-pg`) | `string`, `number`, `bigint` | `string` | Type node-postgres `int8` values. The driver returns a string by default; `number` accepts the precision loss, and `bigint` emits a `types.setTypeParser` helper |
+| `batch_transaction` (`typescript-pg`) | `savepoint`, `begin`, `none` | `savepoint` | What a `:batch` helper does with the client's transaction. `savepoint` joins the caller's transaction, `begin` opens its own, `none` leaves it entirely to the caller |
 
 `structs_only` is supported by every TypeScript backend, including `typescript-postgres`, `typescript-pg`, and `typescript-kysely`. Combined with `row_type = "zod"` it produces a types-only package with no driver dependency:
 
@@ -283,10 +335,11 @@ row_type = "zod"
 structs_only = "true"
 ```
 
-Every key besides `row_type`, `outer_join_unions`, `structs_only`, and `field_case` is rejected --
-an unrecognized option aborts generation with a "did you mean" suggestion rather than being
-silently ignored. See [`field_case`](/scythe/guide/configuration/#field_case) in the Configuration
-guide for the runtime-remap behavior it triggers and its collision-detection error.
+Every key besides those listed above is rejected -- an unrecognized option aborts generation with a
+"did you mean" suggestion rather than being silently ignored. `bigint` and `batch_transaction` are
+accepted only by `typescript-pg` (and its `javascript-pg` JSDoc mode). See
+[`field_case`](/scythe/guide/configuration/#field_case) in the Configuration guide for the
+runtime-remap behavior it triggers and its collision-detection error.
 
 ```toml
 [[sql.gen]]
@@ -403,17 +456,21 @@ For the [SQL input](#sql-input) at the top of this page, `javascript-pg` generat
  */
 
 /**
- * Fetch a single GetUserRow or null.
- * @param {import("pg").PoolClient} client
+ * Fetch a single GetUserRow.
+ * @param {Pick<import("pg").PoolClient, "query">} client
  * @param {number} id
- * @returns {Promise<GetUserRow | null>}
+ * @returns {Promise<GetUserRow>}
  */
 export async function getUser(client, id) {
 	const { rows } = await client.query(
 		`SELECT id, name, email, created_at FROM users WHERE id = $1`,
 		[id],
 	);
-	return rows[0] ?? null;
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: GetUser");
+	}
+	return row;
 }
 ```
 
@@ -512,3 +569,9 @@ export type UserStatus = typeof UserStatusValues[keyof typeof UserStatusValues];
 | `JSON` / `JSONB` | `json` | `Record<string, unknown>` |
 | `TEXT[]` | `array<string>` | `string[]` |
 | nullable column | `nullable` | `T \| null` |
+
+`typescript-pg` follows node-postgres's own runtime parsers instead of a universal
+mapping: `BIGINT` is `string` by default (see the `bigint` option), `DATE` is a `Date`,
+`JSON`/`JSONB` is `unknown` (it can be an object, array, or scalar; use `@json` for a typed
+object), and `TIMESTAMPTZ` is a `Date`. `NUMERIC` stays a `string` because node-postgres does not
+parse it.

@@ -348,7 +348,7 @@ class GetUserByIdRow:
     created_at: datetime.datetime
 
 
-async def get_user_by_id(conn: AsyncConnection, *, id: int) -> GetUserByIdRow | None:
+async def get_user_by_id(conn: AsyncConnection, *, id: int) -> GetUserByIdRow:
     """Execute GetUserById query."""
     cur = await conn.execute(
         """SELECT id, name, email, status, created_at FROM users WHERE id = %(id)s""",
@@ -356,7 +356,7 @@ async def get_user_by_id(conn: AsyncConnection, *, id: int) -> GetUserByIdRow | 
     )
     row = await cur.fetchone()
     if row is None:
-        return None
+        raise ScytheNoRowsError("GetUserById: no rows returned")
     return GetUserByIdRow(
         id=row[0],
         name=row[1],
@@ -393,7 +393,8 @@ async def update_user_email(conn: AsyncConnection, *, email: str, id: int) -> No
     )
 ```
 
-Parameters are keyword-only (the `*,`), and `:one` queries return `Row | None`.
+Parameters are keyword-only (the `*,`), and `:one` queries return `Row`, raising
+`ScytheNoRowsError` when no row matches. Use `:opt` for `Row | None`.
 
 ### TypeScript
 
@@ -419,16 +420,20 @@ export interface GetUserByIdRow {
     created_at: Date;
 }
 
-/** Fetch a single GetUserByIdRow or null. */
+/** Fetch a single GetUserByIdRow. */
 export async function getUserById(
-    client: PoolClient,
+    client: Pick<PoolClient, "query">,
     id: number,
-): Promise<GetUserByIdRow | null> {
+): Promise<GetUserByIdRow> {
     const { rows } = await client.query<GetUserByIdRow>(
         `SELECT id, name, email, status, created_at FROM users WHERE id = $1`,
         [id],
     );
-    return rows[0] ?? null;
+    const row = rows[0];
+    if (row === undefined) {
+        throw new Error("no row found for query: GetUserById");
+    }
+    return row;
 }
 
 /** Row type for ListActiveUsers queries. */

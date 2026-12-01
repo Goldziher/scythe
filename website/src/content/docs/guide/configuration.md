@@ -181,17 +181,20 @@ error: failed to parse config 'scythe.toml': TOML parse error at line 4, column 
 | `outer_join_unions` | bool | no | Emit outer-join nullability as a discriminated union. TypeScript backends only. See below. |
 | `structs_only` | bool | no | Suppress generated query functions, emitting only row/struct types. TypeScript backends and `rust-sqlx`. |
 | `field_case` | string | no | Case convention for generated column/param field names. TypeScript and Java/Kotlin backends. See below. |
+| `bigint` | string | no | `typescript-pg` only. Type node-postgres `int8` values: `string` (default), `number`, or `bigint`. See below. |
+| `batch_transaction` | string | no | `typescript-pg` only. Transaction control for `:batch`: `savepoint` (default), `begin`, or `none`. See below. |
 | `namespace` | string | no | PHP namespace for generated code. PHP backends only. See below. |
 | `extension_functions` | bool | no | Generate idiomatic Kotlin extension functions. Kotlin backends only. See below. |
 | `serde` | bool | no | Add `serde::Serialize, serde::Deserialize` to every generated struct and enum derive list. `rust-sqlx`, `rust-tokio-postgres`, `rust-tiberius`, `rust-sibyl` only. |
 | `derive` | string | no | Comma-separated list of additional derive macros to append (e.g. `derive = "PartialEq, Hash"`). `rust-sqlx`, `rust-tokio-postgres`, `rust-tiberius`, `rust-sibyl` only. |
 
-`row_type`, `outer_join_unions`, `structs_only`, and `field_case` are the only options every
-TypeScript backend accepts (`typescript-pg`, `typescript-postgres`, `typescript-kysely`,
-`typescript-mysql2`, `typescript-mssql`, `typescript-oracledb`, `typescript-snowflake`,
-`typescript-duckdb`, `typescript-better-sqlite3`, `typescript-node-sqlite`,
-`typescript-wasm-sqlite`); `namespace` and `extension_functions` are not on that list. Setting either
-on a TypeScript target fails with the `unknown option` error shown below — see the caution box.
+`row_type`, `outer_join_unions`, `structs_only`, and `field_case` are the options every TypeScript
+backend accepts (`typescript-pg`, `typescript-postgres`, `typescript-kysely`, `typescript-mysql2`,
+`typescript-mssql`, `typescript-oracledb`, `typescript-snowflake`, `typescript-duckdb`,
+`typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`);
+`typescript-pg` additionally accepts `bigint` and `batch_transaction`. `namespace` and
+`extension_functions` are not on that list. Setting either on a TypeScript target fails with the
+`unknown option` error shown below — see the caution box.
 
 The ten `javascript-*` names (`javascript-pg`, `javascript-postgres`, `javascript-mysql2`,
 `javascript-better-sqlite3`, `javascript-duckdb`, `javascript-node-sqlite`, `javascript-wasm-sqlite`,
@@ -212,7 +215,7 @@ of doing nothing:
 
 ```text
 error: backend 'typescript-pg' apply_options failed: unknown option 'row_typ' (did you mean 'row_type'?):
-  valid options are row_type, outer_join_unions, structs_only, field_case
+  valid options are row_type, outer_join_unions, structs_only, field_case, bigint, batch_transaction
 ```
 
 If you hit this after upgrading, remove the offending key or fix the typo the error suggests. This
@@ -318,6 +321,11 @@ names, bound parameter order) is unaffected.
 | `"snake_case"` | (default) Field names mirror SQL column/param names as-is |
 | `"camelCase"` | Field names are converted to camelCase |
 
+A **quoted** SQL identifier always keeps its literal casing, under either value: `SELECT
+"createdAt"` declares `createdAt`, because that is the key the driver returns. Only an unquoted
+identifier is case-transformed. (A quoted name that is not a valid identifier, such as `"my col"`,
+still gets the backend's quoting or mangling rule.)
+
 Those two values are the whole vocabulary; anything else fails `scythe generate` with an error naming
 the backend and the rejected value.
 
@@ -391,6 +399,33 @@ error: columns 'user_id' and 'userId' both resolve to field name 'userId' under 
 
 `field_case` is a backend option, not a manifest field: a manifest's `[naming]` table cannot set it
 (see `manifest` below), so a partial manifest override cannot silently disable it.
+
+### `bigint`
+
+`typescript-pg` only. Controls how a PostgreSQL `bigint` / `int8` (`COUNT(*)`, `SUM(int)`,
+`row_number()`, a `BIGINT` column) is typed, and how the generated code reads it.
+
+| Value | Node-postgres runtime | TypeScript |
+|-------|-----------------------|------------|
+| `"string"` | (default) a string | `string` |
+| `"number"` | a string the caller parses | `number` |
+| `"bigint"` | a string turned into a `bigint` | `bigint` |
+
+The driver returns `int8` as a string by default, so `"string"` is the only mapping that matches the
+driver without extra setup. `"number"` accepts the precision loss. `"bigint"` makes scythe emit
+`types.setTypeParser(20, ...)` (and OID 1016 for `bigint[]`) at the top of the generated file; that
+parser is global to the `pg` module, so it affects every query in the process.
+
+### `batch_transaction`
+
+`typescript-pg` only. `:batch` helpers take the caller's client, so a hard-coded `BEGIN`/`COMMIT`
+committed the caller's open transaction. This option selects the behaviour:
+
+| Value | Generated body |
+|-------|----------------|
+| `"savepoint"` | (default) `SAVEPOINT scythe_batch` / `RELEASE` / `ROLLBACK TO` — joins the caller's transaction and never commits it. Fails loudly if the caller did not open one. |
+| `"begin"` | `BEGIN` / `COMMIT` / `ROLLBACK` — the old standalone behaviour. |
+| `"none"` | No transaction statements; the caller owns atomicity. |
 
 ### `namespace`
 

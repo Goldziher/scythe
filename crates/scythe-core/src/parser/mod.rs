@@ -85,7 +85,9 @@ pub struct JsonMapping {
 /// A custom (non-native) annotation captured verbatim from the SQL source.
 ///
 /// Scythe parses its known annotations (`@name`, `@returns`, `@param`, `@nullable`,
-/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`) into typed fields.
+/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`) into typed fields.
+/// `@type` is captured here as a custom annotation and applied by the analyzer, rather than
+/// adding a field every downstream `Annotations { .. }` literal would have to spell out.
 /// Any other `-- @<name> <value>` line is captured here as an opaque triple and
 /// exposed to crate consumers, who can layer their own annotation vocabulary on
 /// top of scythe without coupling scythe to their domain.

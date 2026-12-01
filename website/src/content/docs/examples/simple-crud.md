@@ -127,13 +127,13 @@ class GetUserRow:
     email: str | None
     created_at: datetime.datetime
 
-async def get_user(conn: Connection, *, id: int) -> GetUserRow | None:
+async def get_user(conn: Connection, *, id: int) -> GetUserRow:
     row = await conn.fetchrow(
         """SELECT id, name, email, created_at FROM users WHERE id = $1""",
         id,
     )
     if row is None:
-        return None
+        raise ScytheNoRowsError("GetUser: no rows returned")
     return GetUserRow(id=row["id"], name=row["name"], email=row["email"], created_at=row["created_at"])
 
 @dataclass(frozen=True, slots=True)
@@ -143,13 +143,13 @@ class CreateUserRow:
     email: str | None
     created_at: datetime.datetime
 
-async def create_user(conn: Connection, *, name: str, email: str | None) -> CreateUserRow | None:
+async def create_user(conn: Connection, *, name: str, email: str | None) -> CreateUserRow:
     row = await conn.fetchrow(
         """INSERT INTO users (name, email) VALUES ($1, $2) RETURNING id, name, email, created_at""",
         name, email,
     )
     if row is None:
-        return None
+        raise ScytheNoRowsError("CreateUser: no rows returned")
     return CreateUserRow(id=row["id"], name=row["name"], email=row["email"], created_at=row["created_at"])
 
 async def update_user_email(conn: Connection, *, email: str | None, id: int) -> None:
@@ -165,7 +165,7 @@ async def delete_user(conn: Connection, *, id: int) -> None:
     )
 ```
 
-Parameters are keyword-only (the `*,`), and `:one` queries return `Row | None` -- `fetchrow` returns `None` when no row matches even for an `INSERT ... RETURNING`.
+Parameters are keyword-only (the `*,`), and `:one` queries return `Row`, raising `ScytheNoRowsError` when no row matches (including for an `INSERT ... RETURNING`). Use `:opt` for `Row | None`.
 
 ### Go (pgx)
 
@@ -209,11 +209,15 @@ export interface GetUserRow {
     created_at: Date;
 }
 
-export async function getUser(sql: Sql, id: number): Promise<GetUserRow | null> {
+export async function getUser(sql: Sql, id: number): Promise<GetUserRow> {
     const rows = await sql<GetUserRow[]>`
     SELECT id, name, email, created_at FROM users WHERE id = ${id}
   `;
-    return rows[0] ?? null;
+    const row = rows[0];
+    if (row === undefined) {
+        throw new Error("no row found for query: GetUser");
+    }
+    return row;
 }
 
 export interface CreateUserRow {
@@ -227,11 +231,15 @@ export async function createUser(
     sql: Sql,
     name: string,
     email: string | null,
-): Promise<CreateUserRow | null> {
+): Promise<CreateUserRow> {
     const rows = await sql<CreateUserRow[]>`
     INSERT INTO users (name, email) VALUES (${name}, ${email}) RETURNING id, name, email, created_at
   `;
-    return rows[0] ?? null;
+    const row = rows[0];
+    if (row === undefined) {
+        throw new Error("no row found for query: CreateUser");
+    }
+    return row;
 }
 
 export async function updateUserEmail(
@@ -251,4 +259,4 @@ export async function deleteUser(sql: Sql, id: number): Promise<void> {
 }
 ```
 
-Fields are `snake_case` (`created_at`, not `createdAt`), the connection type is `Sql` imported from `postgres`, and `:one` returns `Promise<Row | null>`.
+Fields are `snake_case` (`created_at`, not `createdAt`), the connection type is `Sql` imported from `postgres`, and `:one` returns `Promise<Row>`, throwing when no row matches.

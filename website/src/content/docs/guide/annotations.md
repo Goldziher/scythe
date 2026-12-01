@@ -1,6 +1,6 @@
 ---
 title: Annotations
-description: All scythe SQL comment annotations -- @name, @returns, @optional, @nullable, @json, and more.
+description: All scythe SQL comment annotations -- @name, @returns, @optional, @nullable, @json, @type, and more.
 ---
 
 Scythe uses SQL comment annotations to control code generation. All annotations start with `-- @`.
@@ -180,6 +180,26 @@ SELECT id, data FROM events WHERE id = $1;
 ```
 
 Format: `-- @json <column> = <TypeName>`. The generated code will use `Json<EventData>` (Rust) or equivalent typed wrapper instead of a raw JSON value.
+
+## @type
+
+Overrides an output column's inferred neutral type. This is the escape hatch for an expression scythe
+cannot type on its own -- a call to a function it does not know, a set-returning record such as
+`jsonb_each` in a select list, or a cast whose result scythe widens too far.
+
+```sql
+-- @name SearchNotes
+-- @returns :many
+-- @type rank = float64
+SELECT ts_rank(to_tsvector('english', body), plainto_tsquery('english', $1)) AS rank
+FROM notes;
+```
+
+Format: `-- @type <column> = <neutral_type>`. The override is applied to the query's output column
+before unresolved-column rejection, so it can rescue a column that would otherwise fail analysis. The
+value must be a neutral type: a scalar (`string`, `int64`, `float64`, `json`, ...), `array<scalar>`,
+`enum::<name>`, `composite::<name>`, or `json_typed<<type>>`. An unknown column or an invalid neutral
+type is an error. Use `@json` when you want a typed object from a JSON column.
 
 ## @deprecated
 
