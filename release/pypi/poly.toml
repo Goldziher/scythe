@@ -6,5 +6,10 @@ src = ["src", "."]
 [per_file_ignores]
 # ~keep Command-line entry points report through stdout.
 "src/scythe_sql/cli.py" = ["T201"]
+"build_wheels.py" = ["T201"]
+# ~keep hatchling is a build-time dependency and certifi only ships in the fallback wheel;
+# ~keep neither is installed in the lint environment.
+"hatch_build.py" = ["missing-import"]
+"src/scythe_sql/download.py" = ["missing-import"]
 # ~keep pytest lives in the dev venv, which a hook's staged snapshot does not contain.
 "tests/**" = ["missing-import"]

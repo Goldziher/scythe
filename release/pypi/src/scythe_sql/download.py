@@ -1,7 +1,12 @@
-"""Download and cache the platform-specific scythe binary."""
+"""Download and cache the platform-specific scythe binary.
+
+This is the fallback used by the pure-Python ``py3-none-any`` wheel; a platform
+wheel carries the binary under ``scythe_sql/bin/`` and never reaches here.
+"""
 
 import os
 import platform
+import ssl
 import stat
 import sys
 import urllib.error
@@ -25,11 +30,18 @@ class DownloadError(ScytheSqlError):
 
 def _fetch(url: str) -> bytes:
     ca_file = resolve_ca_file(dict(os.environ))
-    context = None
     if ca_file:
-        import ssl
-
         context = ssl.create_default_context(cafile=ca_file)
+    else:
+        # ~keep The fallback wheel depends on certifi because several Python
+        # ~keep distributions ship without a populated system trust store.
+        # ~keep Source checkouts without it still work against the system store.
+        try:
+            import certifi
+        except ImportError:
+            context = ssl.create_default_context()
+        else:
+            context = ssl.create_default_context(cafile=certifi.where())
 
     # urllib.request honours HTTPS_PROXY/HTTP_PROXY/NO_PROXY natively via
     # the environment (ProxyHandler is installed by default in build_opener()).
