@@ -22,6 +22,16 @@ use crate::backends::typescript_common::{
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-pg.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/typescript-pg.redshift.toml");
 
+/// The handle type generated query functions accept.
+///
+/// `PoolClient` alone rejected a `Pool`, forcing callers to write
+/// `pool.connect()` / `release()` boilerplate for one-off queries. Every
+/// generated function only calls `.query`, so the structural subset accepts
+/// `Pool`, `Client`, `PoolClient` and any compatible wrapper (#303).
+const TS_CLIENT_TYPE: &str = "Pick<PoolClient, \"query\">";
+/// The JSDoc spelling of [`TS_CLIENT_TYPE`], self-contained (no import).
+const JS_CLIENT_TYPE: &str = "Pick<import(\"pg\").PoolClient, \"query\">";
+
 /// Board #204: node-postgres (`pg`) registers no parser for a user-defined composite type, so
 /// a composite column arrives as PostgreSQL's raw composite *text form* (`"(a,b,c)"`), a plain
 /// `string` -- not the generated `interface`. Casting it (`row.field as WidgetAddress`, what
@@ -227,6 +237,80 @@ fn ts_composite_aware_row_access(columns: &[ResolvedColumn]) -> impl Fn(&str, &s
     }
 }
 
+/// How a PostgreSQL `bigint` (`int64`) is represented in TypeScript.
+///
+/// node-postgres returns OID 20 as a **string** by default (it does not fit
+/// a JS `number` safely), so `String` is the only mapping that matches the
+/// driver out of the box. `Number` is the opt-out for callers who accept the
+/// precision loss; `Bigint` emits a `types.setTypeParser` helper that turns
+/// the driver's string into a real `bigint` (#293).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TsBigint {
+    #[default]
+    String,
+    Number,
+    Bigint,
+}
+
+impl TsBigint {
+    fn from_option(value: &str) -> Result<Self, ScytheError> {
+        match value {
+            "string" => Ok(Self::String),
+            "number" => Ok(Self::Number),
+            "bigint" => Ok(Self::Bigint),
+            other => Err(ScytheError::new(
+                ErrorCode::InvalidConfig,
+                format!("bigint must be \"string\", \"number\" or \"bigint\", got '{other}'"),
+            )),
+        }
+    }
+
+    fn manifest_type(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Bigint => "bigint",
+        }
+    }
+}
+
+/// Transaction control a `:batch` helper applies to the client it is given.
+///
+/// `Savepoint` is the default: it is safe inside a caller's transaction (the
+/// reported bug: `BEGIN`/`COMMIT` committed the caller's open transaction) and
+/// fails loudly outside one instead of silently committing. `Begin` preserves
+/// the old standalone behaviour, and `None` leaves transaction control
+/// entirely to the caller (#297).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TsBatchTransaction {
+    #[default]
+    Savepoint,
+    Begin,
+    None,
+}
+
+impl TsBatchTransaction {
+    fn from_option(value: &str) -> Result<Self, ScytheError> {
+        match value {
+            "savepoint" => Ok(Self::Savepoint),
+            "begin" => Ok(Self::Begin),
+            "none" => Ok(Self::None),
+            other => Err(ScytheError::new(
+                ErrorCode::InvalidConfig,
+                format!("batch_transaction must be \"savepoint\", \"begin\" or \"none\", got '{other}'"),
+            )),
+        }
+    }
+
+    fn doc_phrase(self) -> &'static str {
+        match self {
+            Self::Savepoint => "within the caller's transaction using a savepoint",
+            Self::Begin => "within its own transaction",
+            Self::None => "without managing a transaction (the caller owns it)",
+        }
+    }
+}
+
 pub struct TypescriptPgBackend {
     manifest: BackendManifest,
     row_type: TsRowType,
@@ -253,6 +337,11 @@ pub struct TypescriptPgBackend {
     /// three options are rejected outright in this mode (see
     /// `apply_options`) rather than silently downgraded.
     js_mode: bool,
+    /// How `int64` is represented (see [`TsBigint`]).
+    bigint: TsBigint,
+    /// Transaction control a `:batch` helper applies (see
+    /// [`TsBatchTransaction`]).
+    batch_transaction: TsBatchTransaction,
 }
 
 impl TypescriptPgBackend {
@@ -278,6 +367,8 @@ impl TypescriptPgBackend {
             structs_only: false,
             field_case: TsFieldCase::default(),
             js_mode: false,
+            bigint: TsBigint::default(),
+            batch_transaction: TsBatchTransaction::default(),
         })
     }
 
@@ -286,6 +377,42 @@ impl TypescriptPgBackend {
         let mut backend = Self::new(engine)?;
         backend.js_mode = true;
         Ok(backend)
+    }
+
+    fn write_batch_open(&self, out: &mut String) {
+        match self.batch_transaction {
+            TsBatchTransaction::Savepoint => out.push_str("\t\tawait client.query(\"SAVEPOINT scythe_batch\");\n"),
+            TsBatchTransaction::Begin => out.push_str("\t\tawait client.query(\"BEGIN\");\n"),
+            TsBatchTransaction::None => {}
+        }
+    }
+
+    fn write_batch_commit(&self, out: &mut String) {
+        match self.batch_transaction {
+            TsBatchTransaction::Savepoint => {
+                out.push_str("\t\tawait client.query(\"RELEASE SAVEPOINT scythe_batch\");\n")
+            }
+            TsBatchTransaction::Begin => out.push_str("\t\tawait client.query(\"COMMIT\");\n"),
+            TsBatchTransaction::None => {}
+        }
+    }
+
+    fn write_batch_rollback(&self, out: &mut String) {
+        match self.batch_transaction {
+            TsBatchTransaction::Savepoint => {
+                out.push_str("\t\tawait client.query(\"ROLLBACK TO SAVEPOINT scythe_batch\");\n");
+            }
+            TsBatchTransaction::Begin => out.push_str("\t\tawait client.query(\"ROLLBACK\");\n"),
+            TsBatchTransaction::None => {}
+        }
+    }
+
+    fn batch_doc(&self, query_name: &str) -> String {
+        format!(
+            "/** Execute {} for each item in the batch {}. */",
+            query_name,
+            self.batch_transaction.doc_phrase()
+        )
     }
 }
 
@@ -340,6 +467,48 @@ impl CodegenBackend for TypescriptPgBackend {
         header
     }
 
+    fn file_header_for_results(&self, generated: &[crate::GeneratedCode]) -> String {
+        let mut header = self.file_header();
+        if self.bigint != TsBigint::Bigint {
+            return header;
+        }
+        // No runtime exists in structs-only output, so there is nothing to
+        // install a parser into (and no driver import to build it from).
+        if self.structs_only {
+            return header;
+        }
+        let uses_bigint = generated.iter().any(|code| {
+            [
+                code.row_struct.as_deref(),
+                code.model_struct.as_deref(),
+                code.query_fn.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(code.nested_struct_defs.iter().map(|def| def.code.as_str()))
+            .any(|body| body.contains("bigint"))
+        });
+        if !uses_bigint {
+            return header;
+        }
+        header.push_str("import { types } from \"pg\";\n");
+        header
+            .push_str("types.setTypeParser(20, (value: string | null) => (value === null ? null : BigInt(value)));\n");
+        // ~keep node-postgres parses int8[] (`{1,2}`) through the same
+        // string-on-the-wire path as int8, including a literal `NULL` for a
+        // null element. The declared container type cannot express that null,
+        // but converting the values is still far better than handing back
+        // strings under a `bigint[]` type.
+        header.push_str(
+            "types.setTypeParser(1016, (value: string | null) => {\n\
+\tif (value === null) return null;\n\
+\tconst inner = value.slice(1, -1);\n\
+\treturn inner === \"\" ? [] : inner.split(\",\").map((item) => (item === \"NULL\" ? null : BigInt(item)));\n\
+});\n",
+        );
+        header
+    }
+
     fn generate_struct_decl(
         &self,
         struct_name: &str,
@@ -378,7 +547,7 @@ impl CodegenBackend for TypescriptPgBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
             &analyzed.sql,
             &analyzed.optional_params,
             &analyzed.params,
@@ -393,6 +562,18 @@ impl CodegenBackend for TypescriptPgBackend {
             else {
                 return member;
             };
+            // ~keep node-postgres's `prepareValue` treats `Array.isArray` as
+            // a PostgreSQL array literal, so a JS array bound to a jsonb
+            // parameter arrives as `{...}` and PostgreSQL rejects it. Stringify
+            // JSON values explicitly; a string passes through untouched and
+            // the server casts text to jsonb (#301).
+            if matches!(neutral_type, "json" | "json_array") || neutral_type.starts_with("json_typed<") {
+                return if param.nullable {
+                    format!("{member} === null ? null : JSON.stringify({member})")
+                } else {
+                    format!("JSON.stringify({member})")
+                };
+            }
             neutral_type
                 .strip_prefix("composite::")
                 .map_or(member.clone(), |sql_name| {
@@ -410,9 +591,10 @@ impl CodegenBackend for TypescriptPgBackend {
             encode_param(param, member)
         };
 
-        let query_sig_params: Vec<(String, String)> = std::iter::once(("client".to_string(), "PoolClient".to_string()))
-            .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
-            .collect();
+        let query_sig_params: Vec<(String, String)> =
+            std::iter::once(("client".to_string(), TS_CLIENT_TYPE.to_string()))
+                .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
+                .collect();
 
         let write_typed_query =
             |out: &mut String, prefix: &str, type_name: &str, sql: &str, params: &[ResolvedParam]| {
@@ -599,18 +781,14 @@ impl CodegenBackend for TypescriptPgBackend {
                     }
                     let _ = writeln!(out, "}}");
                     let _ = writeln!(out);
-                    let _ = writeln!(
-                        out,
-                        "/** Execute {} for each item in the batch within a transaction. */",
-                        analyzed.name
-                    );
+                    let _ = writeln!(out, "{}", self.batch_doc(&analyzed.name));
                     let batch_sig_params = vec![
-                        ("client".to_string(), "PoolClient".to_string()),
+                        ("client".to_string(), TS_CLIENT_TYPE.to_string()),
                         ("items".to_string(), format!("{}[]", params_type_name)),
                     ];
                     write_fn_sig(&mut out, &batch_fn_name, &batch_sig_params, "Promise<void>");
                     let _ = writeln!(out, "\ttry {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"BEGIN\");");
+                    self.write_batch_open(&mut out);
                     let _ = writeln!(out, "\t\tfor (const item of items) {{");
                     let _ = writeln!(out, "\t\t\tawait client.query(");
                     let _ = writeln!(out, "\t\t\t\t`{}`,", sql);
@@ -618,54 +796,46 @@ impl CodegenBackend for TypescriptPgBackend {
                     let _ = writeln!(out, "\t\t\t\t[{}],", args.join(", "));
                     let _ = writeln!(out, "\t\t\t);");
                     let _ = writeln!(out, "\t\t}}");
-                    let _ = writeln!(out, "\t\tawait client.query(\"COMMIT\");");
+                    self.write_batch_commit(&mut out);
                     let _ = writeln!(out, "\t}} catch (error) {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"ROLLBACK\");");
+                    self.write_batch_rollback(&mut out);
                     let _ = writeln!(out, "\t\tthrow error;");
                     let _ = writeln!(out, "\t}}");
                     let _ = write!(out, "}}");
                 } else if params.len() == 1 {
-                    let _ = writeln!(
-                        out,
-                        "/** Execute {} for each item in the batch within a transaction. */",
-                        analyzed.name
-                    );
+                    let _ = writeln!(out, "{}", self.batch_doc(&analyzed.name));
                     let batch_sig_params = vec![
-                        ("client".to_string(), "PoolClient".to_string()),
+                        ("client".to_string(), TS_CLIENT_TYPE.to_string()),
                         ("items".to_string(), format!("{}[]", params[0].full_type)),
                     ];
                     write_fn_sig(&mut out, &batch_fn_name, &batch_sig_params, "Promise<void>");
                     let _ = writeln!(out, "\ttry {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"BEGIN\");");
+                    self.write_batch_open(&mut out);
                     let _ = writeln!(out, "\t\tfor (const item of items) {{");
                     let item = encode_param(&params[0], "item".to_string());
                     let _ = writeln!(out, "\t\t\tawait client.query(`{}`, [{}]);", sql, item);
                     let _ = writeln!(out, "\t\t}}");
-                    let _ = writeln!(out, "\t\tawait client.query(\"COMMIT\");");
+                    self.write_batch_commit(&mut out);
                     let _ = writeln!(out, "\t}} catch (error) {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"ROLLBACK\");");
+                    self.write_batch_rollback(&mut out);
                     let _ = writeln!(out, "\t\tthrow error;");
                     let _ = writeln!(out, "\t}}");
                     let _ = write!(out, "}}");
                 } else {
-                    let _ = writeln!(
-                        out,
-                        "/** Execute {} for each item in the batch within a transaction. */",
-                        analyzed.name
-                    );
+                    let _ = writeln!(out, "{}", self.batch_doc(&analyzed.name));
                     let batch_sig_params = vec![
-                        ("client".to_string(), "PoolClient".to_string()),
+                        ("client".to_string(), TS_CLIENT_TYPE.to_string()),
                         ("count".to_string(), "number".to_string()),
                     ];
                     write_fn_sig(&mut out, &batch_fn_name, &batch_sig_params, "Promise<void>");
                     let _ = writeln!(out, "\ttry {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"BEGIN\");");
+                    self.write_batch_open(&mut out);
                     let _ = writeln!(out, "\t\tfor (let i = 0; i < count; i++) {{");
                     let _ = writeln!(out, "\t\t\tawait client.query(`{}`);", sql);
                     let _ = writeln!(out, "\t\t}}");
-                    let _ = writeln!(out, "\t\tawait client.query(\"COMMIT\");");
+                    self.write_batch_commit(&mut out);
                     let _ = writeln!(out, "\t}} catch (error) {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"ROLLBACK\");");
+                    self.write_batch_rollback(&mut out);
                     let _ = writeln!(out, "\t\tthrow error;");
                     let _ = writeln!(out, "\t}}");
                     let _ = write!(out, "}}");
@@ -741,7 +911,7 @@ impl CodegenBackend for TypescriptPgBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
             &analyzed.sql,
             &analyzed.optional_params,
             &analyzed.params,
@@ -754,9 +924,9 @@ impl CodegenBackend for TypescriptPgBackend {
             .collect::<Vec<_>>()
             .join(", ");
         let inline_params = if params.is_empty() {
-            "client: PoolClient".to_string()
+            format!("client: {TS_CLIENT_TYPE}")
         } else {
-            format!("client: PoolClient, {}", param_list)
+            format!("client: {TS_CLIENT_TYPE}, {param_list}")
         };
         let ret = format!("Promise<{parent_struct_name}[]>");
 
@@ -767,7 +937,7 @@ impl CodegenBackend for TypescriptPgBackend {
         } else {
             let _ = writeln!(out, "/** Fetch grouped {} rows. */", analyzed.name);
             let _ = writeln!(out, "export async function {func_name}(");
-            let _ = writeln!(out, "\tclient: PoolClient,");
+            let _ = writeln!(out, "\tclient: {TS_CLIENT_TYPE},");
             for p in params {
                 let _ = writeln!(out, "\t{}: {},", p.field_name, p.full_type);
             }
@@ -920,7 +1090,14 @@ impl CodegenBackend for TypescriptPgBackend {
 
     fn apply_options(&mut self, options: &std::collections::HashMap<String, String>) -> Result<(), ScytheError> {
         reject_unknown_options(
-            &["row_type", "outer_join_unions", "structs_only", "field_case"],
+            &[
+                "row_type",
+                "outer_join_unions",
+                "structs_only",
+                "field_case",
+                "bigint",
+                "batch_transaction",
+            ],
             options,
         )?;
 
@@ -936,6 +1113,16 @@ impl CodegenBackend for TypescriptPgBackend {
         if let Some(value) = options.get("field_case") {
             self.field_case = TsFieldCase::from_option(value)?;
             self.manifest.naming.field_case = value.clone();
+        }
+        if let Some(value) = options.get("bigint") {
+            self.bigint = TsBigint::from_option(value)?;
+            self.manifest
+                .types
+                .scalars
+                .insert("int64".to_string(), self.bigint.manifest_type().to_string());
+        }
+        if let Some(value) = options.get("batch_transaction") {
+            self.batch_transaction = TsBatchTransaction::from_option(value)?;
         }
 
         // Plain `.js` has no `type`/`interface` alias syntax and no `as T`
@@ -995,12 +1182,12 @@ impl TypescriptPgBackend {
             return Ok(String::new());
         }
 
-        const CLIENT_TYPE: &str = "import(\"pg\").PoolClient";
+        const CLIENT_TYPE: &str = JS_CLIENT_TYPE;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
             &analyzed.sql,
             &analyzed.optional_params,
             &analyzed.params,
@@ -1097,8 +1284,9 @@ impl TypescriptPgBackend {
                     ];
                     out.push_str(&generate_jsdoc_fn_header(
                         &format!(
-                            "Execute {} for each item in the batch within a transaction.",
-                            analyzed.name
+                            "Execute {} for each item in the batch {}.",
+                            analyzed.name,
+                            self.batch_transaction.doc_phrase()
                         ),
                         &batch_sig_params,
                         "Promise<void>",
@@ -1106,7 +1294,7 @@ impl TypescriptPgBackend {
                     let _ = writeln!(out);
                     let _ = writeln!(out, "{}", js_fn_signature_line(true, &batch_fn_name, &batch_sig_params));
                     let _ = writeln!(out, "\ttry {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"BEGIN\");");
+                    self.write_batch_open(&mut out);
                     let _ = writeln!(out, "\t\tfor (const item of items) {{");
                     let _ = writeln!(out, "\t\t\tawait client.query(");
                     let _ = writeln!(out, "\t\t\t\t`{}`,", sql);
@@ -1114,9 +1302,9 @@ impl TypescriptPgBackend {
                     let _ = writeln!(out, "\t\t\t\t[{}],", args.join(", "));
                     let _ = writeln!(out, "\t\t\t);");
                     let _ = writeln!(out, "\t\t}}");
-                    let _ = writeln!(out, "\t\tawait client.query(\"COMMIT\");");
+                    self.write_batch_commit(&mut out);
                     let _ = writeln!(out, "\t}} catch (error) {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"ROLLBACK\");");
+                    self.write_batch_rollback(&mut out);
                     let _ = writeln!(out, "\t\tthrow error;");
                     let _ = writeln!(out, "\t}}");
                     let _ = write!(out, "}}");
@@ -1127,8 +1315,9 @@ impl TypescriptPgBackend {
                     ];
                     out.push_str(&generate_jsdoc_fn_header(
                         &format!(
-                            "Execute {} for each item in the batch within a transaction.",
-                            analyzed.name
+                            "Execute {} for each item in the batch {}.",
+                            analyzed.name,
+                            self.batch_transaction.doc_phrase()
                         ),
                         &batch_sig_params,
                         "Promise<void>",
@@ -1136,13 +1325,13 @@ impl TypescriptPgBackend {
                     let _ = writeln!(out);
                     let _ = writeln!(out, "{}", js_fn_signature_line(true, &batch_fn_name, &batch_sig_params));
                     let _ = writeln!(out, "\ttry {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"BEGIN\");");
+                    self.write_batch_open(&mut out);
                     let _ = writeln!(out, "\t\tfor (const item of items) {{");
                     let _ = writeln!(out, "\t\t\tawait client.query(`{}`, [item]);", sql);
                     let _ = writeln!(out, "\t\t}}");
-                    let _ = writeln!(out, "\t\tawait client.query(\"COMMIT\");");
+                    self.write_batch_commit(&mut out);
                     let _ = writeln!(out, "\t}} catch (error) {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"ROLLBACK\");");
+                    self.write_batch_rollback(&mut out);
                     let _ = writeln!(out, "\t\tthrow error;");
                     let _ = writeln!(out, "\t}}");
                     let _ = write!(out, "}}");
@@ -1153,8 +1342,9 @@ impl TypescriptPgBackend {
                     ];
                     out.push_str(&generate_jsdoc_fn_header(
                         &format!(
-                            "Execute {} for each item in the batch within a transaction.",
-                            analyzed.name
+                            "Execute {} for each item in the batch {}.",
+                            analyzed.name,
+                            self.batch_transaction.doc_phrase()
                         ),
                         &batch_sig_params,
                         "Promise<void>",
@@ -1162,13 +1352,13 @@ impl TypescriptPgBackend {
                     let _ = writeln!(out);
                     let _ = writeln!(out, "{}", js_fn_signature_line(true, &batch_fn_name, &batch_sig_params));
                     let _ = writeln!(out, "\ttry {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"BEGIN\");");
+                    self.write_batch_open(&mut out);
                     let _ = writeln!(out, "\t\tfor (let i = 0; i < count; i++) {{");
                     let _ = writeln!(out, "\t\t\tawait client.query(`{}`);", sql);
                     let _ = writeln!(out, "\t\t}}");
-                    let _ = writeln!(out, "\t\tawait client.query(\"COMMIT\");");
+                    self.write_batch_commit(&mut out);
                     let _ = writeln!(out, "\t}} catch (error) {{");
-                    let _ = writeln!(out, "\t\tawait client.query(\"ROLLBACK\");");
+                    self.write_batch_rollback(&mut out);
                     let _ = writeln!(out, "\t\tthrow error;");
                     let _ = writeln!(out, "\t}}");
                     let _ = write!(out, "}}");
@@ -1217,10 +1407,10 @@ impl TypescriptPgBackend {
             return Ok(String::new());
         }
 
-        const CLIENT_TYPE: &str = "import(\"pg\").PoolClient";
+        const CLIENT_TYPE: &str = JS_CLIENT_TYPE;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
             &analyzed.sql,
             &analyzed.optional_params,
             &analyzed.params,
@@ -1937,12 +2127,10 @@ mod tests {
         );
     }
 
-    /// Regression test guarding against a naive fix that splits
-    /// `params_inline` on top-level `", "` to recover individual parameters.
-    /// A `json` param's TS type is `Record<string, unknown>`, which itself
-    /// contains `", "` -- splitting on it would corrupt a single parameter
-    /// into `payload: Record<string` and `unknown>[]`. The structured
-    /// `(name, type)` pairs must survive a wrapped signature intact.
+    /// Guards the batch signature wrapper: the json param's resolved TS type
+    /// must survive intact on the `items` line rather than being rebuilt from
+    /// the flattened signature string. (The comma-splitting hazard itself is
+    /// still covered for the backends whose json mapping contains a comma.)
     #[test]
     fn test_batch_signature_wrap_preserves_json_param_type_intact() {
         let backend = TypescriptPgBackend::new("postgresql").unwrap();
@@ -1962,13 +2150,12 @@ mod tests {
         let query_fn = result.query_fn.as_deref().unwrap();
 
         assert!(
-            query_fn.contains("\titems: Record<string, unknown>[],"),
-            "the json param's type must survive intact on the items line, not be split \
-             on its internal ', '; got:\n{query_fn}"
+            query_fn.contains("\titems: unknown[],"),
+            "the json param's type must survive intact on the items line; got:\n{query_fn}"
         );
         assert!(
-            !query_fn.contains("Record<string,\n"),
-            "the json type must not be split at its internal comma; got:\n{query_fn}"
+            query_fn.contains("JSON.stringify(item)"),
+            "a json param must be stringified before binding (#301); got:\n{query_fn}"
         );
     }
 
@@ -2093,7 +2280,7 @@ mod tests {
         let query_fn = result.query_fn.as_deref().unwrap();
 
         assert!(
-            query_fn.contains("@param {import(\"pg\").PoolClient} client"),
+            query_fn.contains("@param {Pick<import(\"pg\").PoolClient, \"query\">} client"),
             "got:\n{query_fn}"
         );
         assert!(query_fn.contains("@param {number} id"), "got:\n{query_fn}");
@@ -2310,6 +2497,200 @@ mod tests {
         assert!(!query_fn.contains("export interface"), "got:\n{query_fn}");
         assert!(
             query_fn.contains("export async function createUserAccountRecordBatch(client, items) {"),
+            "got:\n{query_fn}"
+        );
+    }
+
+    fn probe_query(column_neutral: &str) -> AnalyzedQuery {
+        AnalyzedQuery::build(|q| {
+            q.name = "Probe".to_string();
+            q.command = QueryCommand::One;
+            q.sql = "SELECT value FROM t".to_string();
+            q.columns = vec![AnalyzedColumn {
+                name: "value".to_string(),
+                neutral_type: column_neutral.to_string(),
+                nullable: false,
+                ..Default::default()
+            }];
+            q.params = vec![];
+            q.deprecated = None;
+            q.source_table = None;
+            q.composites = vec![];
+            q.enums = vec![];
+            q.optional_params = vec![];
+            q.group_by = None;
+            q.custom = vec![];
+        })
+    }
+
+    fn backend_with(options: &[(&str, &str)]) -> TypescriptPgBackend {
+        let mut backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let options: std::collections::HashMap<String, String> = options
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        backend.apply_options(&options).unwrap();
+        backend
+    }
+
+    /// #293: node-postgres returns int8 as a string by default.
+    #[test]
+    fn test_int64_maps_to_string_by_default() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let result = crate::generate_with_backend(&probe_query("int64"), &backend).unwrap();
+        let row = result.row_struct.as_deref().unwrap();
+        assert!(row.contains("value: string;"), "got:\n{row}");
+
+        let result = crate::generate_with_backend(&probe_query("array<int64>"), &backend).unwrap();
+        let row = result.row_struct.as_deref().unwrap();
+        assert!(row.contains("value: Array<string>;"), "got:\n{row}");
+    }
+
+    #[test]
+    fn test_bigint_option_number_restores_number_mapping() {
+        let backend = backend_with(&[("bigint", "number")]);
+        let result = crate::generate_with_backend(&probe_query("int64"), &backend).unwrap();
+        let row = result.row_struct.as_deref().unwrap();
+        assert!(row.contains("value: number;"), "got:\n{row}");
+    }
+
+    #[test]
+    fn test_bigint_option_bigint_emits_a_type_parser() {
+        let backend = backend_with(&[("bigint", "bigint")]);
+        let result = crate::generate_with_backend(&probe_query("int64"), &backend).unwrap();
+        assert!(
+            result.row_struct.as_deref().unwrap().contains("value: bigint;"),
+            "got:\n{:?}",
+            result.row_struct
+        );
+        let header = backend.file_header_for_results(&[result]);
+        assert!(
+            header.contains("import { types } from \"pg\";"),
+            "must import the runtime `types` export; got:\n{header}"
+        );
+        assert!(header.contains("setTypeParser(20"), "got:\n{header}");
+        assert!(header.contains("setTypeParser(1016"), "got:\n{header}");
+    }
+
+    #[test]
+    fn test_bigint_option_rejects_unknown_value() {
+        let mut backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let error = backend
+            .apply_options(&std::collections::HashMap::from([(
+                "bigint".to_string(),
+                "int".to_string(),
+            )]))
+            .expect_err("an invalid bigint value must be rejected");
+        assert_eq!(error.code, scythe_core::errors::ErrorCode::InvalidConfig);
+    }
+
+    /// #294: node-postgres parses `date` (OID 1082) into a JS `Date`.
+    #[test]
+    fn test_date_maps_to_date() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let result = crate::generate_with_backend(&probe_query("date"), &backend).unwrap();
+        let row = result.row_struct.as_deref().unwrap();
+        assert!(row.contains("value: Date;"), "got:\n{row}");
+    }
+
+    /// #301: jsonb can be an object, array, or scalar.
+    #[test]
+    fn test_json_maps_to_unknown() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let result = crate::generate_with_backend(&probe_query("json"), &backend).unwrap();
+        let row = result.row_struct.as_deref().unwrap();
+        assert!(row.contains("value: unknown;"), "got:\n{row}");
+    }
+
+    /// #301: a JS array bound to a jsonb parameter must be JSON-encoded, not
+    /// sent as a PostgreSQL array literal.
+    #[test]
+    fn test_json_param_is_stringified() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let query = AnalyzedQuery::build(|q| {
+            q.name = "SetDoc".to_string();
+            q.command = QueryCommand::Exec;
+            q.sql = "UPDATE items SET doc = $1".to_string();
+            q.columns = vec![];
+            q.params = vec![AnalyzedParam {
+                name: "doc".to_string(),
+                neutral_type: "json".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+            }];
+            q.deprecated = None;
+            q.source_table = None;
+            q.composites = vec![];
+            q.enums = vec![];
+            q.optional_params = vec![];
+            q.group_by = None;
+            q.custom = vec![];
+        });
+        let result = crate::generate_with_backend(&query, &backend).unwrap();
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(query_fn.contains("JSON.stringify(doc)"), "got:\n{query_fn}");
+    }
+
+    fn batch_query() -> AnalyzedQuery {
+        make_batch_query(
+            "InsertItem",
+            "INSERT INTO items (id) VALUES ($1)",
+            vec![AnalyzedParam {
+                name: "id".to_string(),
+                neutral_type: "string".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+            }],
+        )
+    }
+
+    /// #297: the default never commits a caller's open transaction.
+    #[test]
+    fn test_batch_default_uses_a_savepoint() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let result = crate::generate_with_backend(&batch_query(), &backend).unwrap();
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(query_fn.contains("SAVEPOINT scythe_batch"), "got:\n{query_fn}");
+        assert!(query_fn.contains("RELEASE SAVEPOINT scythe_batch"), "got:\n{query_fn}");
+        assert!(
+            query_fn.contains("ROLLBACK TO SAVEPOINT scythe_batch"),
+            "got:\n{query_fn}"
+        );
+        assert!(!query_fn.contains("\"BEGIN\""), "got:\n{query_fn}");
+        assert!(!query_fn.contains("\"COMMIT\""), "got:\n{query_fn}");
+    }
+
+    #[test]
+    fn test_batch_transaction_begin_preserves_standalone_behaviour() {
+        let backend = backend_with(&[("batch_transaction", "begin")]);
+        let result = crate::generate_with_backend(&batch_query(), &backend).unwrap();
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(query_fn.contains("\"BEGIN\""), "got:\n{query_fn}");
+        assert!(query_fn.contains("\"COMMIT\""), "got:\n{query_fn}");
+        assert!(!query_fn.contains("SAVEPOINT"), "got:\n{query_fn}");
+    }
+
+    #[test]
+    fn test_batch_transaction_none_emits_no_transaction_control() {
+        let backend = backend_with(&[("batch_transaction", "none")]);
+        let result = crate::generate_with_backend(&batch_query(), &backend).unwrap();
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(!query_fn.contains("SAVEPOINT"), "got:\n{query_fn}");
+        assert!(!query_fn.contains("\"BEGIN\""), "got:\n{query_fn}");
+        assert!(!query_fn.contains("\"COMMIT\""), "got:\n{query_fn}");
+        assert!(!query_fn.contains("\"ROLLBACK\""), "got:\n{query_fn}");
+    }
+
+    /// #303: accept a `Pool` as well as a `PoolClient`.
+    #[test]
+    fn test_query_handle_accepts_any_queryable() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let result = crate::generate_with_backend(&make_one_query("SELECT 1"), &backend).unwrap();
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(
+            query_fn.contains("client: Pick<PoolClient, \"query\">"),
             "got:\n{query_fn}"
         );
     }

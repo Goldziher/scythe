@@ -189,7 +189,10 @@ fn zod_int64_follows_each_backends_own_int64_mapping() {
         "-- @name GetCounter\n-- @returns :one\nSELECT id, total FROM counters WHERE id = $1;",
         true,
     );
-    assert!(pg.contains("total: z.number()"), "pg maps int64 to number; got:\n{pg}");
+    assert!(
+        pg.contains("total: z.string()"),
+        "pg maps int64 to string (node-postgres returns int8 as a string); got:\n{pg}"
+    );
 }
 
 const ENUM_SCHEMA: &str = "CREATE TYPE user_status AS ENUM ('active', 'in-active', 'on\"hold');\n\

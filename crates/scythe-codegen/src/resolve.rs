@@ -19,6 +19,20 @@ use crate::overrides::{TypeOverride, find_override};
 /// table name. A query-level name only ever exists for a single-table `SELECT *`
 /// (`detect_select_star_source`), so building `column_match` from it made a `column =
 /// "table.col"` override a no-op for every other projection (#189).
+/// Whether `name` is already a valid identifier in every target language
+/// (ASCII letter/underscore start, then ASCII alphanumerics/underscores).
+///
+/// Used to decide whether a quoted column can keep its literal name verbatim
+/// or still needs the backend's mangling rule (#296).
+fn is_plain_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
 pub fn resolve_columns(
     columns: &[AnalyzedColumn],
     manifest: &BackendManifest,
@@ -42,9 +56,21 @@ pub fn resolve_columns(
                         format!("type resolution failed for column '{}': {}", col.name, e),
                     )
                 })?;
+            // A quoted identifier keeps its literal casing at runtime, so a
+            // field-case transform would desynchronize the declared field from
+            // the driver's key -- but only for a target that reads the row as
+            // an object keyed by the column label (TypeScript, which does not
+            // sanitize). A sanitizing target mangles the name and emits a
+            // rename (e.g. sqlx's `#[sqlx(rename = ...)]`) instead, so it must
+            // stay on `field_name` (#296).
+            let field_name = if col.quoted && !manifest.naming.sanitize_field_names && is_plain_identifier(&col.name) {
+                col.name.clone()
+            } else {
+                field_name(&col.name, &manifest.naming).into_owned()
+            };
             Ok(ResolvedColumn {
                 name: col.name.clone(),
-                field_name: field_name(&col.name, &manifest.naming).into_owned(),
+                field_name,
                 lang_type,
                 full_type,
                 neutral_type: effective_neutral_type.to_string(),

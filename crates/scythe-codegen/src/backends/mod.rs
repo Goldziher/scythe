@@ -538,9 +538,101 @@ pub(crate) fn rewrite_optional_params(sql: &str, optional_params: &[String], par
     result
 }
 
+/// The PostgreSQL cast suffix for an optional parameter's neutral type.
+///
+/// `@optional` rewrites `col = $1` to `($1 IS NULL OR col = $1)`. The `IS
+/// NULL` arm gives the placeholder no type context, so PostgreSQL rejects the
+/// query with `could not determine data type of parameter $1`. Typing the
+/// first occurrence (`$1::text`) types the parameter for the whole statement.
+/// Returns `None` for a neutral type with no safe spelling, in which case the
+/// untyped rewrite is left as-is (#298).
+fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
+    use scythe_core::analyzer::neutral_to_sql_label;
+
+    if let Some(enum_name) = neutral_type.strip_prefix("enum::") {
+        return Some(enum_name.to_string());
+    }
+    if let Some(composite_name) = neutral_type.strip_prefix("composite::") {
+        // Composite parameters are bound as their text form (`encode{Name}`).
+        return Some(format!("text::{composite_name}"));
+    }
+    if neutral_type.starts_with("json_typed<") {
+        return Some("jsonb".to_string());
+    }
+    if let Some(inner) = neutral_type
+        .strip_prefix("array<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        let element = match inner {
+            "json" | "json_array" => "jsonb".to_string(),
+            other => neutral_to_sql_label(other).to_string(),
+        };
+        return Some(format!("{element}[]"));
+    }
+    match neutral_type {
+        "json" => Some("jsonb".to_string()),
+        "json_array" => Some("jsonb[]".to_string()),
+        "bool" | "int16" | "int32" | "int64" | "float32" | "float64" | "string" | "bytes" | "uuid" | "decimal"
+        | "date" | "time" | "time_tz" | "datetime" | "datetime_tz" | "interval" | "inet" => {
+            Some(neutral_to_sql_label(neutral_type).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// PostgreSQL variant of [`rewrite_optional_params`] that types the placeholder
+/// it introduces: `($1::text IS NULL OR col = $1)` (#298).
+pub(crate) fn rewrite_optional_params_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
+    if optional_params.is_empty() {
+        return sql.to_string();
+    }
+
+    let mut result = sql.to_string();
+
+    for opt_name in optional_params {
+        let Some(param) = params.iter().find(|p| p.name == *opt_name) else {
+            continue;
+        };
+        let placeholder = format!("${}", param.position);
+        let cast = pg_cast_suffix(&param.neutral_type);
+
+        for op in &[
+            ">=",
+            "<=",
+            "<>",
+            "!=",
+            ">",
+            "<",
+            "=",
+            "NOT ILIKE",
+            "not ilike",
+            "NOT LIKE",
+            "not like",
+            "ILIKE",
+            "ilike",
+            "LIKE",
+            "like",
+        ] {
+            result = rewrite_comparison_typed(&result, &placeholder, op, cast.as_deref());
+        }
+    }
+
+    result
+}
+
 /// Rewrite a single `column <op> $N` pattern to `($N IS NULL OR column <op> $N)`.
 /// Handles both `column <op> $N` and `$N <op> column` orderings.
 fn rewrite_comparison(sql: &str, placeholder: &str, op: &str) -> String {
+    rewrite_comparison_typed(sql, placeholder, op, None)
+}
+
+/// [`rewrite_comparison`] with an optional cast on the `IS NULL` occurrence of
+/// the placeholder.
+fn rewrite_comparison_typed(sql: &str, placeholder: &str, op: &str, cast: Option<&str>) -> String {
+    let typed_placeholder = match cast {
+        Some(cast) => format!("{placeholder}::{cast}"),
+        None => placeholder.to_string(),
+    };
     let mut result = String::with_capacity(sql.len() + 32);
     let chars: Vec<char> = sql.chars().collect();
     let len = chars.len();
@@ -548,13 +640,13 @@ fn rewrite_comparison(sql: &str, placeholder: &str, op: &str) -> String {
 
     while i < len {
         if let Some((_start, col, end)) = try_match_col_op_ph(&chars, i, op, placeholder) {
-            result.push_str(&format!("({placeholder} IS NULL OR {col} {op} {placeholder})"));
+            result.push_str(&format!("({typed_placeholder} IS NULL OR {col} {op} {placeholder})"));
             i = end;
             continue;
         }
 
         if let Some((end, col)) = try_match_ph_op_col(&chars, i, op, placeholder) {
-            result.push_str(&format!("({placeholder} IS NULL OR {col} {op} {placeholder})"));
+            result.push_str(&format!("({typed_placeholder} IS NULL OR {col} {op} {placeholder})"));
             i = end;
             continue;
         }
@@ -712,6 +804,13 @@ fn try_match_ph_op_col(chars: &[char], i: usize, op: &str, placeholder: &str) ->
 pub(crate) fn clean_sql_with_optional(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
     let cleaned = clean_sql(sql);
     rewrite_optional_params(&cleaned, optional_params, params)
+}
+
+/// PostgreSQL [`clean_sql_with_optional`]: types the placeholder it
+/// introduces so `IS NULL` does not leave it untyped (#298).
+pub(crate) fn clean_sql_with_optional_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
+    let cleaned = clean_sql(sql);
+    rewrite_optional_params_pg(&cleaned, optional_params, params)
 }
 
 /// Clean SQL (oneline) and apply optional parameter rewriting.
@@ -1356,6 +1455,63 @@ mod tests {
         let params = vec![param("status", 1)];
         let result = rewrite_optional_params(sql, &["status".to_string()], &params);
         assert_eq!(result, "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)");
+    }
+
+    /// #298: PostgreSQL cannot infer a parameter's type from `IS NULL`, so the
+    /// rewrite types its first occurrence.
+    #[test]
+    fn test_rewrite_pg_simple_equality_casts_the_placeholder() {
+        let sql = "SELECT * FROM users WHERE status = $1";
+        let params = vec![param("status", 1)];
+        let result = rewrite_optional_params_pg(sql, &["status".to_string()], &params);
+        assert_eq!(result, "SELECT * FROM users WHERE ($1::text IS NULL OR status = $1)");
+    }
+
+    #[test]
+    fn test_rewrite_pg_casts_enum_array_and_json_but_not_unknown() {
+        let mut enum_param = param("status", 1);
+        enum_param.neutral_type = "enum::user_status".to_string();
+        assert_eq!(
+            rewrite_optional_params_pg(
+                "SELECT * FROM users WHERE status = $1",
+                &["status".to_string()],
+                &[enum_param]
+            ),
+            "SELECT * FROM users WHERE ($1::user_status IS NULL OR status = $1)"
+        );
+
+        let mut array_param = param("ids", 1);
+        array_param.neutral_type = "array<int32>".to_string();
+        assert_eq!(
+            rewrite_optional_params_pg(
+                "SELECT * FROM users WHERE id = $1",
+                &["ids".to_string()],
+                &[array_param]
+            ),
+            "SELECT * FROM users WHERE ($1::integer[] IS NULL OR id = $1)"
+        );
+
+        let mut json_param = param("doc", 1);
+        json_param.neutral_type = "json".to_string();
+        assert_eq!(
+            rewrite_optional_params_pg(
+                "SELECT * FROM users WHERE doc = $1",
+                &["doc".to_string()],
+                &[json_param]
+            ),
+            "SELECT * FROM users WHERE ($1::jsonb IS NULL OR doc = $1)"
+        );
+
+        let mut unknown_param = param("mystery", 1);
+        unknown_param.neutral_type = "unknown".to_string();
+        assert_eq!(
+            rewrite_optional_params_pg(
+                "SELECT * FROM users WHERE mystery = $1",
+                &["mystery".to_string()],
+                &[unknown_param]
+            ),
+            "SELECT * FROM users WHERE ($1 IS NULL OR mystery = $1)"
+        );
     }
 
     #[test]

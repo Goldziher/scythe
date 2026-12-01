@@ -9,21 +9,25 @@ description = "TypeScript code generation targeting node-postgres (pg)"
 bool = "boolean"
 int16 = "number"
 int32 = "number"
-int64 = "number"
+int64 = "string"
 float32 = "number"
 float64 = "number"
 string = "string"
 bytes = "Buffer"
 uuid = "string"
 decimal = "string"
-date = "string"
+# node-postgres registers OID 1082 with `parseDate`, so a `date` column is a
+# JS `Date` at local midnight, not a `YYYY-MM-DD` string (#294).
+date = "Date"
 time = "string"
 time_tz = "string"
 datetime = "Date"
 datetime_tz = "Date"
 interval = "string"
-json = "Record<string, unknown>"
-json_array = "Record<string, unknown>[]"
+# jsonb can hold an object, an array, or a scalar, so `unknown` is the only
+# honest static type. Use `@json` for a typed object (#301).
+json = "unknown"
+json_array = "unknown[]"
 inet = "string"
 
 [types.containers]
