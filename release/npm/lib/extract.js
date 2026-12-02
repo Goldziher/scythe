@@ -39,16 +39,10 @@ function findBinaryEntry(entryNames, binaryName) {
  */
 async function extractTarGz(buffer, binaryName, destPath, mode) {
   const tar = require("tar");
-  const { Readable } = require("node:stream");
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "scythe-cli-"));
   try {
     const entries = [];
-    await new Promise((resolve, reject) => {
-      Readable.from(buffer)
-        .pipe(tar.x({ cwd: tmpDir, onentry: (entry) => entries.push(entry.path) }))
-        .on("finish", resolve)
-        .on("error", reject);
-    });
+    await tar.x({ input: buffer, cwd: tmpDir, onEntry: (entry) => entries.push(entry.path) });
 
     const entryName = findBinaryEntry(entries, binaryName);
     const extractedPath = path.join(tmpDir, entryName);
