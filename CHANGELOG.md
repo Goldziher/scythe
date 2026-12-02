@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-02
+
+### Fixed
+
+- npm publishes the Windows x64 binary as `scythe-cli-windows-x64`. npm's
+  spam filter rejects the previous `scythe-cli-win32-x64` name, so the
+  umbrella package now installs the Windows binary from the registry instead
+  of falling back to a GitHub download.
+- The npm download fallback extracts archives through tar 8's API after the
+  dependency bump to tar 8.
+
 ## [0.21.0] - 2026-12-01
 
 ### Added

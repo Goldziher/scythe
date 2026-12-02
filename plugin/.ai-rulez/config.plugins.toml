@@ -1,6 +1,6 @@
 [plugin]
 name = "scythe"
-version = "0.21.0"
+version = "0.21.1"
 runtimes = [
   "claude",
   "cursor",
