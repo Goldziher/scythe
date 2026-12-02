@@ -254,14 +254,14 @@ def build_platform_wheel(target: Target, binary: Path, out_dir: Path) -> Path:
     tag = platform_tag(target, binary)
     wheel = run_build(out_dir, {TAG_VARIABLE: tag, DIR_VARIABLE: str(binary.parent)})
     force_executable_bits(wheel)
-    print(f"  ✓ {target.triple:28} → {wheel.name}")
+    print(f"  [ok] {target.triple:28} -> {wheel.name}")
     return wheel
 
 
 def build_fallback_wheel(out_dir: Path) -> Path:
     """The ``py3-none-any`` wheel that downloads the binary on first run."""
     wheel = run_build(out_dir, {})
-    print(f"  ✓ {'fallback (downloader)':28} → {wheel.name}")
+    print(f"  [ok] {'fallback (downloader)':28} -> {wheel.name}")
     return wheel
 
 
