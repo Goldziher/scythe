@@ -1,0 +1,26 @@
+{
+  "name": "scythe",
+  "description": "Generate typed database access code from SQL, configure drivers, lint and format queries. Skills only; install the Scythe CLI separately.",
+  "owner": {
+    "name": "Goldziher"
+  },
+  "plugins": [
+    {
+      "name": "scythe",
+      "description": "Generate typed database access code from SQL, configure drivers, lint and format queries. Skills only; install the Scythe CLI separately.",
+      "version": "0.21.0",
+      "source": "./",
+      "category": "developer-tools",
+      "license": "MIT",
+      "keywords": [
+        "sql",
+        "code-generation",
+        "database",
+        "linting"
+      ],
+      "author": {
+        "name": "Goldziher"
+      }
+    }
+  ]
+}

@@ -1,7 +1,11 @@
 {
   "schema_version": "v1",
-  "source_hash": "blake3:66addde0c9972bb03439a558a216e38604c34df913148aeeffc451193f9af49c",
+  "source_hash": "blake3:da4bdfe25f7d9ac48603a8184d0f670477d4f4361c5232d2ce74f2743c4b421a",
   "outputs": {
+    ".claude-plugin/marketplace.json": {
+      "content_hash": "blake3:2d87789883273ec7752b25b7570aa90771a450ead1bf07134d85890e22cb950d",
+      "mode": "0644"
+    },
     ".claude-plugin/plugin.json": {
       "content_hash": "blake3:7852017bfba8193b4cf5aa6bb0849c41afa7605590ba54951af1563bd816947a",
       "mode": "0644"
@@ -44,6 +48,10 @@
     },
     ".factory-plugin/plugin.json": {
       "content_hash": "blake3:b2f6037a0eba85b45ec326bec0741049bcf33d3866c3b53a362f20fda2405892",
+      "mode": "0644"
+    },
+    ".github/plugin/marketplace.json": {
+      "content_hash": "blake3:36cb4f50b03faf95ee74a5f804fe1933a86dc7a6f38a9a23abcdecca0760598b",
       "mode": "0644"
     },
     ".hermes/package/pyproject.toml": {
