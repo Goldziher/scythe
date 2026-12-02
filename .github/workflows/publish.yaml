@@ -908,7 +908,7 @@ jobs:
               ;;
             Windows)
               triple=x86_64-pc-windows-msvc
-              package=scythe-cli-win32-x64
+              package=scythe-cli-windows-x64
               platform_dir=win32-x64
               ;;
             *)

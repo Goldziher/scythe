@@ -32,7 +32,7 @@ const PLATFORM_PACKAGES = [
   { pkg: "scythe-cli-darwin-x64", platform: "darwin", arch: "x64", libc: null },
   { pkg: "scythe-cli-linux-arm64-gnu", platform: "linux", arch: "arm64", libc: "glibc" },
   { pkg: "scythe-cli-linux-x64-gnu", platform: "linux", arch: "x64", libc: "glibc" },
-  { pkg: "scythe-cli-win32-x64", platform: "win32", arch: "x64", libc: null },
+  { pkg: "scythe-cli-windows-x64", platform: "win32", arch: "x64", libc: null },
 ];
 
 /** Name of the executable inside a platform package's bin/ directory. */

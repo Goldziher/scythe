@@ -1,4 +1,4 @@
-# scythe-cli-win32-x64
+# scythe-cli-windows-x64
 
 The prebuilt `scythe` binary for **Windows x64** (`x86_64-pc-windows-msvc`).
 

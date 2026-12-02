@@ -21,7 +21,7 @@ pnpm exec scythe --version
    | macOS (Intel) | `scythe-cli-darwin-x64` |
    | Linux arm64 (glibc) | `scythe-cli-linux-arm64-gnu` |
    | Linux x64 (glibc) | `scythe-cli-linux-x64-gnu` |
-   | Windows x64 | `scythe-cli-win32-x64` |
+   | Windows x64 | `scythe-cli-windows-x64` |
 
 2. **Download (fallback).** On a host no platform package covers -- musl Linux, Windows arm64 --
    the postinstall script downloads the matching archive from the GitHub release, verifies its

@@ -45,7 +45,7 @@
     "scythe-cli-darwin-x64": "0.0.0",
     "scythe-cli-linux-arm64-gnu": "0.0.0",
     "scythe-cli-linux-x64-gnu": "0.0.0",
-    "scythe-cli-win32-x64": "0.0.0"
+    "scythe-cli-windows-x64": "0.0.0"
   },
   "devDependencies": {},
   "packageManager": "pnpm@12.21.0"

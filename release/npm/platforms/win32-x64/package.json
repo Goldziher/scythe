@@ -1,5 +1,5 @@
 {
-  "name": "scythe-cli-win32-x64",
+  "name": "scythe-cli-windows-x64",
   "version": "0.0.0",
   "description": "The Windows x64 scythe binary for scythe-cli. Not useful on its own.",
   "homepage": "https://goldziher.github.io/scythe",

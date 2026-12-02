@@ -44,7 +44,7 @@ test("the platform package names are the unscoped published names", () => {
       "scythe-cli-darwin-x64",
       "scythe-cli-linux-arm64-gnu",
       "scythe-cli-linux-x64-gnu",
-      "scythe-cli-win32-x64",
+      "scythe-cli-windows-x64",
     ],
   );
 });
@@ -57,7 +57,7 @@ test("selectPlatformPackages picks exactly the matching host", () => {
     "scythe-cli-linux-x64-gnu",
   ]);
   assert.deepEqual(selectPlatformPackages({ platform: "linux", arch: "x64", libc: "musl" }), []);
-  assert.deepEqual(selectPlatformPackages({ platform: "win32", arch: "x64", libc: null }), ["scythe-cli-win32-x64"]);
+  assert.deepEqual(selectPlatformPackages({ platform: "win32", arch: "x64", libc: null }), ["scythe-cli-windows-x64"]);
 });
 
 test("candidatePackages resolves the host without touching the require cache", () => {
