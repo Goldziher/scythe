@@ -18,14 +18,14 @@ const { parseChecksums, expectedChecksum, verifyChecksum } = require("./lib/chec
 const { downloadBuffer, downloadText } = require("./lib/download");
 const { extractTarGz, extractZip } = require("./lib/extract");
 const { resolveTarget, isMuslLinux } = require("./lib/platform");
-const { assertRealVersion } = require("./lib/version");
+const { assertRealVersion, binaryReleaseVersion } = require("./lib/version");
 
 const REPO = "https://github.com/Goldziher/scythe";
 
 const log = (message) => process.stderr.write(message);
 
 async function installBinary() {
-  const version = pkg.version;
+  const version = binaryReleaseVersion(pkg);
   assertRealVersion(version);
 
   const { target, archiveExt, binaryName } = resolveTarget({

@@ -1,6 +1,7 @@
 {
   "name": "scythe-cli",
   "version": "0.0.0",
+  "binaryVersion": "0.0.0",
   "description": "SQL compilation and code generation CLI -- prebuilt binary packages for every supported platform",
   "license": "MIT",
   "homepage": "https://goldziher.github.io/scythe",

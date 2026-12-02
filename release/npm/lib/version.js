@@ -35,4 +35,16 @@ function assertRealVersion(version) {
   }
 }
 
-module.exports = { extractVersion, assertRealVersion, VERSION_RE };
+/**
+ * The release version whose GitHub artifacts this package downloads. It is
+ * normally the package version; a packaging-only umbrella release pins an
+ * older `binaryVersion` so its fallback still resolves a published release.
+ *
+ * @param {{ version: string, binaryVersion?: string }} pkg
+ * @returns {string}
+ */
+function binaryReleaseVersion(pkg) {
+  return pkg.binaryVersion ?? pkg.version;
+}
+
+module.exports = { extractVersion, assertRealVersion, binaryReleaseVersion, VERSION_RE };

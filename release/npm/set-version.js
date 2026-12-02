@@ -60,6 +60,7 @@ function main() {
 
   const umbrella = readJson(UMBRELLA);
   umbrella.version = version;
+  umbrella.binaryVersion = version;
   umbrella.optionalDependencies = umbrella.optionalDependencies || {};
 
   const names = [];
@@ -102,6 +103,9 @@ function main() {
   }
   if (stampedUmbrella.version !== version) {
     errors.push(`the umbrella is ${stampedUmbrella.version}, expected ${version}`);
+  }
+  if (stampedUmbrella.binaryVersion !== version) {
+    errors.push(`the umbrella binary version is ${stampedUmbrella.binaryVersion}, expected ${version}`);
   }
   if (errors.length > 0) {
     fail(errors.join("\n"));

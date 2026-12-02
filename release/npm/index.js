@@ -23,7 +23,9 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { cachedBinaryPath, isUsableCachedBinary } = require("./lib/cache");
-const { version: packageVersion } = require("./package.json");
+const { binaryReleaseVersion } = require("./lib/version");
+const pkg = require("./package.json");
+const binaryVersion = binaryReleaseVersion(pkg);
 
 // One entry per release target. `libc` only matters on Linux: the Linux
 // binaries are glibc-linked and fail to start on musl.
@@ -107,7 +109,7 @@ function downloadedBinaryPath(options = {}) {
     env: options.env ?? process.env,
     platform,
     homedir: options.homedir ?? os.homedir(),
-    version: options.packageVersion ?? packageVersion,
+    version: options.packageVersion ?? binaryVersion,
     binaryName: binaryNameFor(platform),
   });
 }
