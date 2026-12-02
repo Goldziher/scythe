@@ -18,6 +18,7 @@ exclude = [
   "plugin/.codex-plugin/**",
   "plugin/.cursor-plugin/**",
   "plugin/.factory-plugin/**",
+  "plugin/.github/plugin/**",
   "plugin/.hermes/**",
   "plugin/.opencode/**",
   "plugin/.pi/**",

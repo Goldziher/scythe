@@ -14,7 +14,12 @@
       "source": "./",
       "category": "developer-tools",
       "license": "MIT",
-      "keywords": ["sql", "code-generation", "database", "linting"],
+      "keywords": [
+        "sql",
+        "code-generation",
+        "database",
+        "linting"
+      ],
       "author": {
         "name": "Goldziher"
       }
