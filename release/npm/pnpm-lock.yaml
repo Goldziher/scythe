@@ -180,10 +180,26 @@ importers:
         version: 9.1.0
       tar:
         specifier: ^8.0.0
-        version: 8.0.4
+        version: 8.1.2
       yauzl:
         specifier: ^3.4.0
         version: 3.4.0
+    optionalDependencies:
+      scythe-cli-darwin-arm64:
+        specifier: 0.21.1
+        version: 0.21.1
+      scythe-cli-darwin-x64:
+        specifier: 0.21.1
+        version: 0.21.1
+      scythe-cli-linux-arm64-gnu:
+        specifier: 0.21.1
+        version: 0.21.1
+      scythe-cli-linux-x64-gnu:
+        specifier: 0.21.1
+        version: 0.21.1
+      scythe-cli-windows-x64:
+        specifier: 0.21.1
+        version: 0.21.1
 
 packages:
 
@@ -219,8 +235,35 @@ packages:
       kerberos:
         optional: true
 
-  tar@8.0.4:
-    resolution: {integrity: sha512-efl2GHJOnqAV5jVrxbM8T3KrLyCAdcwtqF7tJOEJAe1S8rUJSkGrPu6nSZLJP6/KE7U2hDpMcktnKLx3iPwcZQ==}
+  scythe-cli-darwin-arm64@0.21.1:
+    resolution: {integrity: sha512-DGsLZxoydX83ocJjMZREz8mvq8/r9xJkut75RYJbrMe8D1sc9DOa20csquznRjrUQznTIjVdd8LNkMPG/9xb1w==}
+    cpu: [arm64]
+    os: [darwin]
+
+  scythe-cli-darwin-x64@0.21.1:
+    resolution: {integrity: sha512-ekplEdWrMwqiqQ73LnU4216Iqcg4idE41LixLHOrBIyEeHA0+lhikywDx7dCLrVDlXROfsvDHFJGlcys3s5wNg==}
+    cpu: [x64]
+    os: [darwin]
+
+  scythe-cli-linux-arm64-gnu@0.21.1:
+    resolution: {integrity: sha512-RyShNI3+vHVr5iFBbG9kngtk+YG8aYaYhuI9m3K2nyhRKbEXTwtIjtRzZ4W9AxIlcA85g+pGesH7yVG9AEai6A==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  scythe-cli-linux-x64-gnu@0.21.1:
+    resolution: {integrity: sha512-uL8lQu6mWwpJmAKn/2cWT+OFXqmts9rxNotnHVsdcWpVyTxCSy+15x8enxQRYgAyq8iS0PgsU1Jftj1iLrrM8g==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  scythe-cli-windows-x64@0.21.1:
+    resolution: {integrity: sha512-66kYgjI+1+Ow0+TMr/pavT5PengXqg8tSujp7jwkoBgWIrxAyNwN+nCEhgBIFMUQ8yHPjW5jTdgkubJXUFIJlQ==}
+    cpu: [x64]
+    os: [win32]
+
+  tar@8.1.2:
+    resolution: {integrity: sha512-yzdgDKPqRFlEYBtTJVP91hT2zyTwadRzAALlGccmGhNYucV2iJyShQLTdSAh/YY9efLmjNjkktsvAwhVg6Sifw==}
     engines: {node: '>=22'}
 
   yauzl@3.4.0:
@@ -250,7 +293,22 @@ snapshots:
 
   proxy-agent-negotiate@1.1.0: {}
 
-  tar@8.0.4: {}
+  scythe-cli-darwin-arm64@0.21.1:
+    optional: true
+
+  scythe-cli-darwin-x64@0.21.1:
+    optional: true
+
+  scythe-cli-linux-arm64-gnu@0.21.1:
+    optional: true
+
+  scythe-cli-linux-x64-gnu@0.21.1:
+    optional: true
+
+  scythe-cli-windows-x64@0.21.1:
+    optional: true
+
+  tar@8.1.2: {}
 
   yauzl@3.4.0:
     dependencies:
