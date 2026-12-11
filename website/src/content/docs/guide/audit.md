@@ -24,21 +24,23 @@ Exit codes:
 
 | Code | Meaning |
 |------|---------|
-| 0 | No error-severity findings, or `--exit-zero` was set |
-| 1 | Configuration error (bad `scythe.toml`, missing files, malformed rule file) |
-| 2 | One or more error-severity findings — distinct from `scythe lint` so CI can tell them apart |
+| 0 | No error-severity findings, or `--exit-zero` was set. `SC-PARSE04` warnings do not fail the audit |
+| 1 | Configuration error (bad `scythe.toml`, missing files, malformed rule file), or a statement the parser could not read (`SC-PARSE01`) |
+| 2 | One or more error-severity findings, including `SC-PARSE04` when it is configured as `error` — distinct from `scythe lint` so CI can tell them apart |
 
 ## Unparsed maintenance statements
 
-PostgreSQL maintenance statements the SQL parser has no grammar for (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option list the parser cannot read) are not parse failures: `scythe audit` does not report `SC-PARSE01` for them and keeps auditing the rest of the file. Rules see them through `LintRule::check_unparsed`, which receives the statement's kind and source text. Any other statement the parser rejects still produces `SC-PARSE01`.
+PostgreSQL maintenance statements the SQL parser has no grammar for (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option list the parser cannot read) are not parse failures: `scythe audit` does not report `SC-PARSE01` for them and keeps auditing the rest of the file. Any other statement the parser rejects still produces `SC-PARSE01`.
 
-None of the built-in rules implements `check_unparsed`, so these statements are not analysed. Each one is reported as an `SC-PARSE04` warning (`REINDEX statement at line 4 was not analysed: ...`) so the missing coverage is visible. The warning does not fail the audit, and includes the SQL parser's own error message. A plain `VACUUM t` is parsed normally and gets no warning.
+No rule examines these statements, so each one is reported as an `SC-PARSE04` warning (`REINDEX statement at line 4 was not analysed: ...`) so the missing coverage is visible. The warning does not fail the audit, and includes the SQL parser's own error message. A plain `VACUUM t` is parsed normally and gets no warning.
 
-A statement is recognised by its leading keywords alone, so a syntax error in the rest of it (`DO garbage`) is not reported as `SC-PARSE01`; the `SC-PARSE04` message carries the parser's error to show why the statement was not analysed. `SC-PARSE04` is configurable like `SC-PARSE01` (`[lint.rules] "SC-PARSE04" = "off"` or `"error"`) and can be suppressed with `-- scythe-audit: ignore[SC-PARSE04]` before the statement. It is listed by `scythe audit --list-rules`.
+The body of a `DO` block is never audited: DDL, `GRANT`s or dynamic SQL inside it are not seen by any rule. A pipeline that must not let such a statement through unexamined should set `[lint.rules] "SC-PARSE04" = "error"`, and the audit then exits 2 on every one of them. `SC-PARSE04` is configurable like `SC-PARSE01` (`"off"`, `"warn"` or `"error"`, or `[lint.categories] parse = ...`) and can be suppressed with `-- scythe-audit: ignore[SC-PARSE04]` before the statement. `scythe audit --list-rules` and `--explain` list it, and `SC-PARSE01`; `SC-PARSE02` needs the analyzer, which audit never runs, so audit does not list it.
+
+A statement is recognised by its leading keywords, so a syntax error in the rest of it (`REINDEX garbage`) is not reported as `SC-PARSE01`; the `SC-PARSE04` message carries the parser's error to show why the statement was not analysed. A `DO` is recognised only when a dollar-quoted or `'` string follows it, directly or after `LANGUAGE <name>`: `DO garbage` is an `SC-PARSE01` parse failure.
 
 `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking clauses are accepted by `scythe audit` for PostgreSQL, as they are by `scythe generate`.
 
-Inline `-- scythe-audit: ignore[...]` suppressions count statements by their terminating `;`; a `;` inside a string, comment or `$$ ... $$` body, such as a `DO` block, does not start a new statement.
+Inline `-- scythe-audit: ignore[...]` annotations attach to the next statement the audit parsed, in file order. Statements are numbered as the parser reads them, so an empty statement (`;;`), a `;` inside a string, comment or `$$ ... $$` body (a `DO` block is one statement), a statement that failed to parse, and a dialect's own quoting cannot move an annotation onto the wrong statement. An annotation line inside a string or a dollar-quoted body is part of that text, not an annotation. Where a dialect's quoting decides which text is a string or comment, the audited dialect's rules apply: backslash escapes in MySQL strings, `#` comments and backtick identifiers in MySQL, `[...]` identifiers in SQL Server and SQLite.
 
 ## Cluster-scope gate
 
@@ -81,8 +83,9 @@ point `SCYTHE_PG_PARSER_DIR` at them.
 
 The shipped rules span four prefixes: `SC-SEC*` (12 rules), `SC-RLS*` (3 rules), `SC-MIG*` (19
 rules), and `SC-CHK01` (1 rule) — 35 rules total. Use `scythe audit --list-rules` to print the
-current set with effective severities, and `scythe audit --explain <RULE_ID>` for the description
-and CWE references of a specific rule.
+whole catalog with effective severities, which also holds the lint rules and the two parse rules
+audit emits (`SC-PARSE01` and `SC-PARSE04`), and `scythe audit --explain <RULE_ID>` for the
+description and CWE references of a specific rule.
 
 ### Security (`SC-SEC*`, category `security`)
 

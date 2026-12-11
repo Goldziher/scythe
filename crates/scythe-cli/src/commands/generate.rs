@@ -1895,8 +1895,9 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
 
     // The `SC-PRV*` rules are kept out of `default_registry` (they implement
     // neither `check_query` nor `check_catalog`, so `scythe lint` and
-    // `scythe audit --list-rules` would advertise rules they can never
-    // emit). They still need the user's `[lint]` table applied to them, and
+    // `scythe audit --list-rules`, which read it, would advertise rules they
+    // can never emit; audit lists only the parse rules it emits, through
+    // `audit_parse_registry`). They still need the user's `[lint]` table applied to them, and
     // it must be the *same* table, so that one `[lint.rules]` /
     // `[lint.categories]` block governs SQL rules and provenance rules
     // alike.
@@ -1911,7 +1912,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
     // `LintContext`, so these two also cannot pick up severity through
     // `default_registry`'s `active_rules`. `scythe lint` and `scythe audit`
     // each build this same registry from their own parsed `[lint]` table, so
-    // all three commands agree on severity.
+    // all three commands agree on severity (`SC-PARSE04` is audit-only and
+    // `SC-PARSE02` is never emitted by audit).
     let mut parse_rules = scythe_lint::parse_registry();
     if let Some(ref lint_config) = config.lint {
         parse_rules.apply_config(lint_config);
@@ -2496,7 +2498,8 @@ fn parse_provenance_header(content: &str) -> Option<ProvenanceHeader> {
 /// their severity the way a SQL rule does, by being iterated out of
 /// [`scythe_lint::RuleRegistry::active_rules`]. That is also why they are
 /// kept out of `default_registry`: `scythe lint` and `scythe audit
-/// --list-rules` would otherwise advertise eleven rules neither can emit.
+/// --list-rules`, which read it, would otherwise advertise eleven rules
+/// neither can emit.
 /// Resolving them here through
 /// [`scythe_lint::RuleRegistry::effective_severity`] -- the same call every
 /// SQL rule's severity goes through, against a registry the same `[lint]`

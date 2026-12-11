@@ -279,8 +279,8 @@ scythe audit [OPTIONS] [files...]
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--format` | `human` | Output format: `human`, `sarif`, `json` |
-| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0 |
-| `--explain <RULE_ID>` | -- | Print the description and CWE refs for a rule by id, then exit 0 |
+| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0. Besides the default rules it lists the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
+| `--explain <RULE_ID>` | -- | Print the description and CWE refs for a rule by id, then exit 0. Accepts the ids `--list-rules` shows |
 | `--severity <LEVEL>` | -- | Drop findings below this severity (`off`, `warn`, `error`) |
 | `--exit-zero` | false | Exit 0 even if error-severity findings are present (advisory CI gate) |
 | `-o, --output <PATH>` | (stdout) | Write reporter output to a file instead of stdout |
@@ -290,7 +290,7 @@ scythe audit [OPTIONS] [files...]
 | `--dialect <DIALECT>` | `postgres` | SQL dialect for explicit-file mode (`postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake`) |
 | `files...` | (from config) | SQL files to audit directly |
 
-Exits with code 2 when any error-severity finding is present (unless `--exit-zero` is set). This is distinct from `scythe lint` exit code 1 so CI can tell apart lint failures from security failures.
+Exits with code 2 when any error-severity finding is present (unless `--exit-zero` is set); that includes `SC-PARSE04` when `[lint.rules]` sets it to `error`. A statement the parser could not read (`SC-PARSE01`) exits 1. This is distinct from `scythe lint` exit code 1 so CI can tell apart lint failures from security failures.
 
 With `--cluster-scope`, findings are never suppressed: the command exits 2 on any finding regardless of `--severity` or `--exit-zero`, because a parse gap or unresolved dynamic SQL must not pass a migration gate. See the [cluster-scope gate](/scythe/guide/audit/#cluster-scope-gate).
 

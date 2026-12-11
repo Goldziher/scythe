@@ -7,4 +7,4 @@ pub mod parser;
 mod sql_scan;
 
 pub use dialect::SqlDialect;
-pub use sql_scan::statement_terminator_offsets;
+pub use sql_scan::code_byte_mask;
