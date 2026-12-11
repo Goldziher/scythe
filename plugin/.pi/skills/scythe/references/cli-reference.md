@@ -18,7 +18,7 @@ scythe <command> [options]
 Generate code from SQL schema and queries.
 
 ```bash
-scythe generate [--config <path>] [--allow-output-escape] [--validate-output]
+scythe generate [--config <path>] [--allow-output-escape] [--validate-output] [--strict]
 ```
 
 | Flag | Default | Description |
@@ -26,6 +26,7 @@ scythe generate [--config <path>] [--allow-output-escape] [--validate-output]
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--allow-output-escape` | false | Allow a `[[sql.gen]]` `output` directory to resolve outside the project root (`../` traversal or an absolute path). Without it, such a path is rejected before anything is written |
 | `--validate-output` | false | Validate each target's generated output with the real compiler/linter for its language (`poly`, `tsc`, `javac`, `kotlinc`, `gofmt`, `ruby`, ...). Exits 2, not 1, if any target fails. Off by default -- it shells out to external toolchains that may not be installed |
+| `--strict` | false | Run the `check` query rules over every analyzed query of every `[[sql]]` block before anything is written, and exit 2 (writing nothing) if any reports an error-severity finding. Severities follow `[lint]` in `scythe.toml`. Also `strict = true` under `[scythe]` |
 
 ### check
 

@@ -49,6 +49,7 @@ style = "off"
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `version` | string | yes | Config version. Currently `"1"`. |
+| `strict` | bool | no | Run the `check` query rules before `scythe generate` writes anything, and fail on an error-severity finding. Default `false`. Equivalent to `scythe generate --strict`. |
 
 ### `[[sql]]`
 

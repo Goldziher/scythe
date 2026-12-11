@@ -1,0 +1,294 @@
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+
+use ahash::{AHashMap, AHashSet};
+use sqlparser::ast::{DataType, Expr, Statement, Visit, Visitor};
+use sqlparser::tokenizer::Span;
+
+use crate::errors::ScytheError;
+
+use super::helpers::{is_positional_placeholder, parse_placeholder, strip_nesting, value_is_placeholder};
+use super::types::ParamInfo;
+
+/// Every placeholder that appears anywhere in a statement, collected by a
+/// structural visit of the whole AST rather than by the analyzer's
+/// per-expression walks.
+///
+/// The analyzer binds placeholders position by position, so any expression
+/// shape it does not descend into silently loses its placeholders (#52, #171,
+/// #295, #310). This collection is the independent ground truth that
+/// [`reject_unbound_placeholders`] compares the bound parameters against: a new
+/// AST variant cannot hide a placeholder from it.
+#[derive(Debug, Default)]
+pub(super) struct StatementPlaceholders {
+    /// `$N` placeholders, by number.
+    numbered: BTreeSet<i64>,
+    /// Distinct source spans of positional `?` placeholders.
+    positional: AHashSet<Span>,
+}
+
+impl StatementPlaceholders {
+    /// Whether the statement uses `?` placeholders.
+    pub(super) fn has_positional(&self) -> bool {
+        !self.positional.is_empty()
+    }
+}
+
+struct PlaceholderCollector {
+    found: StatementPlaceholders,
+}
+
+impl Visitor for PlaceholderCollector {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Value(value) = expr
+            && let Some(text) = value_is_placeholder(value)
+        {
+            if let Some(position) = parse_placeholder(text) {
+                self.found.numbered.insert(position);
+            } else if is_positional_placeholder(text) {
+                self.found.positional.insert(value.span);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Collect every `$N` and `?` placeholder in `stmt`.
+pub(super) fn statement_placeholders(stmt: &Statement) -> StatementPlaceholders {
+    let mut collector = PlaceholderCollector {
+        found: StatementPlaceholders::default(),
+    };
+    // The visitor never breaks, so the returned flow carries no information.
+    let _ = stmt.visit(&mut collector);
+    collector.found
+}
+
+/// The `$N` placeholder numbers in `stmt`, ascending and deduplicated.
+///
+/// Read from the parsed statement, so a `$1` inside a string literal, a
+/// comment or a dollar-quoted body is not a placeholder. Lint rules use this
+/// instead of scanning the raw SQL text.
+pub fn numbered_placeholders(stmt: &Statement) -> Vec<i64> {
+    statement_placeholders(stmt).numbered.into_iter().collect()
+}
+
+struct CastPlaceholderCollector {
+    casts: Vec<(i64, DataType)>,
+}
+
+impl Visitor for CastPlaceholderCollector {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if let Expr::Cast {
+            expr: inner, data_type, ..
+        } = expr
+            && let Expr::Value(value) = strip_nesting(inner)
+            && let Some(position) = value_is_placeholder(value).and_then(parse_placeholder)
+        {
+            self.casts.push((position, data_type.clone()));
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Every `$N` placeholder that is the direct operand of an explicit cast
+/// (`$1::int`, `CAST($1 AS int)`), with the cast's target type.
+pub(super) fn cast_placeholders(stmt: &Statement) -> Vec<(i64, DataType)> {
+    let mut collector = CastPlaceholderCollector { casts: Vec::new() };
+    let _ = stmt.visit(&mut collector);
+    collector.casts
+}
+
+/// Every `$N` placeholder inside `expr`, by number, with the type of a cast
+/// written directly on it (`$1::int`), if any.
+pub(super) fn expr_numbered_placeholders(expr: &Expr) -> Vec<(i64, Option<DataType>)> {
+    let mut found = PlaceholderCollector {
+        found: StatementPlaceholders::default(),
+    };
+    let _ = expr.visit(&mut found);
+    let mut casts = CastPlaceholderCollector { casts: Vec::new() };
+    let _ = expr.visit(&mut casts);
+    found
+        .found
+        .numbered
+        .into_iter()
+        .map(|number| {
+            let cast = casts
+                .casts
+                .iter()
+                .find(|(n, _)| *n == number)
+                .map(|(_, data_type)| data_type.clone());
+            (number, cast)
+        })
+        .collect()
+}
+
+/// Whether `expr` contains a `$N` or `?` placeholder anywhere inside it.
+pub(super) fn expr_has_placeholder(expr: &Expr) -> bool {
+    let mut collector = PlaceholderCollector {
+        found: StatementPlaceholders::default(),
+    };
+    let _ = expr.visit(&mut collector);
+    !collector.found.numbered.is_empty() || !collector.found.positional.is_empty()
+}
+
+/// Fail when a placeholder in the statement was never bound to a parameter.
+///
+/// An unbound placeholder means the generated signature has fewer parameters
+/// than the SQL has placeholders, so the emitted code would fail at runtime
+/// with a bind-count mismatch while `generate` exits 0. That is always a bug,
+/// so it is an error rather than a lint finding.
+///
+/// `bound_positional` maps the source span of every `?` the analyzer assigned a
+/// slot to its position.
+pub(super) fn reject_unbound_placeholders(
+    query_name: &str,
+    placeholders: &StatementPlaceholders,
+    bound: &[ParamInfo],
+    bound_positional: &AHashMap<Span, i64>,
+) -> Result<(), ScytheError> {
+    if let Some(position) = placeholders
+        .numbered
+        .iter()
+        .find(|position| !bound.iter().any(|param| param.position == **position))
+    {
+        return Err(ScytheError::unbound_placeholder(
+            query_name,
+            &format!("${position}"),
+            &format!("${position}::<type>"),
+        ));
+    }
+
+    let mut positional: Vec<Span> = placeholders.positional.iter().copied().collect();
+    positional.sort_by_key(|span| (span.start.line, span.start.column));
+    if let Some((index, span)) = positional
+        .iter()
+        .enumerate()
+        .find(|(_, span)| !bound_positional.contains_key(*span))
+    {
+        return Err(ScytheError::unbound_placeholder(
+            query_name,
+            &format!(
+                "`?` number {} in the query (line {}, column {})",
+                index + 1,
+                span.start.line,
+                span.start.column
+            ),
+            "CAST(? AS <type>)",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::ErrorCode;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    fn placeholders_of(sql: &str) -> StatementPlaceholders {
+        let stmt = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().remove(0);
+        statement_placeholders(&stmt)
+    }
+
+    fn param(position: i64) -> ParamInfo {
+        ParamInfo {
+            position,
+            name: None,
+            neutral_type: None,
+            nullable: false,
+            source_relation: None,
+        }
+    }
+
+    #[test]
+    fn collects_numbered_placeholders_from_every_expression_position() {
+        let found = placeholders_of(
+            "SELECT count(*) FILTER (WHERE a = $1), make_interval(days => $2) \
+             FROM t WHERE b IS NOT DISTINCT FROM $3 AND $4::boolean IS NOT TRUE \
+             ORDER BY CASE WHEN $5::text = 'x' THEN c END",
+        );
+        assert_eq!(found.numbered.into_iter().collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert!(found.positional.is_empty());
+    }
+
+    #[test]
+    fn repeated_numbered_placeholder_is_one_entry() {
+        let found = placeholders_of("SELECT 1 FROM t WHERE a = $1 OR b = $1");
+        assert_eq!(found.numbered.into_iter().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn ignores_placeholder_lookalikes_in_string_literals() {
+        let found = placeholders_of("SELECT '$1', '?' FROM t");
+        assert!(found.numbered.is_empty());
+        assert!(found.positional.is_empty());
+    }
+
+    #[test]
+    fn detects_a_placeholder_nested_in_an_expression() {
+        let sql = "SELECT CASE WHEN a = $1 THEN 1 END, b";
+        let stmt = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().remove(0);
+        let Statement::Query(query) = stmt else {
+            panic!("expected a query");
+        };
+        let sqlparser::ast::SetExpr::Select(select) = *query.body else {
+            panic!("expected a select");
+        };
+        let flags: Vec<bool> = select
+            .projection
+            .iter()
+            .map(|item| match item {
+                sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr_has_placeholder(expr),
+                other => panic!("unexpected select item {other:?}"),
+            })
+            .collect();
+        assert_eq!(flags, vec![true, false]);
+    }
+
+    #[test]
+    fn rejects_numbered_placeholder_without_parameter() {
+        let found = placeholders_of("SELECT 1 FROM t WHERE a = $1 AND b = $2");
+        let err = reject_unbound_placeholders("Q", &found, &[param(1)], &AHashMap::new()).expect_err("$2 is unbound");
+        assert_eq!(err.code, ErrorCode::UnboundPlaceholder);
+        assert!(
+            err.message.contains("\"Q\"") && err.message.contains("$2"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn accepts_when_every_numbered_placeholder_is_bound() {
+        let found = placeholders_of("SELECT 1 FROM t WHERE a = $1 AND b = $2");
+        assert!(reject_unbound_placeholders("Q", &found, &[param(1), param(2)], &AHashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn rejects_positional_placeholder_without_slot() {
+        let stmt = Parser::parse_sql(
+            &sqlparser::dialect::MySqlDialect {},
+            "SELECT 1 FROM t WHERE a = ? AND b = ?",
+        )
+        .unwrap()
+        .remove(0);
+        let found = statement_placeholders(&stmt);
+        let mut spans: Vec<Span> = found.positional.iter().copied().collect();
+        spans.sort_by_key(|span| (span.start.line, span.start.column));
+        let first_bound: AHashMap<Span, i64> = AHashMap::from_iter([(spans[0], 1)]);
+        let err = reject_unbound_placeholders("Q", &found, &[], &first_bound).expect_err("the second `?` is unbound");
+        assert_eq!(err.code, ErrorCode::UnboundPlaceholder);
+        assert!(err.message.contains("`?` number 2"), "{}", err.message);
+        assert!(
+            err.message.contains(&format!("column {}", spans[1].start.column)),
+            "{}",
+            err.message
+        );
+        let both_bound: AHashMap<Span, i64> = AHashMap::from_iter([(spans[0], 1), (spans[1], 2)]);
+        assert!(reject_unbound_placeholders("Q", &found, &[], &both_bound).is_ok());
+    }
+}

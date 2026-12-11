@@ -1,4 +1,4 @@
-use sqlparser::ast::{BinaryOperator, Expr, InTarget};
+use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
 use sqlparser::tokenizer::Span;
 
 use super::helpers::*;
@@ -59,6 +59,9 @@ impl<'a> Analyzer<'a> {
         source_relation: Option<String>,
     ) {
         if let Some(existing) = self.params.iter_mut().find(|p| p.position == position) {
+            // A placeholder reused in several positions accepts NULL if any of
+            // them does, whichever position the walk reaches first.
+            existing.nullable |= nullable;
             if existing.name.is_none() && name.is_some() {
                 existing.name = name;
             }
@@ -90,6 +93,10 @@ impl<'a> Analyzer<'a> {
                 | BinaryOperator::GtEq => {
                     self.try_bind_param_from_comparison(left, right, scope, Some(op));
                     self.try_bind_param_from_comparison(right, left, scope, Some(op));
+                    self.name_function_wrapped_params(left, right);
+                    self.name_function_wrapped_params(right, left);
+                    self.collect_operator_operand_params(left, scope);
+                    self.collect_operator_operand_params(right, scope);
                     let left_ti = self.infer_expr_type(left, scope);
                     let right_ti = self.infer_expr_type(right, scope);
                     if left_ti.neutral_type != "unknown"
@@ -111,6 +118,19 @@ impl<'a> Analyzer<'a> {
                 BinaryOperator::And | BinaryOperator::Or => {
                     self.collect_params_from_where(left, scope);
                     self.collect_params_from_where(right, scope);
+                }
+                // `col ~ $1`, `col !~* $1`: the pattern operand is text.
+                BinaryOperator::PGRegexMatch
+                | BinaryOperator::PGRegexIMatch
+                | BinaryOperator::PGRegexNotMatch
+                | BinaryOperator::PGRegexNotIMatch => {
+                    self.collect_pattern_operand_params(left, right, scope);
+                }
+                BinaryOperator::Arrow
+                | BinaryOperator::LongArrow
+                | BinaryOperator::HashArrow
+                | BinaryOperator::HashLongArrow => {
+                    self.collect_json_accessor_params(left, right, op, scope);
                 }
                 _ => {
                     self.collect_params_from_where(left, scope);
@@ -147,8 +167,8 @@ impl<'a> Analyzer<'a> {
                 // placeholder wherever it sits -- the same helper
                 // `infer_expr_type`'s LIKE arm uses, so both traversals of
                 // a LIKE pattern agree on what gets registered.
-                let name = expr_to_name(col_expr);
-                self.collect_param_from_expr_with_type(pattern, "string", &name);
+                let name = expr_name(col_expr);
+                self.collect_named_param(pattern, Some("string"), name.as_deref(), false);
             }
             Expr::In {
                 expr: col_expr,
@@ -156,19 +176,7 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                let col_name = expr_to_name(col_expr);
-                for item in list {
-                    if let Expr::Value(vws) = item
-                        && let Some(p) = value_is_placeholder(vws)
-                        && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                    {
-                        // No `source_relation`: each `$N` in the list stands for one element
-                        // of a set the column is tested against, not a single bound value
-                        // compared to that column the way `col = $N` is.
-                        let neutral_type = Some(col_ti.neutral_type.clone());
-                        self.register_param(pos, Some(col_name.clone()), neutral_type, false, None);
-                    }
-                }
+                self.bind_in_list_params(col_expr, &col_ti, list);
             }
             // The operand was previously never descended into, so a
             // placeholder used inside it (e.g. `WHERE coalesce(x, $1) IS
@@ -177,35 +185,43 @@ impl<'a> Analyzer<'a> {
             // (#171). `IS NULL`/`IS NOT NULL` themselves are never
             // placeholders -- there is nothing dialect-specific to bind at
             // this node -- so this only needs to keep walking.
-            Expr::IsNull(inner) | Expr::IsNotNull(inner) => self.collect_params_from_where(inner, scope),
+            //
+            // The `IS [NOT] TRUE/FALSE/UNKNOWN` tests wrap their operand the same
+            // way (`$1::boolean IS NOT TRUE`) and were skipped for the same reason
+            // (#310).
+            Expr::IsNull(inner)
+            | Expr::IsNotNull(inner)
+            | Expr::IsTrue(inner)
+            | Expr::IsNotTrue(inner)
+            | Expr::IsFalse(inner)
+            | Expr::IsNotFalse(inner)
+            | Expr::IsUnknown(inner)
+            | Expr::IsNotUnknown(inner) => self.collect_params_from_where(inner, scope),
+            // `IS [NOT] DISTINCT FROM` is the null-safe `=`: it binds the placeholder
+            // against the other operand exactly like a comparison, except the
+            // parameter may itself be NULL (#310).
+            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                self.bind_param_from_comparison(left, right, scope, None, true);
+                self.bind_param_from_comparison(right, left, scope, None, true);
+                self.collect_operator_operand_params(left, scope);
+                self.collect_operator_operand_params(right, scope);
+                let _ = self.infer_expr_type(left, scope);
+                let _ = self.infer_expr_type(right, scope);
+            }
+            Expr::RLike {
+                expr: left, pattern, ..
+            }
+            | Expr::SimilarTo {
+                expr: left, pattern, ..
+            } => {
+                self.collect_pattern_operand_params(left, pattern, scope);
+            }
             Expr::Nested(inner) => self.collect_params_from_where(inner, scope),
             Expr::UnaryOp { expr: inner, .. } => self.collect_params_from_where(inner, scope),
-            Expr::AnyOp { left, right, .. } => {
-                let left_ti = self.infer_expr_type(left, scope);
-                if let Expr::Value(vws) = right.as_ref()
-                    && let Some(p) = value_is_placeholder(vws)
-                    && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                {
-                    let array_type = format!("array<{}>", left_ti.neutral_type);
-                    let name = pluralize(&expr_to_name(left));
-                    self.register_param(pos, Some(name), Some(array_type), false, None);
-                }
-                self.collect_param_from_any(right, &left_ti, &expr_to_name(left));
-            }
-            Expr::AllOp { left, right, .. } => {
-                let left_ti = self.infer_expr_type(left, scope);
-                if let Expr::Value(vws) = right.as_ref()
-                    && let Some(p) = value_is_placeholder(vws)
-                    && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                {
-                    let array_type = format!("array<{}>", left_ti.neutral_type);
-                    let name = pluralize(&expr_to_name(left));
-                    self.register_param(pos, Some(name), Some(array_type), false, None);
-                }
-                // `ALL` mirrors `ANY`; a cast array operand (`$1::text[]`)
-                // registers through this walk instead of the bare-`$1` branch
-                // above (#295).
-                self.collect_param_from_any(right, &left_ti, &expr_to_name(left));
+            // `ALL` mirrors `ANY`; a cast array operand (`$1::text[]`) registers
+            // through the same walk as the bare `$1` (#295).
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                self.bind_quantified_param(left, right, scope);
             }
             Expr::In {
                 target: InTarget::Subquery(subquery),
@@ -220,10 +236,14 @@ impl<'a> Analyzer<'a> {
                 let _ = self.analyze_query(subquery);
             }
             Expr::Case {
+                operand,
                 conditions,
                 else_result,
                 ..
             } => {
+                if let Some(operand) = operand {
+                    self.collect_params_from_where(operand, scope);
+                }
                 for case_when in conditions {
                     self.collect_params_from_where(&case_when.condition, scope);
                     let _ = self.infer_expr_type(&case_when.result, scope);
@@ -238,6 +258,7 @@ impl<'a> Analyzer<'a> {
                 for arg in &args {
                     self.collect_params_from_where(arg, scope);
                 }
+                self.collect_function_clause_params(func, scope);
             }
             Expr::Cast {
                 expr: inner, data_type, ..
@@ -259,42 +280,167 @@ impl<'a> Analyzer<'a> {
         scope: &Scope,
         op: Option<&BinaryOperator>,
     ) {
-        match param_side {
-            Expr::Value(vws) => {
+        self.bind_param_from_comparison(param_side, col_side, scope, op, false);
+    }
+
+    /// Bind a placeholder on `param_side` to the type and name of the operand it
+    /// is compared with. `nullable` marks the parameter as accepting NULL, which
+    /// the null-safe `IS [NOT] DISTINCT FROM` comparison needs and `=` does not.
+    ///
+    /// Row values bind pairwise: `(a, b) < ($1, $2)` types `$1` from `a` and
+    /// `$2` from `b`.
+    pub(super) fn bind_param_from_comparison(
+        &mut self,
+        param_side: &Expr,
+        col_side: &Expr,
+        scope: &Scope,
+        op: Option<&BinaryOperator>,
+        nullable: bool,
+    ) {
+        match (param_side, col_side) {
+            (Expr::Tuple(params), Expr::Tuple(columns)) if params.len() == columns.len() => {
+                for (param, column) in params.iter().zip(columns) {
+                    self.bind_param_from_comparison(param, column, scope, op, nullable);
+                }
+            }
+            (Expr::Value(vws), _) => {
                 if let Some(p) = value_is_placeholder(vws)
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
                     let col_ti = self.infer_expr_type(col_side, scope);
-                    let col_name = expr_to_name(col_side);
-                    let param_name = derive_param_name_from_comparison(&col_name, col_side, param_side, op);
+                    let param_name = comparison_param_name(col_side, param_side, op);
                     // The one shape where "the column this parameter is bound against" is
                     // unambiguous -- `col_side`'s own `source_relation`, the same field
                     // `AnalyzedColumn` carries for the same reason (#189). Everywhere else
                     // `register_param` is called from, the relation stays `None`.
                     self.register_param(
                         pos,
-                        Some(param_name),
+                        param_name,
                         Some(col_ti.neutral_type),
-                        false,
+                        nullable,
                         col_ti.source_relation,
                     );
                 }
             }
-            Expr::Cast {
-                expr: inner, data_type, ..
-            } => {
+            (
+                Expr::Cast {
+                    expr: inner, data_type, ..
+                },
+                _,
+            ) => {
                 if let Expr::Value(vws) = inner.as_ref()
                     && let Some(p) = value_is_placeholder(vws)
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
                     let neutral = datatype_to_neutral(data_type, self.catalog);
                     let col_ti = self.infer_expr_type(col_side, scope);
-                    let col_name = expr_to_name(col_side);
-                    let param_name = derive_param_name_from_comparison(&col_name, col_side, param_side, op);
-                    self.register_param(pos, Some(param_name), Some(neutral), false, col_ti.source_relation);
+                    let param_name = comparison_param_name(col_side, param_side, op);
+                    self.register_param(pos, param_name, Some(neutral), nullable, col_ti.source_relation);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Name the placeholders that are direct arguments of a function call
+    /// (`lower($1::text) = email`) after the column the call's result is
+    /// compared with. Without this they fall back to `p<N>` even though the
+    /// column says what the value is for (#323). A function is never used as the
+    /// name itself, and a non-column operand gives no name.
+    fn name_function_wrapped_params(&mut self, wrapper: &Expr, other: &Expr) {
+        let Some(name) = column_name_of(other) else {
+            return;
+        };
+        let Expr::Function(func) = strip_nesting(wrapper) else {
+            return;
+        };
+        for arg in self.get_function_args(func) {
+            self.collect_named_param(&arg, None, Some(&name), false);
+        }
+    }
+
+    /// Walk into a comparison operand that is itself an operator expression
+    /// (`to_jsonb(t) ->> $1 = $2`, `email ~ $1 = true`), whose placeholders the
+    /// comparison binding above does not reach.
+    fn collect_operator_operand_params(&mut self, operand: &Expr, scope: &Scope) {
+        if matches!(strip_nesting(operand), Expr::BinaryOp { .. }) {
+            self.collect_params_from_where(operand, scope);
+        }
+    }
+
+    /// Type the pattern operand of a regular-expression match as text.
+    ///
+    /// Covers `col ~ $1` and its `!~`, `~*`, `!~*` forms, MySQL `RLIKE` and
+    /// `SIMILAR TO`. The operator is symmetric in what it accepts, so a
+    /// placeholder on either side is text; the parameter is named after the
+    /// other operand when that is a column.
+    fn collect_pattern_operand_params(&mut self, left: &Expr, right: &Expr, scope: &Scope) {
+        let pattern_name = column_name_of(left).unwrap_or_else(|| "pattern".to_string());
+        self.collect_param_from_expr_with_type(right, "string", &pattern_name);
+        let subject_name = column_name_of(right).unwrap_or_else(|| "subject".to_string());
+        self.collect_param_from_expr_with_type(left, "string", &subject_name);
+        self.collect_params_from_where(left, scope);
+        self.collect_params_from_where(right, scope);
+    }
+
+    /// Type the key operand of a JSON accessor.
+    ///
+    /// `->` and `->>` take a text key or an integer index; `#>` and `#>>` take a
+    /// text-array path. A `json`/`jsonb` left side accepts either a key or an
+    /// index, and any other left side has no known accessor semantics, so the
+    /// placeholder stays untyped (and `UNRESOLVED_TYPE` asks for a cast) rather
+    /// than guessing text.
+    fn collect_json_accessor_params(&mut self, left: &Expr, right: &Expr, op: &BinaryOperator, scope: &Scope) {
+        let (neutral_type, name) = match op {
+            BinaryOperator::HashArrow | BinaryOperator::HashLongArrow => (Some("array<string>"), "path"),
+            _ => (None, "key"),
+        };
+        self.collect_named_param(right, neutral_type, Some(name), false);
+        self.collect_params_from_where(left, scope);
+        self.collect_params_from_where(right, scope);
+    }
+
+    /// Bind the placeholders of an `IN (...)` list to the tested column.
+    ///
+    /// No `source_relation`: each `$N` in the list stands for one element of a
+    /// set the column is tested against, not a single bound value compared to
+    /// that column the way `col = $N` is.
+    pub(super) fn bind_in_list_params(&mut self, col_expr: &Expr, col_ti: &TypeInfo, list: &[Expr]) {
+        let col_name = expr_name(col_expr);
+        for item in list {
+            if let Expr::Value(vws) = item
+                && let Some(p) = value_is_placeholder(vws)
+                && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
+            {
+                self.register_param(pos, col_name.clone(), Some(col_ti.neutral_type.clone()), false, None);
+            }
+        }
+    }
+
+    /// Bind the array operand of `left = ANY(...)` / `left <> ALL(...)`.
+    pub(super) fn bind_quantified_param(&mut self, left: &Expr, right: &Expr, scope: &Scope) {
+        let left_ti = self.infer_expr_type(left, scope);
+        self.collect_param_from_any(right, &left_ti, expr_name(left).as_deref());
+    }
+
+    /// Walk the clauses a function call carries besides its arguments: the
+    /// aggregate `FILTER (WHERE ...)`, `WITHIN GROUP (ORDER BY ...)` and the
+    /// `PARTITION BY` / `ORDER BY` of an inline window. A placeholder in any of
+    /// them used to vanish from the signature (#310).
+    fn collect_function_clause_params(&mut self, func: &ast::Function, scope: &Scope) {
+        if let Some(filter) = &func.filter {
+            self.collect_params_from_where(filter, scope);
+        }
+        for ordering in &func.within_group {
+            self.collect_params_from_where(&ordering.expr, scope);
+        }
+        if let Some(WindowType::WindowSpec(spec)) = &func.over {
+            for expr in &spec.partition_by {
+                self.collect_params_from_where(expr, scope);
+            }
+            for ordering in &spec.order_by {
+                self.collect_params_from_where(&ordering.expr, scope);
+            }
         }
     }
 
@@ -318,7 +464,7 @@ impl<'a> Analyzer<'a> {
     }
 
     pub(super) fn collect_param_from_expr_with_type(&mut self, expr: &Expr, type_str: &str, name: &str) {
-        self.collect_param_from_expr_with_type_nullable(expr, type_str, name, false);
+        self.collect_named_param(expr, Some(type_str), Some(name), false);
     }
 
     pub(super) fn collect_param_from_expr_with_type_nullable(
@@ -328,12 +474,34 @@ impl<'a> Analyzer<'a> {
         name: &str,
         nullable: bool,
     ) {
+        self.collect_named_param(expr, Some(type_str), Some(name), nullable);
+    }
+
+    /// Register every placeholder reachable from `expr` through casts,
+    /// parentheses, operators, function arguments and `CASE` arms.
+    ///
+    /// `type_str` and `name` are each optional: a placeholder under an explicit
+    /// cast always takes the cast's type, and a `None` leaves the field for
+    /// another binding site (or the `p<N>` / `UNRESOLVED_TYPE` fallbacks) to fill.
+    pub(super) fn collect_named_param(
+        &mut self,
+        expr: &Expr,
+        type_str: Option<&str>,
+        name: Option<&str>,
+        nullable: bool,
+    ) {
         match expr {
             Expr::Value(vws) => {
                 if let Some(p) = value_is_placeholder(vws)
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
-                    self.register_param(pos, Some(name.to_string()), Some(type_str.to_string()), nullable, None);
+                    self.register_param(
+                        pos,
+                        name.map(str::to_string),
+                        type_str.map(str::to_string),
+                        nullable,
+                        None,
+                    );
                 }
             }
             Expr::Cast {
@@ -344,24 +512,21 @@ impl<'a> Analyzer<'a> {
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
                     let neutral = datatype_to_neutral(data_type, self.catalog);
-                    self.register_param(pos, Some(name.to_string()), Some(neutral), nullable, None);
+                    self.register_param(pos, name.map(str::to_string), Some(neutral), nullable, None);
                 } else {
-                    self.collect_param_from_expr_with_type_nullable(inner, type_str, name, nullable);
+                    self.collect_named_param(inner, type_str, name, nullable);
                 }
             }
-            Expr::Nested(inner) => {
-                self.collect_param_from_expr_with_type_nullable(inner, type_str, name, nullable);
-            }
-            Expr::UnaryOp { expr: inner, .. } => {
-                self.collect_param_from_expr_with_type_nullable(inner, type_str, name, nullable);
+            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+                self.collect_named_param(inner, type_str, name, nullable);
             }
             Expr::BinaryOp { left, right, .. } => {
-                self.collect_param_from_expr_with_type_nullable(left, type_str, name, nullable);
-                self.collect_param_from_expr_with_type_nullable(right, type_str, name, nullable);
+                self.collect_named_param(left, type_str, name, nullable);
+                self.collect_named_param(right, type_str, name, nullable);
             }
             Expr::Function(func) => {
                 for arg in self.get_function_args(func) {
-                    self.collect_param_from_expr_with_type_nullable(&arg, type_str, name, nullable);
+                    self.collect_named_param(&arg, type_str, name, nullable);
                 }
             }
             Expr::Case {
@@ -371,14 +536,14 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 if let Some(op) = operand {
-                    self.collect_param_from_expr_with_type_nullable(op, type_str, name, nullable);
+                    self.collect_named_param(op, type_str, name, nullable);
                 }
                 for case_when in conditions {
-                    self.collect_param_from_expr_with_type_nullable(&case_when.condition, type_str, name, nullable);
-                    self.collect_param_from_expr_with_type_nullable(&case_when.result, type_str, name, nullable);
+                    self.collect_named_param(&case_when.condition, type_str, name, nullable);
+                    self.collect_named_param(&case_when.result, type_str, name, nullable);
                 }
                 if let Some(else_expr) = else_result {
-                    self.collect_param_from_expr_with_type_nullable(else_expr, type_str, name, nullable);
+                    self.collect_named_param(else_expr, type_str, name, nullable);
                 }
             }
             _ => {}
@@ -398,15 +563,14 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    pub(super) fn collect_param_from_any(&mut self, expr: &Expr, left_ti: &TypeInfo, left_name: &str) {
+    pub(super) fn collect_param_from_any(&mut self, expr: &Expr, left_ti: &TypeInfo, left_name: Option<&str>) {
         match expr {
             Expr::Value(vws) => {
                 if let Some(p) = value_is_placeholder(vws)
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                 {
                     let array_type = format!("array<{}>", left_ti.neutral_type);
-                    let name = pluralize(left_name);
-                    self.register_param(pos, Some(name), Some(array_type), false, None);
+                    self.register_param(pos, left_name.map(pluralize), Some(array_type), false, None);
                 }
             }
             Expr::Cast {
@@ -420,7 +584,7 @@ impl<'a> Analyzer<'a> {
                     // A cast array (`$1::text[]`) is the same `IN`-style
                     // binding as the bare form, so give it the same
                     // pluralized name instead of falling back to `p1` (#295).
-                    let name = neutral.starts_with("array<").then(|| pluralize(left_name));
+                    let name = left_name.filter(|_| neutral.starts_with("array<")).map(pluralize);
                     self.register_param(pos, name, Some(neutral), false, None);
                 }
             }
@@ -431,8 +595,8 @@ impl<'a> Analyzer<'a> {
                         && let Some(p) = value_is_placeholder(vws)
                         && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
                     {
-                        let name = format!("{}{}", left_name, i + 1);
-                        self.register_param(pos, Some(name), Some(left_ti.neutral_type.clone()), false, None);
+                        let name = left_name.map(|left| format!("{left}{}", i + 1));
+                        self.register_param(pos, name, Some(left_ti.neutral_type.clone()), false, None);
                     }
                 }
             }

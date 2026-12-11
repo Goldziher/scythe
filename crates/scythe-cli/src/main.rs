@@ -34,6 +34,16 @@ enum Commands {
         /// anyone missing one.
         #[arg(long)]
         validate_output: bool,
+        /// Run the `check` query rules over every analyzed query of every
+        /// `[[sql]]` block before anything is written, and exit 2 (writing
+        /// nothing) if any reports an error-severity finding. Rule severities
+        /// follow `[lint]` in `scythe.toml`, exactly as in `scythe check`.
+        /// Equivalent to `strict = true` under `[scythe]`.
+        ///
+        /// A placeholder that no generated parameter binds is an error with or
+        /// without this flag; `--strict` adds the rest of the query rules.
+        #[arg(long)]
+        strict: bool,
     },
     /// Migrate from sqlc to scythe format
     Migrate {
@@ -221,7 +231,8 @@ fn main() {
             config,
             allow_output_escape,
             validate_output,
-        } => commands::generate::run_generate(&config, allow_output_escape, validate_output),
+            strict,
+        } => commands::generate::run_generate(&config, allow_output_escape, validate_output, strict),
         Commands::Migrate { sqlc_config } => commands::migrate::run_migrate(std::path::Path::new(&sqlc_config))
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
         Commands::Check {

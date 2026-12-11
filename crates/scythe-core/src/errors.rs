@@ -42,6 +42,10 @@ pub enum ErrorCode {
     /// ([`ErrorCode::AmbiguousColumn`], [`ErrorCode::UnknownColumn`],
     /// [`ErrorCode::UnknownFunction`]) rather than folding into `TypeMismatch`.
     UnresolvedType,
+    /// A placeholder in the query text is not bound to any generated
+    /// parameter, so the emitted signature would have fewer parameters than the
+    /// SQL has placeholders (#310). Always a defect, never a style finding.
+    UnboundPlaceholder,
     InternalError,
 }
 
@@ -62,6 +66,7 @@ impl fmt::Display for ErrorCode {
             ErrorCode::InvalidRecursion => write!(f, "INVALID_RECURSION"),
             ErrorCode::InvalidConfig => write!(f, "INVALID_CONFIG"),
             ErrorCode::UnresolvedType => write!(f, "UNRESOLVED_TYPE"),
+            ErrorCode::UnboundPlaceholder => write!(f, "UNBOUND_PLACEHOLDER"),
             ErrorCode::InternalError => write!(f, "INTERNAL_ERROR"),
         }
     }
@@ -210,6 +215,43 @@ impl ScytheError {
         Self::new(
             ErrorCode::UnresolvedType,
             format!("{subject} \"{column}\": scythe could not determine a type for this expression"),
+        )
+    }
+
+    /// A placeholder the analyzer could not bind to a parameter (#310).
+    ///
+    /// `placeholder` is how the offender is shown to the user (`$2`), and
+    /// `cast_hint` is the explicit-cast spelling that gives scythe a position
+    /// it understands.
+    pub fn unbound_placeholder(query: &str, placeholder: &str, cast_hint: &str) -> Self {
+        Self::new(
+            ErrorCode::UnboundPlaceholder,
+            format!(
+                "query \"{query}\": placeholder {placeholder} is not bound to any generated parameter, so the \
+                 generated signature would omit it and the query would fail at runtime; scythe does not \
+                 yet bind a placeholder in this expression position -- add an explicit cast such as \
+                 {cast_hint} directly on the placeholder, or move it into a comparison or function argument"
+            ),
+        )
+    }
+
+    /// A parameter whose type nothing in the query determines (#318).
+    ///
+    /// `positional` selects the cast spelling in the hint: `CAST(? AS <type>)`
+    /// for `?` placeholders, `$N::<type>` for numbered ones.
+    pub fn unresolved_param_type(query: &str, position: i64, name: &str, positional: bool) -> Self {
+        let cast_hint = if positional {
+            "CAST(? AS text)".to_string()
+        } else {
+            format!("${position}::text")
+        };
+        Self::new(
+            ErrorCode::UnresolvedType,
+            format!(
+                "query \"{query}\": cannot infer the type of parameter ${position} (\"{name}\"); add an \
+                 explicit cast so scythe can type it, e.g. {cast_hint}, or declare it with \
+                 `-- @type ${position} = <type>`"
+            ),
         )
     }
 }

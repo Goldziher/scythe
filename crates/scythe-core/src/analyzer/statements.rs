@@ -3,6 +3,8 @@ use sqlparser::ast::{self, Expr, SelectItem, SetExpr, Statement};
 use crate::errors::ScytheError;
 
 use super::helpers::*;
+use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
+use super::type_conversion::datatype_to_neutral;
 use super::types::*;
 
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
@@ -27,6 +29,42 @@ fn apply_cte_alias_columns(
         col.name = alias.name.value.to_lowercase();
     }
     Ok(cols)
+}
+
+/// The expression a select item projects, when it projects one.
+fn projected_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+/// Whether a select item is `*` or `t.*`.
+fn is_wildcard_item(item: &SelectItem) -> bool {
+    matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))
+}
+
+/// Whether `expr` is a placeholder, possibly parenthesized or cast
+/// (`$1`, `($1)`, `$1::int`).
+fn is_placeholder_or_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(vws) => value_is_placeholder(vws).is_some(),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) => is_placeholder_or_cast(inner),
+        _ => false,
+    }
+}
+
+/// A scope whose only source is a query's own output columns, which is what an
+/// `ORDER BY` over a set operation resolves names against.
+fn output_columns_scope(columns: &[AnalyzedColumn]) -> Scope {
+    Scope {
+        sources: vec![ScopeSource {
+            alias: String::new(),
+            table_name: String::new(),
+            columns: columns.iter().map(ScopeColumn::from_analyzed_column).collect(),
+            nullable_from_join: false,
+        }],
+    }
 }
 
 impl<'a> Analyzer<'a> {
@@ -129,7 +167,15 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        let result = self.analyze_set_expr(&query.body)?;
+        let (result, order_scope) = self.analyze_query_body(&query.body)?;
+
+        if let Some(order_by) = &query.order_by
+            && let ast::OrderByKind::Expressions(orderings) = &order_by.kind
+        {
+            for ordering in orderings.iter().filter(|o| expr_has_placeholder(&o.expr)) {
+                self.collect_params_from_where(&ordering.expr, &order_scope);
+            }
+        }
 
         if let Some(ref limit_clause) = query.limit_clause {
             match limit_clause {
@@ -149,6 +195,20 @@ impl<'a> Analyzer<'a> {
         }
 
         Ok(result)
+    }
+
+    /// Analyze a query body and return the scope its `ORDER BY` resolves
+    /// names against: the `FROM` sources of a plain `SELECT`, or the output
+    /// columns of any other body (a set operation orders by its result columns).
+    fn analyze_query_body(&mut self, body: &SetExpr) -> Result<(Vec<AnalyzedColumn>, Scope), ScytheError> {
+        match body {
+            SetExpr::Select(select) => self.analyze_select_in_scope(select),
+            other => {
+                let columns = self.analyze_set_expr(other)?;
+                let scope = output_columns_scope(&columns);
+                Ok((columns, scope))
+            }
+        }
     }
 
     pub(super) fn analyze_set_expr(&mut self, set_expr: &SetExpr) -> Result<Vec<AnalyzedColumn>, ScytheError> {
@@ -330,7 +390,31 @@ impl<'a> Analyzer<'a> {
         left.to_string()
     }
 
+    /// Bind the placeholders of one projected expression and infer its type.
+    /// Comparisons and typed function arguments bind first; any placeholder
+    /// they do not reach (`substr(email, $1::int)`, which parses as its own
+    /// `SUBSTRING` node) is then taken from its own cast, or registered untyped
+    /// so analysis asks for one, instead of being left unbound. Only `$N` is
+    /// handled here: a positional `?` is numbered by traversal order, which
+    /// this second pass must not disturb.
+    fn analyze_projected_expr(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
+        self.collect_params_from_where(expr, scope);
+        let ti = self.infer_expr_type(expr, scope);
+        for (number, cast) in expr_numbered_placeholders(expr) {
+            let neutral_type = cast.map(|data_type| datatype_to_neutral(&data_type, self.catalog));
+            self.register_param(number, None, neutral_type, false, None);
+        }
+        ti
+    }
+
     pub(super) fn analyze_select(&mut self, select: &ast::Select) -> Result<Vec<AnalyzedColumn>, ScytheError> {
+        self.analyze_select_in_scope(select).map(|(columns, _)| columns)
+    }
+
+    /// [`Analyzer::analyze_select`], also returning the scope the `SELECT`'s
+    /// `FROM` clause built so the enclosing query can resolve its `ORDER BY`
+    /// against it.
+    fn analyze_select_in_scope(&mut self, select: &ast::Select) -> Result<(Vec<AnalyzedColumn>, Scope), ScytheError> {
         let scope = self.build_scope_from_from(&select.from)?;
 
         // ~keep Projection is analyzed before WHERE/HAVING even though the scope-building
@@ -344,23 +428,20 @@ impl<'a> Analyzer<'a> {
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.analyze_projected_expr(expr, &scope);
                     let name = expr_to_name(expr);
                     let mut column = AnalyzedColumn::from_type_info(name, ti);
                     column.quoted = expr_is_quoted(expr);
                     columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.analyze_projected_expr(expr, &scope);
                     let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
                     column.quoted = alias.quote_style.is_some();
                     columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.analyze_projected_expr(expr, &scope);
                     for alias in aliases {
                         let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti.clone());
                         column.quoted = alias.quote_style.is_some();
@@ -442,7 +523,7 @@ impl<'a> Analyzer<'a> {
                 .map(|col| &mut col.name),
         );
 
-        Ok(columns)
+        Ok((columns, scope))
     }
 
     pub(super) fn analyze_insert(
@@ -502,33 +583,9 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(), ScytheError> {
         match source {
             SetExpr::Values(values) => {
-                // Resolve the column each VALUES position binds to: the explicit
-                // column list, or — when omitted — every column of the table in
-                // catalog order (standard SQL positional binding for
-                // `INSERT INTO t VALUES (...)`). A position with no known column
-                // falls back to inferring the expression's own type, so
-                // placeholders are never dropped silently.
-                let effective_cols: Vec<Option<(String, String, bool)>> = if target_cols.is_empty() {
-                    match self.catalog.get_table(table_name) {
-                        Some(table) => table
-                            .columns
-                            .iter()
-                            .map(|c| Some((c.name.clone(), self.get_column_type(table_name, &c.name)?, c.nullable)))
-                            .collect(),
-                        None => Vec::new(),
-                    }
-                } else {
-                    target_cols
-                        .iter()
-                        .map(|n| {
-                            Some((
-                                n.clone(),
-                                self.get_column_type(table_name, n)?,
-                                self.is_column_nullable(table_name, n),
-                            ))
-                        })
-                        .collect()
-                };
+                // A position with no known column falls back to inferring the
+                // expression's own type, so placeholders are never dropped silently.
+                let effective_cols = self.insert_target_columns(table_name, target_cols);
 
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
@@ -536,13 +593,33 @@ impl<'a> Analyzer<'a> {
                             self.collect_param_from_expr_with_type_nullable(expr, col_type, col_name, *nullable);
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
-                            let name = target_cols.get(i).cloned().unwrap_or_else(|| expr_to_name(expr));
-                            self.collect_param_from_expr_with_type_nullable(expr, &ti.neutral_type, &name, ti.nullable);
+                            let name = target_cols.get(i).cloned().or_else(|| expr_name(expr));
+                            self.collect_named_param(expr, Some(&ti.neutral_type), name.as_deref(), ti.nullable);
                         }
                     }
                 }
             }
             SetExpr::Select(select) => {
+                // `INSERT INTO t (a, b) SELECT $1, $2` binds each projected
+                // expression to the target column in the same position, exactly
+                // like a VALUES row; nothing in the projection itself types a
+                // bare placeholder (#318). Only a projected expression that is
+                // a placeholder (or a cast of one) takes the column's type; a
+                // placeholder nested deeper (`substr(email, $1)`) is typed by
+                // its own context. A wildcard expands to an unknown number of
+                // columns, so positions after it cannot be matched. Bound
+                // before the projection is analyzed so the column's nullability
+                // is what the parameter first registers with.
+                if !select.projection.iter().any(is_wildcard_item) {
+                    let effective_cols = self.insert_target_columns(table_name, target_cols);
+                    for (item, column) in select.projection.iter().zip(&effective_cols) {
+                        if let (Some(expr), Some((col_name, col_type, nullable))) = (projected_expr(item), column)
+                            && is_placeholder_or_cast(expr)
+                        {
+                            self.collect_param_from_expr_with_type_nullable(expr, col_type, col_name, *nullable);
+                        }
+                    }
+                }
                 let _ = self.analyze_select(select)?;
             }
             SetExpr::Query(query) => {
@@ -551,6 +628,33 @@ impl<'a> Analyzer<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The `(name, type, nullable)` of the column each insert position binds
+    /// to: the explicit column list, or -- when omitted -- every column of the
+    /// table in catalog order (standard SQL positional binding for
+    /// `INSERT INTO t VALUES (...)`). A position with no known column is `None`.
+    fn insert_target_columns(&self, table_name: &str, target_cols: &[String]) -> Vec<Option<(String, String, bool)>> {
+        if target_cols.is_empty() {
+            return match self.catalog.get_table(table_name) {
+                Some(table) => table
+                    .columns
+                    .iter()
+                    .map(|c| Some((c.name.clone(), self.get_column_type(table_name, &c.name)?, c.nullable)))
+                    .collect(),
+                None => Vec::new(),
+            };
+        }
+        target_cols
+            .iter()
+            .map(|n| {
+                Some((
+                    n.clone(),
+                    self.get_column_type(table_name, n)?,
+                    self.is_column_nullable(table_name, n),
+                ))
+            })
+            .collect()
     }
 
     pub(super) fn analyze_update(

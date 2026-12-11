@@ -1,7 +1,10 @@
 mod expressions;
 mod helpers;
 mod naming;
+#[cfg(test)]
+mod param_binding_tests;
 mod params;
+mod placeholders;
 mod query_fingerprint;
 mod scope;
 mod statements;
@@ -9,6 +12,7 @@ mod type_conversion;
 mod types;
 
 pub use helpers::neutral_to_sql_label;
+pub use placeholders::numbered_placeholders;
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,
@@ -18,6 +22,7 @@ pub use types::{
 use std::collections::VecDeque;
 
 use ahash::{AHashMap, AHashSet};
+use sqlparser::ast::Statement;
 
 use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
@@ -25,8 +30,11 @@ use crate::errors::ScytheError;
 use crate::parser::{Query, QueryCommand};
 
 use helpers::{
-    detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, reject_unresolved_params,
+    detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
+    reject_unresolved_params, reject_untyped_params,
 };
+use placeholders::{cast_placeholders, reject_unbound_placeholders, statement_placeholders};
+use type_conversion::datatype_to_neutral;
 use types::Analyzer;
 
 /// The scalar neutral types a `-- @type` override may name. Container forms
@@ -78,6 +86,50 @@ fn validate_type_override(column: &str, neutral_type: &str) -> Result<(), Scythe
     )))
 }
 
+/// A `@type` annotation: its target (a column or `$N`) and the neutral type.
+type TypeMapping = (String, String);
+
+/// Turn the `@type $N = <type>` mappings into a position -> neutral type map.
+///
+/// A second `@type` for the same placeholder is ambiguous, and one that
+/// disagrees with an explicit cast on that placeholder would make the
+/// generated parameter type contradict the SQL, so both are rejected.
+fn param_type_overrides(
+    mappings: Vec<TypeMapping>,
+    stmt: &Statement,
+    catalog: &Catalog,
+) -> Result<AHashMap<i64, String>, ScytheError> {
+    let casts = cast_placeholders(stmt);
+    let mut overrides = AHashMap::new();
+    for (target, neutral_type) in mappings {
+        let Some(position) = parse_placeholder(&target) else {
+            continue;
+        };
+        if overrides.contains_key(&position) {
+            return Err(ScytheError::invalid_annotation(format!(
+                "@type ${position} is declared more than once"
+            )));
+        }
+        if let Some((_, data_type)) = casts.iter().find(|(cast_position, _)| *cast_position == position) {
+            let cast_type = datatype_to_neutral(data_type, catalog);
+            if cast_type != neutral_type {
+                return Err(ScytheError::invalid_annotation(format!(
+                    "@type ${position} = {neutral_type} conflicts with the explicit cast to {cast_type} on ${position}"
+                )));
+            }
+        }
+        overrides.insert(position, neutral_type);
+    }
+    Ok(overrides)
+}
+
+/// Analyze a parsed query against the catalog: infer its output columns and
+/// parameters, apply the `@type`, `@param`, `@optional`, `@nullable` and
+/// `@json` annotations, and collect the enums, composites and nested structs
+/// the generated code must define.
+///
+/// A column literally named `$1` cannot take a `@type` override, because
+/// `@type $N` always targets the numbered parameter.
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
     // `@type` is deliberately not a typed `Annotations` field: it is read
     // from the custom-annotation escape hatch so adding it cannot break every
@@ -98,6 +150,14 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         validate_type_override(column, neutral_type)?;
     }
 
+    // `@type $N = <type>` types a parameter instead of an output column: the
+    // escape hatch for a placeholder no cast can reach (a `json ->` key, a
+    // position scythe cannot infer).
+    let (param_type_mappings, type_mappings): (Vec<TypeMapping>, Vec<TypeMapping>) = type_mappings
+        .into_iter()
+        .partition(|(target, _)| parse_placeholder(target).is_some());
+    let param_type_overrides = param_type_overrides(param_type_mappings, &query.stmt, catalog)?;
+
     let mut analyzer = Analyzer {
         catalog,
         params: Vec::new(),
@@ -116,6 +176,24 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
 
     if let Some(err_msg) = analyzer.type_errors.first() {
         return Err(ScytheError::type_mismatch(err_msg.clone()));
+    }
+
+    // ~keep Independent of the expression walks above: every placeholder the
+    // statement contains must have been bound, whatever shape it sits in (#310).
+    let placeholders = statement_placeholders(&query.stmt);
+    reject_unbound_placeholders(
+        &query.name,
+        &placeholders,
+        &analyzer.params,
+        &analyzer.resolved_placeholders,
+    )?;
+
+    for position in param_type_overrides.keys() {
+        if !analyzer.params.iter().any(|param| param.position == *position) {
+            return Err(ScytheError::invalid_annotation(format!(
+                "@type references unknown parameter '${position}'"
+            )));
+        }
     }
 
     let mut columns = columns;
@@ -186,7 +264,11 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
                 .find(|doc| doc.position == p.position)
                 .map(|doc| doc.name.clone())
                 .unwrap_or_else(|| p.name.clone().unwrap_or_else(|| format!("p{}", p.position)));
-            let neutral_type = p.neutral_type.clone().unwrap_or_else(|| "unknown".to_string());
+            let neutral_type = param_type_overrides
+                .get(&p.position)
+                .or(p.neutral_type.as_ref())
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
             AnalyzedParam {
                 name,
                 neutral_type,
@@ -198,6 +280,7 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         .collect();
 
     reject_unresolved_params(&params)?;
+    reject_untyped_params(&query.name, &params, placeholders.has_positional())?;
 
     for opt_name in &query.annotations.optional_params {
         for p in &mut params {
@@ -800,7 +883,7 @@ INSERT INTO users VALUES ($1, $2, $3, $4, $5, $6, $7, $8);",
         let query = parse_query(
             "-- @name InsertNoSchema
 -- @returns :exec
-INSERT INTO t VALUES ($1, $2::text);",
+INSERT INTO t VALUES ($1::int, $2::text);",
         )
         .unwrap();
         let result = analyze(&catalog, &query).unwrap();
@@ -819,7 +902,7 @@ INSERT INTO t VALUES ($1, $2::text);",
         let query = parse_query(
             "-- @name InsertNoSchemaCols
 -- @returns :exec
-INSERT INTO t (a, b) VALUES ($1, $2);",
+INSERT INTO t (a, b) VALUES ($1::int, $2::text);",
         )
         .unwrap();
         let result = analyze(&catalog, &query).unwrap();
@@ -1949,7 +2032,7 @@ SELECT * FROM (SELECT id, age FROM users WHERE age > ?) sub WHERE sub.id > ?;",
         let query = crate::parser::parse_query_with_dialect(
             "-- @name AgePlus
 -- @returns :many
-SELECT age + ? AS x FROM users;",
+SELECT age + CAST(? AS INT) AS x FROM users;",
             &SqlDialect::MySQL,
         )
         .unwrap();

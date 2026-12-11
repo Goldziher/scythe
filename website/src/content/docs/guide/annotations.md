@@ -201,6 +201,22 @@ value must be a neutral type: a scalar (`string`, `int64`, `float64`, `json`, ..
 `enum::<name>`, `composite::<name>`, or `json_typed<<type>>`. An unknown column or an invalid neutral
 type is an error. Use `@json` when you want a typed object from a JSON column.
 
+`-- @type $N = <neutral_type>` declares the type of parameter `$N` instead. It is the escape hatch for
+a placeholder no cast can type, such as the key of a `json ->` accessor:
+
+```sql
+-- @name FindByAttribute
+-- @returns :many
+-- @param $1 attribute
+-- @type $1 = string
+SELECT id FROM users WHERE attrs -> $1 IS NOT NULL;
+```
+
+It replaces any inferred type for that parameter and combines with `-- @param $N name`. A `$N` the
+query does not use, a second `@type $N` for the same placeholder, and one that disagrees with an
+explicit cast on that placeholder (`$1::int` with `@type $1 = string`) are errors. A column literally
+named `$1` cannot take a `@type` override, because `@type $N` always targets the numbered parameter.
+
 ## @deprecated
 
 Marks a query as deprecated. The generated code will include deprecation annotations in languages that support them.
