@@ -1,6 +1,6 @@
 //! Parse-failure rules (`SC-PARSE01`, `SC-PARSE02`) — a query that never
 //! became an [`scythe_core::analyzer::AnalyzedQuery`], so no other rule ever
-//! saw it.
+//! saw it — and `SC-PARSE04`, a statement `scythe audit` kept as text.
 //!
 //! Both rules leave [`LintRule::check_query`] and [`LintRule::check_catalog`]
 //! at their no-op defaults, for the same structural reason the provenance and
@@ -12,9 +12,10 @@
 //! They live in [`crate::registry::parse_registry`], **not** in
 //! [`crate::registry::default_registry`] — same reasoning as
 //! [`crate::rules::provenance`]: putting them in the default registry would
-//! have `scythe lint` and `scythe audit --list-rules` advertise two rules
-//! neither can ever emit through `check_query`/`check_catalog`, and would
-//! move the documented "59 built-in rules" figure.
+//! have `scythe lint` advertise rules it can never emit through
+//! `check_query`/`check_catalog`, and would move the documented "59 built-in
+//! rules" figure. `scythe audit --list-rules` reads this registry in addition,
+//! because audit does emit them.
 //!
 //! Unlike the provenance and drift rules, these two are not scoped to a
 //! single check-time command: `scythe check`, `scythe lint`, and
@@ -89,6 +90,36 @@ impl LintRule for UnanalyzableQuery {
     }
     fn description(&self) -> &'static str {
         "Query parsed but failed semantic analysis, so no rule could examine it"
+    }
+}
+
+/// `SC-PARSE04` — a PostgreSQL maintenance statement (`REINDEX`, `CLUSTER`,
+/// `DO`, `CREATE PUBLICATION`, `VACUUM` with an option list) that the SQL
+/// parser has no grammar for, so `scythe audit` kept it as source text and the
+/// built-in rules never examined it.
+///
+/// `Warn` by default: the statement is valid SQL and the audit is not
+/// incomplete in the way an unparseable statement makes it, but the coverage
+/// loss is made visible. Like `SC-PARSE01`/`SC-PARSE02` it is emitted outside
+/// `check_query`, so it lives in [`crate::registry::parse_registry`].
+pub struct UnanalysedStatement;
+
+impl LintRule for UnanalysedStatement {
+    fn id(&self) -> &'static str {
+        "SC-PARSE04"
+    }
+    fn name(&self) -> &'static str {
+        "unanalysed-statement"
+    }
+    fn category(&self) -> RuleCategory {
+        RuleCategory::Parse
+    }
+    fn default_severity(&self) -> Severity {
+        Severity::Warn
+    }
+    fn description(&self) -> &'static str {
+        "A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading \
+         keywords and not examined by built-in rules"
     }
 }
 
@@ -176,13 +207,17 @@ mod tests {
     use super::*;
 
     fn all_rules() -> Vec<&'static dyn LintRule> {
-        vec![&UnparseableQuery as &dyn LintRule, &UnanalyzableQuery]
+        vec![
+            &UnparseableQuery as &dyn LintRule,
+            &UnanalyzableQuery,
+            &UnanalysedStatement,
+        ]
     }
 
     #[test]
     fn ids_are_unique_and_in_declared_order() {
         let ids: Vec<&str> = all_rules().iter().map(|r| r.id()).collect();
-        assert_eq!(ids, vec!["SC-PARSE01", "SC-PARSE02"]);
+        assert_eq!(ids, vec!["SC-PARSE01", "SC-PARSE02", "SC-PARSE04"]);
     }
 
     #[test]
@@ -193,9 +228,10 @@ mod tests {
     }
 
     #[test]
-    fn both_rules_default_to_error() {
+    fn parse_rules_default_to_their_documented_severity() {
         assert_eq!(UnparseableQuery.default_severity(), Severity::Error);
         assert_eq!(UnanalyzableQuery.default_severity(), Severity::Error);
+        assert_eq!(UnanalysedStatement.default_severity(), Severity::Warn);
     }
 
     /// If either rule ever grows a real `check_query`/`check_catalog`

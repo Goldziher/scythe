@@ -145,6 +145,17 @@ pub struct Violation {
     pub fix: Option<LintFix>,
 }
 
+/// A statement the SQL parser has no grammar for but that
+/// [`scythe_core::maintenance`] recognises, handed to
+/// [`LintRule::check_unparsed`](crate::rule::LintRule::check_unparsed).
+#[derive(Debug, Clone, Copy)]
+pub struct UnparsedStatement<'a> {
+    /// Which maintenance statement this is.
+    pub kind: scythe_core::maintenance::MaintenanceKind,
+    /// The statement's source text, without its trailing `;`.
+    pub text: &'a str,
+}
+
 pub struct LintContext<'a> {
     pub sql: &'a str,
     pub stmt: &'a sqlparser::ast::Statement,

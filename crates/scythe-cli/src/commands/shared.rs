@@ -500,12 +500,13 @@ pub fn resolve_globs(
     Ok(paths)
 }
 
-/// Effective severity of `SC-PARSE01` (query fails to parse) and
-/// `SC-PARSE02` (query fails to analyze), resolved once from
+/// Effective severity of `SC-PARSE01` (query fails to parse),
+/// `SC-PARSE02` (query fails to analyze) and `SC-PARSE04` (audit kept a
+/// maintenance statement as text), resolved once from
 /// [`scythe_lint::parse_registry`] after applying `scythe.toml`'s `[lint]`
 /// table.
 ///
-/// Both findings are produced outside the `LintRule::check_*` path -- a
+/// These findings are produced outside the `LintRule::check_*` path -- a
 /// query that fails to parse never becomes an `AnalyzedQuery`, so there is
 /// no `LintContext` to run a rule against -- so they cannot pick up their
 /// severity by being iterated out of a [`scythe_lint::RuleRegistry`]'s
@@ -521,16 +522,19 @@ pub fn resolve_globs(
 pub struct ParseSeverities {
     pub unparseable: scythe_lint::types::Severity,
     pub unanalyzable: scythe_lint::types::Severity,
+    /// `SC-PARSE04`: a maintenance statement `scythe audit` kept as text.
+    pub unanalysed: scythe_lint::types::Severity,
 }
 
 impl ParseSeverities {
-    /// Resolve both parse-failure severities against `registry`.
+    /// Resolve the parse severities against `registry`.
     pub fn from_registry(registry: &scythe_lint::RuleRegistry) -> Self {
         use scythe_lint::rules::parse;
 
         Self {
             unparseable: registry.effective_severity(&parse::UnparseableQuery),
             unanalyzable: registry.effective_severity(&parse::UnanalyzableQuery),
+            unanalysed: registry.effective_severity(&parse::UnanalysedStatement),
         }
     }
 }
@@ -659,14 +663,15 @@ mod tests {
     }
 
     /// Unconfigured, `ParseSeverities` must reflect `parse_registry`'s own
-    /// defaults (both `Error`) rather than a second, hand-written copy of
+    /// defaults (`Error`, `Error` and `Warn`) rather than a second, hand-written copy of
     /// them -- a change to either rule's `default_severity()` must show up
     /// here automatically.
     #[test]
-    fn parse_severities_default_to_error() {
+    fn parse_severities_default_to_the_registry_defaults() {
         let severities = ParseSeverities::from_registry(&scythe_lint::parse_registry());
         assert_eq!(severities.unparseable, scythe_lint::types::Severity::Error);
         assert_eq!(severities.unanalyzable, scythe_lint::types::Severity::Error);
+        assert_eq!(severities.unanalysed, scythe_lint::types::Severity::Warn);
     }
 
     /// The behaviour this struct exists for: `[lint.rules]` overrides
@@ -682,11 +687,15 @@ mod tests {
         config
             .rules
             .insert("SC-PARSE02".to_string(), scythe_lint::types::Severity::Off);
+        config
+            .rules
+            .insert("SC-PARSE04".to_string(), scythe_lint::types::Severity::Error);
         registry.apply_config(&config);
 
         let severities = ParseSeverities::from_registry(&registry);
         assert_eq!(severities.unparseable, scythe_lint::types::Severity::Warn);
         assert_eq!(severities.unanalyzable, scythe_lint::types::Severity::Off);
+        assert_eq!(severities.unanalysed, scythe_lint::types::Severity::Error);
     }
 
     #[test]

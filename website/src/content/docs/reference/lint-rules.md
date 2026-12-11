@@ -161,6 +161,29 @@ Drift severities come from the same `[lint]` table as every other rule:
 drift = "off"           # skip drift checking entirely
 ```
 
+## Parse rules (3)
+
+`SC-PARSE01` (a query or statement fails to parse), `SC-PARSE02` (a query fails analysis) and `SC-PARSE04`
+(`scythe audit` kept a statement as source text) are not produced through `check_query`, so they live in their own
+registry (category `parse`) and are not part of the 58. `scythe audit --list-rules` and `--explain` list them.
+
+| ID | Name | Description | Default |
+|----|------|-------------|---------|
+| `SC-PARSE01` | `unparseable-query` | Query SQL text could not be parsed, so no rule could examine it | Error |
+| `SC-PARSE02` | `unanalyzable-query` | Query parsed but failed semantic analysis, so no rule could examine it | Error |
+| `SC-PARSE04` | `unanalysed-statement` | A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading keywords and not examined by built-in rules | Warn |
+
+Like every other rule, they are configurable, and `SC-PARSE04` can be suppressed inline with
+`-- scythe-audit: ignore[SC-PARSE04]`:
+
+```toml
+[lint.rules]
+"SC-PARSE04" = "off"    # do not report unanalysed maintenance statements
+
+[lint.categories]
+parse = "off"           # turn every parse rule off
+```
+
 ## Sqruff rules
 
 Scythe integrates [sqruff](https://github.com/quarylabs/sqruff) for SQL formatting and style linting. Sqruff violations are prefixed with `SQ-` followed by the sqruff rule code.

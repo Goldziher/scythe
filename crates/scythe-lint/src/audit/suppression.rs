@@ -33,12 +33,15 @@
 //!
 //! The statement index is computed the same way a caller iterating
 //! [`sqlparser::parser::Parser::parse_sql`]'s output would number statements:
-//! it advances by one for every top-level `;` encountered. A caller must
+//! it advances by one for every top-level terminating `;` encountered. A `;`
+//! inside a string literal, quoted identifier, comment or dollar-quoted body
+//! (`DO $$ BEGIN PERFORM 1; END $$;` is one statement) does not count. A caller must
 //! look a suppression up by that same 0-based enumeration index (`idx` in
 //! `for (idx, stmt) in statements.iter().enumerate()`), not by a computed
 //! source line.
 
 use ahash::{AHashMap, AHashSet};
+use scythe_core::{SqlDialect, statement_terminator_offsets};
 
 /// The literal prefix that introduces a suppression annotation.
 const ANNOTATION_PREFIX: &str = "-- scythe-audit: ignore[";
@@ -52,18 +55,25 @@ pub struct SuppressionSet {
 
 impl SuppressionSet {
     /// Parse a complete SQL string and build the suppression set from every
-    /// `-- scythe-audit: ignore[…]` annotation found in it.
-    pub fn parse(sql: &str) -> Self {
+    /// `-- scythe-audit: ignore[…]` annotation found in it. `dialect` decides
+    /// which `;` end a statement (a `;` inside a string, comment or, where the
+    /// dialect has them, dollar-quoted body does not).
+    pub fn parse(sql: &str, dialect: &SqlDialect) -> Self {
         let mut set = Self::default();
 
         let lines: Vec<&str> = sql.split('\n').collect();
         let n = lines.len();
+        let terminators = statement_terminator_offsets(sql, dialect);
+        let mut line_start = 0usize;
 
         let mut pending: AHashSet<String> = AHashSet::new();
         let mut stmt_index: usize = 0;
 
         let mut i = 0;
         while i < n {
+            let this_line_start = line_start;
+            let line_end = line_start + lines[i].len();
+            line_start = line_end + 1;
             let trimmed = lines[i].trim();
             if trimmed.is_empty() {
                 pending.clear();
@@ -91,12 +101,12 @@ impl SuppressionSet {
                 set.by_statement.entry(stmt_index).or_default().extend(ids_to_attach);
             }
 
-            // Advance the statement counter once per top-level `;` crossed
+            // Advance the statement counter once per terminating `;` crossed
             // on this line. A statement that shares a line with an earlier,
             // annotated statement (`DROP TABLE a; DROP TABLE b;`) must land
             // on its own, later index rather than inheriting the first
             // statement's suppression.
-            stmt_index += lines[i].matches(';').count();
+            stmt_index += terminators_in(&terminators, this_line_start, line_end);
 
             i += 1;
         }
@@ -116,6 +126,11 @@ impl SuppressionSet {
     pub fn is_empty(&self) -> bool {
         self.by_statement.is_empty()
     }
+}
+
+/// How many of the sorted `terminators` offsets lie in `start..end`.
+fn terminators_in(terminators: &[usize], start: usize, end: usize) -> usize {
+    terminators.partition_point(|offset| *offset < end) - terminators.partition_point(|offset| *offset < start)
 }
 
 /// Attempt to parse a trimmed line as a `-- scythe-audit: ignore[ID,...]`
@@ -159,7 +174,7 @@ mod tests {
     #[test]
     fn single_rule_ignore_suppresses_next_statement() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON users TO bob;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC01", 0));
     }
@@ -167,7 +182,7 @@ mod tests {
     #[test]
     fn multi_rule_ignore_suppresses_both_ids() {
         let sql = "-- scythe-audit: ignore[SC-SEC01,SC-SEC02]\nSELECT 1;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC01", 0));
         assert!(set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC03", 0));
@@ -177,14 +192,14 @@ mod tests {
     fn reason_clause_is_parsed_and_discarded() {
         let sql = r#"-- scythe-audit: ignore[SC-SEC01] reason="vetted"
 SELECT pg_read_file('foo');"#;
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC01", 0));
     }
 
     #[test]
     fn stacked_annotations_union_ids() {
         let sql = "-- scythe-audit: ignore[SC-SEC01]\n-- scythe-audit: ignore[SC-SEC02]\nSELECT 1;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC01", 0));
         assert!(set.is_suppressed("SC-SEC02", 0));
     }
@@ -192,7 +207,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn multi_line_statement_suppressed_at_single_statement_index() {
         let sql = "-- scythe-audit: ignore[SC-SEC08]\nSELECT *\nFROM a, b\nWHERE a.id = b.id;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC08", 0));
         // There is only ever one statement here, so index 1 is meaningless,
         // but it must not spuriously appear suppressed either.
@@ -202,7 +217,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn blank_line_terminates_suppression_scope() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON a TO x;\n\nGRANT ALL ON b TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC02", 1));
     }
@@ -210,7 +225,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn semicolon_terminates_statement() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON a TO x;\nGRANT ALL ON b TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC02", 1));
     }
@@ -221,7 +236,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn two_statements_on_one_line_only_first_is_suppressed() {
         let sql = "-- scythe-audit: ignore[SC-MIG01]\nDROP TABLE a; DROP TABLE b;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(
             set.is_suppressed("SC-MIG01", 0),
             "the first statement on the annotated line must be suppressed"
@@ -241,7 +256,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn blank_line_between_annotation_and_statement_drops_the_suppression() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\n\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(
             !set.is_suppressed("SC-SEC02", 0),
             "a blank line between the annotation and the statement must drop the suppression"
@@ -251,7 +266,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn annotation_at_eof_with_no_following_statement_is_harmless() {
         let sql = "SELECT 1;\n-- scythe-audit: ignore[SC-SEC02]";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(!set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC02", 1));
     }
@@ -259,49 +274,98 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn ordinary_comment_does_not_consume_pending_suppression() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\n-- just a comment\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC02", 0));
     }
 
     #[test]
     fn malformed_annotation_empty_brackets_is_silently_ignored() {
         let sql = "-- scythe-audit: ignore[]\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_empty());
     }
 
     #[test]
     fn malformed_annotation_space_in_id_is_silently_ignored() {
         let sql = "-- scythe-audit: ignore[SC SEC01]\nSELECT 1;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_empty());
     }
 
     #[test]
     fn is_suppressed_returns_false_for_unknown_id() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(!set.is_suppressed("SC-SEC99", 0));
     }
 
     #[test]
     fn is_suppressed_returns_true_for_known_id_on_suppressed_statement() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_suppressed("SC-SEC02", 0));
     }
 
     #[test]
     fn unsuppressed_statement_returns_false() {
         let sql = "GRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(!set.is_suppressed("SC-SEC02", 0));
+    }
+
+    /// A `;` inside a `DO` body is not a statement boundary, so the suppression
+    /// after the block lands on the statement that follows it.
+    #[test]
+    fn suppression_after_a_do_block_applies_to_the_next_statement() {
+        let sql = "DO $$ BEGIN PERFORM 1; PERFORM 2; END $$;\n-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON x TO y;\nGRANT ALL ON z TO w;";
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
+        assert!(!set.is_suppressed("SC-SEC02", 0));
+        assert!(set.is_suppressed("SC-SEC02", 1));
+        assert!(!set.is_suppressed("SC-SEC02", 2));
+        assert!(!set.is_suppressed("SC-SEC02", 3));
+    }
+
+    /// Semicolons in strings and comments do not advance the statement index.
+    #[test]
+    fn semicolons_in_strings_and_comments_do_not_count() {
+        let sql = "SELECT ';', 1; /* a; b */\n-- note; here\n-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON x TO y;";
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
+        assert!(set.is_suppressed("SC-SEC02", 1));
+        assert!(!set.is_suppressed("SC-SEC02", 0));
+        assert!(!set.is_suppressed("SC-SEC02", 2));
+    }
+
+    /// A multi-line `DO` body with inner semicolons is one statement.
+    #[test]
+    fn multi_line_dollar_body_is_one_statement() {
+        let sql =
+            "-- scythe-audit: ignore[SC-SEC02]\nDO $body$\nBEGIN\n  PERFORM 1;\nEND\n$body$;\nGRANT ALL ON x TO y;";
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
+        assert!(set.is_suppressed("SC-SEC02", 0));
+        assert!(!set.is_suppressed("SC-SEC02", 1));
     }
 
     #[test]
     fn is_empty_when_no_annotations() {
         let sql = "SELECT 1; SELECT 2;";
-        let set = SuppressionSet::parse(sql);
+        let set = SuppressionSet::parse(sql, &SqlDialect::PostgreSQL);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn mysql_backslash_escaped_quote_does_not_end_the_string_early() {
+        let sql = "SELECT 'it\\'s';\n-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON users TO bob;\nGRANT ALL ON posts TO bob;";
+        let set = SuppressionSet::parse(sql, &SqlDialect::MySQL);
+        assert!(set.is_suppressed("SC-SEC02", 1));
+        assert!(!set.is_suppressed("SC-SEC02", 2));
+    }
+
+    #[test]
+    fn sqlite_does_not_treat_dollar_signs_as_quotes() {
+        let sql =
+            "SELECT $$;\n-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON users TO bob;\nGRANT ALL ON posts TO bob;";
+        let set = SuppressionSet::parse(sql, &SqlDialect::SQLite);
+        assert!(set.is_suppressed("SC-SEC02", 1));
+        assert!(!set.is_suppressed("SC-SEC02", 2));
     }
 }

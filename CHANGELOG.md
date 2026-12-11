@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
+  clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
+  the clause exactly as written (issue #317). `scythe audit` reads them too.
+- `LintRule::check_unparsed` lets an audit rule inspect a PostgreSQL maintenance
+  statement the parser has no grammar for, by kind and source text.
+
 ### Changed
 
 - `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
@@ -78,6 +86,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
   assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
   instead of being ignored.
+- `scythe audit` and schema loading accept the PostgreSQL maintenance statements
+  `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option
+  list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
+  exits 1, and they add nothing to the catalog (issue #343). Because built-in
+  rules cannot inspect them, audit reports each one as an `SC-PARSE04` warning
+  that carries the SQL parser's error message. `SC-PARSE04` is configurable
+  through `[lint.rules]` and `[lint.categories]`, can be suppressed inline, and is
+  listed by `scythe audit --list-rules`. Anything such a statement does, such as
+  DDL inside a `DO` body, is not seen by the catalog.
+- `scythe audit` inline suppressions keep applying to the intended statement after
+  an earlier statement in the file failed to parse or after a `DO $$ ... $$`
+  block: a `;` inside a string, comment or dollar-quoted body no longer counts as a
+  statement boundary. Statements are counted with the lexical rules of the audited
+  dialect, so a MySQL `'it\'s'` literal no longer hides the statements after it.
+- `FOR NO KEY UPDATE` and `FOR KEY SHARE` inside a string, quoted identifier,
+  comment or dollar-quoted body are no longer mistaken for row-locking clauses,
+  and a column such as `x_for` no longer matches the `FOR` keyword.
+- The partial-index predicate of `ON CONFLICT (cols) WHERE ... DO ...` is located
+  on the text outside strings, quoted identifiers and dollar-quoted bodies, so a
+  quoted `"where"` or `"do"` identifier or a `$` inside a name no longer confuses it.
 
 ## [0.21.1] - 2026-12-02
 

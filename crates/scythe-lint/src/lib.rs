@@ -17,6 +17,6 @@ pub use reporters::{Finding, Format, emit as emit_findings, extract_cwe};
 pub use rule::LintRule;
 pub use sqruff_adapter::{SqruffConfigError, SqruffLinter, SqruffViolation};
 pub use types::{
-    KNOWN_ENGINE_ALIASES, LintConfig, LintContext, LintFix, RuleCategory, Severity, SqruffConfig, Violation,
-    parse_engine_dialect,
+    KNOWN_ENGINE_ALIASES, LintConfig, LintContext, LintFix, RuleCategory, Severity, SqruffConfig, UnparsedStatement,
+    Violation, parse_engine_dialect,
 };

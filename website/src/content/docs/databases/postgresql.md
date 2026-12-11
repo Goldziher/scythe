@@ -76,6 +76,8 @@ SELECT id, name, email FROM users WHERE id = $1;
 - Parameter placeholders use `$N` syntax (`$1`, `$2`, ...)
 - `RETURNING` clause support for `:one` and `:many` on INSERT/UPDATE/DELETE
 - `ON CONFLICT` (UPSERT) is fully supported
+- Row-locking clauses `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `OF table`, `NOWAIT` and `SKIP LOCKED`, are supported; the generated query keeps the clause as written
+- Schema files may contain `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option list; they are skipped and add nothing to the catalog. Anything such a statement does is not seen either: tables created by DDL inside a `DO` body are not in the catalog
 - `SERIAL` / `BIGSERIAL` columns are automatically marked NOT NULL
 
 ## Nested aggregates
