@@ -499,8 +499,10 @@ fn preprocess_postgres_sql(sql: &str) -> String {
 ///
 /// Only code is rewritten: the text of string literals, quoted identifiers,
 /// comments and dollar-quoted bodies is never touched. Blanking keeps the
-/// text's length and line breaks, so every parser error position and byte
-/// offset computed on the result is also valid in `sql`. For parsing only:
+/// text's byte length and line breaks, so a byte offset or line found in the
+/// result is also valid in `sql`. A column counts characters and a multibyte
+/// character in a blanked comment becomes several spaces, so resolve a
+/// line/column location against the result, not `sql`. For parsing only:
 /// callers keep the original SQL for codegen and runtime.
 pub fn rewrite_postgres_row_locks(sql: &str) -> String {
     let mask = code_mask(sql, LexOptions::POSTGRESQL);
@@ -1534,46 +1536,54 @@ SELECT id FROM users WHERE id = $1";
 
     #[test]
     fn test_preprocess_postgres_rewrites_only_row_lock_strengths() {
-        let cases = [
-            ("SELECT 1 FOR NO KEY UPDATE", "SELECT 1 FOR UPDATE"),
-            ("SELECT 1 FOR KEY SHARE", "SELECT 1 FOR SHARE"),
+        let blank = |count: usize| " ".repeat(count);
+        let rewritten = [
             (
-                "SELECT 1 FOR NO KEY UPDATE OF t NOWAIT",
-                "SELECT 1 FOR UPDATE OF t NOWAIT",
+                "SELECT 1 FOR NO KEY UPDATE".to_string(),
+                format!("SELECT 1 FOR {}UPDATE", blank(7)),
             ),
             (
-                "SELECT 1 FROM (SELECT 1 FOR KEY SHARE) s FOR NO KEY UPDATE SKIP LOCKED",
-                "SELECT 1 FROM (SELECT 1 FOR SHARE) s FOR UPDATE SKIP LOCKED",
-            ),
-            ("SELECT 'FOR NO KEY UPDATE' FROM t", "SELECT 'FOR NO KEY UPDATE' FROM t"),
-            ("SELECT 1 -- FOR KEY SHARE\n", "SELECT 1 -- FOR KEY SHARE\n"),
-            (r#"SELECT "for key share" FROM t"#, r#"SELECT "for key share" FROM t"#),
-            ("SELECT $$ FOR NO KEY UPDATE $$", "SELECT $$ FOR NO KEY UPDATE $$"),
-            ("SELECT $a$ FOR KEY SHARE $a$", "SELECT $a$ FOR KEY SHARE $a$"),
-            ("SELECT 1 /* FOR KEY SHARE */", "SELECT 1 /* FOR KEY SHARE */"),
-            (
-                "SELECT 1 /* a /* FOR KEY SHARE */ FOR NO KEY UPDATE */",
-                "SELECT 1 /* a /* FOR KEY SHARE */ FOR NO KEY UPDATE */",
+                "SELECT 1 FOR KEY SHARE".to_string(),
+                format!("SELECT 1 FOR {}SHARE", blank(4)),
             ),
             (
-                r"SELECT E'it\'s FOR KEY SHARE' FROM t",
-                r"SELECT E'it\'s FOR KEY SHARE' FROM t",
+                "SELECT 1 FOR NO KEY UPDATE OF t NOWAIT".to_string(),
+                format!("SELECT 1 FOR {}UPDATE OF t NOWAIT", blank(7)),
             ),
-            ("SELECT x_for FROM t FOR KEY SHARE", "SELECT x_for FROM t FOR SHARE"),
-            ("SELECT x_for, for$1 FROM t", "SELECT x_for, for$1 FROM t"),
-            ("SELECT x$for key share FROM t", "SELECT x$for key share FROM t"),
-            ("SELECT 1 FOR UPDATE", "SELECT 1 FOR UPDATE"),
-            ("SELECT 1 FOR NO", "SELECT 1 FOR NO"),
-            ("SELECT 1 FOR KEYS", "SELECT 1 FOR KEYS"),
+            (
+                "SELECT 1 FROM (SELECT 1 FOR KEY SHARE) s FOR NO KEY UPDATE SKIP LOCKED".to_string(),
+                format!(
+                    "SELECT 1 FROM (SELECT 1 FOR {}SHARE) s FOR {}UPDATE SKIP LOCKED",
+                    blank(4),
+                    blank(7)
+                ),
+            ),
+            (
+                "SELECT x_for FROM t FOR KEY SHARE".to_string(),
+                format!("SELECT x_for FROM t FOR {}SHARE", blank(4)),
+            ),
         ];
-        for (input, expected) in cases {
-            let rewritten = preprocess_postgres_sql(input);
-            let words = |text: &str| text.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-            assert_eq!(words(&rewritten), words(expected), "{input}");
-            assert_eq!(rewritten.len(), input.len(), "length must be preserved: {input}");
-            if expected == input {
-                assert_eq!(rewritten, input);
-            }
+        for (input, expected) in rewritten {
+            assert_eq!(preprocess_postgres_sql(&input), expected, "{input}");
+        }
+
+        let untouched = [
+            "SELECT 'FOR NO KEY UPDATE' FROM t",
+            "SELECT 1 -- FOR KEY SHARE\n",
+            r#"SELECT "for key share" FROM t"#,
+            "SELECT $$ FOR NO KEY UPDATE $$",
+            "SELECT $a$ FOR KEY SHARE $a$",
+            "SELECT 1 /* FOR KEY SHARE */",
+            "SELECT 1 /* a /* FOR KEY SHARE */ FOR NO KEY UPDATE */",
+            r"SELECT E'it\'s FOR KEY SHARE' FROM t",
+            "SELECT x_for, for$1 FROM t",
+            "SELECT x$for key share FROM t",
+            "SELECT 1 FOR UPDATE",
+            "SELECT 1 FOR NO",
+            "SELECT 1 FOR KEYS",
+        ];
+        for input in untouched {
+            assert_eq!(preprocess_postgres_sql(input), input);
         }
     }
 

@@ -11,10 +11,12 @@ use crate::dialect::SqlDialect;
 /// Which string literals treat a backslash as an escape character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackslashEscapes {
-    /// No literal does (standard SQL, SQLite, SQL Server, Oracle, Snowflake).
+    /// No literal does (standard SQL, SQLite, SQL Server, Oracle).
     Never,
     /// Only `E'...'` literals do (PostgreSQL).
     EscapeStringsOnly,
+    /// Every `'...'` literal does, but not a `"..."` quoted identifier (Snowflake).
+    SingleQuotedStrings,
     /// Every `'...'` and `"..."` literal does (MySQL, MariaDB).
     AllStrings,
 }
@@ -28,40 +30,72 @@ pub(crate) struct LexOptions {
     pub dollar_quotes: bool,
     /// Which literals honour backslash escapes.
     pub backslash_escapes: BackslashEscapes,
+    /// Whether `#` starts a comment that runs to the end of the line.
+    pub hash_comments: bool,
+    /// Whether `//` starts a comment that runs to the end of the line.
+    pub double_slash_comments: bool,
+    /// Whether backticks quote an identifier, with a doubled backtick as the escape.
+    pub backtick_identifiers: bool,
+    /// Whether `[...]` quotes an identifier, with `]]` as the escape.
+    pub bracket_identifiers: bool,
 }
 
 impl LexOptions {
+    /// Standard SQL: no nested comments, dollar quotes, backslash escapes,
+    /// `#` or `//` comments, or backtick and bracket identifiers.
+    const STANDARD: Self = Self {
+        nested_comments: false,
+        dollar_quotes: false,
+        backslash_escapes: BackslashEscapes::Never,
+        hash_comments: false,
+        double_slash_comments: false,
+        backtick_identifiers: false,
+        bracket_identifiers: false,
+    };
+
     /// PostgreSQL's rules, also the ones used for PostgreSQL-only rewrites.
     pub(crate) const POSTGRESQL: Self = Self {
         nested_comments: true,
         dollar_quotes: true,
         backslash_escapes: BackslashEscapes::EscapeStringsOnly,
+        ..Self::STANDARD
     };
 
     /// The rules of `dialect`.
+    ///
+    /// Each rule follows the `sqlparser` tokenizer of that dialect where the
+    /// tokenizer sets it on purpose (nested comments, `#` and `//` comments,
+    /// backslash escapes, which identifier quotes exist). Where `sqlparser`
+    /// only inherits a generic default that the database does not share, the
+    /// database wins: `$$ ... $$` is a quoted body only in PostgreSQL and
+    /// Snowflake, and backticks quote identifiers only in MySQL and SQLite.
     pub(crate) fn for_dialect(dialect: &SqlDialect) -> Self {
         match dialect {
             SqlDialect::PostgreSQL => Self::POSTGRESQL,
             SqlDialect::MySQL => Self {
-                nested_comments: false,
-                dollar_quotes: false,
                 backslash_escapes: BackslashEscapes::AllStrings,
+                hash_comments: true,
+                backtick_identifiers: true,
+                ..Self::STANDARD
             },
             SqlDialect::MsSql => Self {
                 nested_comments: true,
-                dollar_quotes: false,
-                backslash_escapes: BackslashEscapes::Never,
+                bracket_identifiers: true,
+                ..Self::STANDARD
             },
             SqlDialect::Snowflake => Self {
-                nested_comments: false,
                 dollar_quotes: true,
-                backslash_escapes: BackslashEscapes::Never,
+                backslash_escapes: BackslashEscapes::SingleQuotedStrings,
+                hash_comments: true,
+                double_slash_comments: true,
+                ..Self::STANDARD
             },
-            SqlDialect::SQLite | SqlDialect::Oracle => Self {
-                nested_comments: false,
-                dollar_quotes: false,
-                backslash_escapes: BackslashEscapes::Never,
+            SqlDialect::SQLite => Self {
+                backtick_identifiers: true,
+                bracket_identifiers: true,
+                ..Self::STANDARD
             },
+            SqlDialect::Oracle => Self::STANDARD,
         }
     }
 }
@@ -80,7 +114,11 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 ///   [`LexOptions::backslash_escapes`] says so (for PostgreSQL only after an
 ///   `E` / `e` that is not the tail of a longer word, `E'...'`);
 /// - `"..."` with `""` as the escape (and `\` escapes for MySQL);
-/// - `-- ...` to the end of the line;
+/// - backtick identifiers when [`LexOptions::backtick_identifiers`] and `[...]`
+///   identifiers when [`LexOptions::bracket_identifiers`];
+/// - `-- ...` to the end of the line, and likewise `# ...` when
+///   [`LexOptions::hash_comments`] and `// ...` when
+///   [`LexOptions::double_slash_comments`];
 /// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
 /// - `$$ ... $$` and `$tag$ ... $tag$` when [`LexOptions::dollar_quotes`].
 ///
@@ -93,14 +131,22 @@ pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
     let mut outside = vec![true; bytes.len()];
     let mut index = 0usize;
     while index < bytes.len() {
-        let Some(end) = region_end(sql, index, options) else {
+        let Some(region) = region_at(sql, index, options) else {
             index = word_end(bytes, index);
             continue;
         };
-        outside[index..end].fill(false);
-        index = end;
+        outside[index..region.end].fill(false);
+        index = region.end;
     }
     outside
+}
+
+/// For every byte of `sql`, whether it is code (`true`) or inside a string
+/// literal, quoted identifier, comment or dollar-quoted body (`false`) under
+/// the lexical rules of `dialect`. Delimiters belong to the region they open
+/// and close, so a `--` comment's own bytes are `false`.
+pub fn code_byte_mask(sql: &str, dialect: &SqlDialect) -> Vec<bool> {
+    sql_outside_mask(sql, LexOptions::for_dialect(dialect))
 }
 
 /// Whether `byte` can be part of an unquoted PostgreSQL identifier or keyword:
@@ -140,12 +186,6 @@ pub(crate) fn terminator_offsets(sql: &str, options: LexOptions) -> Vec<usize> {
         .filter(|(_, (is_code, byte))| *is_code && *byte == b';')
         .map(|(offset, _)| offset)
         .collect()
-}
-
-/// Byte offsets of every statement-terminating `;` in `sql`, under the lexical
-/// rules of `dialect` (see [`terminator_offsets`]).
-pub fn statement_terminator_offsets(sql: &str, dialect: &SqlDialect) -> Vec<usize> {
-    terminator_offsets(sql, LexOptions::for_dialect(dialect))
 }
 
 /// What a [`Token`] is.
@@ -191,12 +231,12 @@ pub(crate) fn code_token_iter(sql: &str, options: LexOptions) -> impl Iterator<I
     std::iter::from_fn(move || {
         while index < bytes.len() {
             let byte = bytes[index];
-            let (kind, end) = if let Some(end) = region_end(sql, index, options) {
-                if matches!(byte, b'-' | b'/') {
-                    index = end;
+            let (kind, end) = if let Some(region) = region_at(sql, index, options) {
+                if region.is_comment {
+                    index = region.end;
                     continue;
                 }
-                (TokenKind::Quoted, end)
+                (TokenKind::Quoted, region.end)
             } else if starts_word(byte) {
                 (TokenKind::Word, word_end(bytes, index))
             } else if byte.is_ascii_whitespace() {
@@ -232,27 +272,53 @@ fn dollar_quote_delimiter(value: &str) -> Option<usize> {
     valid.then_some(closing + 1)
 }
 
-/// Byte offset just past the region that opens at `start`, or `None` when
-/// `start` does not open one.
-fn region_end(sql: &str, start: usize, options: LexOptions) -> Option<usize> {
+/// A string literal, quoted identifier, comment or dollar-quoted body.
+struct Region {
+    /// Byte offset just past the region.
+    end: usize,
+    is_comment: bool,
+}
+
+impl Region {
+    fn comment(end: usize) -> Self {
+        Self { end, is_comment: true }
+    }
+
+    fn quoted(end: usize) -> Self {
+        Self { end, is_comment: false }
+    }
+}
+
+/// The region that opens at `start`, or `None` when `start` does not open one.
+fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
     let bytes = sql.as_bytes();
+    let next_is = |byte: u8| bytes.get(start + 1) == Some(&byte);
     match bytes[start] {
         b'\'' => {
             let backslash = match options.backslash_escapes {
                 BackslashEscapes::Never => false,
                 BackslashEscapes::EscapeStringsOnly => is_escape_string(bytes, start),
-                BackslashEscapes::AllStrings => true,
+                BackslashEscapes::SingleQuotedStrings | BackslashEscapes::AllStrings => true,
             };
-            Some(quoted_end(bytes, start, backslash))
+            Some(Region::quoted(quoted_end(bytes, start, b'\'', backslash)))
         }
-        b'"' => Some(quoted_end(
+        b'"' => Some(Region::quoted(quoted_end(
             bytes,
             start,
+            b'"',
             options.backslash_escapes == BackslashEscapes::AllStrings,
-        )),
-        b'-' if bytes.get(start + 1) == Some(&b'-') => Some(line_comment_end(bytes, start)),
-        b'/' if bytes.get(start + 1) == Some(&b'*') => Some(block_comment_end(bytes, start, options.nested_comments)),
-        b'$' if options.dollar_quotes => dollar_quote_end(sql, start),
+        ))),
+        b'`' if options.backtick_identifiers => Some(Region::quoted(quoted_end(bytes, start, b'`', false))),
+        b'[' if options.bracket_identifiers => Some(Region::quoted(quoted_end(bytes, start, b']', false))),
+        b'-' if next_is(b'-') => Some(Region::comment(line_comment_end(bytes, start))),
+        b'#' if options.hash_comments => Some(Region::comment(line_comment_end(bytes, start))),
+        b'/' if next_is(b'/') && options.double_slash_comments => Some(Region::comment(line_comment_end(bytes, start))),
+        b'/' if next_is(b'*') => Some(Region::comment(block_comment_end(
+            bytes,
+            start,
+            options.nested_comments,
+        ))),
+        b'$' if options.dollar_quotes => dollar_quote_end(sql, start).map(Region::quoted),
         _ => None,
     }
 }
@@ -289,17 +355,16 @@ fn word_end(bytes: &[u8], start: usize) -> usize {
     start + bytes[start..].iter().take_while(|byte| continues_word(**byte)).count()
 }
 
-/// End of the quoted region opening at `start`; `backslash_escapes` makes
-/// `\x` skip the next byte.
-fn quoted_end(bytes: &[u8], start: usize, backslash_escapes: bool) -> usize {
-    let quote = bytes[start];
+/// End of the quoted region opening at `start` and closed by `close`, which a
+/// doubled `close` escapes; `backslash_escapes` makes `\x` skip the next byte.
+fn quoted_end(bytes: &[u8], start: usize, close: u8, backslash_escapes: bool) -> usize {
     let mut index = start + 1;
     while index < bytes.len() {
         if backslash_escapes && bytes[index] == b'\\' {
             index += 2;
-        } else if bytes[index] != quote {
+        } else if bytes[index] != close {
             index += 1;
-        } else if bytes.get(index + 1) == Some(&quote) {
+        } else if bytes.get(index + 1) == Some(&close) {
             index += 2;
         } else {
             return index + 1;
@@ -499,6 +564,11 @@ mod tests {
                 format!("a {} ; */ d", masked(12)),
             ),
             (SqlDialect::MySQL, "a $$ ; $$ c", "a $$ ; $$ c".to_string()),
+            (SqlDialect::MySQL, "a # it's ;\nb", format!("a {}\nb", masked(8))),
+            (SqlDialect::MySQL, "a `it's;` c", format!("a {} c", masked(7))),
+            (SqlDialect::MySQL, "a `x``y;` c", format!("a {} c", masked(7))),
+            (SqlDialect::MySQL, "a [x'y] c", format!("a [x{}", masked(5))),
+            (SqlDialect::MySQL, "a // x ; c", "a // x ; c".to_string()),
             (
                 SqlDialect::SQLite,
                 "a 'x\\' ; 'y' c",
@@ -510,28 +580,41 @@ mod tests {
                 format!("a {} ; */ d", masked(12)),
             ),
             (SqlDialect::SQLite, "a $t$ ; $t$ c", "a $t$ ; $t$ c".to_string()),
+            (SqlDialect::SQLite, "a `it's;` c", format!("a {} c", masked(7))),
+            (SqlDialect::SQLite, "a [it's;] c", format!("a {} c", masked(7))),
+            (SqlDialect::SQLite, "a # ; c", "a # ; c".to_string()),
             (
                 SqlDialect::MsSql,
                 "a /* b /* c */ ; */ d",
                 format!("a {} d", masked(17)),
             ),
             (SqlDialect::MsSql, "a $$ ; $$ c", "a $$ ; $$ c".to_string()),
+            (SqlDialect::MsSql, "a [o'brien;] c", format!("a {} c", masked(10))),
+            (SqlDialect::MsSql, "a [x]];y] c", format!("a {} c", masked(7))),
+            (SqlDialect::MsSql, "a #t ; c", "a #t ; c".to_string()),
+            (SqlDialect::MsSql, "a `x'y` c", format!("a `x{}", masked(5))),
             (SqlDialect::Snowflake, "a $$ ; $$ c", format!("a {} c", masked(7))),
             (
                 SqlDialect::Snowflake,
                 "a 'x\\' ; 'y' c",
-                format!("a {} ; {} c", masked(4), masked(3)),
+                format!("a {}y{}", masked(8), masked(3)),
             ),
+            (SqlDialect::Snowflake, "a \"x\\\" ; c", format!("a {} ; c", masked(4))),
+            (SqlDialect::Snowflake, "a # it's ;\nb", format!("a {}\nb", masked(8))),
+            (SqlDialect::Snowflake, "a // x'y ;\nb", format!("a {}\nb", masked(8))),
+            (SqlDialect::Snowflake, "a `x ; c", "a `x ; c".to_string()),
             (
                 SqlDialect::Oracle,
                 "a /* b /* c */ ; */ d",
                 format!("a {} ; */ d", masked(12)),
             ),
+            (SqlDialect::Oracle, "a # `x [y ; c", "a # `x [y ; c".to_string()),
             (
                 SqlDialect::PostgreSQL,
                 "a 'x\\' ; 'y' c",
                 format!("a {} ; {} c", masked(4), masked(3)),
             ),
+            (SqlDialect::PostgreSQL, "a # [x ; `y", "a # [x ; `y".to_string()),
         ];
         for (dialect, sql, expected) in cases {
             assert_eq!(
@@ -596,11 +679,58 @@ mod tests {
             (SqlDialect::MySQL, "SELECT 'it\\'s;'; SELECT 1;", vec![15, 25]),
             (SqlDialect::SQLite, "SELECT $$; SELECT 2;", vec![9, 19]),
             (SqlDialect::PostgreSQL, "SELECT $$; SELECT 2; $$;", vec![23]),
+            (SqlDialect::PostgreSQL, "SELECT 1 # it's;\n;", vec![]),
+            (SqlDialect::PostgreSQL, "SELECT 'a\\';b';", vec![11]),
+            (SqlDialect::SQLite, "SELECT 'a\\';b';", vec![11]),
+            (SqlDialect::MsSql, "SELECT 'a\\';b';", vec![11]),
+            (SqlDialect::Oracle, "SELECT 'a\\';b';", vec![11]),
+            (SqlDialect::MySQL, "SELECT 'a\\';b';", vec![14]),
+            (SqlDialect::Snowflake, "SELECT 'a\\';b';", vec![14]),
+            (SqlDialect::MySQL, "SELECT [a;'b] FROM t;", vec![9]),
+            (SqlDialect::PostgreSQL, "SELECT [a;'b] FROM t;", vec![9]),
+            (SqlDialect::Oracle, "SELECT [a;'b] FROM t;", vec![9]),
+            (SqlDialect::MsSql, "SELECT `a;'b` FROM t;", vec![9]),
+            (SqlDialect::Snowflake, "SELECT `a;'b` FROM t;", vec![9]),
         ];
         for (dialect, sql, expected) in cases {
             assert_eq!(
-                statement_terminator_offsets(sql, &dialect),
+                terminator_offsets(sql, LexOptions::for_dialect(&dialect)),
                 expected,
+                "{dialect:?} {sql}"
+            );
+        }
+    }
+
+    /// Each statement holds one `;` that the dialect's lexical rules hide
+    /// inside a comment, string or quoted identifier, and ends with the only
+    /// real terminator.
+    #[test]
+    fn should_hide_semicolons_inside_each_dialects_quoted_regions() {
+        let cases = [
+            (SqlDialect::PostgreSQL, "DO $$ BEGIN PERFORM 1; END $$;"),
+            (SqlDialect::PostgreSQL, "SELECT E'a\\';b';"),
+            (SqlDialect::PostgreSQL, "SELECT 1 /* a /* ; */ ; */ ;"),
+            (SqlDialect::MySQL, "SELECT 1 # it's;\n;"),
+            (SqlDialect::MySQL, "SELECT `a;'b` FROM t;"),
+            (SqlDialect::MySQL, "SELECT \"a\\\";b\";"),
+            (SqlDialect::MySQL, "SELECT 1 /* a /* ; */ ;"),
+            (SqlDialect::SQLite, "SELECT `a;'b` FROM t;"),
+            (SqlDialect::SQLite, "SELECT [a;'b] FROM t;"),
+            (SqlDialect::SQLite, "SELECT \"a;'b\" FROM t;"),
+            (SqlDialect::MsSql, "SELECT [a;'b] FROM t;"),
+            (SqlDialect::MsSql, "SELECT [a]];b] FROM t;"),
+            (SqlDialect::MsSql, "SELECT 1 /* a /* ; */ ; */ ;"),
+            (SqlDialect::Snowflake, "SELECT $$a;$$;"),
+            (SqlDialect::Snowflake, "SELECT 1 # it's;\n;"),
+            (SqlDialect::Snowflake, "SELECT 1 // it's;\n;"),
+            (SqlDialect::Snowflake, "SELECT 1 -- it's;\n;"),
+            (SqlDialect::Oracle, "SELECT 1 /* a /* ; */ ;"),
+            (SqlDialect::Oracle, "SELECT \"a;'b\" FROM t;"),
+        ];
+        for (dialect, sql) in cases {
+            assert_eq!(
+                terminator_offsets(sql, LexOptions::for_dialect(&dialect)),
+                [sql.len() - 1],
                 "{dialect:?} {sql}"
             );
         }

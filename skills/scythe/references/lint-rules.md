@@ -13,11 +13,15 @@ The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
-kept a PostgreSQL maintenance statement as text; warn by default, suppressible with
-`-- scythe-audit: ignore[SC-PARSE04]`) are also not counted in the 59: they are not produced through
-`check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`) instead of
-the default one. `scythe audit --list-rules` lists them. They are configurable via `[lint.rules]` and
-`[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
+did not examine a PostgreSQL maintenance statement) are also not counted in the 59: they are not produced
+through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
+instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
+`SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
+`check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
+suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` when a `DO` body must not go
+unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
+`check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
+`SC-PARSE02`.
 
 ## Scythe Rules
 

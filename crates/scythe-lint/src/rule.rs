@@ -1,4 +1,4 @@
-use super::types::{LintContext, RuleCategory, Severity, UnparsedStatement, Violation};
+use super::types::{LintContext, RuleCategory, Severity, Violation};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 
@@ -50,14 +50,6 @@ pub trait LintRule: Send + Sync {
 
     /// Check a single parsed + analyzed query.  Returns violations found.
     fn check_query(&self, _ctx: &LintContext<'_>) -> Vec<Violation> {
-        Vec::new()
-    }
-
-    /// Check a statement the parser could not parse but the audit recognises
-    /// (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `VACUUM` with an option list).
-    /// Rules match on [`UnparsedStatement::kind`] and its text. Defaults to no
-    /// violations: no built-in rule inspects these statements yet.
-    fn check_unparsed(&self, _statement: &UnparsedStatement<'_>) -> Vec<Violation> {
         Vec::new()
     }
 

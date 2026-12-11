@@ -180,41 +180,6 @@ fn audit_reports_findings_normally_when_everything_parses() {
     );
 }
 
-/// Maintenance statements that sqlparser rejects (issue #343) are not parse
-/// failures: the audit exits 0 with no `SC-PARSE01` when nothing else is wrong.
-#[test]
-fn audit_accepts_postgres_maintenance_statements() {
-    let statements = [
-        "REINDEX INDEX CONCURRENTLY users_pkey;",
-        "CLUSTER users USING users_pkey;",
-        "CREATE PUBLICATION users_pub FOR ALL TABLES;",
-        "DO $$ BEGIN PERFORM 1; END $$;",
-        "VACUUM (ANALYZE) users;",
-    ];
-    for statement in statements {
-        let dir = TempDir::new().unwrap();
-        let sql_path = dir.path().join("migration.sql");
-        std::fs::write(&sql_path, format!("{statement}\n")).unwrap();
-
-        let output = scythe_bin()
-            .args(["audit", "--dialect", "postgres", sql_path.to_str().unwrap()])
-            .output()
-            .expect("run scythe audit");
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !stdout.contains("SC-PARSE01"),
-            "{statement}: must not report a parse failure; stdout: {stdout}"
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{statement}: stdout: {stdout}\nstderr: {stderr}"
-        );
-    }
-}
-
 fn audit_json(sql: &str, dialect: &str) -> (Option<i32>, Vec<serde_json::Value>) {
     let dir = TempDir::new().unwrap();
     let sql_path = dir.path().join("migration.sql");
@@ -235,6 +200,45 @@ fn audit_json(sql: &str, dialect: &str) -> (Option<i32>, Vec<serde_json::Value>)
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     (output.status.code(), parsed.as_array().expect("array").clone())
+}
+
+fn rule_ids(findings: &[serde_json::Value]) -> Vec<&str> {
+    findings
+        .iter()
+        .map(|f| f["rule_id"].as_str().expect("rule_id"))
+        .collect()
+}
+
+/// Maintenance statements that sqlparser rejects (issue #343) are not parse
+/// failures: each is reported as exactly one `SC-PARSE04` warning and the
+/// audit exits 0 when nothing else is wrong.
+#[test]
+fn audit_accepts_postgres_maintenance_statements() {
+    let statements = [
+        "REINDEX INDEX CONCURRENTLY users_pkey;",
+        "CLUSTER users USING users_pkey;",
+        "CREATE PUBLICATION users_pub FOR ALL TABLES;",
+        "DO $$ BEGIN PERFORM 1; END $$;",
+        "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$;",
+        "VACUUM (ANALYZE) users;",
+    ];
+    for statement in statements {
+        let (code, findings) = audit_json(&format!("{statement}\n"), "postgres");
+
+        assert_eq!(rule_ids(&findings), ["SC-PARSE04"], "{statement}: {findings:?}");
+        assert_eq!(findings[0]["severity"], "warning", "{statement}");
+        assert_eq!(code, Some(0), "{statement}: {findings:?}");
+    }
+}
+
+/// A `DO` with no code string is not a maintenance statement: it is a parse
+/// failure like any other unparseable statement.
+#[test]
+fn audit_do_without_a_code_string_is_a_parse_failure() {
+    let (code, findings) = audit_json("DO garbage;\n", "postgres");
+
+    assert_eq!(rule_ids(&findings), ["SC-PARSE01"], "{findings:?}");
+    assert_eq!(code, Some(1), "{findings:?}");
 }
 
 fn lines_of(findings: &[serde_json::Value], rule_id: &str) -> Vec<u64> {
@@ -272,6 +276,65 @@ fn audit_suppression_after_a_do_block_applies_to_the_intended_statement() {
     assert_eq!(lines_of(&findings, "SC-SEC02"), vec![4], "{findings:?}");
 }
 
+/// An annotation line inside a `DO` body is part of the body, not an annotation:
+/// it suppresses neither the statement that follows the block nor any other.
+#[test]
+fn audit_annotation_inside_a_do_body_suppresses_nothing() {
+    let sql = "DO $$\n\
+               BEGIN\n\
+               -- scythe-audit: ignore[SC-SEC02]\n\
+               PERFORM 1;\n\
+               END\n\
+               $$;\n\
+               GRANT ALL ON users TO bob;\n\
+               GRANT ALL ON posts TO bob;\n";
+    let (_, findings) = audit_json(sql, "postgres");
+
+    assert_eq!(lines_of(&findings, "SC-SEC02"), vec![7, 8], "{findings:?}");
+}
+
+/// Empty statements (`;;`) are not statements: they do not shift the index a
+/// suppression attaches to.
+#[test]
+fn audit_suppression_after_empty_statements_applies_to_the_intended_statement() {
+    let sql = "SELECT 1;;\n\
+               -- scythe-audit: ignore[SC-SEC02]\n\
+               GRANT ALL ON users TO bob;\n\
+               GRANT ALL ON posts TO bob;\n";
+    let (_, findings) = audit_json(sql, "postgres");
+
+    assert_eq!(lines_of(&findings, "SC-SEC02"), vec![4], "{findings:?}");
+}
+
+/// A MySQL `#` comment and a backtick identifier, each holding a quote, must
+/// not swallow the annotation that follows them.
+#[test]
+fn audit_mysql_suppression_survives_hash_comments_and_backtick_identifiers() {
+    let sql = "# it's the users table\n\
+               SELECT id FROM `it's`;\n\
+               -- scythe-audit: ignore[SC-SEC02]\n\
+               GRANT ALL ON users TO bob;\n\
+               GRANT ALL ON posts TO bob;\n";
+    let (_, findings) = audit_json(sql, "mysql");
+
+    assert_eq!(lines_of(&findings, "SC-SEC02"), vec![5], "{findings:?}");
+    assert!(lines_of(&findings, "SC-PARSE01").is_empty(), "{findings:?}");
+}
+
+/// A SQL Server `[...]` identifier holding a quote must not swallow the
+/// annotation that follows it.
+#[test]
+fn audit_mssql_suppression_survives_bracket_identifiers() {
+    let sql = "SELECT id FROM [o'brien];\n\
+               -- scythe-audit: ignore[SC-SEC02]\n\
+               GRANT ALL ON users TO bob;\n\
+               GRANT ALL ON posts TO bob;\n";
+    let (_, findings) = audit_json(sql, "mssql");
+
+    assert_eq!(lines_of(&findings, "SC-SEC02"), vec![4], "{findings:?}");
+    assert!(lines_of(&findings, "SC-PARSE01").is_empty(), "{findings:?}");
+}
+
 /// A maintenance statement is not analysed by the built-in rules: the audit
 /// says so with a warning that does not fail the run.
 #[test]
@@ -289,6 +352,7 @@ fn audit_plain_vacuum_is_not_a_parse_failure() {
     let (_, findings) = audit_json("VACUUM users;\n", "postgres");
 
     assert!(lines_of(&findings, "SC-PARSE01").is_empty(), "{findings:?}");
+    assert!(lines_of(&findings, "SC-PARSE04").is_empty(), "{findings:?}");
 }
 
 /// PostgreSQL's `FOR NO KEY UPDATE` / `FOR KEY SHARE` are accepted by audit,
@@ -374,9 +438,11 @@ fn audit_unanalysed_statement_can_be_suppressed_inline() {
     assert_eq!(lines_of(&findings, "SC-PARSE04"), vec![3], "{findings:?}");
 }
 
-/// `SC-PARSE04` appears in the rule catalog.
+/// `--list-rules` shows the parse rules audit can emit and `SC-PARSE03`, which
+/// belongs to the default rule set, but not `SC-PARSE02`: audit never runs the
+/// analyzer.
 #[test]
-fn audit_lists_the_unanalysed_statement_rule() {
+fn audit_list_rules_shows_exactly_the_audit_parse_rules() {
     let output = scythe_bin()
         .args(["audit", "--list-rules"])
         .output()
@@ -384,5 +450,41 @@ fn audit_lists_the_unanalysed_statement_rule() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{stdout}");
-    assert!(stdout.contains("SC-PARSE04"), "{stdout}");
+    let mut parse_ids: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|word| word.starts_with("SC-PARSE"))
+        .collect();
+    parse_ids.sort_unstable();
+    assert_eq!(parse_ids, ["SC-PARSE01", "SC-PARSE03", "SC-PARSE04"], "{stdout}");
+}
+
+/// `--explain` knows the parse rules audit emits and rejects `SC-PARSE02`.
+#[test]
+fn audit_explain_covers_only_the_audit_parse_rules() {
+    for (rule_id, expected_name) in [
+        ("SC-PARSE01", "unparseable-query"),
+        ("SC-PARSE04", "unanalysed-statement"),
+    ] {
+        let output = scythe_bin()
+            .args(["audit", "--explain", rule_id])
+            .output()
+            .expect("run scythe audit --explain");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{rule_id}: {stdout}");
+        assert!(
+            stdout.starts_with(&format!("{rule_id} — {expected_name}\n")),
+            "{stdout}"
+        );
+    }
+
+    let output = scythe_bin()
+        .args(["audit", "--explain", "SC-PARSE02"])
+        .output()
+        .expect("run scythe audit --explain");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no rule with id 'SC-PARSE02'"), "{stderr}");
 }

@@ -12,11 +12,13 @@ pub use audit::{
     canonical_specs, load_rules_from_file, parse_rule_file, register_user_rules, validate_matcher_args,
 };
 pub use engine::{LintEngine, LintReport, QueryViolation};
-pub use registry::{RuleRegistry, default_registry, drift_registry, parse_registry, provenance_registry};
+pub use registry::{
+    RuleRegistry, audit_parse_registry, default_registry, drift_registry, parse_registry, provenance_registry,
+};
 pub use reporters::{Finding, Format, emit as emit_findings, extract_cwe};
 pub use rule::LintRule;
 pub use sqruff_adapter::{SqruffConfigError, SqruffLinter, SqruffViolation};
 pub use types::{
-    KNOWN_ENGINE_ALIASES, LintConfig, LintContext, LintFix, RuleCategory, Severity, SqruffConfig, UnparsedStatement,
-    Violation, parse_engine_dialect,
+    KNOWN_ENGINE_ALIASES, LintConfig, LintContext, LintFix, RuleCategory, Severity, SqruffConfig, Violation,
+    parse_engine_dialect,
 };

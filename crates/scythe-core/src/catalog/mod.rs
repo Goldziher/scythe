@@ -419,19 +419,19 @@ impl Catalog {
                 // owned sequence) is not understood by sqlparser.
             } else if (*dialect == SqlDialect::Oracle && upper.starts_with("CREATE SEQUENCE"))
                 || (matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::Oracle) && Self::is_create_trigger(&upper))
+                || (*dialect == SqlDialect::PostgreSQL && classify_maintenance_statement(no_comments).is_some())
             {
                 // ~keep Sequences contribute no columns or types to the catalog, and
-                // Oracle allows their START WITH / INCREMENT BY options in any
-                // order, which sqlparser's positional option parser rejects.
-                // Trigger definitions do not add catalog state and may contain
-                // dialect-specific bodies or argument literals that sqlparser
-                // cannot parse. They are dropped before parser handoff.
-            } else if *dialect == SqlDialect::PostgreSQL && classify_maintenance_statement(no_comments).is_some() {
-                // ~keep REINDEX, CLUSTER, DO, CREATE PUBLICATION and VACUUM with an option list change
-                // no catalog state and sqlparser rejects them, so migrations that
-                // contain them are skipped here rather than failing the schema load.
-                // Anything a skipped statement does (DDL inside a `DO` body, for
-                // example) is therefore not in the catalog.
+                // ~keep Oracle allows their START WITH / INCREMENT BY options in any
+                // ~keep order, which sqlparser's positional option parser rejects.
+                // ~keep Trigger definitions do not add catalog state and may contain
+                // ~keep dialect-specific bodies or argument literals that sqlparser
+                // ~keep cannot parse. They are dropped before parser handoff.
+                // ~keep REINDEX, CLUSTER, DO, CREATE PUBLICATION and VACUUM with an
+                // ~keep option list change no catalog state and sqlparser rejects them,
+                // ~keep so migrations that contain them skip them here rather than
+                // ~keep failing the schema load. Anything a skipped statement does (DDL
+                // ~keep inside a `DO` body, for example) is therefore not in the catalog.
             } else {
                 let rewritten = if *dialect == SqlDialect::PostgreSQL {
                     let statement = Self::rewrite_returns_table(raw_stmt);
@@ -3729,7 +3729,7 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
 
     #[test]
     fn should_split_statements_by_the_lexical_rules_of_the_dialect() {
-        let cases: [(SqlDialect, &str, &[&str]); 6] = [
+        let cases: [(SqlDialect, &str, &[&str]); 18] = [
             (
                 SqlDialect::MySQL,
                 "SELECT 'it\\'s;'; SELECT 2;",
@@ -3746,6 +3746,17 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
                 &["SELECT 1 /* a /* b */ ;", " SELECT 2;"],
             ),
             (
+                SqlDialect::MySQL,
+                "SELECT 1 # it's;\n; SELECT 2;",
+                &["SELECT 1 # it's;\n;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT `a;'b` FROM t; SELECT 2;",
+                &["SELECT `a;'b` FROM t;", " SELECT 2;"],
+            ),
+            (SqlDialect::MySQL, "SELECT [a; SELECT 2;", &["SELECT [a;", " SELECT 2;"]),
+            (
                 SqlDialect::SQLite,
                 "SELECT 'a\\'; SELECT 2;",
                 &["SELECT 'a\\';", " SELECT 2;"],
@@ -3759,6 +3770,47 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
                 SqlDialect::SQLite,
                 "SELECT $a$; SELECT $a$;",
                 &["SELECT $a$;", " SELECT $a$;"],
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT `a;'b` FROM t; SELECT 2;",
+                &["SELECT `a;'b` FROM t;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT [a;'b] FROM t; SELECT 2;",
+                &["SELECT [a;'b] FROM t;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::MsSql,
+                "SELECT [o'brien;] FROM t; SELECT 2;",
+                &["SELECT [o'brien;] FROM t;", " SELECT 2;"],
+            ),
+            (SqlDialect::MsSql, "SELECT `a; SELECT 2;", &["SELECT `a;", " SELECT 2;"]),
+            (
+                SqlDialect::Snowflake,
+                "SELECT 'a\\';b'; SELECT 2;",
+                &["SELECT 'a\\';b';", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::Snowflake,
+                "SELECT 1 // it's;\n; SELECT 2;",
+                &["SELECT 1 // it's;\n;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::Snowflake,
+                "SELECT 1 # it's;\n; SELECT 2;",
+                &["SELECT 1 # it's;\n;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::Snowflake,
+                "SELECT $$a;$$; SELECT 2;",
+                &["SELECT $$a;$$;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::Oracle,
+                "SELECT [a; SELECT 2;",
+                &["SELECT [a;", " SELECT 2;"],
             ),
         ];
         for (dialect, sql, expected) in cases {
@@ -4809,7 +4861,16 @@ ALTER TABLE ONLY public.orders
 
     #[test]
     fn test_maintenance_keywords_are_not_skipped_for_other_dialects() {
-        let result = Catalog::from_ddl_with_dialect(&["REINDEX INDEX i;"], &SqlDialect::MySQL);
-        assert!(result.is_err(), "only PostgreSQL schemas skip maintenance statements");
+        let error = Catalog::from_ddl_with_dialect(&["REINDEX INDEX i;"], &SqlDialect::MySQL)
+            .expect_err("only PostgreSQL schemas skip maintenance statements");
+        assert_eq!(error.code, crate::errors::ErrorCode::SyntaxError, "{error}");
+        assert!(error.message.contains("REINDEX"), "{error}");
+    }
+
+    #[test]
+    fn test_do_without_a_code_string_is_not_skipped() {
+        let error = Catalog::from_ddl(&["CREATE TABLE t (id INT);\nDO garbage;\n"])
+            .expect_err("a DO with no code string is not a maintenance statement");
+        assert_eq!(error.code, crate::errors::ErrorCode::SyntaxError, "{error}");
     }
 }

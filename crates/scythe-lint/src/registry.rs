@@ -131,7 +131,7 @@ pub fn default_registry() -> RuleRegistry {
     // ~keep `SC-PARSE03` lives in `rules::parse` (its id keeps that file's `SC-PARSE`
     // prefix), not `rules::codegen` — see its own doc comment for why it is
     // still registered here in `default_registry` rather than
-    // `parse_registry`, unlike `SC-PARSE01`/`SC-PARSE02`.
+    // `parse_registry`, unlike `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04`.
     reg.register(Box::new(rules::parse::MisspelledAnnotation));
 
     reg.register(Box::new(rules::naming::PreferSnakeCaseColumns));
@@ -216,21 +216,37 @@ pub fn provenance_registry() -> RuleRegistry {
 /// or fails semantic analysis never becomes the `LintContext` any
 /// `check_query` rule needs, so none of these rules can run through
 /// `check_query` the way the rules `scythe lint` advertises do.
-/// `scythe audit` emits all three, so its `--list-rules` and `--explain`
-/// read this registry alongside [`default_registry`].
 ///
 /// Unlike [`provenance_registry`] and [`drift_registry`], this registry is
 /// consulted from three different commands -- `scythe check`, `scythe lint`,
-/// and `scythe audit` all hit the same parse/analyze failure and used to
+/// and `scythe audit` hit the same parse failure (`SC-PARSE01`) and used to
 /// each hardcode their own `Severity::Error` at the point the finding was
 /// constructed. A registry is what lets one `[lint.rules] "SC-PARSE01" =
 /// "warn"` (or `[lint.categories] parse = "off"`) reach all three at once,
 /// via [`RuleRegistry::effective_severity`] exactly as any other rule does.
+///
+/// Not every command emits every rule: `SC-PARSE02` needs the analyzer, which
+/// `scythe audit` never runs, and `SC-PARSE04` exists only in `scythe audit`.
+/// [`audit_parse_registry`] is the subset audit lists.
 pub fn parse_registry() -> RuleRegistry {
     let mut reg = RuleRegistry::new();
 
     reg.register(Box::new(rules::parse::UnparseableQuery));
     reg.register(Box::new(rules::parse::UnanalyzableQuery));
+    reg.register(Box::new(rules::parse::UnanalysedStatement));
+
+    reg
+}
+
+/// The [`parse_registry`] rules `scythe audit` emits: `SC-PARSE01` and
+/// `SC-PARSE04`, not `SC-PARSE02`.
+///
+/// `scythe audit --list-rules` and `--explain` read this registry alongside
+/// [`default_registry`], so they advertise only findings audit can produce.
+pub fn audit_parse_registry() -> RuleRegistry {
+    let mut reg = RuleRegistry::new();
+
+    reg.register(Box::new(rules::parse::UnparseableQuery));
     reg.register(Box::new(rules::parse::UnanalysedStatement));
 
     reg
@@ -534,19 +550,19 @@ mod tests {
         assert!(reg.active_rules().is_empty());
     }
 
-    /// `SC-PARSE01`/`SC-PARSE02` — the two structural rules with no working
-    /// `check_query`/`check_catalog` — must stay out of the default
+    /// `SC-PARSE01`/`SC-PARSE02`/`SC-PARSE04` — the structural rules with no
+    /// working `check_query`/`check_catalog` — must stay out of the default
     /// registry, for the same reason the provenance and drift families do:
     /// no consumer of `default_registry` reaches a no-op `check_query`
     /// through anything. `SC-PARSE03` is deliberately excluded from this
-    /// assertion: unlike the other two, it has a real `check_query` (see
+    /// assertion: unlike the others, it has a real `check_query` (see
     /// `rules::parse::MisspelledAnnotation`'s doc) and belongs in
     /// `default_registry` for exactly that reason — asserted by
     /// `default_registry_includes_sc_parse03` below.
     #[test]
     fn default_registry_excludes_parse_rules() {
         let reg = default_registry();
-        for id in ["SC-PARSE01", "SC-PARSE02"] {
+        for id in ["SC-PARSE01", "SC-PARSE02", "SC-PARSE04"] {
             assert!(
                 !reg.rules.iter().any(|r| r.id() == id),
                 "{id} belongs to parse_registry(), not default_registry()"
@@ -582,6 +598,17 @@ mod tests {
             ids,
             vec!["SC-PARSE01", "SC-PARSE02", "SC-PARSE04"],
             "SC-PARSE03 must not be here — it runs through default_registry's check_query dispatch instead"
+        );
+    }
+
+    #[test]
+    fn audit_parse_registry_holds_only_the_rules_audit_emits() {
+        let reg = audit_parse_registry();
+        let ids: Vec<&str> = reg.rules.iter().map(|r| r.id()).collect();
+        assert_eq!(
+            ids,
+            vec!["SC-PARSE01", "SC-PARSE04"],
+            "audit never runs the analyzer, so it never emits SC-PARSE02"
         );
     }
 

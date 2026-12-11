@@ -23,7 +23,7 @@ use scythe_lint::{
 
 fn run_rules(path: &str, sql: &str, dialect: &SqlDialect, catalog: &Catalog, registry: &RuleRegistry) -> Vec<Finding> {
     let rules = registry.active_rules();
-    let suppressions = SuppressionSet::parse(sql, dialect);
+    let suppressions = SuppressionSet::parse(sql);
 
     let parser_dialect = dialect.to_sqlparser_dialect();
     let statements = match sqlparser::parser::Parser::parse_sql(parser_dialect.as_ref(), sql) {

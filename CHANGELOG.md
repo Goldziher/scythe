@@ -12,11 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
   clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
   the clause exactly as written (issue #317). `scythe audit` reads them too.
-- `LintRule::check_unparsed` lets an audit rule inspect a PostgreSQL maintenance
-  statement the parser has no grammar for, by kind and source text.
 
 ### Changed
 
+- `scythe audit --list-rules` and `--explain` now also cover the parse rules audit
+  emits, `SC-PARSE01` and `SC-PARSE04` (category `parse`), so the listing grows by
+  those two rules. `SC-PARSE02` is not listed: audit never runs the analyzer.
+- New public items: `scythe_core::maintenance` (`MaintenanceKind`,
+  `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,
+  `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,
+  `scythe_lint::SuppressionSet::from_statement_starts` and
+  `scythe_lint::rules::parse::UnanalysedStatement`. No existing public signature
+  changed: `SuppressionSet::parse` keeps taking only the SQL text.
 - `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
   `UNKNOWN_TABLE` error unless `IF EXISTS` is given, as is dropping a view with `DROP TABLE` or a table
   with `DROP VIEW`. Schema files that dropped a name they never created, which used to be ignored, now fail.
@@ -89,17 +96,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scythe audit` and schema loading accept the PostgreSQL maintenance statements
   `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option
   list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
-  exits 1, and they add nothing to the catalog (issue #343). Because built-in
-  rules cannot inspect them, audit reports each one as an `SC-PARSE04` warning
-  that carries the SQL parser's error message. `SC-PARSE04` is configurable
-  through `[lint.rules]` and `[lint.categories]`, can be suppressed inline, and is
-  listed by `scythe audit --list-rules`. Anything such a statement does, such as
-  DDL inside a `DO` body, is not seen by the catalog.
+  exits 1, and they add nothing to the catalog (issue #343). No rule inspects
+  them, so audit reports each one as an `SC-PARSE04` warning that carries the SQL
+  parser's error message. `SC-PARSE04` is configurable through `[lint.rules]` and
+  `[lint.categories]`, can be suppressed inline, and is listed by
+  `scythe audit --list-rules`. Anything such a statement does, such as DDL inside a
+  `DO` body, is not seen by the catalog or audited: a pipeline that must not let
+  that through sets `SC-PARSE04` to `error`, which makes audit exit 2. A `DO`
+  counts only when a dollar-quoted or `'` string follows it, directly or after
+  `LANGUAGE <name>`; `DO garbage` is still an `SC-PARSE01` parse failure.
 - `scythe audit` inline suppressions keep applying to the intended statement after
-  an earlier statement in the file failed to parse or after a `DO $$ ... $$`
-  block: a `;` inside a string, comment or dollar-quoted body no longer counts as a
-  statement boundary. Statements are counted with the lexical rules of the audited
-  dialect, so a MySQL `'it\'s'` literal no longer hides the statements after it.
+  an earlier statement in the file failed to parse, after an empty statement
+  (`;;`) or after a `DO $$ ... $$` block. They now follow the statements the audit
+  itself parsed, in file order, instead of a separate count of `;`. An annotation
+  line inside a string or dollar-quoted body is no longer taken for an annotation.
+  The audited dialect's quoting decides what is a string or comment there (for
+  example a MySQL `'it\'s'` literal, `#` comment or backtick identifier, or a SQL
+  Server `[o'brien]` identifier).
+- Schema loading splits statements at the `;` that the dialect's lexical rules
+  leave outside strings, quoted identifiers and comments: nested block comments
+  (PostgreSQL, SQL Server), backslash escapes (MySQL strings, PostgreSQL `E'...'`,
+  Snowflake `'...'`), `#` comments (MySQL, Snowflake), `//` comments (Snowflake),
+  backtick identifiers (MySQL, SQLite), `[...]` identifiers (SQL Server, SQLite) and
+  `$$ ... $$` bodies (PostgreSQL, Snowflake) no longer split or hide a statement.
 - `FOR NO KEY UPDATE` and `FOR KEY SHARE` inside a string, quoted identifier,
   comment or dollar-quoted body are no longer mistaken for row-locking clauses,
   and a column such as `x_for` no longer matches the `FOR` keyword.

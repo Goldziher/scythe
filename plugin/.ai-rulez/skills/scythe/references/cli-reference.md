@@ -78,8 +78,8 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--format` | `human` | `human`, `sarif`, or `json` |
-| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0 |
-| `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0 |
+| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0; includes the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
+| `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0; accepts the ids `--list-rules` shows |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 | `-o, --output` | stdout | Write reporter output to a file |
