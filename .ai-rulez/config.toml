@@ -47,4 +47,4 @@ include_outputs = false
 # Goldziher/ai-rulez#485: ai-rulez reports the exported public skill copy as a duplicate of its source. ~keep
 [[lint.ignore_rules]]
 rules = ["AR701"]
-paths = ["skills/*/SKILL.md"]
+paths = ["**/skills/*/SKILL.md"]
