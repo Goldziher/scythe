@@ -238,6 +238,7 @@ mod tests {
             catalog,
             annotations: &query.annotations,
             dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         }
     }
 

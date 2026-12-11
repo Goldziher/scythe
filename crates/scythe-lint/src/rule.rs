@@ -1,3 +1,4 @@
+use super::audit::StatementScope;
 use super::types::{LintContext, RuleCategory, Severity, Violation};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
@@ -50,6 +51,15 @@ pub trait LintRule: Send + Sync {
 
     /// Check a single parsed + analyzed query.  Returns violations found.
     fn check_query(&self, _ctx: &LintContext<'_>) -> Vec<Violation> {
+        Vec::new()
+    }
+
+    /// Check a statement of an audited file that has no parsed form: one the
+    /// parser rejected, or a maintenance statement it has no grammar for. The
+    /// rule sees only what the file context knows about the statement, which
+    /// includes its source text (see
+    /// [`StatementScope::incompatible_in_transaction`]).
+    fn check_unparsed_statement(&self, _scope: StatementScope<'_>, _dialect: SqlDialect) -> Vec<Violation> {
         Vec::new()
     }
 

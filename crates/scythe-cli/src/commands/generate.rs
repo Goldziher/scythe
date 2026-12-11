@@ -2072,6 +2072,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                 catalog: &catalog,
                 annotations: &parsed.annotations,
                 dialect,
+                file: scythe_lint::StatementScope::none(),
             };
             let violations = engine.check_query(&ctx);
             for (v, sev) in violations {

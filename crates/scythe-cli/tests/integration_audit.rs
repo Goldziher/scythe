@@ -67,6 +67,7 @@ fn run_rules(path: &str, sql: &str, dialect: &SqlDialect, catalog: &Catalog, reg
             catalog,
             annotations: &empty_annotations,
             dialect: *dialect,
+            file: scythe_lint::StatementScope::none(),
         };
         for (rule, severity) in &rules {
             if !matches!(rule.category(), RuleCategory::Security | RuleCategory::Migration) {

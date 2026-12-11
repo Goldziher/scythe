@@ -9,6 +9,15 @@
 //! `ACCESS EXCLUSIVE` lock on the table for the duration of the build,
 //! blocking reads and writes. Always use `CREATE INDEX CONCURRENTLY` in
 //! production migrations.
+//!
+//! An index on a table created earlier in the same file is exempt: the table is
+//! new, so it holds no rows from before the migration and no deployed code
+//! reads or writes it yet, and an index build on it blocks nothing. A table
+//! the file dropped or rolled back, a table from the down section of a
+//! migration, and a table created in an earlier file of the same run are not
+//! exempt. The table is matched through the schema an unqualified name
+//! resolves to, so an index on `posts` is not exempt because `archive.posts`
+//! was created.
 
 use sqlparser::ast::Statement;
 
@@ -19,7 +28,7 @@ pub fn match_create_index_concurrency(ctx: &LintContext<'_>, _args: &toml::Table
     let Statement::CreateIndex(idx) = ctx.stmt else {
         return Vec::new();
     };
-    if idx.concurrently {
+    if idx.concurrently || ctx.file.table_created_earlier(&idx.table_name) {
         return Vec::new();
     }
     let mut hit = MatcherHit::empty();
@@ -90,6 +99,7 @@ mod tests {
             catalog,
             annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         }
     }
 
@@ -133,5 +143,88 @@ mod tests {
         let hits = match_create_index_concurrency(&ctx, &toml::Table::new());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].bindings.get("index").map(|s| s.as_str()), Some("<unnamed>"));
+    }
+
+    use crate::audit::file_context::MigrationTransaction;
+    use crate::audit::matchers::test_support::run_last;
+
+    #[test]
+    fn exempts_index_on_table_created_earlier_in_the_file() {
+        let sql = "CREATE TABLE posts (id BIGINT PRIMARY KEY, title TEXT NOT NULL);\n\
+                   CREATE INDEX posts_title_idx ON posts (title);";
+        assert!(run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).is_empty());
+    }
+
+    #[test]
+    fn exempts_schema_qualified_reference_to_created_table() {
+        let sql = "CREATE TABLE public.posts (id BIGINT);\nCREATE INDEX i ON posts (id);";
+        assert!(run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).is_empty());
+    }
+
+    #[test]
+    fn still_fires_for_an_index_on_a_different_table() {
+        let sql = "CREATE TABLE posts (id BIGINT);\nCREATE INDEX users_email_idx ON users (email);";
+        let hits = run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].bindings.get("table").map(|s| s.as_str()), Some("users"));
+    }
+
+    #[test]
+    fn still_fires_when_the_table_was_dropped_and_not_recreated() {
+        let sql = "CREATE TABLE posts (id BIGINT);\nDROP TABLE posts;\nCREATE INDEX i ON posts (id);";
+        assert_eq!(
+            run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn still_fires_for_a_table_created_in_an_earlier_file() {
+        let sql = "CREATE INDEX posts_title_idx ON posts (title);";
+        assert_eq!(
+            run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn still_fires_for_an_unqualified_index_on_a_table_created_in_another_schema() {
+        let sql = "CREATE TABLE archive.posts (id BIGINT);\nCREATE INDEX ON posts (id);";
+        assert_eq!(
+            run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn exempts_an_index_on_a_table_created_in_the_search_path_schema() {
+        let sql = "SET search_path = archive, public;\nCREATE TABLE posts (id BIGINT);\nCREATE INDEX ON posts (id);";
+        assert!(run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).is_empty());
+    }
+
+    #[test]
+    fn still_fires_when_the_creation_was_rolled_back() {
+        let sql =
+            "BEGIN;\nSAVEPOINT s;\nCREATE TABLE posts (id BIGINT);\nROLLBACK TO s;\nCREATE INDEX i ON posts (id);";
+        assert_eq!(
+            run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn still_fires_for_the_down_section_of_a_migration() {
+        let sql = "-- migrate:up\nCREATE TABLE posts (id BIGINT);\n-- migrate:down\nCREATE INDEX i ON posts (id);";
+        assert_eq!(
+            run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn exempts_an_index_on_a_renamed_new_table() {
+        let sql =
+            "CREATE TABLE posts (id BIGINT);\nALTER TABLE posts RENAME TO articles;\nCREATE INDEX i ON articles (id);";
+        assert!(run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).is_empty());
     }
 }

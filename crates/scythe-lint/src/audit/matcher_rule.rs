@@ -10,8 +10,10 @@ use std::borrow::Cow;
 use crate::rule::LintRule;
 use crate::types::{LintContext, RuleCategory, Severity, Violation};
 
-use super::registry::{MatcherFn, MatcherHit};
+use super::file_context::StatementScope;
+use super::registry::{MatcherFn, MatcherHit, UnparsedMatcherFn};
 use super::spec::RuleSpec;
+use scythe_core::dialect::SqlDialect;
 
 /// Single-pass `{ident}` substitution.
 ///
@@ -74,6 +76,7 @@ fn utf8_char_len(b: u8) -> usize {
 pub struct MatcherRule {
     spec: RuleSpec,
     matcher_fn: MatcherFn,
+    unparsed_fn: Option<UnparsedMatcherFn>,
     id_leaked: &'static str,
     name_leaked: &'static str,
     description_leaked: &'static str,
@@ -93,10 +96,28 @@ impl MatcherRule {
         Self {
             spec,
             matcher_fn,
+            unparsed_fn: None,
             id_leaked,
             name_leaked,
             description_leaked,
         }
+    }
+
+    /// The rule also examines statements that have no parsed form, with `f`
+    /// (see [`LintRule::check_unparsed_statement`]).
+    pub fn with_unparsed(mut self, f: Option<UnparsedMatcherFn>) -> Self {
+        self.unparsed_fn = f;
+        self
+    }
+
+    fn violations(&self, hits: Vec<MatcherHit>) -> Vec<Violation> {
+        hits.into_iter()
+            .map(|hit| Violation {
+                rule_id: Cow::Owned(self.spec.id.clone()),
+                message: render_template(&self.spec.message, &hit.bindings),
+                fix: None,
+            })
+            .collect()
     }
 }
 
@@ -138,14 +159,16 @@ impl LintRule for MatcherRule {
             return Vec::new();
         }
 
-        (self.matcher_fn)(ctx, &self.spec.matcher_args)
-            .into_iter()
-            .map(|hit: MatcherHit| Violation {
-                rule_id: Cow::Owned(self.spec.id.clone()),
-                message: render_template(&self.spec.message, &hit.bindings),
-                fix: None,
-            })
-            .collect()
+        self.violations((self.matcher_fn)(ctx, &self.spec.matcher_args))
+    }
+
+    fn check_unparsed_statement(&self, scope: StatementScope<'_>, dialect: SqlDialect) -> Vec<Violation> {
+        match self.unparsed_fn {
+            Some(unparsed_fn) if self.is_applicable_to(dialect) => {
+                self.violations(unparsed_fn(scope, &self.spec.matcher_args))
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -281,6 +304,7 @@ mod tests {
             catalog,
             annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         }
     }
 

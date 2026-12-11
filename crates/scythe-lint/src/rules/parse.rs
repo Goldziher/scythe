@@ -15,7 +15,7 @@
 //! [`crate::registry::default_registry`] — same reasoning as
 //! [`crate::rules::provenance`]: putting them in the default registry would
 //! have `scythe lint` advertise rules it can never emit through
-//! `check_query`/`check_catalog`, and would move the documented "59 built-in
+//! `check_query`/`check_catalog`, and would move the documented "62 built-in
 //! rules" figure.
 //!
 //! Where each one fires:
@@ -283,6 +283,7 @@ mod tests {
             catalog,
             annotations: &query.annotations,
             dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         }
     }
 

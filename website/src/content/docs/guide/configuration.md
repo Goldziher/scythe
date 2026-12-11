@@ -638,11 +638,15 @@ extra_rules  = ["./inspect-rules.toml"]
 
 ### `[audit]`
 
-Configures `scythe audit`'s user-defined rules. See the [Audit guide](/scythe/guide/audit/#user-defined-rules)
-for the full field reference and available matchers. Custom rule IDs must be prefixed `USER-`.
+Configures `scythe audit`'s user-defined rules and how it derives a migration file's transaction state.
+See the [Audit guide](/scythe/guide/audit/#user-defined-rules) for the full field reference and available
+matchers. Custom rule IDs must be prefixed `USER-`. `migration_transaction` (`"auto"` by default,
+`"per-file"` or `"none"`) says whether the migration runner wraps each file in a transaction; see
+[Migration context](/scythe/guide/audit/#migration-context).
 
 ```toml
 [audit]
+migration_transaction = "auto"
 extra_rules = ["./security_rules.toml"]
 
 [[audit.rule]]

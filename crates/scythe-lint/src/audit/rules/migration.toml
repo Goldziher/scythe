@@ -253,3 +253,36 @@ disallowed = [
   "regprocedure",
 ]
 suggested = ""
+
+[[rule]]
+id = "SC-MIG22"
+name = "concurrent-ddl-in-transaction"
+category = "migration"
+severity = "error"
+dialects = ["postgres"]
+cwe = []
+description = "CREATE INDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, REINDEX CONCURRENTLY, REINDEX DATABASE/SYSTEM/SCHEMA, CLUSTER without a table, VACUUM, CREATE/DROP DATABASE, CREATE/DROP TABLESPACE, CREATE/DROP SUBSCRIPTION, ALTER SYSTEM and DETACH PARTITION CONCURRENTLY cannot run inside a transaction block — in an explicit BEGIN … COMMIT, in a file section the migration runner wraps in a transaction, or in a dbmate transaction:false section that holds other statements (sent as one implicit transaction), they fail at deploy time. Fires under `scythe audit` only"
+message = "{statement} cannot run inside a transaction block — {scope}"
+matcher = "transaction_incompatible_statement"
+
+[[rule]]
+id = "SC-MIG26"
+name = "enum-value-used-in-same-transaction"
+category = "migration"
+severity = "error"
+dialects = ["postgres"]
+cwe = []
+description = "an enum value added by ALTER TYPE … ADD VALUE cannot be used until the adding transaction commits — a statement that binds it to the enum (an INSERT column, `SET col = 'v'`, a comparison, a cast, a default or an index predicate) in the same transaction fails with `unsafe use of new value`"
+message = "enum value `{value}` of `{type}` is used in the transaction that adds it — PostgreSQL rejects it (`unsafe use of new value`) until that transaction commits: {scope}"
+matcher = "enum_value_used_in_same_transaction"
+
+[[rule]]
+id = "SC-MIG27"
+name = "validate-constraint-in-same-transaction"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "VALIDATE CONSTRAINT in the transaction that added the constraint NOT VALID keeps the lock of the add for the whole table scan — the NOT VALID + VALIDATE pattern only helps across two transactions (up and down sections of a migration are separate transactions)"
+message = "VALIDATE CONSTRAINT `{constraint}` on `{table}` runs in the transaction that added it NOT VALID, so the add's lock is held for the full scan: {scope}"
+matcher = "validate_constraint_same_transaction"

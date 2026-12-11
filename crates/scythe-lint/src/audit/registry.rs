@@ -4,6 +4,8 @@ use ahash::AHashMap;
 
 use crate::types::LintContext;
 
+use super::file_context::StatementScope;
+
 /// Bindings produced by a matcher on a hit.  Keys match the `{var}`
 /// placeholders used in the rule's message template.
 #[derive(Debug, Default)]
@@ -32,9 +34,15 @@ impl MatcherHit {
 /// string bindings used to render the rule's message template.
 pub type MatcherFn = fn(&LintContext<'_>, &toml::Table) -> Vec<MatcherHit>;
 
+/// A matcher for a statement of an audited file that has no parsed form (see
+/// [`LintRule::check_unparsed_statement`](crate::rule::LintRule::check_unparsed_statement)):
+/// it reads the statement's [`StatementScope`] instead of a `LintContext`.
+pub type UnparsedMatcherFn = fn(StatementScope<'_>, &toml::Table) -> Vec<MatcherHit>;
+
 /// Registry mapping matcher names to [`MatcherFn`] implementations.
 pub struct MatcherRegistry {
     matchers: AHashMap<&'static str, MatcherFn>,
+    unparsed: AHashMap<&'static str, UnparsedMatcherFn>,
 }
 
 impl MatcherRegistry {
@@ -42,6 +50,7 @@ impl MatcherRegistry {
     pub fn new() -> Self {
         Self {
             matchers: AHashMap::new(),
+            unparsed: AHashMap::new(),
         }
     }
 
@@ -50,9 +59,20 @@ impl MatcherRegistry {
         self.matchers.insert(name, f);
     }
 
+    /// Register the [`UnparsedMatcherFn`] of the matcher `name`, which also
+    /// examines statements that have no parsed form.
+    pub fn register_unparsed(&mut self, name: &'static str, f: UnparsedMatcherFn) {
+        self.unparsed.insert(name, f);
+    }
+
     /// Look up a matcher by name.
     pub fn get(&self, name: &str) -> Option<MatcherFn> {
         self.matchers.get(name).copied()
+    }
+
+    /// Look up the unparsed-statement form of the matcher `name`.
+    pub fn get_unparsed(&self, name: &str) -> Option<UnparsedMatcherFn> {
+        self.unparsed.get(name).copied()
     }
 
     /// Build the canonical registry with all built-in matchers wired.
@@ -135,6 +155,9 @@ mod tests {
             "alter_column_drop_not_null",
             "add_column_not_null_no_default",
             "check_constraint_always_true",
+            "transaction_incompatible_statement",
+            "enum_value_used_in_same_transaction",
+            "validate_constraint_same_transaction",
         ];
         for name in &expected {
             assert!(reg.get(name).is_some(), "canonical registry missing matcher: {name}");

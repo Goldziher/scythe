@@ -427,6 +427,7 @@ mod tests {
             catalog,
             annotations: &query.annotations,
             dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         }
     }
 
@@ -714,6 +715,7 @@ mod tests {
             catalog: &cat,
             annotations: &q.annotations,
             dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         };
         let v = UnboundSqlParam.check_query(&ctx);
         assert_eq!(v.len(), 1, "SC-S07 must fire for unbound $1");
@@ -774,6 +776,7 @@ mod tests {
             catalog: &cat,
             annotations: &q.annotations,
             dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         };
         let v = UnboundSqlParam.check_query(&ctx);
         assert_eq!(v.len(), 1);

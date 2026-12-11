@@ -12,12 +12,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
   clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
   the clause exactly as written (issue #317). `scythe audit` reads them too.
+- `scythe audit` builds a per-file migration context (`FileContext`, read by matchers through
+  `LintContext::file`): the transaction a statement runs in (explicit `BEGIN` / `COMMIT` blocks and
+  savepoints, or the transaction a migration runner wraps the file in), the session settings in effect
+  (`SET`, `SET LOCAL`, `RESET`), and the tables, types, columns, `NOT VALID` constraints and enum values
+  created earlier in the file (issue #332). `[audit] migration_transaction = "auto" | "per-file" | "none"`
+  says whether the runner wraps files; `auto` infers it from dbmate and goose markers. Each dbmate
+  `-- migrate:up` / `-- migrate:down` and goose `-- +goose Up` / `Down` section is its own transaction
+  and session. `ROLLBACK` and `ROLLBACK TO` discard what was created inside the rolled-back span, an
+  unqualified name resolves through the effective `search_path`, `ALTER TABLE ... RENAME TO`, `DROP TABLE`
+  and `DROP COLUMN` update the tracked objects, and `SET LOCAL` is kept apart from `SET`. `set_config(...)`,
+  `DO` blocks and statements the parser could not read mark the tracked settings incomplete.
+- `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the
+  text of a statement the parser could not read, with the same file context as parsed statements.
+  `scythe_core::code_tokens_as_text` returns the code tokens of a SQL text. `LintContext::new` and
+  `LintContext::with_file` build a context.
+- SC-MIG22 concurrent-ddl-in-transaction: `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
+  `REINDEX ... CONCURRENTLY`, `REINDEX DATABASE` / `SYSTEM` / `SCHEMA`, `CLUSTER` without a table, `VACUUM`,
+  `CREATE` / `DROP DATABASE`, `CREATE` / `DROP TABLESPACE`, `CREATE` / `DROP SUBSCRIPTION`, `ALTER SYSTEM`
+  and `DETACH PARTITION ... CONCURRENTLY` inside a transaction block, including statements the parser
+  cannot read (issue #335). A dbmate `transaction:false` section holding other statements is sent as one
+  multi-statement string, which PostgreSQL runs as an implicit transaction, so a `CONCURRENTLY` statement
+  sharing it is reported too.
+- SC-MIG26 enum-value-used-in-same-transaction: an enum value added by `ALTER TYPE ... ADD VALUE` and
+  bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or
+  typed literal, a default); a literal bound to another column is not reported (issue #339).
+- SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
+  the constraint `NOT VALID` (issue #340).
 
 ### Changed
 
 - `scythe audit --list-rules` and `--explain` now also cover the parse rules audit
   emits, `SC-PARSE01` and `SC-PARSE04` (category `parse`), so the listing grows by
   those two rules. `SC-PARSE02` is not listed: audit never runs the analyzer.
+- `LintContext` has a new `file` field, so code that builds it with a struct literal must use
+  `LintContext::new(...)` (and `with_file`) instead.
+- SC-MIG22, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
+  `scythe lint`.
 - New public items: `scythe_core::maintenance` (`MaintenanceKind`,
   `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,
   `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,
@@ -31,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SC-MIG03 no longer reports `CREATE INDEX` on a table created earlier in the same file (issue #314):
+  a table created in the file holds no rows and no deployed code uses it yet, so the index build
+  blocks nothing. An index on a table created in an earlier file, in another schema or in a rolled-back
+  span is still reported.
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
   schema files now remove the object from the catalog instead of being ignored, in statement order, so
   `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).

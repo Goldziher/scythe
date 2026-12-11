@@ -448,6 +448,7 @@ fn lint_files(
                 catalog: &ctx.catalog,
                 annotations: &p.query.annotations,
                 dialect: ctx.sql_dialect,
+                file: scythe_lint::StatementScope::none(),
             })
             .collect();
         let report = ctx.engine.build_report(contexts.into_iter(), &ctx.catalog);
@@ -868,6 +869,7 @@ fn lint_from_config(
                 catalog: &catalog,
                 annotations: &p.query.annotations,
                 dialect: sql_dialect,
+                file: scythe_lint::StatementScope::none(),
             })
             .collect();
         let report = engine.build_report(contexts.into_iter(), &catalog);

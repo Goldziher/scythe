@@ -37,6 +37,7 @@ fn test_and_in_join_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -69,6 +70,7 @@ fn test_equal_null_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for equal_null_fires");
@@ -101,6 +103,7 @@ fn test_is_null_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -136,6 +139,7 @@ fn test_or_in_join_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for or_in_join_fires");
@@ -168,6 +172,7 @@ fn test_duplicate_query_names_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -200,6 +205,7 @@ fn test_exec_with_returning_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -235,6 +241,7 @@ fn test_exec_without_returning_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -267,6 +274,7 @@ fn test_one_with_returning_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -299,6 +307,7 @@ fn test_bad_query_name_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -334,6 +343,7 @@ fn test_good_query_name_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -366,6 +376,7 @@ fn test_lowercase_alias_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -398,6 +409,7 @@ fn test_non_snake_case_alias_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -433,6 +445,7 @@ fn test_non_snake_case_table_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -468,6 +481,7 @@ fn test_snake_case_alias_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -500,6 +514,7 @@ fn test_snake_case_table_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -532,6 +547,7 @@ fn test_uppercase_alias_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -570,6 +586,7 @@ fn test_in_subquery_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -602,6 +619,7 @@ fn test_like_leading_wildcard_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -638,6 +656,7 @@ fn test_like_suffix_wildcard_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -673,6 +692,7 @@ fn test_not_in_subquery_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -708,6 +728,7 @@ fn test_order_with_limit_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -740,6 +761,7 @@ fn test_order_without_limit_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -775,6 +797,7 @@ fn test_all_params_used_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -811,6 +834,7 @@ fn test_ambiguous_column_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -846,6 +870,7 @@ fn test_delete_with_where_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -878,6 +903,7 @@ fn test_delete_without_where_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -913,6 +939,7 @@ fn test_has_returning_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -945,6 +972,7 @@ fn test_missing_returning_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -984,6 +1012,7 @@ fn test_qualified_column_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1016,6 +1045,7 @@ fn test_select_columns_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1048,6 +1078,7 @@ fn test_select_star_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1084,6 +1115,7 @@ fn test_unused_params_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1119,6 +1151,7 @@ fn test_update_with_where_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1151,6 +1184,7 @@ fn test_update_without_where_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1186,6 +1220,7 @@ fn test_adding_not_nullable_field_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1219,6 +1254,7 @@ fn test_adding_not_nullable_field_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1254,6 +1290,7 @@ fn test_adding_primary_key_constraint_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1286,6 +1323,7 @@ fn test_adding_primary_key_constraint_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1322,6 +1360,7 @@ fn test_alter_column_type_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1354,6 +1393,7 @@ fn test_alter_column_type_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1389,6 +1429,7 @@ fn test_ban_create_domain_with_constraint_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1422,6 +1463,7 @@ fn test_ban_create_domain_with_constraint_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1457,6 +1499,7 @@ fn test_ban_drop_column_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1489,6 +1532,7 @@ fn test_ban_drop_column_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1524,6 +1568,7 @@ fn test_ban_drop_database_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1556,6 +1601,7 @@ fn test_ban_drop_database_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1592,6 +1638,7 @@ fn test_ban_drop_not_null_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1625,6 +1672,7 @@ fn test_ban_drop_not_null_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1660,6 +1708,7 @@ fn test_ban_drop_table_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1692,6 +1741,7 @@ fn test_ban_drop_table_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1727,6 +1777,7 @@ fn test_ban_truncate_cascade_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1759,6 +1810,7 @@ fn test_ban_truncate_cascade_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1797,6 +1849,7 @@ fn test_cartesian_join_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1832,6 +1885,7 @@ fn test_cartesian_join_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1867,6 +1921,7 @@ fn test_check_constraint_always_true_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1899,6 +1954,7 @@ fn test_check_constraint_always_true_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1934,6 +1990,7 @@ fn test_constraint_missing_not_valid_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -1966,6 +2023,7 @@ fn test_constraint_missing_not_valid_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2001,6 +2059,7 @@ fn test_dangerous_function_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2033,6 +2092,7 @@ fn test_dangerous_function_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2068,6 +2128,7 @@ fn test_disallowed_unique_constraint_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2100,6 +2161,7 @@ fn test_disallowed_unique_constraint_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2135,6 +2197,7 @@ fn test_function_search_path_mutable_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2167,6 +2230,7 @@ fn test_function_search_path_mutable_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2202,6 +2266,7 @@ fn test_grant_all_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2234,6 +2299,7 @@ fn test_grant_all_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for grant_all_fires");
@@ -2266,6 +2332,7 @@ fn test_grant_to_public_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2298,6 +2365,7 @@ fn test_grant_to_public_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2333,6 +2401,7 @@ fn test_literal_password_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2365,6 +2434,7 @@ fn test_literal_password_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2401,6 +2471,7 @@ fn test_policy_always_permissive_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2433,6 +2504,7 @@ fn test_policy_always_permissive_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2468,6 +2540,7 @@ fn test_policy_references_user_metadata_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2500,6 +2573,7 @@ fn test_policy_references_user_metadata_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2535,6 +2609,7 @@ fn test_policy_uses_uncached_auth_function_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2568,6 +2643,7 @@ fn test_policy_uses_uncached_auth_function_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2604,6 +2680,7 @@ fn test_prefer_bigint_over_int_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2636,6 +2713,7 @@ fn test_prefer_bigint_over_int_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2672,6 +2750,7 @@ fn test_prefer_identity_over_serial_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2705,6 +2784,7 @@ fn test_prefer_identity_over_serial_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2741,6 +2821,7 @@ fn test_prefer_text_over_varchar_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2773,6 +2854,7 @@ fn test_prefer_text_over_varchar_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2808,6 +2890,7 @@ fn test_prefer_timestamptz_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2840,6 +2923,7 @@ fn test_prefer_timestamptz_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2875,6 +2959,7 @@ fn test_renaming_column_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2908,6 +2993,7 @@ fn test_renaming_column_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2943,6 +3029,7 @@ fn test_renaming_table_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -2975,6 +3062,7 @@ fn test_renaming_table_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3010,6 +3098,7 @@ fn test_require_concurrent_index_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3042,6 +3131,7 @@ fn test_require_concurrent_index_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3077,6 +3167,7 @@ fn test_security_definer_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3109,6 +3200,7 @@ fn test_security_definer_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3144,6 +3236,7 @@ fn test_select_star_pii_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3177,6 +3270,7 @@ fn test_select_star_pii_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3212,6 +3306,7 @@ fn test_session_mutation_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3244,6 +3339,7 @@ fn test_session_mutation_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3279,6 +3375,7 @@ fn test_superuser_role_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3311,6 +3408,7 @@ fn test_superuser_role_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3346,6 +3444,7 @@ fn test_unbounded_like_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3378,6 +3477,7 @@ fn test_unbounded_like_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3414,6 +3514,7 @@ fn test_unsupported_reg_types_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3447,6 +3548,7 @@ fn test_unsupported_reg_types_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3483,6 +3585,7 @@ fn test_weak_hash_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3516,6 +3619,7 @@ fn test_weak_hash_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for weak_hash_fires");
@@ -3548,6 +3652,7 @@ fn test_case_null_pattern_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3583,6 +3688,7 @@ fn test_coalesce_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3615,6 +3721,7 @@ fn test_count_one_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for count_one_fires");
@@ -3647,6 +3754,7 @@ fn test_count_star_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3682,6 +3790,7 @@ fn test_explicit_join_clean() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(
@@ -3717,6 +3826,7 @@ fn test_implicit_join_fires() {
         catalog: &catalog,
         annotations: &query.annotations,
         dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+        file: scythe_lint::StatementScope::none(),
     };
     _violations.extend(engine.check_query(&ctx));
     assert!(

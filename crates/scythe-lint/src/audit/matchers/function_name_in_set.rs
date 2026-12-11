@@ -156,6 +156,7 @@ mod tests {
             catalog: &catalog,
             annotations: &annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         };
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);
@@ -174,6 +175,7 @@ mod tests {
             catalog: &catalog,
             annotations: &annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         };
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);
@@ -194,6 +196,7 @@ mod tests {
             catalog: &catalog,
             annotations: &annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         };
         let args = make_args(&["dblink"]);
         let hits = match_function_name_in_set(&ctx, &args);
@@ -214,6 +217,7 @@ mod tests {
             catalog: &catalog,
             annotations: &annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         };
         let args = make_args(&["pg_ls_dir"]);
         let hits = match_function_name_in_set(&ctx, &args);
@@ -235,6 +239,7 @@ mod tests {
             catalog: &catalog,
             annotations: &annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         };
         let args = make_args(&["dblink", "pg_ls_dir"]);
         let hits = match_function_name_in_set(&ctx, &args);
@@ -252,6 +257,7 @@ mod tests {
             catalog: &catalog,
             annotations: &annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         };
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);

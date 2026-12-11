@@ -106,6 +106,7 @@ mod tests {
             catalog,
             annotations,
             dialect: SqlDialect::PostgreSQL,
+            file: crate::audit::StatementScope::none(),
         }
     }
 

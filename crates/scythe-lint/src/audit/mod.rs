@@ -7,6 +7,7 @@
 //! - [`canonical_specs`] — loads the six built-in SC-SEC* rules from the
 //!   embedded `rules/security.toml`.
 
+pub mod file_context;
 pub mod matcher_args;
 pub mod matcher_rule;
 pub mod matchers;
@@ -14,9 +15,12 @@ pub mod registry;
 pub mod spec;
 pub mod suppression;
 
+pub use file_context::{
+    FileContext, FileOptions, MigrationTransaction, StatementScope, StatementView, TransactionState,
+};
 pub use matcher_args::{MatcherArgsError, validate_matcher_args};
 pub use matcher_rule::{MatcherRule, render_template};
-pub use registry::{MatcherFn, MatcherHit, MatcherRegistry};
+pub use registry::{MatcherFn, MatcherHit, MatcherRegistry, UnparsedMatcherFn};
 pub use spec::{
     AuditConfigError, CANONICAL_RULE_IDS, RuleFile, RuleSpec, SCHEMA_VERSION, SpecValidationError,
     load_rules_from_file, parse_rule_file,
@@ -64,7 +68,10 @@ pub fn register_user_rules(
             reason: e.to_string(),
         })?;
 
-        registry.register(Box::new(MatcherRule::new(spec.clone(), matcher_fn)));
+        let unparsed_fn = matcher_registry.get_unparsed(&spec.matcher);
+        registry.register(Box::new(
+            MatcherRule::new(spec.clone(), matcher_fn).with_unparsed(unparsed_fn),
+        ));
     }
     Ok(())
 }
@@ -100,12 +107,12 @@ mod tests {
     use spec::CANONICAL_RULE_IDS;
 
     #[test]
-    fn canonical_specs_returns_thirty_five() {
+    fn canonical_specs_returns_thirty_eight() {
         let specs = canonical_specs();
         assert_eq!(
             specs.len(),
-            35,
-            "expected exactly 35 canonical specs (12 SC-SEC* + 3 SC-RLS* + 19 SC-MIG* + 1 SC-CHK*)"
+            38,
+            "expected exactly 38 canonical specs (12 SC-SEC* + 3 SC-RLS* + 22 SC-MIG* + 1 SC-CHK*)"
         );
     }
 

@@ -258,6 +258,24 @@ pub(crate) fn code_token_iter(sql: &str, options: LexOptions) -> impl Iterator<I
     })
 }
 
+/// The code tokens of `sql` under PostgreSQL's lexical rules, as text: a word
+/// is upper-cased, every other token (a string, a quoted identifier or one
+/// symbol byte) is kept as written. Whitespace and comments are skipped, so
+/// `drop /* c */ index` and `DROP INDEX` give the same words, and a quoted
+/// `"CLUSTER"` never equals the keyword.
+pub fn code_tokens_as_text(sql: &str) -> Vec<String> {
+    code_tokens(sql, LexOptions::POSTGRESQL)
+        .into_iter()
+        .map(|token| {
+            let text = &sql[token.span];
+            match token.kind {
+                TokenKind::Word => text.to_ascii_uppercase(),
+                TokenKind::Quoted | TokenKind::Symbol => text.to_string(),
+            }
+        })
+        .collect()
+}
+
 /// Byte length of the opening `$tag$` (or `$$`) delimiter at the start of
 /// `value`, or `None` when `value` does not start with one.
 ///
@@ -787,6 +805,15 @@ mod tests {
             .map(|token| &sql[token.span])
             .collect();
         assert_eq!(rendered, ["c$1", "$", "1", "d$$"]);
+    }
+
+    #[test]
+    fn should_give_code_tokens_upper_cased_with_quotes_and_symbols_as_written() {
+        assert_eq!(
+            code_tokens_as_text("drop /* c */ Index \"Idx\" -- n\n; 'x'"),
+            ["DROP", "INDEX", "\"Idx\"", ";", "'x'"]
+        );
+        assert!(code_tokens_as_text("-- only a comment").is_empty());
     }
 
     #[test]

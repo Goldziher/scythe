@@ -1,19 +1,19 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:1c9e2868bc046b1403fca5041086d280bb452fb057396c5c984d31dd145f5129
-Source-Hash: blake3:d052497087e4f604bf07dac846f5b1b976ae28465df2b6ba4c50aff306e4fe85
+Content-Hash: blake3:da9a8451bb79c778ca427aa5027f9f1f7337c2e354a158f181541b46c308174d
+Source-Hash: blake3:765403d904394802ec666c62407bf08aeb99a72cdcf5e252a5c75c0dad4a729a
 Schema-Version: v1
 -->
 
 # Lint Rules Reference
 
-Scythe has 24 built-in lint rules and 35 audit rules (59 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 24 built-in lint rules and 38 audit rules (62 built-in), plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 59. They
+The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 62. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
-did not examine a PostgreSQL maintenance statement) are also not counted in the 59: they are not produced
+did not examine a PostgreSQL maintenance statement) are also not counted in the 62: they are not produced
 through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
 instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
 `SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from

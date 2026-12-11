@@ -81,8 +81,8 @@ point `SCYTHE_PG_PARSER_DIR` at them.
 
 ## Rule catalog
 
-The shipped rules span four prefixes: `SC-SEC*` (12 rules), `SC-RLS*` (3 rules), `SC-MIG*` (19
-rules), and `SC-CHK01` (1 rule) — 35 rules total. Use `scythe audit --list-rules` to print the
+The shipped rules span four prefixes: `SC-SEC*` (12 rules), `SC-RLS*` (3 rules), `SC-MIG*` (22
+rules), and `SC-CHK01` (1 rule) — 38 rules total. Use `scythe audit --list-rules` to print the
 whole catalog with effective severities, which also holds the lint rules and the two parse rules
 audit emits (`SC-PARSE01` and `SC-PARSE04`), and `scythe audit --explain <RULE_ID>` for the
 description and CWE references of a specific rule.
@@ -118,14 +118,14 @@ All three are Postgres-only.
 
 ### Migration safety (`SC-MIG*`, category `migration`)
 
-The largest rule family scythe ships — 19 rules, all Postgres-only, all flagging DDL that is
+The largest rule family scythe ships — 22 rules, all Postgres-only, all flagging DDL that is
 irreversible, breaks a still-deployed application version, or takes a write-blocking lock.
 
 | ID | Name | Severity | What it catches |
 |----|------|----------|-----------------|
 | SC-MIG01 | ban-drop-table | error | `DROP TABLE` — irreversible |
 | SC-MIG02 | ban-drop-column | error | `ALTER TABLE … DROP COLUMN` — breaks deployed readers |
-| SC-MIG03 | require-concurrent-index-creation | error | `CREATE INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` for the build |
+| SC-MIG03 | require-concurrent-index-creation | error | `CREATE INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` for the build; an index on a table created earlier in the same file is exempt |
 | SC-MIG04 | renaming-column | error | `ALTER TABLE … RENAME COLUMN` — breaks deployed readers |
 | SC-MIG05 | constraint-missing-not-valid | error | `ADD CONSTRAINT` without `NOT VALID` — validates every row under `ACCESS EXCLUSIVE` |
 | SC-MIG06 | ban-drop-database-or-schema | error | `DROP DATABASE`/`DROP SCHEMA` — destroys every contained object |
@@ -142,6 +142,63 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 | SC-MIG17 | ban-drop-not-null | error | `ALTER COLUMN … DROP NOT NULL` — relaxes a contract deployed code may rely on |
 | SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
+| SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE`/`DROP SUBSCRIPTION`, `ALTER SYSTEM` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
+| SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or typed literal, a default, an index predicate) — a literal bound to another column is not flagged — `unsafe use of new value` |
+| SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
+
+SC-MIG22, SC-MIG26 and SC-MIG27 read the [migration context](#migration-context). SC-MIG22 is the
+other half of SC-MIG03: when the runner wraps every file in a transaction, a file cannot satisfy both,
+so put the `CONCURRENTLY` statement in its own migration that opts out of the transaction. Statements
+the parser has no grammar for are checked by their leading keywords, so SC-MIG22 covers them too. A
+statement that fails to parse for another reason is reported by SC-PARSE01 and checked the same way
+against its own text.
+
+SC-MIG22, SC-MIG26 and SC-MIG27 fire only under `scythe audit`: `scythe lint` registers them but
+builds no per-file context, so they never report there.
+
+#### Migration context
+
+Migration rules judge a statement by the file around it. For each audited file scythe tracks:
+
+- whether a statement runs inside a transaction: an explicit `BEGIN` … `COMMIT` / `ROLLBACK` block
+  (with savepoints), or the transaction the migration runner wraps the file in;
+- the session settings in effect (`SET`, `SET LOCAL`, `RESET`);
+- the tables, types, columns, `NOT VALID` constraints and enum values created earlier in the file.
+
+A file is one unit: nothing carries over from another file, so an index on a table created in an
+earlier migration is still reported by SC-MIG03. A statement the parser could not read does not change
+the transaction state, and the session settings are then treated as incomplete.
+
+- **Sections.** Each `-- migrate:up` / `-- migrate:down` (dbmate) and `-- +goose Up` / `-- +goose Down`
+  (goose) section is its own transaction with its own session: a value added in `up` is not used by
+  `down`, and a `NOT VALID` constraint added in `up` and validated in `down` is fine. dbmate's
+  `transaction:false` applies to one section; goose's `-- +goose NO TRANSACTION` applies to the file.
+- **dbmate `transaction:false`.** dbmate sends such a section to the server as one multi-statement
+  string, which PostgreSQL runs as an implicit transaction. A `CONCURRENTLY` statement that shares
+  the section with other statements is therefore flagged by SC-MIG22; keep it alone in its section.
+- **Rollback.** `ROLLBACK` and `ROLLBACK TO` discard what was created or recorded inside the rolled-back
+  span, so an index on a table whose `CREATE TABLE` was rolled back is still reported by SC-MIG03.
+  `SET LOCAL` lasts until the transaction ends; `SET` lasts for the session and survives `COMMIT`.
+- **Names.** An unqualified name resolves through the effective `search_path` (default `public`), so
+  `CREATE TABLE archive.posts` does not make `CREATE INDEX ON posts` safe. `ALTER TABLE … RENAME TO`
+  moves the created table, `DROP TABLE` and `DROP COLUMN` remove it or the column. Names are folded to
+  lower case unless quoted.
+- **Settings.** `set_config(...)`, `DO` blocks and statements the parser could not read mark the
+  tracked settings incomplete; a setting is matched by its full name (`app.tenant`, not `tenant`) and
+  its value is kept as written.
+
+Whether the runner wraps files in a transaction is set with `migration_transaction`:
+
+```toml
+[audit]
+migration_transaction = "auto"   # "auto" (default) | "per-file" | "none"
+```
+
+| Value | Meaning |
+|-------|---------|
+| `auto` | Infer it per file: a dbmate (`-- migrate:up`) or goose (`-- +goose Up`) file runs in a transaction unless it opts out with `transaction:false` or `-- +goose NO TRANSACTION`; other files do not |
+| `per-file` | The runner wraps every file in a transaction, unless the file opts out with one of those markers |
+| `none` | Only an explicit `BEGIN` opens a transaction, whatever the markers say |
 
 ### Antipattern (`SC-CHK01`, category `antipattern`)
 
@@ -204,7 +261,7 @@ The `matcher` field references one of the in-tree matchers. Run `scythe audit --
 
 ### Available matchers
 
-All 28 matchers scythe registers, with the `matcher_args` each one reads:
+All 31 matchers scythe registers, with the `matcher_args` each one reads:
 
 | Matcher | Required `matcher_args` |
 |---------|-------------------------|
@@ -236,6 +293,9 @@ All 28 matchers scythe registers, with the `matcher_args` each one reads:
 | `alter_column_drop_not_null` | -- |
 | `add_column_not_null_no_default` | -- |
 | `check_constraint_always_true` | -- |
+| `transaction_incompatible_statement` | -- |
+| `enum_value_used_in_same_transaction` | -- |
+| `validate_constraint_same_transaction` | -- |
 
 ## CI integration
 
