@@ -203,6 +203,18 @@ Configure drift severities the same way as provenance:
 drift = "off"           # skip drift checking entirely
 ```
 
+In a database shared with other tools, exclude the objects the project does not own with
+`[check] ignore_objects`, a list of globs matched against `schema.name` or the bare `name`:
+
+```toml
+[check]
+ignore_objects = ["other_tool_*", "queue.*"]
+```
+
+Ignored objects are removed from both the DDL and the live schema before any rule runs, and
+`scythe check` prints how many live objects the globs matched. See
+[Configuration](/scythe/guide/configuration/#check).
+
 Like `SC-VER*` and `SC-PRV*`, `SC-DRF*` findings only ever come from `scythe check --database-url` —
 they are absent from `scythe lint` and `scythe audit --list-rules`, which have no live connection to
 compare against.

@@ -6,6 +6,8 @@
 //! is the single definition of what that means, parameterised by the lexical
 //! rules of the SQL dialect ([`LexOptions`]).
 
+use std::ops::Range;
+
 use crate::dialect::SqlDialect;
 
 /// Which string literals treat a backslash as an escape character.
@@ -28,6 +30,8 @@ pub(crate) struct LexOptions {
     pub dollar_quotes: bool,
     /// Which literals honour backslash escapes.
     pub backslash_escapes: BackslashEscapes,
+    /// Whether `# ...` is a comment to the end of the line.
+    pub hash_comments: bool,
 }
 
 impl LexOptions {
@@ -36,6 +40,7 @@ impl LexOptions {
         nested_comments: true,
         dollar_quotes: true,
         backslash_escapes: BackslashEscapes::EscapeStringsOnly,
+        hash_comments: false,
     };
 
     /// The rules of `dialect`.
@@ -46,21 +51,25 @@ impl LexOptions {
                 nested_comments: false,
                 dollar_quotes: false,
                 backslash_escapes: BackslashEscapes::AllStrings,
+                hash_comments: true,
             },
             SqlDialect::MsSql => Self {
                 nested_comments: true,
                 dollar_quotes: false,
                 backslash_escapes: BackslashEscapes::Never,
+                hash_comments: false,
             },
             SqlDialect::Snowflake => Self {
                 nested_comments: false,
                 dollar_quotes: true,
                 backslash_escapes: BackslashEscapes::Never,
+                hash_comments: false,
             },
             SqlDialect::SQLite | SqlDialect::Oracle => Self {
                 nested_comments: false,
                 dollar_quotes: false,
                 backslash_escapes: BackslashEscapes::Never,
+                hash_comments: false,
             },
         }
     }
@@ -80,7 +89,8 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 ///   [`LexOptions::backslash_escapes`] says so (for PostgreSQL only after an
 ///   `E` / `e` that is not the tail of a longer word, `E'...'`);
 /// - `"..."` with `""` as the escape (and `\` escapes for MySQL);
-/// - `-- ...` to the end of the line;
+/// - `-- ...` to the end of the line, and `# ...` when
+///   [`LexOptions::hash_comments`];
 /// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
 /// - `$$ ... $$` and `$tag$ ... $tag$` when [`LexOptions::dollar_quotes`].
 ///
@@ -89,18 +99,28 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 ///
 /// An unterminated region extends to the end of the input.
 pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
-    let bytes = sql.as_bytes();
-    let mut outside = vec![true; bytes.len()];
-    let mut index = 0usize;
-    while index < bytes.len() {
-        let Some(end) = region_end(sql, index, options) else {
-            index = word_end(bytes, index);
-            continue;
-        };
-        outside[index..end].fill(false);
-        index = end;
+    let mut outside = vec![true; sql.len()];
+    for region in sql_regions(sql, options) {
+        outside[region].fill(false);
     }
     outside
+}
+
+/// The byte ranges of the regions [`sql_outside_mask`] masks, in order. A
+/// region starts where the scan is back in code, so a delimiter inside another
+/// region does not open one.
+pub(crate) fn sql_regions(sql: &str, options: LexOptions) -> Vec<Range<usize>> {
+    let mut regions = Vec::new();
+    let mut index = 0usize;
+    while index < sql.len() {
+        let Some(end) = region_end(sql, index, options) else {
+            index = word_end(sql.as_bytes(), index);
+            continue;
+        };
+        regions.push(index..end);
+        index = end;
+    }
+    regions
 }
 
 /// What a [`Token`] is.
@@ -147,7 +167,7 @@ pub(crate) fn code_token_iter(sql: &str, options: LexOptions) -> impl Iterator<I
         while index < bytes.len() {
             let byte = bytes[index];
             let (kind, end) = if let Some(end) = region_end(sql, index, options) {
-                if matches!(byte, b'-' | b'/') {
+                if matches!(byte, b'-' | b'/' | b'#') {
                     index = end;
                     continue;
                 }
@@ -206,6 +226,7 @@ fn region_end(sql: &str, start: usize, options: LexOptions) -> Option<usize> {
             options.backslash_escapes == BackslashEscapes::AllStrings,
         )),
         b'-' if bytes.get(start + 1) == Some(&b'-') => Some(line_comment_end(bytes, start)),
+        b'#' if options.hash_comments => Some(line_comment_end(bytes, start)),
         b'/' if bytes.get(start + 1) == Some(&b'*') => Some(block_comment_end(bytes, start, options.nested_comments)),
         b'$' if options.dollar_quotes => dollar_quote_end(sql, start),
         _ => None,
@@ -495,6 +516,27 @@ mod tests {
                 "{dialect:?} {sql}"
             );
         }
+    }
+
+    #[test]
+    fn should_mask_hash_comments_only_where_the_dialect_has_them() {
+        let sql = "a # it's\nb";
+        assert_eq!(
+            visible_with(sql, LexOptions::for_dialect(&SqlDialect::MySQL)),
+            format!("a {}\nb", masked(6))
+        );
+        assert_eq!(
+            visible_with(sql, LexOptions::POSTGRESQL),
+            format!("a # it{}", masked(4))
+        );
+    }
+
+    #[test]
+    fn should_list_the_regions_in_order() {
+        assert_eq!(
+            sql_regions("a 'b' -- c\n/* d */", LexOptions::POSTGRESQL),
+            vec![2..5, 6..10, 11..18]
+        );
     }
 
     #[test]

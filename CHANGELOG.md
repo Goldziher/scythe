@@ -7,8 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `migration_format = "dbmate" | "goose" | "updown" | "plain"` on a `[[sql]]` block reads only the up part of
+  migrations: the up section of dbmate and goose files (including goose `StatementBegin` / `StatementEnd`
+  markers), or the `*.up.sql` files of paired `*.up.sql` / `*.down.sql` migrations. A malformed file is an
+  error (issue #359).
+- `[check] ignore_objects` lists globs of live database objects that `scythe check --database-url` leaves
+  out of the schema drift comparison, so a database shared with other tools can gate CI. `check` prints how
+  many live objects the globs matched (issue #357).
+
 ### Changed
 
+- `schema` globs are read in natural order: runs of digits compare by value, so `2_init.sql` precedes
+  `10_add.sql`, on every platform. The replay order of an existing config changes when its file names hold
+  numbers of different lengths. The entries of the `schema` list are still processed in list order, each
+  expanded and sorted on its own (issue #358).
 - `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
   `UNKNOWN_TABLE` error unless `IF EXISTS` is given, as is dropping a view with `DROP TABLE` or a table
   with `DROP VIEW`. Schema files that dropped a name they never created, which used to be ignored, now fail.
@@ -16,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MySQL `# ...` comments are recognised when schema SQL is scanned before parsing, so a quote or semicolon
+  inside one no longer opens a string or splits a statement.
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
   schema files now remove the object from the catalog instead of being ignored, in statement order, so
   `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).

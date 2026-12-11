@@ -19,8 +19,8 @@ use scythe_core::parser::{QueryCommand, parse_query_with_dialect};
 use scythe_lint::{QueryViolation, RuleRegistry, Severity};
 
 use super::shared::{
-    CatalogLoadRequest, ParseSeverities, SchemaSource, config_dir, has_unannotated_sql, load_catalog,
-    redact_url_password, resolve_contained_output, resolve_globs, split_query_file, validate_schema_source,
+    MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource, config_dir, has_unannotated_sql, redact_url_password,
+    resolve_and_load_schema, resolve_contained_output, resolve_globs, split_query_file, validate_schema_source,
 };
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +30,26 @@ struct ScytheConfig {
     sql: Vec<SqlConfig>,
     #[serde(default)]
     pub lint: Option<scythe_lint::types::LintConfig>,
+    #[serde(default)]
+    check: CheckConfig,
+}
+
+/// The `[check]` table of `scythe.toml`.
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CheckConfig {
+    /// Globs of live database objects the drift check (`--database-url`)
+    /// leaves out, matched against `schema.name` or the bare `name`.
+    #[serde(default)]
+    ignore_objects: Vec<String>,
+}
+
+impl CheckConfig {
+    /// The `ignore_objects` globs as the matcher the drift check applies.
+    fn ignore_objects(&self) -> Result<scythe_inspect::IgnoreObjects, String> {
+        scythe_inspect::IgnoreObjects::new(&self.ignore_objects)
+            .map_err(|error| format!("invalid [check] ignore_objects glob: {error}"))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +64,7 @@ struct SqlConfig {
     name: String,
     engine: String,
     schema_source: SchemaSource,
+    migration_format: MigrationFormat,
     schema: Vec<String>,
     queries: Vec<String>,
     /// Legacy: output directory, used as the default when no `[[sql.gen]]`
@@ -84,6 +105,8 @@ struct RawSqlConfig {
     engine: String,
     #[serde(default)]
     schema_source: SchemaSource,
+    #[serde(default)]
+    migration_format: MigrationFormat,
     schema: Vec<String>,
     queries: Vec<String>,
     #[serde(default)]
@@ -107,6 +130,7 @@ impl TryFrom<RawSqlConfig> for SqlConfig {
             name: raw.name,
             engine: raw.engine,
             schema_source: raw.schema_source,
+            migration_format: raw.migration_format,
             schema: raw.schema,
             queries: raw.queries,
             output: raw.output,
@@ -550,17 +574,18 @@ fn run_generate_inner(
             sql_config.schema_source.progress_verb()
         );
 
-        let schema_files = resolve_globs(&sql_config.schema, base_dir, &format!("[{}] schema", sql_config.name))?;
-
         let dialect = SqlDialect::from_str(&sql_config.engine).unwrap_or(SqlDialect::PostgreSQL);
-        let catalog = load_catalog(CatalogLoadRequest {
+        let catalog = resolve_and_load_schema(&SchemaBlock {
             command: "generate",
             config_name: &sql_config.name,
             engine: &sql_config.engine,
             dialect,
-            schema_files: &schema_files,
+            patterns: &sql_config.schema,
+            base_dir,
             source: sql_config.schema_source,
+            migration_format: sql_config.migration_format,
         })?
+        .loaded
         .catalog;
 
         // Computed once per `[[sql]]` block, not per target: every target
@@ -1941,17 +1966,18 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             sql_config.schema_source.progress_verb()
         );
 
-        let schema_files = resolve_globs(&sql_config.schema, base_dir, &format!("[{}] schema", sql_config.name))?;
-
         let dialect = SqlDialect::from_str(&sql_config.engine).unwrap_or(SqlDialect::PostgreSQL);
-        let catalog = load_catalog(CatalogLoadRequest {
+        let catalog = resolve_and_load_schema(&SchemaBlock {
             command: "check",
             config_name: &sql_config.name,
             engine: &sql_config.engine,
             dialect,
-            schema_files: &schema_files,
+            patterns: &sql_config.schema,
+            base_dir,
             source: sql_config.schema_source,
+            migration_format: sql_config.migration_format,
         })?
+        .loaded
         .catalog;
 
         // Marks where this block's violations start in `all_violations`, so
@@ -2204,7 +2230,12 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         }
         let drift_severities = scythe_inspect::DriftSeverities::from_registry(&drift_registry);
 
-        findings.extend(verify_against_database(url, &verifiable, &drift_severities)?);
+        findings.extend(verify_against_database(
+            url,
+            &verifiable,
+            &drift_severities,
+            &config.check.ignore_objects()?,
+        )?);
     }
 
     // Findings go to stdout (matching `scythe inspect`) so `--format json` can
@@ -2307,6 +2338,7 @@ fn verify_against_database(
     url: &str,
     verifiable: &[VerifiableBlock],
     drift_severities: &scythe_inspect::DriftSeverities,
+    ignore_objects: &scythe_inspect::IgnoreObjects,
 ) -> Result<Vec<scythe_lint::reporters::Finding>, Box<dyn std::error::Error>> {
     let (pg_blocks, skipped_blocks) = partition_verifiable_blocks(verifiable);
 
@@ -2362,7 +2394,15 @@ fn verify_against_database(
         eprintln!("Checking the schema for drift against the database...");
         let schemas: Vec<(&str, &scythe_inspect::SchemaDescription)> =
             pg_blocks.iter().map(|b| (b.name.as_str(), &b.schema)).collect();
-        findings.extend(scythe_inspect::drift_findings(&client, &schemas, drift_severities).await?);
+        let drift =
+            scythe_inspect::drift_findings_ignoring(&client, &schemas, drift_severities, ignore_objects).await?;
+        if !ignore_objects.is_empty() {
+            eprintln!(
+                "Ignored {} database object(s) matching [check] ignore_objects.",
+                drift.ignored_objects
+            );
+        }
+        findings.extend(drift.findings);
 
         Ok(findings)
     })
@@ -4960,6 +5000,7 @@ backend = \"rust-sqlx\"
             name: "main".to_string(),
             engine: "postgresql".to_string(),
             schema_source: SchemaSource::Parse,
+            migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
             output: Some(output_dir.to_string_lossy().into_owned()),
@@ -5171,6 +5212,7 @@ backend = \"rust-sqlx\"
             name: "main".to_string(),
             engine: "postgresql".to_string(),
             schema_source: SchemaSource::Parse,
+            migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
             output: None,
@@ -5279,6 +5321,7 @@ backend = \"rust-sqlx\"
             name: "main".to_string(),
             engine: "postgresql".to_string(),
             schema_source: SchemaSource::Parse,
+            migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
             output: None,
@@ -5491,6 +5534,7 @@ backend = \"rust-sqlx\"
             name: "main".to_string(),
             engine: "postgresql".to_string(),
             schema_source: SchemaSource::Parse,
+            migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
             output: None,
@@ -5662,6 +5706,7 @@ backend = \"rust-sqlx\"
             name: "main".to_string(),
             engine: "oracle".to_string(),
             schema_source: SchemaSource::Parse,
+            migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
             output: Some(dir.path().to_string_lossy().into_owned()),
@@ -5710,6 +5755,7 @@ backend = \"rust-sqlx\"
             name: "main".to_string(),
             engine: "postgresql".to_string(),
             schema_source: SchemaSource::Parse,
+            migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
             output: None,
@@ -5895,6 +5941,7 @@ backend = \"rust-sqlx\"
             name: "main".to_string(),
             engine: "postgresql".to_string(),
             schema_source: SchemaSource::Parse,
+            migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
             output: None,
@@ -6288,6 +6335,7 @@ backend = \"rust-sqlx\"
                 name: "main".to_string(),
                 engine: "postgresql".to_string(),
                 schema_source: SchemaSource::Parse,
+                migration_format: MigrationFormat::Plain,
                 schema: Vec::new(),
                 queries: Vec::new(),
                 output: None,
@@ -6333,6 +6381,7 @@ backend = \"rust-sqlx\"
                 name: "main".to_string(),
                 engine: "postgresql".to_string(),
                 schema_source: SchemaSource::Parse,
+                migration_format: MigrationFormat::Plain,
                 schema: Vec::new(),
                 queries: Vec::new(),
                 output: None,
@@ -6361,5 +6410,75 @@ backend = \"rust-sqlx\"
             "message should explain the containment rejection: {}",
             violations[0].message
         );
+    }
+
+    const CONFIG_HEAD: &str = r#"
+[scythe]
+version = "1"
+
+[[sql]]
+name = "main"
+engine = "postgresql"
+schema = ["migrations/*.sql"]
+queries = ["queries/*.sql"]
+output = "src/generated"
+"#;
+
+    fn parse_config(extra: &str) -> Result<ScytheConfig, toml::de::Error> {
+        toml::from_str(&format!("{CONFIG_HEAD}{extra}"))
+    }
+
+    #[test]
+    fn check_ignore_objects_defaults_to_empty_and_reads_the_configured_globs() {
+        assert_eq!(parse_config("").unwrap().check, CheckConfig::default());
+
+        let config = parse_config("\n[check]\nignore_objects = [\"other_tool_*\", \"queue.*\"]\n").unwrap();
+        assert_eq!(
+            config.check.ignore_objects,
+            vec!["other_tool_*".to_string(), "queue.*".to_string()]
+        );
+    }
+
+    #[test]
+    fn check_ignore_objects_builds_the_matcher_the_drift_check_receives() {
+        let config = parse_config("\n[check]\nignore_objects = [\"other_tool_*\", \"queue.*\"]\n").unwrap();
+
+        assert_eq!(
+            config.check.ignore_objects().unwrap(),
+            scythe_inspect::IgnoreObjects::new(&["other_tool_*", "queue.*"]).unwrap()
+        );
+        assert!(parse_config("").unwrap().check.ignore_objects().unwrap().is_empty());
+    }
+
+    #[test]
+    fn check_ignore_objects_rejects_an_invalid_glob_naming_the_option() {
+        let config = parse_config("\n[check]\nignore_objects = [\"queue[\"]\n").unwrap();
+
+        let error = config.check.ignore_objects().unwrap_err();
+
+        assert!(error.starts_with("invalid [check] ignore_objects glob:"), "{error}");
+    }
+
+    #[test]
+    fn check_table_rejects_unknown_keys() {
+        let error = parse_config("\n[check]\nignore_object = [\"x\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ignore_object"), "{error}");
+    }
+
+    #[test]
+    fn sql_block_reads_migration_format_and_defaults_to_plain() {
+        assert_eq!(
+            parse_config("").unwrap().sql[0].migration_format,
+            MigrationFormat::Plain
+        );
+
+        let with_format = CONFIG_HEAD.replace("schema = [", "migration_format = \"goose\"\nschema = [");
+        let config: ScytheConfig = toml::from_str(&with_format).unwrap();
+        assert_eq!(config.sql[0].migration_format, MigrationFormat::Goose);
+
+        let unknown = CONFIG_HEAD.replace("schema = [", "migration_format = \"flyway\"\nschema = [");
+        assert!(toml::from_str::<ScytheConfig>(&unknown).is_err());
     }
 }
