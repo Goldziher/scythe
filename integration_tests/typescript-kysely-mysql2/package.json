@@ -1,7 +1,7 @@
 {
 	"name": "scythe-integration-test-kysely-mysql2",
 	"version": "0.1.0",
-	"packageManager": "pnpm@12.21.0",
+	"packageManager": "pnpm@12.29.0",
 	"private": true,
 	"type": "module",
 	"scripts": {
@@ -10,10 +10,10 @@
 	},
 	"dependencies": {
 		"kysely": "^0.29.9",
-		"mysql2": "^3.24.6"
+		"mysql2": "^3.26.6"
 	},
 	"devDependencies": {
-		"@types/node": "^26.6.6",
+		"@types/node": "^26.6.12",
 		"tsx": "^4.23.15",
 		"typescript": "^7.0.2"
 	}
