@@ -61,7 +61,7 @@ pub use diff::{
     DriftSeverities, SC_DRF01, SC_DRF02, SC_DRF03, SC_DRF04, SC_DRF05, SC_DRF06, SC_DRF07, SC_DRF08, SC_DRF09,
     SC_DRF10, SC_DRF11, SC_DRF12, SC_DRF13, diff as diff_schemas,
 };
-pub use ignore::IgnoreObjects;
+pub use ignore::{IgnoreObjects, InvalidGlob};
 pub use live::{fetch_live_catalog, fetch_live_schema};
 pub use model::{
     ColumnDescription, CompositeDescription, CompositeFieldDescription, EnumDescription, SchemaDescription,
@@ -151,10 +151,10 @@ fn drift_report(
     severities: &DriftSeverities,
     ignore: &IgnoreObjects,
 ) -> DriftReport {
-    let (live, ignored_objects) = ignore.apply(live);
+    let (filtered, ignored_objects) = ignore.apply(live);
     let findings = schemas
         .iter()
-        .flat_map(|(label, ddl)| diff_schemas(&ignore.apply(ddl).0, &live, severities, label))
+        .flat_map(|(label, ddl)| diff_schemas(&ignore.apply_ddl(ddl, live), &filtered, severities, label))
         .collect();
     DriftReport {
         findings,
@@ -269,6 +269,24 @@ mod tests {
 
         assert!(report.findings.is_empty(), "{:?}", report.findings);
         assert_eq!(report.ignored_objects, 2);
+    }
+
+    #[test]
+    fn should_ignore_an_unqualified_ddl_table_by_its_live_qualified_name() {
+        let ddl = schema_with(&["users"], &[]);
+        let mut live = SchemaDescription::new();
+        live.tables.insert("users".to_string(), table("public.users"));
+        live.tables.insert("public.users".to_string(), table("public.users"));
+
+        let report = drift_report(
+            &[("main", &ddl)],
+            &live,
+            &DriftSeverities::default(),
+            &IgnoreObjects::new(&["public.users"]).expect("valid glob"),
+        );
+
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert_eq!(report.ignored_objects, 1);
     }
 
     #[test]

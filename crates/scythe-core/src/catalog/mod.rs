@@ -15,7 +15,7 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::migration::strip_down_section;
+use crate::migration::{strip_down_section, without_byte_order_mark};
 use crate::sql_scan::{LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask};
 
 use type_normalizer::{
@@ -199,11 +199,6 @@ fn input_signature(function: &Function) -> Vec<&str> {
         .collect()
 }
 
-/// `sql` as written.
-fn unchanged(sql: &str) -> Cow<'_, str> {
-    Cow::Borrowed(sql)
-}
-
 impl Catalog {
     pub fn from_ddl(schema_sql: &[&str]) -> Result<Catalog, ScytheError> {
         Self::from_ddl_with_dialect(schema_sql, &SqlDialect::PostgreSQL)
@@ -220,9 +215,10 @@ impl Catalog {
     /// Build a catalog from schema files that hold only the up part of their
     /// migrations already (see [`crate::migration::up_section`]), so no file is
     /// scanned for down markers: with an explicit migration format, markers of
-    /// another tool are ordinary comments.
+    /// another tool are ordinary comments. A leading byte order mark is
+    /// blanked, as for every other reader.
     pub fn from_up_ddl_with_dialect(schema_sql: &[&str], dialect: &SqlDialect) -> Result<Catalog, ScytheError> {
-        Self::from_prepared_ddl(schema_sql, dialect, unchanged)
+        Self::from_prepared_ddl(schema_sql, dialect, without_byte_order_mark)
     }
 
     fn from_prepared_ddl(
@@ -255,7 +251,7 @@ impl Catalog {
         for &sql in schema_sql {
             // Client lines go first: an apostrophe in `\! echo don't` would
             // otherwise open a string in the mask and hide a real down marker.
-            let without_client_lines = Self::strip_psql_meta_commands(sql);
+            let without_client_lines = Self::strip_psql_meta_commands(&without_byte_order_mark(sql));
             let filtered = prepare(&without_client_lines);
 
             for chunk in Self::split_replay_chunks(&filtered, dialect) {
@@ -418,11 +414,12 @@ impl Catalog {
     fn split_replay_chunks(sql: &str, dialect: &SqlDialect) -> Vec<ReplayChunk> {
         let mut chunks = Vec::new();
         let mut result = String::with_capacity(sql.len());
+        let options = LexOptions::for_dialect(dialect);
         let is_oracle_slash_script = *dialect == SqlDialect::Oracle && sql.lines().any(|line| line.trim() == "/");
         let raw_statements = if is_oracle_slash_script {
             Self::split_oracle_slash_statements(sql)
         } else {
-            Self::split_top_level_statements(sql, LexOptions::for_dialect(dialect))
+            Self::split_top_level_statements(sql, options)
         };
         for raw_stmt in raw_statements {
             let trimmed = raw_stmt.trim();
@@ -430,7 +427,7 @@ impl Catalog {
                 result.push_str(raw_stmt);
                 continue;
             }
-            let no_comments = Self::strip_leading_comments(trimmed);
+            let no_comments = Self::strip_leading_comments(trimmed, options.hash_comments);
             let upper = no_comments.to_uppercase();
             if upper.starts_with("CREATE DOMAIN") {
                 if !result.is_empty() {
@@ -834,12 +831,13 @@ impl Catalog {
         out
     }
 
-    /// Strip leading SQL comments (-- and /* */) from a string.
-    fn strip_leading_comments(s: &str) -> &str {
+    /// Strip leading SQL comments (`--`, `/* */`, and `#` when `hash_comments`)
+    /// from a string.
+    fn strip_leading_comments(s: &str, hash_comments: bool) -> &str {
         let mut rest = s;
         loop {
             rest = rest.trim_start();
-            if rest.starts_with("--") {
+            if rest.starts_with("--") || (hash_comments && rest.starts_with('#')) {
                 if let Some(nl) = rest.find('\n') {
                     rest = &rest[nl + 1..];
                 } else {
@@ -3762,6 +3760,32 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
         assert!(lenient.get_table("orders").is_none());
         assert!(up_only.get_table("users").is_some());
         assert!(up_only.get_table("orders").is_some());
+    }
+
+    #[test]
+    fn should_blank_a_leading_byte_order_mark_of_an_input_that_is_already_the_up_part() {
+        let schema = "\u{FEFF}CREATE TABLE users (id integer NOT NULL);\n";
+
+        let catalog = Catalog::from_up_ddl_with_dialect(&[schema], &SqlDialect::PostgreSQL).unwrap();
+
+        assert!(catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn should_not_start_a_comment_inside_a_mysql_backtick_identifier() {
+        let schema = "CREATE TABLE `t#1` (id int);\nCREATE SCHEMA x;\nCREATE TABLE orders (id int);\n";
+
+        let catalog = Catalog::from_ddl_with_dialect(&[schema], &SqlDialect::MySQL).unwrap();
+
+        assert!(catalog.get_table("t#1").is_some());
+        assert!(catalog.get_table("orders").is_some());
+    }
+
+    #[test]
+    fn should_strip_leading_hash_comments_only_when_the_dialect_has_them() {
+        let sql = "# note\n-- other\nCREATE SCHEMA x";
+        assert_eq!(Catalog::strip_leading_comments(sql, true), "CREATE SCHEMA x");
+        assert_eq!(Catalog::strip_leading_comments(sql, false), sql);
     }
 
     #[test]

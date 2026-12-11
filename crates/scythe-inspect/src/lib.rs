@@ -61,7 +61,7 @@ pub use neutral::normalize_neutral_type;
 pub use postgres::PostgresDriver;
 pub use registry::CheckRegistry;
 pub use schema_diff::{
-    CompositeDescription, CompositeFieldDescription, DriftReport, DriftSeverities, IgnoreObjects,
+    CompositeDescription, CompositeFieldDescription, DriftReport, DriftSeverities, IgnoreObjects, InvalidGlob,
     PostgresCatalogSource, SchemaCatalogDriver, SchemaDescription, describe_catalog, diff_schemas, drift_findings,
     drift_findings_ignoring, fetch_live_catalog, fetch_live_schema,
 };

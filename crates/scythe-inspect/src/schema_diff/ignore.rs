@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use glob::{MatchOptions, Pattern, PatternError};
+use glob::{MatchOptions, Pattern};
 
 use super::model::SchemaDescription;
 
@@ -20,6 +20,16 @@ const MATCH_OPTIONS: MatchOptions = MatchOptions {
     require_literal_separator: false,
     require_literal_leading_dot: false,
 };
+
+/// A configured glob that cannot match object names.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid glob '{glob}': {reason}")]
+pub struct InvalidGlob {
+    /// The glob as configured.
+    pub glob: String,
+    /// Why it was rejected.
+    pub reason: String,
+}
 
 /// A list of object-name globs excluded from drift comparison.
 ///
@@ -36,11 +46,12 @@ impl IgnoreObjects {
     ///
     /// # Errors
     ///
-    /// The first glob that is not valid glob syntax, such as an unclosed `[`.
-    pub fn new<S: AsRef<str>>(globs: &[S]) -> Result<Self, PatternError> {
+    /// The first glob that is not valid glob syntax, such as an unclosed `[`,
+    /// or that uses `**`, which has no meaning for object names.
+    pub fn new<S: AsRef<str>>(globs: &[S]) -> Result<Self, InvalidGlob> {
         let patterns = globs
             .iter()
-            .map(|glob| Pattern::new(glob.as_ref()))
+            .map(|glob| compile(glob.as_ref()))
             .collect::<Result<_, _>>()?;
         Ok(Self { patterns })
     }
@@ -59,35 +70,77 @@ impl IgnoreObjects {
             .any(|pattern| pattern.matches_with(&qualified, MATCH_OPTIONS) || pattern.matches_with(bare, MATCH_OPTIONS))
     }
 
-    /// `description` without the ignored tables, enums and composites, and the
-    /// number of distinct ignored objects. Borrowed unchanged when nothing is
-    /// configured.
+    /// The live `description` without the ignored tables, enums and
+    /// composites, and the number of distinct ignored objects. Borrowed
+    /// unchanged when nothing is configured.
     pub fn apply<'a>(&self, description: &'a SchemaDescription) -> (Cow<'a, SchemaDescription>, usize) {
+        self.filter(description, None)
+    }
+
+    /// A DDL `description` without the ignored objects.
+    ///
+    /// An object the DDL wrote without a schema is matched under the name of
+    /// the live object it compares against (the search-path winner in `live`),
+    /// so `public.users` ignores a DDL `CREATE TABLE users`.
+    pub fn apply_ddl<'a>(
+        &self,
+        description: &'a SchemaDescription,
+        live: &SchemaDescription,
+    ) -> Cow<'a, SchemaDescription> {
+        self.filter(description, Some(live)).0
+    }
+
+    fn filter<'a>(
+        &self,
+        description: &'a SchemaDescription,
+        live: Option<&SchemaDescription>,
+    ) -> (Cow<'a, SchemaDescription>, usize) {
         if self.is_empty() {
             return (Cow::Borrowed(description), 0);
         }
         let mut kept = SchemaDescription::new();
-        let tables = self.retain(&description.tables, &mut kept.tables, |table| &table.display_name);
-        let enums = self.retain(&description.enums, &mut kept.enums, |entry| &entry.display_name);
-        let composites = self.retain(&description.composites, &mut kept.composites, |entry| {
-            &entry.display_name
-        });
+        let tables = self.retain(
+            &description.tables,
+            &mut kept.tables,
+            live.map(|live| &live.tables),
+            |table| &table.display_name,
+        );
+        let enums = self.retain(
+            &description.enums,
+            &mut kept.enums,
+            live.map(|live| &live.enums),
+            |entry| &entry.display_name,
+        );
+        let composites = self.retain(
+            &description.composites,
+            &mut kept.composites,
+            live.map(|live| &live.composites),
+            |entry| &entry.display_name,
+        );
         (Cow::Owned(kept), tables + enums + composites)
     }
 
     /// Copy the entries of `source` that are not ignored into `kept`, and count
     /// the distinct display names that were dropped. Aliased entries share a
     /// display name, so an alias and its qualified entry count once.
+    ///
+    /// With `live` set, an entry whose name has no schema is matched under the
+    /// display name of the `live` entry sharing its key, when there is one.
     fn retain<T: Clone>(
         &self,
         source: &BTreeMap<String, T>,
         kept: &mut BTreeMap<String, T>,
+        live: Option<&BTreeMap<String, T>>,
         display_name: impl Fn(&T) -> &String,
     ) -> usize {
         let mut ignored = BTreeSet::new();
         for (key, entry) in source {
             let name = display_name(entry);
-            if self.matches(name) {
+            let matched = live
+                .filter(|_| bare_name(name) == name)
+                .and_then(|live| live.get(key))
+                .map_or(name, &display_name);
+            if self.matches(matched) {
                 ignored.insert(name.to_lowercase());
             } else {
                 kept.insert(key.clone(), entry.clone());
@@ -95,6 +148,18 @@ impl IgnoreObjects {
         }
         ignored.len()
     }
+}
+
+/// Compile one configured glob.
+fn compile(glob: &str) -> Result<Pattern, InvalidGlob> {
+    let invalid = |reason: String| InvalidGlob {
+        glob: glob.to_string(),
+        reason,
+    };
+    if glob.contains("**") {
+        return Err(invalid("`**` has no meaning for object names; use `*`".to_string()));
+    }
+    Pattern::new(glob).map_err(|error| invalid(error.to_string()))
 }
 
 /// The part of `name` after its schema qualifier. The qualifier ends at the
@@ -124,8 +189,8 @@ mod tests {
             ("other_tool_*", "other_tool_jobs", true),
             ("queue.*", "queue.jobs", true),
             ("queue.*", "public.jobs", false),
-            ("public.some_function", "public.some_function", true),
-            ("public.some_function", "app.some_function", false),
+            ("public.job_state", "public.job_state", true),
+            ("public.job_state", "app.job_state", false),
             ("users", "public.users", true),
             ("users", "public.users_archive", false),
             ("user?", "public.users", true),
@@ -184,8 +249,19 @@ mod tests {
 
     #[test]
     fn should_reject_a_glob_that_is_not_valid_syntax() {
-        assert!(IgnoreObjects::new(&["ok_*", "broken["]).is_err());
+        let error = IgnoreObjects::new(&["ok_*", "b["]).unwrap_err();
+        assert_eq!(error.glob, "b[");
+        assert!(error.to_string().starts_with("invalid glob 'b[': "), "{error}");
         assert!(IgnoreObjects::new(&["ok_*", "[a-c]_*"]).is_ok());
+    }
+
+    #[test]
+    fn should_reject_a_double_star_glob_and_name_it() {
+        let error = IgnoreObjects::new(&["ok_*", "queue.**"]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid glob 'queue.**': `**` has no meaning for object names; use `*`"
+        );
     }
 
     #[test]
@@ -232,6 +308,39 @@ mod tests {
             ignored, 4,
             "other_tool_x (aliased twice), queue.jobs, queue.job_state, queue.job_ref"
         );
+    }
+
+    #[test]
+    fn should_match_an_unqualified_ddl_object_under_the_live_name_it_compares_against() {
+        let mut ddl = SchemaDescription::new();
+        ddl.tables.insert("users".to_string(), TableDescription::new("users"));
+        ddl.tables.insert("posts".to_string(), TableDescription::new("posts"));
+        ddl.tables
+            .insert("queue.jobs".to_string(), TableDescription::new("queue.jobs"));
+        let mut live = SchemaDescription::new();
+        live.tables
+            .insert("users".to_string(), TableDescription::new("public.users"));
+        live.tables
+            .insert("posts".to_string(), TableDescription::new("blog.posts"));
+        live.tables
+            .insert("public.users".to_string(), TableDescription::new("public.users"));
+
+        let ignore = IgnoreObjects::new(&["public.users", "queue.*"]).unwrap();
+        let kept = ignore.apply_ddl(&ddl, &live);
+
+        assert_eq!(kept.tables.keys().collect::<Vec<_>>(), vec!["posts"]);
+    }
+
+    #[test]
+    fn should_keep_an_unqualified_ddl_object_without_a_live_counterpart_under_its_own_name() {
+        let mut ddl = SchemaDescription::new();
+        ddl.tables.insert("users".to_string(), TableDescription::new("users"));
+
+        let by_own_name = IgnoreObjects::new(&["users"]).unwrap();
+        let by_live_name = IgnoreObjects::new(&["public.users"]).unwrap();
+
+        assert!(by_own_name.apply_ddl(&ddl, &SchemaDescription::new()).tables.is_empty());
+        assert_eq!(by_live_name.apply_ddl(&ddl, &SchemaDescription::new()).tables.len(), 1);
     }
 
     #[test]

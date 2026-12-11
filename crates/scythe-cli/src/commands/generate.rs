@@ -48,7 +48,7 @@ impl CheckConfig {
     /// The `ignore_objects` globs as the matcher the drift check applies.
     fn ignore_objects(&self) -> Result<scythe_inspect::IgnoreObjects, String> {
         scythe_inspect::IgnoreObjects::new(&self.ignore_objects)
-            .map_err(|error| format!("invalid [check] ignore_objects glob: {error}"))
+            .map_err(|error| format!("invalid [check] ignore_objects: {error}"))
     }
 }
 
@@ -6456,7 +6456,10 @@ output = "src/generated"
 
         let error = config.check.ignore_objects().unwrap_err();
 
-        assert!(error.starts_with("invalid [check] ignore_objects glob:"), "{error}");
+        assert!(
+            error.starts_with("invalid [check] ignore_objects: invalid glob 'queue[': "),
+            "{error}"
+        );
     }
 
     #[test]
