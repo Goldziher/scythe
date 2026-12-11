@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `queries` glob, so adding a query file in a sibling directory does not rename
   existing modules.
 - The analyzer types `FETCH FIRST $N ROWS ONLY` like `LIMIT $N`.
+- `FETCH FIRST $N PERCENT ROWS ONLY` binds `$N` as a `float64` parameter named
+  `fetch_percent` instead of leaving it out of the generated signature.
 
 ### Breaking
 

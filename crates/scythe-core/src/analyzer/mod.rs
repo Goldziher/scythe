@@ -626,12 +626,12 @@ SELECT id, name, email FROM users WHERE id = $1;",
 
         let result = analyze(&catalog, &query).unwrap();
 
-        assert_eq!(result.params[0].name, "id");
-        assert!(
-            result.params.iter().all(|p| p.name != "limit_val"),
-            "a PERCENT quantity is not a row limit: {:?}",
-            result.params
-        );
+        let params: Vec<(&str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [("id", "int32"), ("fetch_percent", "float64")]);
     }
 
     #[test]
