@@ -72,6 +72,13 @@ pub struct GeneratedCode {
     /// [`degrade_unsupported_nested_structs`]'s doc comment for exactly what
     /// each field means.
     pub degraded_nested_structs: Vec<NestedStructDegradation>,
+    /// Backend support declarations this query needs (a runtime helper function, for
+    /// example), from [`CodegenBackend::generate_support_defs`].
+    ///
+    /// Deduplicated by [`NestedStructDef::name`] across the queries written into one
+    /// file, exactly like `nested_struct_defs`, so every query that needs the same helper
+    /// can carry it and the file still declares it once.
+    pub support_defs: Vec<NestedStructDef>,
 }
 
 impl GeneratedCode {
@@ -189,9 +196,33 @@ pub fn model_struct_name(table_name: &str, naming: &NamingConfig) -> String {
     apply_case(&singularize(&sanitized), &naming.struct_case).into_owned()
 }
 
-/// Determine the struct name for a query (model struct or row struct).
+/// The row type a query shares with other queries through `-- @row <TypeName>`, when the
+/// backend supports named row types.
+///
+/// Only the TypeScript backends honour `@row` today (`manifest.backend.language ==
+/// "typescript"`). For every other backend the annotation is ignored and the query keeps its
+/// own per-query row type, so a project generating several languages from one query file
+/// still generates all of them.
+///
+/// The name is used verbatim: it was spelled out by the user, so no case conversion or row
+/// suffix is applied, unlike a name derived from `@name`.
+pub fn named_row_type(analyzed: &AnalyzedQuery, manifest: &BackendManifest) -> Option<String> {
+    if !honours_named_rows(manifest) {
+        return None;
+    }
+    analyzed.row_name.clone()
+}
+
+/// Whether a backend with `manifest` generates the row type a query names with `-- @row`.
+pub fn honours_named_rows(manifest: &BackendManifest) -> bool {
+    manifest.backend.language == "typescript"
+}
+
+/// Determine the struct name for a query (named row, model struct or row struct).
 fn determine_struct_name(analyzed: &AnalyzedQuery, manifest: &BackendManifest) -> String {
-    if let Some(ref table_name) = analyzed.source_table {
+    if let Some(named) = named_row_type(analyzed, manifest) {
+        named
+    } else if let Some(ref table_name) = analyzed.source_table {
         model_struct_name(table_name, &manifest.naming)
     } else {
         row_struct_name(&analyzed.name, &manifest.naming)
@@ -276,7 +307,12 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     }
 
     if needs_row_struct && !analyzed.columns.is_empty() {
-        if let Some(ref table_name) = analyzed.source_table {
+        if named_row_type(analyzed, manifest).is_some() {
+            // The doc name is the shared type's own name, not this query's: two queries
+            // declaring one row type must render byte-identical declarations, or the file
+            // assembler would see a conflict where there is none.
+            result.row_struct = Some(backend.generate_struct_decl(&struct_name, &struct_name, &columns)?);
+        } else if let Some(ref table_name) = analyzed.source_table {
             result.model_struct = Some(backend.generate_model_struct(table_name, &columns)?);
         } else {
             result.row_struct = Some(backend.generate_row_struct(&analyzed.name, &columns)?);
@@ -319,6 +355,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     }
     result.nested_struct_defs = nested_struct_defs;
     result.degraded_nested_structs = nested_degradations;
+    result.support_defs = backend.generate_support_defs(analyzed, &columns, &params)?;
 
     if analyzed.command == QueryCommand::Grouped {
         let group_by = analyzed.group_by.as_ref().ok_or_else(|| {

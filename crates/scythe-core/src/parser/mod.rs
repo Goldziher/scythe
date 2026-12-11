@@ -85,9 +85,10 @@ pub struct JsonMapping {
 /// A custom (non-native) annotation captured verbatim from the SQL source.
 ///
 /// Scythe parses its known annotations (`@name`, `@returns`, `@param`, `@nullable`,
-/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`) into typed fields.
-/// `@type` is captured here as a custom annotation and applied by the analyzer, rather than
-/// adding a field every downstream `Annotations { .. }` literal would have to spell out.
+/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`, `@row`) into typed
+/// fields. `@type` and `@row` are captured here as custom annotations and applied by the
+/// analyzer, rather than adding a field every downstream `Annotations { .. }` literal would
+/// have to spell out; [`Annotations::row_name`] reads the validated `@row` value.
 /// Any other `-- @<name> <value>` line is captured here as an opaque triple and
 /// exposed to crate consumers, who can layer their own annotation vocabulary on
 /// top of scythe without coupling scythe to their domain.
@@ -136,6 +137,7 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "group_by",
     "optional",
     "type",
+    "row",
 ];
 
 /// Maximum Levenshtein edit distance at which an unrecognised annotation name is flagged as a
@@ -146,8 +148,12 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
 const ANNOTATION_TYPO_DISTANCE_THRESHOLD: usize = 2;
 
 /// Suggest a known annotation keyword for an unrecognised annotation `name`, if one is within
-/// [`ANNOTATION_TYPO_DISTANCE_THRESHOLD`] edits.
+/// [`ANNOTATION_TYPO_DISTANCE_THRESHOLD`] edits. A name that is itself a known keyword (such as
+/// `@row`, which is kept as a custom annotation but is not a typo) gets no suggestion.
 fn suggest_known_keyword(name: &str) -> Option<&'static str> {
+    if KNOWN_ANNOTATION_KEYWORDS.contains(&name) {
+        return None;
+    }
     KNOWN_ANNOTATION_KEYWORDS
         .iter()
         .map(|&candidate| (candidate, annotation_levenshtein_distance(name, candidate)))
@@ -199,6 +205,20 @@ pub struct Annotations {
     pub custom: Vec<CustomAnnotation>,
 }
 
+impl Annotations {
+    /// The `-- @row <TypeName>` value naming the row type this query returns, if any.
+    ///
+    /// Queries that declare the same name share one generated row type. The value is
+    /// validated as an identifier at parse time, so a `Some` here is always usable as one.
+    #[must_use]
+    pub fn row_name(&self) -> Option<&str> {
+        self.custom
+            .iter()
+            .find(|annotation| annotation.name == ROW_ANNOTATION)
+            .map(|annotation| annotation.value.as_str())
+    }
+}
+
 #[derive(Debug)]
 pub struct Query {
     pub name: String,
@@ -208,43 +228,77 @@ pub struct Query {
     pub annotations: Annotations,
 }
 
-/// Reject an `@name` value that cannot become an identifier in generated
+/// Name of the custom annotation that names a query's row type (`-- @row UserRow`).
+const ROW_ANNOTATION: &str = "row";
+
+/// Reject an annotation value (`@name`, `@row`) that cannot become an identifier in generated
 /// code.
 ///
 /// Every backend uses this value verbatim (after case conversion) as the
-/// generated function's name and as the stem of its row type, so anything
-/// that is not an identifier produces a file that does not compile -- and
-/// says so nowhere. `-- @name` with no value was accepted outright until
-/// #174: it emitted `async def (conn):` in Python and collapsed the row type
-/// to a bare `Row` that collides with every other unnamed query in the file,
-/// at exit code 0.
+/// generated function's name or row type name, so anything that is not an
+/// identifier produces a file that does not compile -- and says so nowhere.
+/// `-- @name` with no value was accepted outright until #174: it emitted
+/// `async def (conn):` in Python and collapsed the row type to a bare `Row`
+/// that collides with every other unnamed query in the file, at exit code 0.
 ///
 /// The accepted set is deliberately the intersection every target language
 /// can spell: an ASCII letter or `_` followed by ASCII letters, digits and
 /// `_`. A dot, dash, space or quote in the value is a mistake in every one of
 /// them.
-fn validate_query_name(name: &str) -> Result<(), ScytheError> {
-    if name.is_empty() {
-        return Err(ScytheError::invalid_annotation(
-            "@name requires a value (e.g. `-- @name GetUser`)",
-        ));
+///
+/// `annotation` is the keyword with its `@` (`"@name"`), and `example` the
+/// usage hint shown when the value is missing.
+fn validate_identifier_value(annotation: &str, value: &str, example: &str) -> Result<(), ScytheError> {
+    if value.is_empty() {
+        return Err(ScytheError::invalid_annotation(format!(
+            "{annotation} requires a value (e.g. `{example}`)"
+        )));
     }
 
-    let mut chars = name.chars();
-    let first = chars.next().expect("name is non-empty");
+    let mut chars = value.chars();
+    let first = chars.next().expect("value is non-empty");
     if !first.is_ascii_alphabetic() && first != '_' {
         return Err(ScytheError::invalid_annotation(format!(
-            "@name \"{name}\" must start with an ASCII letter or underscore to be a valid \
+            "{annotation} \"{value}\" must start with an ASCII letter or underscore to be a valid \
              identifier in generated code"
         )));
     }
     if let Some(invalid) = chars.find(|c| !c.is_ascii_alphanumeric() && *c != '_') {
         return Err(ScytheError::invalid_annotation(format!(
-            "@name \"{name}\" contains '{invalid}'; only ASCII letters, digits and underscores \
+            "{annotation} \"{value}\" contains '{invalid}'; only ASCII letters, digits and underscores \
              are valid in generated code"
         )));
     }
 
+    Ok(())
+}
+
+fn validate_query_name(name: &str) -> Result<(), ScytheError> {
+    validate_identifier_value("@name", name, "-- @name GetUser")
+}
+
+/// Validate every `-- @row <TypeName>` annotation against the query's command.
+///
+/// A row type only exists for `:one`, `:opt` and `:many` (a `:grouped` query declares its own
+/// parent/child pair, and `:exec`/`:batch` return no rows), and one query declares at most one,
+/// so a second `@row` is an error rather than a silent last-wins.
+fn validate_row_annotations(custom: &[CustomAnnotation], command: &QueryCommand) -> Result<(), ScytheError> {
+    let mut row_annotations = custom.iter().filter(|annotation| annotation.name == ROW_ANNOTATION);
+    let Some(first) = row_annotations.next() else {
+        return Ok(());
+    };
+    if row_annotations.next().is_some() {
+        return Err(ScytheError::invalid_annotation(
+            "@row may appear at most once per query",
+        ));
+    }
+    validate_identifier_value("@row", &first.value, "-- @row UserRow")?;
+    if !matches!(command, QueryCommand::One | QueryCommand::Opt | QueryCommand::Many) {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@row requires `@returns :one`, `:opt` or `:many` (found `:{command}`): other commands do not \
+             return a row type to name"
+        )));
+    }
     Ok(())
 }
 
@@ -392,6 +446,7 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     let name = name.ok_or_else(|| ScytheError::missing_annotation("name"))?;
     validate_query_name(&name)?;
     let command = command.ok_or_else(|| ScytheError::missing_annotation("returns"))?;
+    validate_row_annotations(&custom, &command)?;
 
     if command == QueryCommand::Grouped && group_by.is_none() {
         return Err(ScytheError::invalid_annotation(
@@ -1232,6 +1287,64 @@ SELECT id FROM users WHERE id = $1";
         let q = parse(input).unwrap();
         assert_eq!(q.command, QueryCommand::Many);
         assert_eq!(q.annotations.group_by, Some("users.id".to_string()));
+    }
+
+    #[test]
+    fn test_row_annotation_names_the_row_type() {
+        for command in ["one", "opt", "many"] {
+            let input = format!("-- @name GetUser\n-- @returns :{command}\n-- @row UserRow\nSELECT id FROM users");
+            let q = parse(&input).unwrap_or_else(|e| panic!("@row with :{command} must parse; got: {e}"));
+            assert_eq!(q.annotations.row_name(), Some("UserRow"), "command :{command}");
+        }
+    }
+
+    #[test]
+    fn test_row_name_is_none_without_the_annotation() {
+        let q = parse("-- @name GetUser\n-- @returns :one\nSELECT id FROM users").unwrap();
+        assert_eq!(q.annotations.row_name(), None);
+    }
+
+    #[test]
+    fn test_row_annotation_is_not_flagged_as_a_typo() {
+        let q = parse("-- @name GetUser\n-- @returns :one\n-- @row UserRow\nSELECT id FROM users").unwrap();
+        assert_eq!(q.annotations.custom.len(), 1);
+        assert_eq!(q.annotations.custom[0].suggested_keyword, None);
+    }
+
+    #[test]
+    fn test_row_annotation_typo_suggests_row() {
+        let q = parse("-- @name GetUser\n-- @returns :one\n-- @rows UserRow\nSELECT id FROM users").unwrap();
+        assert_eq!(q.annotations.custom[0].suggested_keyword.as_deref(), Some("row"));
+        assert_eq!(q.annotations.row_name(), None);
+    }
+
+    #[test]
+    fn test_invalid_row_annotations_are_rejected() {
+        let cases = [
+            ("-- @returns :one\n-- @row", "@row requires a value"),
+            (
+                "-- @returns :one\n-- @row 1User",
+                "@row \"1User\" must start with an ASCII letter",
+            ),
+            ("-- @returns :one\n-- @row User-Row", "@row \"User-Row\" contains '-'"),
+            ("-- @returns :one\n-- @row A\n-- @row B", "@row may appear at most once"),
+            ("-- @returns :exec\n-- @row UserRow", "@row requires `@returns :one`"),
+            ("-- @returns :batch\n-- @row UserRow", "@row requires `@returns :one`"),
+        ];
+        for (annotations, expected) in cases {
+            let input = format!("-- @name GetUser\n{annotations}\nSELECT id FROM users");
+            let err = parse(&input).expect_err("an invalid @row must be rejected");
+            assert_eq!(err.code, ErrorCode::InvalidAnnotation, "{annotations}");
+            assert!(err.message.contains(expected), "{annotations}: got {}", err.message);
+        }
+    }
+
+    #[test]
+    fn test_row_annotation_rejects_grouped_queries() {
+        let input = "-- @name Foo\n-- @returns :grouped\n-- @group_by users.id\n-- @row UserRow\nSELECT 1";
+        let err = parse(input).expect_err("@row on :grouped must be rejected");
+        assert_eq!(err.code, ErrorCode::InvalidAnnotation);
+        assert!(err.message.contains("@row requires"), "got {}", err.message);
     }
 
     #[test]

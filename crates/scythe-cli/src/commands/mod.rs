@@ -5,3 +5,4 @@ pub mod inspect;
 pub mod lint_cmd;
 pub mod migrate;
 pub mod shared;
+mod ts_modules;

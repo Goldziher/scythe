@@ -148,6 +148,13 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        // `FETCH FIRST $1 ROWS ONLY` is the standard spelling of `LIMIT $1`. With `PERCENT` the
+        // quantity is a percentage, not a row count, so it is no `int64` limit.
+        let fetch_rows = query.fetch.as_ref().filter(|fetch| !fetch.percent);
+        if let Some(quantity) = fetch_rows.and_then(|fetch| fetch.quantity.as_ref()) {
+            self.collect_param_from_expr(quantity, "limit_val", "int64");
+        }
+
         Ok(result)
     }
 

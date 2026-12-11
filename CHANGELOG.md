@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `-- @row <TypeName>` names a query's row type so several queries share one
+  declaration. The TypeScript backends emit the type once; two queries that
+  declare the same name with different columns fail generation with an error
+  naming both. Other backends ignore the annotation.
+- `typescript-pg` accepts `zod_parse = true` (with `row_type = "zod"`), which
+  validates every returned row with the generated Zod schema instead of
+  casting it.
+- `output_layout = "per_file"` on the TypeScript backends writes one module
+  per query file (`queries/users.sql` becomes `users.ts`) plus a shared
+  `_common.ts`, with relative ESM `.js` specifiers. `scythe check` verifies
+  every module.
+
+### Changed
+
+- `typescript-pg`: with `bigint = "number"` or `"bigint"`, the generated file no
+  longer registers `setTypeParser` when it is imported. It exports
+  `registerScytheTypeParsers(types)` instead, and `bigint = "number"` now
+  converts `int8` and `int8[]` values to numbers, matching the emitted type.
+- `-- @row` is part of the `queries=` provenance fingerprint only for the
+  backends that honour it, so adding it to a query never reports drift on
+  output of a backend that ignores it.
+- `scythe generate` deletes the files an earlier `output_layout = "per_file"`
+  run wrote and this run no longer does (the shared module once nothing is
+  shared, the modules of removed query files, the single-layout `queries.ts`).
+  Only files carrying the scythe provenance header of the same backend and
+  engine are deleted, never in `node_modules` or dot directories, and nothing is
+  deleted when the run fails. Two `[[sql]]` blocks that write the same file are an
+  error naming both. Per-file module paths are relative to the static prefix of the
+  `queries` glob, so adding a query file in a sibling directory does not rename
+  existing modules.
+- The analyzer types `FETCH FIRST $N ROWS ONLY` like `LIMIT $N`.
+
+### Breaking
+
+- `typescript-pg`: `LIMIT $N` and `OFFSET $N` (and `FETCH FIRST $N ROWS`)
+  parameters are typed `number` under every `bigint` setting. Under the default
+  `bigint = "string"` they were `string`, so callers passing a numeric string
+  must now pass a number; under `bigint = "bigint"` they were `bigint` and are
+  now `number`.
+- Every backend: `FETCH FIRST $N ROWS ONLY` now yields the `limit_val`
+  parameter (it was not extracted before), so the generated function gains an
+  argument and the query's `queries=` provenance fingerprint changes. Run
+  `scythe generate` after upgrading, or `scythe check` reports drift for
+  queries that use it.
+- `typescript-pg`: with `bigint = "number"` or `"bigint"`, importing the
+  generated file no longer installs the `int8` parsers; call
+  `registerScytheTypeParsers` once at start-up, before the first query.
+  Without it `int8` columns arrive as strings under a `number` or `bigint`
+  type. With `output_layout = "per_file"` the function lives in the shared
+  `_common` module and is imported from there.
+
+  ```typescript
+  import { types } from "pg";
+  import { registerScytheTypeParsers } from "./generated/queries";
+
+  registerScytheTypeParsers(types);
+  ```
+
+- Library users: `scythe_codegen::GeneratedCode` has a new public field
+  `support_defs`, and `scythe_core::analyzer::AnalyzedQuery` a new public field
+  `row_name`. Code that builds either with a struct literal must set them.
+
 ## [0.21.1] - 2026-12-02
 
 ### Fixed

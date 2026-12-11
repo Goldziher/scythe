@@ -403,6 +403,7 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         group_by,
         custom: query.annotations.custom.clone(),
         nested_structs,
+        row_name: query.annotations.row_name().map(str::to_string),
     })
 }
 
@@ -587,6 +588,50 @@ SELECT id, name, email FROM users WHERE id = $1;",
         assert_eq!(result.params[0].position, 1);
         assert_eq!(result.params[0].neutral_type, "int32");
         assert_eq!(result.params[0].name, "id");
+    }
+
+    #[test]
+    fn test_row_count_placeholders_are_int64_params() {
+        let catalog = make_catalog();
+        let cases = [
+            (
+                "SELECT id FROM users WHERE id > $1 LIMIT $2 OFFSET $3",
+                ["limit_val", "offset_val"],
+            ),
+            (
+                "SELECT id FROM users WHERE id > $1 OFFSET $3 ROWS FETCH NEXT $2 ROWS ONLY",
+                ["limit_val", "offset_val"],
+            ),
+        ];
+        for (sql, [limit, offset]) in cases {
+            let query = parse_query(&format!("-- @name Page\n-- @returns :many\n{sql};")).unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, [("id", "int32"), (limit, "int64"), (offset, "int64")], "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_fetch_percent_placeholder_is_not_an_int64_row_limit() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Top\n-- @returns :many\nSELECT id FROM users WHERE id > $1 FETCH FIRST $2 PERCENT ROWS ONLY;",
+        )
+        .unwrap();
+
+        let result = analyze(&catalog, &query).unwrap();
+
+        assert_eq!(result.params[0].name, "id");
+        assert!(
+            result.params.iter().all(|p| p.name != "limit_val"),
+            "a PERCENT quantity is not a row limit: {:?}",
+            result.params
+        );
     }
 
     #[test]
