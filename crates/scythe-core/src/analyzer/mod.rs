@@ -880,6 +880,191 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         assert_eq!(result.params[1].neutral_type, "int32");
     }
 
+    /// Qualified references through the alias of an `UPDATE` / `DELETE`
+    /// target (and of its `FROM` / `USING` relations) resolve (#309).
+    /// A query, the `(name, type)` of each parameter, and the result column names.
+    type AliasCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+
+    #[test]
+    fn test_dml_target_alias_resolves_qualified_references() {
+        let catalog = make_catalog();
+        let cases: [AliasCase; 6] = [
+            (
+                "UPDATE users u SET name = 'x' WHERE u.email = $1;",
+                &[("email", "string")],
+                &[],
+            ),
+            ("DELETE FROM users r WHERE r.id = $1;", &[("id", "int32")], &[]),
+            (
+                "UPDATE users u SET name = $1 FROM posts p WHERE p.user_id = u.id AND p.title = $2;",
+                &[("name", "string"), ("title", "string")],
+                &[],
+            ),
+            (
+                "DELETE FROM users u USING posts p WHERE p.user_id = u.id AND p.title = $1;",
+                &[("title", "string")],
+                &[],
+            ),
+            (
+                "UPDATE users u SET name = $1 WHERE u.id = $2 RETURNING u.id, u.email;",
+                &[("name", "string"), ("id", "int32")],
+                &["id", "email"],
+            ),
+            (
+                "DELETE FROM users r WHERE r.id = $1 RETURNING r.id, r.name;",
+                &[("id", "int32")],
+                &["id", "name"],
+            ),
+        ];
+        for (sql, expected_params, expected_columns) in cases {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :many\n{sql}")).unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected_params, "params of {sql}");
+            let columns: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(columns, expected_columns, "columns of {sql}");
+        }
+    }
+
+    #[test]
+    fn test_dml_target_alias_does_not_hide_unknown_columns() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :one\nUPDATE users u SET name = 'x' WHERE u.id = $1 RETURNING u.nope;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+    }
+
+    /// `INSERT INTO t AS alias` qualifies the target in `ON CONFLICT DO
+    /// UPDATE` and `RETURNING` (#309).
+    #[test]
+    fn test_insert_alias_resolves_in_on_conflict_and_returning() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :one\n\
+             INSERT INTO users AS u (id, name) VALUES ($1, $2) \
+             ON CONFLICT (id) DO UPDATE SET name = u.name WHERE u.email <> $3 RETURNING u.id, u.name;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [("id", "int32"), ("name", "string"), ("email", "string")]);
+        let columns: Vec<(&str, &str)> = result
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.neutral_type.as_str()))
+            .collect();
+        assert_eq!(columns, [("id", "int32"), ("name", "string")]);
+    }
+
+    #[test]
+    fn test_unknown_column_in_on_conflict_clause_is_rejected() {
+        let catalog = make_catalog();
+        let cases = [
+            "INSERT INTO users AS u (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = u.name WHERE u.nope <> $3;",
+            "INSERT INTO users AS u (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = u.nope;",
+            "INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = excluded.nope;",
+        ];
+        for sql in cases {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :exec\n{sql}")).unwrap();
+            let error = analyze(&catalog, &query).unwrap_err();
+            assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn, "{sql}");
+            assert!(error.message.contains("nope"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_on_conflict_set_accepts_excluded_and_target_columns() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) \
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name, email = users.email, bio = DEFAULT;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        assert_eq!(result.params.len(), 2);
+    }
+
+    #[test]
+    fn test_update_set_value_with_unknown_column_is_rejected() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET name = u.nope WHERE u.id = $1;").unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    #[test]
+    fn test_update_set_value_resolves_through_the_target_alias() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET name = u.email WHERE u.id = $1;").unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        assert_eq!(result.params.len(), 1);
+    }
+
+    #[test]
+    fn test_insert_alias_does_not_hide_unknown_columns() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :one\nINSERT INTO users AS u (name, email) VALUES ($1, $2) RETURNING u.nope;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    #[test]
+    fn test_dml_alias_on_a_schema_qualified_or_quoted_target() {
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE public.users (id SERIAL PRIMARY KEY, email TEXT NOT NULL);"]).unwrap();
+        let cases = [
+            "UPDATE public.users u SET email = $1 WHERE u.id = $2 RETURNING u.id, u.email;",
+            "UPDATE public.users AS \"U\" SET email = $1 WHERE \"U\".id = $2 RETURNING \"U\".id, \"U\".email;",
+        ];
+        for sql in cases {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :one\n{sql}")).unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, [("email", "string"), ("id", "int32")], "{sql}");
+            let columns: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(columns, ["id", "email"], "{sql}");
+        }
+    }
+
+    /// Identity columns are `NOT NULL` and are never required insert
+    /// parameters: only the placeholders the statement writes are parameters.
+    #[test]
+    fn test_identity_column_is_not_null_in_returning() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE events (id integer GENERATED ALWAYS AS IDENTITY, seq integer GENERATED BY DEFAULT AS IDENTITY, note text NOT NULL);",
+        ])
+        .unwrap();
+        let query =
+            parse_query("-- @name Q\n-- @returns :one\nINSERT INTO events (note) VALUES ($1) RETURNING id, seq, note;")
+                .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let columns: Vec<(&str, bool)> = result.columns.iter().map(|c| (c.name.as_str(), c.nullable)).collect();
+        assert_eq!(columns, [("id", false), ("seq", false), ("note", false)]);
+    }
+
     #[test]
     fn test_coalesce_nullability() {
         let catalog = make_catalog();

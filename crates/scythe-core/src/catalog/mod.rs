@@ -6,12 +6,14 @@ mod view_resolver;
 use ahash::AHashMap;
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterTypeOperation, ArgMode, ColumnOption, CreateFunction, DataType,
-    Expr, FunctionReturnType, ObjectName, Statement, TableConstraint, UserDefinedTypeRepresentation,
+    Expr, FunctionReturnType, GeneratedAs, ObjectName, ObjectType, Query, SelectInto, SetExpr, Statement,
+    TableConstraint, UserDefinedTypeRepresentation,
 };
 use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
+use crate::sql_scan::{LexOptions, Token, code_tokens, is_identifier_byte, sql_outside_mask};
 
 use type_normalizer::{bare_name, ident_to_lower, normalize_data_type, object_name_to_key, object_name_to_raw_name};
 
@@ -52,6 +54,9 @@ pub struct Catalog {
     /// behaving exactly as it did before this field existed.
     engine: Option<String>,
     search_path: Option<Vec<String>>,
+    /// Views and materialized views created by DDL, keyed like `tables`. A
+    /// `tables` entry without one here is a base table.
+    views: AHashMap<String, ViewKind>,
     relation_names: AHashMap<String, CatalogObjectName>,
     relation_kinds: AHashMap<String, RelationKind>,
     raw_column_types: AHashMap<String, AHashMap<String, String>>,
@@ -60,6 +65,13 @@ pub struct Catalog {
     composite_names: AHashMap<String, CatalogObjectName>,
     domain_names: AHashMap<String, CatalogObjectName>,
     raw_domain_types: AHashMap<String, String>,
+}
+
+/// Which kind of view a DDL-created view is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewKind {
+    Plain,
+    Materialized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -190,6 +202,7 @@ impl Catalog {
             dialect: *dialect,
             engine: None,
             search_path: None,
+            views: AHashMap::new(),
             relation_names: AHashMap::new(),
             relation_kinds: AHashMap::new(),
             raw_column_types: AHashMap::new(),
@@ -203,7 +216,7 @@ impl Catalog {
         let parser_dialect = dialect.to_sqlparser_dialect();
 
         for sql in schema_sql {
-            let filtered = Self::strip_psql_meta_commands(sql);
+            let filtered = Self::strip_psql_meta_commands(strip_migration_down_section(sql));
             let cleaned = catalog.extract_unsupported_statements(&filtered, dialect);
 
             let trimmed = cleaned.trim();
@@ -353,7 +366,7 @@ impl Catalog {
         let raw_statements = if is_oracle_slash_script {
             Self::split_oracle_slash_statements(sql)
         } else {
-            Self::split_top_level_statements(sql)
+            Self::split_top_level_statements(sql, LexOptions::for_dialect(dialect))
         };
         for raw_stmt in raw_statements {
             let trimmed = raw_stmt.trim();
@@ -366,6 +379,10 @@ impl Catalog {
             if upper.starts_with("CREATE DOMAIN") {
                 self.try_parse_create_domain(no_comments, dialect);
             } else if upper.starts_with("CREATE SCHEMA") {
+            } else if *dialect == SqlDialect::PostgreSQL && starts_with_words(no_comments, &["ALTER", "SEQUENCE"]) {
+                // ~keep A sequence contributes no columns or types, and
+                // `ALTER SEQUENCE ... OWNED BY` (emitted by pg_dump for every
+                // owned sequence) is not understood by sqlparser.
             } else if (*dialect == SqlDialect::Oracle && upper.starts_with("CREATE SEQUENCE"))
                 || (matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::Oracle) && Self::is_create_trigger(&upper))
             {
@@ -377,7 +394,8 @@ impl Catalog {
                 // cannot parse. They are dropped before parser handoff.
             } else {
                 let rewritten = if *dialect == SqlDialect::PostgreSQL {
-                    Self::rewrite_returns_table(raw_stmt)
+                    let statement = Self::rewrite_returns_table(raw_stmt);
+                    Self::strip_identity_sequence_options(&Self::rewrite_drop_identity(&statement))
                 } else {
                     raw_stmt.to_string()
                 };
@@ -395,8 +413,57 @@ impl Catalog {
         result
     }
 
+    /// Remove the parenthesised sequence options that follow `AS IDENTITY`
+    /// (`SEQUENCE NAME ... START WITH ... CACHE 1`, as `pg_dump` writes them).
+    /// They do not affect the column's type, nullability or default, and
+    /// sqlparser rejects `SEQUENCE NAME`. Text inside strings, comments and
+    /// dollar-quoted bodies is never touched.
+    fn strip_identity_sequence_options(sql: &str) -> String {
+        let outside = sql_outside_mask(sql, LexOptions::POSTGRESQL);
+        let mut result = String::with_capacity(sql.len());
+        let mut cursor = 0;
+        while let Some(keywords) = keyword_sequence_span(sql, &outside, &["AS", "IDENTITY"], cursor) {
+            let open = skip_ws(sql, keywords.end);
+            let options_end = (outside.get(open) == Some(&true) && sql[open..].starts_with('('))
+                .then(|| matching_parenthesis(sql, &outside, open))
+                .flatten();
+            result.push_str(&sql[cursor..keywords.end]);
+            cursor = options_end.map_or(keywords.end, |close| close + 1);
+        }
+        result.push_str(&sql[cursor..]);
+        result
+    }
+
+    /// Rewrite `ALTER [COLUMN] <column> DROP IDENTITY [IF EXISTS]` (which
+    /// sqlparser does not parse) to `DROP DEFAULT`: both remove the generated
+    /// default and keep the column `NOT NULL`. `ALTER TABLE <table> DROP
+    /// <column>` of a column named `identity` is left alone.
+    fn rewrite_drop_identity(sql: &str) -> String {
+        let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
+        let mut result = String::with_capacity(sql.len());
+        let mut cursor = 0;
+        let mut index = 0;
+        while index < tokens.len() {
+            if !is_drop_identity_of_column(sql, &tokens, index) {
+                index += 1;
+                continue;
+            }
+            let has_if_exists = tokens.get(index + 2).is_some_and(|token| token.is_keyword(sql, "IF"))
+                && tokens
+                    .get(index + 3)
+                    .is_some_and(|token| token.is_keyword(sql, "EXISTS"));
+            let last = index + if has_if_exists { 3 } else { 1 };
+            result.push_str(&sql[cursor..tokens[index].span.start]);
+            result.push_str("DROP DEFAULT");
+            cursor = tokens[last].span.end;
+            index = last + 1;
+        }
+        result.push_str(&sql[cursor..]);
+        result
+    }
+
     fn rewrite_returns_table(sql: &str) -> String {
-        let outside = sql_outside_mask(sql);
+        let outside = sql_outside_mask(sql, LexOptions::POSTGRESQL);
         let Some(marker) = find_keyword_sequence(sql, &outside, &["RETURNS", "TABLE"]) else {
             return sql.to_string();
         };
@@ -613,85 +680,21 @@ impl Catalog {
     }
 
     /// Split SQL text into top-level statements by semicolons, preserving
-    /// the semicolons and whitespace in the returned fragments.
-    fn split_top_level_statements(sql: &str) -> Vec<&str> {
+    /// the semicolons and whitespace in the returned fragments. A `;` inside
+    /// a string, quoted identifier, comment or (where `options` allow them)
+    /// dollar-quoted body does not split.
+    fn split_top_level_statements(sql: &str, options: LexOptions) -> Vec<&str> {
+        let outside = sql_outside_mask(sql, options);
         let mut statements = Vec::new();
         let mut start = 0;
-        let mut in_single_quote = false;
-        let mut in_double_quote = false;
-        let mut in_line_comment = false;
-        let mut in_block_comment = false;
-        let bytes = sql.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if in_line_comment {
-                if bytes[i] == b'\n' {
-                    in_line_comment = false;
-                }
-                i += 1;
-                continue;
-            }
-            if in_block_comment {
-                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    in_block_comment = false;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_single_quote {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                    } else {
-                        in_single_quote = false;
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_double_quote {
-                if bytes[i] == b'"' {
-                    in_double_quote = false;
-                }
-                i += 1;
-                continue;
-            }
-            match bytes[i] {
-                b'\'' => {
-                    in_single_quote = true;
-                    i += 1;
-                }
-                b'"' => {
-                    in_double_quote = true;
-                    i += 1;
-                }
-                b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                    in_line_comment = true;
-                    i += 2;
-                }
-                b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                    in_block_comment = true;
-                    i += 2;
-                }
-                b';' => {
-                    statements.push(&sql[start..=i]);
-                    start = i + 1;
-                    i += 1;
-                }
-                _ => {
-                    i += 1;
-                }
+        for (index, byte) in sql.bytes().enumerate() {
+            if byte == b';' && outside[index] {
+                statements.push(&sql[start..=index]);
+                start = index + 1;
             }
         }
-        if start < sql.len() {
-            let remainder = &sql[start..];
-            if !remainder.trim().is_empty() {
-                statements.push(remainder);
-            }
+        if !sql[start..].trim().is_empty() {
+            statements.push(&sql[start..]);
         }
         statements
     }
@@ -899,8 +902,154 @@ impl Catalog {
                 self.process_create_view(cv.name, cv.columns, *cv.query, cv.materialized, dialect)
             }
             Statement::CreateFunction(function) => self.process_create_function(function, dialect),
+            Statement::Query(query) => self.process_select_into(*query, dialect),
+            Statement::Drop {
+                object_type,
+                if_exists,
+                names,
+                ..
+            } => self.process_drop(&object_type, if_exists, &names),
+            Statement::DropFunction(drop) => {
+                self.process_drop_function(drop.func_desc, dialect);
+                Ok(())
+            }
+            Statement::DropDomain(drop) => {
+                self.process_drop_domain(&object_name_to_key(&drop.name));
+                Ok(())
+            }
             _ => Ok(()),
         }
+    }
+
+    /// Apply `DROP TABLE|VIEW|MATERIALIZED VIEW|TYPE`. Other object kinds
+    /// (indexes, sequences, schemas, procedures) are not modelled and are
+    /// ignored.
+    ///
+    /// A table or view that is not in the catalog is an `UNKNOWN_TABLE` error
+    /// unless `IF EXISTS` was given, as for every other statement that targets
+    /// a table; so is a name that exists as a different kind of relation
+    /// (`DROP TABLE` on a view). Types, domains and functions are never an
+    /// error when missing: the catalog models only some kinds of them (not
+    /// range, base or shell types, or procedures), so their absence does not
+    /// prove they never existed.
+    ///
+    /// Views are resolved when created and carry no link to their source
+    /// tables, so `CASCADE` removes only the named objects: a view over a
+    /// dropped table stays in the catalog.
+    fn process_drop(
+        &mut self,
+        object_type: &ObjectType,
+        if_exists: bool,
+        names: &[ObjectName],
+    ) -> Result<(), ScytheError> {
+        for name in names {
+            let key = object_name_to_key(name);
+            if let Some((view_kind, label)) = relation_drop_target(object_type) {
+                self.drop_relation(&key, view_kind, label, if_exists)?;
+            } else if matches!(object_type, ObjectType::Type) {
+                self.drop_type(&key);
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_relation(
+        &mut self,
+        key: &str,
+        view_kind: Option<ViewKind>,
+        label: &str,
+        if_exists: bool,
+    ) -> Result<(), ScytheError> {
+        let Some(resolved) = resolve_key(&self.tables, key, self.search_path.as_deref()) else {
+            return if if_exists {
+                Ok(())
+            } else {
+                Err(ScytheError::unknown_table(key))
+            };
+        };
+        if self.views.get(&resolved).copied() != view_kind {
+            return Err(ScytheError::wrong_relation_kind(key, label));
+        }
+        self.tables.remove(&resolved);
+        self.views.remove(&resolved);
+        self.relation_names.remove(&resolved);
+        self.relation_kinds.remove(&resolved);
+        self.raw_column_types.remove(&resolved);
+        self.generated_column_kinds.remove(&resolved);
+        Ok(())
+    }
+
+    fn drop_type(&mut self, key: &str) {
+        if let Some(resolved) = resolve_key(&self.enums, key, self.search_path.as_deref()) {
+            self.enums.remove(&resolved);
+            self.enum_names.remove(&resolved);
+        }
+        if let Some(resolved) = resolve_key(&self.composites, key, self.search_path.as_deref()) {
+            self.composites.remove(&resolved);
+            self.composite_names.remove(&resolved);
+        }
+    }
+
+    fn process_drop_domain(&mut self, key: &str) {
+        if let Some(resolved) = resolve_key(&self.domains, key, self.search_path.as_deref()) {
+            self.domains.remove(&resolved);
+            self.domain_names.remove(&resolved);
+            self.raw_domain_types.remove(&resolved);
+        }
+    }
+
+    /// Apply `DROP FUNCTION`. A signature removes the overload with that
+    /// input signature; a bare name removes every overload.
+    fn process_drop_function(&mut self, descriptors: Vec<sqlparser::ast::FunctionDesc>, dialect: &SqlDialect) {
+        for descriptor in descriptors {
+            let key = object_name_to_key(&descriptor.name);
+            let Some(resolved) = resolve_key(&self.functions, &key, self.search_path.as_deref()) else {
+                continue;
+            };
+            let Some(arguments) = descriptor.args else {
+                self.functions.remove(&resolved);
+                continue;
+            };
+            let signature: Vec<String> = arguments
+                .iter()
+                .filter(|argument| !matches!(argument.mode, Some(ArgMode::Out)))
+                .map(|argument| function_sql_type(&argument.data_type, &self.domains, *dialect))
+                .collect();
+            if let Some(overloads) = self.functions.get_mut(&resolved) {
+                overloads.retain(|function| input_signature(function) != signature);
+                if overloads.is_empty() {
+                    self.functions.remove(&resolved);
+                }
+            }
+        }
+    }
+
+    /// `SELECT ... INTO <name>` (PostgreSQL) creates a table with the
+    /// query's columns, like `CREATE TABLE ... AS`.
+    fn process_select_into(&mut self, mut query: Query, dialect: &SqlDialect) -> Result<(), ScytheError> {
+        if *dialect != SqlDialect::PostgreSQL {
+            return Ok(());
+        }
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            return Ok(());
+        };
+        let Some(into) = select.into.take() else {
+            return Ok(());
+        };
+        let Some(name) = select_into_target(&into) else {
+            return Ok(());
+        };
+        let columns = self.resolve_select_columns(query)?;
+        let key = object_name_to_key(&name);
+        self.views.remove(&key);
+        self.tables.insert(
+            key,
+            Table {
+                columns,
+                raw_name: object_name_to_raw_name(&name),
+            },
+        );
+        Ok(())
     }
 
     fn process_create_function(&mut self, definition: CreateFunction, dialect: &SqlDialect) -> Result<(), ScytheError> {
@@ -1047,6 +1196,14 @@ impl Catalog {
                         } => {
                             default = Some(format!("GENERATED ALWAYS AS ({})", expr));
                         }
+                        ColumnOption::Generated {
+                            generated_as,
+                            generation_expr: None,
+                            ..
+                        } => {
+                            nullable = false;
+                            default = Some(identity_default(Some(generated_as)));
+                        }
                         ColumnOption::DialectSpecific(tokens) => {
                             let joined: String = tokens
                                 .iter()
@@ -1124,6 +1281,7 @@ impl Catalog {
             return Ok(());
         }
 
+        self.views.remove(&table_name);
         self.tables.insert(table_name, Table { columns, raw_name });
         Ok(())
     }
@@ -1139,7 +1297,7 @@ impl Catalog {
         for op in operations {
             match op {
                 AlterTableOperation::AddColumn { column_def, .. } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key) else {
+                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     let col_name = ident_to_lower(&column_def.name);
@@ -1185,7 +1343,7 @@ impl Catalog {
                     });
                 }
                 AlterTableOperation::DropColumn { column_names, .. } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key) else {
+                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     for column_name in &column_names {
@@ -1197,7 +1355,7 @@ impl Catalog {
                     old_column_name,
                     new_column_name,
                 } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key) else {
+                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     let old_name = ident_to_lower(&old_column_name);
@@ -1213,13 +1371,15 @@ impl Catalog {
                             (object_name_to_key(name), object_name_to_raw_name(name))
                         }
                     };
-                    let removed = match self.tables.remove(&table_key) {
-                        Some(table) => Some(table),
-                        None => {
-                            let bare = bare_name(&table_key).to_string();
-                            self.tables.remove(&bare)
-                        }
+                    let old_key = if self.tables.contains_key(&table_key) {
+                        table_key.clone()
+                    } else {
+                        bare_name(&table_key).to_string()
                     };
+                    let removed = self.tables.remove(&old_key);
+                    if let Some(kind) = self.views.remove(&old_key) {
+                        self.views.insert(new_key.clone(), kind);
+                    }
                     // Every other operation in this match (AddColumn,
                     // DropColumn, RenameColumn, AlterColumn, AddConstraint)
                     // rejects an unknown target table with
@@ -1239,7 +1399,7 @@ impl Catalog {
                     self.tables.insert(new_key, table);
                 }
                 AlterTableOperation::AlterColumn { column_name, op } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key) else {
+                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     let col_lower = ident_to_lower(&column_name);
@@ -1261,12 +1421,16 @@ impl Catalog {
                             AlterColumnOperation::DropDefault => {
                                 col.default = None;
                             }
+                            AlterColumnOperation::AddGenerated { generated_as, .. } => {
+                                col.nullable = false;
+                                col.default = Some(identity_default(generated_as.as_ref()));
+                            }
                             _ => {}
                         }
                     }
                 }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key) else {
+                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     if let TableConstraint::PrimaryKey(pk_constraint) = &constraint {
@@ -1404,25 +1568,42 @@ fn function_sql_type(data_type: &DataType, domains: &AHashMap<String, DomainDef>
     }
 }
 
-fn get_table_mut<'a>(tables: &'a mut AHashMap<String, Table>, key: &str) -> Option<&'a mut Table> {
-    if tables.contains_key(key) {
-        return tables.get_mut(key);
+fn get_table_mut<'a>(
+    tables: &'a mut AHashMap<String, Table>,
+    key: &str,
+    search_path: Option<&[String]>,
+) -> Option<&'a mut Table> {
+    let resolved = resolve_key(tables, key, search_path)?;
+    tables.get_mut(&resolved)
+}
+
+/// The relation kind a `DROP` statement of `object_type` removes: `None` for
+/// a table, a [`ViewKind`] for a view, plus the noun used in error messages.
+/// `None` for object types that are not relations.
+fn relation_drop_target(object_type: &ObjectType) -> Option<(Option<ViewKind>, &'static str)> {
+    match object_type {
+        ObjectType::Table => Some((None, "table")),
+        ObjectType::View => Some((Some(ViewKind::Plain), "view")),
+        ObjectType::MaterializedView => Some((Some(ViewKind::Materialized), "materialized view")),
+        _ => None,
     }
-    if key.contains('.') {
-        // A schema-qualified key must match a real, equally-qualified
-        // registration -- do not silently strip the qualifier and resolve
-        // a bare-registered table. Mirrors `lookup_qualified`; see #185.
-        return None;
+}
+
+/// The table a `SELECT ... INTO` creates, when its target is a plain name.
+fn select_into_target(into: &SelectInto) -> Option<ObjectName> {
+    match into.targets.as_slice() {
+        [Expr::Identifier(ident)] => Some(ObjectName::from(vec![ident.clone()])),
+        [Expr::CompoundIdentifier(parts)] => Some(ObjectName::from(parts.clone())),
+        _ => None,
     }
-    let suffix = format!(".{key}");
-    let found_key = {
-        let mut candidates: Vec<&String> = tables.keys().filter(|k| k.ends_with(&suffix)).collect();
-        // Deterministic regardless of `AHashMap`'s per-process-random
-        // iteration order -- see #177.
-        candidates.sort();
-        candidates.first().map(|k| (*k).clone())
-    };
-    found_key.and_then(move |k| tables.get_mut(&k))
+}
+
+/// The recorded default of an identity column.
+fn identity_default(generated_as: Option<&GeneratedAs>) -> String {
+    match generated_as {
+        Some(GeneratedAs::ByDefault) => "GENERATED BY DEFAULT AS IDENTITY".to_string(),
+        _ => "GENERATED ALWAYS AS IDENTITY".to_string(),
+    }
 }
 
 /// Look up `name` in `map`, tolerating a *single* schema qualifier on
@@ -1445,9 +1626,18 @@ fn get_table_mut<'a>(tables: &'a mut AHashMap<String, Table>, key: &str) -> Opti
 /// domain lookup -- keeping every domain-name resolution on one path is
 /// exactly what #184 (item 3) required.
 fn lookup_qualified<'a, T>(map: &'a AHashMap<String, T>, name: &str, search_path: Option<&[String]>) -> Option<&'a T> {
+    map.get(&resolve_key(map, name, search_path)?)
+}
+
+/// The key under which `name` is registered in `map`, by the resolution rules
+/// documented on [`lookup_qualified`], which this is the single
+/// implementation of. DDL statements that name an existing object (`ALTER`,
+/// `DROP`) resolve through it too, so they always act on the object a query
+/// would see under that name.
+fn resolve_key<T>(map: &AHashMap<String, T>, name: &str, search_path: Option<&[String]>) -> Option<String> {
     let lower = name.to_lowercase();
-    if let Some(value) = map.get(&lower) {
-        return Some(value);
+    if map.contains_key(&lower) {
+        return Some(lower);
     }
     if lower.contains('.') {
         return None;
@@ -1455,13 +1645,11 @@ fn lookup_qualified<'a, T>(map: &'a AHashMap<String, T>, name: &str, search_path
     if let Some(search_path) = search_path {
         return search_path
             .iter()
-            .find_map(|schema| map.get(&format!("{schema}.{lower}")));
+            .map(|schema| format!("{schema}.{lower}"))
+            .find(|key| map.contains_key(key));
     }
     let suffix = format!(".{lower}");
-    map.iter()
-        .filter(|(k, _)| k.ends_with(&suffix))
-        .min_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, v)| v)
+    map.keys().filter(|key| key.ends_with(&suffix)).min().cloned()
 }
 
 /// Whether a `PRIMARY KEY` on this column/constraint implies `NOT NULL`.
@@ -1508,6 +1696,57 @@ fn pk_column_name(expr: &Expr) -> String {
     }
 }
 
+/// The part of a single-file up/down migration that applies the change: `sql`
+/// up to the first dbmate `-- migrate:down` or goose `-- +goose Down` marker
+/// line. The "down" section undoes the change and must not feed the catalog.
+/// A file without a marker is returned whole.
+fn strip_migration_down_section(sql: &str) -> &str {
+    let mut offset = 0;
+    for line in sql.split_inclusive('\n') {
+        if is_migration_down_marker(line) {
+            return &sql[..offset];
+        }
+        offset += line.len();
+    }
+    sql
+}
+
+fn is_migration_down_marker(line: &str) -> bool {
+    let Some(directive) = line.trim().strip_prefix("--") else {
+        return false;
+    };
+    let mut words = directive.split_whitespace();
+    match words.next() {
+        Some(first) if first.eq_ignore_ascii_case("migrate:down") => true,
+        Some(first) if first.eq_ignore_ascii_case("+goose") => words
+            .next()
+            .is_some_and(|direction| direction.eq_ignore_ascii_case("down")),
+        _ => false,
+    }
+}
+
+/// Whether the tokens at `index` are `DROP IDENTITY` of a column, i.e. they
+/// follow `ALTER [COLUMN] <column>`.
+fn is_drop_identity_of_column(sql: &str, tokens: &[Token], index: usize) -> bool {
+    let is_keyword = |position: usize, keyword: &str| tokens[position].is_keyword(sql, keyword);
+    if index + 1 >= tokens.len() || !is_keyword(index, "DROP") || !is_keyword(index + 1, "IDENTITY") {
+        return false;
+    }
+    if index < 2 || !tokens[index - 1].is_name() {
+        return false;
+    }
+    is_keyword(index - 2, "ALTER") || (index >= 3 && is_keyword(index - 3, "ALTER") && is_keyword(index - 2, "COLUMN"))
+}
+
+/// Whether `sql` begins with `words`, case-insensitively, separated by any
+/// amount of whitespace.
+fn starts_with_words(sql: &str, words: &[&str]) -> bool {
+    let mut tokens = sql.split_whitespace();
+    words
+        .iter()
+        .all(|word| tokens.next().is_some_and(|token| token.eq_ignore_ascii_case(word)))
+}
+
 /// Byte offset of the first non-whitespace character in `s` at or after
 /// `from`, or `s.len()` if none. Used by [`Catalog::try_parse_create_domain`].
 fn skip_ws(s: &str, from: usize) -> usize {
@@ -1543,7 +1782,7 @@ fn matching_parenthesis(sql: &str, outside: &[bool], open: usize) -> Option<usiz
 }
 
 fn split_top_level_commas(value: &str) -> Vec<&str> {
-    let outside = sql_outside_mask(value);
+    let outside = sql_outside_mask(value, LexOptions::POSTGRESQL);
     let mut fields = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
@@ -1566,9 +1805,20 @@ fn split_top_level_commas(value: &str) -> Vec<&str> {
 }
 
 fn find_keyword_sequence(sql: &str, outside: &[bool], keywords: &[&str]) -> Option<usize> {
+    keyword_sequence_span(sql, outside, keywords, 0).map(|span| span.start)
+}
+
+/// Byte range of the first occurrence at or after `from` of `keywords` as
+/// consecutive code words (whitespace and comments between them are skipped).
+fn keyword_sequence_span(
+    sql: &str,
+    outside: &[bool],
+    keywords: &[&str],
+    from: usize,
+) -> Option<std::ops::Range<usize>> {
     let bytes = sql.as_bytes();
     let first = keywords.first()?;
-    let mut index = 0usize;
+    let mut index = from;
     while index + first.len() <= bytes.len() {
         if outside[index] && keyword_at(bytes, index, first) {
             let mut cursor = index + first.len();
@@ -1584,7 +1834,7 @@ fn find_keyword_sequence(sql: &str, outside: &[bool], keywords: &[&str]) -> Opti
                 cursor += keyword.len();
             }
             if matched {
-                return Some(index);
+                return Some(index..cursor);
             }
         }
         index += 1;
@@ -1602,106 +1852,11 @@ fn keyword_at(bytes: &[u8], index: usize, keyword: &str) -> bool {
         && bytes.get(end).is_none_or(|next| !is_identifier_byte(*next))
 }
 
-fn is_identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
 fn find_char_outside(sql: &str, outside: &[bool], target: char, from: usize) -> Option<usize> {
     sql[from..]
         .char_indices()
         .find(|(offset, character)| *character == target && outside[from + offset])
         .map(|(offset, _)| from + offset)
-}
-
-fn sql_outside_mask(sql: &str) -> Vec<bool> {
-    enum Delimiter {
-        Quote(u8),
-        LineComment,
-        BlockComment,
-        DollarQuote(usize),
-    }
-
-    let bytes = sql.as_bytes();
-    let mut outside = vec![true; bytes.len()];
-    let mut index = 0usize;
-    while index < bytes.len() {
-        let delimiter = match bytes[index] {
-            b'\'' => Some(Delimiter::Quote(b'\'')),
-            b'"' => Some(Delimiter::Quote(b'"')),
-            b'-' if bytes.get(index + 1) == Some(&b'-') => Some(Delimiter::LineComment),
-            b'/' if bytes.get(index + 1) == Some(&b'*') => Some(Delimiter::BlockComment),
-            b'$' => dollar_quote_delimiter(&sql[index..]).map(Delimiter::DollarQuote),
-            _ => None,
-        };
-        let Some(delimiter) = delimiter else {
-            index += 1;
-            continue;
-        };
-        let start = index;
-        match delimiter {
-            Delimiter::Quote(quote) => {
-                index += 1;
-                while index < bytes.len() {
-                    if quote == b'\'' && bytes[index] == b'\\' {
-                        index = (index + 2).min(bytes.len());
-                        continue;
-                    }
-                    if bytes[index] == quote {
-                        if bytes.get(index + 1) == Some(&quote) {
-                            index += 2;
-                            continue;
-                        }
-                        index += 1;
-                        break;
-                    }
-                    index += 1;
-                }
-            }
-            Delimiter::LineComment => {
-                index += 2;
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            Delimiter::BlockComment => {
-                index += 2;
-                let mut depth = 1usize;
-                while index + 1 < bytes.len() && depth > 0 {
-                    if bytes[index] == b'/' && bytes[index + 1] == b'*' {
-                        depth += 1;
-                        index += 2;
-                    } else if bytes[index] == b'*' && bytes[index + 1] == b'/' {
-                        depth -= 1;
-                        index += 2;
-                    } else {
-                        index += 1;
-                    }
-                }
-                if depth > 0 {
-                    index = bytes.len();
-                }
-            }
-            Delimiter::DollarQuote(delimiter_length) => {
-                let tag = &sql[start..start + delimiter_length];
-                index += delimiter_length;
-                if let Some(close) = sql[index..].find(tag) {
-                    index += close + delimiter_length;
-                } else {
-                    index = bytes.len();
-                }
-            }
-        }
-        outside[start..index].fill(false);
-    }
-    outside
-}
-
-fn dollar_quote_delimiter(value: &str) -> Option<usize> {
-    let closing = value[1..].find('$')? + 1;
-    value[1..closing]
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        .then_some(closing + 1)
 }
 
 /// Whether `keyword` (already ASCII-uppercase) appears in `haystack`
@@ -2987,5 +3142,694 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
         let text = Catalog::from_ddl(&["CREATE FUNCTION f(value text) RETURNS text LANGUAGE SQL AS 'SELECT value';"])
             .expect("text function");
         assert_ne!(integer.fingerprint(), text.fingerprint());
+    }
+
+    // -- #308: DROP statements --------------------------------------------
+
+    #[test]
+    fn should_remove_dropped_relations_from_the_catalog() {
+        let cases: [(&str, &[&str], &[&str]); 8] = [
+            ("CREATE TABLE gone (id INT); DROP TABLE gone;", &[], &["gone"]),
+            ("CREATE TABLE gone (id INT); DROP TABLE IF EXISTS gone;", &[], &["gone"]),
+            ("DROP TABLE IF EXISTS never_created;", &[], &["never_created"]),
+            (
+                "CREATE TABLE a (id INT); CREATE TABLE b (id INT); CREATE TABLE c (id INT); DROP TABLE a, b;",
+                &["c"],
+                &["a", "b"],
+            ),
+            (
+                "CREATE TABLE app.gone (id INT); CREATE TABLE app.kept (id INT); DROP TABLE app.gone;",
+                &["app.kept"],
+                &["app.gone", "gone"],
+            ),
+            ("CREATE TABLE gone (id INT); DROP TABLE gone CASCADE;", &[], &["gone"]),
+            (
+                "CREATE TABLE t (id INT); CREATE VIEW v AS SELECT id FROM t; DROP VIEW v;",
+                &["t"],
+                &["v"],
+            ),
+            (
+                "CREATE TABLE t (id INT); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; DROP MATERIALIZED VIEW mv;",
+                &["t"],
+                &["mv"],
+            ),
+        ];
+        for (ddl, present, absent) in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            for name in present {
+                assert!(catalog.get_table(name).is_some(), "{name} should remain after: {ddl}");
+            }
+            for name in absent {
+                assert!(catalog.get_table(name).is_none(), "{name} should be gone after: {ddl}");
+            }
+        }
+    }
+
+    #[test]
+    fn should_allow_recreating_a_dropped_table_with_new_columns() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE users (id INT, legacy TEXT);",
+            "DROP TABLE users;",
+            "CREATE TABLE users (id BIGINT NOT NULL, email TEXT NOT NULL);",
+        ])
+        .unwrap();
+        let columns: Vec<&str> = catalog
+            .get_table("users")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(columns, ["id", "email"]);
+    }
+
+    #[test]
+    fn should_reject_dropping_a_missing_table_without_if_exists() {
+        let error = Catalog::from_ddl(&["DROP TABLE never_created;"]).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownTable);
+    }
+
+    #[test]
+    fn should_remove_dropped_types_domains_and_functions() {
+        let catalog = Catalog::from_ddl(&["CREATE TYPE mood AS ENUM ('happy', 'sad');
+             CREATE TYPE pair AS (a INT, b INT);
+             CREATE TYPE kept_mood AS ENUM ('ok');
+             CREATE DOMAIN positive AS INT CHECK (VALUE > 0);
+             CREATE FUNCTION f(value integer) RETURNS integer LANGUAGE SQL AS 'SELECT value';
+             CREATE FUNCTION f(value text) RETURNS text LANGUAGE SQL AS 'SELECT value';
+             CREATE FUNCTION g(value integer) RETURNS integer LANGUAGE SQL AS 'SELECT value';
+             DROP TYPE mood;
+             DROP TYPE IF EXISTS pair, missing_type;
+             DROP DOMAIN positive;
+             DROP FUNCTION f(integer);
+             DROP FUNCTION IF EXISTS g, missing_function;"])
+        .unwrap();
+        assert!(catalog.get_enum("mood").is_none());
+        assert!(catalog.get_composite("pair").is_none());
+        assert!(catalog.get_enum("kept_mood").is_some());
+        assert!(catalog.get_domain_base_type("positive").is_none());
+        let overloads = catalog.get_functions("f").expect("f(text) must survive");
+        assert_eq!(overloads.len(), 1);
+        assert_eq!(overloads[0].arguments[0].sql_type, "text");
+        assert!(catalog.get_functions("g").is_none());
+    }
+
+    // -- #355: pg_dump output ---------------------------------------------
+
+    #[test]
+    fn should_parse_alter_sequence_owned_by() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE public.events (id integer NOT NULL, note text);
+             CREATE SEQUENCE public.events_seq;
+             ALTER SEQUENCE public.events_seq OWNED BY public.events.id;"])
+        .unwrap();
+        assert_eq!(catalog.get_table("events").unwrap().columns.len(), 2);
+    }
+
+    #[test]
+    fn should_mark_pg_dump_identity_columns_non_null_with_a_default() {
+        let cases = [
+            ("ALWAYS", "GENERATED ALWAYS AS IDENTITY"),
+            ("BY DEFAULT", "GENERATED BY DEFAULT AS IDENTITY"),
+        ];
+        for (kind, expected_default) in cases {
+            let ddl = format!(
+                "CREATE TABLE public.events (id integer, note text);
+                 ALTER TABLE public.events ALTER COLUMN id ADD GENERATED {kind} AS IDENTITY (
+                     SEQUENCE NAME public.events_id_seq
+                     START WITH 1
+                     INCREMENT BY 1
+                     NO MINVALUE
+                     NO MAXVALUE
+                     CACHE 1
+                 );"
+            );
+            let catalog = Catalog::from_ddl(&[&ddl]).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let columns = &catalog.get_table("events").unwrap().columns;
+            assert!(!columns[0].nullable, "{kind}: identity column must be NOT NULL");
+            assert_eq!(columns[0].default.as_deref(), Some(expected_default));
+            assert!(columns[1].nullable && columns[1].default.is_none());
+        }
+    }
+
+    #[test]
+    fn should_mark_inline_identity_columns_non_null_with_a_default() {
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE t (id integer GENERATED BY DEFAULT AS IDENTITY, n text);"]).unwrap();
+        let columns = &catalog.get_table("t").unwrap().columns;
+        assert!(!columns[0].nullable);
+        assert_eq!(columns[0].default.as_deref(), Some("GENERATED BY DEFAULT AS IDENTITY"));
+    }
+
+    #[test]
+    fn should_strip_identity_sequence_options_only_after_as_identity() {
+        let cases = [
+            (
+                "ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s START WITH 1)",
+                "ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY",
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY (CACHE 1), ALTER COLUMN b ADD GENERATED BY DEFAULT AS IDENTITY (CACHE 2)",
+                "ALTER TABLE t ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY, ALTER COLUMN b ADD GENERATED BY DEFAULT AS IDENTITY",
+            ),
+            (
+                "CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY, d text DEFAULT 'as identity (x)')",
+                "CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY, d text DEFAULT 'as identity (x)')",
+            ),
+            ("SELECT 1 AS identity_col", "SELECT 1 AS identity_col"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(Catalog::strip_identity_sequence_options(input), expected);
+        }
+    }
+
+    #[test]
+    fn should_split_statements_only_at_semicolons_outside_quotes_and_comments() {
+        let cases: [(&str, &[&str]); 7] = [
+            (
+                "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $_$ BEGIN ALTER SEQUENCE s RESTART; RETURN NEW; END $_$; SELECT 1;",
+                &[
+                    "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $_$ BEGIN ALTER SEQUENCE s RESTART; RETURN NEW; END $_$;",
+                    " SELECT 1;",
+                ],
+            ),
+            ("SELECT 'a;b'; SELECT 2;", &["SELECT 'a;b';", " SELECT 2;"]),
+            ("SELECT E'a\\';b'; SELECT 2;", &["SELECT E'a\\';b';", " SELECT 2;"]),
+            ("SELECT \"a;b\"; SELECT 2;", &["SELECT \"a;b\";", " SELECT 2;"]),
+            ("SELECT 1 -- a;b\n; SELECT 2;", &["SELECT 1 -- a;b\n;", " SELECT 2;"]),
+            (
+                "SELECT 1 /* a; /* b; */ c; */; SELECT 2;",
+                &["SELECT 1 /* a; /* b; */ c; */;", " SELECT 2;"],
+            ),
+            ("SELECT 1; SELECT 2", &["SELECT 1;", " SELECT 2"]),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(
+                Catalog::split_top_level_statements(sql, LexOptions::POSTGRESQL),
+                expected,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_split_statements_by_the_lexical_rules_of_the_dialect() {
+        let cases: [(SqlDialect, &str, &[&str]); 6] = [
+            (
+                SqlDialect::MySQL,
+                "SELECT 'it\\'s;'; SELECT 2;",
+                &["SELECT 'it\\'s;';", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT \"a\\\";b\"; SELECT 2;",
+                &["SELECT \"a\\\";b\";", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT 1 /* a /* b */ ; SELECT 2;",
+                &["SELECT 1 /* a /* b */ ;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT 'a\\'; SELECT 2;",
+                &["SELECT 'a\\';", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT 1 /* a /* b */ ; SELECT 2;",
+                &["SELECT 1 /* a /* b */ ;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT $a$; SELECT $a$;",
+                &["SELECT $a$;", " SELECT $a$;"],
+            ),
+        ];
+        for (dialect, sql, expected) in cases {
+            assert_eq!(
+                Catalog::split_top_level_statements(sql, LexOptions::for_dialect(&dialect)),
+                expected,
+                "{dialect:?} {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_skip_the_down_section_of_a_single_file_migration() {
+        let cases = [
+            (
+                "-- migrate:up\nCREATE TABLE t (id int);\n-- migrate:down\nDROP TABLE t;\n",
+                "-- migrate:up\nCREATE TABLE t (id int);\n",
+            ),
+            (
+                "-- migrate:up transaction:false\nSELECT 1;\n--migrate:down\nDROP TABLE t;",
+                "-- migrate:up transaction:false\nSELECT 1;\n",
+            ),
+            (
+                "-- +goose Up\nCREATE TABLE t (id int);\n-- +goose Down\nDROP TABLE t;\n",
+                "-- +goose Up\nCREATE TABLE t (id int);\n",
+            ),
+            (
+                "-- +goose Up\nSELECT 1;\n  -- +goose down\nDROP TABLE t;",
+                "-- +goose Up\nSELECT 1;\n",
+            ),
+            ("-- +goose Down\nDROP TABLE t;", ""),
+            (
+                "CREATE TABLE t (id int); -- migrate:down is not at line start\n",
+                "CREATE TABLE t (id int); -- migrate:down is not at line start\n",
+            ),
+            (
+                "-- +goose StatementBegin\nSELECT 1;\n-- +goose StatementEnd\n",
+                "-- +goose StatementBegin\nSELECT 1;\n-- +goose StatementEnd\n",
+            ),
+            (
+                "CREATE TABLE t (id int);\nDROP TABLE t;\n",
+                "CREATE TABLE t (id int);\nDROP TABLE t;\n",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(strip_migration_down_section(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn should_keep_tables_that_a_down_section_would_drop() {
+        let schemas = [
+            "-- migrate:up\nCREATE TABLE users (id integer NOT NULL);\n-- migrate:down\nDROP TABLE users;\n",
+            "-- +goose Up\nCREATE TABLE users (id integer NOT NULL);\n-- +goose Down\nDROP TABLE users;\n",
+        ];
+        for schema in schemas {
+            let catalog = Catalog::from_ddl(&[schema]).unwrap_or_else(|e| panic!("{schema:?}: {e}"));
+            assert!(catalog.get_table("users").is_some(), "{schema:?}");
+        }
+    }
+
+    #[test]
+    fn should_not_open_a_dollar_quote_inside_an_identifier() {
+        let statements = Catalog::split_top_level_statements(
+            "SELECT v$a$ FROM t; SELECT 1; SELECT v$a$ FROM u;",
+            LexOptions::POSTGRESQL,
+        );
+        assert_eq!(
+            statements,
+            ["SELECT v$a$ FROM t;", " SELECT 1;", " SELECT v$a$ FROM u;"]
+        );
+    }
+
+    #[test]
+    fn should_build_a_catalog_from_a_pg_dump_style_schema() {
+        let dump = r#"
+--
+-- PostgreSQL database dump
+--
+
+SET statement_timeout = 0;
+SET lock_timeout = 0;
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+SELECT pg_catalog.set_config('search_path', '', false);
+SET check_function_bodies = false;
+SET default_tablespace = '';
+SET default_table_access_method = heap;
+
+CREATE FUNCTION public.touch_updated_at() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $_$
+BEGIN
+    NEW.updated_at = now();
+    ALTER SEQUENCE public.orders_id_seq RESTART;
+    RETURN NEW;
+END;
+$_$;
+
+ALTER FUNCTION public.touch_updated_at() OWNER TO app_owner;
+
+CREATE TABLE public.users (
+    id integer NOT NULL,
+    email text NOT NULL,
+    nickname text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+ALTER TABLE public.users OWNER TO app_owner;
+
+CREATE SEQUENCE public.users_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.users_id_seq OWNER TO app_owner;
+ALTER SEQUENCE public.users_id_seq OWNED BY public.users.id;
+
+CREATE TABLE public.orders (
+    id bigint NOT NULL,
+    user_id integer NOT NULL,
+    total numeric(10,2),
+    note text,
+    updated_at timestamp with time zone
+);
+
+ALTER TABLE public.orders OWNER TO app_owner;
+
+ALTER TABLE public.orders ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.orders_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+COMMENT ON TABLE public.orders IS 'Customer orders; one row per checkout';
+
+ALTER TABLE ONLY public.users ALTER COLUMN id SET DEFAULT nextval('public.users_id_seq'::regclass);
+
+ALTER TABLE ONLY public.users
+    ADD CONSTRAINT users_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.users
+    ADD CONSTRAINT users_email_key UNIQUE (email);
+
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_pkey PRIMARY KEY (id);
+
+CREATE INDEX orders_user_id_idx ON public.orders USING btree (user_id);
+
+CREATE TRIGGER orders_touch BEFORE UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
+
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id);
+
+--
+-- PostgreSQL database dump complete
+--
+"#;
+        let catalog = Catalog::from_ddl(&[dump]).unwrap();
+
+        let users = catalog.get_table("public.users").unwrap();
+        let users_columns: Vec<(&str, &str, bool, bool)> = users
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.sql_type.as_str(), c.nullable, c.primary_key))
+            .collect();
+        assert_eq!(
+            users_columns,
+            [
+                ("id", "integer", false, true),
+                ("email", "text", false, false),
+                ("nickname", "text", true, false),
+                ("created_at", "timestamptz", false, false),
+            ]
+        );
+        assert!(
+            users.columns[0]
+                .default
+                .as_deref()
+                .is_some_and(|d| d.starts_with("nextval("))
+        );
+
+        let orders = catalog.get_table("public.orders").unwrap();
+        let orders_columns: Vec<(&str, bool)> = orders.columns.iter().map(|c| (c.name.as_str(), c.nullable)).collect();
+        assert_eq!(
+            orders_columns,
+            [
+                ("id", false),
+                ("user_id", false),
+                ("total", true),
+                ("note", true),
+                ("updated_at", true),
+            ]
+        );
+        assert!(orders.columns[0].primary_key);
+        assert_eq!(
+            orders.columns[0].default.as_deref(),
+            Some("GENERATED ALWAYS AS IDENTITY")
+        );
+        assert!(catalog.get_functions("public.touch_updated_at").is_some());
+    }
+
+    // -- RENAME COLUMN / RENAME TO -----------------------------------------
+
+    #[test]
+    fn should_apply_rename_column_and_rename_table() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE users (id INT, nick TEXT);
+             ALTER TABLE users RENAME COLUMN nick TO nickname;
+             ALTER TABLE users RENAME TO people;"])
+        .unwrap();
+        assert!(catalog.get_table("users").is_none());
+        let names: Vec<&str> = catalog
+            .get_table("people")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["id", "nickname"]);
+    }
+
+    // -- DROP resolution and relation kinds -----------------------------------
+
+    fn drop_users(catalog: &mut Catalog) -> Result<(), ScytheError> {
+        let users = ObjectName::from(vec![sqlparser::ast::Ident::new("users")]);
+        catalog.process_drop(&ObjectType::Table, false, &[users])
+    }
+
+    #[test]
+    fn should_alter_the_table_the_search_path_resolves_to() {
+        let cases: [(&[&str], &str, &str); 2] = [
+            (&["public", "archive"], "public.users", "archive.users"),
+            (&["archive", "public"], "archive.users", "public.users"),
+        ];
+        for (search_path, altered, untouched) in cases {
+            let mut catalog =
+                Catalog::from_ddl(&["CREATE TABLE archive.users (id INT); CREATE TABLE public.users (id INT);"])
+                    .unwrap();
+            catalog.search_path = Some(search_path.iter().map(|schema| (*schema).to_string()).collect());
+            let statements = Parser::parse_sql(
+                &sqlparser::dialect::PostgreSqlDialect {},
+                "ALTER TABLE users ADD COLUMN extra INT;",
+            )
+            .unwrap();
+            for statement in statements {
+                catalog.process_statement(statement, &SqlDialect::PostgreSQL).unwrap();
+            }
+            let has_extra = |key: &str| catalog.tables[key].columns.iter().any(|column| column.name == "extra");
+            assert!(has_extra(altered), "{search_path:?}: {altered} must be altered");
+            assert!(
+                !has_extra(untouched),
+                "{search_path:?}: {untouched} must stay as it was"
+            );
+        }
+    }
+
+    #[test]
+    fn should_drop_the_table_the_search_path_resolves_to() {
+        let cases: [(Option<&[&str]>, &str, &str); 3] = [
+            (Some(&["public", "archive"]), "public.users", "archive.users"),
+            (Some(&["archive", "public"]), "archive.users", "public.users"),
+            (None, "archive.users", "public.users"),
+        ];
+        for (search_path, dropped, kept) in cases {
+            let mut catalog =
+                Catalog::from_ddl(&["CREATE TABLE archive.users (id INT); CREATE TABLE public.users (id INT);"])
+                    .unwrap();
+            catalog.search_path = search_path.map(|schemas| schemas.iter().map(|s| (*s).to_string()).collect());
+            drop_users(&mut catalog).unwrap();
+            assert!(
+                !catalog.tables.contains_key(dropped),
+                "{search_path:?}: {dropped} must be dropped"
+            );
+            assert!(catalog.tables.contains_key(kept), "{search_path:?}: {kept} must remain");
+        }
+    }
+
+    #[test]
+    fn should_drop_a_schema_qualified_registration_by_its_bare_name() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE public.users (id INT); DROP TABLE users;"]).unwrap();
+        assert!(catalog.get_table("public.users").is_none());
+    }
+
+    #[test]
+    fn should_not_drop_a_bare_table_through_a_schema_qualifier() {
+        // `lookup_qualified` never resolves a qualified name against a bare
+        // registration (#185); DROP follows the same rule.
+        let error = Catalog::from_ddl(&["CREATE TABLE users (id INT); DROP TABLE public.users;"]).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownTable);
+        assert_eq!(error.message, "table \"public.users\" does not exist");
+    }
+
+    #[test]
+    fn should_reject_dropping_a_relation_as_the_wrong_kind() {
+        let schema = "CREATE TABLE t (id INT);
+             CREATE VIEW v AS SELECT id FROM t;
+             CREATE MATERIALIZED VIEW m AS SELECT id FROM t;";
+        let cases = [
+            ("DROP TABLE v;", "\"v\" is not a table"),
+            ("DROP TABLE IF EXISTS m;", "\"m\" is not a table"),
+            ("DROP VIEW t;", "\"t\" is not a view"),
+            ("DROP VIEW m;", "\"m\" is not a view"),
+            ("DROP MATERIALIZED VIEW v;", "\"v\" is not a materialized view"),
+            ("DROP MATERIALIZED VIEW t;", "\"t\" is not a materialized view"),
+        ];
+        for (drop, message) in cases {
+            let error = Catalog::from_ddl(&[&format!("{schema} {drop}")]).unwrap_err();
+            assert_eq!(error.code, crate::errors::ErrorCode::UnknownTable, "{drop}");
+            assert_eq!(error.message, message, "{drop}");
+        }
+    }
+
+    #[test]
+    fn should_keep_views_over_a_dropped_table_even_with_cascade() {
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE t (id INT); CREATE VIEW v AS SELECT id FROM t; DROP TABLE t CASCADE;"])
+                .unwrap();
+        assert!(catalog.get_table("t").is_none());
+        assert!(catalog.get_table("v").is_some());
+    }
+
+    #[test]
+    fn should_forget_a_views_kind_when_a_table_takes_its_name() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE t (id INT); CREATE VIEW v AS SELECT id FROM t;
+             CREATE TABLE v (id INT); DROP TABLE v;"])
+        .unwrap();
+        assert!(catalog.get_table("v").is_none());
+    }
+
+    #[test]
+    fn should_keep_a_renamed_views_kind() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE t (id INT); CREATE VIEW v AS SELECT id FROM t;
+             ALTER TABLE v RENAME TO w; DROP VIEW w;"])
+        .unwrap();
+        assert!(catalog.get_table("w").is_none());
+    }
+
+    #[test]
+    fn should_register_every_table_form_so_dropping_it_succeeds() {
+        let cases = [
+            "CREATE TEMP TABLE x (id INT); DROP TABLE x;",
+            "CREATE TABLE a (id INT); CREATE TABLE x AS SELECT id FROM a; DROP TABLE x;",
+            "CREATE TABLE a (id INT); SELECT id INTO x FROM a; DROP TABLE x;",
+            "CREATE TABLE a (id INT); CREATE TABLE x (LIKE a); DROP TABLE x;",
+            "CREATE TABLE a (id INT) PARTITION BY RANGE (id);
+             CREATE TABLE x PARTITION OF a FOR VALUES FROM (1) TO (10); DROP TABLE x;",
+        ];
+        for ddl in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert!(catalog.get_table("x").is_none(), "{ddl}");
+        }
+    }
+
+    #[test]
+    fn should_register_the_columns_of_select_into() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE a (id INT NOT NULL, note TEXT); SELECT id, note INTO public.copy FROM a;",
+        ])
+        .unwrap();
+        let columns: Vec<(&str, bool)> = catalog
+            .get_table("public.copy")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.nullable))
+            .collect();
+        assert_eq!(columns, [("id", false), ("note", true)]);
+    }
+
+    #[test]
+    fn should_not_treat_a_plain_select_as_select_into() {
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE a (id INT); SELECT pg_catalog.set_config('search_path', '', false);"])
+                .unwrap();
+        assert!(catalog.get_table("a").is_some());
+    }
+
+    // -- pg_dump identity and sequence statements ------------------------------
+
+    #[test]
+    fn should_remove_the_default_on_drop_identity_and_keep_not_null() {
+        let cases = [
+            "ALTER TABLE t ALTER COLUMN id DROP IDENTITY;",
+            "ALTER TABLE t ALTER COLUMN id DROP IDENTITY IF EXISTS;",
+            "alter table t alter column id drop   identity\n  if exists;",
+        ];
+        for drop in cases {
+            let catalog = Catalog::from_ddl(&[&format!(
+                "CREATE TABLE t (id integer GENERATED ALWAYS AS IDENTITY, n text); {drop}"
+            )])
+            .unwrap_or_else(|e| panic!("{drop}: {e}"));
+            let id = &catalog.get_table("t").unwrap().columns[0];
+            assert_eq!(id.default, None, "{drop}");
+            assert!(!id.nullable, "{drop}: DROP IDENTITY keeps NOT NULL");
+        }
+    }
+
+    #[test]
+    fn should_rewrite_drop_identity_only_as_code() {
+        let cases = [
+            (
+                "ALTER TABLE t ALTER COLUMN a DROP IDENTITY, ALTER COLUMN b DROP IDENTITY IF EXISTS",
+                "ALTER TABLE t ALTER COLUMN a DROP DEFAULT, ALTER COLUMN b DROP DEFAULT",
+            ),
+            (
+                "COMMENT ON COLUMN t.a IS 'DROP IDENTITY'",
+                "COMMENT ON COLUMN t.a IS 'DROP IDENTITY'",
+            ),
+            ("-- DROP IDENTITY\nSELECT 1", "-- DROP IDENTITY\nSELECT 1"),
+            ("ALTER TABLE t DROP identity", "ALTER TABLE t DROP identity"),
+            (
+                "ALTER TABLE t ALTER id /* c */ DROP -- d\n IDENTITY /* e */ IF -- f\n EXISTS",
+                "ALTER TABLE t ALTER id /* c */ DROP DEFAULT",
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN \"id\" DROP IDENTITY IF",
+                "ALTER TABLE t ALTER COLUMN \"id\" DROP DEFAULT IF",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(Catalog::rewrite_drop_identity(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn should_strip_identity_options_only_where_as_identity_is_code() {
+        let cases = [
+            (
+                "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $_$ SELECT 1 AS IDENTITY (x) $_$",
+                "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $_$ SELECT 1 AS IDENTITY (x) $_$",
+            ),
+            (
+                "SELECT 1 /* AS IDENTITY (x) */ AS y",
+                "SELECT 1 /* AS IDENTITY (x) */ AS y",
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS\n  IDENTITY\n  (SEQUENCE NAME s)",
+                "ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS\n  IDENTITY",
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS /* IDENTITY */ IDENTITY (CACHE 1) -- tail",
+                "ALTER TABLE t ALTER COLUMN id ADD GENERATED ALWAYS AS /* IDENTITY */ IDENTITY -- tail",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(Catalog::strip_identity_sequence_options(input), expected);
+        }
+    }
+
+    #[test]
+    fn should_skip_alter_sequence_regardless_of_whitespace_and_case() {
+        let cases = [
+            "ALTER SEQUENCE s OWNED BY t.id;",
+            "alter  sequence s OWNED BY t.id;",
+            "ALTER\n    SEQUENCE s OWNED BY t.id;",
+            "-- note\nALTER\tSEQUENCE s OWNED BY t.id;",
+        ];
+        for statement in cases {
+            let catalog = Catalog::from_ddl(&[&format!("CREATE TABLE t (id integer); {statement}")])
+                .unwrap_or_else(|e| panic!("{statement}: {e}"));
+            assert!(catalog.get_table("t").is_some(), "{statement}");
+        }
     }
 }

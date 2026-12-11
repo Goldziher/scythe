@@ -5,6 +5,9 @@ use crate::errors::ScytheError;
 use super::helpers::*;
 use super::types::*;
 
+/// The pseudo-relation holding the row proposed for insertion in `ON CONFLICT DO UPDATE`.
+const EXCLUDED_ALIAS: &str = "excluded";
+
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
 /// column alias list (`WITH t(a, b) AS ...`). A body projection that carries
 /// no names of its own — e.g. `SELECT 1` — otherwise names its columns
@@ -459,6 +462,7 @@ impl<'a> Analyzer<'a> {
             }
         };
 
+        let alias = insert.table_alias.as_ref().map(|alias| &alias.alias);
         let target_cols: Vec<String> = insert
             .columns
             .iter()
@@ -469,26 +473,36 @@ impl<'a> Analyzer<'a> {
             self.collect_insert_params(&table_name, &target_cols, &source.body)?;
         }
 
-        if let Some(ref on_conflict) = insert.on
-            && let ast::OnInsert::OnConflict(oc) = on_conflict
-            && let ast::OnConflictAction::DoUpdate(do_update) = &oc.action
-        {
-            let scope = self.build_scope_for_table(&table_name)?;
+        let do_update = match &insert.on {
+            Some(ast::OnInsert::OnConflict(oc)) => match &oc.action {
+                ast::OnConflictAction::DoUpdate(do_update) => Some(do_update),
+                _ => None,
+            },
+            _ => None,
+        };
+        let scope = if do_update.is_some() || insert.returning.is_some() {
+            Some(self.scope_with_alias(&table_name, alias)?)
+        } else {
+            None
+        };
+
+        if let (Some(do_update), Some(scope)) = (do_update, &scope) {
             for assign in &do_update.assignments {
                 let col_name = assignment_target_name(&assign.target);
                 if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
                     self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
                 }
             }
+            let excluded = self.scope_with_alias(&table_name, Some(&ast::Ident::new(EXCLUDED_ALIAS)))?;
+            self.reject_unknown_assignment_columns(&do_update.assignments, scope, Some(&excluded))?;
             if let Some(ref selection) = do_update.selection {
-                self.collect_params_from_where(selection, &scope);
+                self.collect_params_from_where(selection, scope);
             }
         }
 
-        let columns = if let Some(ref returning) = insert.returning {
-            self.analyze_returning(&table_name, returning)?
-        } else {
-            Vec::new()
+        let columns = match (&insert.returning, &scope) {
+            (Some(returning), Some(scope)) => self.analyze_returning(scope, returning)?,
+            _ => Vec::new(),
         };
 
         Ok((columns, self.params.clone()))
@@ -563,7 +577,7 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
         let table_name = table_factor_name(&table.relation);
 
-        let mut scope = self.build_scope_for_table(&table_name)?;
+        let mut scope = self.build_scope_for_target(&table.relation)?;
         if let Some(from_kind) = from {
             let tables = match from_kind {
                 ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables) => tables,
@@ -578,13 +592,14 @@ impl<'a> Analyzer<'a> {
                 self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
             }
         }
+        self.reject_unknown_assignment_columns(assignments, &scope, None)?;
 
         if let Some(sel) = selection {
             self.collect_params_from_where(sel, &scope);
         }
 
         let columns = if let Some(returning) = returning {
-            self.analyze_returning(&table_name, returning)?
+            self.analyze_returning(&scope, returning)?
         } else {
             Vec::new()
         };
@@ -592,34 +607,58 @@ impl<'a> Analyzer<'a> {
         Ok((columns, self.params.clone()))
     }
 
+    /// Reject an assignment whose value is a column reference that does not
+    /// resolve (`SET name = u.nope`). Only plain column references are
+    /// checked; `excluded.<column>` of an `ON CONFLICT` resolves in `excluded`.
+    fn reject_unknown_assignment_columns(
+        &mut self,
+        assignments: &[ast::Assignment],
+        scope: &Scope,
+        excluded: Option<&Scope>,
+    ) -> Result<(), ScytheError> {
+        for assign in assignments {
+            let value_scope = match &assign.value {
+                Expr::Identifier(ident)
+                    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default") =>
+                {
+                    continue;
+                }
+                Expr::CompoundIdentifier(parts)
+                    if parts.len() == 2 && parts[0].value.eq_ignore_ascii_case(EXCLUDED_ALIAS) =>
+                {
+                    excluded.unwrap_or(scope)
+                }
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => scope,
+                _ => continue,
+            };
+            let value_type = self.infer_expr_type(&assign.value, value_scope);
+            if let Some(error) = column_resolution_error(&value_type.neutral_type) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn analyze_delete(
         &mut self,
         delete: &ast::Delete,
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
-        let table_name = match &delete.from {
-            ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables) => {
-                if let Some(twj) = tables.first() {
-                    table_factor_name(&twj.relation)
-                } else {
-                    String::new()
-                }
-            }
+        let (ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables)) = &delete.from;
+        let Some(target) = tables.first() else {
+            return Err(ScytheError::syntax("DELETE requires a target table"));
         };
-
-        let scope = self.build_scope_for_table(&table_name)?;
-
-        let mut full_scope = scope;
+        let mut scope = self.build_scope_for_target(&target.relation)?;
         if let Some(ref using) = delete.using {
             let using_scope = self.build_scope_from_from(using)?;
-            full_scope.sources.extend(using_scope.sources);
+            scope.sources.extend(using_scope.sources);
         }
 
         if let Some(ref selection) = delete.selection {
-            self.collect_params_from_where(selection, &full_scope);
+            self.collect_params_from_where(selection, &scope);
         }
 
         let columns = if let Some(ref returning) = delete.returning {
-            self.analyze_returning(&table_name, returning)?
+            self.analyze_returning(&scope, returning)?
         } else {
             Vec::new()
         };
@@ -629,29 +668,28 @@ impl<'a> Analyzer<'a> {
 
     pub(super) fn analyze_returning(
         &mut self,
-        table_name: &str,
+        scope: &Scope,
         returning: &[SelectItem],
     ) -> Result<Vec<AnalyzedColumn>, ScytheError> {
-        let scope = self.build_scope_for_table(table_name)?;
         let mut columns = Vec::new();
 
         for item in returning {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.infer_expr_type(expr, scope);
                     let name = expr_to_name(expr);
                     let mut column = AnalyzedColumn::from_type_info(name, ti);
                     column.quoted = expr_is_quoted(expr);
                     columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.infer_expr_type(expr, scope);
                     let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
                     column.quoted = alias.quote_style.is_some();
                     columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.infer_expr_type(expr, scope);
                     for alias in aliases {
                         let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti.clone());
                         column.quoted = alias.quote_style.is_some();

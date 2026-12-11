@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
+  `UNKNOWN_TABLE` error unless `IF EXISTS` is given, as is dropping a view with `DROP TABLE` or a table
+  with `DROP VIEW`. Schema files that dropped a name they never created, which used to be ignored, now fail.
+  `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` of a missing object are still ignored.
+
+### Fixed
+
+- `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
+  schema files now remove the object from the catalog instead of being ignored (issue #308). `CASCADE`
+  removes only the named objects: views over a dropped table stay in the catalog. `SELECT ... INTO` now
+  registers the table it creates.
+- Qualified references through the alias of an `UPDATE`, `DELETE` or `INSERT ... AS` target
+  (`UPDATE users u ... WHERE u.email = $1`, `INSERT INTO users AS u ... ON CONFLICT ... DO UPDATE SET
+  name = u.name`), including `RETURNING` and the `FROM` / `USING` relations, resolve (issue #309).
+- `pg_dump --schema-only` output parses as a schema: `ALTER SEQUENCE` statements are accepted (PostgreSQL),
+  the `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` form marks the column `NOT NULL` with a default,
+  inline identity columns are `NOT NULL`, `ALTER COLUMN ... DROP IDENTITY` is accepted, and `;` inside a
+  `$_$` dollar-quoted body no longer splits a statement (issue #355).
+- Schema files that hold both directions of a migration contribute only the "up" part: everything after a
+  dbmate `-- migrate:down` or goose `-- +goose Down` line is ignored, so the `DROP` statements of a down
+  section no longer empty the catalog.
+- `ALTER TABLE` in schema files resolves an unqualified table name through the configured `search_path`,
+  as `DROP` does.
+- A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
+  assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
+  instead of being ignored.
+
 ## [0.21.1] - 2026-12-02
 
 ### Fixed

@@ -1,0 +1,474 @@
+//! Lexical scanning of raw SQL text shared by the pre-parse passes.
+//!
+//! Several passes inspect SQL before (or instead of) handing it to the
+//! parser: splitting a script into statements, finding keywords, matching
+//! parentheses. Each must ignore text that is not code. [`sql_outside_mask`]
+//! is the single definition of what that means, parameterised by the lexical
+//! rules of the SQL dialect ([`LexOptions`]).
+
+use crate::dialect::SqlDialect;
+
+/// Which string literals treat a backslash as an escape character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackslashEscapes {
+    /// No literal does (standard SQL, SQLite, SQL Server, Oracle, Snowflake).
+    Never,
+    /// Only `E'...'` literals do (PostgreSQL).
+    EscapeStringsOnly,
+    /// Every `'...'` and `"..."` literal does (MySQL, MariaDB).
+    AllStrings,
+}
+
+/// The dialect-dependent lexical rules [`sql_outside_mask`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LexOptions {
+    /// Whether `/* ... */` comments nest.
+    pub nested_comments: bool,
+    /// Whether `$$ ... $$` and `$tag$ ... $tag$` quote a string.
+    pub dollar_quotes: bool,
+    /// Which literals honour backslash escapes.
+    pub backslash_escapes: BackslashEscapes,
+}
+
+impl LexOptions {
+    /// PostgreSQL's rules, also the ones used for PostgreSQL-only rewrites.
+    pub(crate) const POSTGRESQL: Self = Self {
+        nested_comments: true,
+        dollar_quotes: true,
+        backslash_escapes: BackslashEscapes::EscapeStringsOnly,
+    };
+
+    /// The rules of `dialect`.
+    pub(crate) fn for_dialect(dialect: &SqlDialect) -> Self {
+        match dialect {
+            SqlDialect::PostgreSQL => Self::POSTGRESQL,
+            SqlDialect::MySQL => Self {
+                nested_comments: false,
+                dollar_quotes: false,
+                backslash_escapes: BackslashEscapes::AllStrings,
+            },
+            SqlDialect::MsSql => Self {
+                nested_comments: true,
+                dollar_quotes: false,
+                backslash_escapes: BackslashEscapes::Never,
+            },
+            SqlDialect::Snowflake => Self {
+                nested_comments: false,
+                dollar_quotes: true,
+                backslash_escapes: BackslashEscapes::Never,
+            },
+            SqlDialect::SQLite | SqlDialect::Oracle => Self {
+                nested_comments: false,
+                dollar_quotes: false,
+                backslash_escapes: BackslashEscapes::Never,
+            },
+        }
+    }
+}
+
+/// Whether `byte` can be part of an unquoted identifier or keyword.
+pub(crate) fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// For every byte of `sql`, whether it is code (`true`) or inside a string
+/// literal, quoted identifier, comment or dollar-quoted body (`false`).
+/// Delimiters belong to the region they open and close.
+///
+/// Recognised regions (`options` selects the dialect-dependent ones):
+/// - `'...'` with `''` as the escape; with `\` escapes too when
+///   [`LexOptions::backslash_escapes`] says so (for PostgreSQL only after an
+///   `E` / `e` that is not the tail of a longer word, `E'...'`);
+/// - `"..."` with `""` as the escape (and `\` escapes for MySQL);
+/// - `-- ...` to the end of the line;
+/// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
+/// - `$$ ... $$` and `$tag$ ... $tag$` when [`LexOptions::dollar_quotes`].
+///
+/// An unterminated region extends to the end of the input.
+pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
+    let bytes = sql.as_bytes();
+    let mut outside = vec![true; bytes.len()];
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let Some(end) = region_end(sql, index, options) else {
+            index += 1;
+            continue;
+        };
+        outside[index..end].fill(false);
+        index = end;
+    }
+    outside
+}
+
+/// What a [`Token`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenKind {
+    /// An unquoted identifier or keyword (or a number).
+    Word,
+    /// A string literal, quoted identifier or dollar-quoted body.
+    Quoted,
+    /// Any other single ASCII byte.
+    Symbol,
+}
+
+/// A lexical token of `sql`: its kind and byte range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Token {
+    pub kind: TokenKind,
+    pub span: std::ops::Range<usize>,
+}
+
+impl Token {
+    /// Whether this is the unquoted word `keyword`, ignoring ASCII case.
+    pub(crate) fn is_keyword(&self, sql: &str, keyword: &str) -> bool {
+        self.kind == TokenKind::Word && sql[self.span.clone()].eq_ignore_ascii_case(keyword)
+    }
+
+    /// Whether this can name an object: an unquoted word or a quoted identifier.
+    pub(crate) fn is_name(&self) -> bool {
+        self.kind != TokenKind::Symbol
+    }
+}
+
+/// The tokens of `sql` in order, without whitespace and comments.
+pub(crate) fn code_tokens(sql: &str, options: LexOptions) -> Vec<Token> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let (kind, end) = if let Some(end) = region_end(sql, index, options) {
+            if matches!(byte, b'-' | b'/') {
+                index = end;
+                continue;
+            }
+            (TokenKind::Quoted, end)
+        } else if continues_word(byte) {
+            let length = bytes[index..].iter().take_while(|byte| continues_word(**byte)).count();
+            (TokenKind::Word, index + length)
+        } else if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        } else {
+            (TokenKind::Symbol, index + 1)
+        };
+        tokens.push(Token { kind, span: index..end });
+        index = end;
+    }
+    tokens
+}
+
+/// Byte length of the opening `$tag$` (or `$$`) delimiter at the start of
+/// `value`, or `None` when `value` does not start with one.
+///
+/// A tag is empty or an identifier that does not start with a digit, so a
+/// positional placeholder (`$1`, `$1$2`) is never a delimiter.
+fn dollar_quote_delimiter(value: &str) -> Option<usize> {
+    let bytes = value.as_bytes();
+    if bytes.first() != Some(&b'$') {
+        return None;
+    }
+    let closing = value[1..].find('$')? + 1;
+    let tag = &bytes[1..closing];
+    let valid = tag.iter().all(|byte| is_identifier_byte(*byte)) && !tag.first().is_some_and(u8::is_ascii_digit);
+    valid.then_some(closing + 1)
+}
+
+/// Byte offset just past the region that opens at `start`, or `None` when
+/// `start` does not open one.
+fn region_end(sql: &str, start: usize, options: LexOptions) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    match bytes[start] {
+        b'\'' => {
+            let backslash = match options.backslash_escapes {
+                BackslashEscapes::Never => false,
+                BackslashEscapes::EscapeStringsOnly => is_escape_string(bytes, start),
+                BackslashEscapes::AllStrings => true,
+            };
+            Some(quoted_end(bytes, start, backslash))
+        }
+        b'"' => Some(quoted_end(
+            bytes,
+            start,
+            options.backslash_escapes == BackslashEscapes::AllStrings,
+        )),
+        b'-' if bytes.get(start + 1) == Some(&b'-') => Some(line_comment_end(bytes, start)),
+        b'/' if bytes.get(start + 1) == Some(&b'*') => Some(block_comment_end(bytes, start, options.nested_comments)),
+        b'$' if options.dollar_quotes => dollar_quote_end(sql, start),
+        _ => None,
+    }
+}
+
+/// Whether the quote at `quote` opens an `E'...'` string.
+fn is_escape_string(bytes: &[u8], quote: usize) -> bool {
+    let Some(prefix) = quote.checked_sub(1) else {
+        return false;
+    };
+    matches!(bytes[prefix], b'E' | b'e')
+        && prefix
+            .checked_sub(1)
+            .is_none_or(|before| !continues_word(bytes[before]))
+}
+
+/// Whether `byte` extends a word to its right, so that a `$` or `E` after it
+/// is part of that word rather than the start of a token.
+fn continues_word(byte: u8) -> bool {
+    is_identifier_byte(byte) || !byte.is_ascii()
+}
+
+/// End of the quoted region opening at `start`; `backslash_escapes` makes
+/// `\x` skip the next byte.
+fn quoted_end(bytes: &[u8], start: usize, backslash_escapes: bool) -> usize {
+    let quote = bytes[start];
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if backslash_escapes && bytes[index] == b'\\' {
+            index += 2;
+        } else if bytes[index] != quote {
+            index += 1;
+        } else if bytes.get(index + 1) == Some(&quote) {
+            index += 2;
+        } else {
+            return index + 1;
+        }
+    }
+    bytes.len()
+}
+
+fn line_comment_end(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(bytes.len(), |offset| start + offset)
+}
+
+fn block_comment_end(bytes: &[u8], start: usize, nested: bool) -> usize {
+    let mut depth = 1usize;
+    let mut index = start + 2;
+    while index + 1 < bytes.len() {
+        match (bytes[index], bytes[index + 1]) {
+            (b'/', b'*') if nested => {
+                depth += 1;
+                index += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return index;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn dollar_quote_end(sql: &str, start: usize) -> Option<usize> {
+    if start > 0 && continues_word(sql.as_bytes()[start - 1]) {
+        return None;
+    }
+    let tag_len = dollar_quote_delimiter(&sql[start..])?;
+    let tag = &sql[start..start + tag_len];
+    let body = start + tag_len;
+    Some(sql[body..].find(tag).map_or(sql.len(), |close| body + close + tag_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sql` with every masked byte replaced by `_`, for ASCII input.
+    fn visible_with(sql: &str, options: LexOptions) -> String {
+        sql.bytes()
+            .zip(sql_outside_mask(sql, options))
+            .map(|(byte, outside)| if outside { byte as char } else { '_' })
+            .collect()
+    }
+
+    fn visible(sql: &str) -> String {
+        visible_with(sql, LexOptions::POSTGRESQL)
+    }
+
+    fn masked(length: usize) -> String {
+        "_".repeat(length)
+    }
+
+    #[test]
+    fn should_mask_regions_with_their_delimiters() {
+        let cases = [
+            ("a 'b' c", format!("a {} c", masked(3))),
+            ("a 'it''s' c", format!("a {} c", masked(7))),
+            ("a \"b\" c", format!("a {} c", masked(3))),
+            ("a \"x\"\"y\" c", format!("a {} c", masked(6))),
+            ("a -- b\nc", format!("a {}\nc", masked(4))),
+            ("a /* b */ c", format!("a {} c", masked(7))),
+            ("a /* b /* c */ d */ e", format!("a {} e", masked(17))),
+            ("a $$ b; $$ c", format!("a {} c", masked(8))),
+            ("a $t$ b; $t$ c", format!("a {} c", masked(10))),
+            ("a $t$ $u$ x; $u$ $t$ c", format!("a {} c", masked(18))),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(visible(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_honour_backslash_escapes_only_in_escape_strings() {
+        let cases = [
+            ("E'a\\'b' c", format!("E{} c", masked(6))),
+            ("e'a\\'b' c", format!("e{} c", masked(6))),
+            ("'a\\' c", format!("{} c", masked(4))),
+            ("xE'a\\' c", format!("xE{} c", masked(4))),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(visible(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_not_open_a_dollar_quote_after_an_identifier_byte() {
+        for sql in ["SELECT v$a$ FROM t", "SELECT v1$a$ FROM t", "SELECT v_$a$ FROM t"] {
+            assert_eq!(visible(sql), sql);
+        }
+        assert!(
+            sql_outside_mask("\u{e9}$a$ x", LexOptions::POSTGRESQL)
+                .iter()
+                .all(|outside| *outside)
+        );
+    }
+
+    #[test]
+    fn should_not_treat_positional_placeholders_as_quotes() {
+        let sql = "SELECT $1, $2 FROM t WHERE a = $1$2";
+        assert_eq!(visible(sql), sql);
+    }
+
+    #[test]
+    fn should_parse_dollar_quote_delimiters() {
+        let cases = [
+            ("$1$ x", None),
+            ("$1abc$ x", None),
+            ("$a b$ x", None),
+            ("$a", None),
+            ("a$$", None),
+            ("$a1$ x", Some(4)),
+            ("$$ x", Some(2)),
+            ("$_$ x", Some(3)),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(dollar_quote_delimiter(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn should_mask_to_the_end_when_a_region_is_unterminated() {
+        let cases = [
+            ("a $t$ b; c", 2),
+            ("a $$ b; c", 2),
+            ("a 'b; c", 2),
+            ("a \"b; c", 2),
+            ("a /* b; c", 2),
+            ("a /* b /* c */ d", 2),
+            ("a -- b; c", 2),
+        ];
+        for (sql, first_masked) in cases {
+            assert_eq!(visible(sql), format!("a {}", masked(sql.len() - first_masked)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_close_a_dollar_quote_only_on_its_own_tag() {
+        assert_eq!(visible("$a$ x $b$ y $a$ z"), format!("{} z", masked(15)));
+    }
+
+    #[test]
+    fn should_return_a_mask_the_length_of_the_input() {
+        let sql = "SELECT '\u{e9}' -- \u{fc}\n, $$\u{f1}$$";
+        assert_eq!(sql_outside_mask(sql, LexOptions::POSTGRESQL).len(), sql.len());
+    }
+
+    #[test]
+    fn should_apply_the_lexical_rules_of_each_dialect() {
+        let cases = [
+            (SqlDialect::MySQL, "a 'it\\'s;' c", format!("a {} c", masked(8))),
+            (SqlDialect::MySQL, "a \"it\\\";\" c", format!("a {} c", masked(7))),
+            (
+                SqlDialect::MySQL,
+                "a /* b /* c */ ; */ d",
+                format!("a {} ; */ d", masked(12)),
+            ),
+            (SqlDialect::MySQL, "a $$ ; $$ c", "a $$ ; $$ c".to_string()),
+            (
+                SqlDialect::SQLite,
+                "a 'x\\' ; 'y' c",
+                format!("a {} ; {} c", masked(4), masked(3)),
+            ),
+            (
+                SqlDialect::SQLite,
+                "a /* b /* c */ ; */ d",
+                format!("a {} ; */ d", masked(12)),
+            ),
+            (SqlDialect::SQLite, "a $t$ ; $t$ c", "a $t$ ; $t$ c".to_string()),
+            (
+                SqlDialect::MsSql,
+                "a /* b /* c */ ; */ d",
+                format!("a {} d", masked(17)),
+            ),
+            (SqlDialect::MsSql, "a $$ ; $$ c", "a $$ ; $$ c".to_string()),
+            (SqlDialect::Snowflake, "a $$ ; $$ c", format!("a {} c", masked(7))),
+            (
+                SqlDialect::Snowflake,
+                "a 'x\\' ; 'y' c",
+                format!("a {} ; {} c", masked(4), masked(3)),
+            ),
+            (
+                SqlDialect::Oracle,
+                "a /* b /* c */ ; */ d",
+                format!("a {} ; */ d", masked(12)),
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "a 'x\\' ; 'y' c",
+                format!("a {} ; {} c", masked(4), masked(3)),
+            ),
+        ];
+        for (dialect, sql, expected) in cases {
+            assert_eq!(
+                visible_with(sql, LexOptions::for_dialect(&dialect)),
+                expected,
+                "{dialect:?} {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_tokenize_code_without_whitespace_and_comments() {
+        let sql = "a /* c */ \"q;\" -- n\n; x$1 '\u{e9}'";
+        let rendered: Vec<(TokenKind, &str)> = code_tokens(sql, LexOptions::POSTGRESQL)
+            .into_iter()
+            .map(|token| (token.kind, &sql[token.span]))
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                (TokenKind::Word, "a"),
+                (TokenKind::Quoted, "\"q;\""),
+                (TokenKind::Symbol, ";"),
+                (TokenKind::Word, "x"),
+                (TokenKind::Symbol, "$"),
+                (TokenKind::Word, "1"),
+                (TokenKind::Quoted, "'\u{e9}'"),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_match_keywords_case_insensitively_only_for_words() {
+        let sql = "Drop 'drop' $";
+        let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
+        assert!(tokens[0].is_keyword(sql, "DROP"));
+        assert!(!tokens[1].is_keyword(sql, "DROP"));
+        assert!(tokens[0].is_name() && tokens[1].is_name() && !tokens[2].is_name());
+    }
+}

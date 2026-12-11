@@ -8,7 +8,8 @@ use super::expressions::{
     array_element_type, catalog_call_arguments_from_args, catalog_function_return_neutral, match_catalog_function,
 };
 use super::helpers::{
-    UNRESOLVED_EXPR_MARKER, function_arg_exprs, object_name_to_string, unresolved_type_error, widen_neutral_type,
+    UNRESOLVED_EXPR_MARKER, function_arg_exprs, object_name_to_string, table_factor_name, unresolved_type_error,
+    widen_neutral_type,
 };
 use super::type_conversion::sql_type_to_neutral;
 use super::types::*;
@@ -447,6 +448,27 @@ impl<'a> Analyzer<'a> {
         }
 
         Ok(())
+    }
+
+    /// Scope of an `UPDATE` / `DELETE` target relation, under its alias
+    /// (`UPDATE users u ...`) when it has one.
+    pub(super) fn build_scope_for_target(&self, target: &TableFactor) -> Result<Scope, ScytheError> {
+        let alias = match target {
+            TableFactor::Table { alias, .. } => alias.as_ref().map(|alias| &alias.name),
+            _ => None,
+        };
+        self.scope_with_alias(&table_factor_name(target), alias)
+    }
+
+    /// Scope of the relation `table_name`. With an alias the relation's
+    /// columns are qualified by it (`UPDATE users u`, `INSERT INTO users AS u`),
+    /// lowercased like every other table alias in a scope.
+    pub(super) fn scope_with_alias(&self, table_name: &str, alias: Option<&ast::Ident>) -> Result<Scope, ScytheError> {
+        let mut scope = self.build_scope_for_table(table_name)?;
+        if let (Some(alias), Some(source)) = (alias, scope.sources.first_mut()) {
+            source.alias = alias.value.to_lowercase();
+        }
+        Ok(scope)
     }
 
     pub(super) fn build_scope_for_table(&self, table_name: &str) -> Result<Scope, ScytheError> {

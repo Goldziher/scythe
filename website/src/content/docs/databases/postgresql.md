@@ -110,6 +110,39 @@ other backend the column keeps the plain `json` mapping.
 See [Type Inference](/scythe/guide/type-inference/#nested-aggregates) for naming, nullability and JSON
 key handling.
 
+## Schema files
+
+Scythe replays the files listed under `schema` in order to build its catalog, so a migration set and a
+`pg_dump --schema-only` snapshot both work as input.
+
+- `CREATE`, `ALTER TABLE` (including `RENAME COLUMN` and `RENAME TO`) and `DROP TABLE`, `DROP VIEW`,
+  `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` are applied. A dropped object
+  is no longer visible to queries.
+- Dropping a table or view that is not in the catalog is an `UNKNOWN_TABLE` error unless `IF EXISTS` is
+  given, and so is dropping a view with `DROP TABLE` (or a table with `DROP VIEW`): a drop of the wrong
+  relation kind reports the same `UNKNOWN_TABLE` code, as there is no separate code for it. A table created with
+  `CREATE TABLE ... AS`, `SELECT ... INTO`, `(LIKE ...)` or `PARTITION OF` is in the catalog. Missing
+  types, domains and functions are ignored, because the catalog does not model every kind of them
+  (range and base types, procedures).
+- Views carry no link to their source tables, so `CASCADE` removes only the objects named: a view over a
+  dropped table stays in the catalog, and dropping a table never fails because a view depends on it.
+- `ALTER TABLE` resolves an unqualified table name through the configured `search_path`, like `DROP`.
+- A single-file migration with both directions contributes only its "up" part: everything from a dbmate
+  `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored, so the `DROP`
+  statements of the down section do not empty the catalog. Files with separate up and down files must
+  list only the up files under `schema`.
+- Identity columns, inline or added with `ALTER TABLE ... ALTER COLUMN ... ADD GENERATED ... AS IDENTITY
+  (SEQUENCE NAME ...)`, are `NOT NULL` and have a default. The sequence options are ignored.
+  `ALTER COLUMN ... DROP IDENTITY` removes the default and keeps the column `NOT NULL`.
+- `ALTER SEQUENCE` (for example `OWNED BY`) is accepted and has no effect on the catalog. This applies to
+  the PostgreSQL dialect only.
+
+## Queries on aliased targets
+
+`UPDATE users u`, `DELETE FROM users u` and `INSERT INTO users AS u` qualify the target's columns with the
+alias in `SET`, `WHERE`, `ON CONFLICT ... DO UPDATE` and `RETURNING`, as do the relations of an
+`UPDATE ... FROM` or `DELETE ... USING` clause.
+
 ## Placeholder syntax
 
 PostgreSQL uses positional `$N` placeholders:
