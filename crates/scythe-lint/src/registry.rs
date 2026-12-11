@@ -209,13 +209,15 @@ pub fn provenance_registry() -> RuleRegistry {
     reg
 }
 
-/// The two `SC-PARSE*` rules, in their own registry.
+/// The `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` rules, in their own registry.
 ///
 /// Deliberately **not** part of [`default_registry`], for the same
 /// structural reason as [`provenance_registry`]: a query that fails to parse
 /// or fails semantic analysis never becomes the `LintContext` any
-/// `check_query` rule needs, so neither rule can run through the paths
-/// `scythe lint` / `scythe audit --list-rules` advertise.
+/// `check_query` rule needs, so none of these rules can run through
+/// `check_query` the way the rules `scythe lint` advertises do.
+/// `scythe audit` emits all three, so its `--list-rules` and `--explain`
+/// read this registry alongside [`default_registry`].
 ///
 /// Unlike [`provenance_registry`] and [`drift_registry`], this registry is
 /// consulted from three different commands -- `scythe check`, `scythe lint`,
@@ -229,6 +231,7 @@ pub fn parse_registry() -> RuleRegistry {
 
     reg.register(Box::new(rules::parse::UnparseableQuery));
     reg.register(Box::new(rules::parse::UnanalyzableQuery));
+    reg.register(Box::new(rules::parse::UnanalysedStatement));
 
     reg
 }
@@ -577,7 +580,7 @@ mod tests {
         let ids: Vec<&str> = reg.rules.iter().map(|r| r.id()).collect();
         assert_eq!(
             ids,
-            vec!["SC-PARSE01", "SC-PARSE02"],
+            vec!["SC-PARSE01", "SC-PARSE02", "SC-PARSE04"],
             "SC-PARSE03 must not be here — it runs through default_registry's check_query dispatch instead"
         );
     }
@@ -594,10 +597,15 @@ mod tests {
         let mut config = LintConfig::default();
         config.rules.insert("SC-PARSE01".to_string(), Severity::Warn);
         config.rules.insert("SC-PARSE02".to_string(), Severity::Off);
+        config.rules.insert("SC-PARSE04".to_string(), Severity::Error);
         reg.apply_config(&config);
 
         assert_eq!(reg.effective_severity(&rules::parse::UnparseableQuery), Severity::Warn);
         assert_eq!(reg.effective_severity(&rules::parse::UnanalyzableQuery), Severity::Off);
+        assert_eq!(
+            reg.effective_severity(&rules::parse::UnanalysedStatement),
+            Severity::Error
+        );
     }
 
     /// A single `[lint.categories] parse = "off"` switch must turn off both

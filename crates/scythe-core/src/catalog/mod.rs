@@ -13,7 +13,10 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::sql_scan::{LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask};
+use crate::maintenance::classify_maintenance_statement;
+use crate::sql_scan::{
+    LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask, terminator_offsets,
+};
 
 use type_normalizer::{
     ident_to_lower, normalize_data_type, object_name_part_key, object_name_to_key, object_name_to_raw_name,
@@ -423,6 +426,12 @@ impl Catalog {
                 // Trigger definitions do not add catalog state and may contain
                 // dialect-specific bodies or argument literals that sqlparser
                 // cannot parse. They are dropped before parser handoff.
+            } else if *dialect == SqlDialect::PostgreSQL && classify_maintenance_statement(no_comments).is_some() {
+                // ~keep REINDEX, CLUSTER, DO, CREATE PUBLICATION and VACUUM with an option list change
+                // no catalog state and sqlparser rejects them, so migrations that
+                // contain them are skipped here rather than failing the schema load.
+                // Anything a skipped statement does (DDL inside a `DO` body, for
+                // example) is therefore not in the catalog.
             } else {
                 let rewritten = if *dialect == SqlDialect::PostgreSQL {
                     let statement = Self::rewrite_returns_table(raw_stmt);
@@ -729,14 +738,11 @@ impl Catalog {
     /// a string, quoted identifier, comment or (where `options` allow them)
     /// dollar-quoted body does not split.
     fn split_top_level_statements(sql: &str, options: LexOptions) -> Vec<&str> {
-        let outside = sql_outside_mask(sql, options);
         let mut statements = Vec::new();
         let mut start = 0;
-        for (index, byte) in sql.bytes().enumerate() {
-            if byte == b';' && outside[index] {
-                statements.push(&sql[start..=index]);
-                start = index + 1;
-            }
+        for offset in terminator_offsets(sql, options) {
+            statements.push(&sql[start..=offset]);
+            start = offset + 1;
         }
         if !sql[start..].trim().is_empty() {
             statements.push(&sql[start..]);
@@ -3702,6 +3708,26 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
     }
 
     #[test]
+    fn test_postgres_maintenance_statements_do_not_fail_schema_load() {
+        let statements = [
+            "REINDEX INDEX CONCURRENTLY users_pkey;",
+            "CLUSTER users USING users_pkey;",
+            "DO $$ BEGIN PERFORM 1; END $$;",
+            "CREATE PUBLICATION users_pub FOR ALL TABLES;",
+            "VACUUM (ANALYZE) users;",
+        ];
+        for statement in statements {
+            let schema = format!(
+                "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL);\n{statement}\nCREATE TABLE posts (id INT PRIMARY KEY);\n"
+            );
+            let catalog = Catalog::from_ddl(&[&schema]).unwrap_or_else(|e| panic!("{statement}: {e}"));
+            assert!(catalog.get_table("users").is_some(), "{statement}");
+            assert!(catalog.get_table("posts").is_some(), "{statement}");
+            assert_eq!(catalog.tables().count(), 2, "{statement}");
+        }
+    }
+
+    #[test]
     fn should_split_statements_by_the_lexical_rules_of_the_dialect() {
         let cases: [(SqlDialect, &str, &[&str]); 6] = [
             (
@@ -4779,5 +4805,11 @@ ALTER TABLE ONLY public.orders
         let lazy: Vec<Token> = code_token_iter(sql, LexOptions::POSTGRESQL).take(2).collect();
         assert_eq!(lazy, code_tokens(sql, LexOptions::POSTGRESQL)[..2]);
         assert_eq!(&sql[lazy[1].span.clone()], "SEQUENCE");
+    }
+
+    #[test]
+    fn test_maintenance_keywords_are_not_skipped_for_other_dialects() {
+        let result = Catalog::from_ddl_with_dialect(&["REINDEX INDEX i;"], &SqlDialect::MySQL);
+        assert!(result.is_err(), "only PostgreSQL schemas skip maintenance statements");
     }
 }

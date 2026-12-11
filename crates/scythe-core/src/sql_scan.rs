@@ -103,6 +103,51 @@ pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
     outside
 }
 
+/// Whether `byte` can be part of an unquoted PostgreSQL identifier or keyword:
+/// [`is_identifier_byte`] plus `$`, which is allowed after the first character.
+pub(crate) fn is_word_byte(byte: u8) -> bool {
+    is_identifier_byte(byte) || byte == b'$'
+}
+
+/// ASCII-uppercase copy of `sql` with the same byte length, where every byte
+/// inside a string, quoted identifier, comment or dollar-quoted body is
+/// replaced by a space, and so is every non-ASCII byte. Positions in the
+/// result line up with `sql`, so a keyword search on it yields offsets valid
+/// in `sql`.
+pub(crate) fn code_mask(sql: &str, options: LexOptions) -> String {
+    let masked = sql
+        .bytes()
+        .zip(sql_outside_mask(sql, options))
+        .map(|(byte, is_code)| {
+            if is_code && byte.is_ascii() {
+                byte.to_ascii_uppercase()
+            } else {
+                b' '
+            }
+        })
+        .collect();
+    String::from_utf8(masked).expect("mask is ASCII by construction")
+}
+
+/// Byte offsets of every `;` in `sql` that terminates a statement: a `;` that
+/// is code, not part of a string, quoted identifier, comment or (where
+/// `options` allow them) dollar-quoted body.
+pub(crate) fn terminator_offsets(sql: &str, options: LexOptions) -> Vec<usize> {
+    sql_outside_mask(sql, options)
+        .into_iter()
+        .zip(sql.bytes())
+        .enumerate()
+        .filter(|(_, (is_code, byte))| *is_code && *byte == b';')
+        .map(|(offset, _)| offset)
+        .collect()
+}
+
+/// Byte offsets of every statement-terminating `;` in `sql`, under the lexical
+/// rules of `dialect` (see [`terminator_offsets`]).
+pub fn statement_terminator_offsets(sql: &str, dialect: &SqlDialect) -> Vec<usize> {
+    terminator_offsets(sql, LexOptions::for_dialect(dialect))
+}
+
 /// What a [`Token`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokenKind {
@@ -491,6 +536,70 @@ mod tests {
         for (dialect, sql, expected) in cases {
             assert_eq!(
                 visible_with(sql, LexOptions::for_dialect(&dialect)),
+                expected,
+                "{dialect:?} {sql}"
+            );
+        }
+    }
+
+    fn code_words(sql: &str) -> Vec<String> {
+        let mask = code_mask(sql, LexOptions::POSTGRESQL);
+        assert_eq!(mask.len(), sql.len(), "{sql}");
+        mask.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn should_blank_everything_that_is_not_code_in_the_code_mask() {
+        let cases: [(&str, &[&str]); 11] = [
+            ("select 1 from t", &["SELECT", "1", "FROM", "T"]),
+            (r#"SELECT "for key share" FROM t"#, &["SELECT", "FROM", "T"]),
+            ("$$ FOR NO KEY UPDATE $$", &[]),
+            ("$a$ FOR KEY SHARE $a$", &[]),
+            ("/* FOR KEY SHARE */ x", &["X"]),
+            ("/* a /* FOR UPDATE */ FOR SHARE */ x", &["X"]),
+            ("-- FOR KEY SHARE\nx", &["X"]),
+            ("'it''s FOR KEY SHARE' x", &["X"]),
+            (r"E'it\'s FOR KEY SHARE' x", &["E", "X"]),
+            ("\u{e9} x", &["X"]),
+            ("'unterminated FOR KEY SHARE", &[]),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(code_words(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_keep_placeholders_and_dollar_identifiers_in_the_code_mask() {
+        let cases: [(&str, &[&str]); 2] = [
+            ("a = $1 and b = $2", &["A", "=", "$1", "AND", "B", "=", "$2"]),
+            ("a$b$ x", &["A$B$", "X"]),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(code_words(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_count_dollar_as_a_word_byte_but_not_a_space() {
+        assert!(is_word_byte(b'$') && is_word_byte(b'a') && is_word_byte(b'_'));
+        assert!(!is_identifier_byte(b'$') && !is_word_byte(b' '));
+    }
+
+    #[test]
+    fn should_find_statement_terminators_by_dialect() {
+        let cases = [
+            (
+                SqlDialect::PostgreSQL,
+                "SELECT ';'; -- ;\nDO $$ BEGIN PERFORM 1; END $$; /* ; */ SELECT \"a;b\"",
+                vec![10, 46],
+            ),
+            (SqlDialect::MySQL, "SELECT 'it\\'s;'; SELECT 1;", vec![15, 25]),
+            (SqlDialect::SQLite, "SELECT $$; SELECT 2;", vec![9, 19]),
+            (SqlDialect::PostgreSQL, "SELECT $$; SELECT 2; $$;", vec![23]),
+        ];
+        for (dialect, sql, expected) in cases {
+            assert_eq!(
+                statement_terminator_offsets(sql, &dialect),
                 expected,
                 "{dialect:?} {sql}"
             );

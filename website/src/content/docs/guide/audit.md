@@ -28,6 +28,18 @@ Exit codes:
 | 1 | Configuration error (bad `scythe.toml`, missing files, malformed rule file) |
 | 2 | One or more error-severity findings — distinct from `scythe lint` so CI can tell them apart |
 
+## Unparsed maintenance statements
+
+PostgreSQL maintenance statements the SQL parser has no grammar for (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option list the parser cannot read) are not parse failures: `scythe audit` does not report `SC-PARSE01` for them and keeps auditing the rest of the file. Rules see them through `LintRule::check_unparsed`, which receives the statement's kind and source text. Any other statement the parser rejects still produces `SC-PARSE01`.
+
+None of the built-in rules implements `check_unparsed`, so these statements are not analysed. Each one is reported as an `SC-PARSE04` warning (`REINDEX statement at line 4 was not analysed: ...`) so the missing coverage is visible. The warning does not fail the audit, and includes the SQL parser's own error message. A plain `VACUUM t` is parsed normally and gets no warning.
+
+A statement is recognised by its leading keywords alone, so a syntax error in the rest of it (`DO garbage`) is not reported as `SC-PARSE01`; the `SC-PARSE04` message carries the parser's error to show why the statement was not analysed. `SC-PARSE04` is configurable like `SC-PARSE01` (`[lint.rules] "SC-PARSE04" = "off"` or `"error"`) and can be suppressed with `-- scythe-audit: ignore[SC-PARSE04]` before the statement. It is listed by `scythe audit --list-rules`.
+
+`FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking clauses are accepted by `scythe audit` for PostgreSQL, as they are by `scythe generate`.
+
+Inline `-- scythe-audit: ignore[...]` suppressions count statements by their terminating `;`; a `;` inside a string, comment or `$$ ... $$` body, such as a `DO` block, does not start a new statement.
+
 ## Cluster-scope gate
 
 `scythe audit --cluster-scope <file>...` is a fail-closed gate for planned PostgreSQL schema
