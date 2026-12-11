@@ -4,19 +4,25 @@
 //! direction describes the schema. Replaying a down section against the catalog
 //! undoes the change it just applied.
 //!
-//! Two single-file layouts are understood, each with its own section markers:
+//! Three single-file layouts are understood, each with its own section markers:
 //!
-//! | Tool   | Up marker          | Down marker          | Statement markers                   |
-//! |--------|--------------------|----------------------|-------------------------------------|
-//! | dbmate | `-- migrate:up`    | `-- migrate:down`    | none                                |
-//! | goose  | `-- +goose Up`     | `-- +goose Down`     | `-- +goose StatementBegin` / `End`  |
+//! | Tool            | Up marker           | Down marker           | Statement markers                   |
+//! |-----------------|---------------------|-----------------------|-------------------------------------|
+//! | dbmate          | `-- migrate:up`     | `-- migrate:down`     | none                                |
+//! | goose           | `-- +goose Up`      | `-- +goose Down`      | `-- +goose StatementBegin` / `End`  |
+//! | node-pg-migrate | `-- Up Migration`   | `-- Down Migration`   | none                                |
+//!
+//! node-pg-migrate finds its markers with the case-insensitive pattern
+//! `--[\s-]*(up|down)\s+migration`, so `--Up Migration` and `-- - down migration`
+//! count too. A node-pg-migrate file without any marker is an up migration as a
+//! whole.
 //!
 //! [`up_section`] reads one format strictly and rejects a malformed file. It
 //! returns the whole file with everything outside the up section blanked, so
 //! byte offsets and line numbers still point into the original file.
 //! [`strip_down_section`] is the lenient reader the catalog applies to schema
 //! files read as written: it drops everything from the first down marker of
-//! either format and leaves a file without markers untouched.
+//! any format and leaves a file without markers untouched.
 //!
 //! A marker is a `--` comment that is the only thing on its line and starts
 //! outside any string, block comment or dollar-quoted body, so a function body
@@ -28,7 +34,7 @@ use std::ops::Range;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::sql_scan::{LexOptions, sql_outside_mask, sql_regions};
+use crate::sql_scan::{LexOptions, outside_mask, sql_regions};
 
 const BYTE_ORDER_MARK: char = '\u{FEFF}';
 
@@ -40,6 +46,8 @@ pub enum SectionFormat {
     /// goose: `-- +goose Up` and `-- +goose Down` sections, with optional
     /// `-- +goose StatementBegin` / `-- +goose StatementEnd` pairs.
     Goose,
+    /// node-pg-migrate: `-- Up Migration` and `-- Down Migration` sections.
+    NodePgMigrate,
 }
 
 impl SectionFormat {
@@ -47,6 +55,7 @@ impl SectionFormat {
         match self {
             Self::Dbmate => "-- migrate:up",
             Self::Goose => "-- +goose Up",
+            Self::NodePgMigrate => "-- Up Migration",
         }
     }
 }
@@ -70,15 +79,24 @@ struct Line {
 /// The format and meaning of a migration marker line, or `None` for any other
 /// line. A marker is a `--` comment that is the only thing on its line.
 fn parse_directive(line: &str) -> Option<(SectionFormat, Directive)> {
-    let mut words = line.trim().strip_prefix("--")?.split_whitespace();
-    let first = words.next()?;
-    if first.eq_ignore_ascii_case("migrate:up") {
-        return Some((SectionFormat::Dbmate, Directive::Up));
-    }
-    if first.eq_ignore_ascii_case("migrate:down") {
-        return Some((SectionFormat::Dbmate, Directive::Down));
-    }
-    if !first.eq_ignore_ascii_case("+goose") {
+    let comment = line.trim().strip_prefix("--")?;
+    parse_dbmate(comment)
+        .or_else(|| parse_goose(comment))
+        .or_else(|| parse_node_pg_migrate(comment))
+}
+
+fn parse_dbmate(comment: &str) -> Option<(SectionFormat, Directive)> {
+    let directive = match comment.split_whitespace().next()?.to_ascii_lowercase().as_str() {
+        "migrate:up" => Directive::Up,
+        "migrate:down" => Directive::Down,
+        _ => return None,
+    };
+    Some((SectionFormat::Dbmate, directive))
+}
+
+fn parse_goose(comment: &str) -> Option<(SectionFormat, Directive)> {
+    let mut words = comment.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("+goose") {
         return None;
     }
     let directive = match words.next()?.to_ascii_lowercase().as_str() {
@@ -91,9 +109,27 @@ fn parse_directive(line: &str) -> Option<(SectionFormat, Directive)> {
     Some((SectionFormat::Goose, directive))
 }
 
+/// node-pg-migrate's own pattern, `--[\s-]*(up|down)\s+migration` ignoring
+/// case, applied to what follows the leading `--`. The word after `migration`
+/// may continue (`-- Up Migrations`), as it does there.
+fn parse_node_pg_migrate(comment: &str) -> Option<(SectionFormat, Directive)> {
+    let mut words = comment
+        .trim_start_matches(|character: char| character == '-' || character.is_whitespace())
+        .split_whitespace();
+    let directive = match words.next()?.to_ascii_lowercase().as_str() {
+        "up" => Directive::Up,
+        "down" => Directive::Down,
+        _ => return None,
+    };
+    let keyword = words.next()?.get(.."migration".len())?;
+    keyword
+        .eq_ignore_ascii_case("migration")
+        .then_some((SectionFormat::NodePgMigrate, directive))
+}
+
 /// `sql` with a leading byte order mark replaced by as many spaces, so every
 /// offset into the result is an offset into `sql`.
-fn without_byte_order_mark(sql: &str) -> Cow<'_, str> {
+pub fn without_byte_order_mark(sql: &str) -> Cow<'_, str> {
     match sql.strip_prefix(BYTE_ORDER_MARK) {
         Some(rest) => Cow::Owned(format!("{}{rest}", " ".repeat(BYTE_ORDER_MARK.len_utf8()))),
         None => Cow::Borrowed(sql),
@@ -103,8 +139,7 @@ fn without_byte_order_mark(sql: &str) -> Cow<'_, str> {
 /// The lines of `text`, each with its marker when it is one. A line is a marker
 /// only when its first non-space byte opens a comment, not when it falls inside
 /// a string, a block comment or a dollar-quoted body.
-fn lines(text: &str, options: LexOptions) -> Vec<Line> {
-    let regions = sql_regions(text, options);
+fn lines(text: &str, regions: &[Range<usize>]) -> Vec<Line> {
     let mut start = 0;
     text.split_inclusive('\n')
         .enumerate()
@@ -144,7 +179,7 @@ fn first_down_marker(lines: &[Line]) -> Option<usize> {
 /// marker is returned whole.
 pub(crate) fn strip_down_section(sql: &str, options: LexOptions) -> Cow<'_, str> {
     let text = without_byte_order_mark(sql);
-    let end = first_down_marker(&lines(&text, options)).unwrap_or(text.len());
+    let end = first_down_marker(&lines(&text, &sql_regions(&text, options))).unwrap_or(text.len());
     match text {
         Cow::Borrowed(text) => Cow::Borrowed(&text[..end]),
         Cow::Owned(mut text) => {
@@ -169,7 +204,13 @@ pub(crate) fn strip_down_section(sql: &str, options: LexOptions) -> Cow<'_, str>
 pub fn up_section(sql: &str, format: SectionFormat, dialect: &SqlDialect) -> Result<String, ScytheError> {
     let options = LexOptions::for_dialect(dialect);
     let text = without_byte_order_mark(sql);
-    let up = up_range(&text, &lines(&text, options), &sql_outside_mask(&text, options), format)?;
+    let regions = sql_regions(&text, options);
+    let up = up_range(
+        &text,
+        &lines(&text, &regions),
+        &outside_mask(text.len(), &regions),
+        format,
+    )?;
     Ok(blank_outside(&text, &up))
 }
 
@@ -222,6 +263,9 @@ fn up_range(text: &str, lines: &[Line], outside: &[bool], format: SectionFormat)
         }
     }
 
+    if format == SectionFormat::NodePgMigrate && up_start.is_none() {
+        return Ok(0..text.len());
+    }
     let start = up_start.ok_or_else(|| {
         ScytheError::syntax(format!(
             "malformed {format:?} migration: no `{}` marker found",
@@ -543,5 +587,106 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn should_read_the_up_section_of_a_node_pg_migrate_migration() {
+        let cases = [
+            (
+                "-- Up Migration\nCREATE TABLE t (id int);\n-- Down Migration\nDROP TABLE t;\n",
+                format!(
+                    "{}CREATE TABLE t (id int);\n{}",
+                    blank("-- Up Migration\n"),
+                    blank("-- Down Migration\nDROP TABLE t;\n")
+                ),
+            ),
+            (
+                "--up migration\nSELECT 1;\n  ---- DOWN   MIGRATION\nSELECT 2;\n",
+                format!(
+                    "{}SELECT 1;\n{}",
+                    blank("--up migration\n"),
+                    blank("  ---- DOWN   MIGRATION\nSELECT 2;\n")
+                ),
+            ),
+            (
+                "-- Up Migration\nSELECT 1;\n",
+                format!("{}SELECT 1;\n", blank("-- Up Migration\n")),
+            ),
+            (
+                "-- Up Migration\n-- Down Migration\nDROP TABLE t;\n",
+                blank("-- Up Migration\n-- Down Migration\nDROP TABLE t;\n"),
+            ),
+            (
+                "CREATE TABLE t (id int);\nCREATE TABLE u (id int);\n",
+                "CREATE TABLE t (id int);\nCREATE TABLE u (id int);\n".to_string(),
+            ),
+            (
+                "-- Up Migration\nSELECT '\n-- Down Migration\n';\n",
+                format!("{}SELECT '\n-- Down Migration\n';\n", blank("-- Up Migration\n")),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(read_up(input, SectionFormat::NodePgMigrate), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn should_reject_a_malformed_node_pg_migrate_migration() {
+        let cases = [
+            (
+                "-- Down Migration\nDROP TABLE t;\n-- Up Migration\nSELECT 1;\n",
+                "line 1 has a down marker before the up marker",
+            ),
+            (
+                "-- Up Migration\nSELECT 1;\n-- Up Migration\nSELECT 2;\n",
+                "line 3 has a second up marker",
+            ),
+            (
+                "SELECT 1;\n-- Up Migration\nSELECT 2;\n",
+                "line 2 has SQL before the up marker",
+            ),
+        ];
+        for (input, expected) in cases {
+            let error = up_section(input, SectionFormat::NodePgMigrate, &SqlDialect::PostgreSQL).unwrap_err();
+            assert!(error.message.contains(expected), "{input:?}: {}", error.message);
+        }
+    }
+
+    #[test]
+    fn should_not_take_other_comments_for_node_pg_migrate_markers() {
+        let cases = [
+            "-- Up\n",
+            "-- Up Migrate\n",
+            "-- migration up\n",
+            "SELECT 1; -- Up Migration\n",
+            "-- note: Up Migration\n",
+        ];
+        for input in cases {
+            assert_eq!(
+                read_up(input, SectionFormat::NodePgMigrate),
+                input,
+                "{input:?} is not a marker, so the file has none and is read whole"
+            );
+        }
+    }
+
+    #[test]
+    fn should_stop_the_lenient_reader_at_a_node_pg_migrate_down_marker() {
+        let input = "-- Up Migration\nCREATE TABLE t (id int);\n-- Down Migration\nDROP TABLE t;\n";
+
+        assert_eq!(
+            strip_down_section(input, POSTGRES),
+            "-- Up Migration\nCREATE TABLE t (id int);\n"
+        );
+    }
+
+    #[test]
+    fn should_ignore_a_byte_order_mark_in_a_node_pg_migrate_file() {
+        let input = "\u{FEFF}-- Up Migration\nSELECT 1;\n";
+
+        assert_eq!(
+            read_up(input, SectionFormat::NodePgMigrate),
+            format!("{}SELECT 1;\n", blank("\u{FEFF}-- Up Migration\n"))
+        );
     }
 }

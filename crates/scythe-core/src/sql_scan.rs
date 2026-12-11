@@ -32,6 +32,8 @@ pub(crate) struct LexOptions {
     pub backslash_escapes: BackslashEscapes,
     /// Whether `# ...` is a comment to the end of the line.
     pub hash_comments: bool,
+    /// Whether `` `...` `` quotes an identifier (MySQL, SQLite).
+    pub backtick_identifiers: bool,
 }
 
 impl LexOptions {
@@ -41,6 +43,7 @@ impl LexOptions {
         dollar_quotes: true,
         backslash_escapes: BackslashEscapes::EscapeStringsOnly,
         hash_comments: false,
+        backtick_identifiers: false,
     };
 
     /// The rules of `dialect`.
@@ -52,24 +55,35 @@ impl LexOptions {
                 dollar_quotes: false,
                 backslash_escapes: BackslashEscapes::AllStrings,
                 hash_comments: true,
+                backtick_identifiers: true,
             },
             SqlDialect::MsSql => Self {
                 nested_comments: true,
                 dollar_quotes: false,
                 backslash_escapes: BackslashEscapes::Never,
                 hash_comments: false,
+                backtick_identifiers: false,
             },
             SqlDialect::Snowflake => Self {
                 nested_comments: false,
                 dollar_quotes: true,
                 backslash_escapes: BackslashEscapes::Never,
                 hash_comments: false,
+                backtick_identifiers: false,
             },
-            SqlDialect::SQLite | SqlDialect::Oracle => Self {
+            SqlDialect::SQLite => Self {
                 nested_comments: false,
                 dollar_quotes: false,
                 backslash_escapes: BackslashEscapes::Never,
                 hash_comments: false,
+                backtick_identifiers: true,
+            },
+            SqlDialect::Oracle => Self {
+                nested_comments: false,
+                dollar_quotes: false,
+                backslash_escapes: BackslashEscapes::Never,
+                hash_comments: false,
+                backtick_identifiers: false,
             },
         }
     }
@@ -89,6 +103,8 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 ///   [`LexOptions::backslash_escapes`] says so (for PostgreSQL only after an
 ///   `E` / `e` that is not the tail of a longer word, `E'...'`);
 /// - `"..."` with `""` as the escape (and `\` escapes for MySQL);
+/// - `` `...` `` with ` `` ` as the escape when
+///   [`LexOptions::backtick_identifiers`];
 /// - `-- ...` to the end of the line, and `# ...` when
 ///   [`LexOptions::hash_comments`];
 /// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
@@ -99,9 +115,15 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 ///
 /// An unterminated region extends to the end of the input.
 pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
-    let mut outside = vec![true; sql.len()];
-    for region in sql_regions(sql, options) {
-        outside[region].fill(false);
+    outside_mask(sql.len(), &sql_regions(sql, options))
+}
+
+/// The [`sql_outside_mask`] of a text of `length` bytes whose regions are
+/// `regions`, for a caller that needs the regions as well.
+pub(crate) fn outside_mask(length: usize, regions: &[Range<usize>]) -> Vec<bool> {
+    let mut outside = vec![true; length];
+    for region in regions {
+        outside[region.clone()].fill(false);
     }
     outside
 }
@@ -225,6 +247,7 @@ fn region_end(sql: &str, start: usize, options: LexOptions) -> Option<usize> {
             start,
             options.backslash_escapes == BackslashEscapes::AllStrings,
         )),
+        b'`' if options.backtick_identifiers => Some(quoted_end(bytes, start, false)),
         b'-' if bytes.get(start + 1) == Some(&b'-') => Some(line_comment_end(bytes, start)),
         b'#' if options.hash_comments => Some(line_comment_end(bytes, start)),
         b'/' if bytes.get(start + 1) == Some(&b'*') => Some(block_comment_end(bytes, start, options.nested_comments)),
@@ -475,6 +498,10 @@ mod tests {
                 format!("a {} ; */ d", masked(12)),
             ),
             (SqlDialect::MySQL, "a $$ ; $$ c", "a $$ ; $$ c".to_string()),
+            (SqlDialect::MySQL, "a `t#1;` c", format!("a {} c", masked(6))),
+            (SqlDialect::MySQL, "a `t``#;` c", format!("a {} c", masked(7))),
+            (SqlDialect::SQLite, "a `t#1;` c", format!("a {} c", masked(6))),
+            (SqlDialect::PostgreSQL, "a `b` c", "a `b` c".to_string()),
             (
                 SqlDialect::SQLite,
                 "a 'x\\' ; 'y' c",

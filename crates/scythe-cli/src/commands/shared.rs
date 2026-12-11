@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
-use scythe_core::migration::{SectionFormat, up_section};
+use scythe_core::migration::{SectionFormat, up_section, without_byte_order_mark};
 use serde::Deserialize;
 
 const EXECUTABLE_SCHEMA_ENGINES: &[&str] = &["sqlite", "sqlite3", "duckdb"];
@@ -52,6 +52,10 @@ pub enum MigrationFormat {
     Dbmate,
     /// One file per migration with `-- +goose Up` / `-- +goose Down` sections.
     Goose,
+    /// One file per migration with `-- Up Migration` / `-- Down Migration`
+    /// sections, as node-pg-migrate reads them.
+    #[serde(rename = "node-pg-migrate")]
+    NodePgMigrate,
     /// Paired `*.up.sql` / `*.down.sql` files; only the up files are read.
     UpDown,
 }
@@ -63,6 +67,7 @@ impl fmt::Display for MigrationFormat {
             Self::Plain => "plain",
             Self::Dbmate => "dbmate",
             Self::Goose => "goose",
+            Self::NodePgMigrate => "node-pg-migrate",
             Self::UpDown => "updown",
         })
     }
@@ -74,6 +79,7 @@ impl MigrationFormat {
         match self {
             Self::Dbmate => Some(SectionFormat::Dbmate),
             Self::Goose => Some(SectionFormat::Goose),
+            Self::NodePgMigrate => Some(SectionFormat::NodePgMigrate),
             Self::Plain | Self::UpDown => None,
         }
     }
@@ -183,9 +189,10 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
             let schema_refs = schema_contents.iter().map(String::as_str).collect::<Vec<_>>();
             let built = match request.migration_format {
                 MigrationFormat::Plain => Catalog::from_ddl_with_dialect(&schema_refs, &request.dialect),
-                MigrationFormat::Dbmate | MigrationFormat::Goose | MigrationFormat::UpDown => {
-                    Catalog::from_up_ddl_with_dialect(&schema_refs, &request.dialect)
-                }
+                MigrationFormat::Dbmate
+                | MigrationFormat::Goose
+                | MigrationFormat::NodePgMigrate
+                | MigrationFormat::UpDown => Catalog::from_up_ddl_with_dialect(&schema_refs, &request.dialect),
             };
             built.map_err(|error| {
                 format!(
@@ -227,7 +234,7 @@ fn read_up_content(request: &CatalogLoadRequest<'_>, path: &str) -> Result<Strin
         )
     })?;
     let Some(format) = request.migration_format.section_format() else {
-        return Ok(content);
+        return Ok(without_byte_order_mark(&content).into_owned());
     };
     up_section(&content, format, &request.dialect).map_err(|error| {
         format!(
@@ -663,11 +670,14 @@ fn select_up_files(
     let mut up_files = Vec::new();
     for path in matches {
         let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-        let Some(stem) = file_name.as_deref().and_then(|name| name.strip_suffix(DOWN_SUFFIX)) else {
+        let Some(stem) = file_name
+            .as_deref()
+            .and_then(|name| strip_suffix_ignore_case(name, DOWN_SUFFIX))
+        else {
             up_files.push(path);
             continue;
         };
-        if !path.with_file_name(format!("{stem}{UP_SUFFIX}")).is_file() {
+        if !has_up_sibling(&path, stem) {
             return Err(format!(
                 "{label} migration `{}` has no matching `{stem}{UP_SUFFIX}` file",
                 path.display()
@@ -681,6 +691,24 @@ fn select_up_files(
         );
     }
     Ok(up_files)
+}
+
+/// `name` without `suffix`, compared ignoring ASCII case.
+fn strip_suffix_ignore_case<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = name.len().checked_sub(suffix.len())?;
+    let (stem, tail) = (name.get(..split)?, name.get(split..)?);
+    tail.eq_ignore_ascii_case(suffix).then_some(stem)
+}
+
+/// Whether the directory of `down` holds `<stem>.up.sql`, in any letter case.
+fn has_up_sibling(down: &Path, stem: &str) -> bool {
+    let wanted = format!("{stem}{UP_SUFFIX}");
+    let Ok(entries) = std::fs::read_dir(down.parent().unwrap_or_else(|| Path::new("."))) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(&wanted) && entry.path().is_file())
 }
 
 /// Order two paths component by component, so that within a component runs of
@@ -1049,6 +1077,42 @@ mod tests {
     }
 
     #[test]
+    fn updown_schema_globs_match_the_suffixes_ignoring_case() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(
+            directory.path(),
+            &[
+                "migrations/1_a.up.sql",
+                "migrations/1_a.DOWN.SQL",
+                "migrations/2_b.UP.SQL",
+                "migrations/2_b.down.sql",
+            ],
+        );
+        let patterns = vec!["migrations/*".to_string()];
+
+        let resolved =
+            resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown).unwrap();
+
+        assert_eq!(
+            relative_names(&resolved, directory.path()),
+            vec!["migrations/1_a.up.sql", "migrations/2_b.UP.SQL"]
+        );
+    }
+
+    #[test]
+    fn updown_schema_globs_reject_an_uppercase_down_file_without_its_up_file() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(directory.path(), &["migrations/1_a.up.sql", "migrations/2_b.DOWN.SQL"]);
+        let patterns = vec!["migrations/*".to_string()];
+
+        let error = resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("has no matching `2_b.up.sql` file"), "{error}");
+    }
+
+    #[test]
     fn updown_schema_globs_reject_a_down_file_without_its_up_file() {
         let directory = tempfile::tempdir().unwrap();
         write_files(directory.path(), &["migrations/1_a.up.sql", "migrations/2_b.down.sql"]);
@@ -1087,6 +1151,7 @@ mod tests {
             ("migration_format = \"plain\"", MigrationFormat::Plain),
             ("migration_format = \"dbmate\"", MigrationFormat::Dbmate),
             ("migration_format = \"goose\"", MigrationFormat::Goose),
+            ("migration_format = \"node-pg-migrate\"", MigrationFormat::NodePgMigrate),
             ("migration_format = \"updown\"", MigrationFormat::UpDown),
         ];
         for (input, expected) in cases {
@@ -1270,11 +1335,111 @@ mod tests {
     }
 
     #[test]
+    fn resolve_and_load_schema_blanks_the_byte_order_mark_of_an_up_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let body = "\u{FEFF}CREATE TABLE users (id integer NOT NULL);\n";
+        std::fs::write(directory.path().join("1_users.up.sql"), body).unwrap();
+        let patterns = vec!["*.up.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&block(
+            directory.path(),
+            &patterns,
+            SchemaSource::Parse,
+            MigrationFormat::UpDown,
+        ))
+        .unwrap();
+
+        assert!(resolved.loaded.catalog.get_table("users").is_some());
+        assert_eq!(
+            resolved.loaded.schema_contents,
+            vec!["   CREATE TABLE users (id integer NOT NULL);\n".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolve_and_load_schema_reads_the_up_section_of_a_node_pg_migrate_file() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("1_users.sql"),
+            "-- Up Migration\nCREATE TABLE users (id integer NOT NULL);\n-- Down Migration\nDROP TABLE users;\n",
+        )
+        .unwrap();
+        let patterns = vec!["*.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&block(
+            directory.path(),
+            &patterns,
+            SchemaSource::Parse,
+            MigrationFormat::NodePgMigrate,
+        ))
+        .unwrap();
+
+        assert!(resolved.loaded.catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn updown_format_can_be_combined_with_execute_source() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("1_users.up.sql"),
+            "CREATE TABLE users (id INTEGER NOT NULL);\n",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("1_users.down.sql"), "DROP TABLE users;\n").unwrap();
+        let patterns = vec!["*.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&SchemaBlock {
+            engine: "sqlite",
+            dialect: SqlDialect::SQLite,
+            ..block(
+                directory.path(),
+                &patterns,
+                SchemaSource::Execute,
+                MigrationFormat::UpDown,
+            )
+        })
+        .unwrap();
+
+        assert_eq!(
+            relative_names(&resolved.files, directory.path()),
+            vec!["1_users.up.sql"]
+        );
+        assert!(resolved.loaded.catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn single_file_format_cannot_be_combined_with_execute_source_for_node_pg_migrate() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema_path = directory.path().join("1_users.sql");
+        std::fs::write(&schema_path, "-- Up Migration\nCREATE TABLE users (id INTEGER);\n").unwrap();
+        let schema_files = vec![schema_path.display().to_string()];
+
+        let error = load_catalog(CatalogLoadRequest {
+            command: "generate",
+            config_name: "main",
+            engine: "sqlite",
+            dialect: SqlDialect::SQLite,
+            schema_files: &schema_files,
+            source: SchemaSource::Execute,
+            migration_format: MigrationFormat::NodePgMigrate,
+        })
+        .err()
+        .expect("execute source with node-pg-migrate must fail")
+        .to_string();
+
+        assert!(
+            error.contains("migration_format=node-pg-migrate cannot be combined with schema_source=execute"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn migration_format_displays_its_config_spelling() {
         let cases = [
             (MigrationFormat::Plain, "plain"),
             (MigrationFormat::Dbmate, "dbmate"),
             (MigrationFormat::Goose, "goose"),
+            (MigrationFormat::NodePgMigrate, "node-pg-migrate"),
             (MigrationFormat::UpDown, "updown"),
         ];
         for (format, expected) in cases {

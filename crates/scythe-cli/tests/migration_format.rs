@@ -135,6 +135,29 @@ fn audit_reports_a_goose_finding_on_its_line_in_the_original_file() {
 }
 
 #[test]
+fn audit_reports_the_exact_line_of_a_goose_file_with_a_byte_order_mark_crlf_and_multibyte_text() {
+    let project = TempDir::new().unwrap();
+    write_project(
+        project.path(),
+        "migration_format = \"goose\"\n",
+        &[(
+            "1_widgets.sql",
+            "\u{FEFF}-- caf\u{e9} \u{2603}\r\n-- +goose Up\r\n\r\nGRANT ALL ON widgets TO PUBLIC; -- \u{e9}\r\n\
+             -- +goose Down\r\nSELECT 1;\r\n",
+        )],
+    );
+
+    let output = run("audit", &["--format", "json"], project.path());
+
+    let lines: Vec<Option<u64>> = migration_findings(&output)
+        .into_iter()
+        .filter(|(rule, _)| rule == "SC-SEC02")
+        .map(|(_, line)| line)
+        .collect();
+    assert_eq!(lines, vec![Some(4)], "stdout: {}", stdout(&output));
+}
+
+#[test]
 fn check_reads_only_the_up_files_of_updown_migrations_when_the_format_is_set() {
     let updown = TempDir::new().unwrap();
     let files = [

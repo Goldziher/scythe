@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `migration_format = "dbmate" | "goose" | "updown" | "plain"` on a `[[sql]]` block reads only the up part of
-  migrations: the up section of dbmate and goose files (including goose `StatementBegin` / `StatementEnd`
-  markers), or the `*.up.sql` files of paired `*.up.sql` / `*.down.sql` migrations. A malformed file is an
-  error (issue #359).
+- `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
+  only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose
+  `StatementBegin` / `StatementEnd` markers), or the `*.up.sql` files of paired `*.up.sql` /
+  `*.down.sql` migrations. A malformed file is an error (issue #359).
 - `[check] ignore_objects` lists globs of live database objects that `scythe check --database-url` leaves
   out of the schema drift comparison, so a database shared with other tools can gate CI. `check` prints how
-  many live objects the globs matched (issue #357).
+  many live objects the globs matched (issue #357). A glob that is not valid, or that uses `**`, is an error
+  that names it, and a qualified glob also ignores a DDL object written without a schema.
 
 ### Changed
 
@@ -30,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Backtick-quoted identifiers are recognised when schema SQL is scanned before parsing for MySQL and
+  SQLite, so `` `t#1` `` in MySQL no longer starts a comment. A `#` comment before a `CREATE SCHEMA` or
+  `CREATE DOMAIN` statement is skipped for MySQL.
+- A leading byte order mark in a `*.up.sql` file of an `updown` migration set is ignored, as it is in the
+  other formats, and the `*.down.sql` suffix is matched ignoring case.
 - MySQL `# ...` comments are recognised when schema SQL is scanned before parsing, so a quote or semicolon
   inside one no longer opens a string or splits a statement.
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
