@@ -25,8 +25,8 @@ use scythe_lint::{
 };
 
 use super::shared::{
-    CatalogLoadRequest, LoadedCatalog, ParseSeverities, SchemaSource, config_dir, load_catalog, resolve_globs,
-    validate_schema_source,
+    LoadedCatalog, MigrationFormat, ParseSeverities, ResolvedSchema, SchemaBlock, SchemaSource, config_dir,
+    resolve_and_load_schema, resolve_globs, validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -522,6 +522,8 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         engine: String,
         #[serde(default)]
         schema_source: SchemaSource,
+        #[serde(default)]
+        migration_format: MigrationFormat,
     }
 
     if !Path::new(config_path).exists() {
@@ -600,18 +602,21 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             findings.push(finding);
         }
 
-        let schema_files = resolve_globs(&sql_config.schema, base_dir, &format!("[{}] schema", sql_config.name))?;
-        let LoadedCatalog {
-            catalog,
-            schema_contents,
-            ..
-        } = load_catalog(CatalogLoadRequest {
+        let ResolvedSchema {
+            files: schema_files,
+            loaded: LoadedCatalog {
+                catalog,
+                schema_contents,
+            },
+        } = resolve_and_load_schema(&SchemaBlock {
             command: "audit",
             config_name: &sql_config.name,
             engine: engine_label,
             dialect: sql_dialect,
-            schema_files: &schema_files,
+            patterns: &sql_config.schema,
+            base_dir,
             source: sql_config.schema_source,
+            migration_format: sql_config.migration_format,
         })?;
 
         for (path, content) in schema_files.iter().zip(schema_contents.iter()) {

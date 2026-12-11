@@ -46,6 +46,7 @@
 
 pub mod catalog;
 pub mod diff;
+pub mod ignore;
 pub mod live;
 pub mod model;
 pub mod source;
@@ -60,6 +61,7 @@ pub use diff::{
     DriftSeverities, SC_DRF01, SC_DRF02, SC_DRF03, SC_DRF04, SC_DRF05, SC_DRF06, SC_DRF07, SC_DRF08, SC_DRF09,
     SC_DRF10, SC_DRF11, SC_DRF12, SC_DRF13, diff as diff_schemas,
 };
+pub use ignore::IgnoreObjects;
 pub use live::{fetch_live_catalog, fetch_live_schema};
 pub use model::{
     ColumnDescription, CompositeDescription, CompositeFieldDescription, EnumDescription, SchemaDescription,
@@ -99,6 +101,35 @@ pub async fn drift_findings(
     schemas: &[(&str, &SchemaDescription)],
     severities: &DriftSeverities,
 ) -> Result<Vec<Finding>, InspectError> {
+    drift_findings_ignoring(client, schemas, severities, &IgnoreObjects::default())
+        .await
+        .map(|report| report.findings)
+}
+
+/// The outcome of a drift check that excludes some objects.
+#[derive(Debug, Clone)]
+pub struct DriftReport {
+    /// One finding per disagreement between the DDL and the live database.
+    pub findings: Vec<Finding>,
+    /// How many live objects matched `ignore`, so a glob that matches nothing
+    /// (a typo) is visible as a count of zero.
+    pub ignored_objects: usize,
+}
+
+/// [`drift_findings`], except objects matching `ignore` are removed from both
+/// the DDL and the live schema before any rule runs. An ignored object is never
+/// reported as undeclared (SC-DRF02, SC-DRF09), missing, or mismatched.
+///
+/// # Errors
+///
+/// The same as [`drift_findings`]. The empty-schema check runs before objects
+/// are ignored, so ignoring every declared object still compares.
+pub async fn drift_findings_ignoring(
+    client: &Client,
+    schemas: &[(&str, &SchemaDescription)],
+    severities: &DriftSeverities,
+    ignore: &IgnoreObjects,
+) -> Result<DriftReport, InspectError> {
     if schemas
         .iter()
         .all(|(_, ddl)| ddl.tables.is_empty() && ddl.enums.is_empty() && ddl.composites.is_empty())
@@ -109,10 +140,26 @@ pub async fn drift_findings(
     let declared = declared_schemas(schemas);
     let live = fetch_live_schema(client, &declared).await?;
 
-    Ok(schemas
+    Ok(drift_report(schemas, &live, severities, ignore))
+}
+
+/// Diff every DDL description against `live` after removing ignored objects.
+/// The pure half of [`drift_findings_ignoring`].
+fn drift_report(
+    schemas: &[(&str, &SchemaDescription)],
+    live: &SchemaDescription,
+    severities: &DriftSeverities,
+    ignore: &IgnoreObjects,
+) -> DriftReport {
+    let (live, ignored_objects) = ignore.apply(live);
+    let findings = schemas
         .iter()
-        .flat_map(|(label, ddl)| diff_schemas(ddl, &live, severities, label))
-        .collect())
+        .flat_map(|(label, ddl)| diff_schemas(&ignore.apply(ddl).0, &live, severities, label))
+        .collect();
+    DriftReport {
+        findings,
+        ignored_objects,
+    }
 }
 
 /// The schema qualifiers the committed DDL wrote on its own object names.
@@ -172,6 +219,73 @@ mod tests {
             );
         }
         description
+    }
+
+    fn table(name: &str) -> TableDescription {
+        TableDescription::new(name)
+    }
+
+    fn live_schema() -> SchemaDescription {
+        let mut live = SchemaDescription::new();
+        for (key, name) in [
+            ("users", "public.users"),
+            ("other_tool_jobs", "public.other_tool_jobs"),
+            ("jobs", "queue.jobs"),
+        ] {
+            live.tables.insert(key.to_string(), table(name));
+        }
+        live
+    }
+
+    fn rule_ids(report: &DriftReport) -> Vec<&str> {
+        report.findings.iter().map(|finding| finding.rule_id.as_str()).collect()
+    }
+
+    #[test]
+    fn should_report_every_undeclared_live_table_without_an_ignore_list() {
+        let ddl = schema_with(&["public.users"], &[]);
+
+        let report = drift_report(
+            &[("main", &ddl)],
+            &live_schema(),
+            &DriftSeverities::default(),
+            &IgnoreObjects::default(),
+        );
+
+        assert_eq!(rule_ids(&report), vec!["SC-DRF02", "SC-DRF02"]);
+        assert_eq!(report.ignored_objects, 0);
+    }
+
+    #[test]
+    fn should_not_report_ignored_live_tables_and_count_them() {
+        let ddl = schema_with(&["public.users"], &[]);
+
+        let report = drift_report(
+            &[("main", &ddl)],
+            &live_schema(),
+            &DriftSeverities::default(),
+            &IgnoreObjects::new(&["other_tool_*", "queue.*"]).expect("valid globs"),
+        );
+
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert_eq!(report.ignored_objects, 2);
+    }
+
+    #[test]
+    fn should_not_report_an_ignored_declared_table_as_missing() {
+        let ddl = schema_with(&["public.users", "queue.jobs"], &[]);
+        let mut live = SchemaDescription::new();
+        live.tables.insert("users".to_string(), table("public.users"));
+
+        let report = drift_report(
+            &[("main", &ddl)],
+            &live,
+            &DriftSeverities::default(),
+            &IgnoreObjects::new(&["queue.*"]).expect("valid glob"),
+        );
+
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        assert_eq!(report.ignored_objects, 0);
     }
 
     /// The scope fix's input: a DDL that qualifies its tables with `app` has to
