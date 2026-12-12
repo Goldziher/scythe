@@ -124,17 +124,21 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   signature from the first schema that has one; a qualified name only looks in its own schema.
 - Dropping a table or view that is not in the catalog is an `UNKNOWN_TABLE` error unless `IF EXISTS` is
   given, and so is dropping a view with `DROP TABLE` (or a table with `DROP VIEW`): a drop of the wrong
-  relation kind reports the same `UNKNOWN_TABLE` code, as there is no separate code for it. A table created with
-  `CREATE TABLE ... AS`, `SELECT ... INTO` (also over a `UNION`, `INTERSECT` or `EXCEPT`; its columns are
-  nullable), `(LIKE ...)` or `PARTITION OF` is in the catalog. `CREATE ... VIEW IF NOT EXISTS` leaves an
-  existing relation of that name unchanged. Missing
-  types, domains and functions are ignored, because the catalog does not model every kind of them
-  (range and base types, procedures).
+  relation kind reports the same `UNKNOWN_TABLE` code, as there is no separate code for it. Missing types,
+  domains and functions are ignored, because the catalog does not model every kind of them (range and base
+  types, procedures).
+- A table created with `CREATE TABLE ... AS` (with or without `WITH NO DATA`), `SELECT ... INTO` (also over a
+  `UNION`, `INTERSECT` or `EXCEPT`), `(LIKE ...)` or `PARTITION OF` is in the catalog. The columns of a
+  `CREATE TABLE ... AS` or `SELECT ... INTO` table are nullable, as PostgreSQL copies no constraints.
+  `CREATE ... VIEW IF NOT EXISTS` leaves an existing relation of that name unchanged.
 - Views carry no link to their source tables, so `CASCADE` removes only the objects named: a view over a
   dropped table stays in the catalog, and dropping a table never fails because a view depends on it.
-- `ALTER TABLE` and `DROP` resolve an unqualified name the way queries do: through the catalog's
-  `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to the matching schema whose
-  name sorts first. A `SET search_path` statement in a schema file is not applied.
+- `ALTER TABLE`, `RENAME TO` and `DROP` resolve a name the way queries do. An unqualified name resolves
+  through the catalog's `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to `public`,
+  then to the matching schema whose name sorts first. A `public.`-qualified name (or one qualified with the
+  first schema of the `search_path`) also matches a relation created without a schema; any other qualifier
+  does not. Renaming a relation onto a name that already exists is an error. A `SET search_path` statement
+  in a schema file is not applied.
 - A single-file migration with both directions contributes only its "up" part: everything from a dbmate
   `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored (a line of that form
   inside a block comment or string does not count), so the `DROP`
@@ -151,10 +155,10 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
 
 `UPDATE users u`, `DELETE FROM users u` and `INSERT INTO users AS u` qualify the target's columns with the
 alias in `SET`, `WHERE`, `ON CONFLICT ... DO UPDATE` and `RETURNING`, as do the relations of an
-`UPDATE ... FROM` or `DELETE ... USING` clause, and the relations joined to an `UPDATE` target
-(`UPDATE users u JOIN posts p ON ...`). A column of an outer-joined source stays nullable in
+`UPDATE ... FROM` or `DELETE ... USING` clause. A column of an outer-joined source stays nullable in
 `RETURNING p.*`, and a bare relation name in a `SET` value (`SET payload = s FROM users s`) is that
-relation's whole-row value.
+relation's whole-row value, as is `excluded` in `ON CONFLICT ... DO UPDATE SET`. A relation with an alias
+is named by the alias only (`UPDATE users u SET bio = users` is an unknown column).
 
 ## Placeholder syntax
 

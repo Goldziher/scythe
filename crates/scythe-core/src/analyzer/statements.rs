@@ -10,15 +10,14 @@ const EXCLUDED_ALIAS: &str = "excluded";
 
 /// Whether `expr` is a bare identifier naming a relation in `scope` — the
 /// whole-row reference PostgreSQL allows as a value (`SET payload = s FROM users s`).
+/// A source's alias (the table's own name when it has none) is the only name
+/// it answers to: `UPDATE users u SET bio = users` names no relation.
 fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
     let Expr::Identifier(ident) = expr else {
         return false;
     };
     let name = ident.value.to_lowercase();
-    scope
-        .sources
-        .iter()
-        .any(|source| source.alias == name || source.table_name == name)
+    scope.sources.iter().any(|source| source.alias == name)
 }
 
 /// A column a `RETURNING` wildcard expands to. Built like a `SELECT` wildcard
@@ -642,8 +641,8 @@ impl<'a> Analyzer<'a> {
     /// Reject an assignment whose value is a column reference that does not
     /// resolve (`SET name = u.nope`). Only plain column references are
     /// checked; `excluded.<column>` of an `ON CONFLICT` resolves in `excluded`,
-    /// and a bare relation name (`SET payload = s FROM users s`) is that
-    /// relation's whole-row value.
+    /// and a bare relation name (`SET payload = s FROM users s`, or `excluded`
+    /// itself) is that relation's whole-row value.
     fn reject_unknown_assignment_columns(
         &mut self,
         assignments: &[ast::Assignment],
@@ -654,6 +653,13 @@ impl<'a> Analyzer<'a> {
             let value_scope = match &assign.value {
                 Expr::Identifier(ident)
                     if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default") =>
+                {
+                    continue;
+                }
+                Expr::Identifier(ident)
+                    if excluded.is_some()
+                        && ident.quote_style.is_none()
+                        && ident.value.eq_ignore_ascii_case(EXCLUDED_ALIAS) =>
                 {
                     continue;
                 }

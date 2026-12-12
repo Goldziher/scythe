@@ -932,7 +932,7 @@ impl Catalog {
             }
             Statement::AlterType(alter_type) => self.process_alter_type(alter_type.name, alter_type.operation),
             Statement::CreateView(cv) => {
-                if cv.if_not_exists && self.tables.contains_key(&object_name_to_key(&cv.name)) {
+                if cv.if_not_exists && self.has_relation_created_as(&object_name_to_key(&cv.name)) {
                     return Ok(());
                 }
                 self.process_create_view(cv.name, cv.columns, *cv.query, cv.materialized, dialect)
@@ -956,6 +956,20 @@ impl Catalog {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether a table or view already holds the name a `CREATE` of `key`
+    /// would give it. An unqualified name is created in the default schema
+    /// (`public`, or the first schema of the search path), so a relation of
+    /// another schema does not hold it.
+    fn has_relation_created_as(&self, key: &str) -> bool {
+        let search_path = self.search_path.as_deref();
+        let key = if key.contains('.') {
+            key.to_string()
+        } else {
+            format!("{}.{key}", default_schema(search_path))
+        };
+        resolve_key(&self.tables, &key, search_path).is_some()
     }
 
     /// Apply `DROP TABLE|VIEW|MATERIALIZED VIEW|TYPE`. Other object kinds
@@ -1097,10 +1111,7 @@ impl Catalog {
         let Some(name) = select_into_target(&into) else {
             return Ok(());
         };
-        let mut columns = self.resolve_select_columns(query)?;
-        for column in &mut columns {
-            column.nullable = true;
-        }
+        let columns = all_nullable(self.resolve_select_columns(query)?);
         let key = object_name_to_key(&name);
         self.views.remove(&key);
         self.tables.insert(
@@ -1193,7 +1204,14 @@ impl Catalog {
                 // the same analyzer path an ordinary annotated query uses,
                 // rather than silently registering a zero-column table. See
                 // issue #183.
-                Some(query) => self.resolve_select_columns(*query)?,
+                Some(query) => {
+                    let columns = self.resolve_select_columns(*query)?;
+                    if matches!(dialect, SqlDialect::PostgreSQL) {
+                        all_nullable(columns)
+                    } else {
+                        columns
+                    }
+                }
                 None => Vec::new(),
             }
         } else {
@@ -1515,7 +1533,9 @@ impl Catalog {
     ///
     /// PostgreSQL's `RENAME TO` takes a bare name and keeps the relation in
     /// its schema, so the new key is the resolved source's schema and the new
-    /// bare name; other dialects register `new_name` as written.
+    /// bare name; other dialects register `new_name` as written. A `new_name`
+    /// that is already a table or view is a syntax error naming both, as in
+    /// PostgreSQL.
     fn rename_relation(
         &mut self,
         source: &str,
@@ -1537,6 +1557,11 @@ impl Catalog {
             (SqlDialect::PostgreSQL, None) => bare_name(&object_name_to_key(new_name)).to_string(),
             _ => object_name_to_key(new_name),
         };
+        if self.tables.contains_key(&new_key) {
+            return Err(ScytheError::syntax(format!(
+                "cannot rename \"{old_key}\": relation \"{new_key}\" already exists"
+            )));
+        }
         let Some(mut table) = self.tables.remove(&old_key) else {
             return Err(ScytheError::unknown_table(source));
         };
@@ -1544,10 +1569,9 @@ impl Catalog {
         // otherwise a table renamed to CamelCase would keep reporting its
         // pre-rename (possibly snake_case) spelling to SC-N02 forever.
         table.raw_name = object_name_to_raw_name(new_name);
-        match self.views.remove(&old_key) {
-            Some(kind) => self.views.insert(new_key.clone(), kind),
-            None => self.views.remove(&new_key),
-        };
+        if let Some(kind) = self.views.remove(&old_key) {
+            self.views.insert(new_key.clone(), kind);
+        }
         self.tables.insert(new_key, table);
         Ok(())
     }
@@ -1679,6 +1703,16 @@ fn relation_drop_target(object_type: &ObjectType) -> Option<(Option<ViewKind>, &
     }
 }
 
+/// `columns` with every column nullable: a PostgreSQL table created from a
+/// query (`CREATE TABLE ... AS`, `SELECT ... INTO`) carries no constraints,
+/// whatever the source's nullability.
+fn all_nullable(mut columns: Vec<Column>) -> Vec<Column> {
+    for column in &mut columns {
+        column.nullable = true;
+    }
+    columns
+}
+
 /// Remove and return the `INTO` clause of the leftmost `SELECT` of `body`.
 fn take_leftmost_into(body: &mut SetExpr) -> Option<SelectInto> {
     match body {
@@ -1729,14 +1763,15 @@ fn identity_default(generated_as: Option<&GeneratedAs>) -> String {
 ///
 /// - An unqualified lookup (`"users"`) also matches an entry registered
 ///   under any single leading qualifier (`"public.users"`). When the catalog
-///   has an explicit search path, schemas are probed in that order. Otherwise,
-///   the lexicographically smallest matching key preserves the deterministic
-///   legacy behavior from #177.
-/// - A qualified lookup (`"wrong_schema.users"`) matches *only* an exact,
-///   equally-qualified entry. It must never fall back to a bare-registered
-///   entry under a different qualifier than the one asked for: doing so
-///   silently accepted any schema qualifier for a bare-registered table --
-///   see #185.
+///   has an explicit search path, schemas are probed in that order. Otherwise
+///   `public` wins, then the lexicographically smallest matching key, which
+///   keeps the resolution deterministic (#177).
+/// - A qualified lookup (`"wrong_schema.users"`) matches an exact,
+///   equally-qualified entry, and a bare-registered entry only when the
+///   qualifier is the default schema (`public`, or the first schema of the
+///   search path). It must never fall back to a bare-registered entry under
+///   any other qualifier: doing so silently accepted any schema qualifier
+///   for a bare-registered table -- see #185.
 ///
 /// Shared by [`Catalog::get_table`], [`Catalog::get_enum`],
 /// [`Catalog::get_composite`], [`Catalog::get_domain_base_type`], and (via
@@ -1770,8 +1805,10 @@ fn resolve_key_matching<T>(
     if accepted(&lower) {
         return Some(lower);
     }
-    if lower.contains('.') {
-        return None;
+    if let Some((schema, bare)) = lower.split_once('.') {
+        let bare = bare.to_string();
+        let bare_registration = !bare.contains('.') && is_default_schema(schema, search_path);
+        return (bare_registration && accepted(&bare)).then_some(bare);
     }
     if let Some(search_path) = search_path {
         return search_path
@@ -1779,11 +1816,33 @@ fn resolve_key_matching<T>(
             .map(|schema| format!("{schema}.{lower}"))
             .find(|key| accepted(key));
     }
+    let public = format!("{DEFAULT_SCHEMA}.{lower}");
+    if accepted(&public) {
+        return Some(public);
+    }
     let suffix = format!(".{lower}");
     map.keys()
         .filter(|key| key.ends_with(&suffix) && accepted(key))
         .min()
         .cloned()
+}
+
+/// The schema an unqualified name belongs to when nothing configures one.
+const DEFAULT_SCHEMA: &str = "public";
+
+/// The schema PostgreSQL creates an unqualified object in: the first schema of
+/// an explicit search path, else `public`.
+fn default_schema(search_path: Option<&[String]>) -> &str {
+    search_path
+        .and_then(<[String]>::first)
+        .map_or(DEFAULT_SCHEMA, String::as_str)
+}
+
+/// Whether `schema` is where a bare-registered relation lives: `public`, or
+/// the default schema of an explicit search path. Any other qualifier names a
+/// different schema, so it never matches a bare registration (#185).
+fn is_default_schema(schema: &str, search_path: Option<&[String]>) -> bool {
+    schema == DEFAULT_SCHEMA || schema == default_schema(search_path)
 }
 
 /// Whether a `PRIMARY KEY` on this column/constraint implies `NOT NULL`.
@@ -2816,6 +2875,27 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
     }
 
     #[test]
+    fn should_make_create_table_as_columns_nullable_on_postgresql() {
+        let cases = [
+            "CREATE TABLE derived AS SELECT id, name FROM base;",
+            "CREATE TABLE derived AS SELECT id, name FROM base WITH NO DATA;",
+            "CREATE TABLE derived AS SELECT id, name FROM base WITH DATA;",
+        ];
+        for ddl in cases {
+            let catalog = Catalog::from_ddl(&["CREATE TABLE base (id INTEGER NOT NULL, name TEXT NOT NULL);", ddl])
+                .unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            let columns: Vec<(&str, bool)> = catalog
+                .get_table("derived")
+                .unwrap_or_else(|| panic!("{ddl}: derived must be registered"))
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.nullable))
+                .collect();
+            assert_eq!(columns, [("id", true), ("name", true)], "{ddl}");
+        }
+    }
+
+    #[test]
     fn test_create_table_if_not_exists_does_not_replace_existing_definition() {
         let catalog = Catalog::from_ddl(&[
             "CREATE TABLE u (id INTEGER NOT NULL, a TEXT NOT NULL);",
@@ -3802,7 +3882,7 @@ ALTER TABLE ONLY public.orders
         let cases: [(Option<&[&str]>, &str, &str); 3] = [
             (Some(&["public", "archive"]), "public.users", "archive.users"),
             (Some(&["archive", "public"]), "archive.users", "public.users"),
-            (None, "archive.users", "public.users"),
+            (None, "public.users", "archive.users"),
         ];
         for (search_path, dropped, kept) in cases {
             let mut catalog =
@@ -3825,12 +3905,70 @@ ALTER TABLE ONLY public.orders
     }
 
     #[test]
-    fn should_not_drop_a_bare_table_through_a_schema_qualifier() {
-        // `lookup_qualified` never resolves a qualified name against a bare
-        // registration (#185); DROP follows the same rule.
-        let error = Catalog::from_ddl(&["CREATE TABLE users (id INT); DROP TABLE public.users;"]).unwrap_err();
+    fn should_not_drop_a_bare_table_through_another_schemas_qualifier() {
+        // A qualifier other than the default schema never resolves against a
+        // bare registration (#185); DROP follows the same rule.
+        let error = Catalog::from_ddl(&["CREATE TABLE users (id INT); DROP TABLE archive.users;"]).unwrap_err();
         assert_eq!(error.code, crate::errors::ErrorCode::UnknownTable);
-        assert_eq!(error.message, "table \"public.users\" does not exist");
+        assert_eq!(error.message, "table \"archive.users\" does not exist");
+    }
+
+    #[test]
+    fn should_resolve_the_public_qualifier_to_a_bare_registration() {
+        let cases = [
+            "CREATE TABLE t (id INT); ALTER TABLE public.t RENAME TO u; DROP TABLE u;",
+            "CREATE TABLE t (id INT); ALTER TABLE public.t RENAME TO u; DROP TABLE public.u;",
+            "CREATE TABLE t (id INT); ALTER TABLE public.t ADD COLUMN extra INT; DROP TABLE t;",
+            "CREATE TABLE t (id INT); DROP TABLE public.t;",
+            "CREATE VIEW v AS SELECT 1 AS id; ALTER VIEW public.v RENAME TO w; DROP VIEW public.w;",
+        ];
+        for ddl in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert_eq!(catalog.tables().count(), 0, "{ddl}");
+        }
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE t (id INT); ALTER TABLE public.t ADD COLUMN extra INT;"]).unwrap();
+        assert_eq!(catalog.get_table("t").unwrap().columns.len(), 2);
+    }
+
+    #[test]
+    fn should_resolve_the_first_search_path_schema_to_a_bare_registration() {
+        let mut catalog = Catalog::from_ddl(&["CREATE TABLE t (id INT);"]).unwrap();
+        catalog.search_path = Some(vec!["app".to_string(), "public".to_string()]);
+        let statements = Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, "DROP TABLE app.t;").unwrap();
+        for statement in statements {
+            catalog.process_statement(statement, &SqlDialect::PostgreSQL).unwrap();
+        }
+        assert_eq!(catalog.tables().count(), 0);
+    }
+
+    #[test]
+    fn should_reject_renaming_onto_an_existing_relation() {
+        let cases = [
+            (
+                "CREATE TABLE t (id INT); CREATE TABLE u (id INT); ALTER TABLE t RENAME TO u;",
+                "\"t\"",
+                "\"u\"",
+            ),
+            (
+                "CREATE TABLE app.t (id INT); CREATE TABLE app.u (id INT); ALTER TABLE app.t RENAME TO u;",
+                "\"app.t\"",
+                "\"app.u\"",
+            ),
+            (
+                "CREATE TABLE t (id INT); CREATE VIEW v AS SELECT 1 AS id; ALTER VIEW v RENAME TO t;",
+                "\"v\"",
+                "\"t\"",
+            ),
+        ];
+        for (ddl, old, new) in cases {
+            let error = Catalog::from_ddl(&[ddl]).unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("cannot rename {old}: relation {new} already exists"),
+                "{ddl}"
+            );
+        }
     }
 
     #[test]
@@ -3949,7 +4087,7 @@ ALTER TABLE ONLY public.orders
     #[test]
     fn should_drop_one_type_across_the_type_namespace() {
         let ddl = "CREATE TYPE public.status AS ENUM ('a'); CREATE TYPE other.status AS (x INT);";
-        let catalog = Catalog::from_ddl(&[&format!("{ddl} DROP TYPE status;")]).unwrap();
+        let catalog = Catalog::from_ddl(&[&format!("{ddl} DROP TYPE other.status;")]).unwrap();
         assert!(catalog.get_composite("other.status").is_none());
         assert!(catalog.get_enum("public.status").is_some());
 
@@ -3959,6 +4097,20 @@ ALTER TABLE ONLY public.orders
 
         let catalog = Catalog::from_ddl(&["CREATE DOMAIN positive AS INT; DROP TYPE positive;"]).unwrap();
         assert!(catalog.get_domain_base_type("positive").is_none());
+    }
+
+    #[test]
+    fn should_resolve_an_unqualified_name_to_public_before_other_schemas() {
+        let ddl = "CREATE TYPE public.status AS ENUM ('a'); CREATE TYPE other.status AS (x INT);";
+        let catalog = Catalog::from_ddl(&[&format!("{ddl} DROP TYPE status;")]).unwrap();
+        assert!(catalog.get_enum("public.status").is_none());
+        assert!(catalog.get_composite("other.status").is_some());
+
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE a.t (id INT); CREATE TABLE public.t (id INT, n INT);"]).unwrap();
+        assert_eq!(catalog.get_table("t").unwrap().columns.len(), 2);
+        let catalog = Catalog::from_ddl(&["CREATE TABLE a.t (id INT); CREATE TABLE b.t (id INT, n INT);"]).unwrap();
+        assert_eq!(catalog.get_table("t").unwrap().columns.len(), 1);
     }
 
     #[test]
@@ -3986,6 +4138,15 @@ ALTER TABLE ONLY public.orders
 
         let catalog = Catalog::from_ddl(&[&format!("{functions} DROP FUNCTION public.f(d);")]).unwrap();
         assert_eq!(catalog.get_functions("public.f").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn should_match_a_bare_domain_argument_through_the_public_qualifier() {
+        let catalog = Catalog::from_ddl(&["CREATE DOMAIN d AS int;
+             CREATE FUNCTION f(v d) RETURNS integer LANGUAGE SQL AS 'SELECT 1';
+             DROP FUNCTION f(public.d);"])
+        .unwrap();
+        assert!(catalog.get_functions("f").is_none());
     }
 
     #[test]
@@ -4029,6 +4190,23 @@ ALTER TABLE ONLY public.orders
              CREATE TABLE v (id INT); DROP TABLE v;"])
         .unwrap();
         assert!(catalog.get_table("v").is_none());
+    }
+
+    #[test]
+    fn should_leave_a_relation_alone_when_create_view_if_not_exists_names_it_unqualified() {
+        let cases = [
+            "CREATE TABLE public.v (id INT NOT NULL, extra INT); CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS other;",
+            "CREATE TABLE v (id INT NOT NULL, extra INT); CREATE VIEW IF NOT EXISTS public.v AS SELECT 1 AS other;",
+        ];
+        for ddl in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            let tables: Vec<usize> = catalog.tables_iter().map(|(_, table)| table.columns.len()).collect();
+            assert_eq!(tables, [2], "{ddl}");
+        }
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE a.v (id INT); CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS other;"])
+                .unwrap();
+        assert_eq!(catalog.tables().count(), 2);
     }
 
     #[test]

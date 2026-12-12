@@ -28,8 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qualified references through the alias of an `UPDATE`, `DELETE` or `INSERT ... AS` target
   (`UPDATE users u ... WHERE u.email = $1`, `INSERT INTO users AS u ... ON CONFLICT ... DO UPDATE SET
   name = u.name`), including `RETURNING`, the `FROM` / `USING` relations and the relations joined to an
-  `UPDATE` target, resolve (issue #309). `RETURNING c.*` over an outer-joined source stays nullable, and
-  a whole-row reference (`SET payload = s FROM users s`) is accepted.
+  `UPDATE` target (MySQL's `UPDATE users u JOIN posts p ...`), resolve (issue #309). `RETURNING c.*` over an
+  outer-joined source stays nullable, and a whole-row reference (`SET payload = s FROM users s`) is accepted.
 - `pg_dump --schema-only` output parses as a schema: `ALTER SEQUENCE` statements are accepted (PostgreSQL),
   the `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` form marks the column `NOT NULL` with a default,
   inline identity columns are `NOT NULL`, `ALTER COLUMN ... DROP IDENTITY` is accepted (with `IF EXISTS`
@@ -40,9 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dbmate `-- migrate:down` or goose `-- +goose Down` line is ignored (a line of that form inside a block
   comment or string is not a directive), so the `DROP` statements of a down section no longer empty the
   catalog.
-- `ALTER TABLE` and `DROP` in schema files resolve an unqualified name through the catalog's `search_path`
-  when one is set (`CatalogBuilder::search_path`), otherwise to the schema that sorts first. A `SET
-  search_path` statement in a schema file is not applied.
+- `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve an unqualified name through the catalog's
+  `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to `public` and then to the
+  schema that sorts first. A `public.`-qualified name (or one qualified with the first schema of the
+  `search_path`) also matches a relation created without a schema. Renaming a relation onto an existing
+  name is an error. A `SET search_path` statement in a schema file is not applied.
+- `CREATE TABLE ... AS` on PostgreSQL registers nullable columns, as `SELECT ... INTO` does, instead of
+  keeping the source's `NOT NULL` (issue #367).
+- A whole-row reference in an `UPDATE` or `ON CONFLICT ... DO UPDATE` assignment names an aliased relation
+  by its alias only, and `excluded` is accepted as a whole row (`SET payload = excluded`).
+- `a$$tag$` and `c$1` in a query file are read as identifiers by the code generators' scanners too: a `$`
+  after an identifier character neither opens a dollar quote nor starts a `$N` placeholder.
 - A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
   assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
   instead of being ignored.

@@ -333,6 +333,7 @@ fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)> {
         }
 
         if c == '$'
+            && !follows_word(&chars, i)
             && let Some(open_end) = match_dollar_quote_open(&chars, i)
         {
             flush_code_buf(&mut code_buf, &mut spans);
@@ -368,6 +369,23 @@ fn flush_code_buf(code_buf: &mut String, spans: &mut Vec<(SqlSpanKind, String)>)
     if !code_buf.is_empty() {
         spans.push((SqlSpanKind::Code, std::mem::take(code_buf)));
     }
+}
+
+/// Whether the character before `chars[i]` continues an identifier, which
+/// makes a `$` at `i` part of that identifier (`c$1`, `a$$tag$`; PostgreSQL
+/// allows `$` after the first character of one) instead of the start of a
+/// dollar quote or a `$N` placeholder. The same rule as the core crate's SQL
+/// scanner, so both agree on where a statement's code is.
+fn follows_word(chars: &[char], i: usize) -> bool {
+    i > 0 && {
+        let previous = chars[i - 1];
+        previous.is_ascii_alphanumeric() || previous == '_' || previous == '$' || !previous.is_ascii()
+    }
+}
+
+/// Whether `chars[i]` is the `$` of a `$N` placeholder.
+fn is_dollar_placeholder_start(chars: &[char], i: usize) -> bool {
+    chars[i] == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) && !follows_word(chars, i)
 }
 
 /// If `chars[i]` (a `$`) opens a dollar-quote delimiter (`$$` or `$tag$`),
@@ -1005,10 +1023,10 @@ pub(crate) fn rewrite_pg_typed_placeholders(
 }
 
 /// Whether `text` (a `Code`-span substring, guaranteed free of strings and
-/// comments) contains a `$` immediately followed by an ASCII digit.
+/// comments) contains a `$N` placeholder.
 fn code_span_has_dollar_number(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
-    (0..chars.len()).any(|i| chars[i] == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
+    (0..chars.len()).any(|i| is_dollar_placeholder_start(&chars, i))
 }
 
 /// Multi-character PostgreSQL operators built on `?` or `@?` that are never
@@ -1062,7 +1080,7 @@ fn rewrite_code_span_placeholders(
         }
 
         let ch = chars[i];
-        if ch == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+        if is_dollar_placeholder_start(&chars, i) {
             let mut j = i + 1;
             let mut num_str = String::new();
             while j < len && chars[j].is_ascii_digit() {
@@ -1688,6 +1706,18 @@ mod tests {
     }
 
     #[test]
+    fn test_clean_sql_does_not_open_a_dollar_quote_inside_an_identifier() {
+        let sql = "SELECT a$$tag$ FROM t -- trailing note\nWHERE id = $1;";
+        let result = clean_sql_oneline(sql);
+        assert!(
+            !result.contains("note"),
+            "the comment must be stripped, got: {result:?}"
+        );
+        assert!(result.contains("a$$tag$ FROM t"), "got: {result:?}");
+        assert!(result.contains("WHERE id = $1"), "got: {result:?}");
+    }
+
+    #[test]
     fn test_clean_sql_strips_nested_block_comments() {
         let sql = "SELECT id /* outer /* inner */ still outer */ FROM t WHERE id = $1;";
         let result = clean_sql_oneline(sql);
@@ -1777,6 +1807,20 @@ mod tests {
         assert!(result.contains("tags ?| ARRAY['a']"), "got: {result:?}");
         assert!(result.contains("doc @? '$.a'"), "got: {result:?}");
         assert!(result.contains("id = @p1"), "got: {result:?}");
+    }
+
+    #[test]
+    fn test_rewrite_pg_placeholders_leaves_a_dollar_inside_an_identifier_alone() {
+        let sql = "SELECT c$1, a$$tag$ FROM t WHERE id = $1 AND b = $2";
+        let result = rewrite_pg_placeholders(sql, |n| format!("P{n}"));
+        assert_eq!(result, "SELECT c$1, a$$tag$ FROM t WHERE id = P1 AND b = P2");
+    }
+
+    #[test]
+    fn test_rewrite_pg_placeholders_ignores_an_identifier_dollar_number_when_deciding_on_bare_question_marks() {
+        let sql = "SELECT c$1 FROM t WHERE ? = 1";
+        let result = rewrite_pg_placeholders(sql, |n| format!("P{n}"));
+        assert_eq!(result, "SELECT c$1 FROM t WHERE P1 = 1");
     }
 
     #[test]

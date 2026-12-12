@@ -35,6 +35,15 @@ Every language has at least one MySQL backend. Multi-engine backends (like `java
 | RETURNING | Supported | Not supported (use `LAST_INSERT_ID()`) |
 | Range types | Native | Not supported |
 
+## Multi-table UPDATE
+
+The relations joined to an `UPDATE` target are in scope for its `SET` values and `WHERE` clause, and a
+column reference that does not resolve is an `UNKNOWN_COLUMN` error:
+
+```sql
+UPDATE users u JOIN posts p ON u.id = p.user_id SET u.name = p.title WHERE p.id = ?;
+```
+
 ## AUTO_INCREMENT handling
 
 ```sql

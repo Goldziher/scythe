@@ -1066,6 +1066,69 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
     }
 
+    /// Only an alias names a source's whole row: once `users` is aliased to
+    /// `u`, a bare `users` is not a relation of the statement.
+    #[test]
+    fn test_update_whole_row_reference_uses_the_alias_only() {
+        let catalog = make_catalog();
+        let accepted = [
+            "UPDATE users SET bio = users WHERE id = $1;",
+            "UPDATE users u SET bio = u WHERE u.id = $1;",
+        ];
+        for sql in accepted {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :exec\n{sql}")).unwrap();
+            analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET bio = users WHERE u.id = $1;").unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("users"), "{error}");
+    }
+
+    #[test]
+    fn test_on_conflict_set_accepts_excluded_as_a_whole_row() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET bio = excluded;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        assert_eq!(result.params.len(), 2);
+    }
+
+    /// MySQL's multi-table `UPDATE users u JOIN posts p ON ...`: the joined
+    /// relation is in scope for the `SET` values and the `WHERE` clause.
+    #[test]
+    fn test_mysql_update_target_joins_are_in_scope() {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &[
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);",
+            ],
+            &SqlDialect::MySQL,
+        )
+        .unwrap();
+        let parse = |set_value: &str| {
+            crate::parser::parse_query_with_dialect(
+                &format!(
+                    "-- @name Q\n-- @returns :exec\n\
+                     UPDATE users u JOIN posts p ON u.id = p.user_id SET u.name = {set_value} WHERE p.id = ?;"
+                ),
+                &SqlDialect::MySQL,
+            )
+            .unwrap()
+        };
+        let result = analyze(&catalog, &parse("p.title")).unwrap();
+        let types: Vec<&str> = result.params.iter().map(|p| p.neutral_type.as_str()).collect();
+        assert_eq!(types, ["int32"]);
+
+        let error = analyze(&catalog, &parse("p.nope")).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
     /// `RETURNING <alias>.*` over a `LEFT JOIN`ed `FROM` source is nullable
     /// even when the column is `NOT NULL` in the table.
     #[test]
