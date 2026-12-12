@@ -420,7 +420,7 @@ driver without extra setup. For `"number"` and `"bigint"` the generated file exp
 
 ```typescript
 import { types } from "pg";
-import { registerScytheTypeParsers } from "./generated/queries";
+import { registerScytheTypeParsers } from "./generated/queries.js";
 
 registerScytheTypeParsers(types);
 ```
@@ -459,22 +459,27 @@ shared. Module paths are relative to the static prefix of the `queries` glob (`q
 gives `queries`), so a query file added in a sibling directory never renames an existing module; when
 several globs have different prefixes, the deepest directory all matched files share is used. Two
 query files that map to the same module, or a query file named `_common`, are an error.
-Every module carries its own provenance header, and `scythe check` verifies all of them. An
-unsupported backend rejects the option.
+Every module carries its own provenance header, and `scythe check` verifies all of them. It also
+reports (SC-PRV08) a generated module that no current query file maps to, which is what a moved or
+renamed query file leaves behind until `scythe generate` removes it. An unsupported backend rejects
+the option.
 
 `scythe generate` treats the output directory of a `per_file` target as its own: after every block
-has been written, it deletes every file there that has the target's extension, carries a scythe
-provenance header for the same backend and engine, and was not written by this run. That removes
+has been written, it deletes every file there that has the target's extension, carries a complete
+scythe provenance header (version, backend, engine and schema) for the same backend and engine, and
+was not written by this run. That removes
 `_common.ts` once nothing is shared, the module of a deleted query file, and the `queries.ts` of an
 earlier `single` layout. A file without a provenance header, or one that cannot be read as text, is
 never touched, and `node_modules` and dot directories are not searched. A run that fails writes
-nothing it would clean up after, and deletes nothing. Switching back to `single` does not delete the
+nothing it would clean up after, and deletes nothing; so does a run whose `--validate-output` check
+failed. Switching back to `single` does not delete the
 per-file modules; remove them by hand.
 
 Give each configuration its own output directory, and do not nest one configuration's output
 inside another's: generated files of the same backend and engine below the output directory are
 indistinguishable from this target's stale ones. Two `[[sql]]` blocks that would write the same file
-(for instance `_common.ts` of two `per_file` blocks into one directory) are an error naming both.
+(for instance `_common.ts` of two `per_file` blocks into one directory) are an error naming both,
+however the two `output` paths are spelled (`gen` and `gen/sub/..` are one directory).
 
 ### `batch_transaction`
 

@@ -115,7 +115,7 @@ fn ts_encode_composite_helper(composite: &CompositeInfo, naming: &scythe_backend
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "function encode{name}(value: {name} | null): string | null {{\n\
+        "export function encode{name}(value: {name} | null): string | null {{\n\
 \tif (value === null) return null;\n\
 \tconst encode = (field: unknown): string => {{\n\
 \t\tif (field === null || field === undefined) return \"\";\n\
@@ -602,6 +602,17 @@ impl TypescriptPgBackend {
         }
         out.push('}');
         Ok(())
+    }
+}
+
+/// The identifier the generated module imports Zod as. A query function that parses its rows
+/// refers to it, so no parameter of that function may take the name.
+const ZOD_IMPORT_NAME: &str = "z";
+
+/// Make `naming` mangle a parameter called `name`, so it cannot shadow a module-level binding.
+fn reserve_binding(naming: &mut scythe_backend::naming::NamingConfig, name: &str) {
+    if !naming.reserved_bindings.iter().any(|reserved| reserved == name) {
+        naming.reserved_bindings.push(name.to_string());
     }
 }
 
@@ -1348,15 +1359,21 @@ impl CodegenBackend for TypescriptPgBackend {
         if let Some(value) = options.get("batch_transaction") {
             self.batch_transaction = TsBatchTransaction::from_option(value)?;
         }
-        if let Some(value) = options.get("zod_parse") {
-            self.zod_parse = parse_bool_option("zod_parse", value)?;
-        }
-        if self.zod_parse && self.row_type != TsRowType::Zod {
+        let zod_parse = options
+            .get("zod_parse")
+            .map(|value| parse_bool_option("zod_parse", value))
+            .transpose()?
+            .unwrap_or(self.zod_parse);
+        if zod_parse && self.row_type != TsRowType::Zod {
             return Err(ScytheError::new(
                 ErrorCode::InvalidConfig,
                 "zod_parse = true needs row_type = \"zod\": there is no schema to parse rows with otherwise"
                     .to_string(),
             ));
+        }
+        self.zod_parse = zod_parse;
+        if zod_parse {
+            reserve_binding(&mut self.manifest.naming, ZOD_IMPORT_NAME);
         }
 
         // Plain `.js` has no `type`/`interface` alias syntax and no `as T`
@@ -3169,6 +3186,11 @@ export function registerScytheTypeParsers(parsers) {
                 "SELECT id FROM users WHERE id > $1 AND id < $2 AND id <> $3",
                 [false, false, false],
             ),
+            ("SELECT id FROM users WHERE id >= $1 LIMIT $1", [false, false, false]),
+            (
+                "SELECT id FROM users WHERE id >= $1 LIMIT $2 OFFSET $3",
+                [false, true, true],
+            ),
         ];
         let backend = TypescriptPgBackend::new("postgresql").unwrap();
         for (sql, are_numbers) in cases {
@@ -3185,6 +3207,24 @@ export function registerScytheTypeParsers(parsers) {
                 );
             }
         }
+    }
+
+    /// A placeholder that also feeds an int8 comparison keeps the configured type, so a caller
+    /// passing an exact `bigint` is not narrowed to a `number`.
+    #[test]
+    fn test_a_placeholder_shared_by_a_predicate_and_a_row_count_keeps_the_int8_type() {
+        let backend = backend_with(&[("bigint", "bigint")]);
+        let query = paged_query(
+            "SELECT id FROM users WHERE id >= $1 LIMIT $1",
+            ["bound", "unused", "other"],
+        );
+        let query_fn = crate::generate_with_backend(&query, &backend)
+            .unwrap()
+            .query_fn
+            .unwrap();
+
+        assert!(query_fn.contains("bound: bigint"), "got:\n{query_fn}");
+        assert!(!query_fn.contains("bound: number"), "got:\n{query_fn}");
     }
 
     #[test]
@@ -3418,6 +3458,50 @@ export function registerScytheTypeParsers(parsers) {
         }
     }
 
+    /// A parameter called `z` would shadow the Zod import the parse call goes through.
+    #[test]
+    fn test_zod_parse_keeps_a_parameter_called_z_from_shadowing_the_zod_import() {
+        let query = paged_query("SELECT id FROM users WHERE id = $1", ["z", "b", "c"]);
+        let parsing = backend_with(&[("row_type", "zod"), ("zod_parse", "true")]);
+        let query_fn = crate::generate_with_backend(&query, &parsing)
+            .unwrap()
+            .query_fn
+            .unwrap();
+
+        assert!(query_fn.contains("z_: string"), "got:\n{query_fn}");
+        assert!(!query_fn.contains("z: string"), "got:\n{query_fn}");
+        assert!(
+            query_fn.contains("z.array(PageUsersRowSchema).parse(rows)"),
+            "got:\n{query_fn}"
+        );
+
+        let plain = backend_with(&[("row_type", "zod")]);
+        let query_fn = crate::generate_with_backend(&query, &plain).unwrap().query_fn.unwrap();
+        assert!(query_fn.contains("z: string"), "got:\n{query_fn}");
+    }
+
+    /// A rejected configuration leaves the backend as it was.
+    #[test]
+    fn test_a_rejected_zod_parse_is_not_retained() {
+        let mut backend = TypescriptPgBackend::new("postgresql").unwrap();
+        backend
+            .apply_options(&std::collections::HashMap::from([(
+                "zod_parse".to_string(),
+                "true".to_string(),
+            )]))
+            .expect_err("zod_parse without row_type = zod must be rejected");
+
+        backend
+            .apply_options(&std::collections::HashMap::from([(
+                "row_type".to_string(),
+                "zod".to_string(),
+            )]))
+            .unwrap();
+
+        let many = query_fn_for(&backend, "ListUsers", QueryCommand::Many);
+        assert!(!many.contains(".parse("), "got:\n{many}");
+    }
+
     #[test]
     fn test_zod_parse_false_needs_no_zod_row_type() {
         let backend = backend_with(&[("zod_parse", "false")]);
@@ -3454,6 +3538,31 @@ export function registerScytheTypeParsers(parsers) {
         let mut query = users_query(name, QueryCommand::One);
         query.row_name = Some(row_name.to_string());
         query
+    }
+
+    #[test]
+    fn test_named_row_type_rejects_names_typescript_cannot_declare() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        for name in ["class", "enum", "await", "string", "number", "unknown"] {
+            let err = crate::generate_with_backend(&named_users_query("GetUser", name), &backend)
+                .expect_err("a reserved word cannot name an interface");
+            assert_eq!(err.code, scythe_core::errors::ErrorCode::InvalidAnnotation, "{name}");
+            assert!(
+                err.message.starts_with(&format!("@row '{name}' (query 'GetUser')")),
+                "{err}"
+            );
+        }
+        for name in ["UserRow", "Type", "Class_"] {
+            let result = crate::generate_with_backend(&named_users_query("GetUser", name), &backend).unwrap();
+            assert!(
+                result
+                    .row_struct
+                    .as_deref()
+                    .unwrap()
+                    .contains(&format!("export interface {name} {{")),
+                "{name}"
+            );
+        }
     }
 
     /// #324: queries naming one row type share a single declaration, and the functions use it.

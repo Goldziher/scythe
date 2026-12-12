@@ -218,7 +218,8 @@ INSERT INTO users (id, email) VALUES ($1, $2) RETURNING id, email;
 ```
 
 The TypeScript backends emit `UserRow` once and use it as the return type of both functions. The
-name is used verbatim and must be an identifier. `@row` needs `@returns :one`, `:opt` or `:many`
+name is used verbatim and must be an identifier that TypeScript can declare a type under: a reserved
+word such as `class` or a predefined type such as `string` is rejected. `@row` needs `@returns :one`, `:opt` or `:many`
 (it is rejected on `:exec`, `:grouped` and the other commands) and may appear once per query. Two
 queries that declare the same name with different columns fail generation with an error naming
 both queries. Backends other than the TypeScript ones ignore `@row` and keep the per-query

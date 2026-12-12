@@ -124,8 +124,8 @@ fn typescript_pg_encodes_a_composite_param_as_postgres_text() {
         "must encode the composite before binding it; got:\n{query_fn}"
     );
     assert!(
-        composite_def.contains("function encodeAddress(value: Address | null): string | null"),
-        "must generate a nullable whole-composite encoder; got:\n{composite_def}"
+        composite_def.contains("export function encodeAddress(value: Address | null): string | null"),
+        "must generate an exported nullable whole-composite encoder (per-file modules import it); got:\n{composite_def}"
     );
     assert!(
         composite_def.contains("replaceAll(\"\\\\\", \"\\\\\\\\\").replaceAll('\\\"', '\\\"\\\"')"),
@@ -152,8 +152,8 @@ fn typescript_kysely_encodes_a_composite_param_as_postgres_text() {
         "must encode the composite before binding it; got:\n{query_fn}"
     );
     assert!(
-        composite_def.contains("function encodeAddress(value: Address | null): string | null"),
-        "must generate a nullable whole-composite encoder; got:\n{composite_def}"
+        composite_def.contains("export function encodeAddress(value: Address | null): string | null"),
+        "must generate an exported nullable whole-composite encoder (per-file modules import it); got:\n{composite_def}"
     );
     assert!(
         composite_def.contains("return `(${encode(value.street)},${encode(value.zipCode)})`;"),

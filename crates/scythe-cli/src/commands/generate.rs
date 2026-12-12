@@ -618,6 +618,52 @@ fn per_file_module_paths(query_files: &[String], root: &Path, extension: &str) -
     Ok(ModulePaths { shared, per_file })
 }
 
+/// Where `path` lands on disk, whether or not it exists yet: absolute, with `.` and `..` applied
+/// and every symlink along its existing part resolved. Two spellings of one destination
+/// (`gen` and `gen/sub/..`) give equal results, so output claims compare destinations rather than
+/// strings.
+///
+/// A `..` is applied after resolving what precedes it, since a symlink may lead elsewhere than
+/// the lexical parent. A part that cannot be resolved (it does not exist, or is not a directory)
+/// stays as written.
+fn destination_identity(path: &Path) -> std::path::PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut resolved = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                resolved = resolve_existing_prefix(&resolved);
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolve_existing_prefix(&resolved)
+}
+
+/// `path` with its longest existing prefix canonicalized (symlinks resolved) and the rest, which
+/// has no file system entry yet, appended unchanged.
+fn resolve_existing_prefix(path: &Path) -> std::path::PathBuf {
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            return missing
+                .iter()
+                .rev()
+                .fold(canonical, |resolved, name| resolved.join(name));
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// The relative ES module specifier `module` imports the shared module through.
 fn shared_module_specifier(module: &Path) -> String {
     let depth = module.components().count().saturating_sub(1);
@@ -766,8 +812,9 @@ fn run_generate_inner(
 
     let mut per_file_outputs: Vec<PerFileOutput> = Vec::new();
     // Across every `[[sql]]` block: two blocks writing one file clobber each other just like two
-    // targets of one block. Each path maps to the block and backend that claimed it.
-    let mut seen_paths: AHashMap<String, String> = AHashMap::new();
+    // targets of one block. Each destination (see `destination_identity`) maps to the block and
+    // backend that claimed it.
+    let mut seen_paths: AHashMap<std::path::PathBuf, String> = AHashMap::new();
     for sql_config in &config.sql {
         eprintln!(
             "[{}] {} schema...",
@@ -919,16 +966,18 @@ fn run_generate_inner(
         // wins and the first target's generated code simply vanishes with
         // no error. Detected up front (before either is written) rather
         // than left for `scythe check`'s SC-PRV03 to notice after the fact,
-        // and across `[[sql]]` blocks as well as within one.
+        // and across `[[sql]]` blocks as well as within one. A file is identified by where it
+        // lands on disk, not by how its path is spelled.
         // See #207.
         for (target, backend, output_dir, layout) in &resolved {
             for module in target_module_paths(backend.as_ref(), *layout, &query_files, &query_root)? {
-                let full_path = Path::new(output_dir).join(&module).to_string_lossy().into_owned();
+                let full_path = Path::new(output_dir).join(&module);
                 let claimant = format!("[{}] target '{}'", sql_config.name, target.backend);
-                if let Some(existing) = seen_paths.insert(full_path.clone(), claimant.clone()) {
+                if let Some(existing) = seen_paths.insert(destination_identity(&full_path), claimant.clone()) {
                     return Err(format!(
-                        "{existing} and {claimant} both write '{full_path}'; give one of them a distinct \
-                         `output` directory so neither silently overwrites the other's generated code"
+                        "{existing} and {claimant} both write '{}'; give one of them a distinct \
+                         `output` directory so neither silently overwrites the other's generated code",
+                        full_path.display()
                     )
                     .into());
                 }
@@ -978,12 +1027,29 @@ fn run_generate_inner(
     // After every block has written: a file another target of this run wrote is never an orphan,
     // wherever it sits relative to this target's directory.
     let written_paths: AHashSet<std::path::PathBuf> = written.iter().map(std::path::PathBuf::from).collect();
-    for output in &per_file_outputs {
-        for removed in remove_orphaned_modules(output, &written_paths)? {
+    remove_stale_modules(&per_file_outputs, &written_paths, *validation_failed)?;
+
+    Ok(())
+}
+
+/// Delete the generated modules of every per-file target that this run did not write, reporting
+/// each one removed.
+///
+/// A run whose output failed `--validate-output` deletes nothing: the files it did not write may be
+/// all that is left of a working build.
+fn remove_stale_modules(
+    per_file_outputs: &[PerFileOutput],
+    written: &AHashSet<std::path::PathBuf>,
+    validation_failed: bool,
+) -> Result<(), String> {
+    if validation_failed {
+        return Ok(());
+    }
+    for output in per_file_outputs {
+        for removed in remove_orphaned_modules(output, written)? {
             eprintln!("removed stale generated file {}", removed.display());
         }
     }
-
     Ok(())
 }
 
@@ -1003,22 +1069,46 @@ struct PerFileOutput {
 /// the shared module once nothing is shared, the modules of removed query files, and the
 /// single-layout file of an earlier configuration. Returns the paths deleted.
 ///
-/// Only a file is deleted that has the target's extension, carries a scythe provenance header
-/// naming the target's backend and engine, and is not in `written`. A file without the header, or
-/// one that cannot be read as text, was not generated by scythe and is never touched. Dot
-/// directories and `node_modules` are not entered, and a symlink is neither followed nor deleted.
-/// Directories left empty by a deletion are removed; the output directory itself is not.
-///
-/// A file written by another configuration for the same backend and engine into a directory below
-/// this output directory cannot be told apart from this target's own stale file: give each
-/// configuration an output directory that does not contain another's.
+/// Only a file is deleted that [`find_orphaned_modules`] lists. Directories left empty by a
+/// deletion are removed; the output directory itself is not.
 fn remove_orphaned_modules(
     output: &PerFileOutput,
     written: &AHashSet<std::path::PathBuf>,
 ) -> Result<Vec<std::path::PathBuf>, String> {
-    let mut removed = Vec::new();
-    remove_orphans_under(&output.dir, output, written, &mut removed)?;
-    Ok(removed)
+    let orphans = find_orphaned_modules(output, written)?;
+    for path in &orphans {
+        std::fs::remove_file(path)
+            .map_err(|e| format!("failed to remove stale generated file '{}': {e}", path.display()))?;
+        for directory in path
+            .ancestors()
+            .skip(1)
+            .take_while(|ancestor| *ancestor != output.dir.as_path())
+        {
+            if !remove_dir_if_empty(directory)? {
+                break;
+            }
+        }
+    }
+    Ok(orphans)
+}
+
+/// The generated modules under a per-file target's output directory that `written` does not list.
+///
+/// Only a file with the target's extension that carries a complete scythe provenance header
+/// naming the target's backend and engine is listed. A file without it, or one that cannot be
+/// read as text, was not generated by scythe and is never touched. Dot directories and
+/// `node_modules` are not entered, and a symlink is neither followed nor listed.
+///
+/// A file written by another configuration for the same backend and engine into a directory below
+/// this output directory cannot be told apart from this target's own stale file: give each
+/// configuration an output directory that does not contain another's.
+fn find_orphaned_modules(
+    output: &PerFileOutput,
+    written: &AHashSet<std::path::PathBuf>,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut found = Vec::new();
+    collect_orphans_under(&output.dir, output, written, &mut found)?;
+    Ok(found)
 }
 
 /// Directory names never searched for stale files: dependency trees and tool state, which may
@@ -1027,11 +1117,11 @@ fn is_skipped_directory(name: &std::ffi::OsStr) -> bool {
     name == "node_modules" || name.to_string_lossy().starts_with('.')
 }
 
-fn remove_orphans_under(
+fn collect_orphans_under(
     dir: &Path,
     output: &PerFileOutput,
     written: &AHashSet<std::path::PathBuf>,
-    removed: &mut Vec<std::path::PathBuf>,
+    found: &mut Vec<std::path::PathBuf>,
 ) -> Result<(), String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -1046,23 +1136,16 @@ fn remove_orphans_under(
     for entry in entries {
         let entry = entry.map_err(|e| format!("failed to list '{}' for stale generated files: {e}", dir.display()))?;
         let path = entry.path();
-        // `file_type` does not follow symlinks, so a link is neither descended into nor deleted.
+        // `file_type` does not follow symlinks, so a link is neither descended into nor listed.
         let kind = entry
             .file_type()
             .map_err(|e| format!("failed to inspect '{}': {e}", path.display()))?;
         if kind.is_dir() {
-            if is_skipped_directory(&entry.file_name()) {
-                continue;
-            }
-            let before = removed.len();
-            remove_orphans_under(&path, output, written, removed)?;
-            if removed.len() > before {
-                remove_dir_if_empty(&path)?;
+            if !is_skipped_directory(&entry.file_name()) {
+                collect_orphans_under(&path, output, written, found)?;
             }
         } else if kind.is_file() && is_orphaned_module(&path, output, written) {
-            std::fs::remove_file(&path)
-                .map_err(|e| format!("failed to remove stale generated file '{}': {e}", path.display()))?;
-            removed.push(path);
+            found.push(path);
         }
     }
     Ok(())
@@ -1071,7 +1154,9 @@ fn remove_orphans_under(
 /// Whether `path` is a file of `output`'s own that this run no longer writes.
 ///
 /// Reads only the lines a provenance header can sit in ([`PROVENANCE_SCAN_LINES`]); a file that
-/// cannot be opened or read as text is not one scythe generated.
+/// cannot be opened or read as text is not one scythe generated. The header must carry every
+/// field `scythe check` requires: a file that merely mentions the sentinel with a few of them is
+/// not scythe's to delete.
 fn is_orphaned_module(path: &Path, output: &PerFileOutput, written: &AHashSet<std::path::PathBuf>) -> bool {
     if path
         .extension()
@@ -1090,12 +1175,14 @@ fn is_orphaned_module(path: &Path, output: &PerFileOutput, written: &AHashSet<st
         return false;
     };
     parse_provenance_header(&leading.join("\n")).is_some_and(|header| {
-        header.backend.as_deref() == Some(output.backend.as_str())
+        header.is_complete()
+            && header.backend.as_deref() == Some(output.backend.as_str())
             && header.engine.as_deref() == Some(output.engine.as_str())
     })
 }
 
-fn remove_dir_if_empty(dir: &Path) -> Result<(), String> {
+/// Remove `dir` when it holds nothing. Returns whether it was empty.
+fn remove_dir_if_empty(dir: &Path) -> Result<bool, String> {
     let is_empty = std::fs::read_dir(dir)
         .map_err(|e| format!("failed to list '{}': {e}", dir.display()))?
         .next()
@@ -1103,7 +1190,7 @@ fn remove_dir_if_empty(dir: &Path) -> Result<(), String> {
     if is_empty {
         std::fs::remove_dir(dir).map_err(|e| format!("failed to remove empty directory '{}': {e}", dir.display()))?;
     }
-    Ok(())
+    Ok(is_empty)
 }
 
 /// Read the per-target manifest overlay at `manifest_path` and merge it into
@@ -2851,6 +2938,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    all_violations.extend(verify_stale_modules(&config.sql, base_dir, provenance_severities));
+
     let mut findings: Vec<Finding> = all_violations
         .iter()
         .filter(|qv| !matches!(qv.severity, Severity::Off))
@@ -3444,6 +3533,78 @@ fn verify_provenance(
     violations
 }
 
+/// Report the generated modules that sit in a per-file target's output directory but that no
+/// target of any `[[sql]]` block in `configs` writes any more.
+///
+/// A query file that moves keeps its fingerprint, so its old module still verifies against the
+/// current queries and the missing module at the new path is skipped like any absent artifact:
+/// without this, the stale module would sit beside the real ones with no drift signal at all.
+/// Reported as query drift (SC-PRV08): the generated output no longer matches the query set.
+/// Every block is consulted because two blocks may write modules into one directory.
+///
+/// Like [`verify_provenance`], this returns findings rather than failing: a target that cannot be
+/// resolved here is already reported there.
+fn verify_stale_modules(
+    configs: &[SqlConfig],
+    base_dir: &Path,
+    severities: ProvenanceSeverities,
+) -> Vec<QueryViolation> {
+    let mut current: AHashSet<std::path::PathBuf> = AHashSet::new();
+    let mut per_file_targets: Vec<(String, PerFileOutput)> = Vec::new();
+    for sql_config in configs {
+        let Ok(targets) = resolve_gen_targets(sql_config) else {
+            continue;
+        };
+        for target in targets {
+            let Ok(backend) = get_backend(&target.backend, &sql_config.engine) else {
+                continue;
+            };
+            let output_dir = base_dir.join(&target.output);
+            let Ok(artifacts) = target_artifact_paths(sql_config, base_dir, &target, &*backend, &output_dir) else {
+                continue;
+            };
+            current.extend(artifacts);
+            if uses_per_file_layout(&target, &*backend).unwrap_or(false) {
+                per_file_targets.push((
+                    format!("{}:{}", sql_config.name, target.backend),
+                    PerFileOutput {
+                        dir: output_dir,
+                        extension: backend.output_extension().to_string(),
+                        backend: backend.name().to_string(),
+                        engine: scythe_codegen::provenance::sanitize_field(&sql_config.engine).into_owned(),
+                    },
+                ));
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+    let mut reported: AHashSet<std::path::PathBuf> = AHashSet::new();
+    for (label, output) in &per_file_targets {
+        match find_orphaned_modules(output, &current) {
+            Ok(orphans) => violations.extend(orphans.into_iter().filter(|path| reported.insert(path.clone())).map(
+                |path| QueryViolation {
+                    query_name: label.clone(),
+                    rule_id: Cow::Borrowed("SC-PRV08"),
+                    severity: severities.query_drift,
+                    message: format!(
+                        "{}: stale generated module -- no current query file maps to it (a query file was \
+                         moved, renamed or removed); run `scythe generate` to refresh and remove it",
+                        path.display()
+                    ),
+                },
+            )),
+            Err(e) => violations.push(QueryViolation {
+                query_name: label.clone(),
+                rule_id: Cow::Borrowed("SC-PRV07"),
+                severity: severities.unverifiable,
+                message: format!("cannot verify provenance: {e} (run `scythe generate` for the full diagnosis)"),
+            }),
+        }
+    }
+    violations
+}
+
 /// Every file `generate_for_backend` writes for one target, in the order it
 /// writes them.
 ///
@@ -3461,6 +3622,11 @@ fn artifact_paths(backend: &dyn CodegenBackend, output_dir: &Path) -> Vec<std::p
     paths
 }
 
+/// Whether `target` writes `output_layout = "per_file"` on a backend that supports it.
+fn uses_per_file_layout(target: &ResolvedGenTarget, backend: &dyn CodegenBackend) -> Result<bool, String> {
+    Ok(output_layout(target)? == OutputLayout::PerFile && backend.supports_per_file_output())
+}
+
 /// Every file `target` writes, for provenance verification: [`artifact_paths`] under the
 /// default layout, and under `output_layout = "per_file"` the shared module plus one module per
 /// query file -- the same set [`per_file_module_paths`] gives generation.
@@ -3474,8 +3640,7 @@ fn target_artifact_paths(
     backend: &dyn CodegenBackend,
     output_dir: &Path,
 ) -> Result<Vec<std::path::PathBuf>, String> {
-    let layout = output_layout(target)?;
-    if layout == OutputLayout::Single || !backend.supports_per_file_output() {
+    if !uses_per_file_layout(target, backend)? {
         return Ok(artifact_paths(backend, output_dir));
     }
     let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))
@@ -7393,6 +7558,83 @@ backend = \"rust-sqlx\"
             plain.for_backend(rust.as_ref()),
             named.for_backend(rust.as_ref()),
             "rust ignores @row, so its fingerprint must not move"
+        );
+    }
+
+    const COMPLETE_TS_HEADER: &str =
+        "// scythe:provenance v=1.0.0 backend=typescript-pg engine=postgresql schema=sch1:0123456789abcdef\n";
+
+    fn typescript_pg_output(dir: &Path) -> PerFileOutput {
+        PerFileOutput {
+            dir: dir.to_path_buf(),
+            extension: "ts".to_string(),
+            backend: "typescript-pg".to_string(),
+            engine: "postgresql".to_string(),
+        }
+    }
+
+    #[test]
+    fn remove_stale_modules_deletes_nothing_after_a_failed_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("stale.ts");
+        std::fs::write(&stale, format!("{COMPLETE_TS_HEADER}export const x = 1;\n")).unwrap();
+        let outputs = [typescript_pg_output(dir.path())];
+
+        remove_stale_modules(&outputs, &AHashSet::new(), true).unwrap();
+        assert!(stale.exists(), "a run that failed validation must not delete");
+
+        remove_stale_modules(&outputs, &AHashSet::new(), false).unwrap();
+        assert!(!stale.exists(), "a clean run deletes the stale module");
+    }
+
+    #[test]
+    fn orphan_detection_needs_a_complete_provenance_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = typescript_pg_output(dir.path());
+        let partial = "// scythe:provenance backend=typescript-pg engine=postgresql\nexport const x = 1;\n";
+        let complete = format!("{COMPLETE_TS_HEADER}export const x = 1;\n");
+        for (name, content, is_orphan) in [("partial.ts", partial, false), ("complete.ts", complete.as_str(), true)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(
+                is_orphaned_module(&path, &output, &AHashSet::new()),
+                is_orphan,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn destination_identity_equates_spellings_of_one_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("gen/sub")).unwrap();
+        let direct = destination_identity(&dir.path().join("gen/_common.ts"));
+
+        for spelling in [
+            "gen/sub/../_common.ts",
+            "gen/./_common.ts",
+            "gen/missing/../_common.ts",
+            "gen/missing/deeper/../../_common.ts",
+        ] {
+            assert_eq!(destination_identity(&dir.path().join(spelling)), direct, "{spelling}");
+        }
+        assert_ne!(destination_identity(&dir.path().join("gen/sub/_common.ts")), direct);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_identity_follows_symlinks_before_applying_parent_components() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("real/inner")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real/inner"), dir.path().join("link")).unwrap();
+
+        assert_eq!(
+            destination_identity(&dir.path().join("link/../out.ts")),
+            destination_identity(&dir.path().join("real/out.ts")),
+        );
+        assert_eq!(
+            destination_identity(&dir.path().join("link/out.ts")),
+            destination_identity(&dir.path().join("real/inner/out.ts")),
         );
     }
 }

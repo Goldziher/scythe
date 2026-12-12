@@ -218,6 +218,46 @@ pub fn honours_named_rows(manifest: &BackendManifest) -> bool {
     manifest.backend.language == "typescript"
 }
 
+/// Names TypeScript reserves for its predefined types: `interface string {}` is a compile error
+/// (TS2427) although `string` is no reserved word.
+const TS_PREDEFINED_TYPE_NAMES: [&str; 12] = [
+    "any",
+    "bigint",
+    "boolean",
+    "never",
+    "null",
+    "number",
+    "object",
+    "string",
+    "symbol",
+    "undefined",
+    "unknown",
+    "void",
+];
+
+/// Reject a `-- @row` name the target language cannot declare a type under.
+///
+/// The name is emitted verbatim (see [`named_row_type`]), so `@row class` would otherwise write
+/// `export interface class` and fail only when the generated file is compiled. A TypeScript
+/// manifest lists its reserved words in `[naming] reserved_bindings`; the predefined type names
+/// are rejected as well.
+fn check_named_row_type_name(analyzed: &AnalyzedQuery, manifest: &BackendManifest) -> Result<(), ScytheError> {
+    let Some(name) = named_row_type(analyzed, manifest) else {
+        return Ok(());
+    };
+    let is_reserved =
+        manifest.naming.reserved_bindings.contains(&name) || TS_PREDEFINED_TYPE_NAMES.contains(&name.as_str());
+    if is_reserved {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@row '{name}' (query '{}') is a reserved word in TypeScript and cannot name a type; choose another name, \
+             e.g. `{}Row`",
+            analyzed.name,
+            to_pascal_case(&name)
+        )));
+    }
+    Ok(())
+}
+
 /// Determine the struct name for a query (named row, model struct or row struct).
 fn determine_struct_name(analyzed: &AnalyzedQuery, manifest: &BackendManifest) -> String {
     if let Some(named) = named_row_type(analyzed, manifest) {
@@ -308,6 +348,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
 
     if needs_row_struct && !analyzed.columns.is_empty() {
         if named_row_type(analyzed, manifest).is_some() {
+            check_named_row_type_name(analyzed, manifest)?;
             // The doc name is the shared type's own name, not this query's: two queries
             // declaring one row type must render byte-identical declarations, or the file
             // assembler would see a conflict where there is none.

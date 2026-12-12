@@ -38,7 +38,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deleted when the run fails. Two `[[sql]]` blocks that write the same file are an
   error naming both. Per-file module paths are relative to the static prefix of the
   `queries` glob, so adding a query file in a sibling directory does not rename
-  existing modules.
+  existing modules. The provenance header must be complete (version, backend,
+  engine, schema) for a file to count as generated, nothing is deleted when
+  `--validate-output` fails, and output directories are compared by where they
+  resolve on disk, so `gen` and `gen/sub/..` collide.
+- `scythe check` reports (SC-PRV08) a generated per-file module that no query
+  file maps to any more, such as the one a moved query file leaves behind.
+- `typescript-pg` and `typescript-kysely` export the composite `encode<Name>`
+  function, so a per-file query module can import it from `_common.ts`.
+- `typescript-pg` with `zod_parse = true` binds a parameter named `z` as `z_`, so
+  it cannot shadow the Zod import.
+- `-- @row` rejects names TypeScript cannot declare a type under (`class`,
+  `string`, ...) with an error naming the query.
+- `typescript-pg`: a placeholder that is both compared and used as a row count
+  (`WHERE id >= $1 LIMIT $1`) keeps its int8 type instead of becoming `number`;
+  a PostgreSQL `E'...'` string with an escaped quote no longer hides a later
+  `LIMIT $N` from that detection.
+- `output_layout = "per_file"` no longer mistakes the contents of a multi-line SQL
+  literal, or a non-ASCII enum name such as `État`, for imports and exports when
+  it splits modules.
 - The analyzer types `FETCH FIRST $N ROWS ONLY` like `LIMIT $N`.
 - `FETCH FIRST $N PERCENT ROWS ONLY` binds `$N` as a `float64` parameter named
   `fetch_percent` instead of leaving it out of the generated signature.
@@ -50,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bigint = "string"` they were `string`, so callers passing a numeric string
   must now pass a number; under `bigint = "bigint"` they were `bigint` and are
   now `number`.
+- Every backend: the `LIMIT`, `OFFSET` and `FETCH` placeholders of an
+  `INSERT ... SELECT` source now yield `limit_val` / `offset_val` parameters (they
+  were left out, so the statement was sent with an unbound `$N`); the generated
+  function gains an argument and the query's `queries=` fingerprint changes.
 - Every backend: `FETCH FIRST $N ROWS ONLY` now yields the `limit_val`
   parameter (it was not extracted before), so the generated function gains an
   argument and the query's `queries=` provenance fingerprint changes. Run
@@ -64,7 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   ```typescript
   import { types } from "pg";
-  import { registerScytheTypeParsers } from "./generated/queries";
+  import { registerScytheTypeParsers } from "./generated/queries.js";
 
   registerScytheTypeParsers(types);
   ```

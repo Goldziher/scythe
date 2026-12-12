@@ -617,6 +617,36 @@ SELECT id, name, email FROM users WHERE id = $1;",
     }
 
     #[test]
+    fn test_insert_select_registers_the_row_count_placeholders_of_its_source() {
+        let catalog = make_catalog();
+        let cases: [(&str, Vec<(&str, &str)>); 3] = [
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts WHERE id > $1 LIMIT $2 OFFSET $3",
+                vec![("id", "int32"), ("limit_val", "int64"), ("offset_val", "int64")],
+            ),
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts FETCH FIRST $1 ROWS ONLY",
+                vec![("limit_val", "int64")],
+            ),
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts FETCH FIRST $1 PERCENT ROWS ONLY",
+                vec![("fetch_percent", "float64")],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let query = parse_query(&format!("-- @name Archive\n-- @returns :exec\n{sql};")).unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected, "{sql}");
+        }
+    }
+
+    #[test]
     fn test_fetch_percent_placeholder_is_not_an_int64_row_limit() {
         let catalog = make_catalog();
         let query = parse_query(

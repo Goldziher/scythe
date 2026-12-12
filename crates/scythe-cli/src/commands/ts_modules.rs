@@ -13,8 +13,11 @@ use std::collections::BTreeMap;
 pub(super) type ExportedName = (String, bool);
 
 /// The names a TypeScript module exports at its top level.
+///
+/// Comments and the contents of string and template literals are ignored, so a line inside a
+/// multi-line SQL literal that reads like a declaration exports nothing.
 pub(super) fn exported_names(module: &str) -> Vec<ExportedName> {
-    module
+    mask_code(module)
         .lines()
         .filter_map(|line| {
             let declaration = line.strip_prefix("export ")?;
@@ -42,7 +45,7 @@ pub(super) fn prune_unused_imports(module: &str) -> String {
     let masked_text = mask_code(module);
     let masked: Vec<&str> = masked_text.lines().collect();
 
-    let statements = import_statements(&lines);
+    let statements = import_statements(&lines, &masked);
     let rest: String = masked
         .iter()
         .enumerate()
@@ -108,7 +111,7 @@ pub(super) fn import_shared_declarations(module: &str, shared_exports: &[Exporte
     let import = format!("{keyword} {{ {names} }} from \"{specifier}\";");
 
     let mut lines: Vec<&str> = module.lines().collect();
-    let insert_at = leading_import_block_end(&lines);
+    let insert_at = leading_import_block_end(&code.lines().collect::<Vec<_>>());
     lines.insert(insert_at, &import);
     if insert_at == 0 {
         lines.insert(1, "");
@@ -118,8 +121,10 @@ pub(super) fn import_shared_declarations(module: &str, shared_exports: &[Exporte
     out
 }
 
+/// Whether `c` can be part of a TypeScript identifier. Unicode letters and digits count: enum and
+/// type names derived from non-ASCII SQL names (`"état"` -> `État`) are emitted as written.
 fn is_identifier_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+    c.is_alphanumeric() || c == '_' || c == '$'
 }
 
 /// Whether `word` occurs in `text` as a whole identifier.
@@ -195,7 +200,8 @@ impl ImportStatement {
 }
 
 /// The line index just past the statement that starts at `lines[start]`: the first line from there
-/// that ends in `;`, or the end of the module when none does.
+/// that ends in `;`, or the end of the module when none does. `lines` are masked (see
+/// [`mask_code`]), so a trailing comment does not hide the `;`.
 fn statement_end(lines: &[&str], start: usize) -> usize {
     lines[start..]
         .iter()
@@ -204,16 +210,18 @@ fn statement_end(lines: &[&str], start: usize) -> usize {
 }
 
 /// Every import statement in `lines`, in order. A statement runs from a line starting with
-/// `import ` to the first line ending in `;`.
-fn import_statements(lines: &[&str]) -> Vec<ImportStatement> {
+/// `import ` to the first line ending in `;`. `masked` is `lines` with comments and literals
+/// blanked: statements are located in it, so an `import`-looking line inside a multi-line string
+/// or template literal is not one, and are parsed from `lines`, which still holds their specifiers.
+fn import_statements(lines: &[&str], masked: &[&str]) -> Vec<ImportStatement> {
     let mut statements = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        if !lines[index].starts_with("import ") {
+        if !masked[index].starts_with("import ") {
             index += 1;
             continue;
         }
-        let end = statement_end(lines, index);
+        let end = statement_end(masked, index);
         if let Some(statement) = parse_import(&lines[index..end].join(" "), index, end) {
             statements.push(statement);
         }
@@ -271,7 +279,7 @@ fn parse_import(text: &str, start: usize, end: usize) -> Option<ImportStatement>
 
 /// The line index just past the module's leading import block: after the last import statement
 /// (named, side-effect or `import x = require()`) that precedes all other code. Leading comments
-/// and blank lines may sit between statements.
+/// and blank lines may sit between statements. `lines` are masked (see [`mask_code`]).
 fn leading_import_block_end(lines: &[&str]) -> usize {
     let mut insert_at = 0;
     let mut index = 0;
@@ -280,11 +288,7 @@ fn leading_import_block_end(lines: &[&str]) -> usize {
         if lines[index].starts_with("import ") {
             index = statement_end(lines, index);
             insert_at = index;
-        } else if trimmed.is_empty()
-            || trimmed.starts_with("//")
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*')
-        {
+        } else if trimmed.is_empty() {
             index += 1;
         } else {
             break;
@@ -631,5 +635,57 @@ mod tests {
                 "{module}"
             );
         }
+    }
+
+    #[test]
+    fn exported_names_ignores_declaration_lookalikes_inside_literals_and_comments() {
+        let module = "export const sql = `SELECT '\nexport interface Phantom {\n' AS text`;\n\
+                      /*\nexport const Ghost = 1;\n*/\nexport interface Real {\n}\n";
+
+        assert_eq!(
+            exported_names(module),
+            vec![("sql".to_string(), false), ("Real".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn exported_names_keeps_non_ascii_identifiers_whole() {
+        let module =
+            "export type \u{c9}tat = \"a\" | \"b\";\nexport const \u{c9}tatValues = [\"a\", \"b\"] as const;\n";
+
+        assert_eq!(
+            exported_names(module),
+            vec![("\u{c9}tat".to_string(), true), ("\u{c9}tatValues".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn contains_word_treats_non_ascii_letters_as_part_of_the_identifier() {
+        let cases = [
+            ("let x: \u{c9}tat;", "\u{c9}tat", true),
+            ("let x: Pr\u{e9}\u{c9}tat;", "\u{c9}tat", false),
+            ("let x: \u{c9}tats;", "\u{c9}tat", false),
+        ];
+        for (text, word, expected) in cases {
+            assert_eq!(contains_word(text, word), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn import_shared_declarations_imports_a_non_ascii_shared_name() {
+        let module = "export function f(): \u{c9}tat {}\n";
+        let shared = vec![("\u{c9}tat".to_string(), true)];
+
+        assert_eq!(
+            import_shared_declarations(module, &shared, "./_common.js"),
+            "import type { \u{c9}tat } from \"./_common.js\";\n\nexport function f(): \u{c9}tat {}\n"
+        );
+    }
+
+    #[test]
+    fn prune_unused_imports_leaves_import_lookalikes_inside_a_template_literal() {
+        let module = "import type { PoolClient } from \"pg\";\n\nexport const sql = `SELECT '\nimport { Ghost } from \"ghost\";\n' AS text`;\nexport function f(c: PoolClient) {}\n";
+
+        assert_eq!(prune_unused_imports(module), module);
     }
 }

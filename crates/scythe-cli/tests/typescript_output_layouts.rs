@@ -128,7 +128,9 @@ SELECT id, name FROM users WHERE id = $1;
     );
     assert!(text.contains("'UserRow'"), "the error must name the row type: {text}");
     assert!(text.contains("different bodies"), "{text}");
-    assert!(text.contains("GetUser") && text.contains("GetUserName"), "{text}");
+    for label in ["query 'GetUser'", "query 'GetUserName'"] {
+        assert!(text.contains(label), "the error must name {label}: {text}");
+    }
 }
 
 #[test]
@@ -872,4 +874,77 @@ fn per_file_layout_with_zod_imports_an_enum_exported_as_type_and_value_once() {
         assert_eq!(enum_entries, 1, "{import}");
         assert!(!names.contains(&"type InvoiceStatus"), "{import}");
     }
+}
+
+#[test]
+fn two_blocks_naming_one_directory_by_different_paths_are_rejected() {
+    for second_output in ["gen/sub/..", "gen/./", "gen/nowhere/.."] {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("gen/sub")).unwrap();
+        write_query(dir.path(), "qa/users.sql", USERS_SQL);
+        write_query(dir.path(), "qb/invoices.sql", INVOICES_SQL);
+        let config_path = write_blocks(
+            dir.path(),
+            &[
+                per_file_block("first", "qa", "gen"),
+                per_file_block("second", "qb", second_output),
+            ],
+        );
+
+        let output = run("generate", &config_path);
+
+        let text = combined_output(&output);
+        assert!(!output.status.success(), "{second_output}: {text}");
+        assert!(text.contains("both write"), "{second_output}: {text}");
+    }
+}
+
+#[test]
+fn regenerating_keeps_a_file_that_only_mentions_a_partial_provenance_header() {
+    let dir = TempDir::new().unwrap();
+    let config_path = per_file_project(dir.path());
+    generate_ok(&config_path);
+    let partial = "// scythe:provenance backend=typescript-pg engine=postgresql\nexport const mine = 1;\n";
+    std::fs::write(dir.path().join("gen/notes.ts"), partial).unwrap();
+
+    generate_ok(&config_path);
+
+    assert_eq!(read(dir.path(), "gen/notes.ts"), partial);
+}
+
+#[test]
+fn check_reports_the_stale_module_a_moved_query_file_leaves_behind() {
+    let dir = TempDir::new().unwrap();
+    let config_path = per_file_project(dir.path());
+    generate_ok(&config_path);
+    check_ok(&config_path);
+
+    std::fs::rename(
+        dir.path().join("queries/billing/invoices.sql"),
+        dir.path().join("queries/invoices.sql"),
+    )
+    .unwrap();
+    let output = run("check", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "a stale module must fail check: {text}");
+    assert!(
+        text.lines().any(|line| line.contains("SC-PRV08")
+            && line.contains("stale generated module")
+            && line.contains("billing")),
+        "SC-PRV08 must name the module left at the old path: {text}"
+    );
+
+    generate_ok(&config_path);
+    assert!(!dir.path().join("gen/billing/invoices.ts").exists());
+    assert!(dir.path().join("gen/invoices.ts").exists());
+    check_ok(&config_path);
+}
+
+#[test]
+fn check_is_clean_when_nothing_was_generated_yet() {
+    let dir = TempDir::new().unwrap();
+    let config_path = per_file_project(dir.path());
+
+    check_ok(&config_path);
 }

@@ -1298,20 +1298,23 @@ pub fn wrap_final_return_in_parse(body: &str, parser: &str) -> Result<String, Sc
     Ok(format!("{}{parser}.parse({expr});\n", &body[..expr_start]))
 }
 
-/// The `$N` positions that bound a result's row count: the placeholder right after `LIMIT` or
-/// `OFFSET`, or after `FETCH FIRST` / `FETCH NEXT`, in `sql`.
+/// The `$N` positions that only ever bound a result's row count: every occurrence of the
+/// placeholder sits right after `LIMIT` or `OFFSET`, or after `FETCH FIRST` / `FETCH NEXT`, in
+/// `sql`.
 ///
 /// Those clauses are the one place a caller always holds a plain JS number, while the analyzer
 /// types the placeholder `int64` (`bigint`) -- so a driver that returns `int8` as a string would
-/// otherwise force a `string` parameter on `LIMIT $1`. `LIMIT ALL`, a literal count and an
-/// expression (`LIMIT LEAST($1, 100)`) bind no placeholder directly and yield nothing.
+/// otherwise force a `string` parameter on `LIMIT $1`. A placeholder that is also compared or
+/// assigned elsewhere (`WHERE id >= $1 LIMIT $1`) is a real int8 value too and is not listed: its
+/// parameter keeps the configured int8 type. `LIMIT ALL`, a literal count and an expression
+/// (`LIMIT LEAST($1, 100)`) bind no placeholder directly and yield nothing.
 ///
 /// Comments, string literals, quoted identifiers and dollar-quoted bodies are blanked first, so
 /// text inside them never counts.
 pub fn limit_offset_param_positions(sql: &str) -> Vec<i64> {
     let masked = mask_sql_text(sql);
     let tokens = sql_tokens(&masked);
-    let mut positions = Vec::new();
+    let mut bound = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         let operand = match token.to_ascii_lowercase().as_str() {
             "limit" | "offset" => index + 1,
@@ -1319,10 +1322,19 @@ pub fn limit_offset_param_positions(sql: &str) -> Vec<i64> {
             _ => continue,
         };
         if let Some(position) = tokens.get(operand).and_then(|operand| placeholder_position(operand)) {
-            positions.push(position);
+            bound.push(position);
         }
     }
-    positions
+    let occurrences = |positions: &[i64], wanted: i64| positions.iter().filter(|position| **position == wanted).count();
+    let used: Vec<i64> = tokens.iter().filter_map(|token| placeholder_position(token)).collect();
+    let mut exclusive: Vec<i64> = bound
+        .iter()
+        .copied()
+        .filter(|position| occurrences(&bound, *position) == occurrences(&used, *position))
+        .collect();
+    exclusive.sort_unstable();
+    exclusive.dedup();
+    exclusive
 }
 
 /// Whether `token` is the `FIRST` or `NEXT` of a `FETCH FIRST|NEXT <count> ROWS` clause.
@@ -1391,7 +1403,12 @@ fn masked_span_end(chars: &[char], start: usize) -> Option<usize> {
                 .map_or(chars.len(), |offset| start + offset),
         ),
         '/' if next == Some('*') => Some(block_comment_end(chars, start)),
-        quote @ ('\'' | '"') => Some(quoted_end(chars, start, quote)),
+        quote @ ('\'' | '"') => Some(quoted_end(
+            chars,
+            start,
+            quote,
+            quote == '\'' && is_escape_string(chars, start),
+        )),
         '$' => dollar_quote_end(chars, start),
         _ => None,
     }
@@ -1420,11 +1437,23 @@ fn block_comment_end(chars: &[char], start: usize) -> usize {
     chars.len()
 }
 
+/// Whether the single quote at `chars[start]` opens a PostgreSQL escape string (`E'...'`), whose
+/// backslash escapes the next character, quote included.
+fn is_escape_string(chars: &[char], start: usize) -> bool {
+    let is_prefix = start > 0 && matches!(chars[start - 1], 'e' | 'E');
+    let is_standalone = start < 2 || !(chars[start - 2].is_alphanumeric() || matches!(chars[start - 2], '_' | '$'));
+    is_prefix && is_standalone
+}
+
 /// End of the `quote`-delimited literal or identifier starting at `start`; a doubled quote is an
-/// escaped one.
-fn quoted_end(chars: &[char], start: usize, quote: char) -> usize {
+/// escaped one, and so is any character after a backslash when `backslash_escapes` is set.
+fn quoted_end(chars: &[char], start: usize, quote: char, backslash_escapes: bool) -> usize {
     let mut index = start + 1;
     while index < chars.len() {
+        if backslash_escapes && chars[index] == '\\' {
+            index += 2;
+            continue;
+        }
         if chars[index] == quote {
             if chars.get(index + 1) == Some(&quote) {
                 index += 2;
@@ -2202,7 +2231,7 @@ mod tests {
 
     #[test]
     fn limit_offset_param_positions_finds_the_bound_placeholders() {
-        let cases: [(&str, Vec<i64>); 17] = [
+        let cases: [(&str, Vec<i64>); 25] = [
             ("SELECT id FROM users LIMIT $1", vec![1]),
             ("SELECT id FROM users ORDER BY id LIMIT $2 OFFSET $3", vec![2, 3]),
             ("select id from users limit  $10", vec![10]),
@@ -2223,6 +2252,14 @@ mod tests {
             ("SELECT id /* OFFSET $9 */ FROM users WHERE id = $1", vec![]),
             ("SELECT 'LIMIT $9' AS note, \"limit\" FROM users WHERE id = $1", vec![]),
             ("SELECT $tag$ LIMIT $9 $tag$ FROM users WHERE id = $1 LIMIT $2", vec![2]),
+            ("SELECT id FROM users WHERE note = E'it\\'s' LIMIT $1", vec![1]),
+            ("SELECT id FROM users WHERE note = e'a\\\\' LIMIT $1", vec![1]),
+            ("SELECT id FROM users WHERE note = E'it''s LIMIT $9' LIMIT $1", vec![1]),
+            ("SELECT id FROM users WHERE note = 'it\\' LIMIT $1", vec![1]),
+            ("SELECT id FROM users WHERE id >= $1 LIMIT $1", vec![]),
+            ("SELECT id FROM users WHERE id >= $1 LIMIT $2", vec![2]),
+            ("SELECT id FROM users LIMIT $1 OFFSET $1", vec![1]),
+            ("SELECT id FROM users WHERE id < $2 LIMIT $1 OFFSET $2", vec![1]),
         ];
         for (sql, expected) in cases {
             let mut positions = limit_offset_param_positions(sql);
