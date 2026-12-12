@@ -158,7 +158,7 @@ RETURNING id, name, email, status, created_at
 /** Execute a query returning no rows. */
 export async function updateUserEmail(
 	sql: Sql,
-	email: string,
+	email: string | null,
 	id: number,
 ): Promise<void> {
 	await sql`
