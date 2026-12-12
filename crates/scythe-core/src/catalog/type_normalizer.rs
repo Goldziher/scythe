@@ -221,13 +221,19 @@ pub(crate) fn normalize_data_type(
     }
 }
 
+/// The lookup key of one part of an object name: its lowercased identifier, or
+/// `None` for a part that is not an identifier (a function-call part).
+pub(crate) fn object_name_part_key(part: &sqlparser::ast::ObjectNamePart) -> Option<String> {
+    match part {
+        sqlparser::ast::ObjectNamePart::Identifier(ident) => Some(ident.value.to_lowercase()),
+        _ => None,
+    }
+}
+
 pub(crate) fn object_name_to_key(name: &ObjectName) -> String {
     name.0
         .iter()
-        .map(|part| match part {
-            sqlparser::ast::ObjectNamePart::Identifier(ident) => ident.value.to_lowercase(),
-            _ => String::new(),
-        })
+        .map(|part| object_name_part_key(part).unwrap_or_default())
         .collect::<Vec<_>>()
         .join(".")
 }

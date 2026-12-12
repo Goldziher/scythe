@@ -549,8 +549,8 @@ mod tests {
                 "SELECT o.[a?b] AS value FROM orders o",
             ),
             (
-                "SELECT [a?b] FROM t WHERE x = $2 AND y = $1",
-                "SELECT [a?b] FROM t WHERE x = @p2 AND y = @p1",
+                "SELECT [a $1] FROM t WHERE x = $2 AND y = $1",
+                "SELECT [a $1] FROM t WHERE x = @p2 AND y = @p1",
             ),
         ];
         for (sql, expected) in cases {

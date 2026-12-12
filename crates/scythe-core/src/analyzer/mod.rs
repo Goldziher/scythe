@@ -1195,6 +1195,110 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         }
     }
 
+    /// `DELETE u FROM users u JOIN posts p ON ...`: the target's joined
+    /// relations are in scope, and their `ON` placeholders bind before `WHERE`.
+    #[test]
+    fn test_mysql_delete_target_joins_are_in_scope() {
+        let catalog = mysql_users_and_posts();
+        let cases = [
+            (
+                "DELETE u FROM users u JOIN posts p ON p.id = ? WHERE u.id = ?;",
+                vec![(1, "id_1", "int32"), (2, "id_2", "int32")],
+            ),
+            (
+                "DELETE u FROM users u JOIN posts p ON u.id = p.user_id AND p.title = ? WHERE u.id = ?;",
+                vec![(1, "title", "string"), (2, "id", "int32")],
+            ),
+            (
+                "DELETE u FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE p.title = ?;",
+                vec![(1, "title", "string")],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let query = crate::parser::parse_query_with_dialect(
+                &format!("-- @name Q\n-- @returns :exec\n{sql}"),
+                &SqlDialect::MySQL,
+            )
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let params: Vec<(i64, &str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.position, p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_mysql_delete_target_joins_do_not_hide_unknown_columns() {
+        let catalog = mysql_users_and_posts();
+        let query = crate::parser::parse_query_with_dialect(
+            "-- @name Q\n-- @returns :exec\n\
+             DELETE u FROM users u JOIN posts p ON p.user_id = u.id WHERE p.nope = ?;",
+            &SqlDialect::MySQL,
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    fn mysql_users_and_posts() -> Catalog {
+        Catalog::from_ddl_with_dialect(
+            &[
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);",
+            ],
+            &SqlDialect::MySQL,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_update_set_target_with_an_unknown_qualifier_is_rejected() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET zz.name = $1 WHERE u.id = $2;").unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert_eq!(error.message, "column \"name\" does not exist");
+    }
+
+    #[test]
+    fn test_update_set_target_keeps_the_case_of_a_quoted_column() {
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE events (id INTEGER PRIMARY KEY, \"createdAt\" TEXT NOT NULL);"]).unwrap();
+        for sql in [
+            "UPDATE events SET \"createdAt\" = $1 WHERE id = $2;",
+            "UPDATE events e SET e.\"createdAt\" = $1 WHERE e.id = $2;",
+        ] {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :exec\n{sql}")).unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let types: Vec<(i64, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.position, p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(types, [(1, "string"), (2, "int32")], "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_update_tuple_target_types_each_column_from_its_own_value() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users SET (name, age) = ($1, $2) WHERE id = $3;")
+                .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(i64, &str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.position, p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [(1, "name", "string"), (2, "age", "int32"), (3, "id", "int32")]);
+    }
+
     /// A bare name that is a column of some source is that column, so a
     /// relation alias of the same name never hides an ambiguity.
     #[test]

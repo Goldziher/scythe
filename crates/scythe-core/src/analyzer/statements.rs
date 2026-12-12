@@ -1,4 +1,4 @@
-use sqlparser::ast::{self, Expr, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{self, Expr, ObjectName, SelectItem, SetExpr, Statement};
 
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
@@ -9,34 +9,38 @@ use super::types::*;
 /// The pseudo-relation holding the row proposed for insertion in `ON CONFLICT DO UPDATE`.
 const EXCLUDED_ALIAS: &str = "excluded";
 
-/// The `ON` condition of a join, if it has one.
+/// The `ON` condition of a join, if it has one. Every operator is listed, so
+/// a join kind a new `sqlparser` adds is a compile error here.
 fn join_on_condition(operator: &ast::JoinOperator) -> Option<&Expr> {
     use ast::JoinOperator::{
-        Anti, AsOf, CrossJoin, FullOuter, Inner, Join, Left, LeftAnti, LeftOuter, LeftSemi, Right, RightAnti,
-        RightOuter, RightSemi, Semi, StraightJoin,
+        Anti, ArrayJoin, AsOf, CrossApply, CrossJoin, FullOuter, Inner, InnerArrayJoin, Join, Left, LeftAnti,
+        LeftArrayJoin, LeftOuter, LeftSemi, OuterApply, Right, RightAnti, RightOuter, RightSemi, Semi, StraightJoin,
     };
-    let (Join(constraint)
-    | Inner(constraint)
-    | Left(constraint)
-    | LeftOuter(constraint)
-    | Right(constraint)
-    | RightOuter(constraint)
-    | FullOuter(constraint)
-    | CrossJoin(constraint)
-    | Semi(constraint)
-    | LeftSemi(constraint)
-    | RightSemi(constraint)
-    | Anti(constraint)
-    | LeftAnti(constraint)
-    | RightAnti(constraint)
-    | StraightJoin(constraint)
-    | AsOf { constraint, .. }) = operator
-    else {
-        return None;
+    let constraint = match operator {
+        Join(constraint)
+        | Inner(constraint)
+        | Left(constraint)
+        | LeftOuter(constraint)
+        | Right(constraint)
+        | RightOuter(constraint)
+        | FullOuter(constraint)
+        | CrossJoin(constraint)
+        | Semi(constraint)
+        | LeftSemi(constraint)
+        | RightSemi(constraint)
+        | Anti(constraint)
+        | LeftAnti(constraint)
+        | RightAnti(constraint)
+        | StraightJoin(constraint)
+        | AsOf { constraint, .. } => constraint,
+        CrossApply | OuterApply | ArrayJoin | LeftArrayJoin | InnerArrayJoin => return None,
     };
     match constraint {
         ast::JoinConstraint::On(condition) => Some(condition),
-        _ => None,
+        ast::JoinConstraint::Using(_)
+        | ast::JoinConstraint::UsingAlias(..)
+        | ast::JoinConstraint::Natural
+        | ast::JoinConstraint::None => None,
     }
 }
 
@@ -551,9 +555,10 @@ impl<'a> Analyzer<'a> {
 
         if let (Some(do_update), Some(scope)) = (do_update, &scope) {
             for assign in &do_update.assignments {
-                let col_name = assignment_target_name(&assign.target);
-                if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                    self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
+                for (target_table, column, value) in assigned_values(assign, scope, &table_name)? {
+                    if let Some(col_type) = self.get_column_type(target_table, &column) {
+                        self.collect_param_from_expr_with_type(value, &col_type, &column);
+                    }
                 }
             }
             let excluded = self.scope_with_alias(&table_name, Some(&ast::Ident::new(EXCLUDED_ALIAS)))?;
@@ -650,17 +655,12 @@ impl<'a> Analyzer<'a> {
         }
 
         // Placeholders bind in source order: the target's joins, then SET, then WHERE.
-        for condition in table
-            .joins
-            .iter()
-            .filter_map(|join| join_on_condition(&join.join_operator))
-        {
-            self.collect_params_from_where(condition, &scope);
-        }
+        self.collect_target_join_params(table, &scope);
         for assign in assignments {
-            let (target_table, col_name) = assigned_column(&assign.target, &scope, &table_name);
-            if let Some(col_type) = self.get_column_type(target_table, &col_name) {
-                self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
+            for (target_table, column, value) in assigned_values(assign, &scope, &table_name)? {
+                if let Some(col_type) = self.get_column_type(target_table, &column) {
+                    self.collect_param_from_expr_with_type(value, &col_type, &column);
+                }
             }
         }
         self.reject_unknown_assignment_columns(assignments, &scope, None)?;
@@ -729,6 +729,19 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
+    /// Collect the placeholders of the `ON` conditions of the relations joined
+    /// to an `UPDATE` / `DELETE` target (MySQL's `UPDATE users u JOIN posts p
+    /// ON ...`, `DELETE u FROM users u JOIN posts p ON ...`).
+    fn collect_target_join_params(&mut self, target: &ast::TableWithJoins, scope: &Scope) {
+        for condition in target
+            .joins
+            .iter()
+            .filter_map(|join| join_on_condition(&join.join_operator))
+        {
+            self.collect_params_from_where(condition, scope);
+        }
+    }
+
     pub(super) fn analyze_delete(
         &mut self,
         delete: &ast::Delete,
@@ -737,12 +750,13 @@ impl<'a> Analyzer<'a> {
         let Some(target) = tables.first() else {
             return Err(ScytheError::syntax("DELETE requires a target table"));
         };
-        let mut scope = self.build_scope_for_target(&target.relation)?;
+        let mut scope = self.build_scope_for_target_with_joins(target)?;
         if let Some(ref using) = delete.using {
             let using_scope = self.build_scope_from_from(using)?;
             scope.sources.extend(using_scope.sources);
         }
 
+        self.collect_target_join_params(target, &scope);
         if let Some(ref selection) = delete.selection {
             self.collect_params_from_where(selection, &scope);
         }
@@ -826,29 +840,74 @@ impl<'a> Analyzer<'a> {
     }
 }
 
-/// The table and column an `UPDATE ... SET` assignment writes. A qualified
-/// target (`SET p.title = ...`, as MySQL's multi-table `UPDATE` allows) names
-/// the source with that alias or table name; an unqualified one, or a
-/// qualifier that names no source, writes `target_table`.
-fn assigned_column<'a>(target: &ast::AssignmentTarget, scope: &'a Scope, target_table: &'a str) -> (&'a str, String) {
-    let ast::AssignmentTarget::ColumnName(name) = target else {
-        return (target_table, assignment_target_name(target));
+/// The `(table, column, value)` triples an assignment writes. A tuple target
+/// (`SET (a, b) = ($1, $2)`) pairs each column with its own value; one whose
+/// value is not a tuple of the same length (`SET (a, b) = (SELECT ...)`) has no
+/// per-column value to type.
+fn assigned_values<'a>(
+    assign: &'a ast::Assignment,
+    scope: &'a Scope,
+    target_table: &'a str,
+) -> Result<Vec<(&'a str, String, &'a Expr)>, ScytheError> {
+    let (names, values): (Vec<&ObjectName>, Vec<&Expr>) = match (&assign.target, &assign.value) {
+        (ast::AssignmentTarget::ColumnName(name), value) => (vec![name], vec![value]),
+        (ast::AssignmentTarget::Tuple(names), Expr::Tuple(values)) => (names.iter().collect(), values.iter().collect()),
+        (ast::AssignmentTarget::Tuple(names), value) => (names.iter().collect(), vec![value]),
     };
-    let parts: Vec<String> = name
-        .0
-        .iter()
-        .filter_map(|part| part.as_ident())
-        .map(|ident| ident.value.to_lowercase())
-        .collect();
-    let [.., qualifier, column] = parts.as_slice() else {
-        return (target_table, assignment_target_name(target));
+    if names.len() != values.len() {
+        return Ok(Vec::new());
+    }
+    names
+        .into_iter()
+        .zip(values)
+        .map(|(name, value)| {
+            let (table, column) = assigned_column(name, scope, target_table)?;
+            Ok((table, column, value))
+        })
+        .collect()
+}
+
+/// The table and column an assignment target writes. A qualified target
+/// (`SET p.title = ...`, as MySQL's multi-table `UPDATE` allows) names a source
+/// of `scope` by its alias or table name, like a column reference does
+/// (`resolve_column_in_scope`); a qualifier that names none is an unknown
+/// column. An unqualified target writes `target_table`. When the scope has no
+/// source at all the target table is not in the catalog, which is no error
+/// elsewhere in a DML statement, so the target keeps `target_table`.
+fn assigned_column<'a>(
+    name: &ObjectName,
+    scope: &'a Scope,
+    target_table: &'a str,
+) -> Result<(&'a str, String), ScytheError> {
+    let identifiers: Vec<&ast::Ident> = name.0.iter().filter_map(|part| part.as_ident()).collect();
+    let Some((column, qualifier)) = identifiers.split_last() else {
+        return Err(ScytheError::syntax("an assignment target must name a column"));
     };
-    let table = scope
+    let column = quoted_sql_name(column);
+    if qualifier.is_empty() || scope.sources.is_empty() {
+        return Ok((target_table, column));
+    }
+    let qualifier: Vec<String> = qualifier.iter().map(|part| part.value.to_lowercase()).collect();
+    match scope
         .sources
         .iter()
-        .find(|source| &source.alias == qualifier || &source.table_name == qualifier)
-        .map_or(target_table, |source| source.table_name.as_str());
-    (table, column.clone())
+        .find(|source| source_has_qualifier(source, &qualifier))
+    {
+        Some(source) => Ok((source.table_name.as_str(), column)),
+        None => Err(ScytheError::unknown_column(&column)),
+    }
+}
+
+/// Whether `qualifier` (the lowercased parts before a column) names `source`:
+/// its alias, or its table name with or without the schema (`posts` and
+/// `db.posts` both name `db.posts`).
+fn source_has_qualifier(source: &ScopeSource, qualifier: &[String]) -> bool {
+    if source.alias == qualifier.join(".") {
+        return true;
+    }
+    let table: Vec<&str> = source.table_name.split('.').collect();
+    let qualifier: Vec<&str> = qualifier.iter().map(String::as_str).collect();
+    table.ends_with(&qualifier) || qualifier.ends_with(&table)
 }
 
 #[cfg(test)]
@@ -944,5 +1003,138 @@ mod union_sql_type_tests {
             "mismatched sql_types across a UNION must fall back to the neutral type; got sql_type = {:?}",
             notes.sql_type
         );
+    }
+}
+
+#[cfg(test)]
+mod assignment_target_tests {
+    use super::*;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    fn source(alias: &str, table_name: &str) -> ScopeSource {
+        ScopeSource {
+            alias: alias.to_string(),
+            table_name: table_name.to_string(),
+            columns: Vec::new(),
+            nullable_from_join: false,
+        }
+    }
+
+    fn assignment(target: &str, value: &str) -> ast::Assignment {
+        let sql = format!("UPDATE t SET {target} = {value}");
+        let Statement::Update(update) = Parser::parse_sql(&PostgreSqlDialect {}, &sql).unwrap().remove(0) else {
+            unreachable!("{sql} is an UPDATE");
+        };
+        update.assignments.into_iter().next().unwrap()
+    }
+
+    fn resolve(target: &str, sources: Vec<ScopeSource>) -> Result<(String, String), ScytheError> {
+        let scope = Scope { sources };
+        let assign = assignment(target, "1");
+        let triples = assigned_values(&assign, &scope, "fallback")?;
+        assert_eq!(triples.len(), 1, "{target}");
+        Ok((triples[0].0.to_string(), triples[0].1.clone()))
+    }
+
+    #[test]
+    fn should_resolve_an_assignment_target_to_its_table_and_column() {
+        let cases = [
+            ("\"P\".title", vec![source("p", "posts")], ("posts", "title")),
+            ("P.title", vec![source("p", "posts")], ("posts", "title")),
+            ("posts.title", vec![source("p", "posts")], ("posts", "title")),
+            ("posts.title", vec![source("posts", "posts")], ("posts", "title")),
+            (
+                "db.posts.title",
+                vec![source("posts", "db.posts")],
+                ("db.posts", "title"),
+            ),
+            ("posts.title", vec![source("p", "db.posts")], ("db.posts", "title")),
+            ("db.posts.title", vec![source("p", "posts")], ("posts", "title")),
+            ("p.\"createdAt\"", vec![source("p", "posts")], ("posts", "createdAt")),
+            ("p.createdAt", vec![source("p", "posts")], ("posts", "createdat")),
+            ("\"createdAt\"", vec![source("p", "posts")], ("fallback", "createdAt")),
+            ("title", vec![source("p", "posts")], ("fallback", "title")),
+            (
+                "u.name",
+                vec![source("u", "users"), source("p", "posts")],
+                ("users", "name"),
+            ),
+            (
+                "p.title",
+                vec![source("u", "users"), source("p", "posts")],
+                ("posts", "title"),
+            ),
+            ("p.title", Vec::new(), ("fallback", "title")),
+        ];
+        for (target, sources, (table, column)) in cases {
+            let resolved = resolve(target, sources).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert_eq!(resolved, (table.to_string(), column.to_string()), "{target}");
+        }
+    }
+
+    #[test]
+    fn should_reject_an_assignment_qualifier_that_names_no_source() {
+        let cases = [
+            ("zz.name", vec![source("u", "users")]),
+            ("other.posts.title", vec![source("p", "db.posts")]),
+            ("db.users.name", vec![source("u", "app.users")]),
+        ];
+        for (target, sources) in cases {
+            let error = resolve(target, sources).unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnknownColumn, "{target}");
+            let column = target.rsplit('.').next().unwrap();
+            assert_eq!(error.message, format!("column \"{column}\" does not exist"), "{target}");
+        }
+    }
+
+    #[test]
+    fn should_pair_each_tuple_target_with_its_own_value() {
+        let scope = Scope {
+            sources: vec![source("u", "users")],
+        };
+        let assign = assignment("(name, \"Email\")", "($1, $2 + 1)");
+        let pairs: Vec<(String, String)> = assigned_values(&assign, &scope, "users")
+            .unwrap()
+            .into_iter()
+            .map(|(table, column, value)| (format!("{table}.{column}"), value.to_string()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("users.name".to_string(), "$1".to_string()),
+                ("users.Email".to_string(), "$2 + 1".to_string())
+            ]
+        );
+
+        for (target, value) in [("(a, b)", "(SELECT 1, 2)"), ("(a, b)", "($1)")] {
+            let assign = assignment(target, value);
+            assert!(
+                assigned_values(&assign, &scope, "users").unwrap().is_empty(),
+                "{target} = {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_find_an_on_condition_only_on_joins_that_have_one() {
+        let condition = Expr::Identifier(ast::Ident::new("ok"));
+        let on = || ast::JoinConstraint::On(condition.clone());
+        let operators = [
+            (ast::JoinOperator::Join(on()), Some(&condition)),
+            (ast::JoinOperator::Left(on()), Some(&condition)),
+            (ast::JoinOperator::StraightJoin(on()), Some(&condition)),
+            (ast::JoinOperator::Inner(ast::JoinConstraint::Natural), None),
+            (ast::JoinOperator::Inner(ast::JoinConstraint::None), None),
+            (ast::JoinOperator::Inner(ast::JoinConstraint::Using(Vec::new())), None),
+            (ast::JoinOperator::CrossApply, None),
+            (ast::JoinOperator::OuterApply, None),
+            (ast::JoinOperator::ArrayJoin, None),
+            (ast::JoinOperator::LeftArrayJoin, None),
+            (ast::JoinOperator::InnerArrayJoin, None),
+        ];
+        for (operator, expected) in operators {
+            assert_eq!(join_on_condition(&operator), expected, "{operator:?}");
+        }
     }
 }

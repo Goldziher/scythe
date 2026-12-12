@@ -13,9 +13,11 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::sql_scan::{LexOptions, Token, code_tokens, is_identifier_byte, sql_outside_mask};
+use crate::sql_scan::{LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask};
 
-use type_normalizer::{ident_to_lower, normalize_data_type, object_name_to_key, object_name_to_raw_name};
+use type_normalizer::{
+    ident_to_lower, normalize_data_type, object_name_part_key, object_name_to_key, object_name_to_raw_name,
+};
 
 pub use builder::{
     CatalogBuilder, CatalogObjectName, ColumnDefinition, CompositeDefinition, CompositeFieldDefinition,
@@ -980,16 +982,13 @@ impl Catalog {
     /// The key of the table or view that holds the name a `CREATE` of `key`
     /// would give it, if any; see [`Self::has_relation_created_as`].
     fn relation_created_as(&self, key: &str) -> Option<String> {
-        if self.dialect != SqlDialect::PostgreSQL {
-            return self.tables.contains_key(key).then(|| key.to_string());
-        }
         let scope = self.scope();
-        let key = if key.contains('.') {
-            key.to_string()
-        } else {
+        let key = if scope.dialect == SqlDialect::PostgreSQL && !key.contains('.') {
             format!("{}.{key}", default_schema(scope.search_path))
+        } else {
+            key.to_string()
         };
-        resolve_key(&self.tables, &key, scope)
+        resolve_ddl_key(&self.tables, &key, scope)
     }
 
     /// Apply `DROP TABLE|VIEW|MATERIALIZED VIEW|TYPE`. Other object kinds
@@ -1031,7 +1030,7 @@ impl Catalog {
         label: &str,
         if_exists: bool,
     ) -> Result<(), ScytheError> {
-        let Some(resolved) = self.resolve_dropped_relation(key) else {
+        let Some(resolved) = resolve_ddl_key(&self.tables, key, self.scope()) else {
             return if if_exists {
                 Ok(())
             } else {
@@ -1050,15 +1049,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// The key of the table or view a `DROP` of `key` removes. Only PostgreSQL
-    /// resolves a name across schemas; other dialects drop the name as written.
-    fn resolve_dropped_relation(&self, key: &str) -> Option<String> {
-        if self.dialect != SqlDialect::PostgreSQL {
-            return self.tables.contains_key(key).then(|| key.to_string());
-        }
-        resolve_key(&self.tables, key, self.scope())
-    }
-
     /// Apply `DROP TYPE`. Enums, composites and domains share one namespace,
     /// so the name resolves to one key across all three before anything is
     /// removed: an unqualified name never drops two types of different schemas.
@@ -1070,7 +1060,7 @@ impl Catalog {
             .chain(self.domains.keys())
             .map(|type_key| (type_key.clone(), ()))
             .collect();
-        let Some(resolved) = resolve_key(&type_keys, key, self.scope()) else {
+        let Some(resolved) = resolve_ddl_key(&type_keys, key, self.scope()) else {
             return;
         };
         self.enums.remove(&resolved);
@@ -1081,7 +1071,7 @@ impl Catalog {
     }
 
     fn process_drop_domain(&mut self, key: &str) {
-        if let Some(resolved) = resolve_key(&self.domains, key, self.scope()) {
+        if let Some(resolved) = resolve_ddl_key(&self.domains, key, self.scope()) {
             self.remove_domain(&resolved);
         }
     }
@@ -1099,7 +1089,7 @@ impl Catalog {
         for descriptor in descriptors {
             let key = object_name_to_key(&descriptor.name);
             let Some(arguments) = descriptor.args else {
-                if let Some(resolved) = resolve_key(&self.functions, &key, self.scope()) {
+                if let Some(resolved) = resolve_ddl_key(&self.functions, &key, self.scope()) {
                     self.functions.remove(&resolved);
                 }
                 continue;
@@ -1111,7 +1101,7 @@ impl Catalog {
                 .collect();
             let has_signature =
                 |overloads: &Vec<Function>| overloads.iter().any(|function| input_signature(function) == signature);
-            let Some(resolved) = resolve_key_matching(&self.functions, &key, self.scope(), has_signature) else {
+            let Some(resolved) = resolve_ddl_key_matching(&self.functions, &key, self.scope(), has_signature) else {
                 continue;
             };
             if let Some(overloads) = self.functions.get_mut(&resolved) {
@@ -1593,7 +1583,7 @@ impl Catalog {
         if_exists: bool,
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
-        let Some(old_key) = resolve_key(&self.tables, source, self.scope()) else {
+        let Some(old_key) = resolve_ddl_key(&self.tables, source, self.scope()) else {
             return if if_exists {
                 Ok(())
             } else {
@@ -1601,8 +1591,8 @@ impl Catalog {
             };
         };
         let new_key = match (dialect, old_key.rsplit_once('.')) {
-            (SqlDialect::PostgreSQL, Some((schema, _))) => format!("{schema}.{}", final_key_part(new_name)),
-            (SqlDialect::PostgreSQL, None) => final_key_part(new_name),
+            (SqlDialect::PostgreSQL, Some((schema, _))) => format!("{schema}.{}", final_key_part(new_name)?),
+            (SqlDialect::PostgreSQL, None) => final_key_part(new_name)?,
             _ => object_name_to_key(new_name),
         };
         let target_exists = self
@@ -1708,7 +1698,7 @@ fn sqlite_strict(ct: &sqlparser::ast::CreateTable) -> bool {
 /// domain is named by the key it is registered under, so `d` and `public.d`
 /// are the same type and a domain stays distinct from its base type.
 fn function_sql_type(data_type: &DataType, domains: &AHashMap<String, DomainDef>, dialect: SqlDialect) -> String {
-    let domain_key = |name: &ObjectName| resolve_key(domains, &object_name_to_key(name), Scope::new(None, dialect));
+    let domain_key = |name: &ObjectName| resolve_ddl_key(domains, &object_name_to_key(name), Scope::new(None, dialect));
     match data_type {
         DataType::Custom(name, _) => {
             domain_key(name).unwrap_or_else(|| normalize_data_type(data_type, domains, dialect).0)
@@ -1734,7 +1724,7 @@ fn function_sql_type(data_type: &DataType, domains: &AHashMap<String, DomainDef>
 }
 
 fn get_table_mut<'a>(tables: &'a mut AHashMap<String, Table>, key: &str, scope: Scope<'_>) -> Option<&'a mut Table> {
-    let resolved = resolve_key(tables, key, scope)?;
+    let resolved = resolve_ddl_key(tables, key, scope)?;
     tables.get_mut(&resolved)
 }
 
@@ -1771,16 +1761,14 @@ fn take_leftmost_into(body: &mut SetExpr) -> Option<SelectInto> {
 }
 
 /// The lookup key of the final identifier of `name`, which may itself contain
-/// a dot when it is quoted (`"a.b"`).
-fn final_key_part(name: &ObjectName) -> String {
+/// a dot when it is quoted (`"a.b"`). A name with no identifier is a syntax
+/// error.
+fn final_key_part(name: &ObjectName) -> Result<String, ScytheError> {
     name.0
         .iter()
         .rev()
-        .find_map(|part| match part {
-            sqlparser::ast::ObjectNamePart::Identifier(ident) => Some(ident.value.to_lowercase()),
-            _ => None,
-        })
-        .unwrap_or_default()
+        .find_map(object_name_part_key)
+        .ok_or_else(|| ScytheError::syntax(format!("object name \"{name}\" has no identifier")))
 }
 
 /// The table a `SELECT ... INTO` creates, when its target is a plain name.
@@ -1845,9 +1833,8 @@ fn lookup_qualified<'a, T>(map: &'a AHashMap<String, T>, name: &str, scope: Scop
 
 /// The key under which `name` is registered in `map`, by the resolution rules
 /// documented on [`lookup_qualified`], which this is the single
-/// implementation of. DDL statements that name an existing object (`ALTER`,
-/// `DROP`) resolve through it too, so they always act on the object a query
-/// would see under that name.
+/// implementation of. Queries resolve through it; DDL statements that name an
+/// existing object go through [`resolve_ddl_key`].
 fn resolve_key<T>(map: &AHashMap<String, T>, name: &str, scope: Scope<'_>) -> Option<String> {
     resolve_key_matching(map, name, scope, |_| true)
 }
@@ -1887,6 +1874,28 @@ fn resolve_key_matching<T>(
         .filter(|key| key.ends_with(&suffix) && accepted(key))
         .min()
         .cloned()
+}
+
+/// The key under which a DDL statement (`ALTER`, `RENAME`, `DROP`) finds the
+/// existing object `name`. On PostgreSQL that is [`resolve_key`]: the search
+/// path, then `public`, then the first sorted schema. Other dialects have no
+/// such resolution, so the name must be the key as written.
+fn resolve_ddl_key<T>(map: &AHashMap<String, T>, name: &str, scope: Scope<'_>) -> Option<String> {
+    resolve_ddl_key_matching(map, name, scope, |_| true)
+}
+
+/// [`resolve_ddl_key`] restricted to entries `accept` approves.
+fn resolve_ddl_key_matching<T>(
+    map: &AHashMap<String, T>,
+    name: &str,
+    scope: Scope<'_>,
+    accept: impl Fn(&T) -> bool,
+) -> Option<String> {
+    if scope.dialect == SqlDialect::PostgreSQL {
+        return resolve_key_matching(map, name, scope, accept);
+    }
+    let lower = name.to_lowercase();
+    map.get(&lower).is_some_and(accept).then_some(lower)
 }
 
 /// The schema an unqualified name belongs to when nothing configures one.
@@ -2017,12 +2026,10 @@ fn is_drop_identity_of_column(sql: &str, tokens: &[Token], index: usize) -> bool
 /// separated by any amount of whitespace and comments. A quoted word never
 /// matches a keyword.
 fn starts_with_words(sql: &str, words: &[&str]) -> bool {
-    let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
-    tokens.len() >= words.len()
-        && words
-            .iter()
-            .zip(&tokens)
-            .all(|(word, token)| token.is_keyword(sql, word))
+    let mut tokens = code_token_iter(sql, LexOptions::POSTGRESQL);
+    words
+        .iter()
+        .all(|word| tokens.next().is_some_and(|token| token.is_keyword(sql, word)))
 }
 
 /// Byte offset of the first non-whitespace character in `s` at or after
@@ -4682,5 +4689,95 @@ ALTER TABLE ONLY public.orders
         let catalog =
             Catalog::from_ddl_with_dialect(&[&format!("{create} DROP TABLE app.users;")], &SqlDialect::MySQL).unwrap();
         assert_eq!(catalog.tables().count(), 0);
+    }
+
+    #[test]
+    fn should_resolve_every_ddl_name_outside_postgresql_as_written() {
+        let create = "CREATE TABLE app.users (id INT); CREATE VIEW app.recent AS SELECT 1 AS id;";
+        let unwritten = [
+            "ALTER TABLE users ADD COLUMN x INT",
+            "ALTER TABLE users DROP COLUMN id",
+            "ALTER TABLE users RENAME TO people",
+            "DROP TABLE users",
+            "DROP VIEW recent",
+        ];
+        for dialect in [SqlDialect::MySQL, SqlDialect::SQLite] {
+            for statement in unwritten {
+                let error = Catalog::from_ddl_with_dialect(&[&format!("{create} {statement};")], &dialect)
+                    .expect_err(&format!("{dialect:?}: {statement}"));
+                assert_eq!(
+                    error.code,
+                    crate::errors::ErrorCode::UnknownTable,
+                    "{dialect:?}: {statement}"
+                );
+            }
+            let written = format!("{create} ALTER TABLE app.users ADD COLUMN x INT; DROP TABLE app.users;");
+            let catalog = Catalog::from_ddl_with_dialect(&[&written], &dialect).unwrap();
+            assert_eq!(catalog.tables().count(), 1, "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn should_pair_alter_and_drop_on_one_name_outside_postgresql() {
+        let create = "CREATE TABLE app.users (id INT);";
+        for dialect in [SqlDialect::MySQL, SqlDialect::SQLite] {
+            let alter_then_drop = format!("{create} ALTER TABLE users ADD COLUMN x INT; DROP TABLE users;");
+            let error = Catalog::from_ddl_with_dialect(&[&alter_then_drop], &dialect).unwrap_err();
+            assert_eq!(error.code, crate::errors::ErrorCode::UnknownTable, "{dialect:?}");
+            assert_eq!(error.message, "table \"users\" does not exist", "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn should_check_a_rename_destination_exactly_outside_postgresql() {
+        let ddl = "CREATE TABLE t (id INT); CREATE TABLE archive.u (id INT); ALTER TABLE t RENAME TO u;";
+        for dialect in [SqlDialect::MySQL, SqlDialect::SQLite] {
+            let catalog =
+                Catalog::from_ddl_with_dialect(&[ddl], &dialect).unwrap_or_else(|e| panic!("{dialect:?}: {e}"));
+            let mut keys: Vec<&str> = catalog.tables().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["archive.u", "u"], "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn should_register_a_parenthesised_select_into() {
+        let cases = [
+            "(SELECT id AS key INTO copy FROM a);",
+            "((SELECT id AS key INTO copy FROM a));",
+        ];
+        for select in cases {
+            let ddl = format!("CREATE TABLE a (id INT NOT NULL); {select}");
+            let catalog = Catalog::from_ddl(&[ddl.as_str()]).unwrap_or_else(|e| panic!("{select}: {e}"));
+            let columns: Vec<(&str, bool)> = catalog
+                .get_table("copy")
+                .unwrap_or_else(|| panic!("{select}: copy must be registered"))
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.nullable))
+                .collect();
+            assert_eq!(columns, [("key", true)], "{select}");
+        }
+    }
+
+    #[test]
+    fn should_reject_an_object_name_without_an_identifier() {
+        let error = final_key_part(&ObjectName(Vec::new())).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::SyntaxError);
+        assert_eq!(error.message, "object name \"\" has no identifier");
+
+        let name = ObjectName::from(vec![
+            sqlparser::ast::Ident::new("Archive"),
+            sqlparser::ast::Ident::with_quote('"', "Mixed.Case"),
+        ]);
+        assert_eq!(final_key_part(&name).unwrap(), "mixed.case");
+    }
+
+    #[test]
+    fn should_lex_only_the_leading_tokens_a_prefix_check_needs() {
+        let sql = "ALTER /* c */ SEQUENCE s OWNED BY t.id";
+        let lazy: Vec<Token> = code_token_iter(sql, LexOptions::POSTGRESQL).take(2).collect();
+        assert_eq!(lazy, code_tokens(sql, LexOptions::POSTGRESQL)[..2]);
+        assert_eq!(&sql[lazy[1].span.clone()], "SEQUENCE");
     }
 }

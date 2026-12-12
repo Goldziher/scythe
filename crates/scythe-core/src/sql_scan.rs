@@ -135,36 +135,44 @@ impl Token {
 
 /// The tokens of `sql` in order, without whitespace and comments.
 pub(crate) fn code_tokens(sql: &str, options: LexOptions) -> Vec<Token> {
+    code_token_iter(sql, options).collect()
+}
+
+/// [`code_tokens`] one token at a time, so a caller that needs only the first
+/// few tokens lexes no further.
+pub(crate) fn code_token_iter(sql: &str, options: LexOptions) -> impl Iterator<Item = Token> + '_ {
     let bytes = sql.as_bytes();
-    let mut tokens = Vec::new();
     let mut index = 0usize;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        let (kind, end) = if let Some(end) = region_end(sql, index, options) {
-            if matches!(byte, b'-' | b'/') {
-                index = end;
+    std::iter::from_fn(move || {
+        while index < bytes.len() {
+            let byte = bytes[index];
+            let (kind, end) = if let Some(end) = region_end(sql, index, options) {
+                if matches!(byte, b'-' | b'/') {
+                    index = end;
+                    continue;
+                }
+                (TokenKind::Quoted, end)
+            } else if starts_word(byte) {
+                (TokenKind::Word, word_end(bytes, index))
+            } else if byte.is_ascii_whitespace() {
+                index += 1;
                 continue;
-            }
-            (TokenKind::Quoted, end)
-        } else if starts_word(byte) {
-            (TokenKind::Word, word_end(bytes, index))
-        } else if byte.is_ascii_whitespace() {
-            index += 1;
-            continue;
-        } else {
-            (TokenKind::Symbol, index + 1)
-        };
-        tokens.push(Token { kind, span: index..end });
-        index = end;
-    }
-    tokens
+            } else {
+                (TokenKind::Symbol, index + 1)
+            };
+            let token = Token { kind, span: index..end };
+            index = end;
+            return Some(token);
+        }
+        None
+    })
 }
 
 /// Byte length of the opening `$tag$` (or `$$`) delimiter at the start of
 /// `value`, or `None` when `value` does not start with one.
 ///
-/// A tag is empty or follows PostgreSQL's identifier rules without `$`: letters
-/// (including non-ASCII ones), digits after the first character, and
+/// A tag is empty or follows PostgreSQL's identifier rules without `$`: ASCII
+/// letters, any non-ASCII character, digits after the first character, and
 /// underscores. A tag never starts with a digit, so a positional placeholder
 /// (`$1`, `$1$2`) is never a delimiter.
 fn dollar_quote_delimiter(value: &str) -> Option<usize> {

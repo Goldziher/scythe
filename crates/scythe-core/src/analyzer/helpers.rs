@@ -273,16 +273,6 @@ pub(super) fn table_factor_name(tf: &TableFactor) -> String {
     }
 }
 
-pub(super) fn assignment_target_name(target: &ast::AssignmentTarget) -> String {
-    match target {
-        ast::AssignmentTarget::ColumnName(name) => object_name_to_string(name).to_lowercase(),
-        ast::AssignmentTarget::Tuple(names) => names
-            .first()
-            .map(|n| object_name_to_string(n).to_lowercase())
-            .unwrap_or_default(),
-    }
-}
-
 /// The SQL name an identifier denotes: a quoted identifier keeps its literal
 /// casing, an unquoted one is folded to lowercase. Shared by every path that
 /// turns an AST identifier into a column or parameter name (#296).

@@ -45,11 +45,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comment, string or dollar-quoted body, whose tag may hold non-ASCII letters, is not a directive, and psql
   client lines such as `\! echo don't` never hide one), so the `DROP` statements of a down section no longer
   empty the catalog.
-- `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve an unqualified name through the catalog's
-  `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to `public` and then to the
-  schema that sorts first. On PostgreSQL, a name qualified with the first schema of the `search_path`
-  (`public` when none is set) also matches a relation created without a schema; other dialects match names
-  as written, so `DROP TABLE users` no longer removes `app.users` there. Renaming a relation onto another
+- `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve a name the way the dialect does. On
+  PostgreSQL an unqualified name resolves through the catalog's `search_path` when one is set
+  (`CatalogBuilder::search_path`), otherwise to `public` and then to the schema that sorts first, and a name
+  qualified with the first schema of the `search_path` (`public` when none is set) also matches a relation
+  created without a schema. On every other dialect the name must match as written, for `ALTER TABLE`,
+  `RENAME TO` and every `DROP` alike, so `ALTER TABLE users` and `DROP TABLE users` no longer find
+  `app.users` there (queries still resolve an unqualified name to it). Renaming a relation onto another
   existing relation of its schema, in either spelling, is an error (a table of another schema with that
   name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
   updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name. A
@@ -63,6 +65,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `a$$tag$` and `c$1` in a query file are read as identifiers by the code generators' scanners too (including
   `java-r2dbc` and `ruby-tiny-tds`): a `$` after an identifier character neither opens a dollar quote nor
   starts a `$N` placeholder.
+- A qualified `SET` target names a relation of the statement by its alias or table name, with or without the
+  schema (`SET p.title`, `SET posts.title`, `SET db.posts.title`), and a qualifier that names none is an
+  `UNKNOWN_COLUMN` error. A quoted column in a `SET` target keeps its case (`SET "createdAt" = $1`), and a
+  tuple target (`SET (name, age) = ($1, $2)`) types each placeholder from its own column.
+- The relations joined to a MySQL `DELETE` target (`DELETE u FROM users u JOIN posts p ON ...`) are in scope
+  for its `WHERE` clause, and bare `?` placeholders in their `ON` conditions bind before it.
+- `ruby-tiny-tds` leaves a bracketed identifier (`[a?b]`, `[col $1]`) alone when it names placeholders `@pN`,
+  in grouped and ungrouped queries alike.
+- `Catalog::column_generated_kind` resolves the relation among the catalog's tables first, so a table with no
+  generated columns no longer lends its name to a same-named table of another schema.
 - A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
   assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
   instead of being ignored.

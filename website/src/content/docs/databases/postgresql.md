@@ -137,14 +137,14 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   default schema in the name.
 - Views carry no link to their source tables, so `CASCADE` removes only the objects named: a view over a
   dropped table stays in the catalog, and dropping a table never fails because a view depends on it.
-- `ALTER TABLE`, `RENAME TO` and `DROP` resolve a name the way queries do. An unqualified name resolves
-  through the catalog's `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to `public`,
-  then to the matching schema whose name sorts first. A `public.`-qualified name (or one qualified with the
-  first schema of the `search_path`) also matches a relation created without a schema; any other qualifier
-  does not. Renaming a relation onto a name that already exists in its schema is an error, and the new name
-  of a `RENAME TO` is one identifier, so `RENAME TO "a.b"` keeps the dot. Other dialects match names as
-  written: `DROP TABLE users` does not remove `app.users`. A `SET search_path` statement in a schema file is
-  not applied.
+- On PostgreSQL, `ALTER TABLE`, `RENAME TO` and `DROP` resolve a name the way queries do. An unqualified name
+  resolves through the catalog's `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to
+  `public`, then to the matching schema whose name sorts first. A `public.`-qualified name (or one qualified
+  with the first schema of the `search_path`) also matches a relation created without a schema; any other
+  qualifier does not. Renaming a relation onto a name that already exists in its schema is an error, and the
+  new name of a `RENAME TO` is one identifier, so `RENAME TO "a.b"` keeps the dot. A `SET search_path`
+  statement in a schema file is not applied. Other dialects match these names as written (see
+  [MySQL](/scythe/databases/mysql/#schema-files) and [SQLite](/scythe/databases/sqlite/#schema-files)).
 - A single-file migration with both directions contributes only its "up" part: everything from a dbmate
   `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored (a line of that form
   inside a block comment or string does not count), so the `DROP`
