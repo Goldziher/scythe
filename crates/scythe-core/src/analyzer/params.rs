@@ -1,9 +1,31 @@
+use std::borrow::Cow;
+use std::ops::Range;
+
 use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
 use sqlparser::tokenizer::Span;
+
+use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::*;
 use super::type_conversion::datatype_to_neutral;
 use super::types::*;
+
+/// The sources a join predicate can see: the first `base` sources of `scope`
+/// and the join's own `range`. `scope` itself when that is every source, which
+/// is the common case and needs no copy.
+fn visible_to_join<'s>(scope: &'s Scope, base: usize, range: &Range<usize>) -> Cow<'s, Scope> {
+    let (start, end) = (base + range.start, base + range.end);
+    if start == base && end == scope.sources.len() {
+        return Cow::Borrowed(scope);
+    }
+    Cow::Owned(Scope {
+        sources: scope.sources[..base]
+            .iter()
+            .chain(&scope.sources[start..end])
+            .cloned()
+            .collect(),
+    })
+}
 
 impl<'a> Analyzer<'a> {
     /// Resolve a placeholder string to a position number.
@@ -18,10 +40,10 @@ impl<'a> Analyzer<'a> {
     /// (`collect_params_from_where` and `infer_expr_type` both visit a
     /// projection expression -- see `analyze_select`); `self.resolved_placeholders`
     /// records the occurrences that were given a slot, which
-    /// `reject_unbound_placeholders` reads (#170). A `?` without a ranked span
-    /// -- `Span::empty()`, which only synthetic/test AST nodes carry -- falls
-    /// back to the next number after the ranked ones and bypasses the memo,
-    /// since every such node would otherwise collapse onto one entry.
+    /// `reject_unbound_placeholders` reads (#170). A `?` whose span has no rank
+    /// means the placeholder collector and the analyzer disagree about the
+    /// statement: that is recorded in `self.internal_errors` and `None` is
+    /// returned, never a guessed number.
     /// For any other token (e.g. `:bucket` named placeholders) this is an error:
     /// a message is pushed to `self.type_errors` and `None` is returned so the
     /// caller's no-match path skips param registration. The error surfaces through
@@ -31,29 +53,31 @@ impl<'a> Analyzer<'a> {
     /// the `?` branch.
     pub(super) fn resolve_placeholder_position(&mut self, placeholder: &str, span: Span) -> Option<i64> {
         if let Some(pos) = parse_placeholder(placeholder) {
-            Some(pos)
-        } else if is_positional_placeholder(placeholder) {
-            let memo_key = (span != Span::empty()).then_some(span);
-            if let Some(key) = memo_key
-                && let Some(&pos) = self.resolved_placeholders.get(&key)
-            {
-                return Some(pos);
-            }
-            let pos = self.positional_ranks.get(&span).copied().unwrap_or_else(|| {
-                self.positional_param_counter += 1;
-                self.positional_param_counter
-            });
-            if let Some(key) = memo_key {
-                self.resolved_placeholders.insert(key, pos);
-            }
-            Some(pos)
-        } else {
+            return Some(pos);
+        }
+        if !is_positional_placeholder(placeholder) {
             self.type_errors.push(format!(
                 "unsupported placeholder \"{placeholder}\": named placeholders are not supported; \
                  use $N (PostgreSQL) or ? (MySQL/SQLite) instead",
             ));
-            None
+            return None;
         }
+        if let Some(&pos) = self.resolved_placeholders.get(&span) {
+            return Some(pos);
+        }
+        let Some(&pos) = self.positional_ranks.get(&span) else {
+            self.internal_errors.push(ScytheError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "the `?` placeholder at line {}, column {} has no source-order rank: \
+                     the placeholder collector and the analyzer disagree about the statement",
+                    span.start.line, span.start.column
+                ),
+            ));
+            return None;
+        };
+        self.resolved_placeholders.insert(span, pos);
+        Some(pos)
     }
 
     pub(super) fn register_param(
@@ -93,17 +117,37 @@ impl<'a> Analyzer<'a> {
     /// sources of `scope` it can see (see [`JoinOn`]). The first `base` sources
     /// of `scope` are not part of the `FROM` list and are always visible: the
     /// target table of an `UPDATE ... FROM` or `DELETE ... USING`.
+    ///
+    /// Join predicates were never type-checked, so only the placeholders are
+    /// bound: an operator mismatch between two columns of a join condition
+    /// (`a.code = b.a_code` over text and int) is not an error here.
     pub(super) fn collect_join_condition_params(&mut self, joins: &[JoinOn], scope: &Scope, base: usize) {
+        let report_mismatch = std::mem::replace(&mut self.report_operator_mismatch, false);
         for join in joins {
-            let visible = Scope {
-                sources: scope.sources[..base]
-                    .iter()
-                    .chain(&scope.sources[base + join.sources.start..base + join.sources.end])
-                    .cloned()
-                    .collect(),
-            };
+            let visible = visible_to_join(scope, base, &join.sources);
             self.collect_params_from_where(join.predicate, &visible);
         }
+        self.report_operator_mismatch = report_mismatch;
+    }
+
+    /// Record the "operator does not exist" error for a comparison whose two
+    /// sides have known, incomparable types.
+    fn report_operator_type_mismatch(&mut self, op: &BinaryOperator, left: &TypeInfo, right: &TypeInfo) {
+        let known = |ti: &TypeInfo| ti.neutral_type != "unknown" && !ti.neutral_type.starts_with("__");
+        if !self.report_operator_mismatch
+            || !known(left)
+            || !known(right)
+            || left.neutral_type == right.neutral_type
+            || is_comparable_types(&left.neutral_type, &right.neutral_type)
+        {
+            return;
+        }
+        self.type_errors.push(format!(
+            "operator does not exist: {} {} {}",
+            neutral_to_sql_label(&left.neutral_type),
+            op,
+            neutral_to_sql_label(&right.neutral_type)
+        ));
     }
 
     pub(super) fn collect_params_from_where(&mut self, expr: &Expr, scope: &Scope) {
@@ -123,21 +167,7 @@ impl<'a> Analyzer<'a> {
                     self.collect_operator_operand_params(right, scope);
                     let left_ti = self.infer_expr_type(left, scope);
                     let right_ti = self.infer_expr_type(right, scope);
-                    if left_ti.neutral_type != "unknown"
-                        && right_ti.neutral_type != "unknown"
-                        && !left_ti.neutral_type.starts_with("__")
-                        && !right_ti.neutral_type.starts_with("__")
-                        && left_ti.neutral_type != right_ti.neutral_type
-                        && !is_comparable_types(&left_ti.neutral_type, &right_ti.neutral_type)
-                    {
-                        let left_sql = neutral_to_sql_label(&left_ti.neutral_type);
-                        let right_sql = neutral_to_sql_label(&right_ti.neutral_type);
-                        let op_str = format!("{}", op);
-                        self.type_errors.push(format!(
-                            "operator does not exist: {} {} {}",
-                            left_sql, op_str, right_sql
-                        ));
-                    }
+                    self.report_operator_type_mismatch(op, &left_ti, &right_ti);
                 }
                 BinaryOperator::And | BinaryOperator::Or => {
                     self.collect_params_from_where(left, scope);
@@ -636,24 +666,20 @@ mod tests {
     use ahash::AHashMap;
     use sqlparser::ast::{ArrayElemTypeDef, CastKind, DataType, Ident, InTarget, Value, ValueWithSpan};
     use sqlparser::tokenizer::{Location, Span};
+    use std::rc::Rc;
 
     fn empty_catalog() -> Catalog {
         Catalog::from_ddl(&[]).unwrap()
     }
 
     fn make_analyzer(catalog: &Catalog) -> Analyzer<'_> {
-        Analyzer {
-            catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-            positional_ranks: AHashMap::new(),
-            type_overrides: AHashMap::new(),
-        }
+        Analyzer::new(catalog, Rc::default())
+    }
+
+    /// An analyzer whose `?` at each given span are ranked in the given order.
+    fn make_ranked_analyzer<'c>(catalog: &'c Catalog, ranked: &[Span]) -> Analyzer<'c> {
+        let ranks: AHashMap<Span, i64> = ranked.iter().copied().zip(1..).collect();
+        Analyzer::new(catalog, Rc::new(ranks))
     }
 
     fn placeholder_expr(pos: &str) -> Expr {
@@ -670,9 +696,8 @@ mod tests {
     fn span_at(offset: u64) -> Span {
         // Distinct, non-empty spans standing in for two different
         // occurrences of the same placeholder token in real source text --
-        // `Span::empty()` deliberately bypasses the memo (see
-        // `resolve_placeholder_position`), so exercising the memo itself
-        // needs spans sqlparser would actually hand back.
+        // `resolve_placeholder_position` ranks occurrences by span, so exercising
+        // it needs spans sqlparser would actually hand back.
         Span::new(Location::new(1, offset), Location::new(1, offset + 1))
     }
 
@@ -769,18 +794,7 @@ mod tests {
     #[test]
     fn test_try_bind_param_from_comparison_basic() {
         let catalog = Catalog::from_ddl(&["CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL);"]).unwrap();
-        let mut analyzer = Analyzer {
-            catalog: &catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-            positional_ranks: AHashMap::new(),
-            type_overrides: AHashMap::new(),
-        };
+        let mut analyzer = Analyzer::new(&catalog, Rc::default());
         let scope = Scope {
             sources: vec![ScopeSource {
                 alias: "users".to_string(),
@@ -817,18 +831,7 @@ mod tests {
     #[test]
     fn test_try_bind_param_from_comparison_uses_real_table_name_not_alias() {
         let catalog = Catalog::from_ddl(&["CREATE TABLE users (id INTEGER NOT NULL);"]).unwrap();
-        let mut analyzer = Analyzer {
-            catalog: &catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-            positional_ranks: AHashMap::new(),
-            type_overrides: AHashMap::new(),
-        };
+        let mut analyzer = Analyzer::new(&catalog, Rc::default());
         let scope = Scope {
             sources: vec![ScopeSource {
                 alias: "u".to_string(),
@@ -855,18 +858,7 @@ mod tests {
     #[test]
     fn test_collect_params_from_where_in_list_has_no_source_relation() {
         let catalog = Catalog::from_ddl(&["CREATE TABLE users (id INTEGER NOT NULL);"]).unwrap();
-        let mut analyzer = Analyzer {
-            catalog: &catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-            positional_ranks: AHashMap::new(),
-            type_overrides: AHashMap::new(),
-        };
+        let mut analyzer = Analyzer::new(&catalog, Rc::default());
         let scope = Scope {
             sources: vec![ScopeSource {
                 alias: "users".to_string(),
@@ -929,16 +921,37 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_placeholder_position_question_mark() {
-        // Two calls with `Span::empty()` -- the identity synthetic/test
-        // nodes carry when they don't come from `Parser::parse_sql` --
-        // deliberately bypass the memo and keep auto-incrementing, so this
-        // still models two genuinely different occurrences.
+    fn test_resolve_placeholder_position_question_mark_follows_rank_not_visit_order() {
+        // The analyzer reaches the later `?` first (a derived table or an `ON`
+        // predicate is walked out of source order); the position is the rank.
         let catalog = empty_catalog();
-        let mut analyzer = make_analyzer(&catalog);
-        assert_eq!(analyzer.resolve_placeholder_position("?", Span::empty()), Some(1));
-        assert_eq!(analyzer.resolve_placeholder_position("?", Span::empty()), Some(2));
+        let mut analyzer = make_ranked_analyzer(&catalog, &[span_at(3), span_at(5)]);
+        assert_eq!(analyzer.resolve_placeholder_position("?", span_at(5)), Some(2));
+        assert_eq!(analyzer.resolve_placeholder_position("?", span_at(3)), Some(1));
         assert!(analyzer.type_errors.is_empty());
+        assert!(analyzer.internal_errors.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_placeholder_position_question_mark_without_rank_is_an_internal_error() {
+        // A `?` the collector did not rank must never get a guessed number,
+        // whether its span is empty or merely unknown.
+        let catalog = empty_catalog();
+        for span in [Span::empty(), span_at(9)] {
+            let mut analyzer = make_ranked_analyzer(&catalog, &[span_at(1)]);
+            assert_eq!(analyzer.resolve_placeholder_position("?", span), None);
+            assert_eq!(analyzer.internal_errors.len(), 1, "{span:?}");
+            assert_eq!(analyzer.internal_errors[0].code, ErrorCode::InternalError);
+            assert!(
+                analyzer.internal_errors[0]
+                    .message
+                    .contains("has no source-order rank: the placeholder collector and the analyzer disagree"),
+                "{}",
+                analyzer.internal_errors[0].message
+            );
+            assert!(analyzer.resolved_placeholders.is_empty());
+            assert!(analyzer.type_errors.is_empty());
+        }
     }
 
     #[test]
@@ -947,13 +960,13 @@ mod tests {
         // by its span, must resolve to the same position on a second visit
         // instead of minting a new one.
         let catalog = empty_catalog();
-        let mut analyzer = make_analyzer(&catalog);
         let span = span_at(10);
+        let mut analyzer = make_ranked_analyzer(&catalog, &[span]);
         assert_eq!(analyzer.resolve_placeholder_position("?", span), Some(1));
         assert_eq!(
             analyzer.resolve_placeholder_position("?", span),
             Some(1),
-            "revisiting the same occurrence must not advance the counter"
+            "revisiting the same occurrence must return the same position"
         );
     }
 
@@ -962,7 +975,7 @@ mod tests {
         // Two real, distinct occurrences (different spans) must still get
         // different positions -- the memo must not collapse unrelated `?`s.
         let catalog = empty_catalog();
-        let mut analyzer = make_analyzer(&catalog);
+        let mut analyzer = make_ranked_analyzer(&catalog, &[span_at(1), span_at(2)]);
         assert_eq!(analyzer.resolve_placeholder_position("?", span_at(1)), Some(1));
         assert_eq!(analyzer.resolve_placeholder_position("?", span_at(2)), Some(2));
         assert_eq!(
@@ -999,9 +1012,9 @@ mod tests {
         // #170: the second visit must resolve to the same position instead
         // of registering a second parameter.
         let catalog = empty_catalog();
-        let mut analyzer = make_analyzer(&catalog);
-        let scope = Scope { sources: Vec::new() };
         let span = span_at(20);
+        let mut analyzer = make_ranked_analyzer(&catalog, &[span]);
+        let scope = Scope { sources: Vec::new() };
         let expr = Expr::Between {
             expr: Box::new(Expr::Identifier(Ident::new("age"))),
             negated: false,

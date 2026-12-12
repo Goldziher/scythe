@@ -20,6 +20,7 @@ pub use types::{
 };
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::Statement;
@@ -162,24 +163,16 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
     // contains must have been bound, whatever shape it sits in (#310). The `?`
     // numbering below comes from the same collection.
     let placeholders = statement_placeholders(&query.stmt);
-    let positional_ranks = placeholders.positional_ranks();
+    let positional_ranks = placeholders.positional_ranks()?;
 
-    let mut analyzer = Analyzer {
-        catalog,
-        params: Vec::new(),
-        ctes: AHashMap::new(),
-        type_errors: Vec::new(),
-        positional_param_counter: positional_ranks.len() as i64,
-        pending_nested: Vec::new(),
-        next_nested_id: 0,
-        resolved_placeholders: AHashMap::new(),
-        positional_ranks,
-        type_overrides: AHashMap::new(),
-    };
-
+    let mut analyzer = Analyzer::new(catalog, Rc::new(positional_ranks));
     analyzer.type_overrides = type_mappings.iter().cloned().collect();
 
     let (columns, _) = analyzer.analyze_statement(&query.stmt)?;
+
+    if let Some(internal) = analyzer.internal_errors.into_iter().next() {
+        return Err(internal);
+    }
 
     if let Some(err_msg) = analyzer.type_errors.first() {
         return Err(ScytheError::type_mismatch(err_msg.clone()));
@@ -1938,10 +1931,8 @@ WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10) SEL
     // Regression tests for #170: `analyze_select` walks every projection
     // expression twice -- `collect_params_from_where` then `infer_expr_type`
     // -- and shapes like `Between` independently reach
-    // `resolve_placeholder_position` from both passes. `$N` is idempotent
-    // (it just parses the explicit number), but a bare `?` auto-increments,
-    // so without occurrence-based memoization the second pass minted brand
-    // new positions and doubled the reported parameter count. `?` only
+    // `resolve_placeholder_position` from both passes. Both passes must give
+    // one `?` one position, or the reported parameter count doubles. `?` only
     // tokenizes as `Token::Placeholder` in dialects that don't claim it for
     // PostgreSQL geometric operators (`?-`, `?|`, `?#`), so these use a
     // MySQL-dialect catalog and parse.

@@ -73,13 +73,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `UNBOUND_PLACEHOLDER`. It is now bound, named and typed like the same predicate in `WHERE`,
   against the relations joined up to that join. This covers inner, outer, `STRAIGHT_JOIN`, nested
   and parenthesised joins in `SELECT`, in `UPDATE ... FROM` and in `DELETE ... USING`, including
-  joins inside subqueries and CTEs. A MySQL multi-table `UPDATE a JOIN b ON ... SET` and
-  `DELETE t1 FROM t1 JOIN t2 ON ...`, whose joined tables are the statement's targets, are not
-  covered.
+  joins inside subqueries and CTEs. Join conditions are only searched for placeholders: comparing
+  columns of different types in `ON` (`a.code = b.a_code` over text and int) is not a type error, as
+  before. Not covered, and still failing with `UNBOUND_PLACEHOLDER` when they hold a placeholder: the
+  `match_condition` of an `ASOF JOIN`, the operand of `CROSS APPLY` and `OUTER APPLY`, a MySQL
+  multi-table `UPDATE a JOIN b ON ... SET`, and `DELETE t1 FROM t1 JOIN t2 ON ...`, whose joined
+  tables are the statement's targets.
 - A bare `?` placeholder is numbered by where it is written in the query. It was numbered in the
   order the analyzer visited the query, so a `?` in a derived table (`FROM (SELECT ... ?) s`) was
   numbered before one in the select list or in an `ON` condition written ahead of it, and the
-  generated parameters swapped names and types.
+  generated parameters swapped names and types. Code generation now checks that the
+  number of `?` it binds equals the number of parameters the analyzer numbered, and a disagreement
+  is an `INTERNAL_ERROR` instead of arguments bound to the wrong placeholders.
+- A semi or anti join inside a parenthesised join group makes its relation nullable, as it already
+  did outside one.
 
 ## [0.21.1] - 2026-12-02
 

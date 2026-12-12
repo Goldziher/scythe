@@ -251,6 +251,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
         manifest,
         overrides,
     )?;
+    backends::check_positional_placeholder_count(analyzed)?;
     let params = resolve::resolve_params(&analyzed.params, manifest, overrides, source_table)?;
 
     let mut result = GeneratedCode::default();

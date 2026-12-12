@@ -237,6 +237,23 @@ fn using_and_natural_joins_bind_only_the_placeholders_they_are_filtered_by() {
             "SELECT u.id FROM users u CROSS JOIN users c WHERE c.name = $1;",
             &[("name", "string", false)],
         ),
+        (
+            "SELECT u.id FROM users u JOIN users c USING (id) JOIN users d ON d.id = c.id AND d.name = $1;",
+            &[("name", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u NATURAL JOIN users c JOIN users d ON d.id = c.id AND d.email = $1;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN (users c JOIN users d USING (id)) ON c.id = u.id AND c.name = $1;",
+            &[("name", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN users c USING (id) JOIN users d USING (id) \
+             WHERE c.name = $1 AND d.email = $2;",
+            &[("name", "string", false), ("email", "string", false)],
+        ),
     ];
 
     for (sql, params) in cases {
@@ -246,8 +263,13 @@ fn using_and_natural_joins_bind_only_the_placeholders_they_are_filtered_by() {
 
 /// `(position, name, neutral type)` of every parameter of a MySQL query, in position order.
 fn mysql_params(sql: &str) -> Vec<(i64, String, String)> {
-    let query = parse_query_with_dialect(&query_source(sql), &SqlDialect::MySQL).unwrap();
-    let analyzed = analyze(&mysql_catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    mysql_params_of_source(&query_source(sql))
+}
+
+/// [`mysql_params`] for a query written out in full, annotation lines included.
+fn mysql_params_of_source(source: &str) -> Vec<(i64, String, String)> {
+    let query = parse_query_with_dialect(source, &SqlDialect::MySQL).unwrap();
+    let analyzed = analyze(&mysql_catalog(), &query).unwrap_or_else(|err| panic!("{source}: {err}"));
     analyzed
         .params
         .iter()
@@ -316,13 +338,159 @@ fn question_mark_placeholders_are_numbered_in_source_order_in_mysql() {
             &[("email", "string"), ("name", "string"), ("id", "int32")],
         ),
         (
-            "UPDATE users FROM users c JOIN users d ON d.id = c.id AND d.name = ? SET email = ? WHERE c.id = ?;",
+            "WITH s AS (SELECT id FROM users WHERE name = ?) \
+             SELECT s.id FROM s JOIN users u ON u.id = s.id AND u.email = ? WHERE u.id > ?;",
+            &[("name", "string"), ("email", "string"), ("id", "int32")],
+        ),
+        (
+            "SELECT id FROM users WHERE name = ? UNION SELECT id FROM users WHERE email = ?;",
+            &[("name", "string"), ("email", "string")],
+        ),
+        (
+            "SELECT id FROM users WHERE name = ? UNION ALL SELECT id FROM users WHERE email = ? LIMIT ?;",
+            &[("name", "string"), ("email", "string"), ("limit_val", "int64")],
+        ),
+        (
+            "SELECT id FROM users WHERE email = ? LIMIT ?, ?;",
+            &[("email", "string"), ("offset_val", "int64"), ("limit_val", "int64")],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN users c ON c.name = ? \
+             WHERE EXISTS (SELECT 1 FROM users o JOIN users i ON i.id = o.id AND i.email = ?) AND u.id > ?;",
             &[("name", "string"), ("email", "string"), ("id", "int32")],
         ),
     ];
 
     for (sql, params) in cases {
         assert_eq!(mysql_params(sql), mysql_expected(params), "{sql}");
+    }
+}
+
+/// `SET` is walked before the `UPDATE ... FROM` join predicates but written after
+/// them, so only numbering by source position puts the `ON` placeholder first.
+#[test]
+fn update_from_before_set_numbers_the_join_placeholder_ahead_of_the_assignment() {
+    assert_eq!(
+        mysql_params(
+            "UPDATE users FROM users c JOIN users d ON d.id = c.id AND d.name = ? SET email = ? WHERE c.id = ?;"
+        ),
+        mysql_expected(&[("name", "string"), ("email", "string"), ("id", "int32")]),
+    );
+}
+
+/// Line and column both count: a `?` on a later line comes after one that sits
+/// further right on an earlier line, and a `?` in a body comment is no
+/// placeholder. The annotation lines are not part of the statement.
+#[test]
+fn multi_line_statement_numbers_placeholders_by_line_then_column() {
+    let source = "-- @name Q\n-- @returns :many\n\
+        -- is this a ? placeholder\n\
+        SELECT u.email = ? AS hit\n\
+        FROM users u\n\
+        JOIN (SELECT id FROM users\n\
+              WHERE name = ?) s ON s.id = u.id\n\
+        WHERE u.id > ?;";
+    assert_eq!(
+        mysql_params_of_source(source),
+        mysql_expected(&[("email", "string"), ("name", "string"), ("id", "int32")]),
+    );
+}
+
+/// `ON` placeholders bind with their dialect's numbering, `:N` for Oracle and
+/// `@pN` for MSSQL, not by visit order.
+#[test]
+fn numbered_placeholders_in_join_on_conditions_are_bound_in_oracle_and_mssql() {
+    let oracle = (
+        SqlDialect::Oracle,
+        "CREATE TABLE users (id NUMBER(10) NOT NULL PRIMARY KEY, email VARCHAR2(255) NOT NULL, name VARCHAR2(255));",
+        "SELECT u.id FROM users u JOIN users c ON c.name = :1 WHERE u.email = :2",
+    );
+    let mssql = (
+        SqlDialect::MsSql,
+        "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email VARCHAR(255) NOT NULL, name VARCHAR(255));",
+        "SELECT u.id FROM users u JOIN users c ON c.name = @p1 WHERE u.email = @p2",
+    );
+    for (dialect, ddl, sql) in [oracle, mssql] {
+        let catalog = Catalog::from_ddl_with_dialect(&[ddl], &dialect).unwrap();
+        let query = parse_query_with_dialect(&query_source(sql), &dialect).unwrap();
+        let analyzed = analyze(&catalog, &query).unwrap_or_else(|err| panic!("{dialect:?}: {err}"));
+        let params: Vec<(i64, &str)> = analyzed
+            .params
+            .iter()
+            .map(|param| (param.position, param.name.as_str()))
+            .collect();
+        assert_eq!(params, vec![(1, "name"), (2, "email")], "{dialect:?}");
+    }
+}
+
+fn mismatched_catalog() -> Catalog {
+    Catalog::from_ddl(&[
+        "CREATE TABLE a (id INT NOT NULL PRIMARY KEY, code TEXT NOT NULL, flag BOOLEAN NOT NULL, ref_id UUID NOT NULL);",
+        "CREATE TABLE b (id INT NOT NULL PRIMARY KEY, a_code INT NOT NULL, a_flag INT NOT NULL, a_ref TEXT NOT NULL);",
+    ])
+    .unwrap()
+}
+
+/// Join conditions were never type-checked: legal SQL that compares columns of
+/// different types in `ON` must keep analyzing.
+#[test]
+fn join_on_between_columns_of_different_types_is_not_a_type_error() {
+    for sql in [
+        "SELECT a.id FROM a JOIN b ON a.code = b.a_code;",
+        "SELECT a.id FROM a LEFT JOIN b ON a.flag = b.a_flag;",
+        "SELECT a.id FROM a RIGHT JOIN b ON a.ref_id = b.a_ref;",
+        "SELECT a.id FROM a JOIN b ON a.id = b.id AND a.code = b.a_code;",
+        "SELECT a.id FROM a JOIN (b JOIN a x ON x.flag = b.a_flag) ON a.id = b.id;",
+    ] {
+        let query = parse_query(&query_source(sql)).unwrap();
+        let analyzed = analyze(&mismatched_catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert!(analyzed.params.is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn join_on_with_mismatched_columns_still_binds_its_placeholders() {
+    let sql = "SELECT a.id FROM a JOIN b ON a.code = b.a_code AND b.a_flag = $1;";
+    let query = parse_query(&query_source(sql)).unwrap();
+    let analyzed = analyze(&mismatched_catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    let params: Vec<(&str, &str)> = analyzed
+        .params
+        .iter()
+        .map(|param| (param.name.as_str(), param.neutral_type.as_str()))
+        .collect();
+    assert_eq!(params, vec![("a_flag", "int32")]);
+}
+
+#[test]
+fn join_on_in_mysql_between_text_and_int_columns_is_not_a_type_error() {
+    let catalog = Catalog::from_ddl_with_dialect(
+        &[
+            "CREATE TABLE a (id INT NOT NULL, code VARCHAR(10) NOT NULL);",
+            "CREATE TABLE b (id INT NOT NULL, a_code INT NOT NULL);",
+        ],
+        &SqlDialect::MySQL,
+    )
+    .unwrap();
+    let query = parse_query_with_dialect(
+        &query_source("SELECT a.id FROM a JOIN b ON a.code = b.a_code;"),
+        &SqlDialect::MySQL,
+    )
+    .unwrap();
+    analyze(&catalog, &query).unwrap();
+}
+
+/// The same comparison in a `WHERE` stays an error, also in a query whose join
+/// conditions compare the same columns.
+#[test]
+fn comparing_columns_of_different_types_outside_join_on_is_still_a_type_error() {
+    for sql in [
+        "SELECT a.id FROM a JOIN b ON a.id = b.id WHERE a.code = b.a_code;",
+        "SELECT a.id FROM a JOIN b ON a.code = b.a_code WHERE a.code = b.a_code;",
+    ] {
+        let query = parse_query(&query_source(sql)).unwrap();
+        let err = analyze(&mismatched_catalog(), &query).expect_err(sql);
+        assert_eq!(err.code, ErrorCode::TypeMismatch, "{sql}: {err}");
+        assert!(err.message.contains("operator does not exist"), "{sql}: {err}");
     }
 }
 

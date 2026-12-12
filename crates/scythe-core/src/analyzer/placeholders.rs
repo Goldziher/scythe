@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use sqlparser::ast::{DataType, Expr, Statement, Visit, Visitor};
 use sqlparser::tokenizer::Span;
 
-use crate::errors::ScytheError;
+use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::{is_positional_placeholder, parse_placeholder, strip_nesting, value_is_placeholder};
 use super::types::ParamInfo;
@@ -23,8 +23,8 @@ use super::types::ParamInfo;
 pub(super) struct StatementPlaceholders {
     /// `$N` placeholders, by number.
     numbered: BTreeSet<i64>,
-    /// Distinct source spans of positional `?` placeholders.
-    positional: AHashSet<Span>,
+    /// Source spans of the positional `?` placeholders, one per occurrence.
+    positional: Vec<Span>,
 }
 
 impl StatementPlaceholders {
@@ -35,7 +35,7 @@ impl StatementPlaceholders {
 
     /// The `?` placeholders in source order.
     fn positional_in_source_order(&self) -> Vec<Span> {
-        let mut spans: Vec<Span> = self.positional.iter().copied().collect();
+        let mut spans = self.positional.clone();
         spans.sort_by_key(|span| (span.start.line, span.start.column));
         spans
     }
@@ -43,8 +43,27 @@ impl StatementPlaceholders {
     /// The position of every `?` placeholder: its 1-based rank in source order,
     /// which is the order the generated code binds them in, whichever clause
     /// the analyzer happens to visit first.
-    pub(super) fn positional_ranks(&self) -> AHashMap<Span, i64> {
-        self.positional_in_source_order().into_iter().zip(1..).collect()
+    ///
+    /// A `?` without a source location (`Span::empty()`, which only a
+    /// hand-built AST carries) cannot be ranked and gets no entry; binding it
+    /// later is an internal error. Two `?` at one location mean the collector
+    /// visited one occurrence twice: also an internal error.
+    pub(super) fn positional_ranks(&self) -> Result<AHashMap<Span, i64>, ScytheError> {
+        let spans: Vec<Span> = self
+            .positional_in_source_order()
+            .into_iter()
+            .filter(|span| *span != Span::empty())
+            .collect();
+        if let Some(pair) = spans.windows(2).find(|pair| pair[0].start == pair[1].start) {
+            return Err(ScytheError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "two `?` placeholders share line {}, column {}: the placeholder collector visited one occurrence twice",
+                    pair[0].start.line, pair[0].start.column
+                ),
+            ));
+        }
+        Ok(spans.into_iter().zip(1..).collect())
     }
 }
 
@@ -62,7 +81,7 @@ impl Visitor for PlaceholderCollector {
             if let Some(position) = parse_placeholder(text) {
                 self.found.numbered.insert(position);
             } else if is_positional_placeholder(text) {
-                self.found.positional.insert(value.span);
+                self.found.positional.push(value.span);
             }
         }
         ControlFlow::Continue(())
@@ -281,15 +300,18 @@ mod tests {
         assert!(reject_unbound_placeholders("Q", &found, &[param(1), param(2)], &AHashMap::new()).is_ok());
     }
 
+    const RANKED_SQL: &str = "SELECT a = ? FROM (SELECT id FROM t WHERE b = ?) s\nWHERE c = '?' /* ? */ AND d = ?";
+
+    fn mysql_placeholders(sql: &str) -> StatementPlaceholders {
+        let stmt = Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, sql)
+            .unwrap()
+            .remove(0);
+        statement_placeholders(&stmt)
+    }
+
     #[test]
     fn positional_ranks_follow_source_position_and_skip_lookalikes() {
-        let stmt = Parser::parse_sql(
-            &sqlparser::dialect::MySqlDialect {},
-            "SELECT a = ? FROM (SELECT id FROM t WHERE b = ?) s\nWHERE c = '?' /* ? */ AND d = ?",
-        )
-        .unwrap()
-        .remove(0);
-        let ranks = statement_placeholders(&stmt).positional_ranks();
+        let ranks = mysql_placeholders(RANKED_SQL).positional_ranks().unwrap();
         let mut by_position: Vec<(Span, i64)> = ranks.into_iter().collect();
         by_position.sort_by_key(|(span, _)| (span.start.line, span.start.column));
         let columns: Vec<(u64, u64, i64)> = by_position
@@ -297,6 +319,27 @@ mod tests {
             .map(|(span, rank)| (span.start.line, span.start.column, *rank))
             .collect();
         assert_eq!(columns, vec![(1, 12, 1), (1, 47, 2), (2, 31, 3)]);
+    }
+
+    #[test]
+    fn positional_ranks_reject_two_placeholders_at_one_location() {
+        let sql = "SELECT 1 FROM t WHERE a = ?";
+        let mut found = mysql_placeholders(sql);
+        found.positional.push(found.positional[0]);
+        let err = found
+            .positional_ranks()
+            .expect_err("one source location cannot hold two placeholders");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(err.message.contains("share line 1, column 27"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_placeholder_without_a_span_is_not_ranked() {
+        let found = StatementPlaceholders {
+            numbered: BTreeSet::new(),
+            positional: vec![Span::empty()],
+        };
+        assert!(found.positional_ranks().unwrap().is_empty());
     }
 
     #[test]
@@ -308,7 +351,7 @@ mod tests {
         .unwrap()
         .remove(0);
         let found = statement_placeholders(&stmt);
-        let mut spans: Vec<Span> = found.positional.iter().copied().collect();
+        let mut spans: Vec<Span> = found.positional.to_vec();
         spans.sort_by_key(|span| (span.start.line, span.start.column));
         let first_bound: AHashMap<Span, i64> = AHashMap::from_iter([(spans[0], 1)]);
         let err = reject_unbound_placeholders("Q", &found, &[], &first_bound).expect_err("the second `?` is unbound");

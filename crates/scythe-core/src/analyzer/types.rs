@@ -144,10 +144,10 @@ pub struct NestedFieldInfo {
 /// `id` is producer-assigned and must be unique within one `analyze()` call.
 /// `build_from_scope`'s derived-subquery path bubbles a sub-analyzer's
 /// `pending_nested` up to its parent (mirroring how it already bubbles
-/// `params`/`type_errors`/`positional_param_counter`); a future producer
-/// that assigns ids from a plain per-`Analyzer` counter must thread that
-/// counter through the sub-analyzer the same way `positional_param_counter`
-/// already is, or ids can collide across a subquery boundary.
+/// `params`/`type_errors`); a future producer that assigns ids from a plain
+/// per-`Analyzer` counter must thread that counter through the sub-analyzer
+/// the same way `next_nested_id` already is, or ids can collide across a
+/// subquery boundary.
 #[derive(Debug, Clone)]
 pub(super) struct PendingNestedStruct {
     pub(super) id: u32,
@@ -516,12 +516,14 @@ impl TypeInfo {
 }
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use ahash::AHashMap;
 use sqlparser::ast::Expr;
 use sqlparser::tokenizer::Span;
 
 use crate::catalog::Catalog;
+use crate::errors::ScytheError;
 
 pub(super) struct Analyzer<'a> {
     pub(super) catalog: &'a Catalog,
@@ -530,16 +532,23 @@ pub(super) struct Analyzer<'a> {
     pub(super) ctes: AHashMap<String, Vec<ScopeColumn>>,
     /// Collected type errors during analysis
     pub(super) type_errors: Vec<String>,
-    /// Last position handed to a `?` that has no entry in `positional_ranks`
-    /// (a synthetic node with `Span::empty()`); starts after the ranked ones.
-    pub(super) positional_param_counter: i64,
+    /// Defects in scythe itself found while analyzing (the placeholder collector
+    /// and the analyzer disagreeing about the statement), as opposed to
+    /// problems in the user's SQL, which go to `type_errors`. `analyze()`
+    /// returns the first one ahead of any `type_errors`.
+    pub(super) internal_errors: Vec<ScytheError>,
+    /// Whether comparing two columns of incomparable types is a
+    /// `type_errors` entry. Off while the `ON` predicates of a `FROM` list are
+    /// walked for their placeholders (they were never type-checked, and legal
+    /// joins compare columns of differing types); a subquery inside such a
+    /// predicate is walked under the same setting.
+    pub(super) report_operator_mismatch: bool,
     /// Nested-struct definitions awaiting phase-2 naming. See
     /// [`PendingNestedStruct`].
     pub(super) pending_nested: Vec<PendingNestedStruct>,
     /// Auto-incrementing counter assigning `PendingNestedStruct::id`.
-    /// Threaded into a derived-subquery sub-analyzer and back (mirroring
-    /// `positional_param_counter`) so ids stay unique across a subquery
-    /// boundary once `pending_nested` is bubbled up.
+    /// Threaded into a derived-subquery sub-analyzer and back so ids stay
+    /// unique across a subquery boundary once `pending_nested` is bubbled up.
     pub(super) next_nested_id: u32,
     /// The `?` occurrences that were given a position, keyed by source span.
     /// A single placeholder AST node is visited twice per projection
@@ -548,17 +557,17 @@ pub(super) struct Analyzer<'a> {
     /// and it is what `reject_unbound_placeholders` reads to find a `?` that
     /// was never bound. Keyed by [`Span`] because `sqlparser` always tokenizes
     /// with real line/column locations, so every `?` in parsed SQL carries a
-    /// distinct, stable span; `Span::empty()` (synthetic/test nodes only)
-    /// bypasses it. Extended (not overwritten) across a derived-subquery
-    /// sub-analyzer boundary: a subquery's spans are disjoint from the outer
-    /// query's.
+    /// distinct, stable span. Extended (not overwritten) across a
+    /// derived-subquery sub-analyzer boundary: a subquery's spans are disjoint
+    /// from the outer query's.
     pub(super) resolved_placeholders: AHashMap<Span, i64>,
     /// The position of every `?` of the statement: its rank in source order,
     /// the order the generated code binds them in. Numbering by rank instead
     /// of by visit order keeps it right wherever the analyzer walks a clause
     /// out of source order (derived tables, `ON` predicates, `UPDATE ... FROM`
-    /// before `SET`). Shared with derived-subquery sub-analyzers.
-    pub(super) positional_ranks: AHashMap<Span, i64>,
+    /// before `SET`). Shared, not copied, with derived-subquery sub-analyzers.
+    /// A `?` whose span has no rank is an internal error, never a guess.
+    pub(super) positional_ranks: Rc<AHashMap<Span, i64>>,
     /// Output-column neutral-type overrides from `-- @type <col> = <neutral>`
     /// annotations, keyed by the column name the annotation targets. Applied
     /// before unresolved-column rejection so the escape hatch can rescue a
@@ -567,6 +576,24 @@ pub(super) struct Analyzer<'a> {
 }
 
 impl<'a> Analyzer<'a> {
+    /// An analyzer with no parameters, CTEs or overrides yet, numbering the
+    /// `?` placeholders of the statement by `positional_ranks`.
+    pub(super) fn new(catalog: &'a Catalog, positional_ranks: Rc<AHashMap<Span, i64>>) -> Self {
+        Self {
+            catalog,
+            params: Vec::new(),
+            ctes: AHashMap::new(),
+            type_errors: Vec::new(),
+            internal_errors: Vec::new(),
+            report_operator_mismatch: true,
+            pending_nested: Vec::new(),
+            next_nested_id: 0,
+            resolved_placeholders: AHashMap::new(),
+            positional_ranks,
+            type_overrides: AHashMap::new(),
+        }
+    }
+
     /// Allocate the next `__nested__{id}` placeholder id and record its
     /// field shape for phase-2 naming to resolve.
     pub(super) fn push_pending_nested(&mut self, fields: Vec<NestedFieldInfo>) -> u32 {

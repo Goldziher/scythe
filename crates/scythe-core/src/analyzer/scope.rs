@@ -1,6 +1,6 @@
 use std::ops::Range;
+use std::rc::Rc;
 
-use ahash::AHashMap;
 use sqlparser::ast::{self, JoinConstraint, JoinOperator, TableFactor};
 
 use crate::catalog::FunctionReturn;
@@ -21,6 +21,37 @@ use super::types::*;
 fn record_join_on<'q>(joins: &mut Vec<JoinOn<'q>>, operator: &'q JoinOperator, sources: Range<usize>) {
     if let Some(JoinConstraint::On(predicate)) = join_constraint(operator) {
         joins.push(JoinOn { predicate, sources });
+    }
+}
+
+/// Apply the nullability effect of a join and return whether the relation it
+/// adds is nullable.
+///
+/// A `RIGHT` or `FULL` join makes every source joined so far nullable, since an
+/// unmatched right row has no left row; a `LEFT`, `FULL`, semi or anti join makes
+/// the added relation nullable. Any other join leaves the added relation as
+/// nullable as the group it belongs to already is (`inherited`): a plain join
+/// inside a parenthesised group that is itself the right side of a `LEFT` join.
+fn join_nullability(sources: &mut [ScopeSource], operator: &JoinOperator, inherited: bool) -> bool {
+    match operator {
+        JoinOperator::Left(_) | JoinOperator::LeftOuter(_) | JoinOperator::LeftSemi(_) | JoinOperator::LeftAnti(_) => {
+            true
+        }
+        JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
+            make_all_nullable(sources);
+            false
+        }
+        JoinOperator::FullOuter(_) => {
+            make_all_nullable(sources);
+            true
+        }
+        _ => inherited,
+    }
+}
+
+fn make_all_nullable(sources: &mut [ScopeSource]) {
+    for source in sources {
+        source.nullable_from_join = true;
     }
 }
 
@@ -81,29 +112,7 @@ impl<'a> Analyzer<'a> {
             self.add_table_factor_to_scope(&twj.relation, &mut scope, &mut joins, false)?;
 
             for join in &twj.joins {
-                let nullable_from_join = match &join.join_operator {
-                    JoinOperator::Left(_)
-                    | JoinOperator::LeftOuter(_)
-                    | JoinOperator::LeftSemi(_)
-                    | JoinOperator::LeftAnti(_) => true,
-                    JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
-                        for source in &mut scope.sources {
-                            source.nullable_from_join = true;
-                        }
-                        false
-                    }
-                    JoinOperator::FullOuter(_) => {
-                        for source in &mut scope.sources {
-                            source.nullable_from_join = true;
-                        }
-                        true
-                    }
-                    JoinOperator::CrossJoin(_)
-                    | JoinOperator::Inner(_)
-                    | JoinOperator::CrossApply
-                    | JoinOperator::OuterApply => false,
-                    _ => false,
-                };
+                let nullable_from_join = join_nullability(&mut scope.sources, &join.join_operator, false);
 
                 self.add_table_factor_to_scope(&join.relation, &mut scope, &mut joins, nullable_from_join)?;
                 record_join_on(&mut joins, &join.join_operator, group_start..scope.sources.len());
@@ -251,23 +260,15 @@ impl<'a> Analyzer<'a> {
                 });
             }
             TableFactor::Derived { subquery, alias, .. } => {
-                let mut sub_analyzer = Analyzer {
-                    catalog: self.catalog,
-                    params: Vec::new(),
-                    ctes: self.ctes.clone(),
-                    type_errors: Vec::new(),
-                    positional_param_counter: self.positional_param_counter,
-                    pending_nested: Vec::new(),
-                    next_nested_id: self.next_nested_id,
-                    resolved_placeholders: AHashMap::new(),
-                    positional_ranks: self.positional_ranks.clone(),
-                    type_overrides: self.type_overrides.clone(),
-                };
+                let mut sub_analyzer = Analyzer::new(self.catalog, Rc::clone(&self.positional_ranks));
+                sub_analyzer.ctes = self.ctes.clone();
+                sub_analyzer.next_nested_id = self.next_nested_id;
+                sub_analyzer.type_overrides = self.type_overrides.clone();
                 let sub_cols = sub_analyzer.analyze_query(subquery)?;
 
                 self.params.extend(sub_analyzer.params);
-                self.positional_param_counter = sub_analyzer.positional_param_counter;
                 self.type_errors.extend(sub_analyzer.type_errors);
+                self.internal_errors.extend(sub_analyzer.internal_errors);
                 self.next_nested_id = sub_analyzer.next_nested_id;
                 self.pending_nested.extend(sub_analyzer.pending_nested);
                 self.resolved_placeholders.extend(sub_analyzer.resolved_placeholders);
@@ -293,22 +294,7 @@ impl<'a> Analyzer<'a> {
                 let group_start = scope.sources.len();
                 self.add_table_factor_to_scope(&table_with_joins.relation, scope, joins, nullable_from_join)?;
                 for join in &table_with_joins.joins {
-                    let join_nullable = match &join.join_operator {
-                        JoinOperator::Left(_) | JoinOperator::LeftOuter(_) => true,
-                        JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
-                            for source in scope.sources.iter_mut() {
-                                source.nullable_from_join = true;
-                            }
-                            false
-                        }
-                        JoinOperator::FullOuter(_) => {
-                            for source in scope.sources.iter_mut() {
-                                source.nullable_from_join = true;
-                            }
-                            true
-                        }
-                        _ => nullable_from_join,
-                    };
+                    let join_nullable = join_nullability(&mut scope.sources, &join.join_operator, nullable_from_join);
                     self.add_table_factor_to_scope(&join.relation, scope, joins, join_nullable)?;
                     record_join_on(joins, &join.join_operator, group_start..scope.sources.len());
                 }
@@ -630,10 +616,52 @@ impl<'a> Analyzer<'a> {
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
-    use ahash::AHashMap;
     use sqlparser::ast::Statement;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
+
+    fn source(alias: &str) -> ScopeSource {
+        ScopeSource {
+            alias: alias.to_string(),
+            table_name: alias.to_string(),
+            columns: Vec::new(),
+            nullable_from_join: false,
+        }
+    }
+
+    #[test]
+    fn join_nullability_decides_the_added_relation_and_the_sources_before_it() {
+        let none = || JoinConstraint::None;
+        // (operator, nullability of the enclosing group, added relation nullable, earlier sources widened)
+        let cases = [
+            (JoinOperator::Left(none()), false, true, false),
+            (JoinOperator::LeftOuter(none()), false, true, false),
+            (JoinOperator::LeftSemi(none()), false, true, false),
+            (JoinOperator::LeftAnti(none()), false, true, false),
+            (JoinOperator::LeftSemi(none()), true, true, false),
+            (JoinOperator::Right(none()), false, false, true),
+            (JoinOperator::RightOuter(none()), true, false, true),
+            (JoinOperator::FullOuter(none()), false, true, true),
+            (JoinOperator::Inner(none()), false, false, false),
+            (JoinOperator::Inner(none()), true, true, false),
+            (JoinOperator::CrossJoin(none()), true, true, false),
+            (JoinOperator::CrossApply, false, false, false),
+            (JoinOperator::OuterApply, true, true, false),
+        ];
+        for (operator, inherited, added_nullable, widened) in cases {
+            let mut sources = vec![source("a"), source("b")];
+            assert_eq!(
+                join_nullability(&mut sources, &operator, inherited),
+                added_nullable,
+                "{operator:?} inside a group with nullability {inherited}"
+            );
+            assert!(
+                sources.iter().all(|s| s.nullable_from_join == widened),
+                "{operator:?} must {}widen the sources before it",
+                if widened { "" } else { "not " }
+            );
+        }
+    }
 
     fn make_catalog(ddl: &[&str]) -> Catalog {
         Catalog::from_ddl(ddl).unwrap()
@@ -644,18 +672,7 @@ mod tests {
     }
 
     fn make_analyzer(catalog: &Catalog) -> Analyzer<'_> {
-        Analyzer {
-            catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-            positional_ranks: AHashMap::new(),
-            type_overrides: AHashMap::new(),
-        }
+        Analyzer::new(catalog, Rc::default())
     }
 
     fn parse_from(sql: &str) -> Vec<ast::TableWithJoins> {
