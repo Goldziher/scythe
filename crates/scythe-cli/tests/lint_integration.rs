@@ -249,6 +249,31 @@ fn lint_with_configured_inspect_url_reports_failed_connection_and_does_not_fail(
     );
 }
 
+/// An `[inspect]` section that does not parse must be visible on stderr: lint
+/// carries on without the live inspect pass, and says why.
+#[test]
+fn lint_reports_an_unparseable_inspect_section() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_path = write_benign_fixture(&dir);
+    let mut config = fs::read_to_string(&config_path).expect("read scythe.toml");
+    config.push_str("\n[inspect]\nunused_index_min_size_byte = 1\n");
+    fs::write(&config_path, config).expect("write scythe.toml");
+
+    let output = Command::cargo_bin("scythe")
+        .expect("scythe binary")
+        .args(["lint", "--config", &config_path])
+        .env_remove("DATABASE_URL")
+        .env_remove("SCYTHE_DATABASE_URL")
+        .output()
+        .expect("spawn scythe lint");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("could not parse [inspect] config") && stderr.contains("unused_index_min_size_byte"),
+        "a malformed [inspect] section must be reported on stderr; stderr: {stderr}"
+    );
+}
+
 /// A bad `[lint.sqruff.rules]` entry must be reported as the configuration
 /// error it is, naming the `[[sql]]` block — not as an error against whichever
 /// query file happened to be read first.

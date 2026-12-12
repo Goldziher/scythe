@@ -40,7 +40,7 @@ Scythe ships 27 PostgreSQL checks across three categories (`performance`, `secur
 
 | ID | Name | Category | Severity | Detection |
 |---|---|---|---|---|
-| SC-INS01 | missing-fk-index | performance | warn | Foreign-key columns with no covering index — every join through the constraint forces a sequential scan. |
+| SC-INS01 | missing-fk-index | performance | warn | Foreign-key columns with no covering index (valid, not partial, btree or hash, leading with the foreign-key columns) — every join through the constraint forces a sequential scan. |
 | SC-INS02 | policy-exists-rls-disabled | security | error | Table has `CREATE POLICY` definitions but `ROW LEVEL SECURITY` is disabled — policies never apply. |
 | SC-INS03 | duplicate-index | performance | warn | Two or more indexes on the same table have identical definitions modulo name — wasted writes and storage. |
 | SC-INS04 | no-primary-key | reliability | warn | Ordinary table with no `PRIMARY KEY` — breaks logical replication and index-based joins. |
@@ -49,7 +49,7 @@ Scythe ships 27 PostgreSQL checks across three categories (`performance`, `secur
 | SC-INS07 | security-definer-view | security | error | View not created with `security_invoker=true` — queries run with the view owner's permissions, bypassing RLS. Requires PG 15+. |
 | SC-INS08 | function-search-path-mutable-live | security | error | `SECURITY DEFINER` function with no fixed `search_path` — vulnerable to search-path hijacking. |
 | SC-INS09 | extension-in-public | security | warn | Extension installed in the `public` schema — widens search_path attack surface. |
-| SC-INS10 | rls-disabled-in-public | security | warn | Table in `public` (default API exposure) with RLS disabled — any role with SELECT reads every row. |
+| SC-INS10 | rls-disabled-in-public | security | warn | Table in an API-exposed schema (`api_schemas`, default `public`) with RLS disabled — any role with SELECT reads every row. A partitioned table is reported once, as the parent. |
 | SC-INS11 | unlogged-table-in-prod | reliability | warn | `UNLOGGED` table — all data is discarded on crash or unclean shutdown. |
 | SC-INS12 | partition-without-default | reliability | warn | Partitioned table has no `DEFAULT` partition — out-of-range inserts fail at runtime. |
 | SC-INS13 | sequence-overflow-risk | reliability | warn | Sequence has consumed over 70% of its range — approaching overflow. |
@@ -132,8 +132,9 @@ Unique, primary-key, exclusion, replica-identity and constraint-backing indexes 
 because they enforce something even when no query scans them. Neither is an index that covers a
 foreign key unless another valid index covers it too: dropping the last cover would turn every delete
 on the referenced table into a sequential scan. An index covers a foreign key by the rule SC-INS01 uses:
-it is valid and the foreign-key columns are its first key columns, in any order (an index on `(b, a)`
-covers a foreign key on `(a, b)`); a column that is only in the `INCLUDE` list does not count. Another
+it is valid, not partial, a btree or hash index, and the foreign-key columns are its first key columns, in
+any order (an index on `(b, a)` covers a foreign key on `(a, b)`); a column that is only in the `INCLUDE`
+list does not count, and neither does a partial index or one of another access method (GiST, GIN, BRIN). Another
 index counts as the cover only if SC-INS15 does not report it itself, so when several unscanned indexes
 cover the same foreign key none of them is reported; SC-INS03 and SC-INS16 name the redundant ones. An
 index can also be reported by both SC-INS15 and SC-INS16 (a prefix of another index that is itself
@@ -168,7 +169,9 @@ role that can read the functions' tables. Configure it under `[inspect.plpgsql_c
 The extension is called once per function, shared by both checks. A function it fails on is reported by
 SC-INS21 at level `not checked`, with the reason, and does not hide the diagnostics of any other function.
 A trigger function used by several triggers is checked once, against one of its tables, and its findings
-name that table.
+name that table. The remediation of SC-INS20 re-runs the check with the function written as
+`'schema.name(argument types)'::regprocedure`, the form PostgreSQL accepts (argument names are not part of
+it).
 
 ### API-exposed schemas (SC-INS22, 23, 26)
 
@@ -317,7 +320,9 @@ WHERE c.relkind = 'r' AND n.nspname = 'app'
 
 Every table above rejects a key it does not define (`[inspect]`, `[inspect.plpgsql_check]`,
 `[[inspect.check]]` and the check files in `extra_rules`): the error names the key, so a misspelt
-threshold or list does not silently leave the default in force.
+threshold or list does not silently leave the default in force. `scythe inspect` exits 1 with that error
+before it connects or lists anything. `scythe lint`, whose live inspection is optional, prints it as a
+warning on standard error and runs without the `[inspect]` settings.
 
 `scythe inspect --explain <CHECK_ID>` prints a check's full rationale
 without connecting to a database, for both canonical `SC-INS*` and

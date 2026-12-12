@@ -34,7 +34,7 @@ schema_binding = "schema_name"
 min_pg_version = 12
 description = "foreign-key columns without a covering index — every join through the constraint forces a sequential scan"
 message = "foreign-key `{schema_name}.{table_name}.{constraint_name}` on columns ({columns}) has no covering index — add `CREATE INDEX CONCURRENTLY` on the same column set"
-explanation = "PostgreSQL does not automatically create an index on the referencing side of a foreign key. Without a covering index every DELETE or UPDATE on the referenced table requires a sequential scan of the referencing table to check for dependent rows, which degrades badly at scale. An index covers a foreign key when it is valid and the foreign-key columns are its first key columns, in any order (a lookup on (a, b) can use an index on (b, a)); a column held only in the `INCLUDE` list does not count, and neither does an index that is not valid. SC-INS15 uses the same covering rule."
+explanation = "PostgreSQL does not automatically create an index on the referencing side of a foreign key. Without a covering index every DELETE or UPDATE on the referenced table requires a sequential scan of the referencing table to check for dependent rows, which degrades badly at scale. An index covers a foreign key when it is valid, is not partial, is a btree or hash index, and the foreign-key columns are its first key columns, in any order (a lookup on (a, b) can use an index on (b, a)); a column held only in the `INCLUDE` list does not count, and neither does an index that is not valid, a partial index (it cannot serve the lookups of rows outside its predicate) or one of another access method (GiST, GIN and the like cannot serve an equality lookup on a plain column). SC-INS15 uses the same covering rule."
 remediation = "Run `CREATE INDEX CONCURRENTLY ON {qualified_table} ({quoted_columns})` during a low-traffic window. Use CONCURRENTLY to avoid an exclusive lock on the table."
 sql = """
 SELECT n.nspname            AS schema_name,
@@ -57,6 +57,8 @@ WHERE c.contype = 'f'
         SELECT 1 FROM pg_index i
         WHERE i.indrelid = c.conrelid
           AND i.indisvalid
+          AND i.indpred IS NULL
+          AND EXISTS (SELECT 1 FROM pg_class ic JOIN pg_am iam ON iam.oid = ic.relam WHERE ic.oid = i.indexrelid AND iam.amname IN ('btree', 'hash'))
           AND array_length(c.conkey, 1) <= i.indnkeyatts
           AND ARRAY(SELECT k FROM unnest((i.indkey::int2[])[0:array_length(c.conkey, 1) - 1]) AS k ORDER BY k)
             = ARRAY(SELECT k FROM unnest(c.conkey) AS k ORDER BY k)
@@ -334,9 +336,9 @@ engines = ["postgres"]
 object_binding = "table_name"
 schema_binding = "schema_name"
 min_pg_version = 12
-description = "table in the public schema (default API exposure) with ROW LEVEL SECURITY disabled — any role with SELECT can read every row"
-message = "`{schema_name}.{table_name}` is in the `public` schema (default API exposure) with ROW LEVEL SECURITY disabled — any role with table SELECT can read every row"
-explanation = "Tables in `public` are accessible to all roles granted the public schema privilege, which is the default in PostgreSQL. Without RLS, any authenticated application role that has been granted SELECT can see every row, bypassing any intended per-row access control. This is especially risky for tables exposed through PostgREST, Hasura, or similar API layers."
+description = "table in an API-exposed schema (`public` unless `api_schemas` says otherwise) with ROW LEVEL SECURITY disabled — any role with SELECT can read every row"
+message = "`{schema_name}.{table_name}` is in the API-exposed schema `{schema_name}` with ROW LEVEL SECURITY disabled — any role with table SELECT can read every row"
+explanation = "Tables in `public` are accessible to all roles granted the public schema privilege, which is the default in PostgreSQL. Without RLS, any authenticated application role that has been granted SELECT can see every row, bypassing any intended per-row access control. This is especially risky for tables exposed through PostgREST, Hasura, or similar API layers. The exposed schemas are `api_schemas` in `[inspect]` (default `public`). A partitioned table is reported once, as the parent, not once per partition."
 remediation = "Enable RLS and define appropriate policies: `ALTER TABLE {qualified_table} ENABLE ROW LEVEL SECURITY; CREATE POLICY allow_owner ON {qualified_table} USING (owner_id = current_user_id());`. Use FORCE ROW LEVEL SECURITY if the table owner's queries also need to be filtered."
 sql = """
 SELECT n.nspname AS schema_name,
@@ -344,7 +346,8 @@ SELECT n.nspname AS schema_name,
        format('%I.%I', n.nspname, c.relname) AS qualified_table
 FROM   pg_class c
 JOIN   pg_namespace n ON n.oid = c.relnamespace
-WHERE  c.relkind        = 'r'
+WHERE  c.relkind IN ('r', 'p')
+  AND  NOT c.relispartition
   AND  c.relrowsecurity = false
   AND  n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
   AND  n.nspname NOT LIKE 'pg_temp_%'
@@ -507,14 +510,17 @@ min_pg_version = 12
 params = ["unused_index_min_size_bytes", "unused_index_min_stats_age_days"]
 description = "index with no recorded scans over a long enough statistics window — it only costs writes and storage"
 message = "index `{schema_name}.{index_name}` on `{schema_name}.{table_name}` ({index_size}) has not been scanned since at least {stats_since}, when statistics began — statistics are per node and reset by `pg_stat_reset()` and crash recovery, so check every replica before dropping it"
-explanation = "pg_stat_user_indexes.idx_scan counts the scans of an index since the statistics were last reset. An index that stays at zero over a long window serves no query but still costs every write. Unique, primary-key, exclusion, replica-identity and constraint-backing indexes are skipped because they enforce something even when no query scans them, and so is an index that covers a foreign key unless another valid index covers it too (the same covering rule as SC-INS01: valid, with the foreign-key columns as its first key columns in any order): dropping the last cover would turn every delete on the referenced table into a sequential scan. Another index counts as the cover only if SC-INS15 does not report it itself, so when several unscanned indexes cover the same foreign key none of them is reported; SC-INS03 and SC-INS16 name the redundant ones among them. An index can also be reported here and by SC-INS16 (a prefix of another index that is itself unused); drop one, then run the check again before dropping the other. Statistics are kept per server: an index unused on the primary may serve reads on a replica, and a recent reset or crash makes a zero count meaningless, which is why a minimum window (`unused_index_min_stats_age_days`) and a minimum size (`unused_index_min_size_bytes`) apply. When statistics were never reset the window starts at the postmaster start time."
+explanation = "pg_stat_user_indexes.idx_scan counts the scans of an index since the statistics were last reset. An index that stays at zero over a long window serves no query but still costs every write. Unique, primary-key, exclusion, replica-identity and constraint-backing indexes are skipped because they enforce something even when no query scans them, and so is an index that covers a foreign key unless another valid index covers it too (the same covering rule as SC-INS01: valid, not partial, btree or hash, with the foreign-key columns as its first key columns in any order): dropping the last cover would turn every delete on the referenced table into a sequential scan. Another index counts as the cover only if SC-INS15 does not report it itself, so when several unscanned indexes cover the same foreign key none of them is reported; SC-INS03 and SC-INS16 name the redundant ones among them. An index can also be reported here and by SC-INS16 (a prefix of another index that is itself unused); drop one, then run the check again before dropping the other. Statistics are kept per server: an index unused on the primary may serve reads on a replica, and a recent reset or crash makes a zero count meaningless, which is why a minimum window (`unused_index_min_stats_age_days`) and a minimum size (`unused_index_min_size_bytes`) apply. When statistics were never reset the window starts at the postmaster start time."
 remediation = "Confirm on every replica and across a full business cycle that the index is unused, then run `DROP INDEX CONCURRENTLY {qualified_index}`. Raise or lower the thresholds under `[inspect]` in scythe.toml."
 sql = """
 WITH unscanned AS (
     SELECT s.indexrelid, s.relid, s.schemaname, s.relname, s.indexrelname,
-           x.indrelid, x.indkey, x.indnkeyatts
+           x.indrelid, x.indkey, x.indnkeyatts,
+           (x.indpred IS NULL AND xam.amname IN ('btree', 'hash')) AS can_cover_fk
     FROM pg_stat_user_indexes s
     JOIN pg_index x ON x.indexrelid = s.indexrelid
+    JOIN pg_class xc ON xc.oid = x.indexrelid
+    JOIN pg_am xam ON xam.oid = xc.relam
     WHERE s.idx_scan = 0
       AND x.indisvalid
       AND NOT x.indisunique
@@ -538,6 +544,7 @@ WHERE COALESCE(d.stats_reset, pg_postmaster_start_time()) <= now() - ($2::bigint
         FROM pg_constraint fk
         WHERE fk.contype = 'f'
           AND fk.conrelid = u.indrelid
+          AND u.can_cover_fk
           AND array_length(fk.conkey, 1) <= u.indnkeyatts
           AND ARRAY(SELECT k FROM unnest((u.indkey::int2[])[0:array_length(fk.conkey, 1) - 1]) AS k ORDER BY k)
             = ARRAY(SELECT k FROM unnest(fk.conkey) AS k ORDER BY k)
@@ -547,6 +554,8 @@ WHERE COALESCE(d.stats_reset, pg_postmaster_start_time()) <= now() - ($2::bigint
                 WHERE o.indrelid = u.indrelid
                   AND o.indexrelid <> u.indexrelid
                   AND o.indisvalid
+                  AND o.indpred IS NULL
+                  AND EXISTS (SELECT 1 FROM pg_class oc JOIN pg_am oam ON oam.oid = oc.relam WHERE oc.oid = o.indexrelid AND oam.amname IN ('btree', 'hash'))
                   AND array_length(fk.conkey, 1) <= o.indnkeyatts
                   AND ARRAY(SELECT k FROM unnest((o.indkey::int2[])[0:array_length(fk.conkey, 1) - 1]) AS k ORDER BY k)
                     = ARRAY(SELECT k FROM unnest(fk.conkey) AS k ORDER BY k)
@@ -727,13 +736,14 @@ source = "plpgsql_check"
 description = "PL/pgSQL function with an error found by plpgsql_check (nonexistent column or table, type mismatch, missing RETURN) — it fails at runtime"
 message = "PL/pgSQL function `{function_signature}`{trigger_on} has an error{location}: {diagnostic}"
 explanation = "plpgsql_check statically analyses PL/pgSQL function bodies without executing them. An error-level diagnostic (a reference to a column, table or function that does not exist, a wrong number of columns in INSERT or SELECT INTO, a type mismatch, a missing RETURN) is a function that will fail when that code path runs, often only in production. `scythe audit` never opens a function body and SC-INS08 only reads function headers, so these are found nowhere else. Requires the plpgsql_check extension in the inspected database; the check is skipped when it is absent, and scythe never installs it."
-remediation = "Fix the statement the diagnostic points at, then re-run `SELECT * FROM plpgsql_check_function_tb('{function_signature}')` to confirm it is clean."
+remediation = "Fix the statement the diagnostic points at, then re-run `SELECT * FROM plpgsql_check_function_tb('{function_regprocedure}'::regprocedure)` to confirm it is clean."
 sql = """
 SELECT DISTINCT
        p.d ->> 'schema_name'    AS schema_name,
        p.d ->> 'function_name'  AS function_name,
        p.d ->> 'argument_types' AS argument_types,
        format('%I.%I(%s)', p.d ->> 'schema_name', p.d ->> 'function_name', p.d ->> 'argument_types') AS function_signature,
+       replace(p.d ->> 'function_regprocedure', '''', '''''') AS function_regprocedure,
        p.d ->> 'level'          AS level,
        CASE WHEN p.d ->> 'trigger_table' IS NULL THEN '' ELSE ' (trigger function on ' || (p.d ->> 'trigger_table') || ')' END AS trigger_on,
        CASE WHEN p.d ->> 'lineno' IS NULL THEN '' ELSE ' (line ' || (p.d ->> 'lineno') || ' of the body)' END AS location,

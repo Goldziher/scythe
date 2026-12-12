@@ -960,6 +960,9 @@ fn lint_from_config(
 /// brings `lint` in line with it.
 ///
 /// Still intentionally infallible given a URL:
+/// - If the `[inspect]` section does not parse, print an `eprintln!` warning
+///   naming the problem and go on without its settings (`scythe inspect`
+///   fails instead).
 /// - If no database URL is configured (the common case), emit one
 ///   `tracing::debug!` line and return an empty vec.
 /// - If a URL is found but the connection fails, print an `eprintln!`
@@ -971,7 +974,7 @@ fn lint_from_config(
 /// mixed output is distinguishable.
 fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_override: Option<&str>) -> Vec<FileViolation> {
     let inspect_config = parse_inspect_section(Path::new(config_path)).unwrap_or_else(|e| {
-        tracing::debug!("scythe lint: could not parse [inspect] config: {e}");
+        eprintln!("scythe lint: warning: could not parse [inspect] config: {e}");
         None
     });
 

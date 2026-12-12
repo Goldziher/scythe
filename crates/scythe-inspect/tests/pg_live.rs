@@ -2680,6 +2680,12 @@ async fn api_role_reach_follows_role_membership() {
 // SC-INS20 / SC-INS21 — one function that cannot be checked
 // ---------------------------------------------------------------------------
 
+/// `plpgsql_check` raises, instead of reporting, on a function whose body carries
+/// a comment option it does not know (`-- @plpgsql_check_options: <option>`; its
+/// comment-option parser ends in `elog(ERROR, "unsupported option ...")` before
+/// any analysis starts, so `fatal_errors => false` does not turn it into a row).
+/// The function itself is valid PL/pgSQL, so it creates fine. The raise must cost
+/// one `not checked` finding for that function and none of the others.
 #[tokio::test]
 async fn sc_ins20_keeps_reporting_the_other_functions_when_one_cannot_be_checked() {
     let client = raw_client().await;
@@ -2697,10 +2703,11 @@ async fn sc_ins20_keeps_reporting_the_other_functions_when_one_cannot_be_checked
         DROP SCHEMA IF EXISTS sc_ins20_iso CASCADE;
         CREATE SCHEMA sc_ins20_iso;
         CREATE TABLE sc_ins20_iso.lint_t (id int);
-        SET check_function_bodies = off;
         CREATE FUNCTION sc_ins20_iso.broken() RETURNS void LANGUAGE plpgsql
-            AS $$ BEGIN this is not valid plpgsql END $$;
-        RESET check_function_bodies;
+            AS $$ BEGIN
+                -- @plpgsql_check_options: no_such_option
+                NULL;
+            END $$;
         CREATE FUNCTION sc_ins20_iso.bad_col() RETURNS void LANGUAGE plpgsql
             AS $$ BEGIN UPDATE sc_ins20_iso.lint_t SET nonexist = 1; END $$;
         CREATE FUNCTION sc_ins20_iso.ok() RETURNS int LANGUAGE plpgsql
@@ -2709,25 +2716,260 @@ async fn sc_ins20_keeps_reporting_the_other_functions_when_one_cannot_be_checked
         )
         .await
         .expect("setup");
+    let broken_oid: u32 = client
+        .query_one("SELECT 'sc_ins20_iso.broken()'::regprocedure::oid", &[])
+        .await
+        .expect("resolve the broken function")
+        .get(0);
 
-    let findings = run_all_findings().await;
+    let mut settings = default_settings();
+    settings.plpgsql_check.schemas = vec!["sc_ins20_iso".to_string()];
+    let findings = run_all_findings_with(settings).await;
 
-    let broken = hits(&findings, "SC-INS20", "sc_ins20_iso.broken()").len()
-        + hits(&findings, "SC-INS21", "sc_ins20_iso.broken()").len();
-    assert!(
-        broken >= 1,
-        "a function that cannot be checked must be reported, not dropped"
-    );
+    let errors = hits(&findings, "SC-INS20", "sc_ins20_iso.");
     assert_eq!(
-        hits(&findings, "SC-INS20", "sc_ins20_iso.bad_col()").len(),
+        errors.len(),
         1,
-        "the other functions keep their diagnostics, got {:?}",
-        hits(&findings, "SC-INS20", "sc_ins20_iso")
+        "only bad_col has an error-level diagnostic, got {errors:?}"
     );
-    assert!(hits(&findings, "SC-INS20", "sc_ins20_iso.ok()").is_empty());
-    assert!(hits(&findings, "SC-INS21", "sc_ins20_iso.ok()").is_empty());
+    assert!(
+        errors[0].message.contains("sc_ins20_iso.bad_col()"),
+        "{}",
+        errors[0].message
+    );
+    assert!(errors[0].message.contains("nonexist"), "{}", errors[0].message);
+
+    let warnings = hits(&findings, "SC-INS21", "sc_ins20_iso.");
+    assert_eq!(
+        warnings.len(),
+        1,
+        "only broken is reported at warning level, got {warnings:?}"
+    );
+    let not_checked = &warnings[0].message;
+    assert_eq!(warnings[0].severity, Severity::Warn);
+    assert!(
+        not_checked.starts_with(
+            "PL/pgSQL function `sc_ins20_iso.broken()` has a `not checked` finding: \
+             plpgsql_check could not check this function: "
+        ),
+        "{not_checked}"
+    );
+    assert!(
+        not_checked.contains("unsupported option \"no_such_option\" specified by \"@plpgsql_check_options\""),
+        "the server's reason is reported, got {not_checked}"
+    );
+    assert!(
+        not_checked.ends_with(&format!("(fnoid: {broken_oid})")),
+        "the reason names the function that raised, got {not_checked}"
+    );
 
     client.batch_execute("DROP SCHEMA sc_ins20_iso CASCADE").await.ok();
+}
+
+// ---------------------------------------------------------------------------
+// SC-INS20 — the remediation statement runs
+// ---------------------------------------------------------------------------
+
+/// The remediation names the function through `regprocedure`, which takes argument
+/// types only: `pg_get_function_identity_arguments` carries argument names, and
+/// `'f(p_id integer)'::regprocedure` is a syntax error. A name with a quote must
+/// stay a valid string literal.
+#[tokio::test]
+async fn sc_ins20_remediation_runs_for_functions_with_named_arguments_and_quotes() {
+    let client = raw_client().await;
+    if !plpgsql_check_available(
+        &client,
+        "sc_ins20_remediation_runs_for_functions_with_named_arguments_and_quotes",
+    )
+    .await
+    {
+        return;
+    }
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_ins20_rem CASCADE;
+        CREATE SCHEMA sc_ins20_rem;
+        CREATE TABLE sc_ins20_rem.lint_t (id int, note text);
+        CREATE FUNCTION sc_ins20_rem.set_note(p_id integer, p_note text) RETURNS void LANGUAGE plpgsql
+            AS $$ BEGIN UPDATE sc_ins20_rem.lint_t SET nonexist = p_note WHERE id = p_id; END $$;
+        CREATE FUNCTION sc_ins20_rem.\"o'brien\"(p_id integer) RETURNS void LANGUAGE plpgsql
+            AS $$ BEGIN UPDATE sc_ins20_rem.lint_t SET nonexist = 1 WHERE id = p_id; END $$;
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let registry = CheckRegistry::canonical();
+    let spec = registry.get("SC-INS20").expect("SC-INS20 exists");
+    let mut settings = default_settings();
+    settings.plpgsql_check.schemas = vec!["sc_ins20_rem".to_string()];
+    let pairs = run_check_with_bindings(&client, spec, &settings, &mut RunState::default())
+        .await
+        .expect("SC-INS20 runs");
+    assert_eq!(pairs.len(), 2, "one error per function, got {pairs:?}");
+
+    let remediation_for = |signature_needle: &str| -> String {
+        let (_, bindings) = pairs
+            .iter()
+            .find(|(finding, _)| finding.message.contains(signature_needle))
+            .unwrap_or_else(|| panic!("no finding for {signature_needle}: {pairs:?}"));
+        render_remediation(spec, bindings)
+            .expect("renders")
+            .expect("SC-INS20 has a remediation")
+    };
+
+    let named = remediation_for("sc_ins20_rem.set_note(");
+    assert_eq!(
+        named,
+        "Fix the statement the diagnostic points at, then re-run `SELECT * FROM \
+         plpgsql_check_function_tb('sc_ins20_rem.set_note(integer,text)'::regprocedure)` to confirm it is clean."
+    );
+    let quoted = remediation_for("sc_ins20_rem.\"o'brien\"(");
+    assert_eq!(
+        quoted,
+        "Fix the statement the diagnostic points at, then re-run `SELECT * FROM \
+         plpgsql_check_function_tb('sc_ins20_rem.\"o''brien\"(integer)'::regprocedure)` to confirm it is clean."
+    );
+
+    for remediation in [named, quoted] {
+        let statement = remediation.split('`').nth(1).expect("the statement is in backticks");
+        let rows = client
+            .query(statement, &[])
+            .await
+            .unwrap_or_else(|e| panic!("the remediation statement `{statement}` must run: {e}"));
+        assert!(!rows.is_empty(), "{statement} reports the function's error");
+    }
+
+    client.batch_execute("DROP SCHEMA sc_ins20_rem CASCADE").await.ok();
+}
+
+// ---------------------------------------------------------------------------
+// SC-INS01 / SC-INS15 — which indexes cover a foreign key
+// ---------------------------------------------------------------------------
+
+/// A partial index cannot serve the lookups of rows outside its predicate, and
+/// an index of an access method that does not answer equality on a plain column
+/// (BRIN here) cannot serve them at all; a hash index does.
+#[tokio::test]
+async fn sc_ins01_does_not_count_partial_or_non_btree_indexes_as_covers() {
+    let client = raw_client().await;
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_ins01_am CASCADE;
+        CREATE SCHEMA sc_ins01_am;
+        CREATE TABLE sc_ins01_am.users (id bigint PRIMARY KEY);
+        CREATE TABLE sc_ins01_am.by_btree (id bigint PRIMARY KEY, user_id bigint REFERENCES sc_ins01_am.users (id));
+        CREATE INDEX by_btree_idx ON sc_ins01_am.by_btree (user_id);
+        CREATE TABLE sc_ins01_am.by_hash (id bigint PRIMARY KEY, user_id bigint REFERENCES sc_ins01_am.users (id));
+        CREATE INDEX by_hash_idx ON sc_ins01_am.by_hash USING hash (user_id);
+        CREATE TABLE sc_ins01_am.by_partial (id bigint PRIMARY KEY, user_id bigint REFERENCES sc_ins01_am.users (id));
+        CREATE INDEX by_partial_idx ON sc_ins01_am.by_partial (user_id) WHERE user_id > 0;
+        CREATE TABLE sc_ins01_am.by_brin (id bigint PRIMARY KEY, user_id bigint REFERENCES sc_ins01_am.users (id));
+        CREATE INDEX by_brin_idx ON sc_ins01_am.by_brin USING brin (user_id);
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let findings = run_all_findings().await;
+    let reported = |table: &str| hits(&findings, "SC-INS01", &format!("`sc_ins01_am.{table}.")).len();
+    let all = || hits(&findings, "SC-INS01", "sc_ins01_am.");
+
+    for covered in ["by_btree", "by_hash"] {
+        assert_eq!(reported(covered), 0, "{covered} has a covering index, got {:?}", all());
+    }
+    for uncovered in ["by_partial", "by_brin"] {
+        assert_eq!(reported(uncovered), 1, "{uncovered} has no cover, got {:?}", all());
+    }
+
+    client.batch_execute("DROP SCHEMA sc_ins01_am CASCADE").await.ok();
+}
+
+/// SC-INS15 uses the SC-INS01 rule both for the index it might report and for
+/// the other indexes that could stand in as the cover.
+#[tokio::test]
+async fn sc_ins15_applies_the_partial_and_access_method_rule_of_sc_ins01() {
+    let client = raw_client().await;
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_ins15_am CASCADE;
+        CREATE SCHEMA sc_ins15_am;
+        CREATE TABLE sc_ins15_am.users (id bigint PRIMARY KEY);
+
+        -- the only index is partial: it covers nothing, so it is reportable
+        CREATE TABLE sc_ins15_am.partial_only (id bigint PRIMARY KEY, user_id bigint REFERENCES sc_ins15_am.users (id));
+        CREATE INDEX partial_only_idx ON sc_ins15_am.partial_only (user_id) WHERE user_id > 0;
+
+        -- the only index is BRIN: same
+        CREATE TABLE sc_ins15_am.brin_only (id bigint PRIMARY KEY, user_id bigint REFERENCES sc_ins15_am.users (id));
+        CREATE INDEX brin_only_idx ON sc_ins15_am.brin_only USING brin (user_id);
+
+        -- the only index is hash: it is the last cover, so it is kept
+        CREATE TABLE sc_ins15_am.hash_only (id bigint PRIMARY KEY, user_id bigint REFERENCES sc_ins15_am.users (id));
+        CREATE INDEX hash_only_idx ON sc_ins15_am.hash_only USING hash (user_id);
+
+        -- a partial index next to the real cover: only the partial one is reportable
+        CREATE TABLE sc_ins15_am.mixed (id bigint PRIMARY KEY, user_id bigint REFERENCES sc_ins15_am.users (id));
+        CREATE INDEX mixed_full_idx ON sc_ins15_am.mixed (user_id);
+        CREATE INDEX mixed_partial_idx ON sc_ins15_am.mixed (user_id) WHERE user_id > 0;
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let findings = run_all_findings_with(settings_reporting_every_unscanned_index()).await;
+    let reported = |index: &str| hits(&findings, "SC-INS15", &format!("`sc_ins15_am.{index}`")).len();
+    let all = || hits(&findings, "SC-INS15", "sc_ins15_am.");
+
+    for reportable in ["partial_only_idx", "brin_only_idx", "mixed_partial_idx"] {
+        assert_eq!(reported(reportable), 1, "{reportable} covers nothing, got {:?}", all());
+    }
+    for kept in ["hash_only_idx", "mixed_full_idx"] {
+        assert_eq!(reported(kept), 0, "{kept} is the last cover, got {:?}", all());
+    }
+
+    client.batch_execute("DROP SCHEMA sc_ins15_am CASCADE").await.ok();
+}
+
+// ---------------------------------------------------------------------------
+// SC-INS10 — the exposed schema and partitioned tables
+// ---------------------------------------------------------------------------
+
+/// The message names the schema the table is in (not a hard-coded `public`), and a
+/// partitioned table is reported once, as the parent.
+#[tokio::test]
+async fn sc_ins10_names_the_exposed_schema_and_reports_a_partitioned_parent_once() {
+    let client = raw_client().await;
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_ins10_api CASCADE;
+        CREATE SCHEMA sc_ins10_api;
+        CREATE TABLE sc_ins10_api.events (id int, at date) PARTITION BY RANGE (id);
+        CREATE TABLE sc_ins10_api.events_p1 PARTITION OF sc_ins10_api.events FOR VALUES FROM (0) TO (10);
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let findings = run_all_findings_with(settings_for_api_schemas(&["sc_ins10_api"])).await;
+
+    let parent = hits(&findings, "SC-INS10", "`sc_ins10_api.events`");
+    assert_eq!(parent.len(), 1, "got {:?}", hits(&findings, "SC-INS10", "sc_ins10_api"));
+    assert_eq!(
+        parent[0].message,
+        "`sc_ins10_api.events` is in the API-exposed schema `sc_ins10_api` with ROW LEVEL SECURITY disabled — \
+         any role with table SELECT can read every row"
+    );
+    assert!(
+        hits(&findings, "SC-INS10", "`sc_ins10_api.events_p1`").is_empty(),
+        "a partition is not reported on its own"
+    );
+
+    client.batch_execute("DROP SCHEMA sc_ins10_api CASCADE").await.ok();
 }
 
 // ---------------------------------------------------------------------------

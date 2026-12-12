@@ -114,9 +114,12 @@ WHERE e.extname = $1::text";
 /// The statement that checks one function, calling the extension through
 /// `extension_schema` (already quoted) so the `search_path` does not matter.
 ///
-/// `$1`..`$3` identify the function, `$4`/`$5` are its and its table's OIDs,
-/// `$6`/`$7` the extra and performance warning switches and `$8` the trigger
-/// table's name, or NULL.
+/// `$1`..`$3` identify the function for display (`$3` carries argument names),
+/// `$4`/`$5` are its and its table's OIDs, `$6`/`$7` the extra and performance
+/// warning switches and `$8` the trigger table's name, or NULL. The document
+/// also carries `function_regprocedure`, the function as `regprocedure` text
+/// (argument types only), which a statement can quote back as a function
+/// reference where the names-and-types signature would not parse.
 fn diagnostics_sql(extension_schema: &str) -> String {
     format!(
         "
@@ -124,6 +127,7 @@ SELECT jsonb_build_object(
            'schema_name', $1::text,
            'function_name', $2::text,
            'argument_types', $3::text,
+           'function_regprocedure', $4::oid::regprocedure::text,
            'trigger_table', $8::text,
            'level', r.level,
            'lineno', r.lineno,
@@ -158,10 +162,18 @@ pub fn object_sql(name: &str) -> Option<&'static str> {
 }
 
 /// The rows of every source loaded so far in one inspection.
+///
+/// A source that failed to load is remembered too, so a failure costs one load
+/// attempt per run, not one per check that reads the source.
 #[derive(Debug, Default)]
 pub struct SharedRows {
-    loaded: HashMap<String, Vec<String>>,
+    loaded: HashMap<String, Result<Vec<String>, LoadFailure>>,
 }
+
+/// Why a source could not be loaded, kept so the checks that read it after the
+/// first failure report the same cause without running its statements again.
+#[derive(Debug, Clone)]
+struct LoadFailure(String);
 
 impl SharedRows {
     /// The JSON documents of source `name`, loading them on first use.
@@ -169,8 +181,10 @@ impl SharedRows {
     /// # Errors
     ///
     /// - [`InspectError::UnknownRowSource`] if no such source exists.
-    /// - [`InspectError::Query`] if the database rejects a statement. A failed
-    ///   load is not cached, so each check that reads the source reports it.
+    /// - [`InspectError::Query`] if the database rejects a statement while the
+    ///   source loads. The failure is cached for the rest of the run.
+    /// - [`InspectError::RowSourceUnavailable`] for each later check that reads
+    ///   a source whose load failed.
     pub async fn rows(
         &mut self,
         client: &Client,
@@ -178,12 +192,12 @@ impl SharedRows {
         settings: &InspectSettings,
         check_id: &str,
     ) -> Result<Vec<String>, InspectError> {
-        if let Some(rows) = self.loaded.get(name) {
-            return Ok(rows.clone());
+        if let Some(cached) = self.remembered(name, check_id) {
+            return cached;
         }
-        let rows = match name {
-            POLICIES => policy_documents(client, check_id).await?,
-            PLPGSQL_CHECK => plpgsql_documents(client, &settings.plpgsql_check, check_id).await?,
+        let loaded = match name {
+            POLICIES => policy_documents(client, check_id).await,
+            PLPGSQL_CHECK => plpgsql_documents(client, &settings.plpgsql_check, check_id).await,
             other => {
                 return Err(InspectError::UnknownRowSource {
                     check_id: check_id.to_string(),
@@ -191,8 +205,30 @@ impl SharedRows {
                 });
             }
         };
-        self.loaded.insert(name.to_string(), rows.clone());
-        Ok(rows)
+        self.remember(name, &loaded);
+        loaded
+    }
+
+    /// What an earlier load of source `name` produced, as the result `check_id`
+    /// gets, or `None` if the source has not been loaded yet.
+    fn remembered(&self, name: &str, check_id: &str) -> Option<Result<Vec<String>, InspectError>> {
+        self.loaded.get(name).map(|cached| {
+            cached
+                .clone()
+                .map_err(|LoadFailure(detail)| InspectError::RowSourceUnavailable {
+                    check_id: check_id.to_string(),
+                    row_source: name.to_string(),
+                    detail,
+                })
+        })
+    }
+
+    fn remember(&mut self, name: &str, loaded: &Result<Vec<String>, InspectError>) {
+        let cached = match loaded {
+            Ok(rows) => Ok(rows.clone()),
+            Err(error) => Err(LoadFailure(crate::error::error_chain(error))),
+        };
+        self.loaded.insert(name.to_string(), cached);
     }
 }
 
@@ -247,6 +283,14 @@ async fn extension_schema(client: &Client, check_id: &str) -> Result<Option<Stri
     Ok(row.map(|row| row.get(0)))
 }
 
+/// The diagnostics of every candidate function, or nothing when the extension
+/// is not installed.
+///
+/// The built-in checks name `requires_extension`, so the runner skips them (and
+/// records why) before this runs. The absent-extension branch is for a
+/// user-defined `[[inspect.check]]` that reads this source without declaring
+/// `requires_extension`: validation allows it, and such a check gets no rows
+/// instead of an error.
 async fn plpgsql_documents(
     client: &Client,
     config: &PlpgsqlCheckConfig,
@@ -427,6 +471,61 @@ mod tests {
         assert!(documents_for(&candidate(None), Ok(Vec::new())).is_empty());
     }
 
+    fn query_failure(check_id: &str) -> InspectError {
+        InspectError::Query {
+            engine: "postgres",
+            check_id: check_id.to_string(),
+            source: "permission denied for table pg_policy".into(),
+        }
+    }
+
+    #[test]
+    fn a_source_not_loaded_yet_is_not_remembered() {
+        assert!(SharedRows::default().remembered(POLICIES, "SC-INS17").is_none());
+    }
+
+    #[test]
+    fn a_loaded_source_is_replayed_to_every_later_check() {
+        let mut rows = SharedRows::default();
+        rows.remember(POLICIES, &Ok(vec!["{}".to_string()]));
+
+        for check in ["SC-INS17", "SC-INS18"] {
+            let replay = rows.remembered(POLICIES, check).expect("remembered");
+            assert_eq!(replay.expect("loaded"), vec!["{}".to_string()], "{check}");
+        }
+    }
+
+    #[test]
+    fn a_failed_source_is_replayed_as_a_failure_naming_the_asking_check() {
+        let mut rows = SharedRows::default();
+        rows.remember(POLICIES, &Err(query_failure("SC-INS17")));
+
+        let error = rows
+            .remembered(POLICIES, "SC-INS18")
+            .expect("remembered")
+            .expect_err("the failure is replayed");
+        match error {
+            InspectError::RowSourceUnavailable {
+                check_id,
+                row_source,
+                detail,
+            } => {
+                assert_eq!(check_id, "SC-INS18");
+                assert_eq!(row_source, "policies");
+                assert!(detail.contains("permission denied for table pg_policy"), "{detail}");
+                assert!(detail.contains("SC-INS17"), "{detail}");
+            }
+            other => panic!("expected RowSourceUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failure_of_one_source_does_not_hide_another() {
+        let mut rows = SharedRows::default();
+        rows.remember(POLICIES, &Err(query_failure("SC-INS17")));
+        assert!(rows.remembered(PLPGSQL_CHECK, "SC-INS20").is_none());
+    }
+
     #[test]
     fn the_extension_is_called_through_its_schema_not_the_search_path() {
         let sql = diagnostics_sql("\"ext schema\"");
@@ -435,6 +534,18 @@ mod tests {
             "the call must be schema-qualified: {sql}"
         );
         assert!(sql.contains("$8::text"), "the trigger table is bound: {sql}");
+    }
+
+    /// `pg_get_function_identity_arguments` carries argument names, which
+    /// `regprocedure` input rejects, so the document also carries the
+    /// `regprocedure` rendering (argument types only) for a remediation to quote.
+    #[test]
+    fn the_document_carries_the_function_as_regprocedure_text() {
+        let sql = diagnostics_sql("ext");
+        assert!(
+            sql.contains("'function_regprocedure', $4::oid::regprocedure::text"),
+            "{sql}"
+        );
     }
 
     #[test]

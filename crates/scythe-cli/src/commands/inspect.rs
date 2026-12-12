@@ -48,11 +48,8 @@ pub struct RunInspectOpts {
 }
 
 pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error>> {
-    let inspect_config: Option<InspectConfig> =
-        parse_inspect_section(Path::new(&opts.config_path)).unwrap_or_else(|e| {
-            eprintln!("scythe-inspect: warning: could not parse [inspect] config: {e}");
-            None
-        });
+    let inspect_config: Option<InspectConfig> = parse_inspect_section(Path::new(&opts.config_path))
+        .map_err(|e| format!("could not parse [inspect] config: {e}"))?;
 
     let engine = resolve_engine(opts.dialect.as_deref(), opts.database_url.as_deref())?;
 

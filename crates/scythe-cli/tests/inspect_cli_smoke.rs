@@ -179,6 +179,47 @@ fn output_flag_writes_to_file() {
     assert_eq!(content, stdout_content, "--output file content must match stdout");
 }
 
+/// A key `[inspect]` does not know is a typo that would otherwise drop the
+/// thresholds, overrides or suppressions next to it: the command must fail
+/// and name the offending key, before it lists, explains or connects.
+#[test]
+fn unknown_inspect_config_key_fails_the_command() {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let config_path = temp.path().join("scythe.toml");
+    std::fs::write(&config_path, "[inspect]\nunused_index_min_size_byte = 1\n").expect("write config");
+
+    for mode in ["--list-checks", "--exit-zero"] {
+        let output = scythe()
+            .args(["inspect", mode, "--config", config_path.to_str().unwrap()])
+            .output()
+            .expect("command must run");
+
+        assert!(
+            !output.status.success(),
+            "{mode} with an unknown [inspect] key must exit non-zero; exit code: {:?}",
+            output.status.code()
+        );
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(
+            stderr.contains("unused_index_min_size_byte"),
+            "{mode}: stderr must name the unknown key; got:\n{stderr}"
+        );
+    }
+}
+
+/// A valid `[inspect]` section still lets the command run.
+#[test]
+fn valid_inspect_config_does_not_block_the_command() {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let config_path = temp.path().join("scythe.toml");
+    std::fs::write(&config_path, "[inspect]\nunused_index_min_size_bytes = 1\n").expect("write config");
+
+    scythe()
+        .args(["inspect", "--list-checks", "--config", config_path.to_str().unwrap()])
+        .assert()
+        .success();
+}
+
 /// `scythe inspect --help` must document every flag that the CLI surface
 /// exposes per `docs/guide/cli-reference.md`.
 #[test]

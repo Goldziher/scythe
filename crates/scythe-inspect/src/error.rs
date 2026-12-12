@@ -226,6 +226,19 @@ pub enum InspectError {
         analyzer: String,
     },
 
+    /// A shared row source failed to load earlier in the run, so the check that
+    /// reads it afterwards reports that failure instead of running the source's
+    /// statements again.
+    #[error("check {check_id}: row source `{row_source}` could not be loaded: {detail}")]
+    RowSourceUnavailable {
+        /// ID of the check that asked for the source.
+        check_id: String,
+        /// The source name.
+        row_source: String,
+        /// The failure the first load reported.
+        detail: String,
+    },
+
     /// A check names a shared row source this driver does not implement.
     #[error("check {check_id}: unknown row source `{row_source}`")]
     UnknownRowSource {

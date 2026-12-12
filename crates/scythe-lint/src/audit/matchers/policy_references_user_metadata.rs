@@ -1,8 +1,8 @@
 //! Matcher `"policy_references_user_metadata"` — SC-RLS01.
 //!
 //! Takes no `matcher_args`. Fires on `CREATE POLICY` statements whose USING or
-//! WITH CHECK expression references `user_metadata` — Supabase's
-//! end-user-editable JWT claim bag. Trusting `user_metadata` for
+//! WITH CHECK expression references `user_metadata` — the end-user-editable
+//! JWT claim bag. Trusting `user_metadata` for
 //! authorization lets any signed-in user rewrite their own permissions; the
 //! safe path uses `app_metadata` (set only by server-side trusted code).
 //!

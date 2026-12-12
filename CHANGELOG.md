@@ -31,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rules (issue #350). The policies are read once for all three checks. A literal
   compared with itself is a tautology whatever its casts (`'a'::text =
   'a'::text`), in `SC-RLS02` too. `SC-INS17` reports a policy that no PUBLIC,
-  `anon` or `authenticated` role can reach (directly or through membership) at
+  `anon` or `authenticated` role can reach (directly or through inherited
+  privileges) at
   warning level instead of error. A policy whose expression cannot be parsed
   yields one warning, not one per check.
 - `scythe inspect` runs `plpgsql_check` over PL/pgSQL functions when the
@@ -77,10 +78,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user-defined, can write to the inspected database. Functions with effects
   outside the transaction, such as `pg_terminate_backend()`, are not blocked
   (issue #352).
-- `SC-INS01` counts an index as covering a foreign key only when it is valid and
-  the foreign-key columns are its first key columns, in any order: an index on
-  `(b, a)` covers `(a, b)`, a column held only in `INCLUDE` does not, and an
-  invalid index does not (issue #349).
+- `SC-INS01` counts an index as covering a foreign key only when it is valid, is
+  not partial, is a btree or hash index, and the foreign-key columns are its
+  first key columns, in any order: an index on `(b, a)` covers `(a, b)`, a
+  column held only in `INCLUDE` does not, and neither does an invalid index, a
+  partial index or a BRIN, GiST or GIN index. `SC-INS15` applies the same rule
+  to the index it might report and to the indexes that could stand in as the
+  cover (issue #349).
+- `SC-INS10` names the schema the table is in instead of `public`, and reports a
+  partitioned table once, as the parent.
+- `scythe inspect` exits 1 with the error when `[inspect]` in `scythe.toml` does
+  not parse (an unknown key, an out-of-range value), instead of printing a
+  warning and running with the defaults; `scythe lint` prints the same error as
+  a warning on standard error instead of dropping it silently.
 - Every message and remediation of the PostgreSQL checks that shows SQL quotes
   the objects in it (`"Order Items"`, `"open write"`, `"uuid-ossp"`), through
   `qualified_*` / `quoted_*` result columns. `SC-INS08` shows the identity
@@ -98,9 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they do not define, naming it, and an ID in `[inspect.severity_overrides]`
   that matches no check is an error naming it, instead of both being ignored
   (issue #349).
-- Library API: `InspectSettings` no longer implements `Default` (use
-  `InspectSettings::try_default()`), `InspectSettings::from(&InspectConfig)` is
-  `TryFrom`, `CheckRegistry::apply_severity_overrides` returns a `Result`, and
+- Library API: `CheckRegistry::apply_severity_overrides` returns a `Result`, and
   `DbDriver` gains the provided method `skipped_checks`.
 - `SC-INS15` says the index has not been scanned "since at least" the start of
   statistics, and `SC-INS24` says the installed version differs from the

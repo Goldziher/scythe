@@ -110,25 +110,7 @@ impl PostgresDriver {
     /// Construct an unconnected driver and load the canonical check registry.
     /// Call [`DbDriver::connect`] before [`DbDriver::run_all`].
     pub fn new() -> Self {
-        let registry = CheckRegistry::canonical();
-        let catalog = registry
-            .for_engine("postgres")
-            .map(|spec| CheckCatalogEntry {
-                id: spec.id.clone(),
-                name: spec.name.clone(),
-                severity: spec.severity,
-                description: spec.description.clone(),
-            })
-            .collect();
-        Self {
-            client: None,
-            registry,
-            catalog,
-            pg_version: None,
-            suppression: None,
-            settings: None,
-            skipped: Vec::new(),
-        }
+        Self::with_registry(CheckRegistry::canonical())
     }
 
     /// Build a driver with a pre-configured registry (e.g. after applying
@@ -423,6 +405,11 @@ mod tests {
     /// one is unfixable noise. Every check that reports on user objects must
     /// exclude them through `pg_depend`, in its own SQL or in the row source it
     /// reads; SC-INS09 and SC-INS24 report on the extensions themselves.
+    ///
+    /// This is a textual tripwire: it catches a check or source that forgot the
+    /// exclusion, not one that has it wrong. The live test
+    /// `checks_skip_extension_owned_objects_and_keep_reporting_user_owned_ones`
+    /// (`tests/pg_live.rs`) is what proves the exclusion works.
     #[test]
     fn every_object_check_excludes_extension_owned_objects() {
         let registry = CheckRegistry::canonical();
@@ -510,6 +497,95 @@ mod tests {
             crate::spec::validate_message_bindings(&probe)
                 .unwrap_or_else(|e| panic!("{}: remediation names an unprojected column: {e}", spec.id));
         }
+    }
+
+    fn sql_of(id: &str) -> String {
+        CheckRegistry::canonical()
+            .get(id)
+            .unwrap_or_else(|| panic!("{id} exists"))
+            .sql
+            .clone()
+    }
+
+    /// The statement of `sql` that starts at the first `marker` and runs to the
+    /// end of the balanced parentheses it opens.
+    fn balanced_from(sql: &str, marker: &str) -> String {
+        let start = sql
+            .find(marker)
+            .unwrap_or_else(|| panic!("`{marker}` not found in:\n{sql}"));
+        let mut depth = 0_i32;
+        for (offset, ch) in sql[start..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return sql[start..start + offset + 1].to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("`{marker}` is not balanced in:\n{sql}");
+    }
+
+    /// SC-INS22, SC-INS23 and SC-INS26 each carry a copy of the "readable by the
+    /// API roles or PUBLIC" predicate (one table's checks cannot share SQL), so
+    /// a fix applied to one copy must reach the others.
+    #[test]
+    fn the_api_readability_predicate_is_the_same_in_every_check_that_uses_it() {
+        let alias = regex::Regex::new(r"\b(?:a|acl)\b").expect("alias regex is valid");
+        let predicate = |id: &str| {
+            let sql = sql_of(id);
+            let public_grant = balanced_from(&sql, "EXISTS (\n          SELECT 1\n          FROM aclexplode");
+            let role_grant = balanced_from(&sql, "EXISTS (\n          SELECT 1\n          FROM pg_roles r");
+            alias
+                .replace_all(&format!("{public_grant}\n{role_grant}"), "ACL")
+                .into_owned()
+        };
+        let reference = predicate("SC-INS22");
+        assert!(reference.contains("has_table_privilege"), "{reference}");
+        assert_eq!(predicate("SC-INS23"), reference, "SC-INS23 differs from SC-INS22");
+        assert_eq!(predicate("SC-INS26"), reference, "SC-INS26 differs from SC-INS22");
+    }
+
+    /// SC-INS20 and SC-INS21 read the same documents and render the same
+    /// location and trigger text; they differ only in the level they keep and
+    /// what they show as the diagnostic.
+    #[test]
+    fn the_plpgsql_check_projections_share_their_common_columns() {
+        let column = |sql: &str, alias: &str| -> String {
+            let suffix = format!("AS {alias},");
+            let line = sql
+                .lines()
+                .find(|line| line.trim_end().ends_with(&suffix))
+                .unwrap_or_else(|| panic!("no column `{alias}` in:\n{sql}"));
+            line.trim().to_string()
+        };
+        let (errors, warnings) = (sql_of("SC-INS20"), sql_of("SC-INS21"));
+        for alias in [
+            "schema_name",
+            "function_name",
+            "argument_types",
+            "function_signature",
+            "level",
+            "trigger_on",
+            "location",
+        ] {
+            assert_eq!(column(&errors, alias), column(&warnings, alias), "column {alias}");
+        }
+    }
+
+    /// A partial index, or one that is not btree or hash, cannot serve a
+    /// foreign-key lookup: every copy of the covering rule must say so.
+    #[test]
+    fn every_foreign_key_cover_test_requires_a_non_partial_btree_or_hash_index() {
+        let hash_or_btree = "amname IN ('btree', 'hash')";
+        assert_eq!(sql_of("SC-INS01").matches(hash_or_btree).count(), 1);
+        assert_eq!(sql_of("SC-INS01").matches("indpred IS NULL").count(), 1);
+        // The reported index (`unscanned`) and the other cover candidate.
+        assert_eq!(sql_of("SC-INS15").matches(hash_or_btree).count(), 2);
+        assert_eq!(sql_of("SC-INS15").matches("indpred IS NULL").count(), 2);
     }
 
     #[test]
