@@ -176,15 +176,15 @@ importers:
   .:
     dependencies:
       mssql:
-        specifier: ^12.8.1
-        version: 12.8.1
+        specifier: ^12.8.4
+        version: 12.8.4
     devDependencies:
       '@types/mssql':
-        specifier: ^12.3.0
-        version: 12.3.0
+        specifier: ^12.3.2
+        version: 12.3.2
       '@types/node':
-        specifier: ^26.6.6
-        version: 26.6.6
+        specifier: ^26.6.12
+        version: 26.6.12
       tsx:
         specifier: ^4.23.15
         version: 4.23.15
@@ -242,24 +242,24 @@ packages:
     resolution: {integrity: sha512-SxpomJRTBfDTQnuii3w10WnZNQJGPNi15tRPdPUQz7BqyB3yk976knEueS7R0H9kSLtXbP0wJZXRh0EbRTQ0lw==}
     engines: {node: '>=22.0.0'}
 
-  '@azure/keyvault-keys@4.10.2':
-    resolution: {integrity: sha512-VmUSLbXRAbSzDD8grXHGPaknYs0SKr3yuf6U+d4XMpX4XuVYskNqbTTwXce0zR1LyxfTZm9rWEBcvs3vdYwCmQ==}
-    engines: {node: '>=20.0.0'}
+  '@azure/keyvault-keys@4.11.0':
+    resolution: {integrity: sha512-aj4FiVbwimC/avV4SKJ2ZAmkK1H7fh4XWHYZVBogDRlbUJHuNTZqMRlOI4QKhIvqHQhWMryw2hNtsxyvjY9HHw==}
+    engines: {node: '>=22.0.0'}
 
   '@azure/logger@1.4.0':
     resolution: {integrity: sha512-rbAE25KUfjU/s3XHUdJgceoCP5dEOpMx85J04kF+QMdta73XkuG9JGHHinch+XIoKpBdqljin+KqURpJriSzLA==}
     engines: {node: '>=22.0.0'}
 
-  '@azure/msal-browser@5.30.0':
-    resolution: {integrity: sha512-o/ADxWxEFcVrE65a7ssOGuxnivq8lcy+2hSGlOOwtn0gGd6iiwl3q8/BMVRorYE81UB/r4B+8WGEUxWnqP7ryA==}
+  '@azure/msal-browser@5.31.1':
+    resolution: {integrity: sha512-DUthLEckBls+DlmJ0gHGJCNx/DH6uPup81v6l9jH1DIz8KPiMuPXfA4Ri4hGel7bwqkvHQW1Ln0vJqfZOQdmbQ==}
     engines: {node: '>=0.8.0'}
 
-  '@azure/msal-common@16.17.0':
-    resolution: {integrity: sha512-rNvtEm7Axzj18neIk0C8kjr1ZXbJsHkWDqGedCfOiLVBjSCxWBcbJ26/I7g9owoeGKUoyrOgs73cIk7WxLd9qA==}
+  '@azure/msal-common@16.18.0':
+    resolution: {integrity: sha512-s8KSGftv9kpQDD4RpOPTdsyK3SjSIKdCNDfAjeWOQAKi/EkNZ0Bk9ePZS+rUdYXXSSuQH5n992+zOZFP60W+uw==}
     engines: {node: '>=0.8.0'}
 
-  '@azure/msal-node@7.2.3':
-    resolution: {integrity: sha512-eRIo5XuQAJrubo4514gEnmREKI35045LItjucOEK/YNQYj3LhEpYEbBdqjlu/wmd9Rcqp2c3GJ4ynFoEqby3sg==}
+  '@azure/msal-node@7.2.4':
+    resolution: {integrity: sha512-zJxXVdSuWgog5ZVKGfS/OqZqKGkNu/N55xHlyGYvwJzjgWJWqCg0zy9meOCa7CFG1npTGdX4bvtNS/zZ7tQdzg==}
     engines: {node: '>=20'}
 
   '@esbuild/aix-ppc64@0.28.2':
@@ -418,17 +418,14 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@js-joda/core@6.3.2':
-    resolution: {integrity: sha512-BVsYu84Gut8YTNR1v5/PnifmqXv4SVcfA/hVIM/mXADZfIocip/DfNppBtv+4am5hGH1XuH6FSoU8OHkBvZMeA==}
-
   '@tediousjs/connection-string@1.1.3':
     resolution: {integrity: sha512-9ZCb//U/Ua1XCDRPyeGPUXG5HGHpoq/6QxPv79q17ntBD5YeEGBQ0q2WlAfr9YvYOkcMRAXFUNY/qfJ6dheWDg==}
 
-  '@types/mssql@12.3.0':
-    resolution: {integrity: sha512-+jy+AJtfuTDI5+nhh0hDNcir1p8P+pf+qsHXpUpYvg7EikxUUePBe+a+Kr6j/Xs89o4EbHlVzrh0HOxbqWM31Q==}
+  '@types/mssql@12.3.2':
+    resolution: {integrity: sha512-p3t4s6jfQETfbDMxOI3If81MefZ5njRiLV+Q7ikZ+iw/u6skoNQH2TNYnnXnHd40/cs/fToS0bnRPY+Rxg332A==}
 
-  '@types/node@26.6.6':
-    resolution: {integrity: sha512-MzQj+8Kx3XI40OmUAE6Qoh58ZMNstNNMwn2nfd3qWsfe7nDNSqJNzes4njhz6AHwrSHOffSLwXU6yb474Q4aog==}
+  '@types/node@26.6.12':
+    resolution: {integrity: sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==}
 
   '@types/readable-stream@4.0.25':
     resolution: {integrity: sha512-7GsxL8Wd5X3jh73/qgW7WCnbBvGSdD8U3E4Jiuus3/8I+PN20DtlkJtwFhr/sImXfDDQ2Z03i/9wNiIF3TVSsw==}
@@ -700,8 +697,8 @@ packages:
   ms@2.1.3:
     resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
 
-  mssql@12.8.1:
-    resolution: {integrity: sha512-Fyj4qtXxHbOPYoJB3vpb/+zy132CVkx710Etxh694Y0XScZLT/Q3sRXS1+uaph9hr3c28ykX8zyvjXo+QOnzVQ==}
+  mssql@12.8.4:
+    resolution: {integrity: sha512-Y4U0X6RJ73pfuWqRRoYkuRfe6hSexVFvTtRWIQKrWgtC1JnHZEiAzYqEmg3/vB4zv4wsO+1IqOHJ22yCiISuCQ==}
     engines: {node: '>=18.19.0'}
     hasBin: true
 
@@ -739,15 +736,15 @@ packages:
     engines: {node: '>=10'}
     hasBin: true
 
-  string_decoder@1.3.0:
-    resolution: {integrity: sha512-hkRX8U1WjJFd8LsDJ2yQ/wWWxaopEsABU1XfkM8A+j0+85JAGppt16cr1Whg6KIbb4okU6Mql6BOj+uup/wKeA==}
+  string_decoder@1.4.0:
+    resolution: {integrity: sha512-r8azg21Y67ckRmeG0hHol5CeDXMs4ZFkFT6eXMO39hX7khvJcopBcYTCeWZ0rQXkMoPh8lVdbjmsOMGL8krxRQ==}
 
   tarn@3.1.2:
     resolution: {integrity: sha512-3RTvqKZcK/17jnJ8rMKFXbyNogywTs1z0gVPPwFsJGX46rkmUHOdIaSQ/aVO1rS7nH+soiXiWk7rvUXxndm8Dg==}
     engines: {node: '>=8.0.0'}
 
-  tedious@20.4.2:
-    resolution: {integrity: sha512-X9QpMnzmJcuIsO3GuRbB7l9GD1Oka++NLdWTVIFwtCScAXqxOmiovVtRpBNbMVI5D+VImILAdeEgz3YY1wemzw==}
+  tedious@20.4.4:
+    resolution: {integrity: sha512-aD5Uno/tUEp5Dqj3Ikc7nZEiHR4qv421pCz7ZdcME9Orc2Yh8hLFnbIApBJO7BGPxTyNDBGVUCJpcsk2ot6srg==}
     engines: {node: '>=22'}
 
   tslib@2.9.1:
@@ -856,8 +853,8 @@ snapshots:
       '@azure/core-tracing': 1.4.0
       '@azure/core-util': 1.14.0
       '@azure/logger': 1.4.0
-      '@azure/msal-browser': 5.30.0
-      '@azure/msal-node': 7.2.3
+      '@azure/msal-browser': 5.31.1
+      '@azure/msal-node': 7.2.4
       open: 11.0.4
       tslib: 2.9.1
     transitivePeerDependencies:
@@ -876,7 +873,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@azure/keyvault-keys@4.10.2':
+  '@azure/keyvault-keys@4.11.0':
     dependencies:
       '@azure-rest/core-client': 2.9.0
       '@azure/abort-controller': 2.2.0
@@ -899,15 +896,15 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@azure/msal-browser@5.30.0':
+  '@azure/msal-browser@5.31.1':
     dependencies:
-      '@azure/msal-common': 16.17.0
+      '@azure/msal-common': 16.18.0
 
-  '@azure/msal-common@16.17.0': {}
+  '@azure/msal-common@16.18.0': {}
 
-  '@azure/msal-node@7.2.3':
+  '@azure/msal-node@7.2.4':
     dependencies:
-      '@azure/msal-common': 16.17.0
+      '@azure/msal-common': 16.18.0
       jsonwebtoken: 9.0.3
 
   '@esbuild/aix-ppc64@0.28.2':
@@ -988,25 +985,23 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@js-joda/core@6.3.2': {}
-
   '@tediousjs/connection-string@1.1.3': {}
 
-  '@types/mssql@12.3.0':
+  '@types/mssql@12.3.2':
     dependencies:
-      '@types/node': 26.6.6
+      '@types/node': 26.6.12
       tarn: 3.1.2
-      tedious: 20.4.2
+      tedious: 20.4.4
     transitivePeerDependencies:
       - supports-color
 
-  '@types/node@26.6.6':
+  '@types/node@26.6.12':
     dependencies:
       undici-types: 8.9.0
 
   '@types/readable-stream@4.0.25':
     dependencies:
-      '@types/node': 26.6.6
+      '@types/node': 26.6.12
 
   '@typescript/typescript-aix-ppc64@7.0.2':
     optional: true
@@ -1233,13 +1228,13 @@ snapshots:
 
   ms@2.1.3: {}
 
-  mssql@12.8.1:
+  mssql@12.8.4:
     dependencies:
       '@tediousjs/connection-string': 1.1.3
       commander: 11.1.0
       debug: 4.4.3
       tarn: 3.1.2
-      tedious: 20.4.2
+      tedious: 20.4.4
     transitivePeerDependencies:
       - supports-color
 
@@ -1264,7 +1259,7 @@ snapshots:
       buffer: 6.0.3
       events: 3.3.0
       process: 0.11.10
-      string_decoder: 1.3.0
+      string_decoder: 1.4.0
 
   run-applescript@7.1.0: {}
 
@@ -1274,19 +1269,18 @@ snapshots:
 
   semver@7.8.6: {}
 
-  string_decoder@1.3.0:
+  string_decoder@1.4.0:
     dependencies:
       safe-buffer: 5.2.1
 
   tarn@3.1.2: {}
 
-  tedious@20.4.2:
+  tedious@20.4.4:
     dependencies:
       '@azure/core-auth': 1.11.0
       '@azure/identity': 4.14.1
-      '@azure/keyvault-keys': 4.10.2
-      '@js-joda/core': 6.3.2
-      '@types/node': 26.6.6
+      '@azure/keyvault-keys': 4.11.0
+      '@types/node': 26.6.12
       bl: 6.1.6
       iconv-lite: 0.7.3
       js-md4: 0.3.2

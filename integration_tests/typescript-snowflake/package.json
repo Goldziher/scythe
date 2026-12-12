@@ -9,10 +9,10 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"snowflake-sdk": "^3.4.1"
+		"snowflake-sdk": "^3.5.0"
 	},
 	"devDependencies": {
-		"@types/node": "^26.6.6",
+		"@types/node": "^26.6.12",
 		"tsx": "^4.23.15",
 		"typescript": "^7.0.2"
 	}
