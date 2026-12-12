@@ -1536,14 +1536,18 @@ mod tests {
     fn leftover_tokens_are_one_parse_failure_and_later_statements_are_still_audited() {
         let registry = default_registry();
         let rules = registry.active_rules();
+        let catalog = Catalog::from_ddl(&[]).unwrap();
         let findings = run_security_rules_over_sql(
             "m.sql",
             "SELECT id FROM t FOR UPDATE garbage;\nGRANT ALL ON a TO bob;",
-            &SqlDialect::PostgreSQL,
-            &Catalog::from_ddl(&[]).unwrap(),
-            &rules,
-            false,
-            parse_severities_with(None),
+            &AuditRun {
+                dialect: &SqlDialect::PostgreSQL,
+                catalog: &catalog,
+                rules: &rules,
+                ignore_suppressions: false,
+                parse_severities: parse_severities_with(None),
+                file_options: FileOptions::default(),
+            },
         );
 
         let parse: Vec<&Finding> = findings
