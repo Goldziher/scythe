@@ -48,28 +48,14 @@ impl JavaR2dbcBackend {
 
 /// Convert PostgreSQL `$1, $2, ...` placeholders for R2DBC drivers.
 /// PostgreSQL R2DBC uses `$1, $2, ...` natively (no conversion needed).
-/// MySQL/SQLite R2DBC drivers use `?` placeholders.
+/// MySQL/SQLite R2DBC drivers use `?` placeholders. A `$N` inside a string,
+/// comment or dollar-quoted body, or after an identifier character (`c$1`),
+/// is not a placeholder and is left alone.
 fn pg_to_r2dbc_params(sql: &str, is_pg: bool) -> String {
     if is_pg {
         return sql.to_string();
     }
-    let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '$' {
-            if chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    chars.next();
-                }
-                result.push('?');
-            } else {
-                result.push(ch);
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
+    super::rewrite_pg_placeholders(sql, |_| "?".to_string())
 }
 
 /// Convert a Java primitive type to its boxed equivalent for nullable usage.
@@ -1167,8 +1153,31 @@ mod tests {
     };
     use scythe_core::parser::QueryCommand;
 
-    use super::{JavaR2dbcBackend, write_r2dbc_bind, write_r2dbc_bind_for};
+    use super::{JavaR2dbcBackend, pg_to_r2dbc_params, write_r2dbc_bind, write_r2dbc_bind_for};
     use crate::backend_trait::{CodegenBackend, ResolvedParam};
+
+    #[test]
+    fn test_pg_to_r2dbc_params_rewrites_only_placeholders() {
+        let cases = [
+            ("SELECT c$1 FROM t WHERE id = $1", "SELECT c$1 FROM t WHERE id = ?"),
+            (
+                "SELECT a$$tag$ FROM t WHERE id = $2",
+                "SELECT a$$tag$ FROM t WHERE id = ?",
+            ),
+            (
+                "SELECT '$1' FROM t WHERE id = $1 -- $2",
+                "SELECT '$1' FROM t WHERE id = ? -- $2",
+            ),
+            (
+                "UPDATE t SET a = $1, b = $2 WHERE id = $10",
+                "UPDATE t SET a = ?, b = ? WHERE id = ?",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(pg_to_r2dbc_params(sql, false), expected, "{sql}");
+            assert_eq!(pg_to_r2dbc_params(sql, true), sql, "{sql}");
+        }
+    }
 
     fn make_grouped_query() -> AnalyzedQuery {
         let parent_cols = vec![

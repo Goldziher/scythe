@@ -1164,7 +1164,7 @@ fn test_constraints_unique() {
 #[test]
 fn test_create_table_as_select() {
     // From: testing_data/catalog/create_table/19_create_table_as_select.json
-    // "CREATE TABLE ... AS SELECT must register the query's projected columns, not a zero-column table"
+    // "CREATE TABLE ... AS SELECT must register the query's projected columns, not a zero-column table; like PostgreSQL, the new columns carry no NOT NULL"
     let schema_sql = &[
         "CREATE TABLE base (id integer NOT NULL, name text NOT NULL)",
         "CREATE TABLE derived AS SELECT id, name FROM base",
@@ -1191,10 +1191,10 @@ fn test_create_table_as_select() {
     assert_eq!(table_derived.columns.len(), 2, "column count for table derived");
     assert_eq!(table_derived.columns[0].name, "id", "column name");
     assert_eq!(table_derived.columns[0].sql_type, "integer", "column sql_type for id");
-    assert!(!table_derived.columns[0].nullable, "column nullable for id");
+    assert!(table_derived.columns[0].nullable, "column nullable for id");
     assert_eq!(table_derived.columns[1].name, "name", "column name");
     assert_eq!(table_derived.columns[1].sql_type, "text", "column sql_type for name");
-    assert!(!table_derived.columns[1].nullable, "column nullable for name");
+    assert!(table_derived.columns[1].nullable, "column nullable for name");
 }
 
 #[test]
