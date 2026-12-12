@@ -10,6 +10,7 @@ use crate::errors::ScytheError;
 use crate::sql_scan::{LexOptions, Token, TokenKind, code_tokens};
 
 use super::dependencies::Dependency;
+use super::functions::FunctionRemovals;
 use super::search_path::schema_name;
 use super::type_normalizer::object_name_to_key;
 use super::{Catalog, DEFAULT_SCHEMA, ViewKind};
@@ -30,9 +31,10 @@ pub(super) struct CreateSchema {
 
 /// The `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role] [element ...]`
 /// statement `statement` is, or `None` for any other statement and for one that
-/// names no schema.
-pub(super) fn parse_create_schema(statement: &str) -> Option<CreateSchema> {
-    let tokens = code_tokens(statement, LexOptions::POSTGRESQL);
+/// names no schema. Only PostgreSQL creates the elements written inside the
+/// statement, so for any other dialect there are none.
+pub(super) fn parse_create_schema(statement: &str, dialect: &SqlDialect) -> Option<CreateSchema> {
+    let tokens = code_tokens(statement, LexOptions::for_dialect(dialect));
     let keyword = |index: usize, word: &str| tokens.get(index).is_some_and(|token| token.is_keyword(statement, word));
     if !(keyword(0, "CREATE") && keyword(1, "SCHEMA")) {
         return None;
@@ -49,20 +51,28 @@ pub(super) fn parse_create_schema(statement: &str) -> Option<CreateSchema> {
     if !authorization_first && keyword(elements_from, "AUTHORIZATION") {
         elements_from += 2;
     }
-    let elements = schema_elements(statement, tokens.get(elements_from..).unwrap_or_default());
+    let elements = if *dialect == SqlDialect::PostgreSQL {
+        schema_elements(statement, tokens.get(elements_from..).unwrap_or_default())
+    } else {
+        Vec::new()
+    };
     Some(CreateSchema { name, elements })
 }
 
 /// The statements of the schema elements `tokens` hold: each starts at a
-/// `CREATE` or `GRANT` outside parentheses.
+/// `CREATE` or `GRANT` outside parentheses. A `GRANT` right after `WITH` is the
+/// `GRANT OPTION` of a grant element, not an element of its own.
 fn schema_elements(statement: &str, tokens: &[Token]) -> Vec<String> {
     let mut depth = 0usize;
     let mut starts = Vec::new();
-    for token in tokens {
+    for (index, token) in tokens.iter().enumerate() {
+        let after_with = index > 0 && tokens[index - 1].is_keyword(statement, "WITH");
         match (token.kind, &statement[token.span.clone()]) {
             (TokenKind::Symbol, "(") => depth += 1,
             (TokenKind::Symbol, ")") => depth = depth.saturating_sub(1),
-            _ if depth == 0 && (token.is_keyword(statement, "CREATE") || token.is_keyword(statement, "GRANT")) => {
+            _ if depth == 0
+                && (token.is_keyword(statement, "CREATE") || (token.is_keyword(statement, "GRANT") && !after_with)) =>
+            {
                 starts.push(token.span.start);
             }
             _ => {}
@@ -76,13 +86,16 @@ fn schema_elements(statement: &str, tokens: &[Token]) -> Vec<String> {
         .collect()
 }
 
-/// What dropping a schema removes: the objects in it, and the views outside it
-/// that read them.
+/// What dropping a schema removes: the objects in it, the views outside it
+/// that read them and the functions outside it declared over them.
 struct SchemaRemoval {
     relations: Vec<String>,
     types: Vec<String>,
     functions: Vec<String>,
     views: Vec<String>,
+    /// The functions of other schemas declared over the relations and types
+    /// removed.
+    dependent_functions: FunctionRemovals,
 }
 
 impl Catalog {
@@ -137,7 +150,8 @@ impl Catalog {
     }
 
     /// Apply `DROP SCHEMA` (PostgreSQL). With `CASCADE` every table, view, type
-    /// and function of the schema goes, and the views elsewhere that read them;
+    /// and function of the schema goes, and the views and functions elsewhere
+    /// that read or are declared over them;
     /// without it a schema that holds any is an error. A schema the replayed
     /// files never created is dropped without complaint, as schemas can come
     /// from outside them. Every name of the statement is checked before any is
@@ -153,6 +167,7 @@ impl Catalog {
             .collect::<Result<Vec<_>, _>>()?;
         for removal in removals {
             self.remove_views(&removal.views);
+            self.remove_functions(&removal.dependent_functions);
             removal.relations.iter().for_each(|key| self.remove_relation(key));
             removal.types.iter().for_each(|key| self.remove_type(key));
             removal.functions.iter().for_each(|key| {
@@ -197,11 +212,14 @@ impl Catalog {
         }
         views.sort();
         views.dedup();
+        let dropped: Vec<String> = relations.iter().chain(&types).chain(&views).cloned().collect();
+        let dependent_functions = self.functions_depending_on(&dropped);
         Ok(SchemaRemoval {
             relations,
             types,
             functions,
             views,
+            dependent_functions,
         })
     }
 
@@ -296,14 +314,81 @@ mod tests {
                 "CREATE SCHEMA AUTHORIZATION owner CREATE TABLE t (id int);",
                 created("owner", &["CREATE TABLE t (id int);"]),
             ),
+            (
+                "CREATE SCHEMA app CREATE TABLE t (id int) \
+                 GRANT SELECT ON t TO reader WITH GRANT OPTION CREATE VIEW v AS SELECT id FROM t \
+                 GRANT ALL ON v TO writer WITH GRANT OPTION;",
+                created(
+                    "app",
+                    &[
+                        "CREATE TABLE t (id int);",
+                        "GRANT SELECT ON t TO reader WITH GRANT OPTION;",
+                        "CREATE VIEW v AS SELECT id FROM t;",
+                        "GRANT ALL ON v TO writer WITH GRANT OPTION;",
+                    ],
+                ),
+            ),
             ("CREATE SCHEMA;", None),
             ("CREATE SCHEMA IF NOT EXISTS;", None),
             ("CREATE TABLE app.t (id int);", None),
             ("DROP SCHEMA app;", None),
         ];
         for (statement, expected) in cases {
-            assert_eq!(parse_create_schema(statement), expected, "{statement}");
+            assert_eq!(
+                parse_create_schema(statement, &SqlDialect::PostgreSQL),
+                expected,
+                "{statement}"
+            );
         }
+    }
+
+    #[test]
+    fn should_not_split_the_elements_of_a_create_schema_statement_for_other_dialects() {
+        let statement = "CREATE SCHEMA app CREATE TABLE t (id int) CREATE VIEW v AS SELECT id FROM t;";
+        for dialect in [
+            SqlDialect::MySQL,
+            SqlDialect::SQLite,
+            SqlDialect::MsSql,
+            SqlDialect::Oracle,
+            SqlDialect::Snowflake,
+        ] {
+            assert_eq!(
+                parse_create_schema(statement, &dialect),
+                created("app", &[]),
+                "{dialect:?}"
+            );
+        }
+        assert_eq!(
+            parse_create_schema(statement, &SqlDialect::PostgreSQL),
+            created(
+                "app",
+                &["CREATE TABLE t (id int);", "CREATE VIEW v AS SELECT id FROM t;"]
+            )
+        );
+    }
+
+    #[test]
+    fn should_lex_a_create_schema_statement_by_the_rules_of_its_dialect() {
+        // PostgreSQL nests block comments, so this one never closes and hides
+        // the name; MySQL ends it at the first `*/`.
+        let statement = "CREATE SCHEMA /* a /* b */ app;";
+        assert_eq!(parse_create_schema(statement, &SqlDialect::PostgreSQL), None);
+        assert_eq!(parse_create_schema(statement, &SqlDialect::MySQL), created("app", &[]));
+    }
+
+    #[test]
+    fn should_not_replay_the_elements_of_a_create_schema_statement_outside_postgresql() {
+        let ddl = "CREATE SCHEMA app CREATE TABLE t (id int); CREATE TABLE u (id int);";
+        let catalog = Catalog::from_ddl_with_dialect(&[ddl], &SqlDialect::MySQL).unwrap();
+        assert_eq!(table_names(&catalog), ["u"]);
+    }
+
+    #[test]
+    fn should_keep_the_grant_option_of_a_grant_element_in_that_element() {
+        let catalog = Catalog::from_ddl(&["CREATE SCHEMA app CREATE TABLE t (id int)
+             GRANT SELECT ON t TO reader WITH GRANT OPTION CREATE VIEW v AS SELECT id FROM t;"])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["app.t", "app.v"]);
     }
 
     #[test]

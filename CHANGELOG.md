@@ -53,10 +53,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by the same type identity as arguments, so `varchar(10)`, `varchar` and `character varying` are one return
   type. Other dialects (`CREATE OR ALTER`, `OR REPLACE`) replace the function whatever it now returns
   (issue #373).
-- `Function` is `#[non_exhaustive]`: build one with `Function::new` instead of a struct literal (issue #373).
+- `Function` is `#[non_exhaustive]` and its fields are private: build one with `Function::new` instead of a
+  struct literal, and read it through `Function::arguments()` and `Function::return_type()` (issue #373).
+- `CREATE SCHEMA` elements (`CREATE SCHEMA app CREATE TABLE ...`) are replayed on PostgreSQL only; other
+  dialects create the schema and do not replay the statements written inside it, and lex the statement by their
+  own rules (issue #366).
 
 ### Fixed
 
+- `CREATE OR REPLACE FUNCTION` compares return types as PostgreSQL does (`ProcedureCreate`): the type and
+  whether it is a set, and the names of the columns only for a row of two or more columns. A function with one
+  `OUT` argument returns that argument's type, and `RETURNS TABLE (x int)` is `SETOF int`, so `(a int)
+  RETURNS int` can be replaced by `(a int, OUT b int)` and `RETURNS TABLE (id int)` by `RETURNS TABLE (ident
+  int)`; `RETURNS TABLE (o varchar)` is a set and `(OUT o varchar)` is not, so neither replaces the other, and
+  nor does a `RETURNS TABLE (a int, b int)` replace `(OUT a int, OUT b int)`. A `CREATE FUNCTION` with neither
+  a `RETURNS` clause nor output arguments is an error (`function result type must be specified`) instead of
+  being skipped (issue #373).
+- Dialects without function overloading (MSSQL) keep one function per name: a second `CREATE FUNCTION` of the
+  name is an error (`function "f" already exists`) even with other argument types, and `CREATE OR ALTER`
+  replaces the function (issue #373).
+- `ALTER TABLE ... RENAME TO` and `ALTER VIEW ... RENAME TO` rename the relation's row type in the functions
+  declared over it, as `ALTER TYPE ... RENAME TO` does for a type, and `ALTER TYPE ... RENAME TO` resolves its
+  name once across enums, composite types and domains instead of renaming an enum and a composite of two
+  schemas together (issues #365, #373).
+- On PostgreSQL, `DROP TYPE`, `DROP DOMAIN`, `DROP TABLE`, `DROP VIEW` and `DROP SCHEMA` with `CASCADE` remove
+  the functions declared over what they drop (an argument, result or `OUT` column of the type, or of the row
+  type of a table or view), then the views that call a function with no overload left. Without `CASCADE` the
+  functions stay (issue #365).
+- `DROP FUNCTION name` without an argument list counts the overloads of every schema the name is visible
+  through (the replay `search_path`, else `public`): two overloads of different signatures in different schemas
+  are `function name "name" is not unique`, and one with the same signature in a later schema is hidden by the
+  earlier one (issue #373).
+- A `GRANT ... WITH GRANT OPTION` written inside `CREATE SCHEMA` stays one element; its `GRANT OPTION` no
+  longer starts another (issue #366).
 - Function overloads are identified by PostgreSQL type identity: argument typmods and type aliases no longer
   matter, so `CREATE OR REPLACE FUNCTION f(v varchar(10))` and `DROP FUNCTION f(varchar)` find the same overload
   instead of leaving a stale one behind, while `varchar` and `text`, and a domain and its base type, stay

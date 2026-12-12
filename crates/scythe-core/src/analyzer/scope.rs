@@ -585,7 +585,7 @@ impl<'a> Analyzer<'a> {
         self.register_catalog_function_params(best, &call_arguments);
 
         let bare_name = function_name.rsplit('.').next().unwrap_or(function_name);
-        let mut columns = match &best.function.return_type {
+        let mut columns = match best.function.return_type() {
             FunctionReturn::Scalar { sql_type } | FunctionReturn::SetOf { sql_type } => {
                 if let Some(composite) = self.catalog.get_composite(sql_type) {
                     composite

@@ -21,6 +21,7 @@ use crate::errors::ScytheError;
 use crate::sql_scan::{LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask};
 
 use dependencies::Dependency;
+use functions::FunctionRemovals;
 use identity::{ReturnIdentity, type_identity};
 use schemas::{TEMP_SCHEMA, parse_create_schema};
 use search_path::{ReplaySearchPath, SearchPathEvent, parse_search_path_event};
@@ -111,53 +112,81 @@ enum ViewKind {
     Materialized,
 }
 
+/// How a function argument is passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FunctionArgumentMode {
+    /// An input argument (`IN`, the default).
     In,
+    /// An output argument: a column of what the function returns.
     Out,
+    /// Both an input argument and an output column.
     InOut,
+    /// The last input argument, which takes any number of values of its
+    /// element type.
     Variadic,
 }
 
+/// One declared argument of a function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionArgument {
+    /// The argument's name, lowercase, or `None` when it is unnamed.
     pub name: Option<String>,
+    /// The argument's type as the catalog normalizes it.
     pub sql_type: String,
+    /// How the argument is passed.
     pub mode: FunctionArgumentMode,
+    /// Whether the argument has a default value, so a call may omit it.
     pub has_default: bool,
 }
 
+/// One column of a function that returns a table or has output arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionResultColumn {
+    /// The column's name: the output argument's, or `column<N>` for an
+    /// unnamed one.
     pub name: String,
+    /// The column's type as the catalog normalizes it.
     pub sql_type: String,
+    /// Whether the column may be `NULL`.
     pub nullable: bool,
 }
 
+/// What a function returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionReturn {
-    Scalar { sql_type: String },
-    SetOf { sql_type: String },
-    Table { columns: Vec<FunctionResultColumn> },
+    /// One value of a type.
+    Scalar {
+        /// The type, as the catalog normalizes it.
+        sql_type: String,
+    },
+    /// A set of values of a type (`RETURNS SETOF`).
+    SetOf {
+        /// The type, as the catalog normalizes it.
+        sql_type: String,
+    },
+    /// Rows of named columns: `RETURNS TABLE`, or the output arguments.
+    Table {
+        /// The columns, in order.
+        columns: Vec<FunctionResultColumn>,
+    },
 }
 
+/// A function of the catalog: one overload of a name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Function {
-    pub arguments: Vec<FunctionArgument>,
-    pub return_type: FunctionReturn,
+    arguments: Vec<FunctionArgument>,
+    return_type: FunctionReturn,
     /// The PostgreSQL type identity of each input argument (see
     /// `type_identity`), which is what tells overloads apart: `varchar(10)`
-    /// and `varchar` are one type, `varchar` and `text` are two.
-    ///
-    /// Derived from `arguments` when the function is constructed: it goes
-    /// stale if `arguments` is changed afterwards.
-    pub(crate) input_identity: Vec<String>,
+    /// and `varchar` are one type, `varchar` and `text` are two. Derived from
+    /// `arguments` when the function is constructed, which is why the fields
+    /// are private: nothing can change `arguments` and leave it stale.
+    input_identity: Vec<String>,
     /// The identity of what the function returns, which `CREATE OR REPLACE
     /// FUNCTION` must keep. Derived from `return_type` (and, for output
-    /// arguments, `arguments`) when the function is constructed, and stale if
-    /// they are changed afterwards.
-    pub(crate) return_identity: ReturnIdentity,
+    /// arguments, `arguments`) when the function is constructed.
+    return_identity: ReturnIdentity,
 }
 
 impl Function {
@@ -173,10 +202,20 @@ impl Function {
         Self::with_identities(arguments, return_type, argument_identities, return_identity)
     }
 
+    /// The function's declared arguments, in order, output arguments included.
+    pub fn arguments(&self) -> &[FunctionArgument] {
+        &self.arguments
+    }
+
+    /// What the function returns.
+    pub fn return_type(&self) -> &FunctionReturn {
+        &self.return_type
+    }
+
     /// The one place a function's identities are stored: `argument_identities`
     /// is the identity of every argument's type, in order, of which the output
     /// arguments' are dropped.
-    pub(crate) fn with_identities(
+    fn with_identities(
         arguments: Vec<FunctionArgument>,
         return_type: FunctionReturn,
         argument_identities: Vec<String>,
@@ -194,6 +233,15 @@ impl Function {
             input_identity,
             return_identity,
         }
+    }
+
+    /// Whether an argument or the result is, or is an array of, the type
+    /// registered as `key`.
+    fn uses_type(&self, key: &str) -> bool {
+        self.input_identity
+            .iter()
+            .any(|spelling| identity::identity_names_type(spelling, key))
+            || self.return_identity.names_type(key)
     }
 }
 
@@ -486,7 +534,8 @@ impl Catalog {
     /// the right definition); `CREATE SCHEMA` becomes a
     /// [`ReplayChunk::CreateSchema`] naming its schema, followed on PostgreSQL
     /// by a [`ReplayChunk::SchemaElements`] for the statements written inside
-    /// it (the statement itself contributes nothing else); on PostgreSQL a statement that changes the
+    /// it (the statement itself contributes nothing else, and other dialects
+    /// do not replay the elements); on PostgreSQL a statement that changes the
     /// `search_path` becomes a [`ReplayChunk::SearchPath`] at its position;
     /// Oracle `CREATE SEQUENCE` and triggers contribute nothing and are
     /// dropped. A `BEGIN ATOMIC ... END` function body stays in its statement,
@@ -512,10 +561,10 @@ impl Catalog {
                 flush_sql(&mut chunks, &mut result);
                 chunks.push(ReplayChunk::CreateDomain(no_comments.to_string()));
             } else if upper.starts_with("CREATE SCHEMA") {
-                if let Some(schema) = parse_create_schema(no_comments) {
+                if let Some(schema) = parse_create_schema(no_comments, dialect) {
                     flush_sql(&mut chunks, &mut result);
                     chunks.push(ReplayChunk::CreateSchema(schema.name.clone()));
-                    if *dialect == SqlDialect::PostgreSQL && !schema.elements.is_empty() {
+                    if !schema.elements.is_empty() {
                         chunks.push(ReplayChunk::SchemaElements {
                             sql: Self::schema_elements_sql(&schema.elements, dialect),
                             schema: schema.name,
@@ -635,6 +684,9 @@ impl Catalog {
         result
     }
 
+    /// Rewrite the `RETURNS TABLE (...)` of a function header as the `OUT`
+    /// arguments it stands for and `RETURNS SETOF record`, which sqlparser
+    /// parses and which keeps the result a set.
     fn rewrite_returns_table(sql: &str) -> String {
         let outside = sql_outside_mask(sql, LexOptions::POSTGRESQL);
         let Some(marker) = find_keyword_sequence(sql, &outside, &["RETURNS", "TABLE"]) else {
@@ -663,12 +715,12 @@ impl Catalog {
         let existing_arguments = sql[function_open + 1..function_close].trim();
         let separator = if existing_arguments.is_empty() { "" } else { ", " };
         format!(
-            "{}{}{}{}{}",
+            "{}{}{}{} RETURNS SETOF record {}",
             &sql[..function_close],
             separator,
             output_arguments,
             &sql[function_close..=function_close],
-            &sql[table_close + 1..]
+            sql[table_close + 1..].trim_start()
         )
     }
 
@@ -1180,6 +1232,7 @@ impl Catalog {
         }
         for removal in removals {
             self.remove_views(&removal.views);
+            self.remove_functions(&removal.functions);
             self.remove_relation(&removal.key);
         }
         Ok(())
@@ -1212,7 +1265,24 @@ impl Catalog {
             cascade,
             being_dropped,
         )?;
-        Ok(Some(Removal { key: resolved, views }))
+        let functions = self.functions_dropped_with(&resolved, &views, cascade);
+        Ok(Some(Removal {
+            key: resolved,
+            views,
+            functions,
+        }))
+    }
+
+    /// The functions `CASCADE` removes along with the type or relation `key`
+    /// and the `views` dropped with it: those declared over any of them, as a
+    /// view has a row type too. Without `CASCADE` none go, as the catalog does
+    /// not refuse a drop a function depends on.
+    fn functions_dropped_with(&self, key: &str, views: &[String], cascade: bool) -> FunctionRemovals {
+        if !cascade {
+            return FunctionRemovals::default();
+        }
+        let dropped: Vec<String> = std::iter::once(key.to_string()).chain(views.iter().cloned()).collect();
+        self.functions_depending_on(&dropped)
     }
 
     /// Remove the table or view registered as `key`, and what the catalog
@@ -1268,10 +1338,16 @@ impl Catalog {
                 cascade,
                 &[],
             )?;
-            removals.push(Removal { key: resolved, views });
+            let functions = self.functions_dropped_with(&resolved, &views, cascade);
+            removals.push(Removal {
+                key: resolved,
+                views,
+                functions,
+            });
         }
         for removal in removals {
             self.remove_views(&removal.views);
+            self.remove_functions(&removal.functions);
             self.remove_type(&removal.key);
         }
         Ok(())
@@ -1296,7 +1372,9 @@ impl Catalog {
             cascade,
             &[],
         )?;
+        let functions = self.functions_dropped_with(&resolved, &views, cascade);
         self.remove_views(&views);
+        self.remove_functions(&functions);
         self.remove_domain(&resolved);
         Ok(())
     }
@@ -1704,7 +1782,9 @@ impl Catalog {
     /// bare name; other dialects register `new_name` as written. A `new_name`
     /// that is already another table or view (resolved like any other name) is
     /// a syntax error naming both, as in PostgreSQL; renaming a relation to
-    /// itself, or to its own name in another case, only updates `raw_name`.
+    /// itself, or to its own name in another case, only updates `raw_name`. On
+    /// PostgreSQL the functions declared over the relation's row type follow
+    /// the rename.
     fn rename_relation(
         &mut self,
         source: &str,
@@ -1731,6 +1811,11 @@ impl Catalog {
             return Err(ScytheError::syntax(format!(
                 "cannot rename \"{old_key}\": relation \"{new_key}\" already exists"
             )));
+        }
+        if *dialect == SqlDialect::PostgreSQL && old_key != new_key {
+            // The functions are pointed at the new key while the old one still
+            // resolves their types.
+            self.rename_type_in_functions(&old_key, &new_key);
         }
         let Some(mut table) = self.tables.remove(&old_key) else {
             return Err(ScytheError::unknown_table(source));
@@ -1799,29 +1884,33 @@ impl Catalog {
                 }
             }
             AlterTypeOperation::Rename(rename) => {
-                let new_name = rename.new_name.value.to_lowercase();
-                let enum_key = resolve_ddl_key(&self.enums, &type_key, scope);
-                let composite_key = resolve_ddl_key(&self.composites, &type_key, scope);
-                if let Some(old_key) = enum_key {
-                    let new_key = renamed_key(&old_key, &new_name);
-                    self.rename_type_in_functions(&old_key, &new_key);
-                    if let Some(e) = self.enums.remove(&old_key) {
-                        self.enums.insert(new_key.clone(), e);
-                    }
-                    self.rename_dependency(&Dependency::Type(old_key), &Dependency::Type(new_key));
-                }
-                if let Some(old_key) = composite_key {
-                    let new_key = renamed_key(&old_key, &new_name);
-                    self.rename_type_in_functions(&old_key, &new_key);
-                    if let Some(c) = self.composites.remove(&old_key) {
-                        self.composites.insert(new_key.clone(), c);
-                    }
-                    self.rename_dependency(&Dependency::Type(old_key), &Dependency::Type(new_key));
-                }
+                self.rename_type(&type_key, &rename.new_name.value.to_lowercase());
             }
         }
 
         Ok(())
+    }
+
+    /// Rename the enum or composite type `name` resolves to, which stays in its
+    /// schema. The functions declared over it follow the rename, as do the
+    /// views that read it. Enums, composites and domains share one namespace, so
+    /// the name resolves once; a domain is left as it is.
+    fn rename_type(&mut self, name: &str, new_name: &str) {
+        let Some(old_key) = self.resolve_type(name) else {
+            return;
+        };
+        if !self.enums.contains_key(&old_key) && !self.composites.contains_key(&old_key) {
+            return;
+        }
+        let new_key = renamed_key(&old_key, new_name);
+        self.rename_type_in_functions(&old_key, &new_key);
+        if let Some(enum_type) = self.enums.remove(&old_key) {
+            self.enums.insert(new_key.clone(), enum_type);
+        }
+        if let Some(composite) = self.composites.remove(&old_key) {
+            self.composites.insert(new_key.clone(), composite);
+        }
+        self.rename_dependency(&Dependency::Type(old_key), &Dependency::Type(new_key));
     }
 }
 
@@ -1857,11 +1946,12 @@ fn array_element_type(element: &ArrayElemTypeDef) -> Option<&DataType> {
     }
 }
 
-/// What a validated `DROP` removes: the object registered as `key` and the
-/// views dropped with it.
+/// What a validated `DROP` removes: the object registered as `key`, the
+/// views dropped with it and the functions declared over it.
 struct Removal {
     key: String,
     views: Vec<String>,
+    functions: FunctionRemovals,
 }
 
 /// The entry of `map` that the DDL statement naming `key` changes.
@@ -3700,6 +3790,101 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
                 if columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>()
                     == vec!["real_value", "label"]
         ));
+    }
+
+    #[test]
+    fn should_rename_the_one_type_an_alter_type_name_resolves_to() {
+        let keys_after = |ddl: &str| {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            let mut enums: Vec<String> = catalog.enums_iter().map(|(key, _)| key.clone()).collect();
+            let mut composites: Vec<String> = catalog.composites_iter().map(|(key, _)| key.clone()).collect();
+            enums.sort();
+            composites.sort();
+            (enums, composites)
+        };
+        let types = "CREATE TYPE public.mood AS ENUM ('ok'); CREATE TYPE app.mood AS (a int);";
+        let strings = |keys: &[&str]| keys.iter().map(|key| (*key).to_string()).collect::<Vec<_>>();
+        // The path reaches `app.mood` first, so only the composite is renamed.
+        assert_eq!(
+            keys_after(&format!(
+                "{types} SET search_path = app, public; ALTER TYPE mood RENAME TO feeling;"
+            )),
+            (strings(&["public.mood"]), strings(&["app.feeling"]))
+        );
+        assert_eq!(
+            keys_after(&format!(
+                "{types} SET search_path = public, app; ALTER TYPE mood RENAME TO feeling;"
+            )),
+            (strings(&["public.feeling"]), strings(&["app.mood"]))
+        );
+        assert_eq!(
+            keys_after(&format!("{types} ALTER TYPE app.mood RENAME TO feeling;")),
+            (strings(&["public.mood"]), strings(&["app.feeling"]))
+        );
+    }
+
+    #[test]
+    fn should_leave_a_domain_alone_when_alter_type_renames_its_name() {
+        let catalog = Catalog::from_ddl(&["CREATE DOMAIN d AS text; ALTER TYPE d RENAME TO e;"]).unwrap();
+        assert_eq!(catalog.get_domain_base_type("d"), Some("text"));
+        assert_eq!(catalog.get_domain_base_type("e"), None);
+    }
+
+    #[test]
+    fn should_rewrite_returns_table_as_output_arguments_of_a_set_returning_function() {
+        let cases = [
+            (
+                "CREATE FUNCTION f(a int) RETURNS TABLE (x int, y text) LANGUAGE sql AS 'SELECT 1, 2'",
+                "CREATE FUNCTION f(a int, OUT x int, OUT y text) RETURNS SETOF record LANGUAGE sql AS 'SELECT 1, 2'",
+            ),
+            (
+                "CREATE FUNCTION f() RETURNS TABLE(x int)LANGUAGE sql AS 'SELECT 1'",
+                "CREATE FUNCTION f(OUT x int) RETURNS SETOF record LANGUAGE sql AS 'SELECT 1'",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(Catalog::rewrite_returns_table(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_catalog_a_returns_table_function_as_a_set_of_its_columns() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE FUNCTION many(a int) RETURNS TABLE (x int, y text) LANGUAGE sql AS 'SELECT 1, 2';
+             CREATE FUNCTION lone(a int) RETURNS TABLE (x int) LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION many_rows(OUT x int, OUT y text) RETURNS SETOF record LANGUAGE sql AS 'SELECT 1, 2';
+             CREATE FUNCTION one_row(OUT x int, OUT y text) LANGUAGE sql AS 'SELECT 1, 2';",
+        ])
+        .unwrap();
+        let columns = |name: &str| catalog.get_functions(name).unwrap()[0].return_identity.clone();
+        let pair = || {
+            vec![
+                ("x".to_string(), "integer".to_string()),
+                ("y".to_string(), "text".to_string()),
+            ]
+        };
+        assert_eq!(
+            columns("many"),
+            ReturnIdentity::Row {
+                set: true,
+                columns: pair()
+            }
+        );
+        assert_eq!(columns("lone"), ReturnIdentity::SetOf("integer".to_string()));
+        assert_eq!(
+            columns("many_rows"),
+            ReturnIdentity::Row {
+                set: true,
+                columns: pair()
+            }
+        );
+        assert_eq!(
+            columns("one_row"),
+            ReturnIdentity::Row {
+                set: false,
+                columns: pair()
+            }
+        );
     }
 
     #[test]

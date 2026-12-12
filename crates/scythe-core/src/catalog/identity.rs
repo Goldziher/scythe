@@ -12,23 +12,49 @@ use super::{Catalog, FunctionReturn, array_element_type, resolve_ddl_key};
 const INTERNAL_CHAR_IDENTITY: &str = "\"char\"";
 
 /// What a function returns, by the identity of its types: two spellings of one
-/// return type (`varchar(10)` and `character varying`) are equal.
+/// return type (`varchar(10)` and `character varying`) are equal. This is what
+/// PostgreSQL compares when `CREATE OR REPLACE FUNCTION` must keep the return
+/// type: the type and whether it is a set, and for a row of several columns
+/// their names too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReturnIdentity {
+    /// One value of a type, which is also what a single `OUT` argument returns.
     Scalar(String),
+    /// A set of values of a type, which is also what `RETURNS TABLE` of a
+    /// single column returns.
     SetOf(String),
-    /// A row of output columns: the name and the type identity of each.
-    Row(Vec<(String, String)>),
+    /// Several output columns, as the name and the type identity of each: one
+    /// row, or a set of rows when `set` is true.
+    Row { set: bool, columns: Vec<(String, String)> },
 }
 
 impl ReturnIdentity {
+    /// The identity of what `columns`, the name and type identity of each
+    /// output column, make a function return, `set` telling whether it returns
+    /// a set of them. PostgreSQL returns the type of a lone output column
+    /// itself, so its name does not matter; only a row of several columns is
+    /// compared by name.
+    pub(super) fn of_columns(set: bool, mut columns: Vec<(String, String)>) -> Self {
+        if columns.len() != 1 {
+            return Self::Row { set, columns };
+        }
+        let (_, identity) = columns.swap_remove(0);
+        if set {
+            Self::SetOf(identity)
+        } else {
+            Self::Scalar(identity)
+        }
+    }
+
     /// The identity of `return_type`, `identify` giving the identity of a type
-    /// known by its SQL spelling.
+    /// known by its SQL spelling. Table columns are a set of rows, as in
+    /// `RETURNS TABLE`.
     pub(super) fn declared(return_type: &FunctionReturn, identify: impl Fn(&str) -> String) -> Self {
         match return_type {
             FunctionReturn::Scalar { sql_type } => Self::Scalar(identify(sql_type)),
             FunctionReturn::SetOf { sql_type } => Self::SetOf(identify(sql_type)),
-            FunctionReturn::Table { columns } => Self::Row(
+            FunctionReturn::Table { columns } => Self::of_columns(
+                true,
                 columns
                     .iter()
                     .map(|column| (column.name.clone(), identify(&column.sql_type)))
@@ -41,8 +67,41 @@ impl ReturnIdentity {
     pub(super) fn for_each_type(&mut self, mut visit: impl FnMut(&mut String)) {
         match self {
             Self::Scalar(identity) | Self::SetOf(identity) => visit(identity),
-            Self::Row(columns) => columns.iter_mut().for_each(|(_, identity)| visit(identity)),
+            Self::Row { columns, .. } => columns.iter_mut().for_each(|(_, identity)| visit(identity)),
         }
+    }
+
+    /// Whether any type this returns is the one registered as `key`.
+    pub(super) fn names_type(&self, key: &str) -> bool {
+        match self {
+            Self::Scalar(identity) | Self::SetOf(identity) => identity_names_type(identity, key),
+            Self::Row { columns, .. } => columns.iter().any(|(_, identity)| identity_names_type(identity, key)),
+        }
+    }
+}
+
+/// Whether `identity`, or the element of the array it is, is the type
+/// registered as `key`.
+pub(super) fn identity_names_type(identity: &str, key: &str) -> bool {
+    split_dimensions(identity).0 == key
+}
+
+/// A type spelling split into its element type and its array dimensions as
+/// written (`"mood[]"` into `"mood"` and `"[]"`).
+pub(super) fn split_dimensions(spelling: &str) -> (&str, &str) {
+    spelling.split_at(spelling.find('[').unwrap_or(spelling.len()))
+}
+
+/// The name of the user-defined type `data_type` is, or of the element of an
+/// array of one, with the array suffix to put after what it resolves to.
+pub(super) fn custom_element(data_type: &DataType) -> Option<(&ObjectName, &'static str)> {
+    match data_type {
+        DataType::Custom(name, _) => Some((name, "")),
+        DataType::Array(element) => match array_element_type(element)? {
+            DataType::Custom(name, _) => Some((name, "[]")),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -57,35 +116,42 @@ impl Catalog {
     /// Any other type is known by its last name part: `citext` and
     /// `public.citext` are one type.
     pub(super) fn function_type_identity(&self, data_type: &DataType) -> String {
+        if let Some((name, suffix)) = custom_element(data_type) {
+            return format!("{}{suffix}", self.custom_type_identity(name));
+        }
         match data_type {
             DataType::Varchar(_) | DataType::CharVarying(_) | DataType::CharacterVarying(_) => "varchar".to_string(),
             DataType::Array(element) => match array_element_type(element) {
                 Some(inner) => format!("{}[]", self.function_type_identity(inner).trim_end_matches("[]")),
                 None => "unknown[]".to_string(),
             },
-            DataType::Custom(name, _) if is_internal_char(name) => INTERNAL_CHAR_IDENTITY.to_string(),
-            DataType::Custom(name, _) => {
-                let key = object_name_to_key(name);
-                self.resolve_named_type(&key).unwrap_or_else(|| type_identity(&key))
-            }
             other => type_identity(&self.function_sql_type(other)),
         }
+    }
+
+    /// The identity of the type named `name`, which is not one of the built-in
+    /// spellings.
+    fn custom_type_identity(&self, name: &ObjectName) -> String {
+        if is_internal_char(name) {
+            return INTERNAL_CHAR_IDENTITY.to_string();
+        }
+        let key = object_name_to_key(name);
+        self.resolve_named_type(&key).unwrap_or_else(|| type_identity(&key))
     }
 
     /// [`Self::function_type_identity`] for a type known only by its SQL
     /// spelling, as an inspected database reports it.
     pub(super) fn declared_type_identity(&self, sql_type: &str) -> String {
         let lower = sql_type.trim().to_lowercase();
-        let (element, dimensions) = lower
-            .split_once('[')
-            .map_or((lower.as_str(), ""), |(element, _)| (element.trim(), "[]"));
-        self.resolve_named_type(element)
-            .map_or_else(|| type_identity(sql_type), |key| format!("{key}{dimensions}"))
+        let (element, dimensions) = split_dimensions(&lower);
+        let suffix = if dimensions.is_empty() { "" } else { "[]" };
+        self.resolve_named_type(element.trim())
+            .map_or_else(|| type_identity(sql_type), |key| format!("{key}{suffix}"))
     }
 
     /// The key of the enum, composite type, domain or table the type name
     /// `name` resolves to.
-    fn resolve_named_type(&self, name: &str) -> Option<String> {
+    pub(super) fn resolve_named_type(&self, name: &str) -> Option<String> {
         self.resolve_type(name)
             .or_else(|| resolve_ddl_key(&self.tables, name, self.scope()))
     }
@@ -104,10 +170,8 @@ fn is_internal_char(name: &ObjectName) -> bool {
 /// defines are not known here; see `Catalog::declared_type_identity`.
 pub(super) fn type_identity(sql_type: &str) -> String {
     let lower = sql_type.trim().to_lowercase();
-    let (element, is_array) = match lower.split_once('[') {
-        Some((element, _)) => (element, true),
-        None => (lower.as_str(), false),
-    };
+    let (element, dimensions) = split_dimensions(&lower);
+    let is_array = !dimensions.is_empty();
     let (without_typmod, typmod) = split_typmod(element);
     let name = without_typmod.trim();
     let name = name.rsplit_once('.').map_or(name, |(_, last)| last);
@@ -254,14 +318,115 @@ mod tests {
                 FunctionReturn::Table {
                     columns: vec![column("id", "int8"), column("tags", "varchar(5)[]")],
                 },
-                ReturnIdentity::Row(vec![
-                    ("id".to_string(), "bigint".to_string()),
-                    ("tags".to_string(), "varchar[]".to_string()),
-                ]),
+                ReturnIdentity::Row {
+                    set: true,
+                    columns: vec![
+                        ("id".to_string(), "bigint".to_string()),
+                        ("tags".to_string(), "varchar[]".to_string()),
+                    ],
+                },
+            ),
+            (
+                FunctionReturn::Table {
+                    columns: vec![column("renamed", "int4")],
+                },
+                ReturnIdentity::SetOf("integer".to_string()),
             ),
         ];
         for (return_type, expected) in cases {
             assert_eq!(ReturnIdentity::declared(&return_type, type_identity), expected);
+        }
+    }
+
+    #[test]
+    fn should_collapse_a_lone_output_column_to_the_type_it_returns() {
+        let columns = |names: &[(&str, &str)]| {
+            names
+                .iter()
+                .map(|(name, identity)| ((*name).to_string(), (*identity).to_string()))
+                .collect::<Vec<_>>()
+        };
+        let cases = [
+            (
+                false,
+                columns(&[("a", "integer")]),
+                ReturnIdentity::Scalar("integer".to_string()),
+            ),
+            (
+                true,
+                columns(&[("b", "integer")]),
+                ReturnIdentity::SetOf("integer".to_string()),
+            ),
+            (
+                false,
+                columns(&[("a", "integer"), ("b", "text")]),
+                ReturnIdentity::Row {
+                    set: false,
+                    columns: columns(&[("a", "integer"), ("b", "text")]),
+                },
+            ),
+            (
+                true,
+                columns(&[("a", "integer"), ("b", "text")]),
+                ReturnIdentity::Row {
+                    set: true,
+                    columns: columns(&[("a", "integer"), ("b", "text")]),
+                },
+            ),
+            (
+                true,
+                Vec::new(),
+                ReturnIdentity::Row {
+                    set: true,
+                    columns: Vec::new(),
+                },
+            ),
+        ];
+        for (set, given, expected) in cases {
+            assert_eq!(
+                ReturnIdentity::of_columns(set, given.clone()),
+                expected,
+                "{set} {given:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_tell_whether_an_identity_names_a_type() {
+        let cases = [
+            ("mood", "mood", true),
+            ("mood[]", "mood", true),
+            ("app.mood[]", "app.mood", true),
+            ("mood", "app.mood", false),
+            ("moods", "mood", false),
+            ("integer", "mood", false),
+        ];
+        for (identity, key, expected) in cases {
+            assert_eq!(identity_names_type(identity, key), expected, "{identity} {key}");
+        }
+        let row = ReturnIdentity::Row {
+            set: false,
+            columns: vec![
+                ("a".to_string(), "integer".to_string()),
+                ("b".to_string(), "mood[]".to_string()),
+            ],
+        };
+        assert!(row.names_type("mood"));
+        assert!(!row.names_type("integer[]"));
+        assert!(ReturnIdentity::SetOf("mood".to_string()).names_type("mood"));
+        assert!(!ReturnIdentity::Scalar("mood".to_string()).names_type("other"));
+    }
+
+    #[test]
+    fn should_split_a_type_spelling_into_element_and_dimensions() {
+        let cases = [
+            ("mood", ("mood", "")),
+            ("mood[]", ("mood", "[]")),
+            ("varchar(5)[][]", ("varchar(5)", "[][]")),
+            ("", ("", "")),
+        ];
+        for (spelling, expected) in cases {
+            assert_eq!(split_dimensions(spelling), expected, "{spelling}");
         }
     }
 }

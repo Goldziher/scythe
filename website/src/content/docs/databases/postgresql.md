@@ -191,7 +191,8 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   schema of the path. An unqualified name resolves to the `pg_temp` relation first, as in PostgreSQL, and
   shadows a table of the same name.
 - `DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]` is applied. `CASCADE` removes every table, view,
-  type, domain and function of the schema, and the views of other schemas that read them; without it a schema
+  type, domain and function of the schema, and the views and functions of other schemas that read or are
+  declared over them; without it a schema
   that holds any of them is a syntax error (`cannot drop schema app because other objects depend on it`) and
   nothing is dropped, and every name of the statement is checked before any is dropped. Objects registered
   without a schema belong to `public`, so `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` empties it. A
@@ -199,7 +200,10 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   A dropped schema is passed over when an unqualified `CREATE` picks its schema, until a `CREATE SCHEMA`
   brings it back.
 - `CREATE SCHEMA app CREATE TABLE t (...) CREATE VIEW v AS ...` creates its schema elements (`CREATE` and
-  `GRANT` statements) in `app`, resolving their unqualified names there, whatever the `search_path` is.
+  `GRANT` statements) in `app`, resolving their unqualified names there, whatever the `search_path` is. A
+  `WITH GRANT OPTION` belongs to its `GRANT`. Only PostgreSQL replays schema elements: for the other dialects
+  `CREATE SCHEMA` creates the schema and the statements written inside it are not replayed, so write them as
+  separate statements.
 - Function overloads are told apart by argument type as PostgreSQL does: typmods do not count (`varchar(10)` is
   `varchar`, `numeric(10,2)` is `numeric`), aliases are one type (`int4` and `integer`, `character varying`
   and `varchar`, `timestamptz` and `timestamp with time zone`, `float` and `double precision`, `float(p)` and
@@ -208,15 +212,21 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   type, domain or table row type argument is identified by the key its name resolves to through the
   `search_path`, so `mood` and `app.mood` are one overload when the path makes them so; a type the catalog
   does not define (`citext` from an extension) is identified by its last name part, so `citext` and
-  `public.citext` are one type. `ALTER TYPE ... RENAME TO` renames the type in the functions declared over it.
+  `public.citext` are one type. `ALTER TYPE ... RENAME TO` and `ALTER TABLE ... RENAME TO` rename the type or
+  row type in the functions declared over it, and dropping a type, domain, table, view or schema with
+  `CASCADE` drops those functions.
   Output (`OUT` and `TABLE`) arguments are not part of the identity, `INOUT` and `VARIADIC` ones are. Names of
   functions and types are matched without regard to case, quoted or not, where PostgreSQL keeps `"F"` and
   `f` apart. `CREATE OR REPLACE FUNCTION` and `DROP FUNCTION name(types)` find the overload by that identity.
   Replacing a function with another return type is an error on PostgreSQL, where the return types are
   compared by the same identity (`varchar(10)`, `varchar` and `character varying` are one return type, and
-  `TABLE` or `OUT` columns compare by name and type); the other dialects (`CREATE OR ALTER`, `OR REPLACE`)
-  just replace the function. `DROP FUNCTION name` without a signature is an error when the name has several
-  overloads. A signature the catalog holds no overload for is ignored, with or without `IF EXISTS`, as it may
+  a set and a single value differ, a lone `OUT` argument or one-column `TABLE` is just its type, and the
+  columns of a row of several `OUT` or `TABLE` columns compare by name and type); the other dialects
+  (`CREATE OR ALTER`, `OR REPLACE`) have no overloading, so a name is one function that a second `CREATE
+  FUNCTION` of it must replace, whatever it now returns. A function that has neither `RETURNS` nor output
+  arguments is an error. `DROP FUNCTION name` without a signature is an error when the schemas the name is
+  visible through (the `search_path`, else `public`) hold several overloads of it. A signature the catalog
+  holds no overload for is ignored, with or without `IF EXISTS`, as it may
   be a function of an extension or a built-in.
 - A single-file migration with both directions contributes only its "up" part: everything from a dbmate
   `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored (a line of that form

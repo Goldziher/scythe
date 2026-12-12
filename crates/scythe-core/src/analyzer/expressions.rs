@@ -1080,7 +1080,7 @@ impl<'a> Analyzer<'a> {
 
         self.register_catalog_function_params(best, &call_arguments);
 
-        Some(match &best.function.return_type {
+        Some(match best.function.return_type() {
             FunctionReturn::Scalar { sql_type } | FunctionReturn::SetOf { sql_type } => TypeInfo::new(
                 catalog_function_return_neutral(&function_name, sql_type, self.catalog),
                 true,
@@ -1096,7 +1096,7 @@ impl<'a> Analyzer<'a> {
     ) {
         for (call_index, declaration_index) in &matched.bindings {
             let expression = call_arguments[*call_index].1;
-            let declaration = &matched.function.arguments[*declaration_index];
+            let declaration = &matched.function.arguments()[*declaration_index];
             if let Expr::Value(value) = expression
                 && let Some(placeholder) = value_is_placeholder(value)
                 && let Some(position) = self.resolve_placeholder_position(placeholder, value.span)
@@ -1512,7 +1512,7 @@ pub(super) fn match_catalog_function<'a>(
     catalog: &crate::catalog::Catalog,
 ) -> Option<CatalogFunctionMatch<'a>> {
     let declaration_indices = function
-        .arguments
+        .arguments()
         .iter()
         .enumerate()
         .filter(|(_, argument)| argument.mode != FunctionArgumentMode::Out)
@@ -1521,8 +1521,8 @@ pub(super) fn match_catalog_function<'a>(
     let variadic = declaration_indices
         .last()
         .copied()
-        .filter(|index| function.arguments[*index].mode == FunctionArgumentMode::Variadic);
-    let mut used = vec![false; function.arguments.len()];
+        .filter(|index| function.arguments()[*index].mode == FunctionArgumentMode::Variadic);
+    let mut used = vec![false; function.arguments().len()];
     let mut next_positional = 0usize;
     let mut bindings = Vec::with_capacity(call_arguments.len());
     for (call_index, (name, _)) in call_arguments.iter().enumerate() {
@@ -1530,7 +1530,7 @@ pub(super) fn match_catalog_function<'a>(
             declaration_indices
                 .iter()
                 .copied()
-                .find(|index| !used[*index] && function.arguments[*index].name.as_deref() == Some(name.as_str()))?
+                .find(|index| !used[*index] && function.arguments()[*index].name.as_deref() == Some(name.as_str()))?
         } else if next_positional < declaration_indices.len() {
             let index = declaration_indices[next_positional];
             if Some(index) != variadic {
@@ -1548,8 +1548,8 @@ pub(super) fn match_catalog_function<'a>(
     }
     if declaration_indices.iter().copied().any(|index| {
         !used[index]
-            && function.arguments[index].mode != FunctionArgumentMode::Variadic
-            && !function.arguments[index].has_default
+            && function.arguments()[index].mode != FunctionArgumentMode::Variadic
+            && !function.arguments()[index].has_default
     }) {
         return None;
     }
@@ -1561,7 +1561,7 @@ pub(super) fn match_catalog_function<'a>(
         if actual == "unknown" {
             continue;
         }
-        let declaration = &function.arguments[*declaration_index];
+        let declaration = &function.arguments()[*declaration_index];
         let declared = sql_type_to_neutral(&declaration.sql_type, catalog);
         let declared = if declaration.mode == FunctionArgumentMode::Variadic {
             array_element_type(&declared).unwrap_or(&declared)
