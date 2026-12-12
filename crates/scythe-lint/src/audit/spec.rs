@@ -21,7 +21,7 @@ pub const CANONICAL_RULE_IDS: &[&str] = &[
     "SC-SEC10", "SC-SEC11", "SC-SEC12", "SC-RLS01", "SC-RLS02", "SC-RLS03", "SC-MIG01", "SC-MIG02", "SC-MIG03",
     "SC-MIG04", "SC-MIG05", "SC-MIG06", "SC-MIG07", "SC-MIG08", "SC-MIG09", "SC-MIG10", "SC-MIG11", "SC-MIG12",
     "SC-MIG13", "SC-MIG14", "SC-MIG15", "SC-MIG16", "SC-MIG17", "SC-MIG18", "SC-MIG19", "SC-MIG22", "SC-MIG26",
-    "SC-MIG27", "SC-CHK01",
+    "SC-MIG27", "SC-MIG33", "SC-MIG34", "SC-MIG35", "SC-MIG36", "SC-MIG37", "SC-MIG38", "SC-CHK01",
 ];
 
 fn default_category() -> RuleCategory {
@@ -214,12 +214,14 @@ functions = ["pg_read_file"]
 
     #[test]
     fn canonical_rule_ids_count() {
-        assert_eq!(CANONICAL_RULE_IDS.len(), 38);
+        assert_eq!(CANONICAL_RULE_IDS.len(), 44);
         assert!(CANONICAL_RULE_IDS.contains(&"SC-SEC01"));
         assert!(CANONICAL_RULE_IDS.contains(&"SC-SEC12"));
         assert!(CANONICAL_RULE_IDS.contains(&"SC-RLS01"));
         assert!(CANONICAL_RULE_IDS.contains(&"SC-RLS03"));
         assert!(CANONICAL_RULE_IDS.contains(&"SC-MIG19"));
+        assert!(CANONICAL_RULE_IDS.contains(&"SC-MIG33"));
+        assert!(CANONICAL_RULE_IDS.contains(&"SC-MIG38"));
         assert!(CANONICAL_RULE_IDS.contains(&"SC-CHK01"));
     }
 

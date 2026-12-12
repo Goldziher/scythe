@@ -1164,6 +1164,142 @@ fn test_update_without_where_fires() {
 }
 
 #[test]
+fn test_add_exclusion_constraint_clean() {
+    // From: testing_data/lint/security/76_add_exclusion_constraint_clean.json
+    // "ADD COLUMN should not trigger SC-MIG37"
+    let schema_sql = &["CREATE TABLE bookings (id bigint PRIMARY KEY, during tstzrange)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateBookingsAddNote\n-- @returns :exec\nALTER TABLE bookings ADD COLUMN note text";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_add_exclusion_constraint_fires() {
+    // From: testing_data/lint/security/75_add_exclusion_constraint_fires.json
+    // "ALTER TABLE ADD CONSTRAINT EXCLUDE should trigger SC-MIG37"
+    let schema_sql = &["CREATE TABLE bookings (id bigint PRIMARY KEY, during tstzrange)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateBookingsAddRangeExclusion\n-- @returns :exec\nALTER TABLE bookings ADD CONSTRAINT bookings_range_excl EXCLUDE USING gist (during WITH &&)";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for add_exclusion_constraint_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG37")),
+        "expected violation SC-MIG37"
+    );
+}
+
+#[test]
+fn test_add_json_column_clean() {
+    // From: testing_data/lint/security/78_add_json_column_clean.json
+    // "CREATE TABLE with a jsonb column should not trigger SC-MIG38"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql =
+        "-- @name CreateAuditTable\n-- @returns :exec\nCREATE TABLE audit (id bigint PRIMARY KEY, payload jsonb)";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_add_json_column_fires() {
+    // From: testing_data/lint/security/77_add_json_column_fires.json
+    // "CREATE TABLE with a json column should trigger SC-MIG38"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql =
+        "-- @name CreateAuditTable\n-- @returns :exec\nCREATE TABLE audit (id bigint PRIMARY KEY, payload json)";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for add_json_column_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG38")),
+        "expected violation SC-MIG38"
+    );
+}
+
+#[test]
 fn test_adding_not_nullable_field_clean() {
     // From: testing_data/lint/security/58_adding_not_nullable_field_clean.json
     // "ALTER TABLE ADD COLUMN NOT NULL with DEFAULT should not trigger SC-MIG18"
@@ -1502,6 +1638,74 @@ fn test_ban_drop_column_fires() {
 }
 
 #[test]
+fn test_ban_drop_constraint_clean() {
+    // From: testing_data/lint/security/74_ban_drop_constraint_clean.json
+    // "ADD COLUMN should not trigger SC-MIG34"
+    let schema_sql = &["CREATE TABLE users (id bigint PRIMARY KEY, email text)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateUsersAddNote\n-- @returns :exec\nALTER TABLE users ADD COLUMN note text";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_ban_drop_constraint_fires() {
+    // From: testing_data/lint/security/73_ban_drop_constraint_fires.json
+    // "ALTER TABLE DROP CONSTRAINT should trigger SC-MIG34"
+    let schema_sql = &["CREATE TABLE users (id bigint PRIMARY KEY, email text)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql =
+        "-- @name UpdateUsersDropEmailUnique\n-- @returns :exec\nALTER TABLE users DROP CONSTRAINT users_email_uniq";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for ban_drop_constraint_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG34")),
+        "expected violation SC-MIG34"
+    );
+}
+
+#[test]
 fn test_ban_drop_database_clean() {
     // From: testing_data/lint/security/34_ban_drop_database_clean.json
     // "CREATE SCHEMA should not trigger SC-MIG06"
@@ -1707,7 +1911,7 @@ fn test_ban_drop_table_fires() {
 #[test]
 fn test_ban_truncate_cascade_clean() {
     // From: testing_data/lint/security/38_ban_truncate_cascade_clean.json
-    // "TRUNCATE without CASCADE should not trigger SC-MIG08"
+    // "TRUNCATE without CASCADE is reported by SC-MIG33, not SC-MIG08"
     let schema_sql = &[];
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
@@ -1730,9 +1934,12 @@ fn test_ban_truncate_cascade_clean() {
     );
     _violations.extend(engine.check_query(&ctx));
     assert!(
-        _violations.is_empty(),
-        "expected no lint violations but got {}",
-        _violations.len()
+        !_violations.is_empty(),
+        "expected lint violations for ban_truncate_cascade_clean"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG33")),
+        "expected violation SC-MIG33"
     );
 }
 
@@ -1768,6 +1975,73 @@ fn test_ban_truncate_cascade_fires() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG08")),
         "expected violation SC-MIG08"
+    );
+}
+
+#[test]
+fn test_ban_truncate_clean() {
+    // From: testing_data/lint/security/72_ban_truncate_clean.json
+    // "DELETE with a WHERE should not trigger SC-MIG33"
+    let schema_sql = &["CREATE TABLE users (id bigint PRIMARY KEY, email text)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name DeleteUser\n-- @returns :exec\nDELETE FROM users WHERE id = $1";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_ban_truncate_fires() {
+    // From: testing_data/lint/security/71_ban_truncate_fires.json
+    // "Plain TRUNCATE should trigger SC-MIG33"
+    let schema_sql = &["CREATE TABLE users (id bigint PRIMARY KEY, email text)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ClearUsers\n-- @returns :exec\nTRUNCATE TABLE users";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for ban_truncate_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG33")),
+        "expected violation SC-MIG33"
     );
 }
 

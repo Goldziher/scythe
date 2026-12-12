@@ -48,6 +48,7 @@
 //! and the question whether a statement cannot run in a transaction block is
 //! answered from its first two tokens unless it can be such a statement.
 
+mod alter_runs;
 mod facts;
 mod machine;
 mod markers;
@@ -63,6 +64,7 @@ pub use facts::{AddedEnumValue, TableColumn};
 pub use markers::MigrationTransaction;
 pub use names::{ObjectKey, QualifiedName, SearchPath};
 
+use alter_runs::{AlterRun, AlterTarget};
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
 use statement_text::Step;
@@ -171,6 +173,10 @@ pub struct StatementState {
     /// The migration runner never runs the statement.
     inert: bool,
     incompatible_in_transaction: Option<&'static str>,
+    /// How many consecutive statements up to this one are `ALTER TABLE`
+    /// statements on the same table that could be one statement; `0` when this
+    /// one is not such a statement.
+    alter_run: usize,
 }
 
 impl StatementState {
@@ -213,21 +219,30 @@ impl FileContext {
         let mut facts = Facts::new();
         let mut states = Vec::with_capacity(statements.len());
         let mut section = None;
+        let mut alter_run = AlterRun::default();
         for (index, view) in statements.iter().enumerate() {
             let current = sections.index_of(starts.get(index).copied());
             if section != Some(current) {
                 machine.enter_section(index, sections.get(current).wrap);
+                alter_run.reset();
                 section = Some(current);
             }
+            let inert = sections.get(current).inert;
             let text = statement_text(sql, starts, index);
             let state = StatementState {
                 transaction: machine.transaction(),
                 search_path: machine.search_path(),
                 section: current,
-                inert: sections.get(current).inert,
+                inert,
                 incompatible_in_transaction: text
                     .filter(|_| postgres)
                     .and_then(statement_text::incompatible_in_transaction),
+                alter_run: if inert {
+                    alter_run.reset();
+                    0
+                } else {
+                    alter_run.advance(AlterTarget::of(view))
+                },
             };
             if !state.inert {
                 let step = Step::of(view, text, postgres);
@@ -418,6 +433,15 @@ impl<'a> StatementScope<'a> {
     /// no rows ([`FileContext::empty_table_created_before`]).
     pub fn empty_table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.empty_table_created_before(name, self.index)
+    }
+
+    /// How many consecutive statements up to this one, within one section of the
+    /// file, are `ALTER TABLE` statements on the same table whose actions could
+    /// all be written as one statement (see `alter_runs`): `0` when this
+    /// statement is not such a statement or has no file context, `1` when the
+    /// statement before it is not, `2` for the second of a pair, and so on.
+    pub fn alter_table_run(&self) -> usize {
+        self.state().map_or(0, |state| state.alter_run)
     }
 
     /// The statement PostgreSQL refuses to run inside a transaction block that

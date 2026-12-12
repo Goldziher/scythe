@@ -1,0 +1,15 @@
+{
+  "name": "ban_drop_constraint_clean",
+  "description": "ADD COLUMN should not trigger SC-MIG34",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "ban-drop-constraint"],
+  "schema_sql": ["CREATE TABLE users (id bigint PRIMARY KEY, email text)"],
+  "query_sql": "-- @name UpdateUsersAddNote\n-- @returns :exec\nALTER TABLE users ADD COLUMN note text",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

@@ -90,6 +90,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).
 - SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
   the constraint `NOT VALID` (issue #340).
+- SC-MIG26 also reports an enum value used through `INSERT ... SELECT` (the literals of the projection,
+  of either arm of a `UNION`, of a parenthesised query and of a `SELECT * FROM (VALUES ...)` are mapped to
+  the target columns by position; the items after a `*` are not) and through
+  `ALTER COLUMN ... SET DEFAULT 'v'` on an enum column (issue #368).
+- Six more migration-safety rules (issue #342), all PostgreSQL-only:
+  - SC-MIG33 ban-truncate (warn): `TRUNCATE` without `CASCADE`, which SC-MIG08 keeps reporting; a table
+    created earlier in the file that holds no rows is exempt.
+  - SC-MIG34 ban-drop-constraint (warn): `ALTER TABLE ... DROP CONSTRAINT`; a table created earlier in
+    the file is exempt.
+  - SC-MIG35 prefer-robust-stmts (off by default; enable with `[lint.rules] "SC-MIG35" = "warn"`):
+    `CREATE TABLE`/`INDEX`/`EXTENSION`/`SCHEMA`/`SEQUENCE` without `IF NOT EXISTS`, `DROP` without `IF EXISTS`,
+    `ADD COLUMN` without `IF NOT EXISTS`, `DROP COLUMN` and `DROP CONSTRAINT` without `IF EXISTS`. A statement
+    inside a transaction is not reported, since a failure there undoes the statements before it.
+  - SC-MIG36 multiple-alter-table (warn): consecutive `ALTER TABLE` statements on the same table that could
+    be one statement; fires under `scythe audit` only.
+  - SC-MIG37 add-exclusion-constraint (error): `ALTER TABLE ... ADD CONSTRAINT ... EXCLUDE`; a table created
+    earlier in the file that holds no rows is exempt.
+  - SC-MIG38 add-json-column (warn): a `json` column, in `CREATE TABLE` and `ADD COLUMN`.
 
 ### Changed
 
@@ -100,8 +118,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LintContext::new(...)` (and `with_file`) instead.
 - `scythe_lint::FileOptions` is `#[non_exhaustive]`: build it with `FileOptions::default()`,
   `with_migration_transaction` and `for_dialect` instead of a struct literal.
-- SC-MIG22, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
+- SC-MIG22, SC-MIG26, SC-MIG27 and SC-MIG36 need the per-file context and fire only under `scythe audit`, not
   `scythe lint`.
+- A plain `TRUNCATE` is now reported by SC-MIG33; the built-in rule count is 68 (24 lint, 44 audit).
 - New public items: `scythe_core::maintenance` (`MaintenanceKind`,
   `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,
   `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,

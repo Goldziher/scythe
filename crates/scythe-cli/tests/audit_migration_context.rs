@@ -1,7 +1,7 @@
 //! End-to-end tests for the per-file migration context: rules that depend on
 //! the transaction a statement runs in, the search path in effect and the
 //! objects created earlier in the same file (SC-MIG03 on a new table,
-//! SC-MIG22, SC-MIG26, SC-MIG27).
+//! SC-MIG22, SC-MIG26, SC-MIG27, SC-MIG33..38).
 //!
 //! Drives the compiled binary via `Command::new(env!("CARGO_BIN_EXE_scythe"))`.
 
@@ -210,7 +210,9 @@ fn new_rules_are_listed() {
         .output()
         .expect("run scythe audit --list-rules");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for id in ["SC-MIG22", "SC-MIG26", "SC-MIG27"] {
+    for id in [
+        "SC-MIG22", "SC-MIG26", "SC-MIG27", "SC-MIG33", "SC-MIG34", "SC-MIG35", "SC-MIG36", "SC-MIG37", "SC-MIG38",
+    ] {
         assert!(stdout.contains(id), "{id} missing from the catalog: {stdout}");
     }
 }
@@ -906,4 +908,103 @@ fn findings_are_listed_in_the_order_of_the_statements() {
         .map(|f| f["line"].as_u64().expect("line"))
         .collect();
     assert_eq!(lines, vec![1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn enum_value_inserted_through_a_select_is_flagged_by_mig26() {
+    let diary = "CREATE TABLE diary (id BIGINT, m mood, note TEXT);\nBEGIN;\nALTER TYPE mood ADD VALUE 'ok';\n";
+    let flagged = [
+        "INSERT INTO diary (m) SELECT 'ok';",
+        "INSERT INTO diary (id, m) SELECT 1, 'ok';",
+        "INSERT INTO diary (m) SELECT 'sad' UNION ALL SELECT 'ok';",
+        "INSERT INTO diary (m) SELECT * FROM (VALUES ('ok')) AS v;",
+    ];
+    for statement in flagged {
+        let sql = format!("{diary}{statement}\nCOMMIT;\n");
+        assert_eq!(lines_of(&audit_json(&sql, None), "SC-MIG26"), vec![4], "{statement}");
+    }
+    let other_column = format!("{diary}INSERT INTO diary (note) SELECT 'ok';\nCOMMIT;\n");
+    assert!(lines_of(&audit_json(&other_column, None), "SC-MIG26").is_empty());
+    let committed = "CREATE TABLE diary (id BIGINT, m mood);\nBEGIN;\nALTER TYPE mood ADD VALUE 'ok';\nCOMMIT;\n\
+                     INSERT INTO diary (m) SELECT 'ok';\n";
+    assert!(lines_of(&audit_json(committed, None), "SC-MIG26").is_empty());
+}
+
+#[test]
+fn enum_value_set_as_a_column_default_is_flagged_by_mig26() {
+    let sql = "CREATE TABLE diary (id BIGINT, m mood, note TEXT);\nBEGIN;\nALTER TYPE mood ADD VALUE 'ok';\n\
+               ALTER TABLE diary ALTER COLUMN m SET DEFAULT 'ok';\nALTER TABLE diary ALTER COLUMN note SET DEFAULT 'ok';\nCOMMIT;\n";
+    assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG26"), vec![4]);
+}
+
+const ENABLE_MIG35: &str = "[lint.rules]\n\"SC-MIG35\" = \"warn\"\n";
+
+#[test]
+fn plain_truncate_is_flagged_by_mig33_and_cascade_only_by_mig08() {
+    let plain = "TRUNCATE accounts;\n";
+    let cascade = "TRUNCATE accounts CASCADE;\n";
+    let fresh = "CREATE TABLE accounts (id BIGINT);\nTRUNCATE accounts;\n";
+    assert_eq!(lines_of(&audit_json(plain, None), "SC-MIG33"), vec![1]);
+    assert!(lines_of(&audit_json(cascade, None), "SC-MIG33").is_empty());
+    assert_eq!(lines_of(&audit_json(cascade, None), "SC-MIG08"), vec![1]);
+    assert!(lines_of(&audit_json(fresh, None), "SC-MIG33").is_empty());
+}
+
+#[test]
+fn drop_constraint_on_an_existing_table_is_flagged_by_mig34() {
+    let existing = "ALTER TABLE accounts DROP CONSTRAINT accounts_email_key;\n";
+    let fresh = "CREATE TABLE accounts (id BIGINT, email TEXT UNIQUE);\n\
+                 ALTER TABLE accounts DROP CONSTRAINT accounts_email_key;\n";
+    assert_eq!(lines_of(&audit_json(existing, None), "SC-MIG34"), vec![1]);
+    assert!(lines_of(&audit_json(fresh, None), "SC-MIG34").is_empty());
+}
+
+#[test]
+fn unguarded_statements_are_flagged_by_mig35_only_when_it_is_enabled_and_outside_a_transaction() {
+    let sql = "CREATE TABLE audit (id BIGINT);\nDROP TABLE old_audit;\nALTER TABLE audit ADD COLUMN note TEXT;\n";
+    assert!(lines_of(&audit_json(sql, None), "SC-MIG35").is_empty());
+    assert_eq!(
+        lines_of(&audit_json(sql, Some(ENABLE_MIG35)), "SC-MIG35"),
+        vec![1, 2, 3]
+    );
+
+    let guarded = "CREATE TABLE IF NOT EXISTS audit (id BIGINT);\nDROP TABLE IF EXISTS old_audit;\n\
+                   ALTER TABLE audit ADD COLUMN IF NOT EXISTS note TEXT;\n";
+    assert!(lines_of(&audit_json(guarded, Some(ENABLE_MIG35)), "SC-MIG35").is_empty());
+
+    let wrapped = format!("BEGIN;\n{sql}COMMIT;\n");
+    assert!(lines_of(&audit_json(&wrapped, Some(ENABLE_MIG35)), "SC-MIG35").is_empty());
+    assert!(lines_of(&audit_json(sql, Some(&format!("{ENABLE_MIG35}{PER_FILE}"))), "SC-MIG35").is_empty());
+}
+
+#[test]
+fn consecutive_alter_tables_on_one_table_are_flagged_by_mig36_at_the_second() {
+    let split = "ALTER TABLE accounts ADD COLUMN a INT;\nALTER TABLE accounts ADD COLUMN b INT;\n\
+                 ALTER TABLE accounts ADD COLUMN c INT;\n";
+    let merged = "ALTER TABLE accounts ADD COLUMN a INT, ADD COLUMN b INT;\n";
+    let apart = "ALTER TABLE accounts ADD COLUMN a INT;\nALTER TABLE orders ADD COLUMN b INT;\n";
+    let sections = "-- migrate:up\nALTER TABLE accounts ADD COLUMN a INT;\n\
+                    -- migrate:down\nALTER TABLE accounts DROP COLUMN a;\n";
+    assert_eq!(lines_of(&audit_json(split, None), "SC-MIG36"), vec![2]);
+    assert!(lines_of(&audit_json(merged, None), "SC-MIG36").is_empty());
+    assert!(lines_of(&audit_json(apart, None), "SC-MIG36").is_empty());
+    assert!(lines_of(&audit_json(sections, None), "SC-MIG36").is_empty());
+}
+
+#[test]
+fn exclusion_constraint_on_an_existing_table_is_flagged_by_mig37() {
+    let existing = "ALTER TABLE bookings ADD CONSTRAINT bookings_range_excl EXCLUDE USING gist (during WITH &&);\n";
+    let fresh = "CREATE TABLE bookings (during TSTZRANGE);\n\
+                 ALTER TABLE bookings ADD CONSTRAINT bookings_range_excl EXCLUDE USING gist (during WITH &&);\n";
+    let unique = "ALTER TABLE bookings ADD CONSTRAINT bookings_room_key UNIQUE (room);\n";
+    assert_eq!(lines_of(&audit_json(existing, None), "SC-MIG37"), vec![1]);
+    assert!(lines_of(&audit_json(fresh, None), "SC-MIG37").is_empty());
+    assert!(lines_of(&audit_json(unique, None), "SC-MIG37").is_empty());
+}
+
+#[test]
+fn json_columns_are_flagged_by_mig38_and_jsonb_is_not() {
+    let sql = "CREATE TABLE audit (id BIGINT PRIMARY KEY, payload JSON, body JSONB);\n\
+               ALTER TABLE audit ADD COLUMN extra JSON;\nALTER TABLE audit ADD COLUMN extra_b JSONB;\n";
+    assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG38"), vec![1, 2]);
 }

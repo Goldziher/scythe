@@ -286,3 +286,73 @@ cwe = []
 description = "VALIDATE CONSTRAINT in the transaction that added the constraint NOT VALID keeps the lock of the add for the whole table scan — the NOT VALID + VALIDATE pattern only helps across two transactions (up and down sections of a migration are separate transactions)"
 message = "VALIDATE CONSTRAINT `{constraint}` on `{table}` runs in the transaction that added it NOT VALID, so the add's lock is held for the full scan: {scope}"
 matcher = "validate_constraint_same_transaction"
+
+[[rule]]
+id = "SC-MIG33"
+name = "ban-truncate"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "TRUNCATE without CASCADE removes every row of the table, takes an ACCESS EXCLUSIVE lock that blocks all concurrent access and is not MVCC-safe — a migration that clears data deserves review (the CASCADE form is SC-MIG08). A table created earlier in the file that holds no rows is not flagged"
+message = "TRUNCATE `{table}` removes every row under an ACCESS EXCLUSIVE lock — use a batched `DELETE` with a `WHERE` if concurrent access is needed, or confirm the data is disposable"
+matcher = "truncate_table"
+
+[[rule]]
+id = "SC-MIG34"
+name = "ban-drop-constraint"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "ALTER TABLE … DROP CONSTRAINT takes an ACCESS EXCLUSIVE lock and removes a guarantee (uniqueness, a foreign key, a check) that deployed application versions may still rely on; dropping a unique or primary key constraint also drops its index. A table created earlier in the file is not flagged"
+message = "DROP CONSTRAINT `{constraint}` on `{table}` removes a guarantee deployed code may rely on and takes an ACCESS EXCLUSIVE lock — drop it in a later release, once no application version depends on it"
+matcher = "drop_constraint"
+
+[[rule]]
+id = "SC-MIG35"
+name = "prefer-robust-stmts"
+category = "migration"
+severity = "off"
+dialects = ["postgres"]
+cwe = []
+description = "CREATE TABLE/INDEX/EXTENSION/SCHEMA/SEQUENCE without IF NOT EXISTS, DROP without IF EXISTS, ADD COLUMN without IF NOT EXISTS, and DROP COLUMN or DROP CONSTRAINT without IF EXISTS fail when the statement runs a second time, so a migration that failed halfway cannot simply be retried. A statement inside a transaction (an explicit BEGIN … COMMIT, or a file the migration runner wraps in one) is not flagged: a failure there undoes the statements before it. Off by default"
+message = "{statement} has no `{clause}` — if the migration fails after this statement was applied, a retry stops here; add `{clause}` so the migration can be re-run"
+matcher = "prefer_robust_statements"
+
+[[rule]]
+id = "SC-MIG36"
+name = "multiple-alter-table"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "consecutive ALTER TABLE statements on the same table that could be one statement — every statement takes its own ACCESS EXCLUSIVE lock and an action that rewrites or scans the table makes its own pass, while one statement with a list of actions takes the lock once and passes over the table once. RENAME, SET SCHEMA, ATTACH/DETACH PARTITION and VALIDATE CONSTRAINT cannot or should not be merged and are not counted. Fires under `scythe audit` only"
+message = "consecutive ALTER TABLE statements on `{table}` — combine them into one `ALTER TABLE {table} <action>, <action>` to take the lock once and rewrite or scan the table once"
+matcher = "multiple_alter_table"
+
+[[rule]]
+id = "SC-MIG37"
+name = "add-exclusion-constraint"
+category = "migration"
+severity = "error"
+dialects = ["postgres"]
+cwe = []
+description = "ALTER TABLE … ADD CONSTRAINT … EXCLUDE builds its index under ACCESS EXCLUSIVE, and unlike UNIQUE and PRIMARY KEY there is no USING INDEX form that attaches an index built CONCURRENTLY — reads and writes wait for the whole build. A table created earlier in the file that holds no rows is not flagged"
+message = "ADD EXCLUDE on `{table}` builds its index under ACCESS EXCLUSIVE and PostgreSQL cannot attach a pre-built index to an exclusion constraint — add it while the table is small or idle, or declare it when the table is created"
+matcher = "add_exclusion_constraint"
+
+[[rule]]
+id = "SC-MIG38"
+name = "add-json-column"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "column declared as json — json stores the input text and reparses it on every use, has no equality operator (no DISTINCT, GROUP BY or UNION) and cannot be indexed with GIN; jsonb is stored decomposed, is faster to process and supports indexing. Keep json only when the exact text, key order or duplicate keys must be preserved"
+message = "`{table}.{column}` uses `{actual_type}` — prefer `{suggested_type}`, which supports indexing and does not reparse the document on every use"
+matcher = "column_type_disallowed"
+
+[rule.matcher_args]
+disallowed = ["json"]
+suggested = "jsonb"

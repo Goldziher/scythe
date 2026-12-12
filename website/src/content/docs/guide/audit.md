@@ -81,8 +81,8 @@ point `SCYTHE_PG_PARSER_DIR` at them.
 
 ## Rule catalog
 
-The shipped rules span four prefixes: `SC-SEC*` (12 rules), `SC-RLS*` (3 rules), `SC-MIG*` (22
-rules), and `SC-CHK01` (1 rule) — 38 rules total. Use `scythe audit --list-rules` to print the
+The shipped rules span four prefixes: `SC-SEC*` (12 rules), `SC-RLS*` (3 rules), `SC-MIG*` (28
+rules), and `SC-CHK01` (1 rule) — 44 rules total. Use `scythe audit --list-rules` to print the
 whole catalog with effective severities, which also holds the lint rules and the two parse rules
 audit emits (`SC-PARSE01` and `SC-PARSE04`), and `scythe audit --explain <RULE_ID>` for the
 description and CWE references of a specific rule.
@@ -118,8 +118,9 @@ All three are Postgres-only.
 
 ### Migration safety (`SC-MIG*`, category `migration`)
 
-The largest rule family scythe ships — 22 rules, all Postgres-only, all flagging DDL that is
-irreversible, breaks a still-deployed application version, or takes a write-blocking lock.
+The largest rule family scythe ships — 28 rules, all Postgres-only, all flagging DDL that is
+irreversible, breaks a still-deployed application version, or takes a write-blocking lock (SC-MIG35, off
+by default, flags statements that cannot be re-run).
 
 | ID | Name | Severity | What it catches |
 |----|------|----------|-----------------|
@@ -143,20 +144,27 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 | SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers; not reported on a table created earlier in the same file while it holds no rows (not with `IF NOT EXISTS`, `CREATE TABLE … AS`, or after an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` into it) |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
 | SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE SUBSCRIPTION` (unless it sets `create_slot = false` or `connect = false`) / `DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
-| SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or typed literal, a default, an index predicate) — a literal bound to another column is not flagged. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value` |
+| SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, whether the row comes from `VALUES` or from the projection of an `INSERT … SELECT` or one of its `UNION` arms, `SET col = 'v'`, a comparison, a cast or typed literal, a default in `CREATE TABLE`, `ADD COLUMN` or `ALTER COLUMN … SET DEFAULT`, an index predicate) — a literal bound to another column is not flagged. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value` |
 | SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
+| SC-MIG33 | ban-truncate | warn | `TRUNCATE` without `CASCADE` (SC-MIG08 reports the `CASCADE` form) — removes every row under `ACCESS EXCLUSIVE` and is not MVCC-safe; not reported on a table created earlier in the same file while it holds no rows |
+| SC-MIG34 | ban-drop-constraint | warn | `ALTER TABLE … DROP CONSTRAINT` — removes a guarantee deployed code may rely on, under `ACCESS EXCLUSIVE`; not reported on a table created earlier in the same file |
+| SC-MIG35 | prefer-robust-stmts | off | `CREATE TABLE`/`INDEX`/`EXTENSION`/`SCHEMA`/`SEQUENCE` without `IF NOT EXISTS`, `DROP` without `IF EXISTS`, `ADD COLUMN` without `IF NOT EXISTS`, `DROP COLUMN` / `DROP CONSTRAINT` without `IF EXISTS` — a retry of a half-applied migration stops at the first statement that already took effect. Statements inside a transaction (an explicit `BEGIN` … `COMMIT`, or a file the runner wraps in one) are not reported, since a failure there undoes the statements before it. Enable it with `[lint.rules] "SC-MIG35" = "warn"` |
+| SC-MIG36 | multiple-alter-table | warn | consecutive `ALTER TABLE` statements on the same table that could be one statement with a list of actions (one lock, one pass over the table); reported at the second statement. `RENAME`, `SET SCHEMA`, `ATTACH`/`DETACH PARTITION` and `VALIDATE CONSTRAINT` cannot or should not be merged and break the run, as does any other statement between them |
+| SC-MIG37 | add-exclusion-constraint | error | `ALTER TABLE … ADD CONSTRAINT … EXCLUDE` — builds the index under `ACCESS EXCLUSIVE`, and no `USING INDEX` form attaches one built `CONCURRENTLY`; not reported on a table created earlier in the same file while it holds no rows |
+| SC-MIG38 | add-json-column | warn | `json` column type — prefer `jsonb`, which is indexable and not reparsed on every use; keep `json` only to preserve the exact text, key order or duplicate keys |
 
 SC-MIG03, SC-MIG05 and SC-MIG18 exempt an object the file itself creates (`CREATE TABLE` or, for SC-MIG03, `CREATE MATERIALIZED VIEW`): the object has no rows and no deployed readers or writers. SC-MIG18 holds the exemption only while the table cannot hold rows: an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` that targets the table after its `CREATE TABLE` in the file, or a table made by `CREATE TABLE … AS` or `SELECT … INTO`, makes a later `ADD COLUMN … NOT NULL` without a default reportable again (SC-MIG03 and SC-MIG05 keep the exemption). A renamed or moved table, and a renamed or moved materialized view, is exempt under its new name only. `CREATE ... IF NOT EXISTS` is never exempt, since it may match an object that already exists. SC-MIG08 is not exempt: `TRUNCATE ... CASCADE` clears the tables that reference the target, which may be old tables. Findings are reported in the order of the statements in the file.
 
-SC-MIG22, SC-MIG26 and SC-MIG27 read the [migration context](#migration-context). SC-MIG22 is the
+SC-MIG22, SC-MIG26, SC-MIG27, SC-MIG33, SC-MIG34, SC-MIG35, SC-MIG36 and SC-MIG37 read the [migration context](#migration-context). SC-MIG22 is the
 other half of SC-MIG03: when the runner wraps every file in a transaction, a file cannot satisfy both,
 so put the `CONCURRENTLY` statement in its own migration that opts out of the transaction. Statements
 the parser has no grammar for are checked by their leading keywords, so SC-MIG22 covers them too. A
 statement that fails to parse for another reason is reported by SC-PARSE01 and checked the same way
 against its own text.
 
-SC-MIG22, SC-MIG26 and SC-MIG27 fire only under `scythe audit`: `scythe lint` registers them but
-builds no per-file context, so they never report there.
+SC-MIG22, SC-MIG26, SC-MIG27 and SC-MIG36 fire only under `scythe audit`: `scythe lint` registers them but
+builds no per-file context, so they never report there. SC-MIG33, SC-MIG34 and SC-MIG37 report there too, but
+without the exemption for a table the file created; SC-MIG35 judges a statement outside any transaction there.
 
 #### Migration context
 

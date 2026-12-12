@@ -1,6 +1,6 @@
 {
   "name": "ban_truncate_cascade_clean",
-  "description": "TRUNCATE without CASCADE should not trigger SC-MIG08",
+  "description": "TRUNCATE without CASCADE is reported by SC-MIG33, not SC-MIG08",
   "category": "lint/security",
   "tags": ["lint", "migration", "ban-truncate-cascade"],
   "schema_sql": [],
@@ -8,7 +8,12 @@
   "expected": {
     "success": true,
     "lint": {
-      "violations": []
+      "violations": [
+        {
+          "rule_code": "SC-MIG33",
+          "message_contains": "TRUNCATE"
+        }
+      ]
     }
   },
   "source": "original"

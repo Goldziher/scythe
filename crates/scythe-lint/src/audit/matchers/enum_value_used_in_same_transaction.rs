@@ -18,7 +18,14 @@
 //!   VALUES ('v')`, or the table's column order without a column list), in
 //!   `SET m = 'v'` of an `UPDATE` or an `ON CONFLICT DO UPDATE`, in a
 //!   comparison (`m = 'v'`, `m <> 'v'`, `m IN ('v')`), or as the `DEFAULT` of a
-//!   column declared with type `t`.
+//!   column declared with type `t` (`CREATE TABLE`, `ADD COLUMN`, or `ALTER
+//!   COLUMN m SET DEFAULT 'v'`).
+//!
+//! The rows of an `INSERT` are read from `VALUES`, from the projection of a
+//! `SELECT` (`INSERT INTO d (m) SELECT 'v'`), from either arm of a set
+//! operation (`UNION`) and from a parenthesised query. The position of an item
+//! of a projection is its position in the target columns, so the items after a
+//! `*` are not read; a `SELECT * FROM (VALUES ...)` reads the `VALUES`.
 //!
 //! A column has type `t` when the file declared it so earlier, or the catalog
 //! says so and the file has not dropped it or given it another type. A table
@@ -51,8 +58,9 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    AlterTableOperation, Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, Expr, InTarget, Insert,
-    ObjectName, OnConflictAction, OnInsert, SetExpr, Statement, TableFactor, TableObject, Value, Visit, Visitor,
+    AlterColumnOperation, AlterTableOperation, Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption,
+    Expr, Ident, InTarget, Insert, ObjectName, OnConflictAction, OnInsert, Select, SelectItem, SetExpr, Statement,
+    TableFactor, TableObject, TableWithJoins, Value, Visit, Visitor,
 };
 
 use super::transaction_scope::{Remedy, scope_message};
@@ -155,8 +163,13 @@ impl Usage {
             Statement::CreateTable(create) => create.columns.iter().for_each(|column| self.bind_default(column)),
             Statement::AlterTable(alter) => {
                 for operation in &alter.operations {
-                    if let AlterTableOperation::AddColumn { column_def, .. } = operation {
-                        self.bind_default(column_def);
+                    match operation {
+                        AlterTableOperation::AddColumn { column_def, .. } => self.bind_default(column_def),
+                        AlterTableOperation::AlterColumn {
+                            column_name,
+                            op: AlterColumnOperation::SetDefault { value },
+                        } => self.bind_set_default(column_name, value),
+                        _ => {}
                     }
                 }
             }
@@ -168,7 +181,7 @@ impl Usage {
         let TableObject::TableName(table) = &insert.table else {
             return;
         };
-        let Some(SetExpr::Values(values)) = insert.source.as_ref().map(|query| query.body.as_ref()) else {
+        let Some(source) = &insert.source else {
             return;
         };
         let columns: Vec<String> = if insert.columns.is_empty() {
@@ -184,11 +197,46 @@ impl Usage {
                 .map(|key| key.name().to_string())
                 .collect()
         };
-        for row in &values.rows {
-            for (position, expr) in row.content.iter().enumerate() {
-                if let (Some(literal), Some(column)) = (string_literal(expr), columns.get(position)) {
-                    self.bind_column(literal, ColumnRef::unqualified(column.clone()));
+        self.bind_rows(&source.body, &columns);
+    }
+
+    /// Bind the literals of the rows `body` produces to the target `columns`
+    /// by position.
+    fn bind_rows(&mut self, body: &SetExpr, columns: &[String]) {
+        match body {
+            SetExpr::Values(values) => {
+                for row in &values.rows {
+                    self.bind_row(row.content.iter(), columns);
                 }
+            }
+            SetExpr::Select(select) => self.bind_projection(select, columns),
+            SetExpr::Query(query) => self.bind_rows(&query.body, columns),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.bind_rows(left, columns);
+                self.bind_rows(right, columns);
+            }
+            _ => {}
+        }
+    }
+
+    /// The projection of a `SELECT` is a row; a lone `*` over one derived table
+    /// passes that table's rows through unchanged.
+    fn bind_projection(&mut self, select: &Select, columns: &[String]) {
+        if let [SelectItem::Wildcard(_)] = select.projection.as_slice()
+            && let [TableWithJoins { relation, joins }] = select.from.as_slice()
+            && joins.is_empty()
+            && let TableFactor::Derived { subquery, .. } = relation
+        {
+            self.bind_rows(&subquery.body, columns);
+            return;
+        }
+        self.bind_row(select.projection.iter().map_while(projected_expr), columns);
+    }
+
+    fn bind_row<'a>(&mut self, row: impl Iterator<Item = &'a Expr>, columns: &[String]) {
+        for (position, expr) in row.enumerate() {
+            if let (Some(literal), Some(column)) = (string_literal(expr), columns.get(position)) {
+                self.bind_column(literal, ColumnRef::unqualified(column.clone()));
             }
         }
     }
@@ -218,6 +266,15 @@ impl Usage {
                     binding: Binding::Type(type_name.clone()),
                 });
             }
+        }
+    }
+
+    /// `ALTER COLUMN column SET DEFAULT 'v'`: the column is one of the table
+    /// the statement alters.
+    fn bind_set_default(&mut self, column: &Ident, default: &Expr) {
+        if let Some(literal) = string_literal(default) {
+            let name = ObjectKey::from_ident(column).name().to_string();
+            self.bind_column(literal, ColumnRef::unqualified(name));
         }
     }
 
@@ -324,6 +381,15 @@ fn has_column_of_type(ctx: &LintContext<'_>, relation: &ObjectName, column: &str
                     .is_some_and(|written| file.type_names(written, &added.enum_type, index))
         })
     })
+}
+
+/// The expression a projection item computes; `None` for a wildcard, after
+/// which the position of an item no longer matches a target column.
+fn projected_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
 }
 
 fn string_literal(expr: &Expr) -> Option<&str> {
@@ -583,6 +649,101 @@ mod tests {
             "{DIARY}BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\nALTER TABLE diary ADD COLUMN n text DEFAULT 'ok';"
         );
         assert!(used(&other_type).is_empty());
+    }
+
+    const ADD_OK: &str = "BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\n";
+
+    #[test]
+    fn fires_on_an_insert_select_that_projects_the_value_into_the_enum_column() {
+        let cases = [
+            "INSERT INTO diary (m) SELECT 'ok';",
+            "INSERT INTO diary (m) SELECT 'ok' AS mood;",
+            "INSERT INTO diary (id, m) SELECT 1, 'ok';",
+            "INSERT INTO diary (id, m, note) SELECT id, 'ok', 'x' FROM other;",
+            "INSERT INTO diary SELECT 1, 'ok', 'x';",
+            "INSERT INTO diary (m) SELECT 'ok' FROM generate_series(1, 3);",
+            "INSERT INTO diary (m) (SELECT 'ok');",
+            "INSERT INTO diary (m) SELECT 'sad' UNION ALL SELECT 'ok';",
+            "INSERT INTO diary (m) SELECT 'ok' UNION SELECT 'sad';",
+            "INSERT INTO diary (m) SELECT * FROM (VALUES ('ok')) AS v;",
+            "INSERT INTO diary (id, m) SELECT * FROM (SELECT 1, 'ok') AS v;",
+            "INSERT INTO diary (m) (SELECT 'ok') ON CONFLICT DO NOTHING;",
+        ];
+        for statement in cases {
+            let sql = format!("{DIARY}{ADD_OK}{statement}");
+            assert_eq!(used(&sql), [("mood".to_string(), "ok".to_string())], "{statement}");
+        }
+    }
+
+    #[test]
+    fn silent_on_an_insert_select_that_does_not_put_the_value_into_the_enum_column() {
+        let cases = [
+            "INSERT INTO diary (note) SELECT 'ok';",
+            "INSERT INTO diary (id, m) SELECT 'ok', 'sad';",
+            "INSERT INTO diary (m, note) SELECT 'sad', 'ok';",
+            "INSERT INTO diary (m) SELECT 'sad';",
+            "INSERT INTO diary (m) SELECT note FROM diary WHERE note = 'ok';",
+            "INSERT INTO diary (id, m) SELECT *, 'ok' FROM other;",
+            "INSERT INTO diary (m) SELECT * FROM (VALUES ('sad')) AS v;",
+            "INSERT INTO diary (m) SELECT * FROM (VALUES ('ok')) AS v, other;",
+        ];
+        for statement in cases {
+            let sql = format!("{DIARY}{ADD_OK}{statement}");
+            assert!(used(&sql).is_empty(), "{statement}");
+        }
+    }
+
+    #[test]
+    fn silent_on_an_insert_select_of_a_value_added_in_an_earlier_transaction() {
+        let sql = format!(
+            "{DIARY}BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\nCOMMIT;\nBEGIN;\nINSERT INTO diary (m) SELECT 'ok';"
+        );
+        assert!(used(&sql).is_empty());
+    }
+
+    #[test]
+    fn fires_on_set_default_of_an_enum_column() {
+        let cases = [
+            "ALTER TABLE diary ALTER COLUMN m SET DEFAULT 'ok';",
+            "ALTER TABLE diary ALTER m SET DEFAULT 'ok';",
+            "ALTER TABLE diary ALTER COLUMN note SET NOT NULL, ALTER COLUMN m SET DEFAULT 'ok';",
+            "ALTER TABLE public.diary ALTER COLUMN \"m\" SET DEFAULT 'ok';",
+        ];
+        for statement in cases {
+            let sql = format!("{DIARY}{ADD_OK}{statement}");
+            assert_eq!(used(&sql), [("mood".to_string(), "ok".to_string())], "{statement}");
+        }
+    }
+
+    #[test]
+    fn silent_on_a_set_default_that_is_not_the_new_value_of_an_enum_column() {
+        let cases = [
+            "ALTER TABLE diary ALTER COLUMN note SET DEFAULT 'ok';",
+            "ALTER TABLE diary ALTER COLUMN m SET DEFAULT 'sad';",
+            "ALTER TABLE diary ALTER COLUMN m DROP DEFAULT;",
+            "ALTER TABLE notes ALTER COLUMN m SET DEFAULT 'ok';",
+        ];
+        for statement in cases {
+            let sql = format!("{DIARY}CREATE TABLE notes (id BIGINT, m TEXT);\n{ADD_OK}{statement}");
+            assert!(used(&sql).is_empty(), "{statement}");
+        }
+        let committed = format!(
+            "{DIARY}BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\nCOMMIT;\nBEGIN;\nALTER TABLE diary ALTER COLUMN m SET DEFAULT 'ok';"
+        );
+        assert!(used(&committed).is_empty());
+    }
+
+    #[test]
+    fn an_insert_select_without_a_column_list_needs_the_columns_of_the_table() {
+        let sql = format!("{ADD_OK}INSERT INTO diary SELECT 1, 'ok', 'x';");
+        assert!(used(&sql).is_empty(), "no schema, so the columns are unknown");
+        let hits = run_last_with_catalog(
+            match_enum_value_used_in_same_transaction,
+            &sql,
+            &["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, m mood, note TEXT);"],
+            MigrationTransaction::Disabled,
+        );
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]

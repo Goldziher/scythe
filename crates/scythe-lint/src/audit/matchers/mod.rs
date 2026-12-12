@@ -5,6 +5,7 @@
 
 pub mod add_column_not_null_no_default;
 pub mod add_constraint_without_using_index;
+pub mod add_exclusion_constraint;
 pub mod alter_column_drop_not_null;
 pub mod alter_column_type;
 pub mod alter_table_rename;
@@ -15,15 +16,18 @@ pub mod column_type_disallowed;
 pub mod constraint_missing_not_valid;
 pub mod create_domain_with_constraint;
 pub mod create_index_concurrency;
+pub mod drop_constraint;
 pub mod drop_statement;
 pub mod enum_value_used_in_same_transaction;
 pub mod function_name_in_set;
 pub mod function_search_path_mutable;
 pub mod grant_kind;
 pub mod grantee_includes;
+pub mod multiple_alter_table;
 pub mod policy_always_permissive;
 pub mod policy_references_user_metadata;
 pub mod policy_uses_uncached_auth_function;
+pub mod prefer_robust_statements;
 pub mod role_password_literal;
 pub mod role_with_attribute;
 pub mod security_definer_no_search_path;
@@ -32,6 +36,7 @@ pub mod session_mutation;
 pub mod transaction_incompatible_statement;
 mod transaction_scope;
 pub mod truncate_cascade;
+pub mod truncate_table;
 pub mod unbounded_pattern;
 pub mod validate_constraint_same_transaction;
 pub mod weak_hash_over_sensitive_column;
@@ -140,6 +145,17 @@ pub fn register_canonical(reg: &mut MatcherRegistry) {
     reg.register(
         "validate_constraint_same_transaction",
         validate_constraint_same_transaction::match_validate_constraint_same_transaction,
+    );
+    reg.register("truncate_table", truncate_table::match_truncate_table);
+    reg.register("drop_constraint", drop_constraint::match_drop_constraint);
+    reg.register(
+        "prefer_robust_statements",
+        prefer_robust_statements::match_prefer_robust_statements,
+    );
+    reg.register("multiple_alter_table", multiple_alter_table::match_multiple_alter_table);
+    reg.register(
+        "add_exclusion_constraint",
+        add_exclusion_constraint::match_add_exclusion_constraint,
     );
 }
 

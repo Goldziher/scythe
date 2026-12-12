@@ -1,0 +1,15 @@
+{
+  "name": "add_exclusion_constraint_clean",
+  "description": "ADD COLUMN should not trigger SC-MIG37",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "add-exclusion-constraint"],
+  "schema_sql": ["CREATE TABLE bookings (id bigint PRIMARY KEY, during tstzrange)"],
+  "query_sql": "-- @name UpdateBookingsAddNote\n-- @returns :exec\nALTER TABLE bookings ADD COLUMN note text",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}
