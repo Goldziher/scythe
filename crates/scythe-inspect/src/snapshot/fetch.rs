@@ -26,7 +26,7 @@ use crate::error::InspectError;
 use super::model::{
     Column, ColumnValue, Composite, CompositeField, Constraint, ConstraintKind, Dependency, Domain, DomainConstraint,
     EnumType, Extension, Fetched, Function, Index, Named, ObjectId, Objects, Partition, RangeType, Ref, Schema,
-    Sequence, SequenceOwner, SequenceParams, Table, View,
+    Sequence, SequenceOwner, SequenceParams, Table, TableMember, View,
 };
 
 /// Label used for the `check_id` of any [`InspectError::Query`] raised here.
@@ -151,6 +151,8 @@ async fn fetch_all(client: &Client) -> Result<Fetched, InspectError> {
         objects,
         dependencies: fetch_dependencies(client, multirange).await?,
         base_types: fetch_base_types(client).await?,
+        invalid_indexes: fetch_invalid_indexes(client).await?,
+        exclusion_constraints: fetch_exclusion_constraints(client).await?,
     })
 }
 
@@ -561,7 +563,9 @@ fn identity_options(row: &Row) -> Option<String> {
 
 /// Primary-key, unique, check and foreign-key constraints a table declares
 /// itself: the copies a partitioned table passes down to its partitions come
-/// back with `PARTITION OF`. Exclusion constraints and constraint triggers have
+/// back with `PARTITION OF`. A `CHECK` is inherited, not declared, where it is
+/// not local (`conislocal`); the other kinds are copies where `conparentid` is
+/// set. Exclusion constraints and constraint triggers have
 /// no `CREATE TABLE` form scythe's schema reader accepts and are not part of a
 /// snapshot.
 async fn fetch_constraint_rows(client: &Client) -> Result<Vec<Row>, InspectError> {
@@ -581,7 +585,8 @@ async fn fetch_constraint_rows(client: &Client) -> Result<Vec<Row>, InspectError
              WHERE m.classid = 'pg_class'::regclass AND m.objid = rc.oid \
                AND m.refclassid = 'pg_extension'::regclass AND m.deptype = 'e' \
              LIMIT 1) owner ON true \
-         WHERE con.contype IN ('p', 'u', 'c', 'f') AND con.conparentid = 0 \
+         WHERE con.contype IN ('p', 'u', 'c', 'f') \
+           AND CASE WHEN con.contype = 'c' THEN con.conislocal ELSE con.conparentid = 0 END \
            AND c.relkind IN ({TABLE_KINDS}) AND {USER_SCHEMA} AND {}",
         not_extension_member("pg_class", "c.oid")
     );
@@ -646,6 +651,51 @@ async fn fetch_indexes(client: &Client) -> Result<Vec<Index>, InspectError> {
             ),
         })
         .collect())
+}
+
+/// Indexes that are not valid (a failed `CREATE INDEX CONCURRENTLY` leaves one),
+/// which a snapshot does not write. The same indexes `fetch_indexes` would
+/// otherwise write.
+async fn fetch_invalid_indexes(client: &Client) -> Result<Vec<TableMember>, InspectError> {
+    let sql = format!(
+        "SELECT n.nspname::text AS schema, tc.relname::text AS name, ic.relname::text AS member_name \
+         FROM pg_index i \
+         JOIN pg_class ic ON ic.oid = i.indexrelid \
+         JOIN pg_class tc ON tc.oid = i.indrelid \
+         JOIN pg_namespace n ON n.oid = tc.relnamespace \
+         WHERE tc.relkind IN ('r', 'p', 'm', 'f') AND NOT i.indisvalid AND {USER_SCHEMA} AND {} \
+           AND NOT EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhrelid = i.indexrelid) \
+           AND NOT EXISTS (SELECT 1 FROM pg_constraint con \
+                           WHERE con.conindid = i.indexrelid AND con.contype IN ('p', 'u', 'x'))",
+        not_extension_member("pg_class", "tc.oid")
+    );
+    let rows = query(client, "invalid-indexes", &sql).await?;
+    Ok(table_members(&rows))
+}
+
+/// Exclusion constraints a table declares itself, which have no `CREATE TABLE`
+/// form scythe's schema reader accepts.
+async fn fetch_exclusion_constraints(client: &Client) -> Result<Vec<TableMember>, InspectError> {
+    let sql = format!(
+        "SELECT n.nspname::text AS schema, c.relname::text AS name, con.conname::text AS member_name \
+         FROM pg_constraint con \
+         JOIN pg_class c ON c.oid = con.conrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE con.contype = 'x' AND con.conparentid = 0 \
+           AND c.relkind IN ({TABLE_KINDS}) AND {USER_SCHEMA} AND {}",
+        not_extension_member("pg_class", "c.oid")
+    );
+    let rows = query(client, "exclusion-constraints", &sql).await?;
+    Ok(table_members(&rows))
+}
+
+fn table_members(rows: &[Row]) -> Vec<TableMember> {
+    rows.iter()
+        .map(|row| TableMember {
+            table: object_id(row),
+            name: row.get("member_name"),
+        })
+        .collect()
 }
 
 /// `definition` without the `ONLY` of `CREATE INDEX name ON ONLY table`.

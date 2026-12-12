@@ -13,10 +13,11 @@
 //! breaks some of those cycles with shell types and `CREATE OR REPLACE`; a
 //! snapshot does not, so a `DEFAULT` or a domain `CHECK` that calls a function
 //! whose signature uses the type, or a range type and its canonical function,
-//! are written last, in name order, with a warning naming the objects that wait
-//! for each other.
+//! are written together, in name order, as soon as nothing else holds them back,
+//! with a warning naming the objects that wait for each other. What waits for
+//! such a cycle follows it in dependency order.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, btree_set};
 
 use super::model::{Dependencies, ObjectId, Objects, Ref, TypeKind};
 
@@ -312,99 +313,177 @@ fn earlier_nodes(objects: &Objects, dependencies: &Dependencies, nodes: &[Node])
         .collect()
 }
 
-/// The nodes in an order where each follows what it waits for, the lowest sort
-/// key first among those that are ready, and the nodes that could not be
-/// placed because they wait, directly or not, for a cycle.
-fn topological_order(nodes: &[Node], waits_for: &[BTreeSet<usize>]) -> (Vec<usize>, Vec<usize>) {
-    let mut missing: Vec<usize> = waits_for.iter().map(BTreeSet::len).collect();
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    for (index, earlier) in waits_for.iter().enumerate() {
-        for &before in earlier {
-            dependents[before].push(index);
+/// Kahn's algorithm over the nodes, resumable: nodes that are ready are placed
+/// lowest sort key first, and a cycle can be placed by hand to free what waits
+/// for it.
+struct Placement<'a> {
+    nodes: &'a [Node],
+    missing: Vec<usize>,
+    dependents: Vec<Vec<usize>>,
+    placed: Vec<bool>,
+    ready: BTreeSet<(u8, &'a str, &'a str, usize)>,
+    ordered: Vec<usize>,
+}
+
+impl<'a> Placement<'a> {
+    fn new(nodes: &'a [Node], waits_for: &[BTreeSet<usize>]) -> Self {
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for (index, earlier) in waits_for.iter().enumerate() {
+            for &before in earlier {
+                dependents[before].push(index);
+            }
+        }
+        let missing: Vec<usize> = waits_for.iter().map(BTreeSet::len).collect();
+        let mut placement = Self {
+            nodes,
+            missing,
+            dependents,
+            placed: vec![false; nodes.len()],
+            ready: BTreeSet::new(),
+            ordered: Vec::with_capacity(nodes.len()),
+        };
+        placement.ready = (0..nodes.len())
+            .filter(|index| placement.missing[*index] == 0)
+            .map(|index| placement.sort_key(index))
+            .collect();
+        placement
+    }
+
+    fn sort_key(&self, index: usize) -> (u8, &'a str, &'a str, usize) {
+        let nodes = self.nodes;
+        let (rank, name, detail) = nodes[index].sort_key();
+        (rank, name, detail, index)
+    }
+
+    /// Place every node that is ready, and what that frees in turn.
+    fn drain(&mut self) {
+        while let Some((_, _, _, index)) = self.ready.pop_first() {
+            self.place(&[index]);
         }
     }
 
-    let sort_key = |index: usize| {
-        let (rank, name, detail) = nodes[index].sort_key();
-        (rank, name, detail, index)
-    };
-    let mut ready: BTreeSet<(u8, &str, &str, usize)> = (0..nodes.len())
-        .filter(|index| missing[*index] == 0)
-        .map(sort_key)
-        .collect();
-    let mut ordered: Vec<usize> = Vec::with_capacity(nodes.len());
-    while let Some((_, _, _, index)) = ready.pop_first() {
-        ordered.push(index);
-        for &dependent in &dependents[index] {
-            missing[dependent] -= 1;
-            if missing[dependent] == 0 {
-                ready.insert(sort_key(dependent));
+    /// Place `members` in the given order, then free what waited for them.
+    fn place(&mut self, members: &[usize]) {
+        for &member in members {
+            self.placed[member] = true;
+            self.ordered.push(member);
+        }
+        for &member in members {
+            for position in 0..self.dependents[member].len() {
+                let dependent = self.dependents[member][position];
+                self.missing[dependent] -= 1;
+                if self.missing[dependent] == 0 && !self.placed[dependent] {
+                    self.ready.insert(self.sort_key(dependent));
+                }
             }
         }
     }
 
-    let placed: HashSet<usize> = ordered.iter().copied().collect();
-    let mut stuck: Vec<usize> = (0..nodes.len()).filter(|index| !placed.contains(index)).collect();
-    stuck.sort_by_key(|index| sort_key(*index));
-    (ordered, stuck)
+    fn unplaced(&self) -> Vec<usize> {
+        let mut unplaced: Vec<usize> = (0..self.nodes.len()).filter(|index| !self.placed[*index]).collect();
+        unplaced.sort_by_key(|index| self.sort_key(*index));
+        unplaced
+    }
 }
 
-/// Tarjan's search for the nodes of `scope` that wait for each other: the
-/// members of a strongly connected component of more than one node. A node that
-/// only waits for such a component is not one of them.
-struct Cycles<'a> {
+/// The nodes in an order where each follows what it waits for, the lowest sort
+/// key first among those that are ready, and the nodes that wait for each other,
+/// which have no such order. When only waiting nodes remain, the members of one
+/// cycle that waits for nothing else are placed, lowest sort key first, and the
+/// order resumes for the rest, so what waits for a cycle still follows what it
+/// needs.
+fn topological_order(nodes: &[Node], waits_for: &[BTreeSet<usize>]) -> (Vec<usize>, Vec<usize>) {
+    let mut placement = Placement::new(nodes, waits_for);
+    let mut cyclic: Vec<usize> = Vec::new();
+    loop {
+        placement.drain();
+        let stuck = placement.unplaced();
+        if stuck.is_empty() {
+            break;
+        }
+        let scope: HashSet<usize> = stuck.iter().copied().collect();
+        let mut cycle = first_cycle(waits_for, &scope, &stuck).unwrap_or_else(|| vec![stuck[0]]);
+        cycle.sort_by_key(|index| placement.sort_key(*index));
+        placement.place(&cycle);
+        cyclic.extend(cycle);
+    }
+    cyclic.sort_by_key(|index| {
+        let (rank, name, detail) = nodes[*index].sort_key();
+        (rank, name, detail, *index)
+    });
+    (placement.ordered, cyclic)
+}
+
+/// Tarjan's search, without recursion, for the nodes of `scope` that wait for
+/// each other: the first strongly connected component of more than one node
+/// that it completes, which waits for no other cycle. A node that only waits for
+/// such a component is not part of one. `roots` is the order the search starts
+/// from.
+struct Tarjan<'a> {
     waits_for: &'a [BTreeSet<usize>],
     scope: &'a HashSet<usize>,
-    counter: usize,
     visited: HashMap<usize, usize>,
     lowest: HashMap<usize, usize>,
     stack: Vec<usize>,
     on_stack: HashSet<usize>,
-    found: Vec<usize>,
 }
 
-impl<'a> Cycles<'a> {
-    fn members(waits_for: &'a [BTreeSet<usize>], scope: &'a HashSet<usize>) -> Vec<usize> {
-        let mut cycles = Self {
-            waits_for,
-            scope,
-            counter: 0,
-            visited: HashMap::new(),
-            lowest: HashMap::new(),
-            stack: Vec::new(),
-            on_stack: HashSet::new(),
-            found: Vec::new(),
-        };
-        let mut roots: Vec<usize> = scope.iter().copied().collect();
-        roots.sort_unstable();
-        for root in roots {
-            if !cycles.visited.contains_key(&root) {
-                cycles.visit(root);
+type Frame<'a> = (usize, btree_set::Iter<'a, usize>);
+
+fn first_cycle(waits_for: &[BTreeSet<usize>], scope: &HashSet<usize>, roots: &[usize]) -> Option<Vec<usize>> {
+    let mut search = Tarjan {
+        waits_for,
+        scope,
+        visited: HashMap::new(),
+        lowest: HashMap::new(),
+        stack: Vec::new(),
+        on_stack: HashSet::new(),
+    };
+    roots.iter().find_map(|root| {
+        (!search.visited.contains_key(root))
+            .then(|| search.search(*root))
+            .flatten()
+    })
+}
+
+impl<'a> Tarjan<'a> {
+    fn search(&mut self, root: usize) -> Option<Vec<usize>> {
+        let mut frames: Vec<Frame<'a>> = Vec::new();
+        self.open(root, &mut frames);
+        while let Some((node, earlier)) = frames.last_mut() {
+            let node = *node;
+            let Some(next) = earlier.next().copied() else {
+                frames.pop();
+                if let Some(component) = self.close(node) {
+                    return Some(component);
+                }
+                if let Some((parent, _)) = frames.last() {
+                    let value = self.lowest[&node];
+                    self.lower(*parent, value);
+                }
+                continue;
+            };
+            if !self.scope.contains(&next) {
+                continue;
+            }
+            if !self.visited.contains_key(&next) {
+                self.open(next, &mut frames);
+            } else if self.on_stack.contains(&next) {
+                let value = self.visited[&next];
+                self.lower(node, value);
             }
         }
-        cycles.found
+        None
     }
 
-    fn visit(&mut self, node: usize) {
-        self.visited.insert(node, self.counter);
-        self.lowest.insert(node, self.counter);
-        self.counter += 1;
+    fn open(&mut self, node: usize, frames: &mut Vec<Frame<'a>>) {
+        let order = self.visited.len();
+        self.visited.insert(node, order);
+        self.lowest.insert(node, order);
         self.stack.push(node);
         self.on_stack.insert(node);
-
-        let (waits_for, scope) = (self.waits_for, self.scope);
-        for &earlier in waits_for[node].iter().filter(|earlier| scope.contains(*earlier)) {
-            if !self.visited.contains_key(&earlier) {
-                self.visit(earlier);
-                self.lower(node, self.lowest[&earlier]);
-            } else if self.on_stack.contains(&earlier) {
-                self.lower(node, self.visited[&earlier]);
-            }
-        }
-
-        if self.lowest[&node] == self.visited[&node] {
-            self.close_component(node);
-        }
+        let waits_for = self.waits_for;
+        frames.push((node, waits_for[node].iter()));
     }
 
     fn lower(&mut self, node: usize, value: usize) {
@@ -413,50 +492,47 @@ impl<'a> Cycles<'a> {
         }
     }
 
-    /// Pop the component `root` heads; keep its members when there is more than
-    /// one.
-    fn close_component(&mut self, root: usize) {
+    /// When `node` heads a component, pop it; it is a cycle when it has more
+    /// than one member.
+    fn close(&mut self, node: usize) -> Option<Vec<usize>> {
+        if self.lowest[&node] != self.visited[&node] {
+            return None;
+        }
         let mut component = Vec::new();
         while let Some(member) = self.stack.pop() {
             self.on_stack.remove(&member);
             component.push(member);
-            if member == root {
+            if member == node {
                 break;
             }
         }
-        if component.len() > 1 {
-            self.found.extend(component);
-        }
+        (component.len() > 1).then_some(component)
     }
 }
 
 /// The slots of `objects` in the order their statements replay, and a warning
 /// for objects that wait for each other: those cannot be ordered by what they
-/// need, and are written last, in name order, together with whatever waits for
-/// them. The warning names only the objects that wait for each other.
+/// need, so each cycle is written, in name order, where it first has nothing
+/// else to wait for, and what waits for it follows. The warning names only the
+/// objects that wait for each other.
 pub(crate) fn emission_order(objects: &Objects, dependencies: &Dependencies) -> (Vec<Slot>, Vec<String>) {
     let nodes = nodes(objects);
     let waits_for = earlier_nodes(objects, dependencies, &nodes);
-    let (mut ordered, stuck) = topological_order(&nodes, &waits_for);
+    let (ordered, cyclic) = topological_order(&nodes, &waits_for);
 
-    let mut warnings = Vec::new();
-    if !stuck.is_empty() {
-        warnings.push(cycle_warning(&nodes, &waits_for, &stuck));
-        ordered.extend(stuck);
-    }
+    let warnings = if cyclic.is_empty() {
+        Vec::new()
+    } else {
+        vec![cycle_warning(&nodes, &cyclic)]
+    };
     (ordered.into_iter().map(|index| nodes[index].slot).collect(), warnings)
 }
 
-fn cycle_warning(nodes: &[Node], waits_for: &[BTreeSet<usize>], stuck: &[usize]) -> String {
-    let scope: HashSet<usize> = stuck.iter().copied().collect();
-    let members: HashSet<usize> = Cycles::members(waits_for, &scope).into_iter().collect();
-    let labels: Vec<String> = stuck
-        .iter()
-        .filter(|index| members.contains(index))
-        .map(|index| nodes[*index].label())
-        .collect();
+fn cycle_warning(nodes: &[Node], cyclic: &[usize]) -> String {
+    let labels: Vec<String> = cyclic.iter().map(|index| nodes[*index].label()).collect();
     format!(
-        "could not order {} because they depend on each other; they are written last, in name order",
+        "could not order {} because they depend on each other; each cycle is written in name order, \
+         before what waits for it",
         labels.join(", ")
     )
 }
@@ -589,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn should_warn_and_write_objects_that_wait_for_each_other_last_by_name() {
+    fn should_warn_and_write_objects_that_wait_for_each_other_by_name() {
         let objects = Objects {
             functions: vec![function("app", "b_fn", ""), function("app", "a_fn", "")],
             tables: vec![table("app", "orders")],
@@ -607,7 +683,7 @@ mod tests {
             warnings,
             [
                 "could not order app.a_fn(), app.b_fn() because they depend on each other; \
-              they are written last, in name order"
+                 each cycle is written in name order, before what waits for it"
             ]
         );
     }
@@ -666,7 +742,7 @@ mod tests {
             warnings,
             [
                 "could not order app.a_fn(), app.b_fn() because they depend on each other; \
-                 they are written last, in name order"
+                 each cycle is written in name order, before what waits for it"
             ]
         );
     }
@@ -691,5 +767,102 @@ mod tests {
 
         assert_eq!(order, [Slot::Extension(1), Slot::Extension(2), Slot::Extension(0)]);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn should_write_what_waits_for_a_cycle_in_dependency_order_not_name_order() {
+        let objects = Objects {
+            functions: vec![function("app", "b_fn", ""), function("app", "a_fn", "")],
+            views: vec![view("app", "a_v"), view("app", "z_v")],
+            ..Objects::default()
+        };
+        let needs = dependencies(&[
+            (function_ref("app", "a_fn", ""), function_ref("app", "b_fn", "")),
+            (function_ref("app", "b_fn", ""), function_ref("app", "a_fn", "")),
+            (relation("app", "z_v"), function_ref("app", "a_fn", "")),
+            (relation("app", "a_v"), relation("app", "z_v")),
+        ]);
+
+        let (order, warnings) = emission_order(&objects, &needs);
+
+        assert_eq!(
+            order,
+            [Slot::Function(1), Slot::Function(0), Slot::View(1), Slot::View(0)]
+        );
+        assert_eq!(
+            warnings,
+            [
+                "could not order app.a_fn(), app.b_fn() because they depend on each other; \
+                 each cycle is written in name order, before what waits for it"
+            ]
+        );
+    }
+
+    #[test]
+    fn should_write_a_cycle_before_the_cycle_that_waits_for_it() {
+        let objects = Objects {
+            functions: vec![
+                function("app", "a_fn", ""),
+                function("app", "b_fn", ""),
+                function("app", "c_fn", ""),
+                function("app", "d_fn", ""),
+            ],
+            ..Objects::default()
+        };
+        let needs = dependencies(&[
+            (function_ref("app", "a_fn", ""), function_ref("app", "b_fn", "")),
+            (function_ref("app", "b_fn", ""), function_ref("app", "a_fn", "")),
+            (function_ref("app", "a_fn", ""), function_ref("app", "c_fn", "")),
+            (function_ref("app", "c_fn", ""), function_ref("app", "d_fn", "")),
+            (function_ref("app", "d_fn", ""), function_ref("app", "c_fn", "")),
+        ]);
+
+        let (order, _) = emission_order(&objects, &needs);
+
+        assert_eq!(
+            order,
+            [
+                Slot::Function(2),
+                Slot::Function(3),
+                Slot::Function(0),
+                Slot::Function(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn should_order_a_long_chain_behind_a_cycle_without_overflowing_the_stack() {
+        const CHAIN: usize = 10_000;
+        let mut functions = vec![function("app", "a_cycle", ""), function("app", "b_cycle", "")];
+        let mut edges = vec![
+            (function_ref("app", "a_cycle", ""), function_ref("app", "b_cycle", "")),
+            (function_ref("app", "b_cycle", ""), function_ref("app", "a_cycle", "")),
+        ];
+        let mut previous = function_ref("app", "a_cycle", "");
+        for link in 0..CHAIN {
+            let name = format!("link_{link:05}");
+            functions.push(function("app", &name, ""));
+            let current = function_ref("app", &name, "");
+            edges.push((current.clone(), previous));
+            previous = current;
+        }
+        let objects = Objects {
+            functions,
+            ..Objects::default()
+        };
+
+        let (order, warnings) = emission_order(&objects, &dependencies(&edges));
+
+        assert_eq!(order.len(), CHAIN + 2);
+        assert_eq!(order[..2], [Slot::Function(0), Slot::Function(1)]);
+        assert_eq!(order[2], Slot::Function(2));
+        assert_eq!(order[CHAIN + 1], Slot::Function(CHAIN + 1));
+        assert_eq!(
+            warnings,
+            [
+                "could not order app.a_cycle(), app.b_cycle() because they depend on each other; \
+                 each cycle is written in name order, before what waits for it"
+            ]
+        );
     }
 }

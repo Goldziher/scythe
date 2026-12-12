@@ -127,15 +127,16 @@ The URL resolves from `--database-url`, `$DATABASE_URL`, then
 `$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
 `--exclude` are left out, and so are views that read them (with a warning).
 Objects are written in dependency order (extensions after the ones they
-require; objects that wait for each other are written last with a warning).
+require; objects that wait for each other are written together, in name order,
+with a warning, and what waits for them follows).
 Foreign tables are written as ordinary tables. Also written: range types, domain
 collations and `NOT VALID` constraints, `OWNED BY`, identity options,
 partitions (`PARTITION BY` / `PARTITION OF`). A skipped foreign key,
-extension, base type or view is a warning; a table, type or function that uses
+extension, base type, view, invalid index or exclusion constraint is a warning; a table, type or function that uses
 a type from an unselected schema, or a partition whose parent is not
 selected, is an error. No TLS (as `scythe inspect`).
 Not written: triggers, rules, policies, grants, ownership, exclusion
-constraints, storage parameters, base types.
+constraints, invalid indexes, storage parameters, base types.
 
 | Flag | Default | Description |
 |------|---------|-------------|

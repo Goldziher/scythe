@@ -2085,21 +2085,25 @@ fn declares_table_columns(sql: &str) -> bool {
 }
 
 /// Whether `sql` adds, drops, validates or renames a constraint of a domain
-/// (`ALTER DOMAIN name ADD CONSTRAINT ...`). A `NOT NULL` constraint is not one:
-/// it changes the domain's nullability. Only the words right after `ADD
-/// CONSTRAINT <name>` decide that, so `CHECK (VALUE IS NOT NULL)` is a check.
+/// (`ALTER DOMAIN name ADD CONSTRAINT ...`, or `ADD CHECK (...)` without a
+/// name). A `NOT NULL` constraint is not one: it changes the domain's
+/// nullability. Only the words right after `ADD CONSTRAINT <name>` decide that,
+/// so `CHECK (VALUE IS NOT NULL)` is a check.
 fn alters_domain_constraint(sql: &str) -> bool {
     const COMMANDS: [&str; 4] = ["ADD", "DROP", "VALIDATE", "RENAME"];
     if !starts_with_words(sql, &["ALTER", "DOMAIN"]) {
         return false;
     }
     let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
+    let is_word = |index: usize, word: &str| tokens[index].is_keyword(sql, word);
     let command = (2..tokens.len().saturating_sub(1)).find(|&index| {
-        tokens[index + 1].is_keyword(sql, "CONSTRAINT")
-            && COMMANDS.iter().any(|word| tokens[index].is_keyword(sql, word))
+        let named = is_word(index + 1, "CONSTRAINT") && COMMANDS.iter().any(|word| is_word(index, word));
+        named || (is_word(index, "ADD") && is_word(index + 1, "CHECK"))
     });
     command.is_some_and(|index| {
-        let adds_not_null = tokens[index].is_keyword(sql, "ADD") && is_not_null_constraint(sql, &tokens[index + 2..]);
+        let adds_not_null = is_word(index, "ADD")
+            && is_word(index + 1, "CONSTRAINT")
+            && is_not_null_constraint(sql, &tokens[index + 2..]);
         !adds_not_null
     })
 }
@@ -4568,6 +4572,8 @@ ALTER TABLE ONLY public.orders
             "ALTER DOMAIN public.positive VALIDATE CONSTRAINT positive_check;",
             "ALTER DOMAIN positive DROP CONSTRAINT IF EXISTS positive_check;",
             "ALTER DOMAIN positive RENAME CONSTRAINT positive_check TO positive_ok;",
+            "ALTER DOMAIN positive ADD CHECK (VALUE > 0);",
+            "ALTER DOMAIN public.positive add check (VALUE > 0) NOT VALID;",
         ];
         for statement in statements {
             let ddl = format!("CREATE DOMAIN positive AS integer; {statement} CREATE TABLE t (n positive);");
@@ -4583,6 +4589,7 @@ ALTER TABLE ONLY public.orders
         for statement in [
             "ALTER DOMAIN positive ADD CONSTRAINT p_nn NOT NULL;",
             "ALTER DOMAIN positive ADD CONSTRAINT \"p nn\" NOT NULL;",
+            "ALTER DOMAIN positive ADD NOT NULL;",
         ] {
             let ddl = format!("CREATE DOMAIN positive AS integer; {statement}");
 

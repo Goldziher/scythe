@@ -348,20 +348,20 @@ scythe snapshot --database-url "$DATABASE_URL" --schema public -o schema/externa
 | `--check` | false | Compare the DDL with the `--output` file instead of writing it. Exits 2 when they differ, naming the first differing line; exits 1 when the file does not exist. Requires `--output` |
 | `-c, --config <PATH>` | `scythe.toml` when it exists | Path to config file, read for `[check] ignore_objects`. An explicit path must exist |
 
-The file is written in dependency order (one topological order over everything it holds, ties broken by kind and then by name), after `SET check_function_bodies = false;`, so a `CHECK` or `DEFAULT` that calls a function, a type built on another type, a domain over a composite, a function that returns a view's rows and a `LANGUAGE sql` function that reads a view all replay. A dependency on an object an extension owns counts as available while the extension itself is written. Extensions are written after the extensions they require.
+The file is written in dependency order (one topological order over everything it holds, ties broken by kind and then by name), after `SET check_function_bodies = false;`, so a `CHECK` or `DEFAULT` that calls a function, a type built on another type, a domain over a composite and a function that returns a view's rows all replay in that order. A `LANGUAGE sql` function whose body reads a view replays because function bodies are not checked when the function is created, not because the view is written first. A dependency on an object an extension owns counts as available while the extension itself is written. Extensions are written after the extensions they require.
 
-Objects that wait for each other cannot be ordered. `pg_dump` breaks some of those cycles with shell types; a snapshot does not, so a `DEFAULT` or a domain `CHECK` that calls a function whose signature uses the type, and a range type and its canonical function, are written last, in name order, with a warning that names the objects that wait for each other.
+Objects that wait for each other cannot be ordered. `pg_dump` breaks some of those cycles with shell types; a snapshot does not, so a `DEFAULT` or a domain `CHECK` that calls a function whose signature uses the type, and a range type and its canonical function, are written together, in name order, as soon as nothing else holds them back, with a warning that names the objects that wait for each other. What waits for such a cycle follows it in dependency order.
 
 What is written:
 
 - schemas, and `CREATE EXTENSION` for extensions whose schema is selected;
 - enum, domain (with `COLLATE`, defaults, `NOT NULL`, and `NOT VALID` constraints as `ALTER DOMAIN ... ADD CONSTRAINT ... NOT VALID`), composite and range types (the implicit multirange type comes with the range);
 - sequences, with `ALTER SEQUENCE ... OWNED BY` for the ones a column owns; the sequence of an identity column is not written, its non-default options are written on the column (`GENERATED ... AS IDENTITY (START WITH ...)`);
-- tables (foreign tables as ordinary tables, so scythe can type their columns), with defaults, stored and virtual generated columns, identity columns, column collations that differ from the type's, primary key, unique and check constraints, and foreign keys; partitioned tables as `PARTITION BY` and partitions as `PARTITION OF ... FOR VALUES` (a constraint a partition inherits is not repeated, and neither is an index a partition inherits: the index on the partitioned table is written once);
+- tables (foreign tables as ordinary tables, so scythe can type their columns), with defaults, stored and virtual generated columns, identity columns, column collations that differ from the type's, primary key, unique and check constraints, and foreign keys; partitioned tables as `PARTITION BY` and partitions as `PARTITION OF ... FOR VALUES` (a constraint a partition inherits, `CHECK` included, is not repeated, and neither is an index a partition inherits: the index on the partitioned table is written once);
 - functions and procedures with their bodies, views, materialized views and indexes (including the indexes of a materialized view);
 - with `--comments`, `COMMENT ON` for tables, views and columns.
 
-What is not written: triggers, rules, policies, grants, ownership, exclusion constraints, storage parameters, event triggers, casts, operators and other objects that do not change what scythe infers from a schema; base types (`CREATE TYPE ... (INPUT = ...)`), which a snapshot cannot write; objects an extension owns (`CREATE EXTENSION` is written instead).
+What is not written: triggers, rules, policies, grants, ownership, exclusion constraints (each is a warning), indexes that are not valid (each is a warning), storage parameters, event triggers, casts, operators and other objects that do not change what scythe infers from a schema; base types (`CREATE TYPE ... (INPUT = ...)`), which a snapshot cannot write; objects an extension owns (`CREATE EXTENSION` is written instead).
 
 Every name is schema qualified and objects are sorted by name, so the file changes only when the schema does and can be committed and diffed. Run it with `--check` in CI to fail when the database and the committed file drift apart; line endings are ignored in the comparison, and the output shows the first differing line, as expected (database) and actual (file).
 
@@ -370,9 +370,11 @@ The glob syntax and the objects it matches are those of [`[check] ignore_objects
 - a foreign key to a table that is left out;
 - a view that reads a left-out object, and any view that reads that view;
 - an extension whose schema is not selected, or that matches an exclude pattern;
-- a base type.
+- a base type;
+- an index that is not valid (for example one left by a failed `CREATE INDEX CONCURRENTLY`);
+- an exclusion constraint.
 
-A table, type, function or check constraint that uses a type from a schema that is not selected is an error naming both, because the file could not be replayed without it: select that schema or stop excluding it. So is a partition whose parent table is not selected, and so is a column of a type that an extension owns when the extension is left out; that error names the extension's schema, to select with `--schema`.
+A table, type, function or check constraint that uses a type from a schema that is not selected is an error naming both, because the file could not be replayed without it: the hint names what keeps it out: add `--schema` for its schema, stop excluding the schema, or remove the `--exclude` pattern that matches it. So is a partition whose parent table is not selected, and so is a column of a type that an extension owns when the extension is left out; for an extension, the hint names the extension's schema, to select with `--schema`, or the `--exclude` pattern that matches the extension.
 
 The snapshot reads in one `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction with `SET LOCAL search_path = pg_catalog`, so the file is one consistent view of the catalog and does not depend on the role that runs it; the session's own settings are untouched. The connection uses no TLS, as `scythe inspect` does; reach a database that requires it through a tunnel or a local proxy.
 

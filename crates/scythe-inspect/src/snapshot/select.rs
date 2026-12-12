@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::error::InspectError;
 use crate::schema_diff::IgnoreObjects;
 
-use super::model::{ConstraintKind, Dependencies, Dependency, Fetched, ObjectId, Objects, Ref, View};
+use super::model::{ConstraintKind, Dependencies, Dependency, Fetched, ObjectId, Objects, Ref, TableMember, View};
 use super::order::{Slot, emission_order};
 
 /// Which objects a snapshot contains and how it is written.
@@ -71,6 +71,8 @@ pub(crate) fn select(fetched: Fetched, options: &SnapshotOptions) -> Result<Sele
         mut objects,
         dependencies,
         base_types,
+        invalid_indexes,
+        exclusion_constraints,
     } = fetched;
     if let Some(missing) = options
         .schemas
@@ -82,7 +84,7 @@ pub(crate) fn select(fetched: Fetched, options: &SnapshotOptions) -> Result<Sele
         });
     }
     let dependencies = dependency_map(dependencies);
-    let extension_schemas = extension_schemas(&objects);
+    let hints = Hints::new(&objects, options);
 
     let mut warnings = retain_extensions(&mut objects, options);
     warnings.extend(base_types.iter().filter(|id| options.selects(id)).map(|id| {
@@ -109,8 +111,22 @@ pub(crate) fn select(fetched: Fetched, options: &SnapshotOptions) -> Result<Sele
     warnings.extend(view_warnings);
 
     retain_indexes(&mut objects, options, &present);
-    require_partition_parents(&objects, &present)?;
-    require_used_types(&objects, &present, &dependencies, &extension_schemas)?;
+    warnings.extend(skipped_members(
+        &invalid_indexes,
+        &present,
+        options,
+        "invalid index",
+        "it is not valid, so a snapshot does not write it",
+    ));
+    warnings.extend(skipped_members(
+        &exclusion_constraints,
+        &present,
+        options,
+        "exclusion constraint",
+        "a snapshot cannot write an exclusion constraint",
+    ));
+    require_partition_parents(&objects, &present, &hints)?;
+    require_used_types(&objects, &present, &dependencies, &hints)?;
 
     let (order, cycle_warnings) = emission_order(&objects, &dependencies);
     warnings.extend(cycle_warnings);
@@ -318,6 +334,36 @@ fn retain_indexes(objects: &mut Objects, options: &SnapshotOptions, present: &Ha
         .sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
 }
 
+/// A warning for each member of a table of the snapshot that is not written,
+/// by table and name.
+fn skipped_members(
+    members: &[TableMember],
+    present: &HashSet<Ref>,
+    options: &SnapshotOptions,
+    kind: &str,
+    reason: &str,
+) -> Vec<String> {
+    let mut kept: Vec<&TableMember> = members
+        .iter()
+        .filter(|member| present.contains(&Ref::Relation(member.table.clone())))
+        .filter(|member| {
+            !options
+                .ignore
+                .matches(&ObjectId::new(&member.table.schema, &member.name).qualified())
+        })
+        .collect();
+    kept.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
+    kept.iter()
+        .map(|member| {
+            format!(
+                "skipped {kind} {} on {}: {reason}",
+                member.name,
+                member.table.qualified()
+            )
+        })
+        .collect()
+}
+
 /// The objects that cannot be left out of a snapshot that is to replay: tables,
 /// types, functions and check constraints.
 fn required_objects(objects: &Objects) -> Vec<Ref> {
@@ -335,35 +381,69 @@ fn required_objects(objects: &Objects) -> Vec<Ref> {
     tables.chain(objects.type_refs()).chain(functions).collect()
 }
 
-/// The schema of each extension, by name, before any is left out.
-fn extension_schemas(objects: &Objects) -> HashMap<String, String> {
-    objects
-        .extensions
-        .iter()
-        .map(|extension| (extension.name.clone(), extension.schema.name.clone()))
-        .collect()
+/// What the options and the extensions say about why an object is not part of
+/// the snapshot.
+struct Hints<'a> {
+    options: &'a SnapshotOptions,
+    /// The schema of each extension, by name, before any is left out.
+    extension_schemas: HashMap<String, String>,
 }
 
-/// How to bring `missing` into the snapshot: for a type, its schema or its
-/// name pattern; for an extension, its schema (the one it is installed in) or
-/// its name pattern.
-fn missing_hint(missing: &Ref, extension_schemas: &HashMap<String, String>) -> String {
-    match missing {
-        Ref::Extension(name) => match extension_schemas.get(name) {
-            Some(schema) => {
-                format!("add --schema {schema} to select the extension's schema, or stop excluding the extension")
-            }
-            None => "stop excluding the extension".to_string(),
-        },
-        _ => "select its schema or stop excluding it".to_string(),
+impl<'a> Hints<'a> {
+    fn new(objects: &Objects, options: &'a SnapshotOptions) -> Self {
+        let extension_schemas = objects
+            .extensions
+            .iter()
+            .map(|extension| (extension.name.clone(), extension.schema.name.clone()))
+            .collect();
+        Self {
+            options,
+            extension_schemas,
+        }
     }
-}
 
-fn missing_dependency(object: &Ref, missing: &Ref, extension_schemas: &HashMap<String, String>) -> InspectError {
-    InspectError::SnapshotMissingDependency {
-        object: object.label(),
-        depends_on: missing.label(),
-        hint: missing_hint(missing, extension_schemas),
+    /// How to bring `missing` into the snapshot, by what keeps it out: its
+    /// schema is not selected (`--schema`), its schema is excluded, or its name
+    /// or the extension's matches an `--exclude` pattern.
+    fn hint(&self, missing: &Ref) -> String {
+        let Some((schema, name, subject)) = self.whereabouts(missing) else {
+            return "a snapshot does not write it; see the warnings".to_string();
+        };
+        let options = self.options;
+        let mut steps = Vec::new();
+        if !options.schemas.is_empty() && !options.schemas.contains(&schema) {
+            steps.push(format!("add --schema {schema}"));
+        }
+        if options.exclude_schemas.contains(&schema) {
+            steps.push(format!("stop excluding schema {schema}"));
+        }
+        if options.ignore.matches(&name) {
+            steps.push(format!("remove the --exclude pattern that matches {subject}"));
+        }
+        if steps.is_empty() {
+            return "a snapshot does not write it; see the warnings".to_string();
+        }
+        steps.join(" and ")
+    }
+
+    /// The schema, the name the exclude patterns are matched against, and how
+    /// to call the object in a hint.
+    fn whereabouts(&self, missing: &Ref) -> Option<(String, String, &'static str)> {
+        match missing {
+            Ref::Extension(name) => Some((self.extension_schemas.get(name)?.clone(), name.clone(), "the extension")),
+            Ref::Type(id) | Ref::Relation(id) | Ref::Function(id, _) | Ref::Constraint(id, _) => {
+                Some((id.schema.clone(), id.qualified(), "it"))
+            }
+            Ref::Schema(_) => None,
+        }
+    }
+
+    fn missing_dependency(&self, object: &Ref, missing: &Ref) -> InspectError {
+        InspectError::SnapshotMissingDependency {
+            object: object.label(),
+            depends_on: missing.label(),
+            hint: self.hint(missing),
+        }
     }
 }
 
@@ -373,7 +453,7 @@ fn require_used_types(
     objects: &Objects,
     present: &HashSet<Ref>,
     dependencies: &Dependencies,
-    extension_schemas: &HashMap<String, String>,
+    hints: &Hints,
 ) -> Result<(), InspectError> {
     for object in required_objects(objects) {
         let missing = dependencies.get(&object).and_then(|targets| {
@@ -382,7 +462,7 @@ fn require_used_types(
                 .find(|(target, uses_type)| *uses_type && !present.contains(target))
         });
         if let Some((target, _)) = missing {
-            return Err(missing_dependency(&object, target, extension_schemas));
+            return Err(hints.missing_dependency(&object, target));
         }
     }
     Ok(())
@@ -390,18 +470,14 @@ fn require_used_types(
 
 /// Refuse a snapshot that has a partition and not the table it is a partition
 /// of: `PARTITION OF` needs the parent to exist.
-fn require_partition_parents(objects: &Objects, present: &HashSet<Ref>) -> Result<(), InspectError> {
+fn require_partition_parents(objects: &Objects, present: &HashSet<Ref>, hints: &Hints) -> Result<(), InspectError> {
     for table in &objects.tables {
         let Some(partition) = &table.partition_of else {
             continue;
         };
         let parent = Ref::Relation(partition.parent.clone());
         if !present.contains(&parent) {
-            return Err(missing_dependency(
-                &Ref::Relation(table.name.id.clone()),
-                &parent,
-                &HashMap::new(),
-            ));
+            return Err(hints.missing_dependency(&Ref::Relation(table.name.id.clone()), &parent));
         }
     }
     Ok(())
@@ -421,6 +497,8 @@ mod tests {
             objects,
             dependencies,
             base_types: Vec::new(),
+            invalid_indexes: Vec::new(),
+            exclusion_constraints: Vec::new(),
         }
     }
 
@@ -855,7 +933,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "cannot snapshot app.orders: it uses shared.status, which is not part of the snapshot \
-             (select its schema or stop excluding it)"
+             (add --schema shared)"
         );
     }
 
@@ -906,7 +984,7 @@ mod tests {
                 error.to_string(),
                 format!(
                     "cannot snapshot {label}: it uses elsewhere.kind, which is not part of the snapshot \
-                     (select its schema or stop excluding it)"
+                     (a snapshot does not write it; see the warnings)"
                 )
             );
         }
@@ -930,7 +1008,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "cannot snapshot app.members: it uses extension citext, which is not part of the snapshot \
-             (add --schema ext to select the extension's schema, or stop excluding the extension)"
+             (add --schema ext)"
         );
     }
 
@@ -956,7 +1034,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "cannot snapshot parts.events_2024: it uses app.events, which is not part of the snapshot \
-             (select its schema or stop excluding it)"
+             (add --schema app)"
         );
         assert_eq!(table_names(&kept.objects), ["app.events", "parts.events_2024"]);
     }
@@ -989,5 +1067,101 @@ mod tests {
         let selected = select_objects(objects, &SnapshotOptions::default());
 
         assert_eq!(selected.order, [Slot::Table(0), Slot::Table(1), Slot::Constraint(0, 0)]);
+    }
+
+    #[test]
+    fn should_name_what_keeps_a_missing_object_out_of_the_snapshot() {
+        let objects = || Objects {
+            schemas: vec![schema("app"), schema("ext"), schema("shared")],
+            tables: vec![table("app", "members")],
+            enums: vec![enum_type("shared", "status")],
+            extensions: vec![extension("citext", "ext")],
+            ..Objects::default()
+        };
+        let cases = [
+            (
+                options(&["app"], &[], &[]),
+                type_ref("shared", "status"),
+                "add --schema shared",
+            ),
+            (
+                options(&[], &["shared"], &[]),
+                type_ref("shared", "status"),
+                "stop excluding schema shared",
+            ),
+            (
+                options(&[], &[], &["shared.status"]),
+                type_ref("shared", "status"),
+                "remove the --exclude pattern that matches it",
+            ),
+            (
+                options(&[], &[], &["citext"]),
+                Ref::Extension("citext".to_string()),
+                "remove the --exclude pattern that matches the extension",
+            ),
+            (
+                options(&["app"], &[], &[]),
+                Ref::Extension("citext".to_string()),
+                "add --schema ext",
+            ),
+            (
+                options(&[], &["ext"], &[]),
+                Ref::Extension("citext".to_string()),
+                "stop excluding schema ext",
+            ),
+            (
+                options(&["app"], &["shared"], &["shared.status"]),
+                type_ref("shared", "status"),
+                "add --schema shared and stop excluding schema shared and remove the --exclude pattern that matches it",
+            ),
+        ];
+        for (options, target, hint) in cases {
+            let needs = vec![type_dependency(relation("app", "members"), target.clone())];
+
+            let error = select(fetched(objects(), needs), &options).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot snapshot app.members: it uses {}, which is not part of the snapshot ({hint})",
+                    target.label()
+                ),
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_warn_for_each_invalid_index_and_exclusion_constraint_that_is_skipped() {
+        let member = |table: &str, name: &str| TableMember {
+            table: id("app", table),
+            name: name.to_string(),
+        };
+        let mut input = fetched(
+            Objects {
+                tables: vec![table("app", "orders")],
+                ..Objects::default()
+            },
+            Vec::new(),
+        );
+        input.invalid_indexes = vec![
+            member("orders", "orders_b_idx"),
+            member("orders", "orders_a_idx"),
+            member("orders", "tmp_orders_idx"),
+            member("elsewhere", "elsewhere_idx"),
+        ];
+        input.exclusion_constraints = vec![member("orders", "orders_no_overlap"), member("elsewhere", "e_excl")];
+
+        let selected = select(input, &options(&[], &[], &["tmp_*"])).unwrap();
+
+        assert_eq!(
+            selected.warnings,
+            [
+                "skipped invalid index orders_a_idx on app.orders: it is not valid, so a snapshot does not write it",
+                "skipped invalid index orders_b_idx on app.orders: it is not valid, so a snapshot does not write it",
+                "skipped exclusion constraint orders_no_overlap on app.orders: \
+                 a snapshot cannot write an exclusion constraint",
+            ]
+        );
     }
 }

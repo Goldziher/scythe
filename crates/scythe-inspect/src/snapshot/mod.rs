@@ -36,10 +36,13 @@
 //! while the extension itself is written. Objects that wait for each other
 //! (a `DEFAULT` or a domain `CHECK` that calls a function whose signature uses
 //! the type, a range type and its canonical function) are not broken apart as
-//! `pg_dump` does with shell types: they are written last, with a warning.
+//! `pg_dump` does with shell types: each cycle is written together, in name order,
+//! as soon as nothing else holds it back, with a warning, and what waits for it
+//! follows in dependency order.
 //!
 //! What is not written: triggers, rules, policies, grants, ownership,
-//! exclusion constraints, storage parameters, inheritance (a table that
+//! exclusion constraints and indexes that are not valid (each is reported as a
+//! warning), storage parameters, inheritance (a table that
 //! inherits is written with all its columns), aggregates, operators, casts,
 //! user-defined base types (each is reported as a warning) and objects an
 //! extension owns; the extension is written, so `CREATE EXTENSION` recreates

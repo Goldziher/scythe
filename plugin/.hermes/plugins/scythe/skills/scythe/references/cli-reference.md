@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:ddf30b15fb1429a584904f8ada92c1a2a8de8375771d1e311e160c53101001d7
-Source-Hash: blake3:902758369eed33be5b8b640cfd0f9fa6eb7a2d2e541d210b0399e12f41c6cb30
+Content-Hash: blake3:10f3ef963fb7cfea5324d9011e86475d2e32044a6437a3fdd9126093f165aa80
+Source-Hash: blake3:795650f92d4dab3c2247a36171f6c8cefb711c72d628015ee3677fc226d1d5a8
 Schema-Version: v1
 -->
 
@@ -134,15 +134,16 @@ The URL resolves from `--database-url`, `$DATABASE_URL`, then
 `$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
 `--exclude` are left out, and so are views that read them (with a warning).
 Objects are written in dependency order (extensions after the ones they
-require; objects that wait for each other are written last with a warning).
+require; objects that wait for each other are written together, in name order,
+with a warning, and what waits for them follows).
 Foreign tables are written as ordinary tables. Also written: range types, domain
 collations and `NOT VALID` constraints, `OWNED BY`, identity options,
 partitions (`PARTITION BY` / `PARTITION OF`). A skipped foreign key,
-extension, base type or view is a warning; a table, type or function that uses
+extension, base type, view, invalid index or exclusion constraint is a warning; a table, type or function that uses
 a type from an unselected schema, or a partition whose parent is not
 selected, is an error. No TLS (as `scythe inspect`).
 Not written: triggers, rules, policies, grants, ownership, exclusion
-constraints, storage parameters, base types.
+constraints, invalid indexes, storage parameters, base types.
 
 | Flag | Default | Description |
 |------|---------|-------------|

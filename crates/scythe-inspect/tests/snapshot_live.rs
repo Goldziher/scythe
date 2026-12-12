@@ -63,19 +63,38 @@ async fn client_with_schema(schema: &str, ddl: &str) -> Client {
     client
 }
 
-/// The key of the advisory lock that serializes the tests that create an
-/// extension: extensions belong to the database, not to a schema, so two tests
-/// that install the same one would otherwise collide.
-const EXTENSION_LOCK: i64 = 0x5C17_4E01;
+/// The key of the advisory lock that serializes the whole suite: the tests
+/// share schema names, and extensions belong to the database, not to a schema,
+/// so two tests that run together would collide.
+const SUITE_LOCK: i64 = 0x5C17_4E01;
 
-/// Take the extension lock for as long as the returned connection lives.
-async fn extension_lock() -> Client {
+/// Take the suite lock for as long as the returned connection lives. Every test
+/// takes it first.
+async fn suite_lock() -> Client {
     let client = connect().await;
     client
-        .batch_execute(&format!("SELECT pg_advisory_lock({EXTENSION_LOCK})"))
+        .batch_execute(&format!("SELECT pg_advisory_lock({SUITE_LOCK})"))
         .await
-        .expect("test setup: extension lock");
+        .expect("test setup: suite lock");
     client
+}
+
+/// Drop `extensions` (with whatever uses them) and then `schemas`, so that a
+/// test leaves nothing in the database for the next one.
+async fn drop_extensions_and_schemas(extensions: &[&str], schemas: &[&str]) {
+    let client = connect().await;
+    for extension in extensions {
+        client
+            .batch_execute(&format!("DROP EXTENSION IF EXISTS {extension} CASCADE"))
+            .await
+            .expect("test cleanup: drop extension");
+    }
+    for schema in schemas {
+        client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("test cleanup: drop schema");
+    }
 }
 
 fn options_for(schema: &str) -> SnapshotOptions {
@@ -98,6 +117,20 @@ async fn server_version(client: &Client) -> i32 {
         .await
         .expect("server version")
         .get(0)
+}
+
+async fn server_is_at_least(minimum: i32) -> bool {
+    server_version(&connect().await).await >= minimum
+}
+
+/// Whether the server is too old for a fixture; says so when it is, so that a
+/// skipped test shows in the output.
+async fn skip_below(minimum: i32, what: &str) -> bool {
+    let skip = !server_is_at_least(minimum).await;
+    if skip {
+        eprintln!("skipping: {what} needs PostgreSQL {minimum} or later");
+    }
+    skip
 }
 
 /// Assert that `first` is written before `second`, both exactly once.
@@ -144,6 +177,12 @@ fn base_table_columns(catalog: &Catalog) -> BTreeMap<String, BTreeMap<String, Co
 
 const SCHEMA: &str = "snapshot_rt";
 
+/// The first server version with multirange types.
+const MULTIRANGE_VERSION: i32 = 140_000;
+
+/// The first server version with virtual generated columns.
+const VIRTUAL_COLUMN_VERSION: i32 = 180_000;
+
 const FIXTURE: &str = "
 CREATE TYPE order_status AS ENUM ('new', 'paid', 'it''s done');
 CREATE DOMAIN positive_int AS integer CHECK (VALUE > 0);
@@ -188,6 +227,7 @@ CREATE VIEW job_summary AS SELECT id FROM queue_jobs;
 
 #[tokio::test]
 async fn writes_ddl_that_scythe_replays_into_the_live_catalog() {
+    let _lock = suite_lock().await;
     let client = client_with_schema(SCHEMA, FIXTURE).await;
     let snapshot = snapshot_of(&options_for(SCHEMA)).await;
 
@@ -211,6 +251,7 @@ async fn writes_ddl_that_scythe_replays_into_the_live_catalog() {
 
 #[tokio::test]
 async fn writes_the_expected_statements_for_each_object_kind() {
+    let _lock = suite_lock().await;
     client_with_schema(SCHEMA, FIXTURE).await;
 
     let ddl = snapshot_of(&options_for(SCHEMA)).await.ddl;
@@ -244,6 +285,7 @@ async fn writes_the_expected_statements_for_each_object_kind() {
 
 #[tokio::test]
 async fn writes_the_same_bytes_every_time_and_postgres_accepts_them() {
+    let _lock = suite_lock().await;
     let client = client_with_schema(SCHEMA, FIXTURE).await;
     let options = options_for(SCHEMA);
     let first = snapshot_of(&options).await.ddl;
@@ -263,6 +305,7 @@ async fn writes_the_same_bytes_every_time_and_postgres_accepts_them() {
 
 #[tokio::test]
 async fn leaves_out_ignored_objects_and_the_views_that_read_them() {
+    let _lock = suite_lock().await;
     client_with_schema(SCHEMA, FIXTURE).await;
     let options = SnapshotOptions {
         ignore: IgnoreObjects::new(&["queue_*"]).expect("valid glob"),
@@ -288,6 +331,7 @@ async fn leaves_out_ignored_objects_and_the_views_that_read_them() {
 
 #[tokio::test]
 async fn leaves_out_excluded_schemas() {
+    let _lock = suite_lock().await;
     client_with_schema("snapshot_rt_kept", "CREATE TABLE kept (id integer);").await;
     client_with_schema("snapshot_rt_dropped", "CREATE TABLE dropped (id integer);").await;
     let options = SnapshotOptions {
@@ -303,6 +347,7 @@ async fn leaves_out_excluded_schemas() {
 
 #[tokio::test]
 async fn rejects_a_schema_the_database_does_not_have() {
+    let _lock = suite_lock().await;
     let options = SnapshotOptions {
         schemas: vec!["snapshot_rt_missing".to_string()],
         ..SnapshotOptions::default()
@@ -338,6 +383,7 @@ async fn assert_round_trips(client: &Client, options: &SnapshotOptions, drop: &[
 
 #[tokio::test]
 async fn writes_a_matview_index_and_orders_objects_by_what_they_use() {
+    let _lock = suite_lock().await;
     let schema = "snapshot_rt_order";
     let client = client_with_schema(
         schema,
@@ -404,16 +450,16 @@ async fn writes_a_matview_index_and_orders_objects_by_what_they_use() {
     );
     assert_before(
         ddl,
-        "CREATE VIEW snapshot_rt_order.line_view AS",
+        "SET check_function_bodies = false;",
         "CREATE OR REPLACE FUNCTION snapshot_rt_order.line_total(",
     );
-    assert!(ddl.contains("SET check_function_bodies = false;"), "{ddl}");
     replay(ddl);
     assert_round_trips(&client, &options, &[schema], ddl).await;
 }
 
 #[tokio::test]
 async fn names_a_type_in_a_schema_that_is_not_selected() {
+    let _lock = suite_lock().await;
     client_with_schema("snapshot_rt_types", "CREATE TYPE mood AS ENUM ('ok', 'sad');").await;
     let client = client_with_schema(
         "snapshot_rt_users",
@@ -431,6 +477,7 @@ async fn names_a_type_in_a_schema_that_is_not_selected() {
 
 #[tokio::test]
 async fn skips_a_foreign_key_to_an_unselected_schema_and_says_so() {
+    let _lock = suite_lock().await;
     client_with_schema("snapshot_rt_refs", "CREATE TABLE accounts (id integer PRIMARY KEY);").await;
     let client = client_with_schema(
         "snapshot_rt_owners",
@@ -443,8 +490,13 @@ async fn skips_a_foreign_key_to_an_unselected_schema_and_says_so() {
         .expect("snapshot");
 
     assert!(!snapshot.ddl.contains("FOREIGN KEY"), "{}", snapshot.ddl);
+    let foreign_key_warnings: Vec<&String> = snapshot
+        .warnings
+        .iter()
+        .filter(|warning| warning.starts_with("skipped foreign key"))
+        .collect();
     assert_eq!(
-        snapshot.warnings,
+        foreign_key_warnings,
         [
             "skipped foreign key cards_account_id_fkey on snapshot_rt_owners.cards: it references \
           snapshot_rt_refs.accounts, which is not part of the snapshot"
@@ -454,9 +506,10 @@ async fn skips_a_foreign_key_to_an_unselected_schema_and_says_so() {
 
 #[tokio::test]
 async fn treats_extension_members_as_available_and_keeps_the_extension() {
-    let _lock = extension_lock().await;
+    let _lock = suite_lock().await;
     let ext = "snapshot_rt_ext";
     let app = "snapshot_rt_extapp";
+    drop_extensions_and_schemas(&["citext"], &[]).await;
     client_with_schema(ext, "CREATE EXTENSION citext SCHEMA snapshot_rt_ext;").await;
     let client = client_with_schema(
         app,
@@ -494,11 +547,13 @@ async fn treats_extension_members_as_available_and_keeps_the_extension() {
     assert!(ddl.contains("CREATE VIEW snapshot_rt_extapp.member_emails AS"), "{ddl}");
     assert!(ddl.contains("FOREIGN KEY (member_id)"), "{ddl}");
     assert_round_trips(&client, &options, &[app, ext], ddl).await;
+    drop_extensions_and_schemas(&["citext"], &[app, ext]).await;
 }
 
 #[tokio::test]
 async fn warns_about_an_extension_whose_schema_is_not_selected() {
-    let _lock = extension_lock().await;
+    let _lock = suite_lock().await;
+    drop_extensions_and_schemas(&["pgcrypto"], &[]).await;
     client_with_schema(
         "snapshot_rt_extonly",
         "CREATE EXTENSION pgcrypto SCHEMA snapshot_rt_extonly;",
@@ -518,10 +573,12 @@ async fn warns_about_an_extension_whose_schema_is_not_selected() {
         "{:?}",
         snapshot.warnings
     );
+    drop_extensions_and_schemas(&["pgcrypto"], &["snapshot_rt_extonly", "snapshot_rt_plain"]).await;
 }
 
 #[tokio::test]
 async fn writes_partitions_and_a_foreign_key_to_the_partitioned_table_once() {
+    let _lock = suite_lock().await;
     let schema = "snapshot_rt_parts";
     let client = client_with_schema(
         schema,
@@ -530,7 +587,8 @@ async fn writes_partitions_and_a_foreign_key_to_the_partitioned_table_once() {
             id          bigint NOT NULL,
             occurred_at date NOT NULL,
             kind        text,
-            PRIMARY KEY (id, occurred_at)
+            PRIMARY KEY (id, occurred_at),
+            CONSTRAINT events_kind_check CHECK (kind <> 'internal')
         ) PARTITION BY RANGE (occurred_at);
         CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
         CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
@@ -560,6 +618,11 @@ async fn writes_partitions_and_a_foreign_key_to_the_partitioned_table_once() {
         ddl.matches("FOREIGN KEY").count(),
         1,
         "a partition's inherited constraints are not repeated:\n{ddl}"
+    );
+    assert_eq!(
+        ddl.matches("events_kind_check").count(),
+        1,
+        "a partition's inherited CHECK is not repeated:\n{ddl}"
     );
     assert!(
         ddl.contains("CREATE INDEX events_kind_idx ON snapshot_rt_parts.events USING btree (kind);"),
@@ -591,6 +654,7 @@ async fn writes_partitions_and_a_foreign_key_to_the_partitioned_table_once() {
 
 #[tokio::test]
 async fn writes_domain_validity_collations_and_sequence_ownership() {
+    let _lock = suite_lock().await;
     let schema = "snapshot_rt_domains";
     let client = client_with_schema(
         schema,
@@ -637,6 +701,7 @@ async fn writes_domain_validity_collations_and_sequence_ownership() {
 
 #[tokio::test]
 async fn writes_range_types_and_names_their_multirange_type_from_postgresql_14() {
+    let _lock = suite_lock().await;
     let schema = "snapshot_rt_ranges";
     let client = client_with_schema(
         schema,
@@ -650,7 +715,7 @@ async fn writes_range_types_and_names_their_multirange_type_from_postgresql_14()
 
     let ddl = snapshot_of(&options).await.ddl;
 
-    let expected = if server_version(&client).await >= 140_000 {
+    let expected = if server_is_at_least(MULTIRANGE_VERSION).await {
         "CREATE TYPE snapshot_rt_ranges.score_range AS RANGE (SUBTYPE = integer, \
          MULTIRANGE_TYPE_NAME = score_multirange);"
     } else {
@@ -667,6 +732,7 @@ async fn writes_range_types_and_names_their_multirange_type_from_postgresql_14()
 
 #[tokio::test]
 async fn warns_about_a_base_type_it_cannot_write() {
+    let _lock = suite_lock().await;
     let schema = "snapshot_rt_base";
     client_with_schema("snapshot_rt_base_io", "SELECT 1;").await;
     let client = client_with_schema(
@@ -695,6 +761,7 @@ async fn warns_about_a_base_type_it_cannot_write() {
 
 #[tokio::test]
 async fn keeps_quoted_uppercase_and_unicode_names_and_hostile_literals() {
+    let _lock = suite_lock().await;
     let schema = "snapshot_rt_names";
     let client = client_with_schema(
         schema,
@@ -723,34 +790,72 @@ async fn keeps_quoted_uppercase_and_unicode_names_and_hostile_literals() {
 
 #[tokio::test]
 async fn writes_a_virtual_generated_column_where_the_server_has_one() {
-    let schema = "snapshot_rt_virtual";
-    let setup = client_with_schema(
-        schema,
-        "CREATE TABLE base (id integer PRIMARY KEY, n integer NOT NULL);",
-    )
-    .await;
-    if server_version(&setup).await < 180_000 {
+    let _lock = suite_lock().await;
+    if skip_below(VIRTUAL_COLUMN_VERSION, "virtual generated columns").await {
         return;
     }
+    let schema = "snapshot_rt_virtual";
     let client = client_with_schema(
         schema,
-        "CREATE TABLE base (id integer PRIMARY KEY, n integer NOT NULL, doubled integer GENERATED ALWAYS AS (n * 2) VIRTUAL);",
+        "CREATE TABLE base (id integer PRIMARY KEY, n integer NOT NULL, \
+         doubled integer GENERATED ALWAYS AS (n * 2) VIRTUAL);",
     )
     .await;
     let options = options_for(schema);
 
     let ddl = snapshot_of(&options).await.ddl;
 
-    assert!(
-        ddl.contains("GENERATED ALWAYS AS ((n * 2)) VIRTUAL") || ddl.contains("GENERATED ALWAYS AS (n * 2) VIRTUAL"),
-        "{ddl}"
-    );
+    assert!(ddl.contains("GENERATED ALWAYS AS ((n * 2)) VIRTUAL"), "{ddl}");
     replay(&ddl);
     assert_round_trips(&client, &options, &[schema], &ddl).await;
 }
 
 #[tokio::test]
+async fn warns_about_an_invalid_index_and_an_exclusion_constraint_it_skips() {
+    let _lock = suite_lock().await;
+    let schema = "snapshot_rt_skips";
+    let client = client_with_schema(
+        schema,
+        "
+        CREATE TABLE items (id integer PRIMARY KEY, n integer NOT NULL);
+        INSERT INTO items VALUES (1, 7), (2, 7);
+        CREATE TABLE bookings (
+            id     integer PRIMARY KEY,
+            during tsrange NOT NULL,
+            CONSTRAINT bookings_no_overlap EXCLUDE USING gist (during WITH &&)
+        );
+        ",
+    )
+    .await;
+    client
+        .batch_execute("CREATE UNIQUE INDEX CONCURRENTLY items_n_idx ON items (n)")
+        .await
+        .expect_err("a unique index over duplicates fails and is left invalid");
+
+    let snapshot = snapshot_schema(&client, &options_for(schema)).await.expect("snapshot");
+
+    let skips: Vec<&String> = snapshot
+        .warnings
+        .iter()
+        .filter(|warning| warning.starts_with("skipped invalid index") || warning.starts_with("skipped exclusion"))
+        .collect();
+    assert_eq!(
+        skips,
+        [
+            "skipped invalid index items_n_idx on snapshot_rt_skips.items: it is not valid, so a snapshot \
+             does not write it",
+            "skipped exclusion constraint bookings_no_overlap on snapshot_rt_skips.bookings: \
+             a snapshot cannot write an exclusion constraint",
+        ]
+    );
+    assert!(!snapshot.ddl.contains("items_n_idx"), "{}", snapshot.ddl);
+    assert!(!snapshot.ddl.contains("bookings_no_overlap"), "{}", snapshot.ddl);
+    replay(&snapshot.ddl);
+}
+
+#[tokio::test]
 async fn names_a_partition_whose_parent_is_not_selected() {
+    let _lock = suite_lock().await;
     client_with_schema(
         "snapshot_rt_partparent",
         "CREATE TABLE events (id bigint NOT NULL, at date NOT NULL) PARTITION BY RANGE (at);",
@@ -770,13 +875,14 @@ async fn names_a_partition_whose_parent_is_not_selected() {
     assert_eq!(
         error.to_string(),
         "cannot snapshot snapshot_rt_partchild.events_2024: it uses snapshot_rt_partparent.events, \
-         which is not part of the snapshot (select its schema or stop excluding it)"
+         which is not part of the snapshot (add --schema snapshot_rt_partparent)"
     );
 }
 
 #[tokio::test]
 async fn names_the_schema_of_an_extension_a_kept_column_needs() {
-    let _lock = extension_lock().await;
+    let _lock = suite_lock().await;
+    drop_extensions_and_schemas(&["hstore"], &[]).await;
     client_with_schema(
         "snapshot_rt_exttype",
         "CREATE EXTENSION hstore SCHEMA snapshot_rt_exttype;",
@@ -795,15 +901,16 @@ async fn names_the_schema_of_an_extension_a_kept_column_needs() {
     assert_eq!(
         error.to_string(),
         "cannot snapshot snapshot_rt_extuser.members: it uses extension hstore, which is not part of the \
-         snapshot (add --schema snapshot_rt_exttype to select the extension's schema, or stop excluding \
-         the extension)"
+         snapshot (add --schema snapshot_rt_exttype)"
     );
+    drop_extensions_and_schemas(&["hstore"], &["snapshot_rt_exttype", "snapshot_rt_extuser"]).await;
 }
 
 #[tokio::test]
 async fn writes_an_extension_after_the_extension_it_requires() {
-    let _lock = extension_lock().await;
+    let _lock = suite_lock().await;
     let schema = "snapshot_rt_extreq";
+    drop_extensions_and_schemas(&["earthdistance", "cube"], &[]).await;
     let client = client_with_schema(
         schema,
         "CREATE EXTENSION earthdistance SCHEMA snapshot_rt_extreq CASCADE;",
@@ -819,10 +926,12 @@ async fn writes_an_extension_after_the_extension_it_requires() {
         "CREATE EXTENSION IF NOT EXISTS earthdistance WITH SCHEMA snapshot_rt_extreq;",
     );
     assert_round_trips(&client, &options, &[schema], &ddl).await;
+    drop_extensions_and_schemas(&["earthdistance", "cube"], &[schema]).await;
 }
 
 #[tokio::test]
 async fn leaves_the_connection_settings_alone() {
+    let _lock = suite_lock().await;
     let schema = "snapshot_rt_session";
     let client = client_with_schema(schema, "CREATE TABLE t (id integer PRIMARY KEY);").await;
     let before: String = client.query_one("SHOW search_path", &[]).await.expect("show").get(0);

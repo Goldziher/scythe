@@ -405,14 +405,24 @@ impl Objects {
     }
 }
 
+/// An object of a table that a snapshot does not write, by the table and its
+/// own name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableMember {
+    pub table: ObjectId,
+    pub name: String,
+}
+
 /// What a read of the catalog returns: the objects, how they depend on each
-/// other, and the user-defined base types that have no `CREATE` a snapshot can
-/// write.
+/// other, and what has no `CREATE` a snapshot can write: user-defined base
+/// types, invalid indexes and exclusion constraints.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Fetched {
     pub objects: Objects,
     pub dependencies: Vec<Dependency>,
     pub base_types: Vec<ObjectId>,
+    pub invalid_indexes: Vec<TableMember>,
+    pub exclusion_constraints: Vec<TableMember>,
 }
 
 #[cfg(test)]

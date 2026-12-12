@@ -16,12 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sequences (with `OWNED BY` and identity options), tables (defaults, generated and identity columns,
   collations, constraints, partitioning as `PARTITION BY` / `PARTITION OF`), functions, views, materialized
   views and indexes, optionally with comments. Objects are written in dependency order, so a check or
-  default that calls a function, a type built on another type and a function over a view all replay;
+  default that calls a function, a type built on another type and a function that returns a view's rows
+  all replay; a `LANGUAGE sql` function body over a view replays because function bodies are not checked
+  (`SET check_function_bodies = false;` is written first), not because of dependency ordering;
+  objects that wait for each other are written together as soon as nothing else holds them back, with a
+  warning, and what waits for them follows in dependency order;
   extension members count as available while the extension is written, and an extension follows the ones it
   requires. An index on a partitioned table is written once, on the table, and a partition whose parent is
   not selected is an error. `--schema`, `--exclude-schema`, `--exclude` and
-  `[check] ignore_objects` choose the objects. Every foreign key, extension, base type or view that is left
-  out is reported as a warning, and a table, type or function that uses a type from a schema that is not
+  `[check] ignore_objects` choose the objects. Every foreign key, extension, base type, view, invalid index or exclusion constraint that is left
+  out is reported as a warning, a `CHECK` a partition inherits is not repeated, and a table, type or function that uses a type from a schema that is not
   selected is an error naming both. `--check` ignores line-ending differences, shows the first differing
   line (expected and actual) and exits 2 when the file is stale (issue #356).
 - `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
@@ -53,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fail to connect: the error names only the host, port, database and user (issue #356).
 - Schema replay reads `CREATE TABLE ... PARTITION OF` partitions with their parent's columns, accepts
   `GENERATED ALWAYS AS (...) VIRTUAL` (PostgreSQL 18) as a generated column, and ignores
-  `ALTER DOMAIN ... ADD CONSTRAINT` (a `NOT NULL` one still changes the domain) instead of failing on it, and
+  `ALTER DOMAIN ... ADD [CONSTRAINT name] CHECK (...)` and the other constraint commands (an `ADD [CONSTRAINT name] NOT NULL` is still rejected) instead of failing on it, and
   reads `virtual` after a parenthesis as a generated-column keyword only in `CREATE TABLE` and
   `ALTER TABLE` (issue #356).
 - Backtick-quoted identifiers are recognised when schema SQL is scanned before parsing for MySQL and
