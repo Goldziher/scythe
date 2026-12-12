@@ -335,6 +335,14 @@ fn apply_lint_config(mut registry: RuleRegistry, config: Option<&toml::Value>) -
     registry
 }
 
+/// The `[audit]` keys that decide how a file's transaction state is derived,
+/// read from the config of both audit modes.
+#[derive(serde::Deserialize, Default)]
+struct AuditFileSettings {
+    #[serde(default)]
+    migration_transaction: MigrationTransaction,
+}
+
 /// The `[audit]` options of `config` that decide how a file's transaction
 /// state is derived (`migration_transaction`). The defaults when there is no
 /// config, mirroring [`load_registry`]. `config_path` names the file in the
@@ -343,16 +351,15 @@ fn read_file_options(
     config: Option<&toml::Value>,
     config_path: &str,
 ) -> Result<FileOptions, Box<dyn std::error::Error>> {
-    let value = config
-        .and_then(|parsed| parsed.get("audit"))
-        .and_then(|audit| audit.get("migration_transaction"));
-    let migration_transaction = match value {
-        Some(value) => value.clone().try_into::<MigrationTransaction>().map_err(|e| {
+    let settings = match config.and_then(|parsed| parsed.get("audit")) {
+        Some(audit) => audit.clone().try_into::<AuditFileSettings>().map_err(|e| {
             format!("invalid [audit] migration_transaction in '{config_path}' (expected auto|per-file|none): {e}")
         })?,
-        None => MigrationTransaction::default(),
+        None => AuditFileSettings::default(),
     };
-    Ok(FileOptions { migration_transaction })
+    Ok(FileOptions {
+        migration_transaction: settings.migration_transaction,
+    })
 }
 
 /// Every rule of `registries`, active or not.
@@ -534,8 +541,6 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         extra_rules: Vec<String>,
         #[serde(default, rename = "rule")]
         rules: Vec<RuleSpec>,
-        #[serde(default)]
-        migration_transaction: MigrationTransaction,
     }
 
     #[derive(Deserialize)]
@@ -564,8 +569,12 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
 
     let config_str =
         std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{}': {}", config_path, e))?;
-    let config: ScytheConfig =
+    let parsed: toml::Value =
         toml::from_str(&config_str).map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
+    let file_options = read_file_options(Some(&parsed), config_path)?;
+    let config: ScytheConfig = parsed
+        .try_into()
+        .map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
 
     for sql_config in &config.sql {
         validate_schema_source("audit", &sql_config.name, &sql_config.engine, sql_config.schema_source)?;
@@ -610,9 +619,6 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
     }
 
     let rules = registry.active_rules();
-    let file_options = FileOptions {
-        migration_transaction: config.audit.migration_transaction,
-    };
 
     let mut findings = Vec::new();
 
@@ -1033,7 +1039,7 @@ impl<'a> LineIndex<'a> {
     }
 }
 
-/// The per-file migration context: transaction state, session settings and
+/// The per-file migration context: transaction state, search path and
 /// objects created earlier, indexed like `starts` (the statement list the
 /// suppressions use). A statement the parser rejected has no entry in
 /// `statements`; it is passed on as unknown so the context does not assume
@@ -1043,7 +1049,7 @@ fn build_file_context(sql: &str, options: FileOptions, starts: &[usize], stateme
     for statement in statements {
         views[statement.index] = match &statement.body {
             StatementBody::Parsed(stmt) => StatementView::Parsed(stmt.as_ref()),
-            StatementBody::Unparsed { .. } => StatementView::Maintenance,
+            StatementBody::Unparsed { kind, .. } => StatementView::Maintenance(*kind),
         };
     }
     FileContext::build(sql, options, starts, &views)

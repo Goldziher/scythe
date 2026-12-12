@@ -1,56 +1,80 @@
-//! Session settings (`SET`, `SET LOCAL`, `RESET`) in effect at a statement.
+//! Session settings (`SET`, `SET LOCAL`, `RESET`) in effect at a statement, as
+//! far as a rule reads them: the `search_path`.
 
 use std::collections::BTreeMap;
 
 use sqlparser::ast::{Expr, ObjectName, Value};
 
+use super::names::SearchPath;
+
+/// The setting that decides how an unqualified name resolves.
+pub(super) const SEARCH_PATH: &str = "search_path";
+
+/// What a `SET` or `SET LOCAL` assigns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Assignment {
+    /// `DEFAULT`: the setting's built-in value.
+    Default,
+    /// A value, as written without string quotes.
+    Value(String),
+}
+
 /// One setting's value, as the session and the current transaction left it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SettingValue {
+#[derive(Debug, Clone, Default)]
+struct SettingValue {
     /// The value of `SET`, which outlives the transaction that set it (unless
     /// that transaction rolls back).
-    pub session: Option<String>,
-    /// The value of `SET LOCAL`, which ends with the transaction that set it.
-    /// It takes precedence over `session` while it lasts.
-    pub local: Option<String>,
+    session: Option<String>,
+    /// The assignment of `SET LOCAL`, which ends with the transaction that made
+    /// it. It takes precedence over `session` while it lasts.
+    local: Option<Assignment>,
 }
 
 impl SettingValue {
-    /// The value in effect: the `SET LOCAL` value, else the `SET` value.
-    pub fn effective(&self) -> Option<&str> {
-        self.local.as_deref().or(self.session.as_deref())
+    /// The value in effect: the `SET LOCAL` assignment, else the `SET` value.
+    /// `None` is the built-in default.
+    fn effective(&self) -> Option<&str> {
+        match &self.local {
+            Some(Assignment::Value(value)) => Some(value),
+            Some(Assignment::Default) => None,
+            None => self.session.as_deref(),
+        }
     }
 }
 
 /// The settings in effect at a statement, keyed by the lower-cased full name
-/// (`lock_timeout`, `app.tenant`, ...). Values are kept as written, without
-/// string quotes (`5s`, `0`, `a, b`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SessionSettings {
+/// (`lock_timeout`, `app.tenant`, ...).
+#[derive(Debug, Clone)]
+pub(super) struct SessionSettings {
     values: BTreeMap<String, SettingValue>,
-    incomplete: bool,
+    /// Something the audit does not follow (a statement the parser rejected, a
+    /// `CALL`, a `DO` block, a `set_config` call that can reach `search_path`)
+    /// may have changed the search path.
+    search_path_uncertain: bool,
 }
 
 impl SessionSettings {
     pub(super) const fn new() -> Self {
         Self {
             values: BTreeMap::new(),
-            incomplete: false,
+            search_path_uncertain: false,
         }
     }
 
-    /// The setting `name` (any case), when a `SET` earlier in the file still
-    /// applies.
-    pub fn get(&self, name: &str) -> Option<&SettingValue> {
-        self.values.get(&name.to_ascii_lowercase())
+    /// The value of the setting `name` (lower case) in effect, `None` when it
+    /// is at its default.
+    pub(super) fn effective(&self, name: &str) -> Option<&str> {
+        self.values.get(name).and_then(SettingValue::effective)
     }
 
-    /// Whether every earlier statement could be read. When `false` a
-    /// statement the parser rejected, a `DO` block or a `set_config` call may
-    /// have changed a setting, so an absent setting is not proof that it is
-    /// unset.
-    pub fn is_complete(&self) -> bool {
-        !self.incomplete
+    /// The search path in effect: unknown once something the audit does not
+    /// follow may have changed it.
+    pub(super) fn search_path(&self) -> SearchPath {
+        if self.search_path_uncertain {
+            SearchPath::unknown()
+        } else {
+            SearchPath::from_setting(self.effective(SEARCH_PATH))
+        }
     }
 
     /// `SET name = value`: the value outlives the transaction and replaces an
@@ -65,11 +89,13 @@ impl SessionSettings {
         );
     }
 
-    /// `SET LOCAL name = value`: the value ends with the transaction.
-    pub(super) fn set_local(&mut self, name: &str, value: String) {
-        self.values.entry(name.to_string()).or_default().local = Some(value);
+    /// `SET LOCAL name = value`: the assignment ends with the transaction, and
+    /// the `SET` value (if any) is back after it.
+    pub(super) fn set_local(&mut self, name: &str, assignment: Assignment) {
+        self.values.entry(name.to_string()).or_default().local = Some(assignment);
     }
 
+    /// `RESET name`, and `SET name TO DEFAULT`.
     pub(super) fn reset(&mut self, name: &str) {
         self.values.remove(name);
     }
@@ -78,23 +104,26 @@ impl SessionSettings {
         self.values.clear();
     }
 
-    pub(super) fn mark_incomplete(&mut self) {
-        self.incomplete = true;
+    pub(super) fn mark_search_path_uncertain(&mut self) {
+        self.search_path_uncertain = true;
     }
 
-    /// Apply the end of a transaction: a commit drops the `SET LOCAL` values,
-    /// a rollback restores the settings as they were at `BEGIN`.
-    pub(super) fn end_transaction(&mut self, committed: bool, at_begin: &Self) {
-        if committed {
-            for setting in self.values.values_mut() {
-                setting.local = None;
-            }
-            self.values.retain(|_, setting| setting.session.is_some());
-        } else {
-            let incomplete = self.incomplete;
-            *self = at_begin.clone();
-            self.incomplete = incomplete;
+    /// `COMMIT`: the `SET LOCAL` assignments end, the `SET` values stay.
+    pub(super) fn commit(&mut self) {
+        for setting in self.values.values_mut() {
+            setting.local = None;
         }
+        self.values.retain(|_, setting| setting.session.is_some());
+    }
+
+    /// `ROLLBACK`, and `ROLLBACK TO` a savepoint: every setting returns to its
+    /// state in `saved`, taken at `BEGIN` or at the savepoint. An uncertainty
+    /// stays: what the statement the audit does not follow did is not known to
+    /// be undone.
+    pub(super) fn restore(&mut self, saved: &Self) {
+        let uncertain = self.search_path_uncertain;
+        *self = saved.clone();
+        self.search_path_uncertain = uncertain;
     }
 }
 
@@ -110,8 +139,19 @@ pub(super) fn setting_name(name: &ObjectName) -> Option<String> {
     parts.map(|parts| parts.join("."))
 }
 
-/// The text of a `SET` value, without string quotes.
-pub(super) fn setting_text(values: &[Expr]) -> String {
+/// What a `SET` assigns: `DEFAULT`, or the text of the values.
+pub(super) fn assignment(values: &[Expr]) -> Assignment {
+    match values {
+        [Expr::Identifier(ident)] if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default") => {
+            Assignment::Default
+        }
+        _ => Assignment::Value(setting_text(values)),
+    }
+}
+
+/// The text of a `SET` value, without string quotes. A quoted identifier keeps
+/// its double quotes, so `"Tenant"` stays apart from `Tenant`.
+fn setting_text(values: &[Expr]) -> String {
     values.iter().map(expr_text).collect::<Vec<_>>().join(", ")
 }
 
@@ -122,12 +162,80 @@ fn expr_text(expr: &Expr) -> String {
             Value::Number(text, _) => text.clone(),
             other => other.to_string(),
         },
-        Expr::Identifier(ident) => ident.value.clone(),
+        Expr::Identifier(ident) => ident.to_string(),
         other => other.to_string(),
     }
 }
 
-/// Whether `values` is the bare keyword `DEFAULT` (`SET x TO DEFAULT`).
-pub(super) fn is_default_keyword(values: &[Expr]) -> bool {
-    matches!(values, [Expr::Identifier(ident)] if ident.value.eq_ignore_ascii_case("default"))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(text: &str) -> Assignment {
+        Assignment::Value(text.to_string())
+    }
+
+    #[test]
+    fn set_local_over_a_session_value_returns_to_it_at_commit() {
+        let mut settings = SessionSettings::new();
+        settings.set_session("lock_timeout", "5s".to_string());
+        settings.set_local("lock_timeout", value("1s"));
+        assert_eq!(settings.effective("lock_timeout"), Some("1s"));
+        settings.commit();
+        assert_eq!(settings.effective("lock_timeout"), Some("5s"));
+    }
+
+    #[test]
+    fn set_local_to_default_hides_the_session_value_until_commit() {
+        let mut settings = SessionSettings::new();
+        settings.set_session("lock_timeout", "5s".to_string());
+        settings.set_local("lock_timeout", Assignment::Default);
+        assert_eq!(settings.effective("lock_timeout"), None);
+        settings.commit();
+        assert_eq!(settings.effective("lock_timeout"), Some("5s"));
+    }
+
+    #[test]
+    fn session_set_replaces_a_local_assignment_and_outlives_commit() {
+        let mut settings = SessionSettings::new();
+        settings.set_local("lock_timeout", value("1s"));
+        settings.set_session("lock_timeout", "9s".to_string());
+        settings.commit();
+        assert_eq!(settings.effective("lock_timeout"), Some("9s"));
+    }
+
+    #[test]
+    fn a_local_setting_without_a_session_value_is_gone_after_commit() {
+        let mut settings = SessionSettings::new();
+        settings.set_local("statement_timeout", value("0"));
+        settings.commit();
+        assert_eq!(settings.effective("statement_timeout"), None);
+    }
+
+    #[test]
+    fn restore_returns_both_values_but_keeps_the_uncertainty() {
+        let mut settings = SessionSettings::new();
+        settings.set_session("lock_timeout", "5s".to_string());
+        let saved = settings.clone();
+        settings.set_local("lock_timeout", value("1s"));
+        settings.set_session("statement_timeout", "9s".to_string());
+        settings.mark_search_path_uncertain();
+        settings.restore(&saved);
+        assert_eq!(settings.effective("lock_timeout"), Some("5s"));
+        assert_eq!(settings.effective("statement_timeout"), None);
+        assert_eq!(settings.search_path(), SearchPath::unknown());
+    }
+
+    #[test]
+    fn search_path_follows_the_setting_and_is_unknown_once_uncertain() {
+        let mut settings = SessionSettings::new();
+        assert_eq!(settings.search_path(), SearchPath::default());
+        settings.set_session(SEARCH_PATH, "archive, public".to_string());
+        assert_eq!(
+            settings.search_path(),
+            SearchPath::from_setting(Some("archive, public"))
+        );
+        settings.mark_search_path_uncertain();
+        assert_eq!(settings.search_path(), SearchPath::unknown());
+    }
 }

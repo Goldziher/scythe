@@ -21,10 +21,15 @@
 //!   column declared with type `t`.
 //!
 //! A column has type `t` when the file declared it so earlier, or the catalog
-//! says so; the column's type is matched by name through the search path, with
-//! quoting respected, so `mood[]` and `"Mood"` are not `mood`. A literal
-//! that merely appears in a statement that touches such a table (`INSERT INTO
-//! diary (note) VALUES ('v')`) is not a use.
+//! says so and the file has not dropped it or given it another type; a table
+//! the file created has only the columns the file declared, and any other has
+//! the catalog's columns followed by the ones the file added. The column's type
+//! is matched by name through the search path, with quoting respected, so
+//! `mood[]` and `"Mood"` are not `mood`, and follows an `ALTER TYPE ... RENAME
+//! TO`. A column written with a qualifier (`d.m`, `diary.m`) is a column of the
+//! relation the qualifier names. A literal that merely appears in a statement
+//! that touches such a table (`INSERT INTO diary (note) VALUES ('v')`) is not a
+//! use.
 //!
 //! A value added to an enum type created in the same transaction is usable at
 //! once, so it is not matched. Emits a hit per value with bindings `type`,
@@ -35,19 +40,15 @@ use std::ops::ControlFlow;
 use scythe_core::catalog::Table;
 use sqlparser::ast::{
     AlterTableOperation, Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, Expr, InTarget, Insert,
-    ObjectName, OnConflictAction, OnInsert, SetExpr, Statement, TableObject, Value, Visit, Visitor,
+    ObjectName, OnConflictAction, OnInsert, SetExpr, Statement, TableFactor, TableObject, Value, Visit, Visitor,
 };
 
-use crate::audit::file_context::{AddedEnumValue, ObjectKey, TransactionOrigin};
+use super::transaction_scope::{Remedy, scope_message};
+use crate::audit::file_context::{AddedEnumValue, ObjectKey, TableColumn};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
-const EXPLICIT_SCOPE: &str = "commit the ADD VALUE before using the value";
-const RUNNER_SCOPE: &str = "the migration runner wraps this file in a transaction — add the value in its own \
-     migration, before the one that uses it";
-const MULTI_STATEMENT_SCOPE: &str = "dbmate sends the statements of this `transaction:false` section as one \
-     multi-statement string, which PostgreSQL runs as one transaction — add the value in a section of its own, \
-     before the one that uses it";
+const REMEDY: Remedy<'static> = Remedy::separate("the statement that uses the value");
 
 pub fn match_enum_value_used_in_same_transaction(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     let transaction = ctx.file.transaction();
@@ -68,29 +69,39 @@ pub fn match_enum_value_used_in_same_transaction(ctx: &LintContext<'_>, _args: &
         return Vec::new();
     }
     let usage = Usage::scan(ctx);
-    let scope = match origin {
-        TransactionOrigin::Explicit => EXPLICIT_SCOPE,
-        TransactionOrigin::Runner => RUNNER_SCOPE,
-        TransactionOrigin::MultiStatement => MULTI_STATEMENT_SCOPE,
-    };
+    let scope = scope_message(origin, &REMEDY);
     candidates
         .into_iter()
         .filter(|added| usage.uses(ctx, added))
         .map(|added| {
             let mut hit = MatcherHit::with_binding("type", added.enum_type.name());
             hit.bindings.insert("value".to_string(), added.value.clone());
-            hit.bindings.insert("scope".to_string(), scope.to_string());
+            hit.bindings.insert("scope".to_string(), scope.clone());
             hit
         })
         .collect()
+}
+
+/// A column named in a statement.
+struct ColumnRef {
+    /// The table, alias or schema-qualified table written before the column.
+    qualifier: Option<ObjectKey>,
+    /// The case-folded column name.
+    name: String,
+}
+
+impl ColumnRef {
+    fn unqualified(name: String) -> Self {
+        Self { qualifier: None, name }
+    }
 }
 
 /// What a string literal is bound to.
 enum Binding {
     /// An explicit type: a cast or a typed literal.
     Type(ObjectKey),
-    /// A column, by its case-folded name, of one of the statement's tables.
-    Column(String),
+    /// A column of one of the statement's tables.
+    Column(ColumnRef),
 }
 
 /// A string literal and what it is bound to.
@@ -104,6 +115,8 @@ struct Bound {
 struct Usage {
     bound: Vec<Bound>,
     relations: Vec<ObjectName>,
+    /// The case-folded alias of a relation, and the relation.
+    aliases: Vec<(String, ObjectName)>,
 }
 
 impl Usage {
@@ -148,6 +161,9 @@ impl Usage {
         };
         let columns: Vec<String> = if insert.columns.is_empty() {
             table_columns(ctx, table)
+                .into_iter()
+                .map(|column| column.name)
+                .collect()
         } else {
             insert
                 .columns
@@ -159,7 +175,7 @@ impl Usage {
         for row in &values.rows {
             for (position, expr) in row.content.iter().enumerate() {
                 if let (Some(literal), Some(column)) = (string_literal(expr), columns.get(position)) {
-                    self.bind_column(literal, column.clone());
+                    self.bind_column(literal, ColumnRef::unqualified(column.clone()));
                 }
             }
         }
@@ -171,7 +187,7 @@ impl Usage {
                 && let (Some(key), Some(literal)) =
                     (ObjectKey::from_object_name(column), string_literal(&assignment.value))
             {
-                self.bind_column(literal, key.name().to_string());
+                self.bind_column(literal, ColumnRef::unqualified(key.name().to_string()));
             }
         }
     }
@@ -193,7 +209,7 @@ impl Usage {
         }
     }
 
-    fn bind_column(&mut self, literal: &str, column: String) {
+    fn bind_column(&mut self, literal: &str, column: ColumnRef) {
         self.bound.push(Bound {
             literal: literal.to_string(),
             binding: Binding::Column(column),
@@ -202,8 +218,8 @@ impl Usage {
 
     /// `column <op> 'literal'`, where `column` must name a column.
     fn bind_comparison(&mut self, column: &Expr, literal: &Expr) {
-        if let (Some(name), Some(literal)) = (column_name(column), string_literal(literal)) {
-            self.bind_column(literal, name);
+        if let (Some(column), Some(literal)) = (column_ref(column), string_literal(literal)) {
+            self.bind_column(literal, column);
         }
     }
 
@@ -216,31 +232,59 @@ impl Usage {
             .any(|bound| match &bound.binding {
                 Binding::Type(written) => file.type_names(written, &added.enum_type, index),
                 Binding::Column(column) => self
-                    .relations
-                    .iter()
-                    .any(|relation| has_column_of_type(ctx, relation, column, added)),
+                    .relations_named(column.qualifier.as_ref())
+                    .into_iter()
+                    .any(|relation| has_column_of_type(ctx, relation, &column.name, added)),
             })
+    }
+
+    /// The relations of the statement a column written with `qualifier` can
+    /// belong to: every relation for a bare column; else the relation the
+    /// qualifier is the alias of, or the one it is the name of.
+    fn relations_named(&self, qualifier: Option<&ObjectKey>) -> Vec<&ObjectName> {
+        let Some(qualifier) = qualifier else {
+            return self.relations.iter().collect();
+        };
+        let aliased: Vec<&ObjectName> = self
+            .aliases
+            .iter()
+            .filter(|(alias, _)| qualifier.schema().is_none() && alias == qualifier.name())
+            .map(|(_, relation)| relation)
+            .collect();
+        if !aliased.is_empty() {
+            return aliased;
+        }
+        self.relations
+            .iter()
+            .filter(|relation| is_named_by(relation, qualifier))
+            .collect()
     }
 }
 
-/// The columns of `table` in declaration order: the file's, else the catalog's.
-fn table_columns(ctx: &LintContext<'_>, table: &ObjectName) -> Vec<String> {
-    let declared: Vec<String> = ctx
-        .file
-        .file()
-        .columns_before(table, ctx.file.index())
-        .map(|column| column.name.clone())
-        .collect();
-    if !declared.is_empty() {
-        return declared;
-    }
-    catalog_table(ctx, table).map_or_else(Vec::new, |table| {
+/// Whether `qualifier` (`diary`, `public.diary`) names `relation`.
+fn is_named_by(relation: &ObjectName, qualifier: &ObjectKey) -> bool {
+    ObjectKey::from_object_name(relation).is_some_and(|key| {
+        key.name() == qualifier.name()
+            && qualifier
+                .schema()
+                .is_none_or(|schema| key.schema().is_none_or(|own| own == schema))
+    })
+}
+
+/// The columns of `table` in table order: the catalog's with the file's
+/// changes applied, or only the file's for a table the file created.
+fn table_columns(ctx: &LintContext<'_>, table: &ObjectName) -> Vec<TableColumn> {
+    let catalog = catalog_table(ctx, table).map_or_else(Vec::new, |table| {
         table
             .columns
             .iter()
-            .map(|column| column.name.to_ascii_lowercase())
+            .map(|column| TableColumn {
+                name: column.name.clone(),
+                custom_type: ObjectKey::from_text(&column.sql_type),
+            })
             .collect()
-    })
+    });
+    ctx.file.file().columns_at(table, ctx.file.index(), catalog)
 }
 
 /// The catalog's table for `table`, looked up under the names the search path
@@ -250,26 +294,17 @@ fn catalog_table<'a>(ctx: &LintContext<'a>, table: &ObjectName) -> Option<&'a Ta
     names.iter().find_map(|name| ctx.catalog.get_table(name))
 }
 
-/// Whether `relation` has a column `column` of the enum type of `added`,
-/// declared earlier in the file or in the catalog.
+/// Whether `relation` has a column `column` of the enum type of `added`.
 fn has_column_of_type(ctx: &LintContext<'_>, relation: &ObjectName, column: &str, added: &AddedEnumValue) -> bool {
     let file = ctx.file.file();
     let index = ctx.file.index();
-    let declared = file.columns_before(relation, index).any(|declared| {
-        declared.name == column
-            && declared
+    table_columns(ctx, relation).iter().any(|candidate| {
+        candidate.name.eq_ignore_ascii_case(column)
+            && candidate
                 .custom_type
                 .as_ref()
                 .is_some_and(|written| file.type_names(written, &added.enum_type, index))
-    });
-    declared
-        || catalog_table(ctx, relation).is_some_and(|table| {
-            table.columns.iter().any(|candidate| {
-                candidate.name.eq_ignore_ascii_case(column)
-                    && ObjectKey::from_text(&candidate.sql_type)
-                        .is_some_and(|written| file.type_names(&written, &added.enum_type, index))
-            })
-        })
+    })
 }
 
 fn string_literal(expr: &Expr) -> Option<&str> {
@@ -282,13 +317,17 @@ fn string_literal(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// The case-folded name of the column `expr` names, qualifier dropped.
-fn column_name(expr: &Expr) -> Option<String> {
+/// The column `expr` names, with the qualifier it is written with.
+fn column_ref(expr: &Expr) -> Option<ColumnRef> {
     match expr {
-        Expr::Identifier(ident) => Some(ObjectKey::from_ident(ident).name().to_string()),
-        Expr::CompoundIdentifier(parts) => parts
-            .last()
-            .map(|ident| ObjectKey::from_ident(ident).name().to_string()),
+        Expr::Identifier(ident) => Some(ColumnRef::unqualified(ObjectKey::from_ident(ident).name().to_string())),
+        Expr::CompoundIdentifier(parts) => {
+            let (column, qualifier) = parts.split_last()?;
+            Some(ColumnRef {
+                qualifier: ObjectKey::from_object_name(&ObjectName::from(qualifier.to_vec())),
+                name: ObjectKey::from_ident(column).name().to_string(),
+            })
+        }
         _ => None,
     }
 }
@@ -298,6 +337,19 @@ impl Visitor for Usage {
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
         self.relations.push(relation.clone());
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+        if let TableFactor::Table {
+            name,
+            alias: Some(alias),
+            ..
+        } = factor
+        {
+            self.aliases
+                .push((ObjectKey::from_ident(&alias.name).name().to_string(), name.clone()));
+        }
         ControlFlow::Continue(())
     }
 
@@ -349,7 +401,7 @@ impl Visitor for Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::file_context::MigrationTransaction;
+    use crate::audit::file_context::{MigrationTransaction, TransactionOrigin};
     use crate::audit::matchers::test_support::{run_last, run_last_with_catalog};
 
     const DIARY: &str = "CREATE TABLE diary (id BIGINT, m mood, note TEXT);\n";
@@ -418,7 +470,10 @@ mod tests {
             MigrationTransaction::PerFile,
         );
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].bindings["scope"], RUNNER_SCOPE);
+        assert_eq!(
+            hits[0].bindings["scope"],
+            scope_message(TransactionOrigin::Runner, &REMEDY)
+        );
     }
 
     #[test]
@@ -577,6 +632,106 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_table_keeps_its_columns_when_the_file_adds_one() {
+        let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, note TEXT, m mood);"];
+        let cases = [
+            ("ALTER TABLE diary ADD COLUMN n text;\n", 1),
+            ("", 1),
+            ("ALTER TABLE diary DROP COLUMN note;\n", 0),
+            ("ALTER TABLE diary ALTER COLUMN m TYPE text;\n", 0),
+        ];
+        for (alteration, fires) in cases {
+            let sql = format!(
+                "BEGIN;\n{alteration}ALTER TYPE mood ADD VALUE 'ok';\nINSERT INTO diary VALUES (1, 'x', 'ok');"
+            );
+            let hits = run_last_with_catalog(
+                match_enum_value_used_in_same_transaction,
+                &sql,
+                &schema,
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), fires, "{alteration}");
+        }
+    }
+
+    #[test]
+    fn a_table_created_in_the_file_has_only_the_columns_the_file_declared() {
+        let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, note TEXT, m mood);"];
+        let sql = "BEGIN;\nCREATE TABLE diary (code TEXT, m mood);\nALTER TYPE mood ADD VALUE 'ok';\n\
+                   INSERT INTO diary VALUES ('x', 'ok');";
+        let hits = run_last_with_catalog(
+            match_enum_value_used_in_same_transaction,
+            sql,
+            &schema,
+            MigrationTransaction::Disabled,
+        );
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn a_column_added_by_the_file_with_the_enum_type_matches_by_position_after_the_catalog_columns() {
+        let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, note TEXT);"];
+        let sql = "BEGIN;\nALTER TABLE diary ADD COLUMN m mood;\nALTER TYPE mood ADD VALUE 'ok';\n\
+                   INSERT INTO diary VALUES (1, 'x', 'ok');";
+        let hits = run_last_with_catalog(
+            match_enum_value_used_in_same_transaction,
+            sql,
+            &schema,
+            MigrationTransaction::Disabled,
+        );
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn a_column_follows_the_type_it_was_changed_to() {
+        let to_enum = "CREATE TABLE diary (id BIGINT, m text);\nBEGIN;\nALTER TABLE diary ALTER COLUMN m TYPE mood;\n\
+                       ALTER TYPE mood ADD VALUE 'ok';\nINSERT INTO diary (m) VALUES ('ok');";
+        let from_enum = "CREATE TABLE diary (id BIGINT, m mood);\nBEGIN;\nALTER TABLE diary ALTER COLUMN m TYPE text;\n\
+                         ALTER TYPE mood ADD VALUE 'ok';\nINSERT INTO diary (m) VALUES ('ok');";
+        assert_eq!(used(to_enum).len(), 1);
+        assert!(used(from_enum).is_empty());
+    }
+
+    #[test]
+    fn a_column_follows_a_renamed_enum_type() {
+        let sql = format!(
+            "{DIARY}BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\nALTER TYPE mood RENAME TO feeling;\n\
+             INSERT INTO diary (m) VALUES ('ok');"
+        );
+        assert_eq!(used(&sql), [("mood".to_string(), "ok".to_string())]);
+        let by_new_name =
+            "BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\nALTER TYPE mood RENAME TO feeling;\nSELECT 'ok'::feeling;";
+        assert_eq!(used(by_new_name).len(), 1);
+    }
+
+    #[test]
+    fn a_qualified_column_is_matched_against_the_relation_it_names() {
+        let tables = "CREATE TABLE diary (id BIGINT, m mood);\nCREATE TABLE notes (id BIGINT, m text);\n";
+        let join = "FROM diary d JOIN notes n ON n.id = d.id";
+        let cases = [
+            (format!("SELECT 1 {join} WHERE n.m = 'ok';"), 0),
+            (format!("SELECT 1 {join} WHERE d.m = 'ok';"), 1),
+            (format!("SELECT 1 {join} WHERE 'ok' <> d.m;"), 1),
+            (format!("SELECT 1 {join} WHERE n.m IN ('ok');"), 0),
+            (
+                "SELECT 1 FROM diary JOIN notes ON notes.id = diary.id WHERE notes.m = 'ok';".to_string(),
+                0,
+            ),
+            (
+                "SELECT 1 FROM diary JOIN notes ON notes.id = diary.id WHERE diary.m = 'ok';".to_string(),
+                1,
+            ),
+            ("SELECT 1 FROM public.diary WHERE public.diary.m = 'ok';".to_string(), 1),
+            (format!("SELECT 1 {join} WHERE m = 'ok';"), 1),
+            ("SELECT 1 FROM diary WHERE other.m = 'ok';".to_string(), 0),
+        ];
+        for (statement, fires) in cases {
+            let sql = format!("{tables}BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\n{statement}");
+            assert_eq!(used(&sql).len(), fires, "{statement}");
+        }
+    }
+
+    #[test]
     fn fires_in_a_multi_statement_transaction_false_section() {
         // dbmate runs nothing before `-- migrate:up`, so the table comes from the catalog.
         let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, m mood, note TEXT);"];
@@ -587,6 +742,9 @@ mod tests {
             MigrationTransaction::Auto,
         );
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].bindings["scope"], MULTI_STATEMENT_SCOPE);
+        assert_eq!(
+            hits[0].bindings["scope"],
+            scope_message(TransactionOrigin::MultiStatement, &REMEDY)
+        );
     }
 }

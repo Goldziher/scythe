@@ -5,7 +5,8 @@
 //! inside a transaction block, when the file context says it runs inside one:
 //!
 //! - `CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`
-//! - `REINDEX ... CONCURRENTLY`, and `REINDEX DATABASE`, `SYSTEM` and `SCHEMA`
+//! - `REINDEX ... CONCURRENTLY` (not `REINDEX (CONCURRENTLY false)`), and
+//!   `REINDEX DATABASE`, `SYSTEM` and `SCHEMA`
 //! - `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`
 //! - `VACUUM`
 //! - `CLUSTER` without a table
@@ -13,6 +14,7 @@
 //! - `CREATE TABLESPACE` and `DROP TABLESPACE`
 //! - `CREATE SUBSCRIPTION` and `DROP SUBSCRIPTION`
 //! - `ALTER SYSTEM`
+//! - `ALTER DATABASE ... SET TABLESPACE`
 //!
 //! The statement is recognised by its source text (see
 //! [`StatementScope::incompatible_in_transaction`]), not by its parsed form: the
@@ -35,17 +37,16 @@
 //! Emits a hit with bindings `statement` (what was found) and `scope` (how to
 //! get out of the transaction).
 
-use crate::audit::file_context::{StatementScope, TransactionOrigin};
+use super::transaction_scope::{Remedy, scope_message};
+use crate::audit::file_context::StatementScope;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
-const EXPLICIT_SCOPE: &str = "move it out of the BEGIN ... COMMIT block";
-const RUNNER_SCOPE: &str = "the migration runner wraps this file in a transaction — put the statement in its own \
-     migration that opts out (dbmate `transaction:false`, goose `NO TRANSACTION`) or set `[audit] \
-     migration_transaction = \"none\"` if the runner does not wrap files";
-const MULTI_STATEMENT_SCOPE: &str = "dbmate sends the statements of a `transaction:false` section as one \
-     multi-statement string, which PostgreSQL runs as one transaction — give the statement a `transaction:false` \
-     section of its own";
+const REMEDY: Remedy<'static> = Remedy {
+    subject: "the statement",
+    runner_unit: "its own migration that opts out of the transaction (dbmate `transaction:false`, goose `NO \
+         TRANSACTION`, or `[audit] migration_transaction = \"none\"` when the runner does not wrap files)",
+};
 
 pub fn match_transaction_incompatible_statement(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     hits(ctx.file)
@@ -66,21 +67,20 @@ fn hits(scope: StatementScope<'_>) -> Vec<MatcherHit> {
     let Some(statement) = scope.incompatible_in_transaction() else {
         return Vec::new();
     };
-    let how_to_leave = match origin {
-        TransactionOrigin::Explicit => EXPLICIT_SCOPE,
-        TransactionOrigin::Runner => RUNNER_SCOPE,
-        TransactionOrigin::MultiStatement => MULTI_STATEMENT_SCOPE,
-    };
     let mut hit = MatcherHit::with_binding("statement", statement);
-    hit.bindings.insert("scope".to_string(), how_to_leave.to_string());
+    hit.bindings.insert("scope".to_string(), scope_message(origin, &REMEDY));
     vec![hit]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::file_context::MigrationTransaction;
+    use crate::audit::file_context::{MigrationTransaction, TransactionOrigin};
     use crate::audit::matchers::test_support::{build_file, build_file_with_unparsed, run_last};
+
+    fn scope(origin: TransactionOrigin) -> String {
+        scope_message(origin, &REMEDY)
+    }
 
     fn statements_found(sql: &str, mode: MigrationTransaction) -> Vec<String> {
         run_last(match_transaction_incompatible_statement, sql, mode)
@@ -148,7 +148,11 @@ mod tests {
             let hits = unparsed_found(&["BEGIN;", &statement], MigrationTransaction::Disabled);
             assert_eq!(hits.len(), 1, "{statement}");
             assert_eq!(hits[0].bindings["statement"], expected, "{statement}");
-            assert_eq!(hits[0].bindings["scope"], EXPLICIT_SCOPE, "{statement}");
+            assert_eq!(
+                hits[0].bindings["scope"],
+                scope(TransactionOrigin::Explicit),
+                "{statement}"
+            );
         }
     }
 
@@ -213,7 +217,7 @@ mod tests {
             MigrationTransaction::PerFile,
         );
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].bindings["scope"], RUNNER_SCOPE);
+        assert_eq!(hits[0].bindings["scope"], scope(TransactionOrigin::Runner));
     }
 
     #[test]
@@ -224,7 +228,7 @@ mod tests {
             sql,
             MigrationTransaction::Disabled,
         );
-        assert_eq!(hits[0].bindings["scope"], EXPLICIT_SCOPE);
+        assert_eq!(hits[0].bindings["scope"], scope(TransactionOrigin::Explicit));
     }
 
     #[test]
@@ -252,7 +256,7 @@ mod tests {
         let up = match_unparsed_transaction_incompatible_statement(file.scope(0), &toml::Table::new());
         assert_eq!(up.len(), 1);
         assert_eq!(up[0].bindings["statement"], "CREATE INDEX CONCURRENTLY");
-        assert_eq!(up[0].bindings["scope"], RUNNER_SCOPE);
+        assert_eq!(up[0].bindings["scope"], scope(TransactionOrigin::Runner));
     }
 
     #[test]
@@ -266,7 +270,7 @@ mod tests {
             MigrationTransaction::Auto,
         );
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].bindings["scope"], MULTI_STATEMENT_SCOPE);
+        assert_eq!(hits[0].bindings["scope"], scope(TransactionOrigin::MultiStatement));
 
         let alone = "-- migrate:up transaction:false\n\
                      CREATE INDEX CONCURRENTLY orders_status_idx ON orders (status);\n";

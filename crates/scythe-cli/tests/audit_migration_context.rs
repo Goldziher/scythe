@@ -1,5 +1,5 @@
 //! End-to-end tests for the per-file migration context: rules that depend on
-//! the transaction a statement runs in, the session settings in effect and the
+//! the transaction a statement runs in, the search path in effect and the
 //! objects created earlier in the same file (SC-MIG03 on a new table,
 //! SC-MIG22, SC-MIG26, SC-MIG27).
 //!
@@ -120,7 +120,10 @@ fn unknown_migration_transaction_value_is_rejected() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("migration_transaction"), "{stderr}");
+    assert!(
+        stderr.contains("invalid [audit] migration_transaction") && stderr.contains("expected auto|per-file|none"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -249,26 +252,80 @@ fn transaction_state_survives_a_parse_failure_between_begin_and_commit() {
     assert_eq!(lines_of(&findings, "SC-MIG22"), vec![3]);
 }
 
-#[test]
-fn migration_transaction_is_read_once_per_mode_and_rejected_when_invalid_in_config_mode() {
+/// Run `scythe audit` in config mode (`[[sql]]`) over a `queries.sql` holding
+/// `queries`, with `audit_table` as the rest of `scythe.toml`, and return the
+/// process output.
+fn audit_config_mode(queries: &str, audit_table: &str) -> std::process::Output {
     let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("schema.sql"), "CREATE TABLE orders (id BIGINT);\n").unwrap();
-    std::fs::write(dir.path().join("queries.sql"), "SELECT 1;\n").unwrap();
+    std::fs::write(
+        dir.path().join("schema.sql"),
+        "CREATE TABLE orders (id BIGINT, status TEXT);\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("queries.sql"), queries).unwrap();
     let config_path = dir.path().join("scythe.toml");
     std::fs::write(
         &config_path,
-        "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n\
-         [audit]\nmigration_transaction = \"sometimes\"\n",
+        format!(
+            "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n{audit_table}"
+        ),
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
-        .args(["audit", "--config", config_path.to_str().unwrap()])
+    Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args([
+            "audit",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "--exit-zero",
+        ])
         .output()
-        .expect("run scythe audit");
+        .expect("run scythe audit")
+}
 
+fn config_mode_findings(queries: &str, audit_table: &str) -> Vec<serde_json::Value> {
+    let output = audit_config_mode(queries, audit_table);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    parsed.as_array().expect("array").clone()
+}
+
+#[test]
+fn config_mode_reads_migration_transaction_from_the_audit_table() {
+    let queries = "CREATE INDEX CONCURRENTLY orders_status_idx ON orders (status);\n";
+    assert_eq!(lines_of(&config_mode_findings(queries, PER_FILE), "SC-MIG22"), vec![1]);
+    assert!(lines_of(&config_mode_findings(queries, ""), "SC-MIG22").is_empty());
+}
+
+#[test]
+fn an_invalid_migration_transaction_is_rejected_in_config_mode_like_in_explicit_mode() {
+    let output = audit_config_mode("SELECT 1;\n", "[audit]\nmigration_transaction = \"sometimes\"\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("failed to parse config"), "{stderr}");
+    assert!(
+        stderr.contains("invalid [audit] migration_transaction") && stderr.contains("expected auto|per-file|none"),
+        "{stderr}"
+    );
     assert!(stderr.contains("sometimes"), "{stderr}");
+}
+
+#[test]
+fn statements_before_the_first_runner_marker_are_never_run_and_never_flagged_by_mig22() {
+    let sql = "CREATE INDEX CONCURRENTLY orders_note_idx ON orders (note);\n-- migrate:up\nSELECT 1;\n";
+    assert!(lines_of(&audit_json(sql, None), "SC-MIG22").is_empty());
+    assert!(lines_of(&audit_json(sql, Some(PER_FILE)), "SC-MIG22").is_empty());
+}
+
+#[test]
+fn dbmate_transaction_false_section_with_several_statements_is_flagged_whatever_migration_transaction_says() {
+    let sql =
+        "-- migrate:up transaction:false\nCREATE INDEX CONCURRENTLY orders_status_idx ON orders (status);\nSELECT 1;\n";
+    let none = "[audit]\nmigration_transaction = \"none\"\n";
+    assert_eq!(lines_of(&audit_json(sql, Some(none)), "SC-MIG22"), vec![2]);
+    assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG22"), vec![2]);
+
+    let alone = "-- migrate:up transaction:false\nCREATE INDEX CONCURRENTLY orders_status_idx ON orders (status);\n";
+    assert!(lines_of(&audit_json(alone, Some(none)), "SC-MIG22").is_empty());
 }

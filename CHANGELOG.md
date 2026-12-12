@@ -14,26 +14,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the clause exactly as written (issue #317). `scythe audit` reads them too.
 - `scythe audit` builds a per-file migration context (`FileContext`, read by matchers through
   `LintContext::file`): the transaction a statement runs in (explicit `BEGIN` / `COMMIT` blocks and
-  savepoints, or the transaction a migration runner wraps the file in), the session settings in effect
+  savepoints, or the transaction a migration runner wraps the file in), the `search_path` in effect
   (`SET`, `SET LOCAL`, `RESET`), and the tables, types, columns, `NOT VALID` constraints and enum values
   created earlier in the file (issue #332). `[audit] migration_transaction = "auto" | "per-file" | "none"`
   says whether the runner wraps files; `auto` infers it from dbmate and goose markers. Each dbmate
   `-- migrate:up` / `-- migrate:down` and goose `-- +goose Up` / `Down` section is its own transaction
-  and session. `ROLLBACK` and `ROLLBACK TO` discard what was created inside the rolled-back span, an
-  unqualified name resolves through the effective `search_path`, `ALTER TABLE ... RENAME TO`, `DROP TABLE`
-  and `DROP COLUMN` update the tracked objects, and `SET LOCAL` is kept apart from `SET`. `set_config(...)`,
-  `DO` blocks and statements the parser could not read mark the tracked settings incomplete.
+  and session, and the statements before the first marker, which the runner never runs, are not checked.
+  `ROLLBACK` and `ROLLBACK TO` discard what was created inside the rolled-back span and return the
+  `search_path` to its value at `BEGIN` or at the savepoint. An unqualified name resolves through the
+  effective `search_path` (quoted schemas keep their case, `SET search_path = ''` is an empty path),
+  `ALTER TABLE ... RENAME TO`, `DROP TABLE`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` and
+  `ALTER TYPE ... RENAME TO` update the tracked objects, and `SET LOCAL` is kept apart from `SET`.
+  A statement the parser could not read, a `DO` block, a `CALL` and a `set_config(...)` call that can
+  reach `search_path` make the `search_path` unknown for the rest of the section (`REINDEX`, `CLUSTER`,
+  `VACUUM` and `CREATE PUBLICATION` do not): no unqualified name then resolves to something the file
+  created, so SC-MIG03 does not exempt it.
 - `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the
   text of a statement the parser could not read, with the same file context as parsed statements.
   `scythe_core::code_tokens_as_text` returns the code tokens of a SQL text. `LintContext::new` and
   `LintContext::with_file` build a context.
 - SC-MIG22 concurrent-ddl-in-transaction: `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
   `REINDEX ... CONCURRENTLY`, `REINDEX DATABASE` / `SYSTEM` / `SCHEMA`, `CLUSTER` without a table, `VACUUM`,
-  `CREATE` / `DROP DATABASE`, `CREATE` / `DROP TABLESPACE`, `CREATE` / `DROP SUBSCRIPTION`, `ALTER SYSTEM`
-  and `DETACH PARTITION ... CONCURRENTLY` inside a transaction block, including statements the parser
-  cannot read (issue #335). A dbmate `transaction:false` section holding other statements is sent as one
+  `CREATE` / `DROP DATABASE`, `CREATE` / `DROP TABLESPACE`, `CREATE` / `DROP SUBSCRIPTION`, `ALTER SYSTEM`,
+  `ALTER DATABASE ... SET TABLESPACE` and `DETACH PARTITION ... CONCURRENTLY` inside a transaction block,
+  including statements the parser cannot read (issue #335); `REINDEX (CONCURRENTLY false)` is not
+  concurrent. A dbmate `transaction:false` section holding other statements is sent as one
   multi-statement string, which PostgreSQL runs as an implicit transaction, so a `CONCURRENTLY` statement
-  sharing it is reported too.
+  sharing it is reported too, also with `migration_transaction = "none"`.
 - SC-MIG26 enum-value-used-in-same-transaction: an enum value added by `ALTER TYPE ... ADD VALUE` and
   bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or
   typed literal, a default); a literal bound to another column is not reported (issue #339).

@@ -154,7 +154,7 @@ pub struct LintContext<'a> {
     pub catalog: &'a scythe_core::catalog::Catalog,
     pub annotations: &'a scythe_core::parser::Annotations,
     pub dialect: SqlDialect,
-    /// The statement's place in its file: transaction state, session settings
+    /// The statement's place in its file: transaction state, search path
     /// and objects created earlier. [`StatementScope::none`] when the caller
     /// audits a statement on its own.
     pub file: StatementScope<'a>,

@@ -10,23 +10,27 @@
 //!   ([`TransactionState`]): an explicit `BEGIN` ... `COMMIT` / `ROLLBACK`
 //!   block (with `SAVEPOINT`s), or the implicit transaction of the migration
 //!   runner ([`MigrationTransaction`]);
-//! - the session settings in effect (`SET`, `SET LOCAL`, `RESET`);
+//! - the search path in effect (`SET search_path`, `SET LOCAL`, `RESET`), which
+//!   decides what an unqualified name refers to ([`SearchPath`]);
 //! - the tables, columns, `NOT VALID` constraints and enum values that
 //!   earlier statements of the file created, found under the schema an
-//!   unqualified name resolves to ([`SearchPath`]).
+//!   unqualified name resolves to.
 //!
 //! A migration file with a dbmate (`-- migrate:up`, `-- migrate:down`) or goose
 //! (`-- +goose Up`, `-- +goose Down`) marker is split into sections. Each
 //! section is its own transaction and session, and what one section creates is
-//! not visible to another.
+//! not visible to another. The statements before the first marker are never
+//! run by the migration runner: they have no transaction, create nothing and
+//! are not checked ([`StatementScope::is_inert`]).
 //!
 //! State tracking is conservative. A statement the parser rejected, a
-//! statement it has no grammar for, a `CALL` and a `set_config` call leave the
-//! transaction state untouched and mark the settings incomplete
-//! ([`SessionSettings::is_complete`]). A rollback takes back what it undoes.
-//! A scope without a file context (the `scythe lint` path) reports
-//! [`TransactionState::Unknown`] and no created objects, so rules that depend
-//! on it stay silent there.
+//! statement it has no grammar for (a `DO` block), a `CALL` and a `set_config`
+//! call that can reach `search_path` leave the transaction state untouched and
+//! make the search path unknown for the rest of the section: no unqualified
+//! name then resolves to something the file created, so a rule does not
+//! exempt it. A rollback takes back what it undoes. A scope without a file
+//! context (the `scythe lint` path) reports [`TransactionState::Unknown`] and
+//! no created objects, so rules that depend on it stay silent there.
 
 mod facts;
 mod machine;
@@ -35,12 +39,12 @@ mod names;
 mod settings;
 mod statement_text;
 
+use scythe_core::maintenance::MaintenanceKind;
 use sqlparser::ast::{Ident, ObjectName};
 
-pub use facts::{AddedEnumValue, DeclaredColumn};
+pub use facts::{AddedEnumValue, TableColumn};
 pub use markers::MigrationTransaction;
 pub use names::{ObjectKey, QualifiedName, SearchPath};
-pub use settings::{SessionSettings, SettingValue};
 
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
@@ -72,19 +76,12 @@ pub enum TransactionState {
     Inside {
         id: TransactionId,
         origin: TransactionOrigin,
-        /// Savepoints established and not yet released.
-        savepoint_depth: usize,
     },
     /// No file context is available.
     Unknown,
 }
 
 impl TransactionState {
-    /// Whether the statement is inside a transaction block.
-    pub fn is_inside(&self) -> bool {
-        matches!(self, Self::Inside { .. })
-    }
-
     /// Who opened the transaction the statement is inside of.
     pub fn origin(&self) -> Option<TransactionOrigin> {
         match self {
@@ -106,8 +103,8 @@ pub enum StatementView<'a> {
     Parsed(&'a sqlparser::ast::Statement),
     /// A recognised maintenance statement the parser has no grammar for
     /// (`REINDEX`, `CLUSTER`, `DO`, `VACUUM (...)`): it changes no tracked
-    /// state, but it may change a setting.
-    Maintenance,
+    /// state, and only a `DO` block may change the search path.
+    Maintenance(MaintenanceKind),
     /// A statement the parser rejected.
     Unknown,
 }
@@ -124,15 +121,24 @@ pub struct FileOptions {
 pub struct StatementState {
     /// Whether the statement runs in a transaction, before it takes effect.
     pub transaction: TransactionState,
-    /// The settings in effect when the statement runs.
-    pub settings: SessionSettings,
+    /// The search path unqualified names resolve through when the statement
+    /// runs; unknown when something the audit does not follow may have changed
+    /// it.
+    search_path: SearchPath,
     section: usize,
+    /// The migration runner never runs the statement.
+    inert: bool,
     incompatible_in_transaction: Option<&'static str>,
 }
 
 impl StatementState {
-    fn search_path(&self) -> SearchPath {
-        SearchPath::from_setting(self.settings.get("search_path").and_then(SettingValue::effective))
+    fn at(&self, index: usize) -> At<'_> {
+        At {
+            index,
+            section: self.section,
+            transaction: self.transaction,
+            path: &self.search_path,
+        }
     }
 }
 
@@ -172,23 +178,19 @@ impl FileContext {
             }
             let state = StatementState {
                 transaction: machine.transaction(),
-                settings: machine.settings().clone(),
+                search_path: machine.search_path(),
                 section: current,
+                inert: sections.get(current).inert,
                 incompatible_in_transaction: statement_text(sql, starts, index)
                     .and_then(statement_text::incompatible_in_transaction),
             };
-            if let StatementView::Parsed(stmt) = view {
-                let path = state.search_path();
-                let at = At {
-                    index,
-                    section: current,
-                    transaction: state.transaction,
-                    path: &path,
-                };
-                facts.record(&at, stmt);
-            }
-            if let Some(since) = machine.apply(index, view) {
-                facts.roll_back(since, index, current);
+            if !state.inert {
+                if let StatementView::Parsed(stmt) = view {
+                    facts.record(&state.at(index), stmt);
+                }
+                if let Some(since) = machine.apply(index, view) {
+                    facts.roll_back(since, index, current);
+                }
             }
             states.push(state);
         }
@@ -214,25 +216,23 @@ impl FileContext {
         let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
             return false;
         };
-        let path = state.search_path();
         self.facts.objects.iter().any(|object| {
             object.kind == ObjectKind::Table
                 && object.life.visible_at(index, state.section)
-                && path.refers_to(&key, &object.name)
+                && state.search_path.refers_to(&key, &object.name)
         })
     }
 
-    /// Columns of `table` declared before statement `index`, in declaration
-    /// order, without the ones dropped, renamed or rolled back since.
-    pub fn columns_before(&self, table: &ObjectName, index: usize) -> impl Iterator<Item = &DeclaredColumn> {
-        let lookup = ObjectKey::from_object_name(table)
-            .zip(self.state(index))
-            .map(|(key, state)| (key, state.search_path(), state.section));
-        self.facts.columns.iter().filter(move |column| {
-            lookup.as_ref().is_some_and(|(key, path, section)| {
-                column.life.visible_at(index, *section) && path.refers_to(key, &column.table)
-            })
-        })
+    /// The columns of `table` at statement `index`, in table order. A table the
+    /// file created has the columns the file declared. Another table has the
+    /// `catalog` columns with the file's `DROP COLUMN`, `RENAME COLUMN` and
+    /// `ALTER COLUMN ... TYPE` applied, followed by the columns the file added.
+    /// Without a file context the `catalog` columns are returned as they are.
+    pub fn columns_at(&self, table: &ObjectName, index: usize, catalog: Vec<TableColumn>) -> Vec<TableColumn> {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(table), self.state(index)) else {
+            return catalog;
+        };
+        self.facts.columns_at(&state.at(index), &key, catalog)
     }
 
     /// Whether statement `index` can see a constraint named `constraint` on
@@ -247,12 +247,11 @@ impl FileContext {
         let (Some(table), Some(state)) = (ObjectKey::from_object_name(table), self.state(index)) else {
             return false;
         };
-        let path = state.search_path();
         let constraint = ObjectKey::from_ident(constraint);
         self.facts.not_valid_constraints.iter().any(|added| {
             added.name == constraint.name()
                 && added.life.visible_at(index, state.section)
-                && path.refers_to(&table, &added.table)
+                && state.search_path.refers_to(&table, &added.table)
                 && added.transaction.shares_transaction_with(transaction)
         })
     }
@@ -280,10 +279,11 @@ impl FileContext {
         })
     }
 
-    /// Whether the type `written` at statement `index` names `created`.
+    /// Whether the type `written` at statement `index` names `created`, or the
+    /// name a later `ALTER TYPE ... RENAME TO` gave it.
     pub fn type_names(&self, written: &ObjectKey, created: &QualifiedName, index: usize) -> bool {
         self.state(index)
-            .is_some_and(|state| state.search_path().refers_to(written, created))
+            .is_some_and(|state| self.facts.names_type(&state.at(index), written, created))
     }
 
     /// The names a catalog may hold the table `table` of statement `index`
@@ -292,7 +292,7 @@ impl FileContext {
         let (Some(key), Some(state)) = (ObjectKey::from_object_name(table), self.state(index)) else {
             return Vec::new();
         };
-        state.search_path().catalog_names(&key)
+        state.search_path.catalog_names(&key)
     }
 }
 
@@ -343,6 +343,12 @@ impl<'a> StatementScope<'a> {
             .map_or(TransactionState::Unknown, |state| state.transaction)
     }
 
+    /// Whether the migration runner never runs the statement: it comes before
+    /// the first dbmate or goose marker of the file. Nothing in it is checked.
+    pub fn is_inert(&self) -> bool {
+        self.state().is_some_and(|state| state.inert)
+    }
+
     /// Whether a table named `name` was created earlier in the file.
     pub fn table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.table_created_before(name, self.index)
@@ -360,14 +366,18 @@ impl<'a> StatementScope<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::matchers::test_support::{build_file, parse_with_starts};
+    use crate::audit::matchers::test_support::{build_file, build_file_with_unparsed, parse_with_starts};
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
     const PLAIN: MigrationTransaction = MigrationTransaction::Disabled;
 
+    fn is_inside(transaction: TransactionState) -> bool {
+        matches!(transaction, TransactionState::Inside { .. })
+    }
+
     fn inside(file: &FileContext, index: usize) -> bool {
-        file.state(index).unwrap().transaction.is_inside()
+        is_inside(file.state(index).unwrap().transaction)
     }
 
     fn name(sql: &str) -> ObjectName {
@@ -378,23 +388,40 @@ mod tests {
             .unwrap()
     }
 
-    fn effective(file: &FileContext, index: usize, setting: &str) -> Option<String> {
-        file.state(index)
-            .unwrap()
-            .settings
-            .get(setting)
-            .and_then(SettingValue::effective)
-            .map(str::to_string)
+    fn columns(file: &FileContext, table: &str, index: usize) -> Vec<TableColumn> {
+        file.columns_at(&name(table), index, Vec::new())
     }
 
     fn column_names(file: &FileContext, table: &str, index: usize) -> Vec<String> {
-        file.columns_before(&name(table), index)
-            .map(|column| column.name.clone())
+        columns(file, table, index)
+            .into_iter()
+            .map(|column| column.name)
             .collect()
     }
 
-    fn complete(file: &FileContext, index: usize) -> bool {
-        file.state(index).unwrap().settings.is_complete()
+    fn column_types(file: &FileContext, table: &str, index: usize) -> Vec<(String, Option<String>)> {
+        columns(file, table, index)
+            .into_iter()
+            .map(|column| (column.name, column.custom_type.map(|t| t.name().to_string())))
+            .collect()
+    }
+
+    fn catalog_column(name: &str, custom_type: Option<&str>) -> TableColumn {
+        TableColumn {
+            name: name.to_string(),
+            custom_type: custom_type.and_then(ObjectKey::from_text),
+        }
+    }
+
+    /// The file context of `sql`'s statements, with `views` replacing the ones
+    /// at the given positions: what the audit does not read.
+    fn build_with_views(sql: &str, replaced: &[(usize, StatementView<'static>)]) -> FileContext {
+        let (parsed, _) = parse_with_starts(sql);
+        let mut views: Vec<StatementView<'_>> = parsed.iter().map(StatementView::Parsed).collect();
+        for (position, view) in replaced {
+            views.insert(*position, *view);
+        }
+        FileContext::build("", FileOptions::default(), &[], &views)
     }
 
     #[test]
@@ -426,19 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn savepoints_nest_and_release() {
-        let file = build_file(
-            "BEGIN; SAVEPOINT a; SAVEPOINT b; SELECT 1; RELEASE SAVEPOINT b; SELECT 2; ROLLBACK TO SAVEPOINT a; SELECT 3; COMMIT;",
-            PLAIN,
-        );
-        let depth = |index: usize| match file.state(index).unwrap().transaction {
-            TransactionState::Inside { savepoint_depth, .. } => savepoint_depth,
-            other => panic!("statement {index} is {other:?}"),
-        };
-        assert_eq!([depth(3), depth(5), depth(7)], [2, 1, 1]);
-    }
-
-    #[test]
     fn nested_begin_does_not_open_a_second_transaction() {
         let file = build_file("BEGIN; BEGIN; SELECT 1; COMMIT; SELECT 2;", PLAIN);
         assert!(
@@ -455,7 +469,7 @@ mod tests {
         let file = build_file("BEGIN; SELECT 1; COMMIT AND CHAIN; SELECT 2; COMMIT;", PLAIN);
         let first = file.state(1).unwrap().transaction;
         let second = file.state(3).unwrap().transaction;
-        assert!(second.is_inside());
+        assert!(is_inside(second));
         assert!(!first.shares_transaction_with(&second));
     }
 
@@ -491,7 +505,7 @@ mod tests {
         );
         let tx = |index: usize| file.state(index).unwrap().transaction;
         assert!(tx(0).shares_transaction_with(&tx(1)));
-        assert!(tx(2).is_inside());
+        assert!(is_inside(tx(2)));
         assert!(!tx(1).shares_transaction_with(&tx(2)));
     }
 
@@ -527,174 +541,6 @@ mod tests {
         assert_eq!(state.origin(), Some(TransactionOrigin::MultiStatement));
         assert!(state.shares_transaction_with(&several.state(1).unwrap().transaction));
         assert!(!inside(&single, 0));
-    }
-
-    #[test]
-    fn a_section_starts_a_new_session_and_ends_the_open_transaction() {
-        let file = build_file(
-            "-- migrate:up\nSET lock_timeout = '5s';\nBEGIN;\nSELECT 1;\n-- migrate:down\nSELECT 2;\n",
-            PLAIN,
-        );
-        assert_eq!(effective(&file, 2, "lock_timeout").as_deref(), Some("5s"));
-        assert!(inside(&file, 2));
-        assert_eq!(effective(&file, 3, "lock_timeout"), None);
-        assert!(!inside(&file, 3));
-    }
-
-    #[test]
-    fn set_persists_and_set_local_ends_at_commit() {
-        let file = build_file(
-            "SET lock_timeout = '5s'; BEGIN; SET LOCAL statement_timeout = 0; SELECT 1; COMMIT; SELECT 2;",
-            PLAIN,
-        );
-        assert_eq!(effective(&file, 3, "lock_timeout").as_deref(), Some("5s"));
-        assert_eq!(effective(&file, 3, "statement_timeout").as_deref(), Some("0"));
-        assert_eq!(effective(&file, 5, "lock_timeout").as_deref(), Some("5s"));
-        assert_eq!(effective(&file, 5, "statement_timeout"), None);
-    }
-
-    #[test]
-    fn set_local_over_a_session_value_returns_to_it_at_commit() {
-        let file = build_file(
-            "SET lock_timeout = '5s'; BEGIN; SET LOCAL lock_timeout = '1s'; COMMIT; SELECT 1;",
-            PLAIN,
-        );
-        let during = file.state(3).unwrap().settings.get("lock_timeout").unwrap().clone();
-        assert_eq!(
-            during,
-            SettingValue {
-                session: Some("5s".to_string()),
-                local: Some("1s".to_string())
-            }
-        );
-        assert_eq!(effective(&file, 3, "lock_timeout").as_deref(), Some("1s"));
-        assert_eq!(effective(&file, 4, "lock_timeout").as_deref(), Some("5s"));
-        assert_eq!(file.state(4).unwrap().settings.get("lock_timeout").unwrap().local, None);
-    }
-
-    #[test]
-    fn session_set_after_set_local_replaces_it_and_outlives_the_transaction() {
-        let file = build_file(
-            "BEGIN; SET LOCAL lock_timeout = '1s'; SET lock_timeout = '9s'; COMMIT; SELECT 1;",
-            PLAIN,
-        );
-        assert_eq!(effective(&file, 3, "lock_timeout").as_deref(), Some("9s"));
-        assert_eq!(effective(&file, 4, "lock_timeout").as_deref(), Some("9s"));
-    }
-
-    #[test]
-    fn rollback_restores_both_the_session_and_the_local_value() {
-        let file = build_file(
-            "SET lock_timeout = '5s'; BEGIN; SET LOCAL lock_timeout = '1s'; SET lock_timeout = '9s'; ROLLBACK; SELECT 1;",
-            PLAIN,
-        );
-        assert_eq!(effective(&file, 4, "lock_timeout").as_deref(), Some("9s"));
-        assert_eq!(effective(&file, 5, "lock_timeout").as_deref(), Some("5s"));
-    }
-
-    #[test]
-    fn set_local_outside_a_transaction_has_no_effect() {
-        let file = build_file("SET LOCAL lock_timeout = '5s'; SELECT 1;", PLAIN);
-        assert_eq!(effective(&file, 1, "lock_timeout"), None);
-    }
-
-    #[test]
-    fn session_set_inside_a_rolled_back_transaction_is_undone() {
-        let file = build_file("BEGIN; SET lock_timeout = '5s'; SELECT 1; ROLLBACK; SELECT 2;", PLAIN);
-        assert_eq!(effective(&file, 2, "lock_timeout").as_deref(), Some("5s"));
-        assert_eq!(effective(&file, 4, "lock_timeout"), None);
-    }
-
-    #[test]
-    fn commit_and_chain_keeps_session_values_and_drops_local_ones() {
-        let file = build_file(
-            "SET lock_timeout = '5s'; BEGIN; SET LOCAL lock_timeout = '1s'; COMMIT AND CHAIN; SET lock_timeout = '9s'; ROLLBACK; SELECT 1;",
-            PLAIN,
-        );
-        assert_eq!(effective(&file, 3, "lock_timeout").as_deref(), Some("1s"));
-        assert_eq!(effective(&file, 4, "lock_timeout").as_deref(), Some("5s"));
-        assert!(inside(&file, 4));
-        assert_eq!(effective(&file, 5, "lock_timeout").as_deref(), Some("9s"));
-        assert_eq!(effective(&file, 6, "lock_timeout").as_deref(), Some("5s"));
-        assert!(!inside(&file, 6));
-    }
-
-    #[test]
-    fn reset_and_set_to_default_clear_a_setting() {
-        let file = build_file(
-            "SET lock_timeout = '5s'; RESET lock_timeout; SELECT 1; SET LOCK_TIMEOUT TO '1s'; SET lock_timeout TO DEFAULT; SELECT 2;",
-            PLAIN,
-        );
-        assert_eq!(effective(&file, 2, "lock_timeout"), None);
-        assert_eq!(effective(&file, 3, "lock_timeout"), None);
-        assert_eq!(effective(&file, 5, "lock_timeout"), None);
-    }
-
-    #[test]
-    fn settings_are_keyed_by_their_full_name() {
-        let file = build_file(
-            "SET app.tenant = 'a'; SET other.tenant = 'b'; RESET other.tenant; SELECT 1;",
-            PLAIN,
-        );
-        assert_eq!(effective(&file, 2, "app.tenant").as_deref(), Some("a"));
-        assert_eq!(effective(&file, 2, "other.tenant").as_deref(), Some("b"));
-        assert_eq!(effective(&file, 3, "app.tenant").as_deref(), Some("a"));
-        assert_eq!(effective(&file, 3, "other.tenant"), None);
-        assert_eq!(effective(&file, 3, "tenant"), None);
-    }
-
-    #[test]
-    fn unknown_statement_marks_settings_incomplete_and_keeps_the_transaction() {
-        let (parsed, _) = parse_with_starts("BEGIN; SELECT 1; COMMIT;");
-        let views = [
-            StatementView::Parsed(&parsed[0]),
-            StatementView::Unknown,
-            StatementView::Parsed(&parsed[1]),
-            StatementView::Parsed(&parsed[2]),
-        ];
-        let file = FileContext::build("", FileOptions::default(), &[], &views);
-        assert!(file.state(2).unwrap().transaction.is_inside());
-        assert!(complete(&file, 0));
-        assert!(!complete(&file, 2));
-    }
-
-    #[test]
-    fn maintenance_statement_marks_settings_incomplete() {
-        let (parsed, _) = parse_with_starts("SELECT 1; SELECT 2;");
-        let views = [
-            StatementView::Parsed(&parsed[0]),
-            StatementView::Maintenance,
-            StatementView::Parsed(&parsed[1]),
-        ];
-        let file = FileContext::build("", FileOptions::default(), &[], &views);
-        assert!(complete(&file, 1));
-        assert!(!complete(&file, 2));
-    }
-
-    #[test]
-    fn set_config_and_call_mark_settings_incomplete() {
-        let cases = [
-            "SELECT set_config('app.tenant', '1', false); SELECT 1;",
-            "SELECT 1 WHERE EXISTS (SELECT pg_catalog.SET_CONFIG('search_path', 'archive', true)); SELECT 1;",
-            "WITH c AS (SELECT set_config('app.tenant', '1', true)) SELECT 1 FROM c; SELECT 1;",
-            "CALL switch_tenant(1); SELECT 1;",
-        ];
-        for sql in cases {
-            let file = build_file(sql, PLAIN);
-            assert!(complete(&file, 0), "{sql}");
-            assert!(!complete(&file, 1), "{sql}");
-        }
-        assert!(complete(&build_file("SELECT upper('a'); SELECT 1;", PLAIN), 1));
-    }
-
-    #[test]
-    fn rollback_to_marks_settings_incomplete() {
-        let file = build_file(
-            "BEGIN; SAVEPOINT s; SET lock_timeout = '1s'; ROLLBACK TO s; SELECT 1; COMMIT;",
-            PLAIN,
-        );
-        assert!(complete(&file, 3));
-        assert!(!complete(&file, 4));
     }
 
     #[test]
@@ -754,12 +600,8 @@ mod tests {
             "CREATE TABLE diary (id BIGINT, m Mood); ALTER TABLE diary ADD COLUMN n mood; SELECT 1;",
             PLAIN,
         );
-        let columns: Vec<(String, Option<String>)> = file
-            .columns_before(&name("diary"), 2)
-            .map(|c| (c.name.clone(), c.custom_type.as_ref().map(|t| t.name().to_string())))
-            .collect();
         assert_eq!(
-            columns,
+            column_types(&file, "diary", 2),
             [
                 ("id".to_string(), None),
                 ("m".to_string(), Some("mood".to_string())),
@@ -774,9 +616,9 @@ mod tests {
             "CREATE TABLE diary (a mood[], b \"Mood\", c public.mood); SELECT 1;",
             PLAIN,
         );
-        let types: Vec<Option<ObjectKey>> = file
-            .columns_before(&name("diary"), 1)
-            .map(|c| c.custom_type.clone())
+        let types: Vec<Option<ObjectKey>> = columns(&file, "diary", 1)
+            .into_iter()
+            .map(|column| column.custom_type)
             .collect();
         assert_eq!(types.len(), 3);
         assert_eq!(types[0], None);
@@ -823,11 +665,10 @@ mod tests {
             "CREATE TABLE diary (m mood); ALTER TABLE diary RENAME COLUMN m TO feeling; SELECT 1;",
             PLAIN,
         );
-        let renamed: Vec<(String, Option<String>)> = file
-            .columns_before(&name("diary"), 2)
-            .map(|c| (c.name.clone(), c.custom_type.as_ref().map(|t| t.name().to_string())))
-            .collect();
-        assert_eq!(renamed, [("feeling".to_string(), Some("mood".to_string()))]);
+        assert_eq!(
+            column_types(&file, "diary", 2),
+            [("feeling".to_string(), Some("mood".to_string()))]
+        );
     }
 
     #[test]
@@ -887,7 +728,7 @@ mod tests {
         assert!(!file.not_valid_constraint_added_in(&name("invoices"), &constraint, &transaction, 4));
         let value = file.enum_values_before(4).next().unwrap();
         assert_eq!((value.enum_type.name(), value.value.as_str()), ("mood", "ok"));
-        assert!(value.transaction.is_inside());
+        assert!(is_inside(value.transaction));
     }
 
     #[test]
@@ -905,6 +746,342 @@ mod tests {
         let file = build_file("SELECT 1;\nCREATE INDEX CONCURRENTLY i ON t (c);\nVACUUM t;", PLAIN);
         let labels: Vec<Option<&str>> = (0..3).map(|i| file.scope(i).incompatible_in_transaction()).collect();
         assert_eq!(labels, [None, Some("CREATE INDEX CONCURRENTLY"), Some("VACUUM")]);
+    }
+
+    fn key(text: &str) -> ObjectKey {
+        ObjectKey::from_object_name(&name(text)).unwrap()
+    }
+
+    /// Whether `table` was created before statement `index`, for each table.
+    fn created(file: &FileContext, index: usize, tables: &[&str]) -> Vec<bool> {
+        tables
+            .iter()
+            .map(|table| file.table_created_before(&name(table), index))
+            .collect()
+    }
+
+    #[test]
+    fn a_later_rollback_over_the_same_span_does_not_bring_back_what_an_earlier_one_discarded() {
+        let cases = [
+            "BEGIN; SAVEPOINT s; CREATE TABLE posts (id BIGINT); ROLLBACK TO s; CREATE INDEX i ON posts (id); ROLLBACK;",
+            "BEGIN; SAVEPOINT s; CREATE TABLE posts (id BIGINT); ROLLBACK TO s; CREATE INDEX i ON posts (id); ROLLBACK TO s; SELECT 1; COMMIT;",
+        ];
+        for sql in cases {
+            let file = build_file(sql, PLAIN);
+            assert_eq!(created(&file, 3, &["posts"]), [true], "{sql}");
+            assert_eq!(created(&file, 4, &["posts"]), [false], "{sql}");
+            assert_eq!(created(&file, 5, &["posts"]), [false], "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_drop_a_savepoint_rollback_undid_stays_undone_after_a_full_rollback() {
+        let file = build_file(
+            "CREATE TABLE posts (id BIGINT); BEGIN; SAVEPOINT s; DROP TABLE posts; ROLLBACK TO s; SELECT 1; ROLLBACK; SELECT 2;",
+            PLAIN,
+        );
+        assert_eq!(created(&file, 4, &["posts"]), [false]);
+        assert_eq!(created(&file, 5, &["posts"]), [true]);
+        assert_eq!(created(&file, 7, &["posts"]), [true]);
+        assert_eq!(column_names(&file, "posts", 7), ["id"]);
+    }
+
+    #[test]
+    fn a_rollback_to_an_outer_savepoint_undoes_the_inner_ones_too() {
+        let file = build_file(
+            "BEGIN; SAVEPOINT a; CREATE TABLE posts (id BIGINT); SAVEPOINT b; CREATE TABLE users (id BIGINT); RELEASE SAVEPOINT b; ROLLBACK TO a; SELECT 1; COMMIT;",
+            PLAIN,
+        );
+        assert_eq!(created(&file, 6, &["posts", "users"]), [true, true]);
+        assert_eq!(created(&file, 7, &["posts", "users"]), [false, false]);
+    }
+
+    #[test]
+    fn statements_before_the_first_marker_are_inert_and_create_nothing() {
+        let sql = "CREATE TABLE posts (id BIGINT);\n-- migrate:up\nCREATE INDEX i ON posts (id);\n";
+        let file = build_file(sql, MigrationTransaction::PerFile);
+        assert!(file.scope(0).is_inert());
+        assert!(!inside(&file, 0));
+        assert!(!file.scope(1).is_inert());
+        assert!(inside(&file, 1));
+        assert_eq!(created(&file, 1, &["posts"]), [false]);
+
+        let plain = build_file(
+            "CREATE TABLE posts (id BIGINT);\nSELECT 1;",
+            MigrationTransaction::PerFile,
+        );
+        assert!(!plain.scope(0).is_inert());
+        assert!(!StatementScope::none().is_inert());
+    }
+
+    #[test]
+    fn a_section_starts_a_new_session_and_ends_the_open_transaction() {
+        let file = build_file(
+            "-- migrate:up\nSET search_path = archive;\nBEGIN;\nCREATE TABLE posts (id BIGINT);\n-- migrate:down\nCREATE TABLE users (id BIGINT);\nSELECT 1;\n",
+            PLAIN,
+        );
+        assert!(inside(&file, 2));
+        assert!(!inside(&file, 3));
+        assert_eq!(created(&file, 4, &["public.users", "archive.users"]), [true, false]);
+    }
+
+    #[test]
+    fn a_quoted_search_path_schema_keeps_its_case() {
+        let file = build_file(
+            "SET search_path = \"Tenant\", public; CREATE TABLE posts (id BIGINT); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(
+            created(&file, 2, &["\"Tenant\".posts", "tenant.posts", "posts"]),
+            [true, false, true]
+        );
+    }
+
+    #[test]
+    fn an_empty_search_path_resolves_no_unqualified_name() {
+        let file = build_file(
+            "SET search_path = ''; CREATE TABLE public.posts (id BIGINT); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(created(&file, 2, &["public.posts", "posts"]), [true, false]);
+    }
+
+    #[test]
+    fn a_search_path_list_splits_on_commas_outside_quotes_only() {
+        let file = build_file(
+            "SET search_path = '\"my,schema\", public'; CREATE TABLE posts (id BIGINT); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(created(&file, 2, &["\"my,schema\".posts", "posts"]), [true, true]);
+    }
+
+    #[test]
+    fn set_local_to_default_returns_to_the_session_search_path_at_commit() {
+        let file = build_file(
+            "SET search_path = archive; BEGIN; SET LOCAL search_path TO DEFAULT; CREATE TABLE posts (id BIGINT); COMMIT; CREATE TABLE users (id BIGINT); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(
+            created(
+                &file,
+                6,
+                &["public.posts", "archive.posts", "archive.users", "public.users"]
+            ),
+            [true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn a_search_path_set_in_a_rolled_back_transaction_or_savepoint_is_undone() {
+        let transaction = build_file(
+            "BEGIN; SET search_path = archive; ROLLBACK; CREATE TABLE posts (id BIGINT); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(
+            created(&transaction, 4, &["public.posts", "archive.posts"]),
+            [true, false]
+        );
+        let savepoint = build_file(
+            "BEGIN; SAVEPOINT s; SET search_path = archive; ROLLBACK TO s; CREATE TABLE posts (id BIGINT); SELECT 1; COMMIT;",
+            PLAIN,
+        );
+        assert_eq!(
+            created(&savepoint, 5, &["public.posts", "archive.posts"]),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn a_statement_the_audit_does_not_read_makes_unqualified_names_unresolvable() {
+        let sql = "BEGIN; CREATE TABLE posts (id BIGINT); CREATE INDEX i ON posts (id); COMMIT;";
+        for view in [StatementView::Unknown, StatementView::Maintenance(MaintenanceKind::Do)] {
+            let file = build_with_views(sql, &[(2, view)]);
+            assert_eq!(created(&file, 2, &["posts", "public.posts"]), [true, true]);
+            assert_eq!(created(&file, 3, &["posts", "public.posts"]), [false, true]);
+            assert!(inside(&file, 3));
+        }
+    }
+
+    #[test]
+    fn maintenance_statements_other_than_do_keep_the_search_path_known() {
+        let sql = "BEGIN; CREATE TABLE posts (id BIGINT); CREATE INDEX i ON posts (id); COMMIT;";
+        for kind in [
+            MaintenanceKind::Reindex,
+            MaintenanceKind::Cluster,
+            MaintenanceKind::CreatePublication,
+            MaintenanceKind::Vacuum,
+        ] {
+            let file = build_with_views(sql, &[(2, StatementView::Maintenance(kind))]);
+            assert_eq!(created(&file, 3, &["posts", "public.posts"]), [true, true], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_file_creates_under_an_unknown_search_path_is_found_by_its_qualified_name_only() {
+        let file = build_with_views(
+            "SELECT 1; CREATE TABLE posts (id BIGINT); CREATE TABLE public.users (id BIGINT); SELECT 2;",
+            &[(0, StatementView::Maintenance(MaintenanceKind::Do))],
+        );
+        assert_eq!(
+            created(&file, 4, &["posts", "public.posts", "users", "public.users"]),
+            [false, false, false, true]
+        );
+        assert!(column_names(&file, "posts", 4).is_empty());
+    }
+
+    #[test]
+    fn set_config_and_call_that_can_reach_search_path_make_unqualified_names_unresolvable() {
+        let reaching = [
+            "SELECT set_config('search_path', 'archive', false);",
+            "SELECT pg_catalog.set_config(setting_name, 'archive', false) FROM settings;",
+            "WITH c AS (SELECT set_config('search_path', 'archive', true)) SELECT 1 FROM c;",
+            "SELECT * FROM set_config('search_path', 'archive', false);",
+            "CALL switch_tenant(1);",
+        ];
+        for statement in reaching {
+            let file = build_file(&format!("CREATE TABLE posts (id BIGINT); {statement} SELECT 1;"), PLAIN);
+            assert_eq!(created(&file, 1, &["posts"]), [true], "{statement}");
+            assert_eq!(
+                created(&file, 2, &["posts", "public.posts"]),
+                [false, true],
+                "{statement}"
+            );
+        }
+        let harmless = [
+            "SELECT set_config('app.tenant', '1', false);",
+            "SELECT * FROM set_config('app.tenant', '1', false);",
+            "SELECT upper('a');",
+        ];
+        for statement in harmless {
+            let file = build_file(&format!("CREATE TABLE posts (id BIGINT); {statement} SELECT 1;"), PLAIN);
+            assert_eq!(created(&file, 2, &["posts"]), [true], "{statement}");
+        }
+    }
+
+    #[test]
+    fn alter_table_set_schema_is_a_statement_the_audit_does_not_read() {
+        let file = build_file_with_unparsed(
+            &[
+                "CREATE TABLE posts (id BIGINT)",
+                "ALTER TABLE posts SET SCHEMA archive",
+                "SELECT 1",
+            ],
+            PLAIN,
+        );
+        assert_eq!(created(&file, 1, &["posts"]), [true]);
+        assert_eq!(created(&file, 2, &["posts"]), [false]);
+    }
+
+    #[test]
+    fn alter_column_type_changes_the_declared_type_and_keeps_the_column_in_place() {
+        let file = build_file(
+            "CREATE TABLE diary (id BIGINT, m mood); ALTER TABLE diary ALTER COLUMN m TYPE text; ALTER TABLE diary ALTER COLUMN id SET DATA TYPE mood; SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(
+            column_types(&file, "diary", 2),
+            [("id".to_string(), None), ("m".to_string(), None)]
+        );
+        assert_eq!(
+            column_types(&file, "diary", 3),
+            [("id".to_string(), Some("mood".to_string())), ("m".to_string(), None)]
+        );
+    }
+
+    #[test]
+    fn a_renamed_column_keeps_its_position() {
+        let file = build_file(
+            "CREATE TABLE diary (a BIGINT, b TEXT, c TEXT); ALTER TABLE diary RENAME COLUMN a TO z; SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(column_names(&file, "diary", 2), ["z", "b", "c"]);
+    }
+
+    #[test]
+    fn alter_type_rename_to_keeps_the_type_under_its_new_name() {
+        let file = build_file(
+            "ALTER TYPE mood ADD VALUE 'ok'; ALTER TYPE mood RENAME TO feeling; ALTER TYPE feeling ADD VALUE 'fine'; ALTER TYPE feeling RENAME TO emotion; SELECT 1;",
+            PLAIN,
+        );
+        let values: Vec<(String, String)> = file
+            .enum_values_before(4)
+            .map(|added| (added.enum_type.name().to_string(), added.value.clone()))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("mood".to_string(), "ok".to_string()),
+                ("mood".to_string(), "fine".to_string())
+            ]
+        );
+        let enum_type = &file.enum_values_before(4).next().unwrap().enum_type;
+        let names = |written: &str, index: usize| file.type_names(&key(written), enum_type, index);
+        assert_eq!(
+            [names("mood", 1), names("feeling", 1), names("emotion", 1)],
+            [true, false, false]
+        );
+        assert_eq!(
+            [names("mood", 2), names("feeling", 2), names("emotion", 2)],
+            [true, true, false]
+        );
+        assert_eq!(
+            [names("mood", 4), names("feeling", 4), names("emotion", 4)],
+            [true, true, true]
+        );
+        assert!(!names("other", 4));
+    }
+
+    #[test]
+    fn a_rolled_back_type_rename_is_undone() {
+        let file = build_file(
+            "ALTER TYPE mood ADD VALUE 'ok'; BEGIN; ALTER TYPE mood RENAME TO feeling; ROLLBACK; SELECT 1;",
+            PLAIN,
+        );
+        let enum_type = &file.enum_values_before(4).next().unwrap().enum_type;
+        assert!(!file.type_names(&key("feeling"), enum_type, 4));
+        assert!(file.type_names(&key("feeling"), enum_type, 3));
+    }
+
+    #[test]
+    fn catalog_columns_follow_the_alterations_of_the_file() {
+        let catalog = || {
+            vec![
+                catalog_column("id", None),
+                catalog_column("note", None),
+                catalog_column("m", Some("mood")),
+            ]
+        };
+        let file = build_file(
+            "ALTER TABLE diary ADD COLUMN n text; ALTER TABLE diary DROP COLUMN note; ALTER TABLE diary RENAME COLUMN id TO key; ALTER TABLE diary ALTER COLUMN m TYPE text; SELECT 1;",
+            PLAIN,
+        );
+        let at = |index: usize| file.columns_at(&name("diary"), index, catalog());
+        let names = |columns: Vec<TableColumn>| -> Vec<String> { columns.into_iter().map(|c| c.name).collect() };
+        assert_eq!(names(at(0)), ["id", "note", "m"]);
+        assert_eq!(names(at(1)), ["id", "note", "m", "n"]);
+        assert_eq!(names(at(4)), ["key", "m", "n"]);
+        assert_eq!(at(3)[1], catalog_column("m", Some("mood")));
+        assert_eq!(at(4)[1], catalog_column("m", None));
+    }
+
+    #[test]
+    fn a_table_the_file_created_does_not_take_catalog_columns() {
+        let file = build_file(
+            "CREATE TABLE diary (code TEXT); ALTER TABLE diary ADD COLUMN n text; SELECT 1;",
+            PLAIN,
+        );
+        let columns = file.columns_at(&name("diary"), 2, vec![catalog_column("id", None)]);
+        assert_eq!(columns.into_iter().map(|c| c.name).collect::<Vec<_>>(), ["code", "n"]);
+    }
+
+    #[test]
+    fn catalog_columns_are_returned_as_they_are_without_a_file_context_and_after_a_rolled_back_drop() {
+        let catalog = vec![catalog_column("id", None)];
+        let file = build_file("BEGIN; ALTER TABLE diary DROP COLUMN id; ROLLBACK; SELECT 1;", PLAIN);
+        assert!(file.columns_at(&name("diary"), 2, catalog.clone()).is_empty());
+        assert_eq!(file.columns_at(&name("diary"), 3, catalog.clone()), catalog);
+        let no_file = FileContext::build("", FileOptions::default(), &[], &[]);
+        assert_eq!(no_file.columns_at(&name("diary"), 0, catalog.clone()), catalog);
     }
 
     #[test]

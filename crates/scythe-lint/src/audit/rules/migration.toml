@@ -261,7 +261,7 @@ category = "migration"
 severity = "error"
 dialects = ["postgres"]
 cwe = []
-description = "CREATE INDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, REINDEX CONCURRENTLY, REINDEX DATABASE/SYSTEM/SCHEMA, CLUSTER without a table, VACUUM, CREATE/DROP DATABASE, CREATE/DROP TABLESPACE, CREATE/DROP SUBSCRIPTION, ALTER SYSTEM and DETACH PARTITION CONCURRENTLY cannot run inside a transaction block — in an explicit BEGIN … COMMIT, in a file section the migration runner wraps in a transaction, or in a dbmate transaction:false section that holds other statements (sent as one implicit transaction), they fail at deploy time. Fires under `scythe audit` only"
+description = "CREATE INDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, REINDEX CONCURRENTLY, REINDEX DATABASE/SYSTEM/SCHEMA, CLUSTER without a table, VACUUM, CREATE/DROP DATABASE, CREATE/DROP TABLESPACE, CREATE/DROP SUBSCRIPTION, ALTER SYSTEM, ALTER DATABASE SET TABLESPACE and DETACH PARTITION CONCURRENTLY cannot run inside a transaction block — in an explicit BEGIN … COMMIT, in a file section the migration runner wraps in a transaction, or in a dbmate transaction:false section that holds other statements (sent as one implicit transaction), they fail at deploy time. Fires under `scythe audit` only"
 message = "{statement} cannot run inside a transaction block — {scope}"
 matcher = "transaction_incompatible_statement"
 

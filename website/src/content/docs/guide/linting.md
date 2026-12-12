@@ -8,7 +8,7 @@ Scythe includes 24 built-in lint rules plus sqruff integration for SQL style and
 `SC-CHK01`), so `scythe lint` runs all 62 built-in rules together -- see [Audit](/scythe/guide/audit/)
 for the audit-only catalog.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of that 61. They
+The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of that 62. They
 live in separate registries, fire only from [`scythe check`](/scythe/guide/cli-reference/#check), and
 never appear in `scythe lint` or `scythe audit --list-rules` output. See the
 [lint rules reference](/scythe/reference/lint-rules/) for both catalogs.

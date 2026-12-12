@@ -38,6 +38,9 @@ pub(super) struct Section {
     start: usize,
     /// The transaction the runner opens around the section's statements.
     pub(super) wrap: Option<TransactionOrigin>,
+    /// The runner never runs the section's statements: the text before the
+    /// first marker of a dbmate or goose file.
+    pub(super) inert: bool,
 }
 
 /// The sections of one file, in order.
@@ -75,30 +78,37 @@ impl MigrationTransaction {
                 .iter()
                 .filter(|start| (marker.start..end).contains(*start))
                 .count();
+            let inert = position == 0 && !markers.sections.is_empty();
             sections.push(Section {
                 start: marker.start,
-                wrap: self.wrap(&markers, marker, statements),
+                wrap: if inert {
+                    None
+                } else {
+                    self.wrap(&markers, marker, statements)
+                },
+                inert,
             });
         }
         Sections(sections)
     }
 
     fn wrap(self, markers: &Markers, section: &SectionMarker, statements: usize) -> Option<TransactionOrigin> {
+        if markers.file_opts_out {
+            return None;
+        }
         let wrapped_by_default = match self {
-            Self::Disabled => return None,
+            Self::Disabled => false,
             Self::PerFile => true,
             Self::Auto => markers.runner_file,
         };
-        if !wrapped_by_default || markers.file_opts_out {
-            return None;
-        }
-        if !section.opts_out {
+        if wrapped_by_default && !section.opts_out {
             return Some(TransactionOrigin::Runner);
         }
         // dbmate sends the statements of a `transaction:false` section to the
         // server as one multi-statement string, which PostgreSQL runs as one
-        // implicit transaction. A single statement is its own transaction.
-        (section.sent_as_one_string && statements > 1).then_some(TransactionOrigin::MultiStatement)
+        // implicit transaction, whether or not the runner wraps files. A single
+        // statement is its own transaction.
+        (section.opts_out && section.sent_as_one_string && statements > 1).then_some(TransactionOrigin::MultiStatement)
     }
 }
 
@@ -225,16 +235,74 @@ mod tests {
         let sql = "-- migrate:up\nSELECT 1;\n-- migrate:down transaction:false\nSELECT 2;\n";
         assert_eq!(
             wraps(MigrationTransaction::Auto, sql),
-            [Some(TransactionOrigin::Runner), Some(TransactionOrigin::Runner), None]
+            [None, Some(TransactionOrigin::Runner), None]
         );
         let goose = "-- +goose Up\nSELECT 1;\n-- +goose Down\nSELECT 2;\n";
         assert_eq!(
             wraps(MigrationTransaction::Auto, goose),
-            [
-                Some(TransactionOrigin::Runner),
-                Some(TransactionOrigin::Runner),
-                Some(TransactionOrigin::Runner)
-            ]
+            [None, Some(TransactionOrigin::Runner), Some(TransactionOrigin::Runner)]
+        );
+    }
+
+    #[test]
+    fn text_before_the_first_marker_is_inert_and_never_wrapped() {
+        let inert = |mode: MigrationTransaction, sql: &str| {
+            let sections = mode.sections(sql, &[]);
+            (0..sections.0.len())
+                .map(|index| (sections.get(index).inert, sections.get(index).wrap))
+                .collect::<Vec<_>>()
+        };
+        let runner = Some(TransactionOrigin::Runner);
+        for mode in [
+            MigrationTransaction::Auto,
+            MigrationTransaction::PerFile,
+            MigrationTransaction::Disabled,
+        ] {
+            let wrapped = if mode == MigrationTransaction::Disabled {
+                None
+            } else {
+                runner
+            };
+            assert_eq!(
+                inert(mode, "SELECT 1;\n-- migrate:up\nSELECT 2;"),
+                [(true, None), (false, wrapped)],
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            inert(MigrationTransaction::PerFile, "SELECT 1;"),
+            [(false, runner)],
+            "a file without a marker is one section that runs"
+        );
+        assert_eq!(
+            inert(
+                MigrationTransaction::Auto,
+                "-- +goose NO TRANSACTION\n-- +goose Up\nSELECT 1;"
+            ),
+            [(true, None), (false, None)]
+        );
+    }
+
+    #[test]
+    fn dbmate_multi_statement_section_is_detected_whatever_the_mode() {
+        let several = "-- migrate:up transaction:false\nSELECT 1;\nSELECT 2;\n";
+        let single = "-- migrate:up transaction:false\nSELECT 1;\n";
+        let wrapped_section = "-- migrate:up\nSELECT 1;\nSELECT 2;\n";
+        for mode in [
+            MigrationTransaction::Auto,
+            MigrationTransaction::PerFile,
+            MigrationTransaction::Disabled,
+        ] {
+            assert_eq!(
+                wraps(mode, several).pop().unwrap(),
+                Some(TransactionOrigin::MultiStatement),
+                "{mode:?}"
+            );
+            assert_eq!(wraps(mode, single).pop().unwrap(), None, "{mode:?}");
+        }
+        assert_eq!(
+            wraps(MigrationTransaction::Disabled, wrapped_section).pop().unwrap(),
+            None
         );
     }
 

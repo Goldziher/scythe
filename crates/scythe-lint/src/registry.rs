@@ -165,9 +165,11 @@ pub fn default_registry() -> RuleRegistry {
             panic!("canonical rule {}: {}", spec.id, e);
         }
         let unparsed_fn = matcher_reg.get_unparsed(&spec.matcher);
-        reg.register(Box::new(
-            audit::MatcherRule::new(spec, matcher_fn).with_unparsed(unparsed_fn),
-        ));
+        let mut rule = audit::MatcherRule::new(spec, matcher_fn);
+        if let Some(unparsed_fn) = unparsed_fn {
+            rule = rule.with_unparsed(unparsed_fn);
+        }
+        reg.register(Box::new(rule));
     }
 
     reg
@@ -341,11 +343,9 @@ mod tests {
         assert_eq!(reg.active_rules().len(), 1);
     }
 
-    /// 24 SQL lint rules (23 plus `SC-PARSE03`, added for #152/#167) + 38
-    /// canonical audit rules. This was the "58 built-in rules" figure quoted
-    /// across the README, the website, and the skills bundle; it is now 62
-    /// there too (out of this crate's territory to update). It moves only
-    /// when a rule a user can actually trigger is added or removed.
+    /// 24 SQL lint rules (23 plus `SC-PARSE03`) + 38 canonical audit rules: the
+    /// "62 built-in rules" figure quoted across the README and the website. It
+    /// moves only when a rule a user can actually trigger is added or removed.
     #[test]
     fn default_registry_has_62_rules() {
         let reg = default_registry();

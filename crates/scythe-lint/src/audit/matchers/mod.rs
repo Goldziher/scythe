@@ -30,6 +30,7 @@ pub mod security_definer_no_search_path;
 pub mod select_star_over_pii_columns;
 pub mod session_mutation;
 pub mod transaction_incompatible_statement;
+mod transaction_scope;
 pub mod truncate_cascade;
 pub mod unbounded_pattern;
 pub mod validate_constraint_same_transaction;

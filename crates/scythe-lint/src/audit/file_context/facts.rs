@@ -2,8 +2,8 @@
 //! created, and the statement spans a rollback undoes.
 
 use sqlparser::ast::{
-    AlterTableOperation, AlterTypeOperation, DataType, Ident, ObjectName, ObjectType, RenameTableNameKind, Statement,
-    TableConstraint,
+    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, DataType, Ident, ObjectName, ObjectType,
+    RenameTableNameKind, Statement, TableConstraint,
 };
 
 use super::TransactionState;
@@ -59,14 +59,16 @@ impl Lifetime {
         self.restored_at = None;
     }
 
-    /// Undo what the statements from `since` on did, at the rollback `at`.
+    /// Undo what the statements from `since` on did, at the rollback `at`. The
+    /// first rollback that undoes a statement is the one that counts: a later
+    /// rollback over the same span changes nothing.
     fn roll_back(&mut self, since: usize, at: usize, section: usize) {
         if self.section != section {
             return;
         }
         if self.created >= since {
-            self.discarded_at = Some(at);
-        } else if self.removed_at.is_some_and(|removed| removed >= since) {
+            self.discarded_at.get_or_insert(at);
+        } else if self.removed_at.is_some_and(|removed| removed >= since) && self.restored_at.is_none() {
             self.restored_at = Some(at);
         }
     }
@@ -90,19 +92,73 @@ pub(super) struct CreatedObject {
     pub(super) life: Lifetime,
 }
 
-/// A column declared by `CREATE TABLE` or `ALTER TABLE ... ADD COLUMN`.
-#[derive(Debug, Clone)]
-pub struct DeclaredColumn {
-    pub table: QualifiedName,
+/// A column of a table, as the file leaves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableColumn {
     /// The column's name, case-folded.
     pub name: String,
     /// The name of the column's type when it is a user-defined one (an enum, a
     /// domain, a composite); `None` for a built-in type and for an array
     /// (`mood[]` is not `mood`).
     pub custom_type: Option<ObjectKey>,
-    /// Index of the declaring statement.
-    pub statement_index: usize,
-    pub(super) life: Lifetime,
+}
+
+/// A column declared by `CREATE TABLE` or `ALTER TABLE ... ADD COLUMN`.
+#[derive(Debug, Clone)]
+pub(super) struct DeclaredColumn {
+    table: QualifiedName,
+    column: TableColumn,
+    /// The column's position among the table's columns: a renamed or retyped
+    /// column keeps the position it was declared in.
+    ordinal: usize,
+    life: Lifetime,
+}
+
+/// What a statement did to an existing column.
+#[derive(Debug, Clone)]
+enum ColumnChange {
+    /// `DROP COLUMN`.
+    Drop,
+    /// `RENAME COLUMN ... TO`: the new name.
+    Rename(String),
+    /// `ALTER COLUMN ... TYPE`: the new type.
+    Retype(Option<ObjectKey>),
+}
+
+impl ColumnChange {
+    /// The column after the change; `None` when it is gone.
+    fn applied_to(&self, column: &TableColumn) -> Option<TableColumn> {
+        match self {
+            Self::Drop => None,
+            Self::Rename(name) => Some(TableColumn {
+                name: name.clone(),
+                ..column.clone()
+            }),
+            Self::Retype(custom_type) => Some(TableColumn {
+                custom_type: custom_type.clone(),
+                ..column.clone()
+            }),
+        }
+    }
+}
+
+/// A change to a column the file may not have declared itself (a table that
+/// exists in the catalog).
+#[derive(Debug, Clone)]
+struct ColumnEdit {
+    table: QualifiedName,
+    /// The column's name before the change.
+    column: String,
+    change: ColumnChange,
+    life: Lifetime,
+}
+
+/// `ALTER TYPE ... RENAME TO`.
+#[derive(Debug, Clone)]
+struct TypeRename {
+    from: QualifiedName,
+    to: QualifiedName,
+    life: Lifetime,
 }
 
 /// A constraint added with `ADD CONSTRAINT ... NOT VALID`.
@@ -128,7 +184,9 @@ pub struct AddedEnumValue {
 #[derive(Debug, Default)]
 pub(super) struct Facts {
     pub(super) objects: Vec<CreatedObject>,
-    pub(super) columns: Vec<DeclaredColumn>,
+    columns: Vec<DeclaredColumn>,
+    column_edits: Vec<ColumnEdit>,
+    type_renames: Vec<TypeRename>,
     pub(super) not_valid_constraints: Vec<NotValidConstraint>,
     pub(super) enum_values: Vec<AddedEnumValue>,
 }
@@ -138,27 +196,31 @@ impl Facts {
         Self {
             objects: Vec::new(),
             columns: Vec::new(),
+            column_edits: Vec::new(),
+            type_renames: Vec::new(),
             not_valid_constraints: Vec::new(),
             enum_values: Vec::new(),
         }
     }
 
-    /// Record what statement `stmt` creates, changes or drops.
+    /// Record what statement `stmt` creates, changes or drops. A name the
+    /// search path cannot resolve (an unqualified one when the path is not
+    /// known) is not recorded.
     pub(super) fn record(&mut self, at: &At<'_>, stmt: &Statement) {
         match stmt {
             Statement::CreateTable(create) if !create.if_not_exists => {
-                let Some(key) = ObjectKey::from_object_name(&create.name) else {
+                let Some(table) = ObjectKey::from_object_name(&create.name).and_then(|key| at.path.resolve(&key))
+                else {
                     return;
                 };
-                let table = at.path.resolve(&key);
                 for column in &create.columns {
                     self.declare_column(at, &table, &column.name, &column.data_type);
                 }
                 self.create(at, ObjectKind::Table, table);
             }
             Statement::CreateType { name, .. } => {
-                if let Some(key) = ObjectKey::from_object_name(name) {
-                    self.create(at, ObjectKind::Type, at.path.resolve(&key));
+                if let Some(name) = ObjectKey::from_object_name(name).and_then(|key| at.path.resolve(&key)) {
+                    self.create(at, ObjectKind::Type, name);
                 }
             }
             Statement::Drop { object_type, names, .. } => self.drop_objects(at, object_type, names),
@@ -169,20 +231,7 @@ impl Facts {
                     }
                 }
             }
-            Statement::AlterType(alter) => {
-                if let (Some(key), AlterTypeOperation::AddValue(add)) =
-                    (ObjectKey::from_object_name(&alter.name), &alter.operation)
-                {
-                    let enum_type = self.existing_or_resolved(at, ObjectKind::Type, &key);
-                    self.enum_values.push(AddedEnumValue {
-                        enum_type,
-                        value: add.value.value.clone(),
-                        statement_index: at.index,
-                        transaction: at.transaction,
-                        life: Lifetime::new(at),
-                    });
-                }
-            }
+            Statement::AlterType(alter) => self.record_alter_type(at, alter),
             _ => {}
         }
     }
@@ -195,6 +244,8 @@ impl Facts {
             .iter_mut()
             .map(|fact| &mut fact.life)
             .chain(self.columns.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.column_edits.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.type_renames.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_valid_constraints.iter_mut().map(|fact| &mut fact.life))
             .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life));
         for life in lifetimes {
@@ -214,16 +265,24 @@ impl Facts {
     fn declare_column(&mut self, at: &At<'_>, table: &QualifiedName, name: &Ident, data_type: &DataType) {
         self.columns.push(DeclaredColumn {
             table: table.clone(),
-            name: ObjectKey::from_ident(name).name().to_string(),
-            custom_type: ObjectKey::from_data_type(data_type),
-            statement_index: at.index,
+            column: TableColumn {
+                name: ObjectKey::from_ident(name).name().to_string(),
+                custom_type: ObjectKey::from_data_type(data_type),
+            },
+            ordinal: self.columns.len(),
             life: Lifetime::new(at),
         });
     }
 
     /// The name of the object of `kind` that `key` refers to, when the file
     /// created one; else the name `key` resolves to through the search path.
-    fn existing_or_resolved(&self, at: &At<'_>, kind: ObjectKind, key: &ObjectKey) -> QualifiedName {
+    /// `None` when `key` is unqualified and the path has no schema to put it in.
+    fn existing_or_resolved(&self, at: &At<'_>, kind: ObjectKind, key: &ObjectKey) -> Option<QualifiedName> {
+        if kind == ObjectKind::Type
+            && let Some(original) = self.type_before_renames(at, key)
+        {
+            return Some(original);
+        }
         self.objects
             .iter()
             .find(|object| {
@@ -231,7 +290,27 @@ impl Facts {
                     && object.life.visible_at(at.index, at.section)
                     && at.path.refers_to(key, &object.name)
             })
-            .map_or_else(|| at.path.resolve(key), |object| object.name.clone())
+            .map(|object| object.name.clone())
+            .or_else(|| at.path.resolve(key))
+    }
+
+    /// The name the type `key` has when no `ALTER TYPE ... RENAME TO` is taken
+    /// into account, when one gave it its current name.
+    fn type_before_renames(&self, at: &At<'_>, key: &ObjectKey) -> Option<QualifiedName> {
+        let mut current = key.clone();
+        let mut original = None;
+        for rename in self
+            .type_renames
+            .iter()
+            .rev()
+            .filter(|rename| rename.life.visible_at(at.index, at.section))
+        {
+            if at.path.refers_to(&current, &rename.to) {
+                current = rename.from.key();
+                original = Some(rename.from.clone());
+            }
+        }
+        original
     }
 
     fn drop_objects(&mut self, at: &At<'_>, object_type: &ObjectType, names: &[ObjectName]) {
@@ -272,18 +351,34 @@ impl Facts {
     fn record_alter_table(&mut self, at: &At<'_>, table: &ObjectKey, operation: &AlterTableOperation) {
         match operation {
             AlterTableOperation::AddColumn { column_def, .. } => {
-                let table = self.existing_or_resolved(at, ObjectKind::Table, table);
-                self.declare_column(at, &table, &column_def.name, &column_def.data_type);
+                if let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table) {
+                    self.declare_column(at, &table, &column_def.name, &column_def.data_type);
+                }
             }
             AlterTableOperation::DropColumn { column_names, .. } => {
                 for name in column_names {
-                    self.remove_column(at, table, &ObjectKey::from_ident(name));
+                    self.change_column(at, table, &ObjectKey::from_ident(name), ColumnChange::Drop);
                 }
             }
             AlterTableOperation::RenameColumn {
                 old_column_name,
                 new_column_name,
-            } => self.rename_column(at, table, old_column_name, new_column_name),
+            } => {
+                let new_name = ObjectKey::from_ident(new_column_name).name().to_string();
+                self.change_column(
+                    at,
+                    table,
+                    &ObjectKey::from_ident(old_column_name),
+                    ColumnChange::Rename(new_name),
+                );
+            }
+            AlterTableOperation::AlterColumn {
+                column_name,
+                op: AlterColumnOperation::SetDataType { data_type, .. },
+            } => {
+                let retype = ColumnChange::Retype(ObjectKey::from_data_type(data_type));
+                self.change_column(at, table, &ObjectKey::from_ident(column_name), retype);
+            }
             AlterTableOperation::RenameTable { table_name } => {
                 let (RenameTableNameKind::To(new_name) | RenameTableNameKind::As(new_name)) = table_name;
                 if let Some(new_name) = ObjectKey::from_object_name(new_name) {
@@ -299,8 +394,9 @@ impl Facts {
                     TableConstraint::Check(check) => check.name.as_ref(),
                     _ => None,
                 };
-                if let Some(name) = name {
-                    let table = self.existing_or_resolved(at, ObjectKind::Table, table);
+                if let Some(name) = name
+                    && let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table)
+                {
                     self.not_valid_constraints.push(NotValidConstraint {
                         table,
                         name: ObjectKey::from_ident(name).name().to_string(),
@@ -313,35 +409,114 @@ impl Facts {
         }
     }
 
-    fn remove_column(&mut self, at: &At<'_>, table: &ObjectKey, name: &ObjectKey) {
-        for column in &mut self.columns {
-            if column.name == name.name()
-                && column.life.visible_at(at.index, at.section)
-                && at.path.refers_to(table, &column.table)
-            {
-                column.life.remove(at.index);
+    fn record_alter_type(&mut self, at: &At<'_>, alter: &AlterType) {
+        let Some(key) = ObjectKey::from_object_name(&alter.name) else {
+            return;
+        };
+        match &alter.operation {
+            AlterTypeOperation::AddValue(add) => {
+                if let Some(enum_type) = self.existing_or_resolved(at, ObjectKind::Type, &key) {
+                    self.enum_values.push(AddedEnumValue {
+                        enum_type,
+                        value: add.value.value.clone(),
+                        statement_index: at.index,
+                        transaction: at.transaction,
+                        life: Lifetime::new(at),
+                    });
+                }
             }
+            AlterTypeOperation::Rename(rename) => {
+                if let Some(from) = at.path.resolve(&key) {
+                    let to = from.renamed(ObjectKey::from_ident(&rename.new_name).name());
+                    self.type_renames.push(TypeRename {
+                        from,
+                        to,
+                        life: Lifetime::new(at),
+                    });
+                }
+            }
+            AlterTypeOperation::RenameValue(_) => {}
         }
     }
 
-    fn rename_column(&mut self, at: &At<'_>, table: &ObjectKey, old: &Ident, new: &Ident) {
-        let old = ObjectKey::from_ident(old);
-        let new = ObjectKey::from_ident(new);
-        let mut renamed = Vec::new();
-        for column in &mut self.columns {
-            if column.name == old.name()
-                && column.life.visible_at(at.index, at.section)
-                && at.path.refers_to(table, &column.table)
+    /// Apply `change` to the column `name` of `table`: to the columns the file
+    /// declared, and as an edit of the table's columns the file did not.
+    fn change_column(&mut self, at: &At<'_>, table: &ObjectKey, name: &ObjectKey, change: ColumnChange) {
+        let mut changed = Vec::new();
+        for declared in &mut self.columns {
+            if declared.column.name == name.name()
+                && declared.life.visible_at(at.index, at.section)
+                && at.path.refers_to(table, &declared.table)
             {
-                column.life.remove(at.index);
-                renamed.push(DeclaredColumn {
-                    name: new.name().to_string(),
-                    life: Lifetime::new(at),
-                    ..column.clone()
-                });
+                declared.life.remove(at.index);
+                if let Some(column) = change.applied_to(&declared.column) {
+                    changed.push(DeclaredColumn {
+                        column,
+                        life: Lifetime::new(at),
+                        ..declared.clone()
+                    });
+                }
             }
         }
-        self.columns.extend(renamed);
+        self.columns.extend(changed);
+        if let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table) {
+            self.column_edits.push(ColumnEdit {
+                table,
+                column: name.name().to_string(),
+                change,
+                life: Lifetime::new(at),
+            });
+        }
+    }
+
+    /// The columns of `table` at statement `at`, in table order. A table the
+    /// file created has the columns the file declared. Another table has the
+    /// `catalog` columns, with the file's drops, renames and type changes
+    /// applied, followed by the columns the file added.
+    pub(super) fn columns_at(&self, at: &At<'_>, table: &ObjectKey, catalog: Vec<TableColumn>) -> Vec<TableColumn> {
+        let created = self.objects.iter().any(|object| {
+            object.kind == ObjectKind::Table
+                && object.life.visible_at(at.index, at.section)
+                && at.path.refers_to(table, &object.name)
+        });
+        let mut columns = if created { Vec::new() } else { catalog };
+        if !created {
+            for edit in self
+                .column_edits
+                .iter()
+                .filter(|edit| edit.life.visible_at(at.index, at.section) && at.path.refers_to(table, &edit.table))
+            {
+                edit.apply(&mut columns);
+            }
+        }
+        let mut declared: Vec<&DeclaredColumn> = self
+            .columns
+            .iter()
+            .filter(|declared| {
+                declared.life.visible_at(at.index, at.section) && at.path.refers_to(table, &declared.table)
+            })
+            .collect();
+        declared.sort_by_key(|declared| declared.ordinal);
+        columns.extend(declared.into_iter().map(|declared| declared.column.clone()));
+        columns
+    }
+
+    /// Whether the type named `written` at statement `at` is `created`, or the
+    /// name a later `ALTER TYPE ... RENAME TO` gave it.
+    pub(super) fn names_type(&self, at: &At<'_>, written: &ObjectKey, created: &QualifiedName) -> bool {
+        let mut name = created.clone();
+        let mut names = vec![name.clone()];
+        for rename in self
+            .type_renames
+            .iter()
+            .filter(|rename| rename.life.visible_at(at.index, at.section))
+        {
+            if rename.from == name {
+                name = rename.to.clone();
+                names.push(name.clone());
+            }
+        }
+        names.iter().any(|name| at.path.refers_to(written, name))
     }
 
     /// `ALTER TABLE ... RENAME TO`: what the file knew of the table is known
@@ -388,5 +563,20 @@ impl Facts {
             }
         }
         self.not_valid_constraints.extend(constraints);
+    }
+}
+
+impl ColumnEdit {
+    /// Apply the edit to the columns of the table it changed.
+    fn apply(&self, columns: &mut Vec<TableColumn>) {
+        let mut edited = Vec::with_capacity(columns.len());
+        for column in columns.drain(..) {
+            if column.name == self.column {
+                edited.extend(self.change.applied_to(&column));
+            } else {
+                edited.push(column);
+            }
+        }
+        *columns = edited;
     }
 }

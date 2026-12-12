@@ -14,28 +14,18 @@
 
 use sqlparser::ast::{AlterTableOperation, Statement};
 
-use crate::audit::file_context::TransactionOrigin;
+use super::transaction_scope::{Remedy, scope_message};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
-const EXPLICIT_SCOPE: &str = "the constraint was added NOT VALID earlier in the same BEGIN ... COMMIT block — \
-     commit before validating";
-const RUNNER_SCOPE: &str = "the migration runner wraps this file in a transaction that already holds the lock \
-     from the NOT VALID add — put VALIDATE CONSTRAINT in its own migration";
-const MULTI_STATEMENT_SCOPE: &str = "dbmate sends the statements of this `transaction:false` section as one \
-     multi-statement string, which PostgreSQL runs as one transaction that already holds the lock from the NOT \
-     VALID add — put VALIDATE CONSTRAINT in a section of its own";
+const REMEDY: Remedy<'static> = Remedy::separate("VALIDATE CONSTRAINT");
 
 pub fn match_validate_constraint_same_transaction(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     let transaction = ctx.file.transaction();
     let (Statement::AlterTable(alter), Some(origin)) = (ctx.stmt, transaction.origin()) else {
         return Vec::new();
     };
-    let scope = match origin {
-        TransactionOrigin::Explicit => EXPLICIT_SCOPE,
-        TransactionOrigin::Runner => RUNNER_SCOPE,
-        TransactionOrigin::MultiStatement => MULTI_STATEMENT_SCOPE,
-    };
+    let scope = scope_message(origin, &REMEDY);
     let file = ctx.file.file();
     alter
         .operations
@@ -48,7 +38,7 @@ pub fn match_validate_constraint_same_transaction(ctx: &LintContext<'_>, _args: 
         .map(|name| {
             let mut hit = MatcherHit::with_binding("table", alter.name.to_string());
             hit.bindings.insert("constraint".to_string(), name.value.clone());
-            hit.bindings.insert("scope".to_string(), scope.to_string());
+            hit.bindings.insert("scope".to_string(), scope.clone());
             hit
         })
         .collect()
@@ -57,7 +47,7 @@ pub fn match_validate_constraint_same_transaction(ctx: &LintContext<'_>, _args: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::file_context::MigrationTransaction;
+    use crate::audit::file_context::{MigrationTransaction, TransactionOrigin};
     use crate::audit::matchers::test_support::run_last;
 
     const ADD_FK: &str = "ALTER TABLE orders ADD CONSTRAINT orders_account_fk FOREIGN KEY (account_id) \
@@ -74,7 +64,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].bindings["table"], "orders");
         assert_eq!(found[0].bindings["constraint"], "orders_account_fk");
-        assert_eq!(found[0].bindings["scope"], EXPLICIT_SCOPE);
+        assert_eq!(
+            found[0].bindings["scope"],
+            scope_message(TransactionOrigin::Explicit, &REMEDY)
+        );
     }
 
     #[test]
@@ -88,7 +81,10 @@ mod tests {
     fn fires_for_the_whole_file_when_the_runner_wraps_it() {
         let found = hits(&format!("{ADD_FK}\n{VALIDATE}"), MigrationTransaction::PerFile);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].bindings["scope"], RUNNER_SCOPE);
+        assert_eq!(
+            found[0].bindings["scope"],
+            scope_message(TransactionOrigin::Runner, &REMEDY)
+        );
     }
 
     #[test]
@@ -147,7 +143,10 @@ mod tests {
         let sql = format!("-- migrate:up transaction:false\n{ADD_FK}\n{VALIDATE}");
         let found = hits(&sql, MigrationTransaction::Auto);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].bindings["scope"], MULTI_STATEMENT_SCOPE);
+        assert_eq!(
+            found[0].bindings["scope"],
+            scope_message(TransactionOrigin::MultiStatement, &REMEDY)
+        );
     }
 
     #[test]

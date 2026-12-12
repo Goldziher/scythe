@@ -29,6 +29,7 @@ pub(super) fn incompatible_in_transaction(text: &str) -> Option<&'static str> {
         ["CREATE", "SUBSCRIPTION", ..] => Some("CREATE SUBSCRIPTION"),
         ["DROP", "SUBSCRIPTION", ..] => Some("DROP SUBSCRIPTION"),
         ["ALTER", "SYSTEM", ..] => Some("ALTER SYSTEM"),
+        ["ALTER", "DATABASE", _, "SET", "TABLESPACE", ..] => Some("ALTER DATABASE ... SET TABLESPACE"),
         ["REINDEX", rest @ ..] => reindex(rest),
         ["CLUSTER", rest @ ..] => cluster_without_table(rest).then_some("CLUSTER without a table"),
         _ => None,
@@ -48,12 +49,12 @@ fn detaches_partition_concurrently(words: &[&str]) -> bool {
     words.windows(2).any(|pair| pair == ["DETACH", "PARTITION"]) && words.contains(&"CONCURRENTLY")
 }
 
-/// `REINDEX ... CONCURRENTLY`, and `REINDEX DATABASE | SYSTEM | SCHEMA`
-/// without it, which cannot run in a transaction block either. `REINDEX
-/// TABLE` and `REINDEX INDEX` can.
+/// `REINDEX ... CONCURRENTLY` (the option is off for `CONCURRENTLY false`), and
+/// `REINDEX DATABASE | SYSTEM | SCHEMA` without it, which cannot run in a
+/// transaction block either. `REINDEX TABLE` and `REINDEX INDEX` can.
 fn reindex(rest: &[&str]) -> Option<&'static str> {
     let (options, rest) = split_options(rest);
-    if options.contains(&"CONCURRENTLY") || rest.get(1) == Some(&"CONCURRENTLY") {
+    if option_enabled(options, "CONCURRENTLY") || rest.get(1) == Some(&"CONCURRENTLY") {
         return Some("REINDEX ... CONCURRENTLY");
     }
     match *rest.first()? {
@@ -70,6 +71,24 @@ fn reindex(rest: &[&str]) -> Option<&'static str> {
 fn cluster_without_table(rest: &[&str]) -> bool {
     let (_, rest) = split_options(rest);
     rest.iter().all(|word| *word == "VERBOSE")
+}
+
+/// Whether the boolean option `name` is in `options` (the words between the
+/// parentheses of an option list) and not switched off with a value such as
+/// `false` or `off`.
+fn option_enabled(options: &[&str], name: &str) -> bool {
+    options.split(|word| *word == ",").any(|option| match option {
+        [word] => *word == name,
+        [word, value] => *word == name && !is_false(value),
+        _ => false,
+    })
+}
+
+/// Whether `value` is a spelling of false PostgreSQL accepts for a boolean
+/// option (`false`, `off`, `no`, `0`, or an unambiguous prefix of them).
+fn is_false(value: &str) -> bool {
+    let prefix_of = |word: &str| !value.is_empty() && word.starts_with(value);
+    prefix_of("FALSE") || matches!(value, "OFF" | "OF" | "NO" | "N" | "0")
 }
 
 /// The words of a leading parenthesised option list, and the words after it.
@@ -116,6 +135,18 @@ mod tests {
             ("REINDEX INDEX CONCURRENTLY i", "REINDEX ... CONCURRENTLY"),
             ("REINDEX TABLE CONCURRENTLY t", "REINDEX ... CONCURRENTLY"),
             ("REINDEX (VERBOSE, CONCURRENTLY) TABLE t", "REINDEX ... CONCURRENTLY"),
+            ("REINDEX (CONCURRENTLY) TABLE t", "REINDEX ... CONCURRENTLY"),
+            ("REINDEX (CONCURRENTLY true) TABLE t", "REINDEX ... CONCURRENTLY"),
+            ("REINDEX (CONCURRENTLY on, VERBOSE) INDEX i", "REINDEX ... CONCURRENTLY"),
+            ("REINDEX (CONCURRENTLY false) DATABASE reports", "REINDEX DATABASE"),
+            (
+                "ALTER DATABASE reports SET TABLESPACE fast",
+                "ALTER DATABASE ... SET TABLESPACE",
+            ),
+            (
+                "alter database \"Reports\" set tablespace fast",
+                "ALTER DATABASE ... SET TABLESPACE",
+            ),
             ("REINDEX DATABASE CONCURRENTLY reports", "REINDEX ... CONCURRENTLY"),
             ("REINDEX DATABASE reports", "REINDEX DATABASE"),
             ("REINDEX SYSTEM reports", "REINDEX SYSTEM"),
@@ -140,6 +171,13 @@ mod tests {
             "REINDEX TABLE t",
             "REINDEX INDEX i",
             "REINDEX (VERBOSE) TABLE t",
+            "REINDEX (CONCURRENTLY false) TABLE t",
+            "REINDEX (CONCURRENTLY off) INDEX i",
+            "REINDEX (VERBOSE, CONCURRENTLY 0) TABLE t",
+            "REINDEX (CONCURRENTLY no) TABLE t",
+            "ALTER DATABASE reports SET search_path = archive",
+            "ALTER DATABASE reports RENAME TO archive",
+            "ALTER TABLE t SET TABLESPACE fast",
             "CLUSTER t USING i",
             "CLUSTER VERBOSE t",
             "REFRESH MATERIALIZED VIEW CONCURRENTLY v",

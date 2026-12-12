@@ -5,6 +5,10 @@ use sqlparser::ast::{DataType, Ident, ObjectName};
 /// The schema an unqualified name resolves to when `search_path` is unset.
 const DEFAULT_SCHEMA: &str = "public";
 
+/// The schema list entry that stands for the schema named after the session
+/// user.
+const USER_SCHEMA: &str = "$user";
+
 /// A table, type or constraint name as written: unquoted identifiers fold to
 /// lower case, quoted ones keep their spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,13 +48,13 @@ impl ObjectKey {
     /// parameterised one (`varchar(10)`).
     pub fn from_text(text: &str) -> Option<Self> {
         let text = text.trim();
-        let plain = text
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '"'));
-        if text.is_empty() || !plain {
+        if text.is_empty() || !is_plain_name(text) {
             return None;
         }
-        let mut parts: Vec<String> = text.split('.').map(|part| fold_text(part.trim())).collect();
+        let mut parts: Vec<String> = split_outside_quotes(text, '.')
+            .into_iter()
+            .map(|part| fold_text(part.trim()))
+            .collect();
         let name = parts.pop()?;
         Some(Self {
             schema: parts.pop(),
@@ -71,6 +75,11 @@ impl ObjectKey {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// The case-folded schema, when the name was written with one.
+    pub fn schema(&self) -> Option<&str> {
+        self.schema.as_deref()
+    }
 }
 
 fn fold(ident: &Ident) -> String {
@@ -83,9 +92,41 @@ fn fold(ident: &Ident) -> String {
 
 fn fold_text(part: &str) -> String {
     match part.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
-        Some(quoted) => quoted.to_string(),
+        Some(quoted) => quoted.replace("\"\"", "\""),
         None => part.to_ascii_lowercase(),
     }
+}
+
+/// `text` cut at each `separator` that is not inside a double-quoted
+/// identifier.
+fn split_outside_quotes(text: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (offset, c) in text.char_indices() {
+        if c == '"' {
+            in_quotes = !in_quotes;
+        } else if c == separator && !in_quotes {
+            parts.push(&text[start..offset]);
+            start = offset + c.len_utf8();
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Whether `text` is a possibly qualified name: identifier characters and dots
+/// outside double quotes, anything inside them.
+fn is_plain_name(text: &str) -> bool {
+    let mut in_quotes = false;
+    let plain = text.chars().all(|c| {
+        if c == '"' {
+            in_quotes = !in_quotes;
+            return true;
+        }
+        in_quotes || c.is_alphanumeric() || matches!(c, '_' | '$' | '.')
+    });
+    plain && !in_quotes
 }
 
 /// An object name resolved to the schema it lives in.
@@ -108,10 +149,18 @@ impl QualifiedName {
             name: name.to_string(),
         }
     }
+
+    /// The name written with its schema, as a reference to this object.
+    pub(super) fn key(&self) -> ObjectKey {
+        ObjectKey {
+            schema: Some(self.schema.clone()),
+            name: self.name.clone(),
+        }
+    }
 }
 
 /// The schemas an unqualified name is looked up in, in order, as `SET
-/// search_path` left them.
+/// search_path` left them. A path with no schema resolves no unqualified name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchPath {
     schemas: Vec<String>,
@@ -127,35 +176,37 @@ impl Default for SearchPath {
 
 impl SearchPath {
     /// The path a `search_path` setting value (`archive, public`) spells; the
-    /// default path when the setting is unset or names no schema. `$user` is
-    /// skipped: no per-user schema is assumed to exist.
+    /// default path when the setting is unset. A value that lists no schema
+    /// (`''`, or `$user` alone: no per-user schema is assumed to exist) is a
+    /// path that resolves no unqualified name.
     pub fn from_setting(value: Option<&str>) -> Self {
-        let schemas: Vec<String> = value
-            .unwrap_or_default()
-            .split(',')
+        let Some(value) = value else {
+            return Self::default();
+        };
+        let schemas = split_outside_quotes(value, ',')
+            .into_iter()
             .map(|schema| fold_text(schema.trim()))
-            .filter(|schema| !schema.is_empty() && schema != "$user")
+            .filter(|schema| !schema.is_empty() && schema != USER_SCHEMA)
             .collect();
-        if schemas.is_empty() {
-            Self::default()
-        } else {
-            Self { schemas }
-        }
+        Self { schemas }
+    }
+
+    /// The path of a statement whose search path cannot be told, because
+    /// something earlier in the file may have changed it in a way the audit
+    /// does not follow. No unqualified name resolves through it.
+    pub fn unknown() -> Self {
+        Self { schemas: Vec::new() }
     }
 
     /// The name `key` denotes when it creates an object: a qualified name
     /// keeps its schema, an unqualified one goes to the first schema of the
-    /// path.
-    pub fn resolve(&self, key: &ObjectKey) -> QualifiedName {
-        let schema = key
-            .schema
-            .clone()
-            .or_else(|| self.schemas.first().cloned())
-            .unwrap_or_else(|| DEFAULT_SCHEMA.to_string());
-        QualifiedName {
+    /// path. `None` for an unqualified name when the path has no schema.
+    pub fn resolve(&self, key: &ObjectKey) -> Option<QualifiedName> {
+        let schema = key.schema.clone().or_else(|| self.schemas.first().cloned())?;
+        Some(QualifiedName {
             schema,
             name: key.name.clone(),
-        }
+        })
     }
 
     /// The names a catalog may hold the object `written` refers to under:
@@ -221,8 +272,16 @@ mod tests {
     }
 
     #[test]
+    fn text_keys_split_on_dots_outside_quotes_only() {
+        let key = ObjectKey::from_text("\"my.schema\".Posts").unwrap();
+        assert_eq!((key.schema(), key.name()), (Some("my.schema"), "posts"));
+        let spaced = ObjectKey::from_text("public.\"My Type\"").unwrap();
+        assert_eq!((spaced.schema(), spaced.name()), (Some("public"), "My Type"));
+    }
+
+    #[test]
     fn text_keys_reject_array_and_parameterised_types() {
-        for text in ["mood[]", "varchar(10)", "mood array", "", "text[3]"] {
+        for text in ["mood[]", "varchar(10)", "mood array", "", "text[3]", "\"mood"] {
             assert_eq!(ObjectKey::from_text(text), None, "{text}");
         }
     }
@@ -245,8 +304,36 @@ mod tests {
     fn search_path_setting_skips_user_and_unquotes_schemas() {
         let path = SearchPath::from_setting(Some("$user, \"Tenant\", public"));
         assert_eq!(path.schemas, ["Tenant", "public"]);
-        assert_eq!(SearchPath::from_setting(Some("$user")), SearchPath::default());
         assert_eq!(SearchPath::from_setting(None), SearchPath::default());
+    }
+
+    #[test]
+    fn search_path_setting_splits_on_commas_outside_quotes_only() {
+        let path = SearchPath::from_setting(Some("\"my,schema\", \"say \"\"hi\"\"\", public"));
+        assert_eq!(path.schemas, ["my,schema", "say \"hi\"", "public"]);
+    }
+
+    #[test]
+    fn a_setting_that_lists_no_schema_is_an_empty_path() {
+        for value in ["", "  ", "$user", "$user, "] {
+            let path = SearchPath::from_setting(Some(value));
+            assert_eq!(path, SearchPath::unknown(), "{value:?}");
+            assert_eq!(path.resolve(&key("posts")), None, "{value:?}");
+            assert_eq!(
+                path.resolve(&key("archive.posts")),
+                SearchPath::default().resolve(&key("archive.posts")),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_path_resolves_no_unqualified_name() {
+        let created = SearchPath::default().resolve(&key("public.posts")).unwrap();
+        let unknown = SearchPath::unknown();
+        assert!(!unknown.refers_to(&key("posts"), &created));
+        assert!(unknown.refers_to(&key("public.posts"), &created));
+        assert_eq!(unknown.catalog_names(&key("posts")), ["posts"]);
     }
 
     #[test]
@@ -282,7 +369,7 @@ mod tests {
     fn qualified_and_unqualified_names_match_only_through_the_resolved_schema() {
         let default_path = SearchPath::default();
         let archive_path = SearchPath::from_setting(Some("archive, public"));
-        let created = default_path.resolve(&key("archive.posts"));
+        let created = default_path.resolve(&key("archive.posts")).unwrap();
         assert!(!default_path.refers_to(&key("posts"), &created));
         assert!(default_path.refers_to(&key("archive.posts"), &created));
         assert!(archive_path.refers_to(&key("posts"), &created));
