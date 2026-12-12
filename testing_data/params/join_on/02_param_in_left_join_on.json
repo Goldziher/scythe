@@ -1,0 +1,39 @@
+{
+  "category": "params/join_on",
+  "description": "A placeholder in a LEFT JOIN ON condition takes the joined column's type and stays non-null; only the joined side's output columns become nullable",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "post_id",
+          "nullable": true,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "UsersWithRecentPosts",
+      "params": [
+        {
+          "name": "created_at",
+          "nullable": false,
+          "position": 1,
+          "type": "datetime_tz"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "param_in_left_join_on",
+  "query_sql": "-- @name UsersWithRecentPosts\n-- @returns :many\nSELECT u.id, p.id AS post_id FROM users u LEFT JOIN posts p ON p.user_id = u.id AND p.created_at > $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL);",
+    "CREATE TABLE posts (id INT PRIMARY KEY, user_id INT NOT NULL, created_at TIMESTAMPTZ NOT NULL);"
+  ],
+  "source": "original",
+  "tags": ["param", "join", "left_join", "on"]
+}

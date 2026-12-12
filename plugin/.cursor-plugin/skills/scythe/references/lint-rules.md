@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:7c770e8b191361ccb243b012fc2ad33bee1b58d8f1b250dd741318c6cf555534
-Source-Hash: blake3:c8c8fc59fa95a086a0bc2a7fe4bd1285bce8f25f9b0b523aac65a27d26254e8b
+Content-Hash: blake3:2bdd152f708297e18af21947fb5d71c1e4492cb3ae53ac0c53af74ddd4e33582
+Source-Hash: blake3:0437394db31c928a0e7e0e2bada2f950054f26b254ee3dd56b33a8980998f7e2
 Schema-Version: v1
 -->
 
@@ -29,7 +29,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 | `SC-S04` | warn | Declared parameter placeholders ($N) not all used |
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
-| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature |
+| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature. Backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
 
 ### Naming (SC-N)
 

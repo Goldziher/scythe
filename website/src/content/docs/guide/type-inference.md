@@ -414,6 +414,40 @@ non-array, and other expression shapes with no nameable result type -- for both 
 query parameters (e.g. a placeholder compared against a function whose result has no nameable type,
 such as `COALESCE($1, ROW(id, data))`).
 
+## Query parameters
+
+Every placeholder in a query becomes exactly one parameter, typed and named from the position it
+sits in. Parameters are bound in these positions, among others:
+
+| Position | Type | Name |
+|----------|------|------|
+| `col = $1`, `col < $1`, `col IS [NOT] DISTINCT FROM $1` | the column's type (`IS [NOT] DISTINCT FROM` accepts NULL) | the column |
+| `(a, b) < ($1, $2)` and the other row comparisons | pairwise from `a` and `b` | `a`, `b` |
+| `col ~ $1`, `!~`, `~*`, `!~*`, `RLIKE`, `SIMILAR TO` | text | the column |
+| `json -> $1`, `json ->> $1` | none -- a key or an index is valid, so cast it (`$1::text`, `$1::int`) or declare it with `-- @type $1 = <type>` | `key` |
+| `json #>> $1`, `#>` | text array | `path` |
+| `INSERT INTO t (a, b) SELECT $1, $2` | the target columns, by position | `a`, `b` |
+| `count(*) FILTER (WHERE col = $1)`, `WITHIN GROUP`, window `PARTITION BY` / `ORDER BY` | as in any `WHERE` | as in any `WHERE` |
+| `make_interval(days => $1)` | the argument's declared type | the argument name |
+| `ORDER BY CASE WHEN col = $1 ...` | as in any `WHERE` | as in any `WHERE` |
+| `$1::boolean IS [NOT] TRUE / FALSE / UNKNOWN` | the cast type | `p1` |
+| `$1::text = 'x'` | the cast type | `p1` |
+| `lower($1::text) = email` | the cast type | the compared column |
+
+A parameter is named after the column it is compared with, in every position that names one
+(comparisons, `IN` lists, `= ANY(...)` / `<> ALL(...)`, `LIKE`, `CASE` operands). When there is no
+such column (a literal, a function call) the name is `p<N>`; a real column called `unknown` keeps
+that name. Repeated names are suffixed `_1`, `_2` in positional order, and `-- @param $N name`
+always wins over an inferred name.
+
+A placeholder reused in several positions is one parameter, nullable if any of its uses accepts
+NULL (for example `IS NOT DISTINCT FROM`), whichever use comes first.
+
+If nothing in the query determines a parameter's type, analysis fails with `UNRESOLVED_TYPE` naming
+the query and the parameter, and suggests an explicit cast such as `$1::text` or a
+`-- @type $1 = <type>` annotation. `scythe check` and `scythe audit` report the failure as an
+analysis error (`SC-PARSE02`), the same as any other query that cannot be analyzed.
+
 ## Manual Overrides
 
 When the analyzer cannot determine nullability correctly, use annotations:

@@ -1,7 +1,7 @@
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
-    self, BinaryOperator, Expr, GroupByExpr, Ident, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor,
-    Value,
+    self, BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, SelectItem,
+    SetExpr, Statement, TableFactor, Value,
 };
 
 use crate::dialect::SqlDialect;
@@ -176,6 +176,32 @@ pub(super) fn reject_unresolved_params(params: &[AnalyzedParam]) -> Result<(), S
     Ok(())
 }
 
+/// Reject a parameter whose type nothing in the query determined.
+///
+/// An uncast placeholder in a position scythe cannot type used to reach
+/// codegen as `INTERNAL_ERROR: unknown neutral type: unknown`, which reads as
+/// a scythe defect. It is a user-fixable input problem -- PostgreSQL itself
+/// would infer it, scythe cannot -- so it is reported here with the query, the
+/// placeholder and the cast that fixes it (#318).
+pub(super) fn reject_untyped_params(
+    query_name: &str,
+    params: &[AnalyzedParam],
+    positional: bool,
+) -> Result<(), ScytheError> {
+    match params
+        .iter()
+        .find(|param| super::unwrap_neutral_containers(&param.neutral_type) == "unknown")
+    {
+        Some(param) => Err(ScytheError::unresolved_param_type(
+            query_name,
+            param.position,
+            &param.name,
+            positional,
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Rename every name that occurs more than once so the whole list is unique,
 /// suffixing each occurrence with `_1`, `_2`, ... in positional order.
 ///
@@ -259,6 +285,32 @@ pub(super) fn object_name_to_string(name: &ObjectName) -> String {
         .join(".")
 }
 
+pub(super) fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+    match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::StraightJoin(constraint)
+        | JoinOperator::AsOf { constraint, .. } => Some(constraint),
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => None,
+    }
+}
+
 pub(super) fn table_factor_name(tf: &TableFactor) -> String {
     match tf {
         TableFactor::Table { name, .. } => object_name_to_string(name).to_lowercase(),
@@ -301,49 +353,56 @@ pub(super) fn expr_is_quoted(expr: &Expr) -> bool {
     }
 }
 
-pub(super) fn expr_to_name(expr: &Expr) -> String {
+/// The name an expression carries, or `None` when it carries none (a literal,
+/// an operator with no named operand).
+///
+/// Distinguishes "no name" from a column that happens to be called `unknown`,
+/// which [`expr_to_name`]'s sentinel cannot.
+pub(super) fn expr_name(expr: &Expr) -> Option<String> {
     match expr {
-        Expr::Identifier(ident) => {
-            if ident.quote_style.is_some() {
-                ident.value.clone()
-            } else {
-                ident.value.to_lowercase()
-            }
+        Expr::Identifier(ident) => Some(ident_name(ident)),
+        Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
+        Expr::Function(func) => Some(object_name_to_string(&func.name).to_lowercase()),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => expr_name(inner),
+        Expr::Case { .. } => Some("case".to_string()),
+        Expr::Subquery(_) => Some("subquery".to_string()),
+        Expr::BinaryOp { left, .. } => expr_name(left),
+        Expr::CompoundFieldAccess { access_chain, .. } => match access_chain.last() {
+            Some(ast::AccessExpr::Dot(inner)) => expr_name(inner),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn ident_name(ident: &ast::Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_lowercase()
+    }
+}
+
+/// [`expr_name`], falling back to [`UNNAMED_COLUMN`] for the projected-column
+/// path, which needs a string either way. An unaliased projected placeholder
+/// (`SELECT $1::int`) is named `p<N>` after its position; as a parameter name
+/// that fallback belongs to the parameter, not to [`expr_name`].
+pub(super) fn expr_to_name(expr: &Expr) -> String {
+    projected_placeholder_name(expr)
+        .or_else(|| expr_name(expr))
+        .unwrap_or_else(|| UNNAMED_COLUMN.to_string())
+}
+
+fn projected_placeholder_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(vws) => value_is_placeholder(vws)
+            .and_then(parse_placeholder)
+            .map(|pos| format!("p{pos}")),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+            projected_placeholder_name(inner)
         }
-        Expr::CompoundIdentifier(parts) => parts.last().map_or_else(
-            || "unknown".to_string(),
-            |ident| {
-                if ident.quote_style.is_some() {
-                    ident.value.clone()
-                } else {
-                    ident.value.to_lowercase()
-                }
-            },
-        ),
-        Expr::Function(func) => object_name_to_string(&func.name).to_lowercase(),
-        Expr::Cast { expr: inner, .. } => expr_to_name(inner),
-        Expr::Nested(inner) => expr_to_name(inner),
-        Expr::UnaryOp { expr: inner, .. } => expr_to_name(inner),
-        Expr::Case { .. } => "case".to_string(),
-        Expr::Subquery(_) => "subquery".to_string(),
-        Expr::Value(vws) => {
-            if let Some(p) = value_is_placeholder(vws)
-                && let Some(pos) = parse_placeholder(p)
-            {
-                return format!("p{}", pos);
-            }
-            "unknown".to_string()
-        }
-        Expr::BinaryOp { left, .. } => expr_to_name(left),
-        Expr::CompoundFieldAccess { access_chain, .. } => {
-            if let Some(last) = access_chain.last()
-                && let ast::AccessExpr::Dot(inner) = last
-            {
-                return expr_to_name(inner);
-            }
-            "unknown".to_string()
-        }
-        _ => "unknown".to_string(),
+        Expr::BinaryOp { left, .. } => projected_placeholder_name(left),
+        _ => None,
     }
 }
 
@@ -404,6 +463,32 @@ pub(super) fn derive_param_name_from_comparison(
         }
     }
     col_name.to_string()
+}
+
+/// The name a placeholder compared with `col_side` takes, or `None` when the
+/// other operand says nothing about it: comparing against a literal
+/// (`$1::text = 'x'`) used to name the parameter `unknown` (#323).
+pub(super) fn comparison_param_name(col_side: &Expr, param_side: &Expr, op: Option<&BinaryOperator>) -> Option<String> {
+    let col_name = expr_name(col_side)?;
+    Some(derive_param_name_from_comparison(&col_name, col_side, param_side, op))
+}
+
+/// The column an operand names, looking through parentheses and casts, or
+/// `None` for anything else (a literal, a function call, an operator).
+pub(super) fn column_name_of(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => expr_name(expr),
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => column_name_of(inner),
+        _ => None,
+    }
+}
+
+/// Strip any number of enclosing parentheses.
+pub(super) fn strip_nesting(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => strip_nesting(inner),
+        other => other,
+    }
 }
 
 /// Check if a CASE WHEN condition guards the result from being null.
@@ -914,6 +999,10 @@ pub(super) fn function_arg_exprs(args: &[ast::FunctionArg]) -> Vec<Expr> {
         .filter_map(|arg| match arg {
             ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))
             | ast::FunctionArg::Named {
+                arg: ast::FunctionArgExpr::Expr(e),
+                ..
+            }
+            | ast::FunctionArg::ExprNamed {
                 arg: ast::FunctionArgExpr::Expr(e),
                 ..
             } => Some(e.clone()),

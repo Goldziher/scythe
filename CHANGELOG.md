@@ -7,6 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
+  over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
+  finding writes nothing, reports the findings of all blocks together and exits 2, the code
+  `scythe check` uses for findings (issue #330).
+- Parameter types are inferred for `INSERT ... SELECT $1, $2` (from the target columns), the
+  regular-expression operators `~`, `!~`, `~*`, `!~*`, `RLIKE` and `SIMILAR TO` (text), the JSON
+  accessors `#>`, `#>>` (text-array path), and row-value comparisons `(a, b) < ($1, $2)` (pairwise)
+  (issue #318). Only a projected placeholder, or a cast of one, takes the target column's type; a
+  placeholder nested in an expression (`substr(email, $1)`) is typed by its own context.
+- Arguments of `make_interval(...)` are typed and named (`days => $1` is an `int32` named `days`).
+- A parameter whose type cannot be inferred fails with `UNRESOLVED_TYPE`, naming the query and the
+  placeholder and suggesting an explicit cast, instead of `INTERNAL_ERROR: unknown neutral type`
+  (issue #318). The key of a `->` or `->>` accessor is deliberately left untyped, since a `json`/`jsonb`
+  operand accepts a key or an index: cast it (`$1::text`).
+- `-- @type $N = <neutral_type>` declares a parameter's type when no cast can express it
+  (issue #318). A duplicate `@type $N`, or one that disagrees with an explicit cast on that
+  placeholder, is an `INVALID_ANNOTATION` error.
+- New public API: `ErrorCode::UnboundPlaceholder` and `scythe_core::analyzer::numbered_placeholders`.
+
+### Changed
+
+- `scythe generate` reads, analyzes and (under `--strict`) lints every `[[sql]]` block before it
+  writes anything, with or without `--strict`. Schema loading for all blocks now happens first, and
+  an analysis error in a later block writes nothing instead of leaving the earlier blocks' files
+  behind.
+- Generated parameter names change in two cases. A placeholder that is a direct argument of a
+  function compared with a column (`lower($1::text) = email`) is now named after the column
+  (`email`) instead of `p1`; a placeholder compared with a literal, or with no column at all
+  (`$1::text = 'x'`, `'a' = ANY($1::text[])`, `'a' IN ($1)`, `CASE 'x' WHEN $1 ...`), is named
+  `p<N>` instead of `unknown` / `unknowns`. Regenerate and update call sites that use keyword
+  arguments or typed parameter names (issue #323).
+- A placeholder used in several positions is nullable if any use accepts NULL, regardless of which
+  use comes first. `a = $1 OR b IS NOT DISTINCT FROM $1` now yields a nullable parameter in both
+  orders.
+- A placeholder inside `COALESCE($1, col)` is nullable: the expression exists to accept NULL. It was
+  typed non-null, so callers could not pass the NULL the query is written for.
+- A projected `col ~ 'x'`, `!~`, `~*` and `!~*` is `bool` (nullable when an operand is) instead of
+  the type of its left operand; `RLIKE` and `SIMILAR TO` project as `bool` instead of failing with an
+  unresolved type.
+- `scythe check` and `scythe audit` now report a parameter whose type cannot be inferred as an
+  `UNRESOLVED_TYPE` analysis failure (`SC-PARSE02`); previously only `generate` rejected it, and
+  `check` passed queries that `generate` then failed on.
+- `scythe check` reports an unbound placeholder as an `UNBOUND_PLACEHOLDER` analysis failure
+  (`SC-PARSE02`) instead of an `SC-S07` finding. `SC-S07` (`unbound-sql-param`) keeps its id as a
+  backstop and now reads placeholders from the parsed statement instead of scanning the SQL text.
+- `SC-S04` (`unused-params`) reads placeholders from the parsed statement too, so `$N` inside a
+  string literal, a dollar-quoted string or a comment no longer counts as a reference.
+- `IS [NOT] DISTINCT FROM` projects a non-null `bool`.
+
+### Fixed
+
+- Placeholders in `count(*) FILTER (WHERE ...)`, `IS [NOT] DISTINCT FROM`, named function arguments
+  (`make_interval(days => $1)`), `ORDER BY` expressions and `IS [NOT] TRUE / FALSE / UNKNOWN` were
+  silently dropped from the generated signature. They are now bound (issue #310).
+- `generate` fails with `UNBOUND_PLACEHOLDER` when any `$N` or `?` placeholder in a query is not
+  bound to a generated parameter, instead of writing code that fails at runtime with a bind-count
+  mismatch (issue #310).
+- A parameter compared with a literal after a cast (`$1::text = 'x'`) is named `p<N>` instead of
+  `unknown`, and a placeholder inside a function call (`lower($1::text) = email`) is named after
+  the compared column (issue #323).
+- A placeholder in a `JOIN ... ON` condition was dropped from the generated signature, or rejected
+  with `UNBOUND_PLACEHOLDER`. It is now bound, named and typed like the same predicate in `WHERE`,
+  against the relations joined up to that join. This covers inner, outer, `STRAIGHT_JOIN`, nested
+  and parenthesised joins in `SELECT`, in `UPDATE ... FROM` and in `DELETE ... USING`, including
+  joins inside subqueries and CTEs. Join conditions are only searched for placeholders: comparing
+  columns of different types in `ON` (`a.code = b.a_code` over text and int) is not a type error, as
+  before. Not covered, and still failing with `UNBOUND_PLACEHOLDER` when they hold a placeholder: the
+  `match_condition` of an `ASOF JOIN`, the operand of `CROSS APPLY` and `OUTER APPLY`, a MySQL
+  multi-table `UPDATE a JOIN b ON ... SET`, and `DELETE t1 FROM t1 JOIN t2 ON ...`, whose joined
+  tables are the statement's targets.
+- A bare `?` placeholder is numbered by where it is written in the query. It was numbered in the
+  order the analyzer visited the query, so a `?` in a derived table (`FROM (SELECT ... ?) s`) was
+  numbered before one in the select list or in an `ON` condition written ahead of it, and the
+  generated parameters swapped names and types. Code generation now checks that the
+  number of `?` it binds equals the number of parameters the analyzer numbered, and a disagreement
+  is an `INTERNAL_ERROR` instead of arguments bound to the wrong placeholders.
+- A semi or anti join inside a parenthesised join group makes its relation nullable, as it already
+  did outside one.
+
 ## [0.21.1] - 2026-12-02
 
 ### Fixed

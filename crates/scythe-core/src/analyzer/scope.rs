@@ -1,5 +1,7 @@
-use ahash::AHashMap;
-use sqlparser::ast::{self, JoinOperator, TableFactor};
+use std::ops::Range;
+use std::rc::Rc;
+
+use sqlparser::ast::{self, JoinConstraint, JoinOperator, TableFactor};
 
 use crate::catalog::FunctionReturn;
 use crate::errors::ScytheError;
@@ -8,10 +10,50 @@ use super::expressions::{
     array_element_type, catalog_call_arguments_from_args, catalog_function_return_neutral, match_catalog_function,
 };
 use super::helpers::{
-    UNRESOLVED_EXPR_MARKER, function_arg_exprs, object_name_to_string, unresolved_type_error, widen_neutral_type,
+    UNRESOLVED_EXPR_MARKER, function_arg_exprs, join_constraint, object_name_to_string, unresolved_type_error,
+    widen_neutral_type,
 };
 use super::type_conversion::sql_type_to_neutral;
 use super::types::*;
+
+/// Remember a join's `ON` predicate with the sources it can see. `USING`,
+/// `NATURAL` and constraint-less joins carry no expression.
+fn record_join_on<'q>(joins: &mut Vec<JoinOn<'q>>, operator: &'q JoinOperator, sources: Range<usize>) {
+    if let Some(JoinConstraint::On(predicate)) = join_constraint(operator) {
+        joins.push(JoinOn { predicate, sources });
+    }
+}
+
+/// Apply the nullability effect of a join and return whether the relation it
+/// adds is nullable.
+///
+/// A `RIGHT` or `FULL` join makes every source joined so far nullable, since an
+/// unmatched right row has no left row; a `LEFT`, `FULL`, semi or anti join makes
+/// the added relation nullable. Any other join leaves the added relation as
+/// nullable as the group it belongs to already is (`inherited`): a plain join
+/// inside a parenthesised group that is itself the right side of a `LEFT` join.
+fn join_nullability(sources: &mut [ScopeSource], operator: &JoinOperator, inherited: bool) -> bool {
+    match operator {
+        JoinOperator::Left(_) | JoinOperator::LeftOuter(_) | JoinOperator::LeftSemi(_) | JoinOperator::LeftAnti(_) => {
+            true
+        }
+        JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
+            make_all_nullable(sources);
+            false
+        }
+        JoinOperator::FullOuter(_) => {
+            make_all_nullable(sources);
+            true
+        }
+        _ => inherited,
+    }
+}
+
+fn make_all_nullable(sources: &mut [ScopeSource]) {
+    for source in sources {
+        source.nullable_from_join = true;
+    }
+}
 
 impl<'a> Analyzer<'a> {
     /// `generate_series` is polymorphic: `generate_series(int, int)` yields
@@ -58,48 +100,33 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    pub(super) fn build_scope_from_from(&mut self, from: &[ast::TableWithJoins]) -> Result<Scope, ScytheError> {
+    pub(super) fn build_from_scope<'q>(
+        &mut self,
+        from: &'q [ast::TableWithJoins],
+    ) -> Result<FromScope<'q>, ScytheError> {
         let mut scope = Scope { sources: Vec::new() };
+        let mut joins = Vec::new();
 
         for twj in from {
-            self.add_table_factor_to_scope(&twj.relation, &mut scope, false)?;
+            let group_start = scope.sources.len();
+            self.add_table_factor_to_scope(&twj.relation, &mut scope, &mut joins, false)?;
 
             for join in &twj.joins {
-                let nullable_from_join = match &join.join_operator {
-                    JoinOperator::Left(_)
-                    | JoinOperator::LeftOuter(_)
-                    | JoinOperator::LeftSemi(_)
-                    | JoinOperator::LeftAnti(_) => true,
-                    JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
-                        for source in &mut scope.sources {
-                            source.nullable_from_join = true;
-                        }
-                        false
-                    }
-                    JoinOperator::FullOuter(_) => {
-                        for source in &mut scope.sources {
-                            source.nullable_from_join = true;
-                        }
-                        true
-                    }
-                    JoinOperator::CrossJoin(_)
-                    | JoinOperator::Inner(_)
-                    | JoinOperator::CrossApply
-                    | JoinOperator::OuterApply => false,
-                    _ => false,
-                };
+                let nullable_from_join = join_nullability(&mut scope.sources, &join.join_operator, false);
 
-                self.add_table_factor_to_scope(&join.relation, &mut scope, nullable_from_join)?;
+                self.add_table_factor_to_scope(&join.relation, &mut scope, &mut joins, nullable_from_join)?;
+                record_join_on(&mut joins, &join.join_operator, group_start..scope.sources.len());
             }
         }
 
-        Ok(scope)
+        Ok(FromScope { scope, joins })
     }
 
-    fn add_table_factor_to_scope(
+    fn add_table_factor_to_scope<'q>(
         &mut self,
-        tf: &TableFactor,
+        tf: &'q TableFactor,
         scope: &mut Scope,
+        joins: &mut Vec<JoinOn<'q>>,
         nullable_from_join: bool,
     ) -> Result<(), ScytheError> {
         match tf {
@@ -233,22 +260,15 @@ impl<'a> Analyzer<'a> {
                 });
             }
             TableFactor::Derived { subquery, alias, .. } => {
-                let mut sub_analyzer = Analyzer {
-                    catalog: self.catalog,
-                    params: Vec::new(),
-                    ctes: self.ctes.clone(),
-                    type_errors: Vec::new(),
-                    positional_param_counter: self.positional_param_counter,
-                    pending_nested: Vec::new(),
-                    next_nested_id: self.next_nested_id,
-                    resolved_placeholders: AHashMap::new(),
-                    type_overrides: self.type_overrides.clone(),
-                };
+                let mut sub_analyzer = Analyzer::new(self.catalog, Rc::clone(&self.positional_ranks));
+                sub_analyzer.ctes = self.ctes.clone();
+                sub_analyzer.next_nested_id = self.next_nested_id;
+                sub_analyzer.type_overrides = self.type_overrides.clone();
                 let sub_cols = sub_analyzer.analyze_query(subquery)?;
 
                 self.params.extend(sub_analyzer.params);
-                self.positional_param_counter = sub_analyzer.positional_param_counter;
                 self.type_errors.extend(sub_analyzer.type_errors);
+                self.internal_errors.extend(sub_analyzer.internal_errors);
                 self.next_nested_id = sub_analyzer.next_nested_id;
                 self.pending_nested.extend(sub_analyzer.pending_nested);
                 self.resolved_placeholders.extend(sub_analyzer.resolved_placeholders);
@@ -271,25 +291,12 @@ impl<'a> Analyzer<'a> {
                 table_with_joins,
                 alias: _,
             } => {
-                self.add_table_factor_to_scope(&table_with_joins.relation, scope, nullable_from_join)?;
+                let group_start = scope.sources.len();
+                self.add_table_factor_to_scope(&table_with_joins.relation, scope, joins, nullable_from_join)?;
                 for join in &table_with_joins.joins {
-                    let join_nullable = match &join.join_operator {
-                        JoinOperator::Left(_) | JoinOperator::LeftOuter(_) => true,
-                        JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
-                            for source in scope.sources.iter_mut() {
-                                source.nullable_from_join = true;
-                            }
-                            false
-                        }
-                        JoinOperator::FullOuter(_) => {
-                            for source in scope.sources.iter_mut() {
-                                source.nullable_from_join = true;
-                            }
-                            true
-                        }
-                        _ => nullable_from_join,
-                    };
-                    self.add_table_factor_to_scope(&join.relation, scope, join_nullable)?;
+                    let join_nullable = join_nullability(&mut scope.sources, &join.join_operator, nullable_from_join);
+                    self.add_table_factor_to_scope(&join.relation, scope, joins, join_nullable)?;
+                    record_join_on(joins, &join.join_operator, group_start..scope.sources.len());
                 }
             }
             TableFactor::TableFunction { alias, .. } => {
@@ -609,27 +616,63 @@ impl<'a> Analyzer<'a> {
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
-    use ahash::AHashMap;
     use sqlparser::ast::Statement;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
+
+    fn source(alias: &str) -> ScopeSource {
+        ScopeSource {
+            alias: alias.to_string(),
+            table_name: alias.to_string(),
+            columns: Vec::new(),
+            nullable_from_join: false,
+        }
+    }
+
+    #[test]
+    fn join_nullability_decides_the_added_relation_and_the_sources_before_it() {
+        let none = || JoinConstraint::None;
+        // (operator, nullability of the enclosing group, added relation nullable, earlier sources widened)
+        let cases = [
+            (JoinOperator::Left(none()), false, true, false),
+            (JoinOperator::LeftOuter(none()), false, true, false),
+            (JoinOperator::LeftSemi(none()), false, true, false),
+            (JoinOperator::LeftAnti(none()), false, true, false),
+            (JoinOperator::LeftSemi(none()), true, true, false),
+            (JoinOperator::Right(none()), false, false, true),
+            (JoinOperator::RightOuter(none()), true, false, true),
+            (JoinOperator::FullOuter(none()), false, true, true),
+            (JoinOperator::Inner(none()), false, false, false),
+            (JoinOperator::Inner(none()), true, true, false),
+            (JoinOperator::CrossJoin(none()), true, true, false),
+            (JoinOperator::CrossApply, false, false, false),
+            (JoinOperator::OuterApply, true, true, false),
+        ];
+        for (operator, inherited, added_nullable, widened) in cases {
+            let mut sources = vec![source("a"), source("b")];
+            assert_eq!(
+                join_nullability(&mut sources, &operator, inherited),
+                added_nullable,
+                "{operator:?} inside a group with nullability {inherited}"
+            );
+            assert!(
+                sources.iter().all(|s| s.nullable_from_join == widened),
+                "{operator:?} must {}widen the sources before it",
+                if widened { "" } else { "not " }
+            );
+        }
+    }
 
     fn make_catalog(ddl: &[&str]) -> Catalog {
         Catalog::from_ddl(ddl).unwrap()
     }
 
+    fn build_scope(analyzer: &mut Analyzer<'_>, from: &[ast::TableWithJoins]) -> Result<Scope, ScytheError> {
+        analyzer.build_from_scope(from).map(|from_scope| from_scope.scope)
+    }
+
     fn make_analyzer(catalog: &Catalog) -> Analyzer<'_> {
-        Analyzer {
-            catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-            type_overrides: AHashMap::new(),
-        }
+        Analyzer::new(catalog, Rc::default())
     }
 
     fn parse_from(sql: &str) -> Vec<ast::TableWithJoins> {
@@ -678,7 +721,7 @@ mod tests {
         let catalog = make_catalog(&["CREATE TABLE users (id INT NOT NULL, name TEXT NOT NULL);"]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM users");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
 
         assert_eq!(scope.sources.len(), 1);
         let src = &scope.sources[0];
@@ -694,7 +737,7 @@ mod tests {
         let catalog = make_catalog(&["CREATE TABLE users (id INT NOT NULL, name TEXT NOT NULL);"]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM users u");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
 
         assert_eq!(scope.sources.len(), 1);
         assert_eq!(scope.sources[0].alias, "u");
@@ -709,7 +752,7 @@ mod tests {
         ]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM users INNER JOIN orders ON users.id = orders.user_id");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
 
         assert_eq!(scope.sources.len(), 2);
         assert!(!scope.sources[0].nullable_from_join);
@@ -724,7 +767,7 @@ mod tests {
         ]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM users LEFT JOIN orders ON users.id = orders.user_id");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
 
         assert_eq!(scope.sources.len(), 2);
         assert!(!scope.sources[0].nullable_from_join);
@@ -739,7 +782,7 @@ mod tests {
         ]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM users RIGHT JOIN orders ON users.id = orders.user_id");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
 
         assert_eq!(scope.sources.len(), 2);
         assert!(scope.sources[0].nullable_from_join);
@@ -754,7 +797,7 @@ mod tests {
         ]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM users FULL OUTER JOIN orders ON users.id = orders.user_id");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
 
         assert_eq!(scope.sources.len(), 2);
         assert!(scope.sources[0].nullable_from_join);
@@ -766,7 +809,7 @@ mod tests {
         let catalog = make_catalog(&["CREATE TABLE users (id INT NOT NULL, name TEXT NOT NULL);"]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM (SELECT id, name FROM users) AS sub");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
 
         assert_eq!(scope.sources.len(), 1);
         assert_eq!(scope.sources[0].alias, "sub");
@@ -780,7 +823,7 @@ mod tests {
         let catalog = make_catalog(&["CREATE TABLE posts (id INT NOT NULL, user_id INT NOT NULL);"]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM posts p CROSS JOIN (SELECT $1::text AS bucket) b");
-        analyzer.build_scope_from_from(&from).unwrap();
+        build_scope(&mut analyzer, &from).unwrap();
         assert!(
             !analyzer.params.is_empty(),
             "params from derived table subquery must propagate to outer analyzer"
@@ -822,7 +865,7 @@ mod tests {
             .insert("my_cte".to_string(), vec![ScopeColumn::new("val", "int32", false)]);
 
         let from = parse_from("SELECT * FROM my_cte");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
         assert_eq!(scope.sources.len(), 1);
         assert_eq!(scope.sources[0].alias, "my_cte");
         assert_eq!(scope.sources[0].columns[0].name, "val");
@@ -856,7 +899,7 @@ mod tests {
         let catalog = make_catalog(&[]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM nonexistent_table");
-        let result = analyzer.build_scope_from_from(&from);
+        let result = build_scope(&mut analyzer, &from);
         assert!(result.is_err());
     }
 
@@ -865,7 +908,7 @@ mod tests {
         let catalog = make_catalog(&[]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT * FROM jsonb_array_elements('[1,2]')");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
         assert_eq!(scope.sources.len(), 1);
         assert!(scope.sources[0].columns.iter().any(|c| c.name == "value"));
     }
@@ -877,7 +920,7 @@ mod tests {
         let catalog = make_catalog(&[]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT t.x FROM unnest(ARRAY['a','b']) AS t(x)");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
         let source = &scope.sources[0];
         assert_eq!(source.alias, "t");
         assert_eq!(source.columns.len(), 1);
@@ -891,7 +934,7 @@ mod tests {
         let catalog = make_catalog(&[]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT t.a, t.b FROM unnest(ARRAY['a'], ARRAY['b']) AS t(a, b)");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
         let source = &scope.sources[0];
         assert_eq!(source.columns.len(), 2);
         assert_eq!(source.columns[0].name, "a");
@@ -906,7 +949,7 @@ mod tests {
         let catalog = make_catalog(&[]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT t.x, t.n FROM unnest(ARRAY['a','b']) WITH ORDINALITY AS t(x, n)");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
         let source = &scope.sources[0];
         assert_eq!(source.columns.len(), 2);
         assert_eq!(source.columns[0].name, "x");
@@ -922,7 +965,7 @@ mod tests {
         let catalog = make_catalog(&[]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT x FROM unnest(ARRAY['a','b']) AS x");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
         let source = &scope.sources[0];
         assert_eq!(source.alias, "x");
         assert_eq!(source.columns.len(), 1);
@@ -936,7 +979,7 @@ mod tests {
         let catalog = make_catalog(&[]);
         let mut analyzer = make_analyzer(&catalog);
         let from = parse_from("SELECT t.x FROM unnest($1::text[]) AS t(x)");
-        let scope = analyzer.build_scope_from_from(&from).unwrap();
+        let scope = build_scope(&mut analyzer, &from).unwrap();
         let source = &scope.sources[0];
         assert_eq!(source.columns[0].name, "x");
         assert_eq!(source.columns[0].neutral_type, "string");

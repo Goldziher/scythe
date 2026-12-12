@@ -61,7 +61,7 @@ pub(crate) mod typescript_wasm_sqlite;
 use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::NamingConfig;
 use scythe_core::SqlDialect;
-use scythe_core::analyzer::AnalyzedParam;
+use scythe_core::analyzer::{AnalyzedParam, AnalyzedQuery};
 use scythe_core::errors::{ErrorCode, ScytheError};
 
 use crate::backend_trait::{CodegenBackend, ResolvedParam};
@@ -982,6 +982,60 @@ pub(crate) fn resolved_param_for_position<'a>(
     &resolved[idx]
 }
 
+/// Fail when the bare `?` placeholders the code generators rewrite in
+/// `analyzed.sql` are not the positional parameters the analyzer numbered.
+///
+/// Every backend binds one argument per `?` it rewrites, taken from
+/// `analyzed.params`; a count that differs would bind the wrong values or
+/// read past the parameter list, so it is reported here once, before any
+/// backend runs. A `?` counts under the same rule [`rewrite_pg_placeholders`]
+/// applies: only in a statement without `$N` placeholders. A query without
+/// parameters is not checked: it has nothing to mis-bind, and a PostgreSQL
+/// `?` operator reads as a bare `?` here.
+pub(crate) fn check_positional_placeholder_count(analyzed: &AnalyzedQuery) -> Result<(), ScytheError> {
+    let rewritten = bare_question_placeholder_count(&analyzed.sql);
+    if rewritten == 0 || analyzed.params.is_empty() || rewritten == analyzed.params.len() {
+        return Ok(());
+    }
+    Err(ScytheError::new(
+        ErrorCode::InternalError,
+        format!(
+            "query \"{}\": the generated code binds {rewritten} `?` placeholders but the analyzer numbered {} parameter(s); \
+             the analyzer and the code generators disagree about the statement",
+            analyzed.name,
+            analyzed.params.len()
+        ),
+    ))
+}
+
+/// How many bare `?` placeholders [`rewrite_pg_placeholders`] would rewrite in `sql`.
+fn bare_question_placeholder_count(sql: &str) -> usize {
+    let spans = tokenize_sql(sql, SqlDialect::PostgreSQL);
+    let code_spans = || {
+        spans
+            .iter()
+            .filter(|(kind, _)| *kind == SqlSpanKind::Code)
+            .map(|(_, text)| text)
+    };
+    if code_spans().any(|text| code_span_has_dollar_number(text)) {
+        return 0;
+    }
+    let mut counter: u32 = 0;
+    let mut occurrences: Vec<u32> = Vec::new();
+    let mut discarded = String::new();
+    for text in code_spans() {
+        rewrite_code_span_placeholders(
+            text,
+            true,
+            &|_| String::new(),
+            &mut counter,
+            &mut discarded,
+            &mut occurrences,
+        );
+    }
+    occurrences.len()
+}
+
 /// ~keep Rewrite live SQL placeholders and append PostgreSQL casts derived from their resolved types.
 pub(crate) fn rewrite_pg_typed_placeholders(
     sql: &str,
@@ -1251,6 +1305,46 @@ mod tests {
             position,
             source_relation: None,
         }
+    }
+
+    #[test]
+    fn positional_placeholder_count_must_match_the_analyzed_params() {
+        // (sql, params, whether the check passes)
+        let cases = [
+            ("SELECT id FROM t WHERE a = ? AND b = ?", 2_i64, true),
+            ("SELECT id FROM t WHERE a = ? AND b = ?", 1, false),
+            ("SELECT id FROM t WHERE a = ?", 2, false),
+            ("SELECT id FROM t WHERE a = '?' /* ? */ AND b = ?", 1, true),
+            ("SELECT id FROM t WHERE a = $1 AND b = $2", 2, true),
+            ("SELECT id FROM t WHERE data ? 'k'", 0, true),
+        ];
+        for (sql, param_count, passes) in cases {
+            let analyzed = AnalyzedQuery::build(|q| {
+                q.name = "FindT".to_string();
+                q.sql = sql.to_string();
+                q.params = (1..=param_count).map(|n| param(&format!("p{n}"), n)).collect();
+            });
+            let result = check_positional_placeholder_count(&analyzed);
+            assert_eq!(result.is_ok(), passes, "{sql} with {param_count} params: {result:?}");
+        }
+    }
+
+    #[test]
+    fn positional_placeholder_count_mismatch_is_an_internal_error_naming_both_counts() {
+        let analyzed = AnalyzedQuery::build(|q| {
+            q.name = "FindT".to_string();
+            q.sql = "SELECT id FROM t WHERE a = ? AND b = ?".to_string();
+            q.params = vec![param("a", 1)];
+        });
+        let err = check_positional_placeholder_count(&analyzed).expect_err("2 `?` against 1 parameter");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(
+            err.message.contains(
+                "query \"FindT\": the generated code binds 2 `?` placeholders but the analyzer numbered 1 parameter(s)"
+            ),
+            "{}",
+            err.message
+        );
     }
 
     fn resolved_param(name: &str, neutral_type: &str) -> ResolvedParam {
