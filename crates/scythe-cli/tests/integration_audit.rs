@@ -10,6 +10,10 @@
 
 use std::io::Write;
 
+use sqlparser::ast::Statement;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
+
 use scythe_core::analyzer::AnalyzedQuery;
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
@@ -21,15 +25,35 @@ use scythe_lint::{
     extract_cwe, load_rules_from_file, register_user_rules,
 };
 
+/// Parse `sql` statement by statement, as `scythe audit` does, returning each
+/// statement with the byte offset at which it starts. `None` when a statement
+/// does not parse. The fixtures are ASCII, so a column is a byte offset.
+fn parse_with_starts(dialect: &SqlDialect, sql: &str) -> Option<(Vec<Statement>, Vec<usize>)> {
+    let parser_dialect = dialect.to_sqlparser_dialect();
+    let mut parser = Parser::new(parser_dialect.as_ref()).try_with_sql(sql).ok()?;
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(sql.match_indices('\n').map(|(offset, _)| offset + 1))
+        .collect();
+    let mut statements = Vec::new();
+    let mut starts = Vec::new();
+    loop {
+        while parser.consume_token(&Token::SemiColon) {}
+        let location = parser.peek_token_ref().span.start;
+        if parser.peek_token_ref().token == Token::EOF {
+            return Some((statements, starts));
+        }
+        starts.push(line_starts[location.line as usize - 1] + location.column as usize - 1);
+        statements.push(parser.parse_statement().ok()?);
+    }
+}
+
 fn run_rules(path: &str, sql: &str, dialect: &SqlDialect, catalog: &Catalog, registry: &RuleRegistry) -> Vec<Finding> {
     let rules = registry.active_rules();
-    let suppressions = SuppressionSet::parse(sql);
 
-    let parser_dialect = dialect.to_sqlparser_dialect();
-    let statements = match sqlparser::parser::Parser::parse_sql(parser_dialect.as_ref(), sql) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
+    let Some((statements, starts)) = parse_with_starts(dialect, sql) else {
+        return Vec::new();
     };
+    let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
 
     let empty_annotations = Annotations::default();
     let empty_analyzed = AnalyzedQuery::default();

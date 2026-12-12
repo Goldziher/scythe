@@ -14,11 +14,14 @@
 //!
 //! # Attachment rules
 //!
-//! An annotation attaches only to the statement whose first non-blank,
-//! non-comment line **immediately** follows it — a blank line between the
-//! annotation and the statement discards the pending annotation entirely (it
-//! does not "reach through" the blank line). Multiple consecutive annotation
-//! lines stack their ID sets onto whatever statement follows them.
+//! An annotation attaches only to the statement that starts on the first
+//! non-blank, non-comment line **immediately** following it. A blank line
+//! between the annotation and the statement discards the pending annotation
+//! entirely (it does not "reach through" the blank line), and so does a first
+//! content line that continues an earlier statement instead of starting one
+//! (an annotation inside a multi-line statement suppresses nothing). Multiple
+//! consecutive annotation lines stack their ID sets onto the statement that
+//! follows them.
 //!
 //! # Keying: statement index, not source line
 //!
@@ -39,7 +42,8 @@
 //!   and numbers annotations by those statements. The caller's enumeration and
 //!   the set therefore agree by construction, whatever the dialect's quoting,
 //!   empty statements (`;;`) or statements the parser skipped. An annotation
-//!   attaches to the first statement that starts after it, and one inside a
+//!   attaches to the statement that starts on the first content line after
+//!   it, and one inside a
 //!   string, quoted identifier or dollar-quoted body is not an annotation.
 //! - [`SuppressionSet::parse`] is for text that holds a single statement (one
 //!   query block of `scythe lint`): it counts the `;` on each line.
@@ -60,8 +64,9 @@ pub struct SuppressionSet {
 impl SuppressionSet {
     /// Parse a complete SQL string and build the suppression set from every
     /// `-- scythe-audit: ignore[…]` annotation found in it. Statements are
-    /// numbered by counting the `;` on each line, which is exact for text with
-    /// one statement; use [`from_statement_starts`](Self::from_statement_starts)
+    /// numbered by counting the `;` on each line textually, ignoring quoting and
+    /// comments, so it is meant for the single-statement blocks of `scythe
+    /// lint`; use [`from_statement_starts`](Self::from_statement_starts)
     /// when the statements of the text are known.
     pub fn parse(sql: &str) -> Self {
         let mut stmt_index = 0usize;
@@ -90,18 +95,22 @@ impl SuppressionSet {
         Self::scan(
             sql,
             |offset| opens_comment(&code, offset),
-            |line_start, _| {
+            |line_start, line| {
+                let next_line_start = line_start + line.len() + 1;
                 let index = starts.partition_point(|start| *start < line_start);
-                (index < starts.len()).then_some(index)
+                starts
+                    .get(index)
+                    .is_some_and(|start| *start < next_line_start)
+                    .then_some(index)
             },
         )
     }
 
     /// Walk `sql` line by line. `is_comment(offset)` says whether the `--` at
     /// byte `offset` opens a comment, and `statement_of(line_start, line)`
-    /// names the statement a content line belongs to, or `None` when it
-    /// belongs to none. Each run of annotations attaches to the statement of
-    /// the first content line after it.
+    /// names the statement that starts on a content line, or `None` when none
+    /// does. Each run of annotations attaches to the statement starting on the
+    /// first content line after it, and is dropped when that line starts none.
     fn scan(
         sql: &str,
         is_comment: impl Fn(usize) -> bool,
@@ -395,6 +404,14 @@ SELECT pg_read_file('foo');"#;
             &SqlDialect::PostgreSQL,
         );
         assert_eq!(suppressed_statements(&set, 4), [1]);
+    }
+
+    #[test]
+    fn annotation_inside_a_multi_line_statement_suppresses_nothing() {
+        let sql = "GRANT ALL ON a\n-- scythe-audit: ignore[SC-SEC02]\n  TO bob;\nGRANT ALL ON b TO bob;";
+        let set = set_for(sql, SqlDialect::PostgreSQL, &["GRANT ALL ON a", "GRANT ALL ON b"]);
+        assert!(set.is_empty());
+        assert_eq!(suppressed_statements(&set, 2), Vec::<usize>::new());
     }
 
     #[test]

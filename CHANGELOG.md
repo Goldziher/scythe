@@ -113,10 +113,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The audited dialect's quoting decides what is a string or comment there (for
   example a MySQL `'it\'s'` literal, `#` comment or backtick identifier, or a SQL
   Server `[o'brien]` identifier).
+  An annotation attaches only to the statement that starts on the line directly
+  below it: one inside a multi-line statement no longer suppresses a later,
+  unrelated statement.
 - Schema loading splits statements at the `;` that the dialect's lexical rules
   leave outside strings, quoted identifiers and comments: nested block comments
   (PostgreSQL, SQL Server), backslash escapes (MySQL strings, PostgreSQL `E'...'`,
-  Snowflake `'...'`), `#` comments (MySQL, Snowflake), `//` comments (Snowflake),
+  Snowflake `'...'`), `#` comments (MySQL), `--` comments (MySQL only before whitespace, so `1--1` is
+  an expression), `//` comments (Snowflake),
   backtick identifiers (MySQL, SQLite), `[...]` identifiers (SQL Server, SQLite) and
   `$$ ... $$` bodies (PostgreSQL, Snowflake) no longer split or hide a statement.
 - `FOR NO KEY UPDATE` and `FOR KEY SHARE` inside a string, quoted identifier,

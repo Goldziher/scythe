@@ -836,7 +836,9 @@ fn parse_statements_lenient(dialect: &SqlDialect, sql: &str) -> LenientParse {
         // sqlparser accepts a bare `VACUUM` and stops before its option list, so a
         // `VACUUM` that left tokens before the terminator is re-read whole as a
         // maintenance statement; any other statement that left tokens is a parse
-        // failure, as `Parser::parse_statements` would report it.
+        // failure worded as `Parser::parse_statements` words a missing delimiter.
+        // Unlike this loop, sqlparser's own ends silently on a top-level `END`;
+        // here the `END` is a leftover token and is reported.
         let error = match parsed {
             Ok(stmt) if statement_ends_here(&parser) => {
                 statements.push(AuditStatement {
@@ -1384,6 +1386,44 @@ mod tests {
         assert_eq!(rule_ids(&findings), ["SC-PARSE01"], "{findings:?}");
     }
 
+    /// `SELECT ... FOR UPDATE garbage` parses as a statement and stops at
+    /// `garbage`: the leftover-token path, not the parse-error path.
+    #[test]
+    fn leftover_tokens_are_one_parse_failure_and_later_statements_are_still_audited() {
+        let registry = default_registry();
+        let rules = registry.active_rules();
+        let findings = run_security_rules_over_sql(
+            "m.sql",
+            "SELECT id FROM t FOR UPDATE garbage;\nGRANT ALL ON a TO bob;",
+            &SqlDialect::PostgreSQL,
+            &Catalog::from_ddl(&[]).unwrap(),
+            &rules,
+            false,
+            parse_severities_with(None),
+        );
+
+        let parse: Vec<&Finding> = findings
+            .iter()
+            .filter(|finding| finding.rule_id == "SC-PARSE01")
+            .collect();
+        assert_eq!(parse.len(), 1, "{findings:?}");
+        assert_eq!(parse[0].line, Some(1));
+        assert!(
+            parse[0].message.contains("Expected: end of statement"),
+            "{}",
+            parse[0].message
+        );
+        let grants: Vec<&Finding> = findings
+            .iter()
+            .filter(|finding| finding.rule_id == "SC-SEC02")
+            .collect();
+        assert_eq!(grants.len(), 1, "{findings:?}");
+        assert_eq!(grants[0].line, Some(2));
+    }
+
+    // The `CREATE POLICY` statement parses up to `NOT` (a bare `NOT` does not
+    // continue the `USING` expression), so it fails through the leftover-token
+    // path, not the parse-error path.
     #[test]
     fn statement_starts_are_byte_offsets_that_skip_empty_statements() {
         let sql = "SELECT 1;;\nREINDEX INDEX i;\n  CREATE POLICY p ON t USING (true) NOT VALID GARBAGE;\nSELECT 2";
