@@ -12,18 +12,22 @@ fn scythe() -> Command {
     Command::cargo_bin("scythe").expect("scythe binary must exist")
 }
 
-/// `scythe inspect --list-checks` must exit 0 and list all 13 canonical
+/// Every canonical PostgreSQL check, `SC-INS01` through `SC-INS27`.
+const POSTGRES_CHECK_IDS: [&str; 27] = [
+    "SC-INS01", "SC-INS02", "SC-INS03", "SC-INS04", "SC-INS05", "SC-INS06", "SC-INS07", "SC-INS08", "SC-INS09",
+    "SC-INS10", "SC-INS11", "SC-INS12", "SC-INS13", "SC-INS14", "SC-INS15", "SC-INS16", "SC-INS17", "SC-INS18",
+    "SC-INS19", "SC-INS20", "SC-INS21", "SC-INS22", "SC-INS23", "SC-INS24", "SC-INS25", "SC-INS26", "SC-INS27",
+];
+
+/// `scythe inspect --list-checks` must exit 0 and list all 27 canonical
 /// SC-INS* checks.
 #[test]
-fn list_checks_prints_thirteen_rows() {
+fn list_checks_prints_every_postgres_row() {
     let assert = scythe().args(["inspect", "--list-checks"]).assert().success();
 
     let stdout = std::str::from_utf8(&assert.get_output().stdout).unwrap();
 
-    for id in [
-        "SC-INS01", "SC-INS02", "SC-INS03", "SC-INS04", "SC-INS05", "SC-INS06", "SC-INS07", "SC-INS08", "SC-INS09",
-        "SC-INS10", "SC-INS11", "SC-INS12", "SC-INS13",
-    ] {
+    for id in POSTGRES_CHECK_IDS {
         assert!(
             stdout.contains(id),
             "--list-checks must include {id}; stdout:\n{stdout}"
@@ -39,7 +43,7 @@ fn list_checks_prints_thirteen_rows() {
 /// non-PostgreSQL engine fell through to `UnsupportedDriver`. Left as it
 /// was, it would have failed the moment the gap it described was closed --
 /// it guarded the absence, not the behaviour. The postgres-only half is
-/// kept and made exact: `SC-INS01`..`SC-INS13` must not appear, which a
+/// kept and made exact: `SC-INS01`..`SC-INS27` must not appear, which a
 /// bare `contains("SC-INS")` can no longer express now that MySQL's own ids
 /// are spelled `SC-INS-MY01`.
 #[test]
@@ -58,10 +62,7 @@ fn list_checks_with_dialect_mysql_lists_mysql_checks_and_no_postgres_ones() {
         );
     }
 
-    for id in [
-        "SC-INS01", "SC-INS02", "SC-INS03", "SC-INS04", "SC-INS05", "SC-INS06", "SC-INS07", "SC-INS08", "SC-INS09",
-        "SC-INS10", "SC-INS11", "SC-INS12", "SC-INS13",
-    ] {
+    for id in POSTGRES_CHECK_IDS {
         assert!(
             !stdout.contains(id),
             "mysql dialect must not list the postgres-only check {id}; stdout:\n{stdout}"
@@ -238,7 +239,7 @@ fn format_json_with_list_checks_exits_zero_and_lists_checks() {
     );
 }
 
-/// Explicit `--dialect postgres` must show all 13 checks — the same as the
+/// Explicit `--dialect postgres` must show all 27 checks — the same as the
 /// default.
 #[test]
 fn list_checks_postgres_dialect_shows_all_checks() {
@@ -248,10 +249,7 @@ fn list_checks_postgres_dialect_shows_all_checks() {
         .success();
 
     let stdout = std::str::from_utf8(&assert.get_output().stdout).unwrap();
-    for id in [
-        "SC-INS01", "SC-INS02", "SC-INS03", "SC-INS04", "SC-INS05", "SC-INS06", "SC-INS07", "SC-INS08", "SC-INS09",
-        "SC-INS10", "SC-INS11", "SC-INS12", "SC-INS13",
-    ] {
+    for id in POSTGRES_CHECK_IDS {
         assert!(
             stdout.contains(id),
             "--dialect postgres --list-checks must include {id}; stdout:\n{stdout}"

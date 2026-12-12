@@ -16,47 +16,11 @@
 //! expression and compares against the literal tautology set; scythe inspects
 //! the typed `Expr` AST so it works regardless of whitespace and casing.
 
-use sqlparser::ast::{CreatePolicyCommand, CreatePolicyType, Expr, Statement, Value};
+use sqlparser::ast::{CreatePolicyCommand, CreatePolicyType, Statement};
 
+use crate::audit::policy_expr::is_tautology;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
-
-fn unwrap_nested(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Nested(inner) => unwrap_nested(inner),
-        other => other,
-    }
-}
-
-fn is_tautology(expr: &Expr) -> bool {
-    match unwrap_nested(expr) {
-        // Deliberately NOT `| Value::Null` here, unlike
-        // `check_constraint_always_true`'s copy of this helper. A CHECK
-        // *constraint* is satisfied on TRUE or NULL, so NULL is correctly a
-        // tautology there. An RLS `USING`/`WITH CHECK` clause admits a row
-        // only on TRUE — `NULL` evaluates falsy and rejects every row, i.e.
-        // it is a deny-all policy, the opposite of always-permissive. Folding
-        // NULL into this list previously reported the most restrictive
-        // policy possible as granting unconditional access (#139) and
-        // advised replacing it with "an actual predicate" — advice that
-        // would have loosened, not fixed, security.
-        Expr::Value(v) => matches!(v.value, Value::Boolean(true)),
-        Expr::BinaryOp {
-            left,
-            op: sqlparser::ast::BinaryOperator::Eq,
-            right,
-        } => match (unwrap_nested(left), unwrap_nested(right)) {
-            (Expr::Value(l), Expr::Value(r)) => match (&l.value, &r.value) {
-                (Value::Number(a, _), Value::Number(b, _)) => a == b,
-                (Value::Boolean(a), Value::Boolean(b)) => a == b,
-                (Value::SingleQuotedString(a), Value::SingleQuotedString(b)) => a == b,
-                _ => false,
-            },
-            _ => false,
-        },
-        _ => false,
-    }
-}
 
 fn is_write_side_command(cmd: &Option<CreatePolicyCommand>) -> bool {
     match cmd {

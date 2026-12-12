@@ -204,6 +204,45 @@ pub enum InspectError {
         binding: String,
     },
 
+    /// A check's SQL names a bind parameter this driver cannot supply.
+    ///
+    /// Reported instead of binding nothing: the query would then fail with
+    /// "there is no parameter $1", which names neither the check nor the
+    /// misspelled setting.
+    #[error("check {check_id}: unknown parameter `{parameter}` — it is not one of the settings a check can bind")]
+    UnknownCheckParameter {
+        /// ID of the check that listed the parameter.
+        check_id: String,
+        /// The parameter name as the check wrote it.
+        parameter: String,
+    },
+
+    /// A check names a row analyzer this driver does not implement.
+    #[error("check {check_id}: unknown analyzer `{analyzer}`")]
+    UnknownAnalyzer {
+        /// ID of the check that named the analyzer.
+        check_id: String,
+        /// The analyzer name as the check wrote it.
+        analyzer: String,
+    },
+
+    /// A row-level security policy's expression could not be analysed.
+    ///
+    /// The policy is neither reported as clean nor dropped from the run: it
+    /// becomes a warning that names it, so an expression the parser does not
+    /// understand is visible instead of silently passing.
+    #[error("check {check_id}: could not analyse policy `{policy}` on `{table}`: {detail}")]
+    PolicyExpression {
+        /// ID of the check that analysed the policy.
+        check_id: String,
+        /// Policy name.
+        policy: String,
+        /// Schema-qualified table the policy belongs to.
+        table: String,
+        /// Why the expression could not be analysed.
+        detail: String,
+    },
+
     /// Two objects in the committed DDL reduce to the same schema-drift
     /// comparison key.
     ///
@@ -333,6 +372,33 @@ mod tests {
             "check USER-INS-001: message placeholder '{ratio}' is bound to column `ratio` of \
              postgres type `numeric`, which cannot be rendered as text — cast it to text in the \
              check's SQL and re-alias it as `ratio`"
+        );
+    }
+
+    #[test]
+    fn should_name_the_check_and_parameter_when_a_parameter_is_unknown() {
+        let error = InspectError::UnknownCheckParameter {
+            check_id: "SC-INS15".to_string(),
+            parameter: "no_such_setting".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "check SC-INS15: unknown parameter `no_such_setting` — it is not one of the settings a check can bind"
+        );
+    }
+
+    #[test]
+    fn should_name_the_policy_and_table_when_a_policy_cannot_be_analysed() {
+        let error = InspectError::PolicyExpression {
+            check_id: "SC-INS17".to_string(),
+            policy: "open_write".to_string(),
+            table: "app.notes".to_string(),
+            detail: "sql parser error: Expected: an expression".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "check SC-INS17: could not analyse policy `open_write` on `app.notes`: \
+             sql parser error: Expected: an expression"
         );
     }
 

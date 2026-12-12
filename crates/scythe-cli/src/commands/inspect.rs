@@ -16,8 +16,8 @@ use std::io::Write;
 use std::path::Path;
 
 use scythe_inspect::{
-    CheckRegistry, DbDriver, InspectConfig, InspectError, MySqlDriver, PostgresDriver, SuppressionEngine,
-    UnsupportedDriver, parse_inspect_section,
+    CheckRegistry, DbDriver, InspectConfig, InspectError, InspectSettings, MySqlDriver, PostgresDriver,
+    SuppressionEngine, UnsupportedDriver, parse_inspect_section,
 };
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::{Severity, emit_findings};
@@ -145,7 +145,8 @@ pub(crate) fn build_registry(
 }
 
 /// Build and configure the right driver for `engine`, wiring in the
-/// suppression engine and api_schemas from config.
+/// suppression engine and the check settings (`api_schemas`, thresholds,
+/// `[inspect.plpgsql_check]`) from config.
 pub(crate) fn build_driver_with_config(
     engine: &str,
     registry: CheckRegistry,
@@ -159,9 +160,7 @@ pub(crate) fn build_driver_with_config(
                 if !cfg.suppression.is_empty() {
                     driver.set_suppression(SuppressionEngine::new(cfg.suppression.clone()));
                 }
-                if !cfg.api_schemas.is_empty() {
-                    driver.set_api_schemas(cfg.api_schemas.clone());
-                }
+                driver.set_settings(InspectSettings::from(cfg));
             }
 
             Box::new(driver)

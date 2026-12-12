@@ -14,81 +14,18 @@
 //! text; scythe walks the typed `Expr` AST, stopping at any `Expr::Subquery`
 //! boundary (the wrapping is the safe form).
 
-use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, ObjectName, Statement};
+use sqlparser::ast::Statement;
 
+use crate::audit::policy_expr::calls_uncached_auth_function;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
-
-const PROBLEMATIC_AUTH_FUNCTIONS: &[(&str, &str)] =
-    &[("auth", "uid"), ("auth", "jwt"), ("auth", "role"), ("auth", "email")];
-const PROBLEMATIC_SINGLE_FUNCTIONS: &[&str] = &["current_setting"];
-
-fn matches_problematic_call(name: &ObjectName) -> bool {
-    let parts: Vec<String> = name
-        .0
-        .iter()
-        .filter_map(|seg| seg.as_ident().map(|i| i.value.to_ascii_lowercase()))
-        .collect();
-    match parts.as_slice() {
-        [single] => PROBLEMATIC_SINGLE_FUNCTIONS.contains(&single.as_str()),
-        [schema, func] => PROBLEMATIC_AUTH_FUNCTIONS.iter().any(|(s, f)| s == schema && f == func),
-        _ => false,
-    }
-}
-
-fn walk_for_bare_auth_call(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function(f) => {
-            if matches_problematic_call(&f.name) {
-                return true;
-            }
-            if let FunctionArguments::List(list) = &f.args {
-                for arg in &list.args {
-                    let inner = match arg {
-                        FunctionArg::Named { arg, .. }
-                        | FunctionArg::ExprNamed { arg, .. }
-                        | FunctionArg::Unnamed(arg) => arg,
-                    };
-                    if let FunctionArgExpr::Expr(e) = inner
-                        && walk_for_bare_auth_call(e)
-                    {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        Expr::Nested(inner) => walk_for_bare_auth_call(inner),
-        Expr::BinaryOp { left, right, .. } => walk_for_bare_auth_call(left) || walk_for_bare_auth_call(right),
-        Expr::UnaryOp { expr, .. } => walk_for_bare_auth_call(expr),
-        Expr::Cast { expr, .. } => walk_for_bare_auth_call(expr),
-        Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e)
-        | Expr::IsUnknown(e)
-        | Expr::IsNotUnknown(e) => walk_for_bare_auth_call(e),
-        Expr::Between { expr, low, high, .. } => {
-            walk_for_bare_auth_call(expr) || walk_for_bare_auth_call(low) || walk_for_bare_auth_call(high)
-        }
-        Expr::In {
-            expr,
-            target: InTarget::List(list),
-            ..
-        } => walk_for_bare_auth_call(expr) || list.iter().any(walk_for_bare_auth_call),
-        Expr::Subquery(_) => false,
-        _ => false,
-    }
-}
 
 pub fn match_policy_uses_uncached_auth_function(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     let Statement::CreatePolicy(policy) = ctx.stmt else {
         return Vec::new();
     };
-    let using_hit = policy.using.as_ref().is_some_and(walk_for_bare_auth_call);
-    let with_check_hit = policy.with_check.as_ref().is_some_and(walk_for_bare_auth_call);
+    let using_hit = policy.using.as_ref().is_some_and(calls_uncached_auth_function);
+    let with_check_hit = policy.with_check.as_ref().is_some_and(calls_uncached_auth_function);
     if !using_hit && !with_check_hit {
         return Vec::new();
     }

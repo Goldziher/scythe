@@ -17,6 +17,10 @@
 //! "SC-INS10" = "error"
 //! "SC-INS13" = "off"
 //!
+//! [inspect.plpgsql_check]
+//! schemas              = ["app"]
+//! performance_warnings = true
+//!
 //! [[inspect.suppression]]
 //! rule   = "SC-INS09"
 //! schema = "public"
@@ -73,6 +77,40 @@ pub struct SuppressionRule {
     pub object: Option<String>,
 }
 
+/// `[inspect.plpgsql_check]`: how `SC-INS20` / `SC-INS21` run the
+/// `plpgsql_check` extension when the target database has it installed.
+///
+/// The extension is never installed by scythe; with it absent both checks are
+/// skipped whatever this says.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PlpgsqlCheckConfig {
+    /// `false` turns both checks off even when the extension is installed.
+    pub enabled: bool,
+    /// Check only functions in these schemas. Empty checks every user schema.
+    pub schemas: Vec<String>,
+    /// Skip these functions, written as `name` or `schema.name`.
+    pub exclude_functions: Vec<String>,
+    /// Ask `plpgsql_check` for its extra warnings (unused variables and
+    /// parameters, shadowed variables, unreachable code).
+    pub extra_warnings: bool,
+    /// Ask `plpgsql_check` for its performance warnings (casts that prevent an
+    /// index use, `IN (SELECT ...)` patterns).
+    pub performance_warnings: bool,
+}
+
+impl Default for PlpgsqlCheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            schemas: Vec::new(),
+            exclude_functions: Vec::new(),
+            extra_warnings: true,
+            performance_warnings: false,
+        }
+    }
+}
+
 /// Deserialized representation of the `[inspect]` section in `scythe.toml`.
 ///
 /// All fields default to `None` / empty collections so that a minimal
@@ -84,14 +122,43 @@ pub struct InspectConfig {
     #[serde(default)]
     pub database_url: Option<String>,
 
-    /// Schemas to treat as the "API surface" for SC-INS10.
+    /// Schemas to treat as the "API surface" for SC-INS10 and SC-INS22, 23
+    /// and 26.
     ///
-    /// SC-INS10 reports tables without RLS across ALL user schemas; the CLI
+    /// SC-INS10 reports tables without RLS across ALL user schemas; the driver
     /// post-filters findings to only those in `api_schemas` (or `["public"]`
-    /// when this list is empty). Expand this list to add more schemas to the
+    /// when this list is empty). SC-INS22, 23 and 26 bind the list into their
+    /// query with the same default. Expand this list to add more schemas to the
     /// check scope.
     #[serde(default)]
     pub api_schemas: Vec<String>,
+
+    /// Smallest index, in bytes, `SC-INS15` reports as unused. Default 1 MiB.
+    #[serde(default)]
+    pub unused_index_min_size_bytes: Option<u64>,
+
+    /// Days of statistics `SC-INS15` requires before it trusts a zero scan
+    /// count. Default 7.
+    #[serde(default)]
+    pub unused_index_min_stats_age_days: Option<u32>,
+
+    /// Smallest table, in bytes, `SC-INS25` estimates bloat for. Default 10 MiB.
+    #[serde(default)]
+    pub table_bloat_min_size_bytes: Option<u64>,
+
+    /// Dead-tuple share, in percent, from which `SC-INS25` reports a table.
+    /// Default 20.
+    #[serde(default)]
+    pub table_bloat_min_dead_percent: Option<u32>,
+
+    /// Column-name fragments `SC-INS26` treats as sensitive. Empty uses the
+    /// list `SC-SEC07` ships with.
+    #[serde(default)]
+    pub sensitive_column_patterns: Vec<String>,
+
+    /// `[inspect.plpgsql_check]`.
+    #[serde(default)]
+    pub plpgsql_check: PlpgsqlCheckConfig,
 
     /// Paths to additional check TOML files, resolved relative to `scythe.toml`.
     #[serde(default)]
@@ -288,6 +355,66 @@ sql         = "SELECT n.nspname AS schema_name, c.relname AS table_name FROM pg_
         assert!(cfg.severity_overrides.is_empty());
         assert!(cfg.suppression.is_empty());
         assert!(cfg.check.is_empty());
+        assert_eq!(cfg.plpgsql_check, PlpgsqlCheckConfig::default());
+        assert!(cfg.unused_index_min_size_bytes.is_none());
+    }
+
+    #[test]
+    fn parses_threshold_and_plpgsql_check_settings() {
+        let toml = r#"
+[inspect]
+unused_index_min_size_bytes     = 0
+unused_index_min_stats_age_days = 30
+table_bloat_min_size_bytes      = 1048576
+table_bloat_min_dead_percent    = 35
+sensitive_column_patterns       = ["ssn"]
+
+[inspect.plpgsql_check]
+enabled              = false
+schemas              = ["app"]
+exclude_functions    = ["app.legacy", "scratch"]
+extra_warnings       = false
+performance_warnings = true
+"#;
+        let (path, _f) = write_toml(toml);
+        let cfg = parse_inspect_section(&path)
+            .expect("parses")
+            .expect("has inspect block");
+
+        assert_eq!(cfg.unused_index_min_size_bytes, Some(0));
+        assert_eq!(cfg.unused_index_min_stats_age_days, Some(30));
+        assert_eq!(cfg.table_bloat_min_size_bytes, Some(1_048_576));
+        assert_eq!(cfg.table_bloat_min_dead_percent, Some(35));
+        assert_eq!(cfg.sensitive_column_patterns, vec!["ssn"]);
+        assert_eq!(
+            cfg.plpgsql_check,
+            PlpgsqlCheckConfig {
+                enabled: false,
+                schemas: vec!["app".to_string()],
+                exclude_functions: vec!["app.legacy".to_string(), "scratch".to_string()],
+                extra_warnings: false,
+                performance_warnings: true,
+            }
+        );
+    }
+
+    #[test]
+    fn partial_plpgsql_check_table_keeps_the_other_defaults() {
+        let (path, _f) = write_toml("[inspect.plpgsql_check]\nperformance_warnings = true\n");
+        let cfg = parse_inspect_section(&path)
+            .expect("parses")
+            .expect("has inspect block");
+
+        assert!(cfg.plpgsql_check.enabled);
+        assert!(cfg.plpgsql_check.extra_warnings);
+        assert!(cfg.plpgsql_check.performance_warnings);
+    }
+
+    #[test]
+    fn rejects_a_negative_threshold() {
+        let (path, _f) = write_toml("[inspect]\nunused_index_min_size_bytes = -1\n");
+        let err = parse_inspect_section(&path).expect_err("a negative byte count is not a threshold");
+        assert!(matches!(err, ConfigError::Toml { .. }), "{err:?}");
     }
 
     #[test]

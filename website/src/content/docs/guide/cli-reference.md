@@ -296,7 +296,7 @@ With `--cluster-scope`, findings are never suppressed: the command exits 2 on an
 
 ### inspect
 
-Connect to a live database and run operational health checks — missing FK indexes, disabled RLS with policies, duplicate indexes. Supports PostgreSQL (13 checks) and MySQL/MariaDB (4 checks). Emits findings in the same human/SARIF/JSON shape as `scythe audit`. See the [Inspect guide](/scythe/guide/inspect/) for the full check catalog and CI integration recipes.
+Connect to a live database and run operational health checks — missing FK indexes, disabled RLS with policies, duplicate indexes. Supports PostgreSQL (27 checks) and MySQL/MariaDB (4 checks). Emits findings in the same human/SARIF/JSON shape as `scythe audit`. See the [Inspect guide](/scythe/guide/inspect/) for the full check catalog and CI integration recipes.
 
 ```bash
 scythe inspect [OPTIONS] [DATABASE_URL]
@@ -312,7 +312,7 @@ scythe inspect [OPTIONS] [DATABASE_URL]
 | `-o, --output <PATH>` | (stdout) | Write reporter output to a file instead of stdout |
 | `--explain <CHECK_ID>` | -- | Print full rationale and remediation for a single check ID, then exit 0 |
 | `-c, --config <PATH>` | `scythe.toml` | Path to config file. Supplies `[inspect].database_url` when no URL is given elsewhere |
-| `--dialect <DIALECT>` | (from URL scheme) | Engine override: `postgres`/`postgresql` (13 checks) or `mysql`/`mariadb` (4 checks) |
+| `--dialect <DIALECT>` | (from URL scheme) | Engine override: `postgres`/`postgresql` (27 checks) or `mysql`/`mariadb` (4 checks) |
 
 Exits with code 2 when any error-severity finding is present (unless `--exit-zero` is set). Same convention as `scythe audit`.
 

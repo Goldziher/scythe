@@ -52,6 +52,16 @@ those — scythe-inspect carries forward the highest-impact subset.
 | SC-INS08 function-search-path-mutable-live | 0011 function_search_path_mutable | Runtime counterpart of static SC-SEC12. `pg_proc` WHERE `prosecdef = true` AND `proconfig` array contains no element LIKE `'search_path=%'`. Covers SECURITY DEFINER functions not caught statically. |
 | SC-INS09 extension-in-public | 0014 extension_in_public | `pg_extension` JOIN `pg_namespace` WHERE `nspname = 'public'`. Projects `extname` and `extversion`. Splinter's same shape. |
 | SC-INS10 rls-disabled-in-public | 0013 rls_disabled_in_public | `pg_class` WHERE `nspname = 'public'` AND `relkind = 'r'` AND `relrowsecurity = false`, excluding inheritance children. Phase 1C will make the `'public'` schema list configurable via `[inspect].api_schemas`. |
+| SC-INS15 unused-index | 0005 unused_index | `pg_stat_user_indexes` WHERE `idx_scan = 0`, excluding unique, primary-key, exclusion, replica-identity and constraint-backing indexes, with a minimum size and a minimum statistics age (`pg_stat_database.stats_reset`, else the postmaster start time) as `[inspect]` thresholds. |
+| SC-INS17 rls-policy-always-true | 0024 rls_policy_always_true | Reads `pg_get_expr(polqual / polwithcheck)` and applies the typed-AST tautology predicate shared with SC-RLS02 (`scythe_lint::audit::policy_expr`), restricted to permissive policies on write commands. |
+| SC-INS18 rls-policy-references-user-metadata | 0015 rls_references_user_metadata | Substring test for `user_metadata` over the deparsed policy expressions, the same predicate as SC-RLS01. |
+| SC-INS19 rls-policy-uncached-auth-function | 0003 auth_rls_initplan | Typed-AST walk over the parsed deparsed policy expressions, the same predicate as SC-RLS03, stopping at scalar-subquery boundaries. |
+| SC-INS22 materialized-view-in-public | 0016 materialized_view_in_api | `pg_class` WHERE `relkind = 'm'` in the configured `api_schemas` with `SELECT` granted to `anon`, `authenticated` or `PUBLIC` (`aclexplode` over `relacl`). |
+| SC-INS23 foreign-table-in-public | 0017 foreign_table_in_api | Same shape as SC-INS22 for `relkind = 'f'`. |
+| SC-INS24 extension-version-outdated | 0022 extension_versions_outdated | `pg_extension.extversion` compared with `pg_available_extensions.default_version`; compared for difference, since versions are free-form strings. |
+| SC-INS25 table-bloat | 0020 table_bloat | Dead-tuple share from `pg_stat_user_tables` (`n_dead_tup / (n_live_tup + n_dead_tup)`) above a threshold, for tables above a minimum size. An estimate from statistics, not a `pgstattuple` measurement. |
+| SC-INS26 sensitive-columns-exposed | 0023 sensitive_columns_exposed | Columns of tables in the configured `api_schemas` whose names contain a pattern from the SC-SEC07 list, with RLS disabled and `SELECT` granted to `anon`, `authenticated` or `PUBLIC`. |
+| SC-INS27 unsupported-reg-types-live | 0018 unsupported_reg_types | `pg_attribute` scan for the banned reg* type set shared with SC-MIG19 (`regclass` exempt), including arrays of those types. |
 
 The remaining splinter lints that need live catalog state — auth/RLS deep
 dives, `pg_stat_*`-based unused-index and slow-query detection — are tracked

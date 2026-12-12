@@ -1,5 +1,14 @@
 schema_version = 1
 
+# Every check that reports on user objects excludes the ones an extension owns
+# (a `pg_depend` row with `deptype = 'e'`): the user cannot change them, so a
+# finding on one is unfixable noise. SC-INS09 and SC-INS24 report on the
+# extensions themselves and are the exceptions.
+#
+# Optional per-check keys beyond the SQL: `params` (settings bound to $1, $2, …),
+# `requires_extension` (skip silently when it is not installed) and `analyzer`
+# (a Rust row analyzer that keeps only the rows that are findings).
+
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 [[check]]
@@ -29,6 +38,7 @@ JOIN pg_attribute att
       AND att.attnum   = u.attnum
 WHERE c.contype = 'f'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = cl.oid AND d.deptype = 'e')
   AND NOT EXISTS (
         SELECT 1 FROM pg_index i
         WHERE i.indrelid = c.conrelid
@@ -60,6 +70,7 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_policy p    ON p.polrelid = c.oid
 WHERE c.relrowsecurity = false
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
 GROUP BY n.nspname, c.relname
 ORDER BY n.nspname, c.relname
 """
@@ -78,15 +89,18 @@ message = "`{schema_name}.{table_name}` has duplicate indexes with identical def
 explanation = "When two indexes share the same effective definition PostgreSQL maintains both on every write. The planner will only use one, so the duplicate provides no query benefit while doubling the write amplification and storage cost."
 remediation = "Identify which index name is referenced by constraints or used by the query planner (via `EXPLAIN`), keep that one, and `DROP INDEX CONCURRENTLY` the other."
 sql = """
-SELECT schemaname AS schema_name,
-       tablename  AS table_name,
-       array_agg(indexname ORDER BY indexname) AS duplicate_indexes
-FROM pg_indexes
-WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
-GROUP BY schemaname, tablename,
-         regexp_replace(indexdef, ' INDEX [^ ]+ ON ', ' INDEX <name> ON ')
+SELECT i.schemaname AS schema_name,
+       i.tablename  AS table_name,
+       array_agg(i.indexname ORDER BY i.indexname) AS duplicate_indexes
+FROM pg_indexes i
+JOIN pg_namespace n ON n.nspname = i.schemaname
+JOIN pg_class t     ON t.relnamespace = n.oid AND t.relname = i.tablename
+WHERE i.schemaname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+GROUP BY i.schemaname, i.tablename,
+         regexp_replace(i.indexdef, ' INDEX [^ ]+ ON ', ' INDEX <name> ON ')
 HAVING count(*) > 1
-ORDER BY schemaname, tablename
+ORDER BY i.schemaname, i.tablename
 """
 
 [[check]]
@@ -109,6 +123,7 @@ FROM   pg_class c
 JOIN   pg_namespace n ON n.oid = c.relnamespace
 WHERE  c.relkind = 'r'
   AND  n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
   AND  NOT EXISTS (
          SELECT 1
          FROM   pg_index i
@@ -144,6 +159,7 @@ JOIN   pg_namespace n ON n.oid = c.relnamespace
 WHERE  c.relkind         = 'r'
   AND  c.relrowsecurity  = true
   AND  n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
   AND  NOT EXISTS (
          SELECT 1
          FROM   pg_policy p
@@ -191,6 +207,7 @@ JOIN   unnest(
 LEFT JOIN pg_roles r  ON r.oid = role_oid AND role_oid <> 0
 WHERE  p.polpermissive = true
   AND  n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
 GROUP BY n.nspname, c.relname, r.rolname, p.polcmd
 HAVING count(*) > 1
 ORDER BY n.nspname, c.relname, r.rolname, p.polcmd
@@ -218,6 +235,7 @@ JOIN   pg_namespace n ON n.oid     = c.relnamespace
                      AND n.nspname = v.schemaname
 WHERE  v.schemaname NOT IN ('pg_catalog', 'information_schema')
   AND  c.relkind = 'v'
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
   AND  NOT (
          c.reloptions IS NOT NULL
          AND 'security_invoker=true' = ANY (c.reloptions)
@@ -247,6 +265,7 @@ FROM   pg_proc p
 JOIN   pg_namespace n ON n.oid = p.pronamespace
 WHERE  p.prosecdef = true
   AND  n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
   AND  NOT (
          p.proconfig IS NOT NULL
          AND EXISTS (
@@ -304,6 +323,7 @@ WHERE  c.relkind        = 'r'
   AND  n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
   AND  n.nspname NOT LIKE 'pg_temp_%'
   AND  n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
   AND  NOT EXISTS (
          SELECT 1
          FROM   pg_inherits inh
@@ -335,6 +355,7 @@ WHERE c.relpersistence = 'u'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
   AND n.nspname NOT LIKE 'pg_temp_%'
   AND n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
 ORDER BY n.nspname, c.relname
 """
 
@@ -360,6 +381,7 @@ FROM pg_class parent
 JOIN pg_namespace n ON n.oid = parent.relnamespace
 WHERE parent.relkind = 'p'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = parent.oid AND d.deptype = 'e')
   AND NOT EXISTS (
         SELECT 1
         FROM pg_inherits i
@@ -384,14 +406,537 @@ message = "sequence `{schema_name}.{sequence_name}` is {percent_used}% consumed 
 explanation = "When a sequence exhausts its range every subsequent NEXTVAL raises an error, making inserts impossible without downtime. Integer sequences on high-throughput tables can overflow within months. Replication slots that carry sequence state may also desync silently if overflow is handled inconsistently across nodes. The 70% threshold gives teams time to widen the type or reseed before it becomes an incident."
 remediation = "Options in increasing disruption order: (1) widen the column and sequence to `bigint` with `ALTER SEQUENCE {schema_name}.{sequence_name} AS bigint`; (2) reseed with `ALTER SEQUENCE {schema_name}.{sequence_name} RESTART WITH 1` after ensuring no live rows use the vacated IDs; (3) enable cycling with `ALTER SEQUENCE {schema_name}.{sequence_name} CYCLE` only if duplicate IDs are safe for the workload."
 sql = """
-SELECT schemaname                                                         AS schema_name,
-       sequencename                                                        AS sequence_name,
-       last_value,
-       max_value,
-       round((last_value::numeric / max_value::numeric) * 100, 1)::text  AS percent_used
-FROM pg_sequences
-WHERE last_value IS NOT NULL
-  AND last_value::float8 / max_value::float8 > 0.7
-  AND schemaname NOT IN ('pg_catalog', 'information_schema')
-ORDER BY last_value::float8 / max_value::float8 DESC
+SELECT s.schemaname                                                       AS schema_name,
+       s.sequencename                                                      AS sequence_name,
+       s.last_value,
+       s.max_value,
+       round((s.last_value::numeric / s.max_value::numeric) * 100, 1)::text AS percent_used
+FROM pg_sequences s
+JOIN pg_namespace n ON n.nspname = s.schemaname
+JOIN pg_class c     ON c.relnamespace = n.oid AND c.relname = s.sequencename
+WHERE s.last_value IS NOT NULL
+  AND s.last_value::float8 / s.max_value::float8 > 0.7
+  AND s.schemaname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ORDER BY s.last_value::float8 / s.max_value::float8 DESC
+"""
+
+# ---------------------------------------------------------------------------
+# Index health — SC-INS14..16
+# ---------------------------------------------------------------------------
+
+[[check]]
+id = "SC-INS14"
+name = "invalid-index"
+category = "reliability"
+severity = "error"
+engines = ["postgres"]
+object_binding = "index_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+description = "index left invalid or not ready by a failed CREATE INDEX CONCURRENTLY — it costs writes, serves no reads, and blocks recreating the same name"
+message = "index `{schema_name}.{index_name}` on `{schema_name}.{table_name}` is {state} — drop it and recreate it with `CREATE INDEX CONCURRENTLY` (an index that is still being built concurrently also shows up here until it finishes)"
+explanation = "A CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY that fails or is cancelled leaves its index behind, marked invalid in pg_index. PostgreSQL keeps maintaining it on every write, but the planner never uses it, so it only adds write cost and storage, and its name stays taken. Indexes on a partitioned parent are skipped: they stay invalid by design until every partition has an attached index."
+remediation = "Run `DROP INDEX CONCURRENTLY {schema_name}.{index_name}`, find out why the build failed (a unique violation, a cancelled session, a lock timeout), and recreate the index with `CREATE INDEX CONCURRENTLY`."
+sql = """
+SELECT n.nspname AS schema_name,
+       t.relname AS table_name,
+       i.relname AS index_name,
+       CASE
+           WHEN NOT x.indisvalid AND NOT x.indisready THEN 'invalid and not ready'
+           WHEN NOT x.indisvalid THEN 'invalid'
+           ELSE 'not ready'
+       END AS state
+FROM pg_index x
+JOIN pg_class i     ON i.oid = x.indexrelid
+JOIN pg_class t     ON t.oid = x.indrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE (NOT x.indisvalid OR NOT x.indisready)
+  AND i.relkind = 'i'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+ORDER BY n.nspname, t.relname, i.relname
+"""
+
+[[check]]
+id = "SC-INS15"
+name = "unused-index"
+category = "performance"
+severity = "warn"
+engines = ["postgres"]
+object_binding = "index_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+params = ["unused_index_min_size_bytes", "unused_index_min_stats_age_days"]
+description = "index with no recorded scans over a long enough statistics window — it only costs writes and storage"
+message = "index `{schema_name}.{index_name}` on `{schema_name}.{table_name}` ({index_size}) has not been scanned since statistics began on {stats_since} — statistics are per node and reset by `pg_stat_reset()` and crash recovery, so check every replica before dropping it"
+explanation = "pg_stat_user_indexes.idx_scan counts the scans of an index since the statistics were last reset. An index that stays at zero over a long window serves no query but still costs every write. Unique, primary-key, exclusion, replica-identity and constraint-backing indexes are skipped because they enforce something even when no query scans them. Statistics are kept per server: an index unused on the primary may serve reads on a replica, and a recent reset or crash makes a zero count meaningless, which is why a minimum window (`unused_index_min_stats_age_days`) and a minimum size (`unused_index_min_size_bytes`) apply. When statistics were never reset the window starts at the postmaster start time."
+remediation = "Confirm on every replica and across a full business cycle that the index is unused, then run `DROP INDEX CONCURRENTLY {schema_name}.{index_name}`. Raise or lower the thresholds under `[inspect]` in scythe.toml."
+sql = """
+SELECT s.schemaname AS schema_name,
+       s.relname    AS table_name,
+       s.indexrelname AS index_name,
+       pg_size_pretty(pg_relation_size(s.indexrelid)) AS index_size,
+       to_char(COALESCE(d.stats_reset, pg_postmaster_start_time()), 'YYYY-MM-DD') AS stats_since
+FROM pg_stat_user_indexes s
+JOIN pg_index x ON x.indexrelid = s.indexrelid
+JOIN pg_class t ON t.oid = s.relid
+JOIN pg_stat_database d ON d.datname = current_database()
+WHERE s.idx_scan = 0
+  AND x.indisvalid
+  AND NOT x.indisunique
+  AND NOT x.indisexclusion
+  AND NOT x.indisreplident
+  AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = s.indexrelid)
+  AND pg_relation_size(s.indexrelid) >= $1::bigint
+  AND COALESCE(d.stats_reset, pg_postmaster_start_time()) <= now() - ($2::bigint * INTERVAL '1 day')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend dep WHERE dep.classid = 'pg_class'::regclass AND dep.objid = t.oid AND dep.deptype = 'e')
+ORDER BY s.schemaname, s.relname, s.indexrelname
+"""
+
+[[check]]
+id = "SC-INS16"
+name = "redundant-prefix-index"
+category = "performance"
+severity = "warn"
+engines = ["postgres"]
+object_binding = "index_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+description = "index whose key columns are a leading prefix of another index on the same table — the longer index serves the same lookups"
+message = "index `{schema_name}.{index_name}` on `{schema_name}.{table_name}` is a leading prefix of {covering_indexes} — the longer index serves the same lookups, so this one only adds write cost"
+explanation = "A btree index on (a) is redundant next to an index on (a, b): the planner can use the longer index for every lookup on a. Both indexes are maintained on every write. An index counts as redundant only when the longer one has the same access method, the same operator classes, collations and sort options on the shared leading key columns, and the same partial-index predicate and expressions; unique, primary-key, exclusion and constraint-backing indexes are never reported, and identical definitions are SC-INS03's."
+remediation = "Run `DROP INDEX CONCURRENTLY {schema_name}.{index_name}` after confirming that no query depends on its smaller size for index-only scans."
+sql = """
+SELECT n.nspname AS schema_name,
+       t.relname AS table_name,
+       a.relname AS index_name,
+       array_agg(b.relname ORDER BY b.relname) AS covering_indexes
+FROM pg_index ia
+JOIN pg_class a     ON a.oid = ia.indexrelid
+JOIN pg_class t     ON t.oid = ia.indrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+JOIN pg_index ib    ON ib.indrelid = ia.indrelid AND ib.indexrelid <> ia.indexrelid
+JOIN pg_class b     ON b.oid = ib.indexrelid
+WHERE a.relam = b.relam
+  AND ia.indisvalid
+  AND ib.indisvalid
+  AND NOT ia.indisunique
+  AND NOT ia.indisexclusion
+  AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = ia.indexrelid)
+  AND ib.indnkeyatts > ia.indnkeyatts
+  AND (ib.indkey::int2[])[0:ia.indnkeyatts - 1] = (ia.indkey::int2[])[0:ia.indnkeyatts - 1]
+  AND (ib.indclass::oid[])[0:ia.indnkeyatts - 1] = (ia.indclass::oid[])[0:ia.indnkeyatts - 1]
+  AND (ib.indcollation::oid[])[0:ia.indnkeyatts - 1] = (ia.indcollation::oid[])[0:ia.indnkeyatts - 1]
+  AND (ib.indoption::int2[])[0:ia.indnkeyatts - 1] = (ia.indoption::int2[])[0:ia.indnkeyatts - 1]
+  AND pg_get_expr(ia.indpred, ia.indrelid) IS NOT DISTINCT FROM pg_get_expr(ib.indpred, ib.indrelid)
+  AND pg_get_expr(ia.indexprs, ia.indrelid) IS NOT DISTINCT FROM pg_get_expr(ib.indexprs, ib.indrelid)
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
+GROUP BY n.nspname, t.relname, a.relname
+ORDER BY n.nspname, t.relname, a.relname
+"""
+
+# ---------------------------------------------------------------------------
+# Row-level security policy contents — SC-INS17..19
+#
+# The SQL selects every policy's deparsed expressions; the named analyzer
+# judges them with the predicates the static SC-RLS01..03 audit rules use.
+# ---------------------------------------------------------------------------
+
+[[check]]
+id = "SC-INS17"
+name = "rls-policy-always-true"
+category = "security"
+severity = "error"
+engines = ["postgres"]
+object_binding = "policy_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+analyzer = "rls_always_true"
+cwe = ["CWE-285"]
+description = "permissive RLS policy with an always-true USING / WITH CHECK clause on a write command — grants unconditional access"
+message = "policy `{policy_name}` on `{schema_name}.{table_name}` has an always-true {clause} clause for {command} — every role the policy applies to gets unconditional write access; replace the tautology with a real predicate"
+explanation = "A permissive policy whose USING or WITH CHECK clause is a tautology (`true`, `1 = 1`) admits every row to every role it applies to, which defeats row-level security for that command. Only permissive policies on write commands are reported: a SELECT policy with `USING (true)` is a common, deliberate way to make rows readable, and a RESTRICTIVE policy can only narrow access. `USING (false)` and `USING (NULL)` deny every row and are not reported. This is the live counterpart of the static rule SC-RLS02, and applies the same detection to the policies stored in the database."
+remediation = "Replace the tautology with a predicate that ties the row to the caller, for example `ALTER POLICY {policy_name} ON {schema_name}.{table_name} USING (owner_id = (select auth.uid()))`, or drop the policy."
+sql = """
+SELECT n.nspname AS schema_name,
+       c.relname AS table_name,
+       p.polname AS policy_name,
+       CASE p.polcmd
+           WHEN 'a' THEN 'INSERT'
+           WHEN 'w' THEN 'UPDATE'
+           WHEN 'd' THEN 'DELETE'
+           ELSE 'ALL'
+       END AS command,
+       COALESCE(pg_get_expr(p.polqual, p.polrelid), '')      AS using_expr,
+       COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '') AS with_check_expr
+FROM pg_policy p
+JOIN pg_class c     ON c.oid = p.polrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE p.polpermissive
+  AND p.polcmd <> 'r'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ORDER BY n.nspname, c.relname, p.polname
+"""
+
+[[check]]
+id = "SC-INS18"
+name = "rls-policy-references-user-metadata"
+category = "security"
+severity = "error"
+engines = ["postgres"]
+object_binding = "policy_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+analyzer = "rls_user_metadata"
+cwe = ["CWE-639"]
+description = "RLS policy reads from `user_metadata` — an end-user-editable JWT claim that lets signed-in users grant themselves access"
+message = "policy `{policy_name}` on `{schema_name}.{table_name}` reads `user_metadata` in its {clause} clause — end users can edit it; authorize from `app_metadata`, which only trusted server code sets"
+explanation = "Supabase issues JWTs whose `user_metadata` claim bag is writable by the signed-in user. A policy that trusts it for authorization lets any user rewrite their own permissions. `app_metadata` is set only by server-side code and is the safe place for such claims. This is the live counterpart of the static rule SC-RLS01, and applies the same detection to the policies stored in the database."
+remediation = "Move the claim to `app_metadata` and update the policy: `ALTER POLICY {policy_name} ON {schema_name}.{table_name} USING (...)` reading `auth.jwt() -> 'app_metadata'`."
+sql = """
+SELECT n.nspname AS schema_name,
+       c.relname AS table_name,
+       p.polname AS policy_name,
+       COALESCE(pg_get_expr(p.polqual, p.polrelid), '')      AS using_expr,
+       COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '') AS with_check_expr
+FROM pg_policy p
+JOIN pg_class c     ON c.oid = p.polrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ORDER BY n.nspname, c.relname, p.polname
+"""
+
+[[check]]
+id = "SC-INS19"
+name = "rls-policy-uncached-auth-function"
+category = "performance"
+severity = "warn"
+engines = ["postgres"]
+object_binding = "policy_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+analyzer = "rls_uncached_auth_function"
+cwe = ["CWE-405"]
+description = "RLS policy calls a per-request auth helper (`auth.uid()`, `auth.jwt()`, `current_setting`) without `(select ...)` — re-evaluated for every row"
+message = "policy `{policy_name}` on `{schema_name}.{table_name}` calls an auth helper directly in its {clause} clause — wrap it as `(select auth.uid())` so the planner evaluates it once per query instead of once per row"
+explanation = "A policy expression runs for every candidate row. A bare call to `auth.uid()`, `auth.jwt()`, `auth.role()`, `auth.email()` or `current_setting(...)` is re-evaluated each time, while the same call wrapped in a scalar subquery is hoisted into an InitPlan and evaluated once. This is the live counterpart of the static rule SC-RLS03, and applies the same detection to the policies stored in the database. A schema on the search_path deparses unqualified, so a helper reached that way is not recognised."
+remediation = "Rewrite the call as a scalar subquery: `ALTER POLICY {policy_name} ON {schema_name}.{table_name} USING (owner_id = (select auth.uid()))`."
+sql = """
+SELECT n.nspname AS schema_name,
+       c.relname AS table_name,
+       p.polname AS policy_name,
+       COALESCE(pg_get_expr(p.polqual, p.polrelid), '')      AS using_expr,
+       COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '') AS with_check_expr
+FROM pg_policy p
+JOIN pg_class c     ON c.oid = p.polrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ORDER BY n.nspname, c.relname, p.polname
+"""
+
+# ---------------------------------------------------------------------------
+# plpgsql_check — SC-INS20..21
+#
+# Run only when the extension is installed; scythe never installs it. The
+# function must be reachable on the connection's search_path.
+# ---------------------------------------------------------------------------
+
+[[check]]
+id = "SC-INS20"
+name = "plpgsql-function-error"
+category = "reliability"
+severity = "error"
+engines = ["postgres"]
+object_binding = "function_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+requires_extension = "plpgsql_check"
+params = [
+  "plpgsql_check_schemas",
+  "plpgsql_check_exclude_functions",
+  "plpgsql_check_extra_warnings",
+  "plpgsql_check_performance_warnings",
+]
+description = "PL/pgSQL function with an error found by plpgsql_check (nonexistent column or table, type mismatch, missing RETURN) — it fails at runtime"
+message = "PL/pgSQL function `{schema_name}.{function_name}({argument_types})` has an error{location}: {diagnostic}"
+explanation = "plpgsql_check statically analyses PL/pgSQL function bodies without executing them. An error-level diagnostic (a reference to a column, table or function that does not exist, a wrong number of columns in INSERT or SELECT INTO, a type mismatch, a missing RETURN) is a function that will fail when that code path runs, often only in production. `scythe audit` never opens a function body and SC-INS08 only reads function headers, so these are found nowhere else. Requires the plpgsql_check extension in the inspected database; the check is skipped when it is absent, and scythe never installs it."
+remediation = "Fix the statement the diagnostic points at, then re-run `SELECT * FROM plpgsql_check_function_tb('{schema_name}.{function_name}({argument_types})')` to confirm it is clean."
+sql = """
+SELECT DISTINCT
+       n.nspname AS schema_name,
+       p.proname AS function_name,
+       pg_get_function_identity_arguments(p.oid) AS argument_types,
+       r.level   AS level,
+       CASE WHEN r.lineno IS NULL THEN '' ELSE ' (line ' || r.lineno || ' of the body)' END AS location,
+       r.message AS diagnostic
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+JOIN pg_language l  ON l.oid = p.prolang AND l.lanname = 'plpgsql'
+LEFT JOIN pg_trigger trg ON trg.tgfoid = p.oid AND NOT trg.tgisinternal
+CROSS JOIN LATERAL plpgsql_check_function_tb(
+    p.oid::regprocedure,
+    COALESCE(trg.tgrelid, 0::oid)::regclass,
+    fatal_errors => false,
+    extra_warnings => $3::boolean,
+    performance_warnings => $4::boolean,
+    security_warnings => true
+) r
+WHERE p.prokind IN ('f', 'p')
+  AND (p.prorettype <> 'trigger'::regtype OR trg.oid IS NOT NULL)
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND (cardinality($1::text[]) = 0 OR n.nspname = ANY ($1::text[]))
+  AND NOT (p.proname = ANY ($2::text[]) OR n.nspname || '.' || p.proname = ANY ($2::text[]))
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+  AND r.level = 'error'
+ORDER BY n.nspname, p.proname, argument_types, diagnostic
+"""
+
+[[check]]
+id = "SC-INS21"
+name = "plpgsql-function-warning"
+category = "reliability"
+severity = "warn"
+engines = ["postgres"]
+object_binding = "function_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+requires_extension = "plpgsql_check"
+params = [
+  "plpgsql_check_schemas",
+  "plpgsql_check_exclude_functions",
+  "plpgsql_check_extra_warnings",
+  "plpgsql_check_performance_warnings",
+]
+description = "PL/pgSQL function with a warning found by plpgsql_check (unused or shadowed variable, unreachable code, performance and security findings)"
+message = "PL/pgSQL function `{schema_name}.{function_name}({argument_types})` has a `{level}` finding{location}: {diagnostic}"
+explanation = "plpgsql_check reports non-fatal findings next to its errors: unused variables and parameters, shadowed variables, unreachable code, SELECT INTO without STRICT, an OUT parameter that is never assigned, unsafe dynamic SQL (reported with a `security:` prefix), and, when `performance_warnings` is on, casts that prevent an index use. They do not fail the function today, but they are the usual precursors of the bugs SC-INS20 reports. Requires the plpgsql_check extension in the inspected database; the check is skipped when it is absent, and scythe never installs it."
+remediation = "Fix or remove what the diagnostic points at. To silence a function that cannot change, list it under `exclude_functions` in `[inspect.plpgsql_check]`."
+sql = """
+SELECT DISTINCT
+       n.nspname AS schema_name,
+       p.proname AS function_name,
+       pg_get_function_identity_arguments(p.oid) AS argument_types,
+       r.level   AS level,
+       CASE WHEN r.lineno IS NULL THEN '' ELSE ' (line ' || r.lineno || ' of the body)' END AS location,
+       CASE WHEN r.level LIKE '%security%' THEN 'security: ' || r.message ELSE r.message END AS diagnostic
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+JOIN pg_language l  ON l.oid = p.prolang AND l.lanname = 'plpgsql'
+LEFT JOIN pg_trigger trg ON trg.tgfoid = p.oid AND NOT trg.tgisinternal
+CROSS JOIN LATERAL plpgsql_check_function_tb(
+    p.oid::regprocedure,
+    COALESCE(trg.tgrelid, 0::oid)::regclass,
+    fatal_errors => false,
+    extra_warnings => $3::boolean,
+    performance_warnings => $4::boolean,
+    security_warnings => true
+) r
+WHERE p.prokind IN ('f', 'p')
+  AND (p.prorettype <> 'trigger'::regtype OR trg.oid IS NOT NULL)
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND (cardinality($1::text[]) = 0 OR n.nspname = ANY ($1::text[]))
+  AND NOT (p.proname = ANY ($2::text[]) OR n.nspname || '.' || p.proname = ANY ($2::text[]))
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+  AND r.level <> 'error'
+ORDER BY n.nspname, p.proname, argument_types, diagnostic
+"""
+
+# ---------------------------------------------------------------------------
+# Remaining generic checks — SC-INS22..27
+# ---------------------------------------------------------------------------
+
+[[check]]
+id = "SC-INS22"
+name = "materialized-view-in-public"
+category = "security"
+severity = "warn"
+engines = ["postgres"]
+object_binding = "view_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+params = ["api_schemas"]
+description = "materialized view in an API-exposed schema that anon, authenticated or PUBLIC can SELECT — materialized views have no row-level security"
+message = "materialized view `{schema_name}.{view_name}` is in the API-exposed schema `{schema_name}` and readable by `anon`, `authenticated` or PUBLIC — materialized views cannot have row-level security, so every row is exposed"
+explanation = "Row-level security applies to tables, not to materialized views. A materialized view in a schema the API layer exposes, with SELECT granted to the API roles or to PUBLIC, hands every row it holds to any caller of the API regardless of the policies on the tables it was built from. The exposed schemas are `api_schemas` in `[inspect]` (default `public`)."
+remediation = "Revoke the grant with `REVOKE SELECT ON {schema_name}.{view_name} FROM anon, authenticated, PUBLIC`, move the view to a schema the API does not expose, or put a view with `security_invoker = true` in front of it."
+sql = """
+SELECT n.nspname AS schema_name,
+       c.relname AS view_name
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'm'
+  AND n.nspname = ANY ($1::text[])
+  AND EXISTS (
+        SELECT 1
+        FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a
+        LEFT JOIN pg_roles r ON r.oid = a.grantee
+        WHERE a.privilege_type = 'SELECT'
+          AND (a.grantee = 0 OR r.rolname IN ('anon', 'authenticated'))
+      )
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ORDER BY n.nspname, c.relname
+"""
+
+[[check]]
+id = "SC-INS23"
+name = "foreign-table-in-public"
+category = "security"
+severity = "warn"
+engines = ["postgres"]
+object_binding = "table_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+params = ["api_schemas"]
+description = "foreign table in an API-exposed schema that anon, authenticated or PUBLIC can SELECT — foreign tables have no row-level security"
+message = "foreign table `{schema_name}.{table_name}` is in the API-exposed schema `{schema_name}` and readable by `anon`, `authenticated` or PUBLIC — foreign tables cannot have row-level security, so every remote row is exposed"
+explanation = "Row-level security cannot be enabled on a foreign table. One in a schema the API layer exposes, with SELECT granted to the API roles or to PUBLIC, makes the whole remote table readable through the API. The exposed schemas are `api_schemas` in `[inspect]` (default `public`)."
+remediation = "Revoke the grant with `REVOKE SELECT ON {schema_name}.{table_name} FROM anon, authenticated, PUBLIC`, move the foreign table to a schema the API does not expose, or front it with a view with `security_invoker = true`."
+sql = """
+SELECT n.nspname AS schema_name,
+       c.relname AS table_name
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'f'
+  AND n.nspname = ANY ($1::text[])
+  AND EXISTS (
+        SELECT 1
+        FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a
+        LEFT JOIN pg_roles r ON r.oid = a.grantee
+        WHERE a.privilege_type = 'SELECT'
+          AND (a.grantee = 0 OR r.rolname IN ('anon', 'authenticated'))
+      )
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ORDER BY n.nspname, c.relname
+"""
+
+[[check]]
+id = "SC-INS24"
+name = "extension-version-outdated"
+category = "reliability"
+severity = "warn"
+engines = ["postgres"]
+object_binding = "extension_name"
+min_pg_version = 12
+description = "installed extension version differs from the default version the server ships — security and bug fixes are not applied"
+message = "extension `{extension_name}` is at version {installed_version} but the server ships {default_version} — run `ALTER EXTENSION {extension_name} UPDATE`"
+explanation = "Installing or upgrading the server's extension packages does not change the extension objects already created in a database: pg_extension.extversion stays where it was until ALTER EXTENSION ... UPDATE runs. An extension left behind misses the fixes in the newer scripts. Versions are free-form strings, so the check compares for difference, not order."
+remediation = "Run `ALTER EXTENSION {extension_name} UPDATE` in a maintenance window, after reading the extension's upgrade notes."
+sql = """
+SELECT e.extname         AS extension_name,
+       e.extversion      AS installed_version,
+       a.default_version AS default_version
+FROM pg_extension e
+JOIN pg_available_extensions a ON a.name = e.extname
+WHERE a.default_version IS NOT NULL
+  AND e.extversion <> a.default_version
+ORDER BY e.extname
+"""
+
+[[check]]
+id = "SC-INS25"
+name = "table-bloat"
+category = "performance"
+severity = "warn"
+engines = ["postgres"]
+object_binding = "table_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+params = ["table_bloat_min_size_bytes", "table_bloat_min_dead_percent"]
+description = "table whose dead-tuple share is above a threshold — vacuum is not keeping up and the table wastes space and scan time"
+message = "`{schema_name}.{table_name}` ({table_size}) has {dead_tuples} dead tuples against {live_tuples} live ones ({dead_percent}% dead) — vacuum is not keeping up; check autovacuum settings and long-running transactions"
+explanation = "pg_stat_user_tables.n_dead_tup counts row versions that no transaction can see any more but vacuum has not reclaimed. A high share means scans read pages that are mostly garbage and the table keeps growing. The figure is an estimate from statistics, which are per node and reset by `pg_stat_reset()` and crash recovery. Only tables above `table_bloat_min_size_bytes` whose dead share reaches `table_bloat_min_dead_percent` are reported, both set under `[inspect]`."
+remediation = "Run `VACUUM (VERBOSE, ANALYZE) {schema_name}.{table_name}`, look for long-running transactions and abandoned replication slots that hold back the cleanup horizon, and tune the table's `autovacuum_vacuum_scale_factor`."
+sql = """
+SELECT s.schemaname AS schema_name,
+       s.relname    AS table_name,
+       s.n_live_tup::bigint AS live_tuples,
+       s.n_dead_tup::bigint AS dead_tuples,
+       round(100.0 * s.n_dead_tup / NULLIF(s.n_live_tup + s.n_dead_tup, 0), 1)::text AS dead_percent,
+       pg_size_pretty(pg_table_size(s.relid)) AS table_size
+FROM pg_stat_user_tables s
+WHERE s.n_dead_tup + s.n_live_tup > 0
+  AND pg_table_size(s.relid) >= $1::bigint
+  AND 100.0 * s.n_dead_tup / NULLIF(s.n_live_tup + s.n_dead_tup, 0) >= $2::bigint
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = s.relid AND d.deptype = 'e')
+ORDER BY s.n_dead_tup DESC, s.schemaname, s.relname
+"""
+
+[[check]]
+id = "SC-INS26"
+name = "sensitive-columns-exposed"
+category = "security"
+severity = "error"
+engines = ["postgres"]
+object_binding = "table_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+params = ["api_schemas", "sensitive_column_patterns"]
+description = "table in an API-exposed schema with credential or PII-looking columns, ROW LEVEL SECURITY disabled and SELECT granted to anon, authenticated or PUBLIC"
+message = "`{schema_name}.{table_name}` exposes sensitive-looking columns ({sensitive_columns}) through the API: ROW LEVEL SECURITY is disabled and SELECT is granted to `anon`, `authenticated` or PUBLIC"
+explanation = "A table in a schema the API layer exposes, readable by the API roles or by PUBLIC and without row-level security, serves every row to every caller. When its columns look like credentials or personal data (names containing `password`, `ssn`, `email`, `token`, ... — the same list SC-SEC07 uses, overridable with `sensitive_column_patterns`), that is a data leak, not just a missing policy. The exposed schemas are `api_schemas` in `[inspect]` (default `public`)."
+remediation = "Enable RLS with `ALTER TABLE {schema_name}.{table_name} ENABLE ROW LEVEL SECURITY` and add policies, revoke the grant with `REVOKE SELECT ON {schema_name}.{table_name} FROM anon, authenticated, PUBLIC`, or move the table out of the exposed schema."
+sql = """
+SELECT n.nspname AS schema_name,
+       c.relname AS table_name,
+       array_agg(a.attname ORDER BY a.attnum) AS sensitive_columns
+FROM pg_class c
+JOIN pg_namespace n  ON n.oid = c.relnamespace
+JOIN pg_attribute a  ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+WHERE c.relkind IN ('r', 'p')
+  AND NOT c.relrowsecurity
+  AND n.nspname = ANY ($1::text[])
+  AND EXISTS (
+        SELECT 1
+        FROM unnest($2::text[]) AS pat(fragment)
+        WHERE pat.fragment <> '' AND strpos(lower(a.attname), lower(pat.fragment)) > 0
+      )
+  AND EXISTS (
+        SELECT 1
+        FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) acl
+        LEFT JOIN pg_roles r ON r.oid = acl.grantee
+        WHERE acl.privilege_type = 'SELECT'
+          AND (acl.grantee = 0 OR r.rolname IN ('anon', 'authenticated'))
+      )
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+GROUP BY n.nspname, c.relname
+ORDER BY n.nspname, c.relname
+"""
+
+[[check]]
+id = "SC-INS27"
+name = "unsupported-reg-types-live"
+category = "reliability"
+severity = "error"
+engines = ["postgres"]
+object_binding = "table_name"
+schema_binding = "schema_name"
+min_pg_version = 12
+params = ["unsupported_reg_types"]
+description = "live column of a reg* OID type other than regclass — blocks pg_upgrade"
+message = "`{schema_name}.{table_name}.{column_name}` is `{column_type}` — reg* OID types other than regclass block pg_upgrade; store the underlying name as text and resolve it at query time"
+explanation = "reg* types (regproc, regoper, regconfig, regnamespace, ...) store the OID of a catalog object, and OIDs are not preserved across a major-version upgrade, so pg_upgrade refuses a cluster whose user tables hold such a column. Arrays of those types are reported too. This is the live counterpart of the static rule SC-MIG19: it finds columns that exist in the database whatever DDL created them."
+remediation = "Convert the column: `ALTER TABLE {schema_name}.{table_name} ALTER COLUMN {column_name} TYPE text USING {column_name}::text`, and resolve the name at query time."
+sql = """
+SELECT n.nspname AS schema_name,
+       c.relname AS table_name,
+       a.attname AS column_name,
+       format_type(a.atttypid, a.atttypmod) AS column_type
+FROM pg_attribute a
+JOIN pg_class c     ON c.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_type t      ON t.oid = a.atttypid
+LEFT JOIN pg_type et ON et.oid = t.typelem AND t.typcategory = 'A'
+WHERE a.attnum > 0
+  AND NOT a.attisdropped
+  AND c.relkind IN ('r', 'p', 'm')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND COALESCE(et.typname, t.typname) = ANY ($1::text[])
+  AND COALESCE(et.typnamespace, t.typnamespace) = (SELECT oid FROM pg_namespace WHERE nspname = 'pg_catalog')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+ORDER BY n.nspname, c.relname, a.attnum
 """

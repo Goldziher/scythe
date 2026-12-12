@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scythe inspect` index-health checks `SC-INS14` (invalid or not-ready index
+  left by a failed `CREATE INDEX CONCURRENTLY`), `SC-INS15` (index with no
+  recorded scan over a long enough statistics window, with
+  `unused_index_min_size_bytes` and `unused_index_min_stats_age_days` under
+  `[inspect]`) and `SC-INS16` (index that is a leading prefix of another)
+  (issue #349).
+- `scythe inspect` checks the contents of live row-level security policies
+  with the predicates `scythe audit` uses: `SC-INS17` (always-true policy on a
+  write command), `SC-INS18` (reads `user_metadata`) and `SC-INS19` (uncached
+  `auth.*()` / `current_setting()` call). The predicates now live in
+  `scythe_lint::audit::policy_expr`, shared by the static `SC-RLS01`..`SC-RLS03`
+  rules (issue #350).
+- `scythe inspect` runs `plpgsql_check` over PL/pgSQL functions when the
+  extension is installed: `SC-INS20` for errors, `SC-INS21` for every other
+  level. They are skipped silently when the extension is absent; scythe never
+  installs it. Configure with `[inspect.plpgsql_check]` (`enabled`, `schemas`,
+  `exclude_functions`, `extra_warnings`, `performance_warnings`) (issue #352).
+- `scythe inspect` checks `SC-INS22` (materialized view in an API-exposed
+  schema), `SC-INS23` (foreign table in an API-exposed schema), `SC-INS24`
+  (outdated extension), `SC-INS25` (table bloat estimate, with
+  `table_bloat_min_size_bytes` and `table_bloat_min_dead_percent`), `SC-INS26`
+  (sensitive columns exposed, with `sensitive_column_patterns`) and `SC-INS27`
+  (`reg*` columns that block `pg_upgrade`) (issue #353).
+
+### Fixed
+
+- `scythe inspect` no longer reports objects an extension owns (a
+  `pg_depend` dependency of type `e`): the views `CREATE EXTENSION
+  pg_stat_statements` creates, extension tables, functions and sequences were
+  reported by `SC-INS07` and by the other checks that read user-owned objects
+  (issue #347).
+
 ## [0.21.1] - 2026-12-02
 
 ### Fixed

@@ -14,7 +14,11 @@ use crate::registry::CheckRegistry;
 use crate::spec::CheckSpec;
 use crate::suppression::SuppressionEngine;
 
+pub mod analyzers;
 pub mod runner;
+pub mod settings;
+
+pub use settings::InspectSettings;
 
 /// Build the [`Finding`] reported when a check's SQL cannot be executed.
 ///
@@ -77,11 +81,12 @@ pub struct PostgresDriver {
     ///
     /// `None` means no suppression rules are configured.
     suppression: Option<SuppressionEngine>,
-    /// Schemas to apply for SC-INS10 (rls-disabled-in-public).
+    /// Thresholds, schema lists and `plpgsql_check` options the checks read.
     ///
-    /// SC-INS10 findings whose `schema_name` binding is NOT in this list are
-    /// dropped.  Defaults to `["public"]` when the list is empty.
-    api_schemas: Vec<String>,
+    /// `api_schemas` is also what SC-INS10 (rls-disabled-in-public) filters
+    /// on: its findings whose `schema_name` binding is NOT in the effective
+    /// list are dropped. The effective list defaults to `["public"]`.
+    settings: InspectSettings,
 }
 
 impl PostgresDriver {
@@ -104,7 +109,7 @@ impl PostgresDriver {
             catalog,
             pg_version: None,
             suppression: None,
-            api_schemas: Vec::new(),
+            settings: InspectSettings::default(),
         }
     }
 
@@ -128,7 +133,7 @@ impl PostgresDriver {
             catalog,
             pg_version: None,
             suppression: None,
-            api_schemas: Vec::new(),
+            settings: InspectSettings::default(),
         }
     }
 
@@ -147,7 +152,13 @@ impl PostgresDriver {
     /// Set the api_schemas list for SC-INS10 filtering.  An empty list
     /// falls back to `["public"]`.
     pub fn set_api_schemas(&mut self, schemas: Vec<String>) {
-        self.api_schemas = schemas;
+        self.settings.api_schemas = schemas;
+    }
+
+    /// Replace the settings the checks read (thresholds, schema lists,
+    /// `plpgsql_check` options). Call before `run_all()`.
+    pub fn set_settings(&mut self, settings: InspectSettings) {
+        self.settings = settings;
     }
 
     /// Borrow the underlying client (test/inspection helper).
@@ -215,11 +226,7 @@ impl DbDriver for PostgresDriver {
 
         let pg_version = self.pg_version.unwrap_or(u32::MAX);
 
-        let effective_api_schemas: Vec<&str> = if self.api_schemas.is_empty() {
-            vec!["public"]
-        } else {
-            self.api_schemas.iter().map(|s| s.as_str()).collect()
-        };
+        let effective_api_schemas = self.settings.effective_api_schemas();
 
         let mut all_pairs = Vec::new();
 
@@ -230,7 +237,11 @@ impl DbDriver for PostgresDriver {
                 continue;
             }
 
-            let pairs = match runner::run_check_with_bindings(client, spec).await {
+            if !self.settings.runs(spec) {
+                continue;
+            }
+
+            let pairs = match runner::run_check_with_bindings(client, spec, &self.settings).await {
                 Ok(pairs) => pairs,
                 Err(error) => {
                     all_pairs.push((check_failure_finding(spec, &error), HashMap::new()));
@@ -245,7 +256,7 @@ impl DbDriver for PostgresDriver {
                 if finding.rule_id == SC_INS10_ID
                     && let Some(column) = spec.schema_binding.as_deref()
                     && let Some(schema) = bindings.get(column).map(String::as_str)
-                    && !effective_api_schemas.contains(&schema)
+                    && !effective_api_schemas.iter().any(|api| api == schema)
                 {
                     continue;
                 }
@@ -322,6 +333,96 @@ mod tests {
             "message should explain the check did not run: {}",
             finding.message
         );
+    }
+
+    /// Every parameter and analyzer a canonical check names must exist, or the
+    /// check would degrade to a "could not be executed" warning on every run.
+    #[test]
+    fn canonical_checks_name_only_known_params_and_analyzers() {
+        let registry = CheckRegistry::canonical();
+        let settings = InspectSettings::default();
+        for spec in registry.for_engine("postgres") {
+            settings
+                .bind(&spec.id, &spec.params)
+                .unwrap_or_else(|e| panic!("{}: {e}", spec.id));
+            if let Some(name) = spec.analyzer.as_deref() {
+                assert!(
+                    analyzers::lookup(name).is_some(),
+                    "{}: unknown analyzer {name}",
+                    spec.id
+                );
+            }
+        }
+    }
+
+    /// Each `$n` a check's SQL reads must be one it lists in `params`, and each
+    /// listed parameter must be read: a mismatch is a server error at run time.
+    #[test]
+    fn canonical_checks_bind_exactly_the_placeholders_their_sql_uses() {
+        let registry = CheckRegistry::canonical();
+        for spec in registry.for_engine("postgres") {
+            let highest = (1..=9)
+                .filter(|n| spec.sql.contains(&format!("${n}")))
+                .max()
+                .unwrap_or(0);
+            assert_eq!(
+                highest,
+                spec.params.len(),
+                "{}: SQL reads ${highest} but lists {} params",
+                spec.id,
+                spec.params.len()
+            );
+        }
+    }
+
+    /// Objects an extension owns cannot be changed by the user, so a finding on
+    /// one is unfixable noise. Every check that reports on user objects must
+    /// exclude them through `pg_depend`; SC-INS09 and SC-INS24 report on the
+    /// extensions themselves.
+    #[test]
+    fn every_object_check_excludes_extension_owned_objects() {
+        let registry = CheckRegistry::canonical();
+        let about_extensions = ["SC-INS09", "SC-INS24"];
+        for spec in registry.for_engine("postgres") {
+            if about_extensions.contains(&spec.id.as_str()) {
+                continue;
+            }
+            assert!(
+                spec.sql.contains("d.deptype = 'e'") || spec.sql.contains("dep.deptype = 'e'"),
+                "{} does not exclude extension-owned objects (pg_depend deptype 'e')",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_plpgsql_check_checks_require_an_extension() {
+        let registry = CheckRegistry::canonical();
+        let gated: Vec<&str> = registry
+            .for_engine("postgres")
+            .filter(|spec| spec.requires_extension.is_some())
+            .map(|spec| spec.id.as_str())
+            .collect();
+        assert_eq!(gated, vec!["SC-INS20", "SC-INS21"]);
+        for id in gated {
+            assert_eq!(
+                registry.get(id).and_then(|spec| spec.requires_extension.as_deref()),
+                Some("plpgsql_check")
+            );
+        }
+    }
+
+    #[test]
+    fn plpgsql_check_checks_are_switched_off_by_config_and_nothing_else_is() {
+        let registry = CheckRegistry::canonical();
+        let mut settings = InspectSettings::default();
+        settings.plpgsql_check.enabled = false;
+
+        for spec in registry.for_engine("postgres") {
+            let expected = spec.requires_extension.is_none();
+            assert_eq!(settings.runs(spec), expected, "{}", spec.id);
+        }
+        assert!(InspectSettings::default().runs(registry.get("SC-INS20").unwrap()));
     }
 
     #[tokio::test]

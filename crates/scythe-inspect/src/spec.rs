@@ -21,8 +21,13 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The canonical built-in check IDs that users cannot override or reuse.
 pub const CANONICAL_CHECK_IDS: &[&str] = &[
     "SC-INS01", "SC-INS02", "SC-INS03", "SC-INS04", "SC-INS05", "SC-INS06", "SC-INS07", "SC-INS08", "SC-INS09",
-    "SC-INS10", "SC-INS11", "SC-INS12", "SC-INS13",
+    "SC-INS10", "SC-INS11", "SC-INS12", "SC-INS13", "SC-INS14", "SC-INS15", "SC-INS16", "SC-INS17", "SC-INS18",
+    "SC-INS19", "SC-INS20", "SC-INS21", "SC-INS22", "SC-INS23", "SC-INS24", "SC-INS25", "SC-INS26", "SC-INS27",
 ];
+
+/// Message placeholders a row analyzer supplies itself, so the SQL need not
+/// project them.
+pub const ANALYZER_BINDINGS: &[&str] = &["clause"];
 
 /// Broad category for a live-DB check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -122,6 +127,27 @@ pub struct CheckSpec {
     /// silently declines to suppress instead of saying so.
     #[serde(default)]
     pub schema_binding: Option<String>,
+
+    /// Settings bound, in order, to the SQL's `$1`, `$2`, … placeholders.
+    ///
+    /// Names come from `postgres::settings::KNOWN_PARAMS`. Thresholds and
+    /// schema lists reach the query as bind parameters, never as spliced text.
+    #[serde(default)]
+    pub params: Vec<String>,
+
+    /// An extension the check's SQL calls into.
+    ///
+    /// The check runs only when `pg_extension` lists it. When it is absent the
+    /// check is skipped silently — scythe never installs an extension — instead
+    /// of failing on the missing function.
+    #[serde(default)]
+    pub requires_extension: Option<String>,
+
+    /// Name of a row analyzer (`postgres::analyzers`) applied to each row the
+    /// SQL returns. The SQL selects candidates; the analyzer keeps the rows
+    /// that are findings, and supplies the `{clause}` message binding.
+    #[serde(default)]
+    pub analyzer: Option<String>,
 }
 
 /// Validation error for a user-supplied or canonical [`CheckSpec`].
@@ -211,7 +237,8 @@ fn expr_to_name(expr: &sqlparser::ast::Expr) -> String {
 }
 
 /// Validate that every `{var}` placeholder in `spec.message` corresponds to a
-/// column alias that the `spec.sql` SELECT actually returns.
+/// column alias that the `spec.sql` SELECT actually returns, or to a binding
+/// the check's analyzer supplies ([`ANALYZER_BINDINGS`]).
 ///
 /// This runs at registry-load time for canonical checks and at
 /// `with_user_checks` time for user-defined checks, so binding mismatches are
@@ -227,7 +254,8 @@ pub fn validate_message_bindings(spec: &CheckSpec) -> Result<(), SpecValidationE
     let placeholders = extract_message_placeholders(&spec.message);
 
     for ph in &placeholders {
-        if !projection.contains(&ph.to_ascii_lowercase()) {
+        let supplied_by_analyzer = spec.analyzer.is_some() && ANALYZER_BINDINGS.contains(&ph.as_str());
+        if !supplied_by_analyzer && !projection.contains(&ph.to_ascii_lowercase()) {
             return Err(SpecValidationError::MessageBindingMissing {
                 check_id: spec.id.clone(),
                 binding: ph.clone(),
@@ -430,6 +458,9 @@ mod tests {
             min_pg_version: None,
             object_binding: None,
             schema_binding: None,
+            params: Vec::new(),
+            requires_extension: None,
+            analyzer: None,
         }
     }
 
@@ -474,6 +505,20 @@ mod tests {
             }
             other => panic!("expected MessageBindingMissing, got {other:?}"),
         }
+    }
+
+    /// `{clause}` is supplied by the analyzer, so a check that names one may
+    /// use it without projecting it; a check with no analyzer may not.
+    #[test]
+    fn validate_message_bindings_accepts_analyzer_bindings_only_with_an_analyzer() {
+        let mut spec = make_spec("SC-INS17", "the {clause} clause", "SELECT 1 AS other");
+        assert!(validate_message_bindings(&spec).is_err());
+
+        spec.analyzer = Some("rls_always_true".to_string());
+        assert!(validate_message_bindings(&spec).is_ok());
+
+        spec.message = "the {not_supplied} clause".to_string();
+        assert!(validate_message_bindings(&spec).is_err());
     }
 
     #[test]

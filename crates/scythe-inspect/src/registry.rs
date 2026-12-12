@@ -189,6 +189,9 @@ mod tests {
             min_pg_version: None,
             object_binding: None,
             schema_binding: None,
+            params: Vec::new(),
+            requires_extension: None,
+            analyzer: None,
         });
 
         assert_eq!(reg.for_engine("postgres").count(), CANONICAL_CHECK_IDS.len());

@@ -7,7 +7,11 @@ use std::sync::OnceLock;
 use regex::Regex;
 use scythe_lint::reporters::Finding;
 use tokio_postgres::Client;
+use tokio_postgres::types::ToSql;
 
+use super::analyzers::{self, Analyzer};
+use super::check_failure_finding;
+use super::settings::{InspectSettings, SqlParam};
 use crate::error::InspectError;
 use crate::spec::CheckSpec;
 
@@ -153,6 +157,58 @@ fn render_message(template: &str, bindings: &RowBindings, check_id: &str) -> Res
     Ok(output)
 }
 
+/// Whether the extension `name` is installed in the connected database.
+async fn extension_installed(client: &Client, spec: &CheckSpec, name: &str) -> Result<bool, InspectError> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = $1::text)",
+            &[&name],
+        )
+        .await
+        .map_err(|e| InspectError::Query {
+            engine: "postgres",
+            check_id: spec.id.clone(),
+            source: Box::new(e),
+        })?;
+    Ok(row.get(0))
+}
+
+/// The result of judging one row with the check's analyzer.
+enum RowOutcome {
+    /// The row is a finding.
+    Report,
+    /// The row is not a finding.
+    Skip,
+    /// The analyzer could not judge the row; the pair is a warning that says so.
+    Unanalysable(Box<(Finding, HashMap<String, String>)>),
+}
+
+/// Apply `analyzer` to a row, recording the clause it names in the row's
+/// bindings so the message can render it.
+///
+/// An analyzer failure never aborts the check or passes the row: it becomes a
+/// warning finding naming the row's policy, so one expression the parser does
+/// not understand costs one finding, not the whole check.
+fn analyze_row(spec: &CheckSpec, analyzer: Analyzer, bindings: &mut RowBindings) -> RowOutcome {
+    match analyzer(&bindings.values) {
+        Ok(Some(clause)) => {
+            bindings.values.insert("clause".to_string(), clause.to_string());
+            RowOutcome::Report
+        }
+        Ok(None) => RowOutcome::Skip,
+        Err(parse_error) => {
+            let value = |key: &str| bindings.values.get(key).cloned().unwrap_or_default();
+            let error = InspectError::PolicyExpression {
+                check_id: spec.id.clone(),
+                policy: value("policy_name"),
+                table: format!("{}.{}", value("schema_name"), value("table_name")),
+                detail: parse_error.to_string(),
+            };
+            RowOutcome::Unanalysable(Box::new((check_failure_finding(spec, &error), bindings.values.clone())))
+        }
+    }
+}
+
 /// Execute `spec.sql` against `client` and return one `(Finding, bindings)`
 /// pair per result row.
 ///
@@ -160,9 +216,15 @@ fn render_message(template: &str, bindings: &RowBindings, check_id: &str) -> Res
 /// the caller (e.g. the suppression engine) can match against individual column
 /// values without re-parsing the rendered message string.
 ///
+/// A check that names `requires_extension` returns no rows, without touching
+/// its SQL, when that extension is not installed. A check that names an
+/// `analyzer` keeps only the rows the analyzer reports.
+///
 /// # Errors
 ///
 /// - [`InspectError::Query`] if the database rejects the query.
+/// - [`InspectError::UnknownCheckParameter`] / [`InspectError::UnknownAnalyzer`]
+///   if the check names a parameter or analyzer this driver does not have.
 /// - [`InspectError::MessageBindingMissing`] if a `{var}` placeholder in
 ///   `spec.message` has no matching column in the result set (should be caught
 ///   at registry-load time by `validate_message_bindings`, but guarded here as
@@ -174,9 +236,31 @@ fn render_message(template: &str, bindings: &RowBindings, check_id: &str) -> Res
 pub async fn run_check_with_bindings(
     client: &Client,
     spec: &CheckSpec,
+    settings: &InspectSettings,
 ) -> Result<Vec<(Finding, HashMap<String, String>)>, InspectError> {
+    if let Some(extension) = spec.requires_extension.as_deref()
+        && !extension_installed(client, spec, extension).await?
+    {
+        tracing::info!(check = %spec.id, extension, "skipping check: extension not installed");
+        return Ok(Vec::new());
+    }
+
+    let analyzer = spec
+        .analyzer
+        .as_deref()
+        .map(|name| {
+            analyzers::lookup(name).ok_or_else(|| InspectError::UnknownAnalyzer {
+                check_id: spec.id.clone(),
+                analyzer: name.to_string(),
+            })
+        })
+        .transpose()?;
+
+    let params = settings.bind(&spec.id, &spec.params)?;
+    let param_refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(SqlParam::as_to_sql).collect();
+
     let rows = client
-        .query(spec.sql.as_str(), &[])
+        .query(spec.sql.as_str(), &param_refs)
         .await
         .map_err(|e| InspectError::Query {
             engine: "postgres",
@@ -187,7 +271,19 @@ pub async fn run_check_with_bindings(
     let mut pairs = Vec::with_capacity(rows.len());
 
     for row in rows {
-        let bindings = row_to_map(&row);
+        let mut bindings = row_to_map(&row);
+
+        if let Some(analyzer) = analyzer {
+            match analyze_row(spec, analyzer, &mut bindings) {
+                RowOutcome::Report => {}
+                RowOutcome::Skip => continue,
+                RowOutcome::Unanalysable(pair) => {
+                    pairs.push(*pair);
+                    continue;
+                }
+            }
+        }
+
         let message = render_message(&spec.message, &bindings, &spec.id)?;
         let bindings = bindings.values;
 
@@ -221,8 +317,12 @@ pub async fn run_check_with_bindings(
 /// # Errors
 ///
 /// See [`run_check_with_bindings`].
-pub async fn run_check(client: &Client, spec: &CheckSpec) -> Result<Vec<Finding>, InspectError> {
-    let pairs = run_check_with_bindings(client, spec).await?;
+pub async fn run_check(
+    client: &Client,
+    spec: &CheckSpec,
+    settings: &InspectSettings,
+) -> Result<Vec<Finding>, InspectError> {
+    let pairs = run_check_with_bindings(client, spec, settings).await?;
     Ok(pairs.into_iter().map(|(f, _)| f).collect())
 }
 
@@ -274,6 +374,82 @@ mod tests {
     fn render_message_handles_no_placeholders() {
         let result = render_message("static message", &RowBindings::default(), "SC-TST").unwrap();
         assert_eq!(result, "static message");
+    }
+
+    fn spec(id: &str) -> CheckSpec {
+        crate::registry::CheckRegistry::canonical()
+            .get(id)
+            .unwrap_or_else(|| panic!("canonical check {id}"))
+            .clone()
+    }
+
+    fn policy_row(using: &str, with_check: &str) -> RowBindings {
+        let mut bindings = renderable(&[
+            ("schema_name", "app"),
+            ("table_name", "notes"),
+            ("policy_name", "open_write"),
+            ("command", "UPDATE"),
+        ]);
+        bindings.values.insert("using_expr".to_string(), using.to_string());
+        bindings
+            .values
+            .insert("with_check_expr".to_string(), with_check.to_string());
+        bindings
+    }
+
+    /// A row the analyzer reports gets the clause it names, and the message
+    /// then renders with it.
+    #[test]
+    fn analyze_row_records_the_reported_clause_for_the_message() {
+        let spec = spec("SC-INS17");
+        let analyzer = analyzers::lookup("rls_always_true").unwrap();
+        let mut bindings = policy_row("true", "");
+
+        assert!(matches!(
+            analyze_row(&spec, analyzer, &mut bindings),
+            RowOutcome::Report
+        ));
+        assert_eq!(bindings.values.get("clause").map(String::as_str), Some("USING"));
+
+        let message = render_message(&spec.message, &bindings, &spec.id).unwrap();
+        assert_eq!(
+            message,
+            "policy `open_write` on `app.notes` has an always-true USING clause for UPDATE — every role the policy \
+             applies to gets unconditional write access; replace the tautology with a real predicate"
+        );
+    }
+
+    #[test]
+    fn analyze_row_skips_a_row_the_analyzer_does_not_report() {
+        let spec = spec("SC-INS17");
+        let analyzer = analyzers::lookup("rls_always_true").unwrap();
+        let mut bindings = policy_row("(owner = ( SELECT auth.uid() AS uid))", "");
+
+        assert!(matches!(analyze_row(&spec, analyzer, &mut bindings), RowOutcome::Skip));
+        assert!(!bindings.values.contains_key("clause"));
+    }
+
+    /// An expression the parser rejects is neither a pass nor a crash: it is
+    /// one warning that names the policy and keeps the check's rule id.
+    #[test]
+    fn analyze_row_turns_an_unparseable_expression_into_a_warning_naming_the_policy() {
+        let spec = spec("SC-INS17");
+        let analyzer = analyzers::lookup("rls_always_true").unwrap();
+        let mut bindings = policy_row("((( broken", "");
+
+        let RowOutcome::Unanalysable(pair) = analyze_row(&spec, analyzer, &mut bindings) else {
+            panic!("an unparseable expression must not be reported or skipped");
+        };
+        let (finding, _) = *pair;
+        assert_eq!(finding.rule_id, "SC-INS17");
+        assert_eq!(finding.severity, scythe_lint::types::Severity::Warn);
+        assert!(
+            finding
+                .message
+                .contains("could not analyse policy `open_write` on `app.notes`"),
+            "{}",
+            finding.message
+        );
     }
 
     /// The reported defect: a `numeric` column rendered as nothing, so

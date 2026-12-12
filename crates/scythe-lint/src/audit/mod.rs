@@ -10,6 +10,7 @@
 pub mod matcher_args;
 pub mod matcher_rule;
 pub mod matchers;
+pub mod policy_expr;
 pub mod registry;
 pub mod spec;
 pub mod suppression;
