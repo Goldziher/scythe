@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Views are linked to the tables, views, functions and types they read, so on PostgreSQL `DROP ... CASCADE`
+  removes the views over a dropped object (and the views over those), and a drop without `CASCADE` of an
+  object a view reads is an error naming the views, with the catalog unchanged (issue #365).
+- `SET search_path`, `SET LOCAL`, `RESET` and `set_config('search_path', ...)` are applied while schema files
+  are replayed (PostgreSQL), so unqualified names created after them land in the right schema and resolve
+  through it; each file starts without a path, and an unqualified `CREATE` under an empty path (as set by
+  `pg_dump`) is an error (issue #366).
+
 ### Changed
 
 - `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
@@ -16,10 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Function overloads are identified by PostgreSQL type identity: argument typmods and type aliases no longer
+  matter, so `CREATE OR REPLACE FUNCTION f(v varchar(10))` and `DROP FUNCTION f(varchar)` find the same overload
+  instead of leaving a stale one behind, while `varchar` and `text`, and a domain and its base type, stay
+  separate overloads (issue #373).
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
   schema files now remove the object from the catalog instead of being ignored, in statement order, so
   `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).
-  `CASCADE` removes only the named objects: views over a dropped table stay in the catalog.
   `DROP TYPE` removes one type across enums, composites and domains, and `DROP FUNCTION name(types)`
   finds the overload with that signature in any schema. `SELECT ... INTO` (including over a set
   operation, parenthesised or not) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is

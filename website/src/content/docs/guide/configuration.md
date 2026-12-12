@@ -89,6 +89,10 @@ performance = "warn"
 supports every configured engine. Omitting `schema_source` produces the same catalog and generated
 output as previous releases.
 
+In parse mode, schema files are replayed in order, each from the start with no `search_path` of its own: a
+`SET search_path` in one PostgreSQL file does not affect the next. See
+[PostgreSQL schema files](/scythe/databases/postgresql/#schema-files).
+
 Use `schema_source = "execute"` when your schema depends on migrations or engine behavior that static
 DDL parsing cannot resolve. Execute mode runs the configured schema files in a fresh in-memory database,
 then introspects the resulting catalog. It supports the `sqlite` and `sqlite3` aliases through bundled

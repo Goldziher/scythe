@@ -3,7 +3,8 @@ use sqlparser::ast::ObjectName;
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 
-use super::type_normalizer::{ident_to_lower, normalize_data_type, object_name_to_key, object_name_to_raw_name};
+use super::dependencies::Dependency;
+use super::type_normalizer::{ident_to_lower, normalize_data_type, object_name_to_raw_name};
 use super::{Catalog, Column, Table, ViewKind};
 
 /// The analyzer's neutral-type vocabulary spellings that never appear as a
@@ -45,8 +46,9 @@ impl Catalog {
         materialized: bool,
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
-        let view_key = object_name_to_key(&name);
+        let view_key = self.creation_key(&name)?;
         let raw_name = object_name_to_raw_name(&name);
+        let dependencies = self.query_dependencies(&query);
 
         // `CREATE VIEW v (a, b) AS SELECT ...` renames the body's projected
         // columns positionally; it does not redeclare their types. The body
@@ -102,16 +104,26 @@ impl Catalog {
                     }
                 })
                 .collect();
-            self.register_view(view_key, Table { columns, raw_name }, materialized);
+            self.register_view(view_key, Table { columns, raw_name }, materialized, dependencies);
             return Ok(());
         }
 
         let columns = self.resolve_select_columns(query)?;
-        self.register_view(view_key, Table { columns, raw_name }, materialized);
+        self.register_view(view_key, Table { columns, raw_name }, materialized, dependencies);
         Ok(())
     }
 
-    fn register_view(&mut self, key: String, table: Table, materialized: bool) {
+    /// Register a view with what it reads: the `dependencies` of its query and
+    /// the enums, composites and domains its columns are typed with.
+    fn register_view(&mut self, key: String, table: Table, materialized: bool, mut dependencies: Vec<Dependency>) {
+        for column in &table.columns {
+            if let Some(dependency) = self.column_type_dependency(&column.sql_type)
+                && !dependencies.contains(&dependency)
+            {
+                dependencies.push(dependency);
+            }
+        }
+        self.view_dependencies.insert(key.clone(), dependencies);
         let kind = if materialized {
             ViewKind::Materialized
         } else {

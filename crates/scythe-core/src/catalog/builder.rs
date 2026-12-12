@@ -392,6 +392,7 @@ impl CatalogBuilder {
             engine: normalize_optional_engine(self.engine)?,
             search_path: normalize_search_path(self.search_path)?,
             views: AHashMap::new(),
+            view_dependencies: AHashMap::new(),
             relation_names: AHashMap::new(),
             relation_kinds: AHashMap::new(),
             raw_column_types: AHashMap::new(),
@@ -446,22 +447,12 @@ fn add_functions(catalog: &mut Catalog, definitions: Vec<FunctionDefinition>) ->
                     .collect::<Result<Vec<_>, ScytheError>>()?,
             },
         };
-        let function = Function { arguments, return_type };
+        let function = Function::from_declared_types(arguments, return_type);
         let overloads = catalog.functions.entry(key.clone()).or_default();
-        let signature = function
-            .arguments
+        if overloads
             .iter()
-            .filter(|argument| argument.mode != FunctionArgumentMode::Out)
-            .map(|argument| argument.sql_type.as_str())
-            .collect::<Vec<_>>();
-        if overloads.iter().any(|existing| {
-            existing
-                .arguments
-                .iter()
-                .filter(|argument| argument.mode != FunctionArgumentMode::Out)
-                .map(|argument| argument.sql_type.as_str())
-                .eq(signature.iter().copied())
-        }) {
+            .any(|existing| existing.input_identity == function.input_identity)
+        {
             return Err(duplicate_error("function signature", &key));
         }
         overloads.push(function);
@@ -623,12 +614,47 @@ fn duplicate_error(object_kind: &str, key: &str) -> ScytheError {
 mod tests {
     use crate::catalog::{
         Catalog, CatalogBuilder, CatalogObjectName, ColumnDefinition, CompositeDefinition, CompositeFieldDefinition,
-        DomainDefinition, EnumDefinition, GeneratedColumnKind, RelationDefinition, RelationKind,
+        DomainDefinition, EnumDefinition, FunctionArgumentDefinition, FunctionDefinition, FunctionReturnDefinition,
+        GeneratedColumnKind, RelationDefinition, RelationKind,
     };
     use crate::dialect::SqlDialect;
 
     fn id_column() -> ColumnDefinition {
         ColumnDefinition::new("id", "INTEGER", false).primary_key()
+    }
+
+    fn overload(argument_type: &str) -> FunctionDefinition {
+        FunctionDefinition::new(
+            CatalogObjectName::qualified("public", "slugify"),
+            vec![FunctionArgumentDefinition::new(argument_type)],
+            FunctionReturnDefinition::Scalar("text".to_string()),
+        )
+    }
+
+    #[test]
+    fn should_reject_function_overloads_with_the_same_input_identity() {
+        let error = CatalogBuilder::new(SqlDialect::PostgreSQL)
+            .function(overload("varchar(10)"))
+            .function(overload("varchar"))
+            .build()
+            .expect_err("varchar(10) and varchar are one argument type");
+
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate function signature `public.slugify`")
+        );
+    }
+
+    #[test]
+    fn should_accept_function_overloads_with_distinct_input_identities() {
+        let catalog = CatalogBuilder::new(SqlDialect::PostgreSQL)
+            .function(overload("varchar"))
+            .function(overload("text"))
+            .build()
+            .expect("varchar and text are distinct argument types");
+
+        assert_eq!(catalog.functions.get("public.slugify").map(Vec::len), Some(2));
     }
 
     #[test]
