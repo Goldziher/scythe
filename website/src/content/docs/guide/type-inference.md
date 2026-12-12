@@ -436,21 +436,42 @@ sits in. Parameters are bound in these positions, among others:
 
 A parameter is named after the column it is compared with, in every position that names one
 (comparisons, `IN` lists, `= ANY(...)` / `<> ALL(...)`, `LIKE`, `CASE` operands). When there is no
-such column (a literal, a function call) the name is `p<N>`; a real column called `unknown` keeps
-that name. Repeated names are suffixed `_1`, `_2` in positional order, and `-- @param $N name`
+such column (a literal, an operator expression) the name is `p<N>`; a real column called `unknown`
+keeps that name. A function call on the compared side names the parameter after its only column
+argument (`lower(email) = $1` and `$1 = lower(email)` are `email`), and is `p<N>` when it has no
+column argument or several; an aggregate against a bound keeps its prefix (`count(*) > $1` is
+`min_count`). Repeated names are suffixed `_1`, `_2` in positional order, and `-- @param $N name`
 always wins over an inferred name.
 
 A placeholder reused in several positions is one parameter, nullable if any of its uses accepts
 NULL (for example `IS NOT DISTINCT FROM`), whichever use comes first -- unless one of its uses
 writes it to a `NOT NULL` column (`UPDATE users SET email = $1 WHERE name IS NOT DISTINCT FROM $1`),
-which keeps it non-nullable.
+which keeps it non-nullable. The same holds for a placeholder nested in parentheses, casts,
+operators and ordinary functions (`SET email = lower($1)`, `SET email = $1 || '@x'`), because a NULL
+input makes the written value NULL. A construct that can turn a NULL into a value makes it nullable
+instead: `COALESCE`, `IFNULL`, `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `GREATEST`, `LEAST`, `CASE`,
+`AND` / `OR`, the second argument of `NULLIF`, and a subquery (`SET email = COALESCE($1, email)`).
+
+A placeholder written to a nullable column (`INSERT` values, `UPDATE ... SET` and
+`ON CONFLICT DO UPDATE SET` alike) is nullable. It is bound at any nesting depth through `TRIM`,
+`SUBSTRING`, `CEIL`, `FLOOR`, casts, operators and function calls (`SET email = trim(lower($1))`)
+and takes its name and type from the target column.
 
 A column that a subquery does not have resolves against the query around it, so the placeholders of
 a correlated subquery (`EXISTS (SELECT 1 WHERE b.id = $1)`, in `WHERE` or a join `ON`) are typed by
-the outer column. The subquery's own columns win over the outer ones.
+the outer column; the same holds for a correlated scalar subquery in a projection. Enclosing queries
+are searched innermost first and the subquery's own columns win. A qualifier that names one of the
+subquery's own sources ends the search, and so does an unqualified name when a source has columns
+scythe cannot type. A derived table sees the queries around it, and its `FROM` siblings only when it
+is `LATERAL`. An error inside a subquery is reported as such.
 
 A statement uses either `$N` or bare `?` placeholders, not both, and a spelling scythe cannot number
-(`?1`, `:name`) is rejected wherever it appears, including in clauses such as `GROUP BY`.
+(`?1`, `:name`, `$name`) is rejected wherever it appears, including in clauses such as `GROUP BY`,
+with `unsupported placeholder "<spelling>"`.
+
+Outside PostgreSQL `?` is always a placeholder, so `LIKE ?||'%'` and `c = ?-1` are a placeholder
+followed by an operator. PostgreSQL has no bare-`?` placeholder: `?|`, `?&`, `?-`, `?||` and `@?` are
+operators there.
 
 If nothing in the query determines a parameter's type, analysis fails with `UNRESOLVED_TYPE` naming
 the query and the parameter, and suggests an explicit cast such as `$1::text` or a

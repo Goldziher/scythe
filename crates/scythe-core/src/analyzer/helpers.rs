@@ -481,20 +481,93 @@ pub(super) fn derive_param_name_from_comparison(
 /// other operand says nothing about it: comparing against a literal
 /// (`$1::text = 'x'`) used to name the parameter `unknown` (#323).
 ///
-/// A function call names the parameter only through the aggregate bound rule
-/// (`count(*) > $1` is `min_count`): `$1 = lower(email)` names nothing, since
-/// `lower` says nothing about what the value is for.
+/// Parentheses and casts around the compared operand are looked through. A
+/// function call names the parameter in one of two ways: an aggregate against a
+/// bound operator takes the bound rule (`count(*) > $1` is `min_count`), and any
+/// other function with exactly one column argument takes that column's name
+/// (`lower(email) = $1` and `$1 = lower(email)` are both `email`). A function
+/// with no column argument or several names nothing.
 pub(super) fn comparison_param_name(col_side: &Expr, param_side: &Expr, op: Option<&BinaryOperator>) -> Option<String> {
-    if matches!(col_side, Expr::Function(_))
-        && !matches!(
+    let col_side = strip_wrappers(col_side);
+    let Expr::Function(func) = col_side else {
+        let col_name = expr_name(col_side)?;
+        return Some(derive_param_name_from_comparison(&col_name, col_side, param_side, op));
+    };
+    let func_name = object_name_to_string(&func.name).to_lowercase();
+    if is_aggregate_function_name(&func_name) {
+        let is_bound = matches!(
             op,
             Some(BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq)
-        )
-    {
-        return None;
+        );
+        return is_bound.then(|| derive_param_name_from_comparison(&func_name, col_side, param_side, op));
     }
-    let col_name = expr_name(col_side)?;
-    Some(derive_param_name_from_comparison(&col_name, col_side, param_side, op))
+    single_column_argument_name(func)
+}
+
+/// The column a function call takes as its only column argument, or `None`
+/// when it has none or several.
+fn single_column_argument_name(func: &ast::Function) -> Option<String> {
+    let ast::FunctionArguments::List(list) = &func.args else {
+        return None;
+    };
+    let mut columns = function_arg_exprs(&list.args)
+        .into_iter()
+        .filter_map(|arg| column_name_of(&arg));
+    let only = columns.next()?;
+    columns.next().is_none().then_some(only)
+}
+
+/// Strip any number of enclosing parentheses and casts.
+fn strip_wrappers(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => strip_wrappers(inner),
+        other => other,
+    }
+}
+
+/// Whether `expr` is a placeholder, possibly parenthesized or cast
+/// (`$1`, `($1)`, `$1::int`).
+pub(super) fn is_placeholder_or_cast(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(vws) => value_is_placeholder(vws).is_some(),
+        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) => is_placeholder_or_cast(inner),
+        _ => false,
+    }
+}
+
+/// Functions that can return a value for a NULL argument, so a NULL placeholder
+/// passed to one does not make the call NULL. Every other function is taken to
+/// be strict. `concat`, `format`, `greatest` and `least` skip NULL arguments on
+/// PostgreSQL; the rest are the `COALESCE` family.
+const NULL_ABSORBING_FUNCTIONS: [&str; 10] = [
+    "coalesce",
+    "ifnull",
+    "nvl",
+    "nvl2",
+    "isnull",
+    "concat",
+    "concat_ws",
+    "format",
+    "greatest",
+    "least",
+];
+
+/// Whether argument `index` of `function` (lowercase) can turn a NULL into a
+/// value. `NULLIF(a, b)` is NULL when `a` is, so only `b` can.
+pub(super) fn absorbs_null_argument(function: &str, index: usize) -> bool {
+    match function {
+        "nullif" => index > 0,
+        _ => NULL_ABSORBING_FUNCTIONS.contains(&function),
+    }
+}
+
+/// Whether `op` can return a value for a NULL operand: `NULL OR true` is true
+/// and `NULL <=> NULL` is true. Every other binary operator is strict.
+pub(super) fn absorbs_null_operand(op: &ast::BinaryOperator) -> bool {
+    matches!(
+        op,
+        ast::BinaryOperator::And | ast::BinaryOperator::Or | ast::BinaryOperator::Spaceship
+    )
 }
 
 /// The elements of a row constructor, in either spelling: the tuple

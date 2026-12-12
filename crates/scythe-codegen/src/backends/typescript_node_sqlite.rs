@@ -1003,6 +1003,7 @@ impl TypescriptNodeSqliteBackend {
 mod tests {
     use super::TypescriptNodeSqliteBackend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::{id_param, params_for};
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1097,27 +1098,6 @@ mod tests {
                 &discriminated_join_columns()
             )
         );
-    }
-
-    /// The single `id` parameter that a `WHERE id = <placeholder>` fixture binds.
-    fn id_param() -> AnalyzedParam {
-        AnalyzedParam {
-            name: "id".to_string(),
-            neutral_type: "int32".to_string(),
-            nullable: false,
-            position: 1,
-            source_relation: None,
-        }
-    }
-
-    /// The parameters the analyzer would number for `sql`: one `id` for a
-    /// statement with a placeholder, none otherwise.
-    fn params_for(sql: &str) -> Vec<AnalyzedParam> {
-        if sql.contains('?') || sql.contains("$1") {
-            vec![id_param()]
-        } else {
-            Vec::new()
-        }
     }
 
     fn make_query(command: QueryCommand, sql: &str) -> AnalyzedQuery {
@@ -1798,17 +1778,7 @@ mod tests {
     #[test]
     fn test_js_mode_batch_query_fn_uses_explicit_transaction_statements() {
         let backend = js_backend();
-        let query = make_batch_query(
-            "DeleteUser",
-            "DELETE FROM users WHERE id = ?",
-            vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }],
-        );
+        let query = make_batch_query("DeleteUser", "DELETE FROM users WHERE id = ?", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
 

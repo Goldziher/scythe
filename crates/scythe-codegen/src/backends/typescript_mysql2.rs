@@ -994,6 +994,7 @@ impl TypescriptMysql2Backend {
 mod tests {
     use super::TypescriptMysql2Backend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::{id_param, params_for};
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1076,27 +1077,6 @@ mod tests {
         );
         expected.push_str("\n\nexport interface GetUserOrdersRowPacket extends RowDataPacket, GetUserOrdersRow {}");
         assert_eq!(row_struct, expected);
-    }
-
-    /// The single `id` parameter that a `WHERE id = <placeholder>` fixture binds.
-    fn id_param() -> AnalyzedParam {
-        AnalyzedParam {
-            name: "id".to_string(),
-            neutral_type: "int32".to_string(),
-            nullable: false,
-            position: 1,
-            source_relation: None,
-        }
-    }
-
-    /// The parameters the analyzer would number for `sql`: one `id` for a
-    /// statement with a placeholder, none otherwise.
-    fn params_for(sql: &str) -> Vec<AnalyzedParam> {
-        if sql.contains('?') || sql.contains("$1") {
-            vec![id_param()]
-        } else {
-            Vec::new()
-        }
     }
 
     fn make_one_query(sql: &str) -> AnalyzedQuery {
@@ -1723,13 +1703,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];

@@ -2654,38 +2654,51 @@ mod tests {
     ];
 
     /// The placeholder count check lexes under `backend.sql_dialect()`, so it
-    /// must be the dialect of the engine the backend was requested for.
+    /// must be the dialect of the engine the backend was requested for. The
+    /// expectation is written out here, not derived from the engine name the
+    /// way the implementation does, so a wrong mapping fails.
     #[test]
     fn test_sql_dialect_matches_the_requested_engine_for_every_backend() {
-        const ENGINES: &[&str] = &[
-            "postgresql",
-            "cockroachdb",
-            "mysql",
-            "mariadb",
-            "sqlite",
-            "duckdb",
-            "redshift",
-            "mssql",
-            "oracle",
-            "snowflake",
+        use scythe_core::SqlDialect::{MsSql, MySQL, Oracle, PostgreSQL, SQLite, Snowflake};
+        const ENGINE_DIALECTS: &[(&str, scythe_core::SqlDialect)] = &[
+            ("postgresql", PostgreSQL),
+            ("cockroachdb", PostgreSQL),
+            ("mysql", MySQL),
+            ("mariadb", MySQL),
+            ("sqlite", SQLite),
+            ("duckdb", PostgreSQL),
+            ("redshift", PostgreSQL),
+            ("mssql", MsSql),
+            ("oracle", Oracle),
+            ("snowflake", Snowflake),
         ];
-        for &name in ALL_BACKEND_NAMES {
-            let mut pairs: Vec<String> = ENGINES
+        let expected_dialect = |engine: &str| {
+            ENGINE_DIALECTS
                 .iter()
+                .find_map(|(name, dialect)| (*name == engine).then_some(*dialect))
+                .unwrap_or_else(|| panic!("engine {engine} has no expected dialect in ENGINE_DIALECTS"))
+        };
+        for &name in ALL_BACKEND_NAMES {
+            let mut engines: Vec<String> = ENGINE_DIALECTS
+                .iter()
+                .map(|(engine, _)| *engine)
                 .filter(|engine| get_backend(name, engine).is_ok())
-                .map(|engine| (*engine).to_string())
+                .map(str::to_string)
                 .collect();
-            assert!(!pairs.is_empty(), "{name}: no engine in ENGINES builds this backend");
-            for engine in &pairs.clone() {
+            assert!(
+                !engines.is_empty(),
+                "{name}: no engine in ENGINE_DIALECTS builds this backend"
+            );
+            for engine in &engines.clone() {
                 let backend = get_backend(name, engine).unwrap();
-                pairs.extend(backend.supported_engines().iter().map(|e| (*e).to_string()));
+                engines.extend(backend.supported_engines().iter().map(|e| (*e).to_string()));
             }
-            for engine in pairs {
+            for engine in engines {
                 let backend = get_backend(name, &engine)
                     .unwrap_or_else(|err| panic!("{name} advertises engine {engine} but cannot build it: {err}"));
                 assert_eq!(
-                    Some(backend.sql_dialect()),
-                    scythe_core::SqlDialect::from_str(&engine),
+                    backend.sql_dialect(),
+                    expected_dialect(&engine),
                     "{name} built for {engine}"
                 );
             }

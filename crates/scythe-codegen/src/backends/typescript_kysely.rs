@@ -996,6 +996,7 @@ mod tests {
     use super::{TsFieldCase, TypescriptKyselyBackend, ts_composite_field_overrides};
     use crate::GeneratedCode;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::id_param;
     use scythe_core::analyzer::{
         AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, GroupByConfig,
         NestedFieldInfo, NestedStructInfo,
@@ -1184,16 +1185,7 @@ mod tests {
     #[test]
     fn test_query_fn_uses_sql_tag_with_js_interpolation_not_dialect_placeholders() {
         let backend = TypescriptKyselyBackend::new("postgresql").unwrap();
-        let query = make_one_query(
-            "SELECT id, name FROM users WHERE id = $1",
-            vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }],
-        );
+        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
 
@@ -1265,16 +1257,7 @@ mod tests {
                 "engine {engine} json scalar mismatch"
             );
 
-            let query = make_one_query(
-                "SELECT id, name FROM users WHERE id = ?",
-                vec![AnalyzedParam {
-                    name: "id".to_string(),
-                    neutral_type: "int32".to_string(),
-                    nullable: false,
-                    position: 1,
-                    source_relation: None,
-                }],
-            );
+            let query = make_one_query("SELECT id, name FROM users WHERE id = ?", vec![id_param()]);
             let result = crate::generate_with_backend(&query, &backend).unwrap();
             let query_fn = result.query_fn.as_deref().unwrap();
             assert!(
@@ -1309,13 +1292,7 @@ mod tests {
         let backend = TypescriptKyselyBackend::new("postgresql").unwrap();
         let query = make_one_query(
             "SELECT id FROM users WHERE name = 'literal ${not_a_binding}' AND id = $1",
-            vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }],
+            vec![id_param()],
         );
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
@@ -1349,16 +1326,7 @@ mod tests {
     #[test]
     fn test_exec_result_reads_num_affected_rows() {
         let backend = TypescriptKyselyBackend::new("postgresql").unwrap();
-        let mut query = make_one_query(
-            "DELETE FROM orders WHERE user_id = $1",
-            vec![AnalyzedParam {
-                name: "user_id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }],
-        );
+        let mut query = make_one_query("DELETE FROM orders WHERE user_id = $1", vec![id_param()]);
         query.command = QueryCommand::ExecRows;
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
@@ -1700,13 +1668,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];

@@ -282,13 +282,13 @@ impl<'a> Analyzer<'a> {
                 target: InTarget::Subquery(subquery),
                 ..
             } => {
-                let _ = self.analyze_subquery(subquery, scope);
+                self.analyze_subquery_recording(subquery, scope);
             }
             Expr::Exists { subquery, .. } => {
-                let _ = self.analyze_subquery(subquery, scope);
+                self.analyze_subquery_recording(subquery, scope);
             }
             Expr::Subquery(subquery) => {
-                let _ = self.analyze_subquery(subquery, scope);
+                self.analyze_subquery_recording(subquery, scope);
             }
             Expr::Case {
                 operand,
@@ -531,8 +531,17 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Bind the placeholders of a value written to a column. `required` marks a
-    /// `NOT NULL` target: a placeholder written to it stays non-nullable even
-    /// when another use of it (`col IS NOT DISTINCT FROM $1`) accepts NULL.
+    /// `NOT NULL` target: a placeholder whose NULL would make the written value
+    /// NULL is non-nullable, even when another use of it
+    /// (`col IS NOT DISTINCT FROM $1`) accepts NULL.
+    ///
+    /// That holds for the placeholder itself and for one nested in parentheses,
+    /// casts, operators and ordinary (strict) function calls
+    /// (`lower($1)`, `$1 || '@x'`), where a NULL input gives a NULL result. It
+    /// stops at a construct that can turn a NULL into a value -- `COALESCE`,
+    /// `CASE`, `AND` / `OR` and the like (see [`absorbs_null_argument`]) -- and at
+    /// a subquery or `IS [NOT] NULL` / `IS [NOT] DISTINCT FROM` test, whose
+    /// placeholders accept NULL.
     pub(super) fn collect_written_param(
         &mut self,
         expr: &Expr,
@@ -541,9 +550,19 @@ impl<'a> Analyzer<'a> {
         nullable: bool,
         required: bool,
     ) {
+        let accepts_null = nullable || (!required && !is_placeholder_or_cast(expr));
         let previous = std::mem::replace(&mut self.requires_value, required);
-        self.collect_named_param(expr, Some(type_str), Some(name), nullable);
+        self.collect_named_param(expr, Some(type_str), Some(name), accepts_null);
         self.requires_value = previous;
+    }
+
+    /// [`Self::collect_named_param`] for an operand whose NULL the surrounding
+    /// expression can absorb: inside a required write it is no longer required
+    /// and accepts NULL.
+    fn collect_null_absorbed_param(&mut self, expr: &Expr, type_str: Option<&str>, name: Option<&str>, nullable: bool) {
+        let was_required = std::mem::replace(&mut self.requires_value, false);
+        self.collect_named_param(expr, type_str, name, nullable || was_required);
+        self.requires_value = was_required;
     }
 
     /// Register every placeholder reachable from `expr` through casts,
@@ -586,16 +605,31 @@ impl<'a> Analyzer<'a> {
                     self.collect_named_param(inner, type_str, name, nullable);
                 }
             }
-            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+            Expr::Nested(inner)
+            | Expr::UnaryOp { expr: inner, .. }
+            | Expr::Trim { expr: inner, .. }
+            | Expr::Substring { expr: inner, .. }
+            | Expr::Ceil { expr: inner, .. }
+            | Expr::Floor { expr: inner, .. } => {
                 self.collect_named_param(inner, type_str, name, nullable);
             }
-            Expr::BinaryOp { left, right, .. } => {
-                self.collect_named_param(left, type_str, name, nullable);
-                self.collect_named_param(right, type_str, name, nullable);
+            Expr::BinaryOp { left, op, right } => {
+                for operand in [left, right] {
+                    if absorbs_null_operand(op) {
+                        self.collect_null_absorbed_param(operand, type_str, name, nullable);
+                    } else {
+                        self.collect_named_param(operand, type_str, name, nullable);
+                    }
+                }
             }
             Expr::Function(func) => {
-                for arg in self.get_function_args(func) {
-                    self.collect_named_param(&arg, type_str, name, nullable);
+                let function = object_name_to_string(&func.name).to_lowercase();
+                for (index, arg) in self.get_function_args(func).iter().enumerate() {
+                    if absorbs_null_argument(&function, index) {
+                        self.collect_null_absorbed_param(arg, type_str, name, nullable);
+                    } else {
+                        self.collect_named_param(arg, type_str, name, nullable);
+                    }
                 }
             }
             Expr::Case {
@@ -605,14 +639,14 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 if let Some(op) = operand {
-                    self.collect_named_param(op, type_str, name, nullable);
+                    self.collect_null_absorbed_param(op, type_str, name, nullable);
                 }
                 for case_when in conditions {
-                    self.collect_named_param(&case_when.condition, type_str, name, nullable);
-                    self.collect_named_param(&case_when.result, type_str, name, nullable);
+                    self.collect_null_absorbed_param(&case_when.condition, type_str, name, nullable);
+                    self.collect_null_absorbed_param(&case_when.result, type_str, name, nullable);
                 }
                 if let Some(else_expr) = else_result {
-                    self.collect_named_param(else_expr, type_str, name, nullable);
+                    self.collect_null_absorbed_param(else_expr, type_str, name, nullable);
                 }
             }
             _ => {}

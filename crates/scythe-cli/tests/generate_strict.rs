@@ -420,3 +420,27 @@ fn strict_fails_on_duplicate_query_names_before_writing() {
         "nothing may be written on failure"
     );
 }
+
+/// A downgraded or disabled SC-C03 no longer gates `--strict`, the same as a
+/// per-query rule.
+#[test]
+fn strict_does_not_gate_on_duplicate_query_names_downgraded_or_disabled() {
+    for severity in ["warn", "off"] {
+        let dir = TempDir::new().unwrap();
+        let queries = format!("{SAFE_SELECT}\n{SAFE_SELECT}");
+        let config_path = project_with_blocks(
+            dir.path(),
+            &[("main", &queries)],
+            "",
+            &format!("[lint.rules]\n\"SC-C03\" = \"{severity}\"\n"),
+        );
+
+        let output = generate(&config_path, &["--strict"]);
+
+        assert!(
+            output.status.success(),
+            "SC-C03 = {severity} must not fail --strict; stderr: {}",
+            stderr(&output)
+        );
+    }
+}

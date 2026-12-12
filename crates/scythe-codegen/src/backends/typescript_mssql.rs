@@ -958,6 +958,7 @@ impl TypescriptMssqlBackend {
 mod tests {
     use super::TypescriptMssqlBackend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::id_param;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1074,13 +1075,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];

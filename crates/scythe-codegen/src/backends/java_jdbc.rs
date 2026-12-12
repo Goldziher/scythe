@@ -1277,11 +1277,10 @@ impl CodegenBackend for JavaJdbcBackend {
 
 #[cfg(test)]
 mod tests {
+    use crate::backends::test_support::id_param;
     use std::collections::HashMap;
 
-    use scythe_core::analyzer::{
-        AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, GroupByConfig,
-    };
+    use scythe_core::analyzer::{AnalyzedColumn, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
     use super::JavaJdbcBackend;
@@ -1539,13 +1538,7 @@ mod tests {
             // combination the real pipeline never produces and panics
             // `resolved_param_for_position` (#149's occurrence-based bind
             // lookup has no position to resolve `$1` against).
-            q.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1650,13 +1643,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![AnalyzedParam {
-                name: "user_id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];

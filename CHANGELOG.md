@@ -44,7 +44,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   use comes first. `a = $1 OR b IS NOT DISTINCT FROM $1` now yields a nullable parameter in both
   orders.
 - A placeholder written to a `NOT NULL` column stays non-nullable even when another use of it
-  (`col IS NOT DISTINCT FROM $1`) accepts NULL.
+  (`col IS NOT DISTINCT FROM $1`) accepts NULL. This holds for the placeholder itself and for one
+  nested in parentheses, casts, operators and ordinary functions (`lower($1)`, `$1 || '@x'`), where
+  a NULL input makes the written value NULL. It stops at `COALESCE`, `IFNULL`, `NVL`, `NVL2`,
+  `ISNULL`, `CONCAT`, `GREATEST`, `LEAST`, `CASE`, `AND` / `OR`, the second argument of `NULLIF`
+  and subqueries (`SET email = COALESCE($1, email)`), which accept NULL.
+- A placeholder written to a nullable column by `UPDATE ... SET` or `ON CONFLICT DO UPDATE SET`
+  (`UPDATE users SET nickname = $1`) is nullable, as it already was in `INSERT`; it was typed
+  non-nullable. Regenerate and update call sites that passed a non-optional value.
+- A placeholder inside `TRIM(...)`, `SUBSTRING(...)`, `CEIL(...)` and `FLOOR(...)` in a written
+  position (`INSERT ... VALUES (..., trim(lower($1)))`, `SET email = trim(lower($1))`) is bound and
+  typed from the target column at any nesting depth; it used to be reported as `UNBOUND_PLACEHOLDER`.
+- In `INSERT INTO t (a) SELECT $1 ... WHERE b = $1` the target column gives the parameter its name
+  and type (`a`), wherever the placeholder is reused. An explicit cast on the projected placeholder
+  (`$1::bigint`) wins over the target column's type. Regenerate if you relied on the reuse naming it.
+- `?` is a placeholder in every dialect but PostgreSQL, so `LIKE ?||'%'` and `c = ?-1` in MySQL,
+  SQLite, Snowflake, Oracle and SQL Server bind one parameter followed by an operator. In
+  PostgreSQL, `?|`, `?&`, `?-`, `?-|`, `?||` and `@?` stay operators and `?` is never a placeholder.
+- A numbered (`?1`) or named (`:name`, `$name`) placeholder is rejected with `TYPE_MISMATCH` and the
+  message `unsupported placeholder "<spelling>": named placeholders are not supported; use $N
+  (PostgreSQL) or ? (MySQL/SQLite) instead`.
 - A statement that mixes `$N` and bare `?` placeholders, or uses a spelling scythe cannot number
   (`?1`, `:name`) in a clause the analyzer does not walk (`GROUP BY`), is rejected with
   `TYPE_MISMATCH` instead of generating a call with the wrong number of arguments.
@@ -54,12 +73,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the engine's own SQL dialect (a `?` in a MySQL backtick identifier or `#` comment is not a
   placeholder), and no longer skip the check for a query without parameters.
 - The `UNRESOLVED_TYPE` hint for an untyped MySQL `?` suggests `CAST(? AS CHAR)`.
-- A placeholder compared with a function call (`$1 = lower(email)`) is named `p<N>`, not after the
-  function. A `-- @type $N` declaration is checked against every explicit cast on the placeholder, and
+- Generated parameter names change for a placeholder compared with a function call, in both operand
+  orders. A function with exactly one column argument names the parameter after that column, looking
+  through parentheses and casts: `lower(email) = $1`, `$1 = lower(email)`, `(lower(email)) = $1` and
+  `lower(email)::text = $1` are all `email`. A function with no column argument or several
+  (`concat(name, email) = $1`) names it `p<N>`, and an aggregate against a bound keeps its prefix
+  (`count(*) > $1` is `min_count`). Regenerate and update call sites that use keyword arguments.
+  A `-- @type $N` declaration is checked against every explicit cast on the placeholder, and
   types a bare projected `SELECT $N`.
-- A column a correlated subquery does not have resolves against the enclosing query, so
-  `EXISTS (SELECT 1 WHERE b.id = $1)` types `$1`; `ROW(a, b) < ROW($1, $2)` binds pairwise like the
-  tuple form; `make_interval(days => ($1))` binds.
+- A column a correlated subquery does not have resolves against the enclosing queries, innermost
+  first, so `EXISTS (SELECT 1 WHERE b.id = $1)` and a correlated scalar subquery in a projection type
+  `$1`. A qualifier that names a source of the subquery, or an unqualified name when a source has
+  untyped columns, ends the search. A derived table sees the queries around it and, when `LATERAL`,
+  the `FROM` sources before it; `-- @type $N` reaches placeholders inside derived tables.
+  `ROW(a, b) < ROW($1, $2)` binds pairwise like the tuple form; `make_interval(days => ($1))` binds.
+- An error inside a subquery (an unknown table in `EXISTS (SELECT ... FROM missing)`, say) is
+  returned with its own error code instead of being dropped.
 - A placeholder inside `COALESCE($1, col)` is nullable: the expression exists to accept NULL. It was
   typed non-null, so callers could not pass the NULL the query is written for.
 - A projected `col ~ 'x'`, `!~`, `~*` and `!~*` is `bool` (nullable when an operand is) instead of

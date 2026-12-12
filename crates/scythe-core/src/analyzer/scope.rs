@@ -259,16 +259,29 @@ impl<'a> Analyzer<'a> {
                     nullable_from_join,
                 });
             }
-            TableFactor::Derived { subquery, alias, .. } => {
+            TableFactor::Derived {
+                lateral,
+                subquery,
+                alias,
+                ..
+            } => {
                 let mut sub_analyzer = Analyzer::new(self.catalog, Rc::clone(&self.positional_ranks));
                 sub_analyzer.ctes = self.ctes.clone();
                 sub_analyzer.next_nested_id = self.next_nested_id;
                 sub_analyzer.type_overrides = self.type_overrides.clone();
+                sub_analyzer.param_type_overrides = self.param_type_overrides.clone();
+                // A derived table sees the queries enclosing the one it is in,
+                // and its FROM siblings only when it is LATERAL.
+                sub_analyzer.outer_scopes = self.outer_scopes.clone();
+                if *lateral {
+                    sub_analyzer.outer_scopes.push(scope.clone());
+                }
                 let sub_cols = sub_analyzer.analyze_query(subquery)?;
 
                 self.params.extend(sub_analyzer.params);
                 self.type_errors.extend(sub_analyzer.type_errors);
                 self.internal_errors.extend(sub_analyzer.internal_errors);
+                self.nested_errors.extend(sub_analyzer.nested_errors);
                 self.next_nested_id = sub_analyzer.next_nested_id;
                 self.pending_nested.extend(sub_analyzer.pending_nested);
                 self.resolved_placeholders.extend(sub_analyzer.resolved_placeholders);

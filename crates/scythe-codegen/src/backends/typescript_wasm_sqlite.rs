@@ -974,6 +974,7 @@ impl TypescriptWasmSqliteBackend {
 mod tests {
     use super::TypescriptWasmSqliteBackend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::{id_param, params_for};
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1070,27 +1071,6 @@ mod tests {
                 &discriminated_join_columns()
             )
         );
-    }
-
-    /// The single `id` parameter that a `WHERE id = <placeholder>` fixture binds.
-    fn id_param() -> AnalyzedParam {
-        AnalyzedParam {
-            name: "id".to_string(),
-            neutral_type: "int32".to_string(),
-            nullable: false,
-            position: 1,
-            source_relation: None,
-        }
-    }
-
-    /// The parameters the analyzer would number for `sql`: one `id` for a
-    /// statement with a placeholder, none otherwise.
-    fn params_for(sql: &str) -> Vec<AnalyzedParam> {
-        if sql.contains('?') || sql.contains("$1") {
-            vec![id_param()]
-        } else {
-            Vec::new()
-        }
     }
 
     fn make_one_query(sql: &str) -> AnalyzedQuery {

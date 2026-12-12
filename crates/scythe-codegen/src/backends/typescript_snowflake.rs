@@ -994,6 +994,7 @@ impl TypescriptSnowflakeBackend {
 mod tests {
     use super::TypescriptSnowflakeBackend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::id_param;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1110,13 +1111,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1361,13 +1356,7 @@ mod tests {
             aq.command = QueryCommand::Exec;
             aq.sql = "DELETE FROM users WHERE id = $1".to_string();
             aq.columns = vec![];
-            aq.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            aq.params = vec![id_param()];
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];
@@ -1708,13 +1697,7 @@ mod tests {
             aq.command = QueryCommand::Exec;
             aq.sql = "DELETE FROM users WHERE id = $1".to_string();
             aq.columns = vec![];
-            aq.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            aq.params = vec![id_param()];
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];

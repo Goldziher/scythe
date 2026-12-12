@@ -52,6 +52,16 @@ fn find_column_in_sources(col_name: &str, qualifier: Option<&str>, scope: &Scope
     }
 }
 
+/// Whether `scope` settles a name its columns do not have, so the search must
+/// not continue outward: a qualifier names one of its sources, or an
+/// unqualified name may belong to a source whose columns scythe cannot type.
+fn scope_claims_name(scope: &Scope, qualifier: Option<&str>) -> bool {
+    scope.sources.iter().any(|source| match qualifier {
+        Some(qual) => source.alias == qual || source.table_name == qual,
+        None => source.columns.is_empty(),
+    })
+}
+
 impl<'a> Analyzer<'a> {
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
         match expr {
@@ -347,9 +357,11 @@ impl<'a> Analyzer<'a> {
             }
 
             Expr::Subquery(query) => {
-                if let Ok(cols) = self.analyze_query(query)
-                    && let Some(first) = cols.first()
-                {
+                // Analyzed against the enclosing scope, so a correlated column
+                // resolves and its placeholders are typed; a repeat visit
+                // re-registers the same positions, which merge.
+                let cols = self.analyze_subquery_recording(query, scope);
+                if let Some(first) = cols.first() {
                     // A scalar subquery evaluates to SQL NULL when it matches
                     // zero rows, regardless of the projected column's own
                     // nullability — unless the query is guaranteed to return
@@ -363,11 +375,10 @@ impl<'a> Analyzer<'a> {
                     };
                     return TypeInfo::new(first.neutral_type.clone(), nullable);
                 }
-                // The inner query failed to analyze (its error is dropped here,
-                // a pre-existing and separate gap from #223) or produced no
-                // columns -- either way there is nothing to give this scalar
-                // subquery a type, so mark it rather than surface a bare
-                // "unknown".
+                // The inner query failed to analyze (its error is recorded and
+                // returned by `analyze()`) or produced no columns -- either way
+                // there is nothing to give this scalar subquery a type, so mark
+                // it rather than surface a bare "unknown".
                 TypeInfo::new(UNRESOLVED_EXPR_MARKER, true)
             }
 
@@ -487,15 +498,20 @@ impl<'a> Analyzer<'a> {
     /// scopes (innermost first) when `scope` does not have it, so a local
     /// column always wins over an outer one.
     pub(super) fn resolve_column_in_scope(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> TypeInfo {
-        std::iter::once(scope)
-            .chain(self.outer_scopes.iter().rev())
-            .find_map(|candidate| find_column_in_sources(col_name, qualifier, candidate))
-            // ~keep Nothing in scope has the column -- including a scope with no typed
-            // columns at all (no FROM clause, or only FROM-clause functions scythe
-            // cannot type). It is a user error either way, reported as PostgreSQL
-            // does (`column "x" does not exist`), not as the generic #223 marker
-            // "scythe could not determine a type for this expression".
-            .unwrap_or_else(|| TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true))
+        for candidate in std::iter::once(scope).chain(self.outer_scopes.iter().rev()) {
+            if let Some(found) = find_column_in_sources(col_name, qualifier, candidate) {
+                return found;
+            }
+            if scope_claims_name(candidate, qualifier) {
+                break;
+            }
+        }
+        // ~keep Nothing in scope has the column -- including a scope with no typed
+        // columns at all (no FROM clause, or only FROM-clause functions scythe
+        // cannot type). It is a user error either way, reported as PostgreSQL
+        // does (`column "x" does not exist`), not as the generic #223 marker
+        // "scythe could not determine a type for this expression".
+        TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true)
     }
 
     pub(super) fn infer_function_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {

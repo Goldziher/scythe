@@ -540,6 +540,10 @@ pub(super) struct Analyzer<'a> {
     /// problems in the user's SQL, which go to `type_errors`. `analyze()`
     /// returns the first one ahead of any `type_errors`.
     pub(super) internal_errors: Vec<ScytheError>,
+    /// Errors of nested analyses (a subquery in `WHERE`, `ON` or a projection)
+    /// reached from a walk that cannot return one. `analyze()` returns the first,
+    /// ahead of any `type_errors`, with the code the nested analysis gave it.
+    pub(super) nested_errors: Vec<ScytheError>,
     /// Whether comparing two columns of incomparable types is a
     /// `type_errors` entry. Off while the `ON` predicates of a `FROM` list are
     /// walked for their placeholders (they were never type-checked, and legal
@@ -600,6 +604,7 @@ impl<'a> Analyzer<'a> {
             ctes: AHashMap::new(),
             type_errors: Vec::new(),
             internal_errors: Vec::new(),
+            nested_errors: Vec::new(),
             report_operator_mismatch: true,
             pending_nested: Vec::new(),
             next_nested_id: 0,

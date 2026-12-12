@@ -853,15 +853,17 @@ fn is_ident_char(c: char) -> bool {
 /// every owned call site now uses instead.
 ///
 /// `?|`, `?&`, `?-`, `?-|`, `?||`, and `@?` are multi-character PostgreSQL
-/// operators (JSONB key/path existence, geometric comparisons) that are
-/// **never** valid placeholder syntax in any dialect this crate targets, so
-/// [`rewrite_code_span_placeholders`] recognizes and skips them unconditionally
-/// -- independent of the `$N` heuristic above, and correct even for a
-/// zero-placeholder query that has no `$N` to anchor that heuristic on.
+/// operators (JSONB key/path existence, geometric comparisons), so
+/// [`scan_code_span`] skips them here -- independent of the
+/// `$N` heuristic above, and correct even for a zero-placeholder query that
+/// has no `$N` to anchor that heuristic on.
 pub(crate) fn rewrite_pg_placeholders(sql: &str, formatter: impl Fn(u32) -> String) -> String {
     let spans = tokenize_sql(sql, SqlDialect::PostgreSQL);
-    let uses_dollar_placeholders = spans_have_dollar_number(&spans);
-    rewrite_spans(sql, &spans, !uses_dollar_placeholders, formatter).sql
+    let rules = PlaceholderRules {
+        bare_question_is_placeholder: !spans_have_dollar_number(&spans),
+        pg_operators: true,
+    };
+    rewrite_spans(sql, &spans, rules, formatter).sql
 }
 
 /// Whether any code span of `spans` holds a `$N` placeholder.
@@ -871,37 +873,55 @@ fn spans_have_dollar_number(spans: &[(SqlSpanKind, String)]) -> bool {
         .any(|(kind, text)| *kind == SqlSpanKind::Code && code_span_has_dollar_number(text))
 }
 
+/// How a dialect reads `?` and the operators built on it.
+#[derive(Clone, Copy)]
+struct PlaceholderRules {
+    /// A bare `?` is a positional placeholder.
+    bare_question_is_placeholder: bool,
+    /// The `?`-prefixed operators in [`PG_QUESTION_OPERATORS`] are operators.
+    /// Only where a bare `?` is not a placeholder (PostgreSQL): elsewhere
+    /// `?||'x'` and `?-1` are a placeholder followed by an operator.
+    pg_operators: bool,
+}
+
+impl PlaceholderRules {
+    fn for_dialect(dialect: SqlDialect) -> Self {
+        let bare_question_is_placeholder = dialect_allows_bare_question_mark_placeholder(dialect);
+        Self {
+            bare_question_is_placeholder,
+            pg_operators: !bare_question_is_placeholder,
+        }
+    }
+}
+
 /// What rewriting every code span of a statement produced.
 struct SpanRewrite {
     sql: String,
     /// The position each rewritten placeholder resolved to, in output order.
     occurrences: Vec<u32>,
-    /// How many bare `?` were rewritten.
-    bare_question_count: u32,
 }
 
 /// Rewrite the placeholders of every `Code` span of `spans` (the tokenized
 /// `sql`) and copy the other spans through. The one loop behind
-/// [`rewrite_pg_placeholders`], [`rewrite_placeholders_indexed`] and
-/// [`bare_question_placeholder_count`].
+/// [`rewrite_pg_placeholders`] and [`rewrite_placeholders_indexed`].
 fn rewrite_spans(
     sql: &str,
     spans: &[(SqlSpanKind, String)],
-    bare_question_is_placeholder: bool,
+    rules: PlaceholderRules,
     formatter: impl Fn(u32) -> String,
 ) -> SpanRewrite {
     let mut rewrite = SpanRewrite {
         sql: String::with_capacity(sql.len()),
         occurrences: Vec::new(),
-        bare_question_count: 0,
     };
+    let mut bare_seen = 0;
     for (kind, text) in spans {
         if *kind == SqlSpanKind::Code {
             rewrite_code_span_placeholders(
                 text,
-                bare_question_is_placeholder,
+                rules,
                 &formatter,
-                &mut rewrite.bare_question_count,
+                &mut bare_seen,
                 &mut rewrite.sql,
                 &mut rewrite.occurrences,
             );
@@ -958,8 +978,7 @@ pub(crate) fn rewrite_placeholders_indexed(
     formatter: impl Fn(u32) -> String,
 ) -> (String, Vec<u32>) {
     let spans = tokenize_sql(sql, dialect);
-    let bare_question_is_placeholder = dialect_allows_bare_question_mark_placeholder(dialect);
-    let rewrite = rewrite_spans(sql, &spans, bare_question_is_placeholder, formatter);
+    let rewrite = rewrite_spans(sql, &spans, PlaceholderRules::for_dialect(dialect), formatter);
     (rewrite.sql, rewrite.occurrences)
 }
 
@@ -1039,8 +1058,15 @@ fn bare_question_placeholder_count(sql: &str, dialect: SqlDialect) -> Option<usi
     if spans_have_dollar_number(&spans) {
         return None;
     }
-    let rewrite = rewrite_spans(sql, &spans, true, |_| String::new());
-    Some(rewrite.bare_question_count as usize)
+    let rules = PlaceholderRules::for_dialect(dialect);
+    let mut count = 0;
+    for (_, text) in spans.iter().filter(|(kind, _)| *kind == SqlSpanKind::Code) {
+        let chars: Vec<char> = text.chars().collect();
+        scan_code_span(&chars, rules, |piece| {
+            count += usize::from(matches!(piece, CodePiece::Bare))
+        });
+    }
+    Some(count)
 }
 
 /// ~keep Rewrite live SQL placeholders and append PostgreSQL casts derived from their resolved types.
@@ -1072,52 +1098,50 @@ fn code_span_has_dollar_number(text: &str) -> bool {
     (0..chars.len()).any(|i| chars[i] == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
 }
 
-/// Multi-character PostgreSQL operators built on `?` or `@?` that are never
-/// placeholder syntax in any dialect this crate targets -- JSONB key-array
-/// existence (`?|`, `?&`) and jsonpath existence (`@?`), plus the geometric
-/// comparison operators (`?-`, `?-|`, `?||`). Longer operators are listed
-/// before the shorter operators they prefix (`?-|` before `?-`, `?||` before
-/// `?|`) so the greedy match in [`match_unambiguous_operator`] picks the
-/// longest one, not "the first two characters".
-const UNAMBIGUOUS_OPERATORS: [&str; 6] = ["?-|", "?||", "?|", "?&", "?-", "@?"];
+/// Multi-character PostgreSQL operators built on `?` or `@?` -- JSONB
+/// key-array existence (`?|`, `?&`) and jsonpath existence (`@?`), plus the
+/// geometric comparison operators (`?-`, `?-|`, `?||`). They are operators only
+/// where a bare `?` is not a placeholder (PostgreSQL); in the other dialects
+/// `?||'%'` and `?-1` are a placeholder followed by an operator. Longer
+/// operators are listed before the shorter operators they prefix (`?-|` before
+/// `?-`, `?||` before `?|`) so the greedy match in
+/// [`match_pg_question_operator`] picks the longest one, not "the first two
+/// characters".
+const PG_QUESTION_OPERATORS: [&str; 6] = ["?-|", "?||", "?|", "?&", "?-", "@?"];
 
-/// If `chars[i..]` starts with one of [`UNAMBIGUOUS_OPERATORS`], return its
+/// If `chars[i..]` starts with one of [`PG_QUESTION_OPERATORS`], return its
 /// length so the caller can copy it through untouched.
-fn match_unambiguous_operator(chars: &[char], i: usize) -> Option<usize> {
-    UNAMBIGUOUS_OPERATORS.iter().find_map(|op| {
+fn match_pg_question_operator(chars: &[char], i: usize) -> Option<usize> {
+    PG_QUESTION_OPERATORS.iter().find_map(|op| {
         let op_chars: Vec<char> = op.chars().collect();
         let end = i + op_chars.len();
         (end <= chars.len() && chars[i..end] == op_chars[..]).then_some(op_chars.len())
     })
 }
 
-/// Rewrite `$N` and (when `bare_question_is_placeholder` is true) bare `?`
-/// placeholders within a single `Code` span, appending the result to `out`,
-/// advancing `counter` for each `?` consumed, and recording each rewritten
-/// occurrence's resolved position (in output order) into `occurrences`.
-///
-/// Shared by [`rewrite_pg_placeholders`] (which computes
-/// `bare_question_is_placeholder` from the `$N`-occurrence heuristic and
-/// discards `occurrences`) and [`rewrite_placeholders_indexed`] (which
-/// computes it from the dialect and returns `occurrences`) -- the actual
-/// rewriting is one implementation; only how the two callers decide whether a
-/// bare `?` counts differs. The multi-character operators in
-/// [`UNAMBIGUOUS_OPERATORS`] have no such ambiguity and are always passed
-/// through, regardless of `bare_question_is_placeholder`.
-fn rewrite_code_span_placeholders(
-    text: &str,
-    bare_question_is_placeholder: bool,
-    formatter: &impl Fn(u32) -> String,
-    counter: &mut u32,
-    out: &mut String,
-    occurrences: &mut Vec<u32>,
-) {
-    let chars: Vec<char> = text.chars().collect();
+/// One piece of a `Code` span, as [`scan_code_span`] reads it.
+enum CodePiece<'c> {
+    /// Text that is not a placeholder, copied through as written.
+    Verbatim(&'c [char]),
+    /// A `$N` placeholder.
+    Numbered(u32),
+    /// A bare `?` placeholder.
+    Bare,
+}
+
+/// Split a `Code` span into [`CodePiece`]s: `$N` and (when
+/// `rules.bare_question_is_placeholder` is true) bare `?` placeholders, the
+/// operators in [`PG_QUESTION_OPERATORS`] (when `rules.pg_operators` is set)
+/// and everything else verbatim. The one reading of a span that the rewrite and
+/// the placeholder count share, so the count cannot drift from the rewrite.
+fn scan_code_span<'c>(chars: &'c [char], rules: PlaceholderRules, mut emit: impl FnMut(CodePiece<'c>)) {
     let len = chars.len();
     let mut i = 0;
     while i < len {
-        if let Some(op_len) = match_unambiguous_operator(&chars, i) {
-            out.extend(&chars[i..i + op_len]);
+        if rules.pg_operators
+            && let Some(op_len) = match_pg_question_operator(chars, i)
+        {
+            emit(CodePiece::Verbatim(&chars[i..i + op_len]));
             i += op_len;
             continue;
         }
@@ -1130,20 +1154,52 @@ fn rewrite_code_span_placeholders(
                 num_str.push(chars[j]);
                 j += 1;
             }
-            let num: u32 = num_str.parse().unwrap_or(0);
-            out.push_str(&formatter(num));
-            occurrences.push(num);
+            emit(CodePiece::Numbered(num_str.parse().unwrap_or(0)));
             i = j;
-        } else if ch == '?' && bare_question_is_placeholder && !chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
-            *counter += 1;
-            out.push_str(&formatter(*counter));
-            occurrences.push(*counter);
+        } else if ch == '?'
+            && rules.bare_question_is_placeholder
+            && !chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())
+        {
+            emit(CodePiece::Bare);
             i += 1;
         } else {
-            out.push(ch);
+            emit(CodePiece::Verbatim(&chars[i..=i]));
             i += 1;
         }
     }
+}
+
+/// Rewrite the placeholders within a single `Code` span, appending the result
+/// to `out`, advancing `counter` for each bare `?` consumed, and recording each
+/// rewritten occurrence's resolved position (in output order) into
+/// `occurrences`.
+///
+/// Shared by [`rewrite_pg_placeholders`] (which computes the rules from the
+/// `$N`-occurrence heuristic and discards `occurrences`) and
+/// [`rewrite_placeholders_indexed`] (which computes them from the dialect and
+/// returns `occurrences`) -- the actual rewriting is one implementation; only
+/// how the callers decide what a `?` means differs.
+fn rewrite_code_span_placeholders(
+    text: &str,
+    rules: PlaceholderRules,
+    formatter: &impl Fn(u32) -> String,
+    counter: &mut u32,
+    out: &mut String,
+    occurrences: &mut Vec<u32>,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    scan_code_span(&chars, rules, |piece| match piece {
+        CodePiece::Verbatim(text) => out.extend(text),
+        CodePiece::Numbered(num) => {
+            out.push_str(&formatter(num));
+            occurrences.push(num);
+        }
+        CodePiece::Bare => {
+            *counter += 1;
+            out.push_str(&formatter(*counter));
+            occurrences.push(*counter);
+        }
+    });
 }
 
 /// Get a backend by name and database engine.
@@ -1300,6 +1356,10 @@ pub fn normalize_engine(engine: &str) -> &str {
 #[cfg(test)]
 mod sql_text_characterization_tests;
 
+/// Fixtures shared by the backends' unit tests.
+#[cfg(test)]
+mod test_support;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1358,8 +1418,8 @@ mod tests {
             ("SELECT `a?b` FROM t WHERE c = ?", MySQL, Some(1)),
             ("SELECT 1 FROM t -- why?\nWHERE c = ?", MySQL, Some(1)),
             ("SELECT 1 FROM t # why?\nWHERE c = ?", MySQL, Some(1)),
-            ("SELECT 1 FROM t WHERE c = ?-1", MySQL, Some(0)),
-            ("SELECT 1 FROM t WHERE c = ?||'x'", MySQL, Some(0)),
+            ("SELECT 1 FROM t WHERE c = ?-1", MySQL, Some(1)),
+            ("SELECT 1 FROM t WHERE c = ?||'x'", MySQL, Some(1)),
             ("SELECT 1 FROM t WHERE c = ?1", MySQL, Some(0)),
             ("SELECT 1 FROM t WHERE c = ? AND d = '?' /* ? */", SQLite, Some(1)),
             ("SELECT 1 FROM t WHERE c = ?", SQLite, Some(1)),
@@ -1899,18 +1959,51 @@ mod tests {
 
     /// Coordinator repro: a JSONB query with *zero* `$N` placeholders, so the
     /// `uses_dollar_placeholders` heuristic has nothing to anchor on. `?|`
-    /// and `?&` are unambiguous -- never placeholder syntax in any dialect
-    /// this crate targets -- so they must survive regardless of that
-    /// heuristic. The bare `?` (`data ? 'active'`) is genuinely ambiguous
-    /// without dialect information and is intentionally still rewritten
-    /// here; see the residual-limitation comment on
-    /// `rewrite_code_span_placeholders`.
+    /// and `?&` are PostgreSQL operators, so they must survive regardless of
+    /// that heuristic. The bare `?` (`data ? 'active'`) is genuinely ambiguous
+    /// without dialect information and is intentionally still rewritten by the
+    /// dialect-blind `rewrite_pg_placeholders`.
     #[test]
     fn test_rewrite_pg_placeholders_preserves_jsonb_multi_char_operators_with_zero_dollar_placeholders() {
         let sql = "SELECT * FROM docs WHERE data ? 'active' AND tags ?| ARRAY['a'] AND meta ?& ARRAY['b']";
         let result = rewrite_pg_placeholders(sql, |n| format!("${n}"));
         assert!(result.contains("tags ?| ARRAY['a']"), "got: {result:?}");
         assert!(result.contains("meta ?& ARRAY['b']"), "got: {result:?}");
+    }
+
+    #[test]
+    fn question_prefixed_operators_are_a_placeholder_then_an_operator_outside_postgresql() {
+        let cases = [
+            (
+                "SELECT id FROM t WHERE name LIKE ?||'%'",
+                SqlDialect::SQLite,
+                "SELECT id FROM t WHERE name LIKE [P1]||'%'",
+                vec![1],
+            ),
+            (
+                "SELECT id FROM t WHERE c = ?-1",
+                SqlDialect::MySQL,
+                "SELECT id FROM t WHERE c = [P1]-1",
+                vec![1],
+            ),
+            (
+                "SELECT id FROM t WHERE a = ? AND c = ?-1",
+                SqlDialect::MySQL,
+                "SELECT id FROM t WHERE a = [P1] AND c = [P2]-1",
+                vec![1, 2],
+            ),
+            (
+                "SELECT id FROM t WHERE tags ?| ARRAY['a'] AND id = $1",
+                SqlDialect::PostgreSQL,
+                "SELECT id FROM t WHERE tags ?| ARRAY['a'] AND id = [P1]",
+                vec![1],
+            ),
+        ];
+        for (sql, dialect, expected, expected_occurrences) in cases {
+            let (result, occurrences) = rewrite_placeholders_indexed(sql, dialect, |n| format!("[P{n}]"));
+            assert_eq!(result, expected, "{sql} ({dialect:?})");
+            assert_eq!(occurrences, expected_occurrences, "{sql} ({dialect:?})");
+        }
     }
 
     #[test]

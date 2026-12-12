@@ -44,16 +44,6 @@ fn is_wildcard_item(item: &SelectItem) -> bool {
     matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))
 }
 
-/// Whether `expr` is a placeholder, possibly parenthesized or cast
-/// (`$1`, `($1)`, `$1::int`).
-fn is_placeholder_or_cast(expr: &Expr) -> bool {
-    match expr {
-        Expr::Value(vws) => value_is_placeholder(vws).is_some(),
-        Expr::Cast { expr: inner, .. } | Expr::Nested(inner) => is_placeholder_or_cast(inner),
-        _ => false,
-    }
-}
-
 /// A scope whose only source is a query's own output columns, which is what an
 /// `ORDER BY` over a set operation resolves names against.
 fn output_columns_scope(columns: &[AnalyzedColumn]) -> Scope {
@@ -118,6 +108,25 @@ impl<'a> Analyzer<'a> {
         let result = self.analyze_query(query);
         self.outer_scopes.pop();
         result
+    }
+
+    /// [`Self::analyze_subquery`] for a walk that cannot return an error: the
+    /// error is kept in `nested_errors`, where `analyze()` returns it, and the
+    /// subquery has no columns.
+    pub(super) fn analyze_subquery_recording(&mut self, query: &ast::Query, outer: &Scope) -> Vec<AnalyzedColumn> {
+        self.analyze_subquery(query, outer).unwrap_or_else(|err| {
+            self.nested_errors.push(err);
+            Vec::new()
+        })
+    }
+
+    /// Reject an output column that still carries a resolution marker. An error
+    /// from a nested subquery comes first: it is why the marker is there.
+    fn reject_unresolved_output(&mut self, columns: &[AnalyzedColumn]) -> Result<(), ScytheError> {
+        if !self.nested_errors.is_empty() {
+            return Err(self.nested_errors.remove(0));
+        }
+        reject_unresolved_columns(columns)
     }
 
     pub(super) fn analyze_query(&mut self, query: &ast::Query) -> Result<Vec<AnalyzedColumn>, ScytheError> {
@@ -520,7 +529,7 @@ impl<'a> Analyzer<'a> {
         }
 
         self.apply_type_overrides(&mut columns);
-        reject_unresolved_columns(&columns)?;
+        self.reject_unresolved_output(&columns)?;
 
         // `SELECT u.id, p.id FROM users u JOIN posts p ...` is an ordinary
         // join projection, not a user error: both columns are renamed
@@ -570,8 +579,8 @@ impl<'a> Analyzer<'a> {
             for assign in &do_update.assignments {
                 let col_name = assignment_target_name(&assign.target);
                 if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                    let required = !self.is_column_nullable(&table_name, &col_name);
-                    self.collect_written_param(&assign.value, &col_type, &col_name, false, required);
+                    let nullable = self.is_column_nullable(&table_name, &col_name);
+                    self.collect_written_param(&assign.value, &col_type, &col_name, nullable, !nullable);
                 }
             }
             if let Some(ref selection) = do_update.selection {
@@ -617,24 +626,36 @@ impl<'a> Analyzer<'a> {
                 // expression to the target column in the same position, exactly
                 // like a VALUES row; nothing in the projection itself types a
                 // bare placeholder (#318). Only a projected expression that is
-                // a placeholder (or a cast of one) takes the column's type; a
-                // placeholder nested deeper (`substr(email, $1)`) is typed by
-                // its own context. A wildcard expands to an unknown number of
-                // columns, so only the positions before the first one can be
-                // matched. Bound after the projection is analyzed, so the
-                // column's type is the fallback for a placeholder the
-                // projection leaves untyped, not an override of a cast on a
-                // reuse of it (`SELECT $1, $1::int`).
-                let _ = self.analyze_select(select)?;
+                // a placeholder (or a cast of one) takes the column's name and
+                // type; a placeholder nested deeper (`substr(email, $1)`) is
+                // typed by its own context. A wildcard expands to an unknown
+                // number of columns, so only the positions before the first one
+                // can be matched.
+                //
+                // Bound before the rest of the SELECT is analyzed, so the target
+                // column is the primary name and type of the placeholder and a
+                // use elsewhere (`WHERE big = $1`) cannot rename or retype it.
+                // An explicit cast on a projected placeholder (`$1::bigint`)
+                // still wins over the target type, so those casts bind first.
                 let effective_cols = self.insert_target_columns(table_name, target_cols);
-                let before_wildcard = select.projection.iter().take_while(|item| !is_wildcard_item(item));
-                for (item, column) in before_wildcard.zip(&effective_cols) {
-                    if let (Some(expr), Some((col_name, col_type, nullable))) = (projected_expr(item), column)
-                        && is_placeholder_or_cast(expr)
-                    {
-                        self.collect_written_param(expr, col_type, col_name, *nullable, !*nullable);
-                    }
+                let targets: Vec<(&Expr, &(String, String, bool))> = select
+                    .projection
+                    .iter()
+                    .take_while(|item| !is_wildcard_item(item))
+                    .zip(&effective_cols)
+                    .filter_map(|(item, column)| Some((projected_expr(item)?, column.as_ref()?)))
+                    .filter(|(expr, _)| is_placeholder_or_cast(expr))
+                    .collect();
+                for (expr, _) in targets
+                    .iter()
+                    .filter(|(expr, _)| matches!(strip_nesting(expr), Expr::Cast { .. }))
+                {
+                    self.collect_named_param(expr, None, None, false);
                 }
+                for (expr, (col_name, col_type, nullable)) in targets {
+                    self.collect_written_param(expr, col_type, col_name, *nullable, !*nullable);
+                }
+                let _ = self.analyze_select(select)?;
             }
             SetExpr::Query(query) => {
                 let _ = self.analyze_query(query)?;
@@ -693,8 +714,8 @@ impl<'a> Analyzer<'a> {
         for assign in assignments {
             let col_name = assignment_target_name(&assign.target);
             if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                let required = !self.is_column_nullable(&table_name, &col_name);
-                self.collect_written_param(&assign.value, &col_type, &col_name, false, required);
+                let nullable = self.is_column_nullable(&table_name, &col_name);
+                self.collect_written_param(&assign.value, &col_type, &col_name, nullable, !nullable);
             }
         }
 
@@ -829,7 +850,7 @@ impl<'a> Analyzer<'a> {
         // how RETURNING came to report `INTERNAL_ERROR` for a misspelled
         // column (#173).
         self.apply_type_overrides(&mut columns);
-        reject_unresolved_columns(&columns)?;
+        self.reject_unresolved_output(&columns)?;
         disambiguate_duplicate_names(
             columns
                 .iter_mut()

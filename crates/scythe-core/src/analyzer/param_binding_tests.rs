@@ -1180,23 +1180,53 @@ fn placeholder_in_an_aggregate_filter_inside_a_comparison_is_bound() {
 }
 
 #[test]
-fn a_function_on_the_compared_side_does_not_name_the_parameter() {
+fn a_function_on_the_compared_side_names_the_parameter_after_its_only_column_argument() {
     let cases: &[ParamCase] = &[
         (
+            "SELECT id FROM users WHERE lower(email) = $1;",
+            &[("email", "string", false)],
+        ),
+        (
             "SELECT id FROM users WHERE $1 = lower(email);",
-            &[("p1", "string", false)],
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE (lower(email)) = $1;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE lower(email)::text = $1;",
+            &[("email", "string", false)],
         ),
         (
             "SELECT id FROM users WHERE $1::text = lower(email);",
-            &[("p1", "string", false)],
+            &[("email", "string", false)],
         ),
         (
             "SELECT id FROM users WHERE email = lower($1::text);",
             &[("email", "string", false)],
         ),
+        // No column argument, or several: nothing to name the parameter after.
+        (
+            "SELECT id FROM users WHERE lower('x') = $1;",
+            &[("p1", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE concat(name, email) = $1;",
+            &[("p1", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE lower(name || email) = $1;",
+            &[("p1", "string", false)],
+        ),
+        // An aggregate against a bound keeps the `min_` / `max_` prefix.
         (
             "SELECT created_by FROM users GROUP BY created_by HAVING count(*) > $1;",
             &[("min_count", "int64", false)],
+        ),
+        (
+            "SELECT created_by FROM users GROUP BY created_by HAVING count(*) <= $1;",
+            &[("max_count", "int64", false)],
         ),
     ];
 
@@ -1263,5 +1293,412 @@ fn unsupported_placeholder_spellings_are_rejected_in_every_clause() {
         let err = analyze(&sqlite_catalog(), &query).expect_err(sql);
         assert_eq!(err.code, ErrorCode::TypeMismatch, "{sql}: {err}");
         assert!(err.message.contains("unsupported placeholder \"?1\""), "{sql}: {err}");
+    }
+}
+
+/// Parameters of `sql` analyzed against `catalog`, as `(name, neutral type, nullable)`.
+fn params_in(catalog: &Catalog, sql: &str) -> Result<Vec<(String, String, bool)>, crate::errors::ScytheError> {
+    let query = parse_query(&query_source(sql)).unwrap();
+    analyze(catalog, &query).map(|analyzed| {
+        analyzed
+            .params
+            .into_iter()
+            .map(|param| (param.name, param.neutral_type, param.nullable))
+            .collect()
+    })
+}
+
+fn tiers_catalog() -> Catalog {
+    Catalog::from_ddl(&[
+        "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email TEXT NOT NULL);",
+        "CREATE TABLE orders (id BIGINT NOT NULL PRIMARY KEY, user_id INT NOT NULL);",
+    ])
+    .unwrap()
+}
+
+#[test]
+fn a_correlated_name_resolves_against_the_innermost_enclosing_scope_first() {
+    let sql = "SELECT u.email FROM users u WHERE EXISTS \
+               (SELECT 1 FROM orders o WHERE EXISTS (SELECT 1 WHERE id = $1));";
+    assert_eq!(
+        params_in(&tiers_catalog(), sql).unwrap(),
+        expected(&[("id", "int64", false)]),
+        "`id` is `orders.id` (bigint), not the outer `users.id`"
+    );
+}
+
+#[test]
+fn an_unresolvable_correlated_name_is_an_unknown_column() {
+    let cases = [
+        "SELECT a.id FROM users a WHERE EXISTS (SELECT 1 WHERE a.nope = $1);",
+        "SELECT a.id FROM users a WHERE EXISTS (SELECT 1 WHERE nope = $1);",
+        // A qualifier that names a source of the subquery stops the search there,
+        // even though an enclosing scope has a source with that name and column.
+        "SELECT a.id FROM users a WHERE EXISTS (SELECT 1 FROM orders a WHERE a.email = $1);",
+        // A CTE name is not a scope of its own: nothing outside its FROM resolves it.
+        "WITH c AS (SELECT id FROM users) SELECT u.id FROM users u WHERE EXISTS (SELECT 1 WHERE c.id = $1);",
+        // A derived table cannot see its FROM siblings unless it is LATERAL.
+        "SELECT a.id FROM users a, (SELECT 1 AS v WHERE a.id = $1) d;",
+    ];
+    for sql in cases {
+        let err = params_in(&tiers_catalog(), sql).expect_err(sql);
+        assert_eq!(err.code, ErrorCode::UnknownColumn, "{sql}: {err}");
+    }
+}
+
+#[test]
+fn an_untyped_source_stops_the_outward_search_for_an_unqualified_name() {
+    let sql = "SELECT a.id FROM users a WHERE EXISTS (SELECT 1 FROM regexp_matches('x', 'y') g WHERE email = $1);";
+    // `g` is a table function whose columns scythe cannot type, so `email` may be its column.
+    let err = params_in(&tiers_catalog(), sql).expect_err(sql);
+    assert_eq!(err.code, ErrorCode::UnknownColumn, "{err}");
+}
+
+#[test]
+fn a_correlated_scalar_subquery_in_a_projection_is_typed_by_the_enclosing_query() {
+    let cases: &[ParamCase] = &[
+        (
+            "SELECT a.id, (SELECT count(*) FROM users b WHERE b.id = a.id AND b.email = $1) AS n FROM users a;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT a.id, (SELECT b.name FROM users b WHERE a.id = $1 LIMIT 1) AS n FROM users a;",
+            &[("id", "int32", false)],
+        ),
+    ];
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn a_scalar_subquery_in_a_comparison_registers_each_placeholder_once() {
+    let cases: &[ParamCase] = &[
+        (
+            "SELECT id FROM users WHERE id = (SELECT max(b.id) FROM users b WHERE b.email = $1);",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE (SELECT max(b.id) FROM users b WHERE b.email = $1) = id;",
+            &[("email", "string", false)],
+        ),
+    ];
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn an_error_inside_a_subquery_is_returned_not_dropped() {
+    let cases = [
+        (
+            "SELECT id FROM users WHERE EXISTS (SELECT 1 FROM missing WHERE id = $1);",
+            ErrorCode::UnknownTable,
+        ),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT x FROM missing WHERE id = $1);",
+            ErrorCode::UnknownTable,
+        ),
+        (
+            "SELECT id, (SELECT 1 FROM missing WHERE id = $1) AS n FROM users;",
+            ErrorCode::UnknownTable,
+        ),
+        (
+            "SELECT id FROM users WHERE id = (SELECT 1 FROM missing WHERE id = $1);",
+            ErrorCode::UnknownTable,
+        ),
+    ];
+    for (sql, code) in cases {
+        let err = params_in(&catalog(), sql).expect_err(sql);
+        assert_eq!(err.code, code, "{sql}: {err}");
+    }
+}
+
+#[test]
+fn derived_tables_see_the_enclosing_queries_and_the_siblings_a_lateral_one_names() {
+    let cases: &[ParamCase] = &[
+        // A derived table inside a correlated EXISTS resolves the enclosing query.
+        (
+            "SELECT a.id FROM users a WHERE EXISTS (SELECT 1 FROM (SELECT b.id FROM users b WHERE a.id = $1) d);",
+            &[("id", "int32", false)],
+        ),
+        // LATERAL resolves the sibling that precedes it.
+        (
+            "SELECT a.id FROM users a, LATERAL (SELECT 1 AS v WHERE a.id = $1) d;",
+            &[("id", "int32", false)],
+        ),
+        (
+            "SELECT a.id FROM users a JOIN LATERAL (SELECT 1 AS v WHERE a.id = $1) d ON true;",
+            &[("id", "int32", false)],
+        ),
+    ];
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn type_annotation_types_a_placeholder_projected_by_a_derived_table() {
+    assert_eq!(
+        annotated_params("-- @type $1 = string", "SELECT d.v FROM (SELECT $1 AS v) d;").unwrap(),
+        vec![("p1".to_string(), "string".to_string())]
+    );
+}
+
+#[test]
+fn a_placeholder_whose_null_the_written_expression_absorbs_is_not_required() {
+    let cases: &[ParamCase] = &[
+        (
+            "UPDATE users SET email = COALESCE($1, email) WHERE id = $2;",
+            &[("email", "string", true), ("id", "int32", false)],
+        ),
+        (
+            "UPDATE users SET email = CASE WHEN $1::text = '' THEN email ELSE $1 END WHERE id = $2;",
+            &[("email", "string", true), ("id", "int32", false)],
+        ),
+    ];
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn a_placeholder_written_through_strict_expressions_is_required_by_a_not_null_column() {
+    let strict = [
+        "$1",
+        "($1)",
+        "$1::text",
+        "CAST($1 AS text)",
+        "lower($1)",
+        "trim(lower($1))",
+        "$1 || '@x'",
+        "'u-' || lower($1)",
+        "NULLIF($1, '')",
+    ];
+    for written in strict {
+        let sql = format!("UPDATE users SET email = {written} WHERE name IS NOT DISTINCT FROM $1;");
+        assert_eq!(bound_params(&sql), expected(&[("email", "string", false)]), "{sql}");
+    }
+}
+
+#[test]
+fn a_placeholder_written_through_a_null_absorbing_expression_is_nullable() {
+    let absorbing = [
+        "COALESCE($1, 'x')",
+        "COALESCE(lower($1), email)",
+        "lower(COALESCE($1, 'x'))",
+        "CASE WHEN $1 IS NULL THEN 'x' ELSE $1 END",
+        "CASE WHEN id > 0 THEN $1 ELSE email END",
+        "NULLIF('x', $1)",
+        "concat($1, 'x')",
+    ];
+    for written in absorbing {
+        let sql = format!("UPDATE users SET email = {written} WHERE id = $2;");
+        assert_eq!(
+            bound_params(&sql),
+            expected(&[("email", "string", true), ("id", "int32", false)]),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_placeholder_written_to_a_nullable_column_is_nullable_however_it_is_wrapped() {
+    let written_values = [
+        "lower($3)",
+        "trim(lower($3))",
+        "$3 || 'x'",
+        "($3)::text",
+        "CAST($3 AS text)",
+        "COALESCE($3, 'x')",
+        "CASE WHEN $3 IS NULL THEN 'x' ELSE $3 END",
+    ];
+    for written in written_values {
+        let sql = format!("INSERT INTO users (id, email, name) VALUES ($1, $2, {written});");
+        assert_eq!(
+            bound_params(&sql),
+            expected(&[
+                ("id", "int32", false),
+                ("email", "string", false),
+                ("name", "string", true)
+            ]),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_placeholder_inserted_through_strict_expressions_is_required_by_a_not_null_column() {
+    for written in ["lower($1)", "$1 || '@x'", "trim(lower($1))"] {
+        let sql = format!(
+            "INSERT INTO users (id, email) VALUES ($2, {written}) ON CONFLICT (id) DO UPDATE SET email = {written};"
+        );
+        assert_eq!(
+            bound_params(&sql),
+            expected(&[("email", "string", false), ("id", "int32", false)]),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_placeholder_is_bound_through_any_depth_of_strict_expressions_in_every_written_position() {
+    let wrapped = [
+        "upper($1)",
+        "lower(upper($1))",
+        "trim(lower(upper($1)))",
+        "trim(BOTH ' ' FROM lower(upper($1)))",
+        "substring(trim(lower($1)) FROM 2)",
+        "('p-' || trim(lower(upper($1)))::text)",
+    ];
+    for written in wrapped {
+        let cases = [
+            (
+                format!("UPDATE users SET email = {written} WHERE id = $2;"),
+                expected(&[("email", "string", false), ("id", "int32", false)]),
+            ),
+            (
+                format!("UPDATE users SET name = {written} WHERE id = $2;"),
+                expected(&[("name", "string", true), ("id", "int32", false)]),
+            ),
+            (
+                format!("INSERT INTO users (id, email) VALUES ($2, {written});"),
+                expected(&[("email", "string", false), ("id", "int32", false)]),
+            ),
+            (
+                format!("INSERT INTO users (id, email, name) VALUES ($2, $3, {written});"),
+                expected(&[
+                    ("name", "string", true),
+                    ("id", "int32", false),
+                    ("email", "string", false),
+                ]),
+            ),
+            (
+                format!(
+                    "INSERT INTO users (id, email) VALUES ($2, 'a') ON CONFLICT (id) DO UPDATE SET name = {written};"
+                ),
+                expected(&[("name", "string", true), ("id", "int32", false)]),
+            ),
+        ];
+        for (sql, params) in cases {
+            assert_eq!(bound_params(&sql), params, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_placeholder_is_bound_through_numeric_rounding_functions_in_a_written_position() {
+    for written in ["ceil($1)", "floor(ceil($1))"] {
+        let sql = format!("UPDATE users SET id = {written} WHERE email = $2;");
+        assert_eq!(
+            bound_params(&sql),
+            expected(&[("id", "int32", false), ("email", "string", false)]),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_placeholder_written_to_a_nullable_column_by_update_is_nullable() {
+    let cases: &[ParamCase] = &[
+        (
+            "UPDATE users SET name = $1 WHERE id = $2;",
+            &[("name", "string", true), ("id", "int32", false)],
+        ),
+        (
+            "UPDATE users SET email = $1 WHERE id = $2;",
+            &[("email", "string", false), ("id", "int32", false)],
+        ),
+        (
+            "UPDATE users SET name = $1::text WHERE id = $2;",
+            &[("name", "string", true), ("id", "int32", false)],
+        ),
+        (
+            "INSERT INTO users (id, email) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3;",
+            &[
+                ("id", "int32", false),
+                ("email", "string", false),
+                ("name", "string", true),
+            ],
+        ),
+        (
+            "INSERT INTO users (id, email) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET email = $3;",
+            &[
+                ("id", "int32", false),
+                ("email_1", "string", false),
+                ("email_2", "string", false),
+            ],
+        ),
+    ];
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn ifnull_absorbs_the_null_of_a_placeholder_written_to_a_not_null_mysql_column() {
+    let cases = [
+        ("UPDATE users SET email = IFNULL(?, 'x') WHERE id = ?;", true),
+        ("UPDATE users SET email = LOWER(?) WHERE id = ?;", false),
+    ];
+    for (sql, nullable) in cases {
+        let query = parse_query_with_dialect(&query_source(sql), &SqlDialect::MySQL).unwrap();
+        let analyzed = analyze(&mysql_catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let flags: Vec<bool> = analyzed.params.iter().map(|param| param.nullable).collect();
+        assert_eq!(flags, vec![nullable, false], "{sql}");
+    }
+}
+
+#[test]
+fn insert_select_target_column_names_and_types_a_projected_placeholder_wherever_it_is_reused() {
+    let catalog = Catalog::from_ddl(&[
+        "CREATE TABLE t (small INT NOT NULL, other TEXT);",
+        "CREATE TABLE u (big BIGINT NOT NULL, label TEXT);",
+    ])
+    .unwrap();
+    let cases: &[ParamCase] = &[
+        (
+            "INSERT INTO t (small, other) SELECT $1, label FROM u WHERE big = $1;",
+            &[("small", "int32", false)],
+        ),
+        (
+            "INSERT INTO t (small, other) SELECT $1, label FROM u WHERE $1 = big;",
+            &[("small", "int32", false)],
+        ),
+        // An explicit cast on the projected placeholder wins over the target type.
+        (
+            "INSERT INTO t (small, other) SELECT $1::bigint, label FROM u WHERE big = $1;",
+            &[("small", "int64", false)],
+        ),
+    ];
+    for (sql, params) in cases {
+        assert_eq!(params_in(&catalog, sql).unwrap(), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn row_values_of_different_arity_are_not_paired() {
+    let sql = "SELECT id FROM users WHERE ROW(id, email) = ROW($1);";
+    assert!(
+        params_in(&catalog(), sql).is_err(),
+        "a placeholder of an arity-mismatched row comparison must not be typed from the first column"
+    );
+}
+
+#[test]
+fn named_placeholder_spellings_are_rejected() {
+    for placeholder in [":id", "$id"] {
+        for sql in [
+            format!("SELECT id FROM users WHERE id = {placeholder};"),
+            format!("SELECT id FROM users GROUP BY id, {placeholder};"),
+        ] {
+            let err = params_in(&catalog(), &sql).expect_err(&sql);
+            assert_eq!(err.code, ErrorCode::TypeMismatch, "{sql}: {err}");
+            assert!(
+                err.message
+                    .contains(&format!("unsupported placeholder \"{placeholder}\"")),
+                "{sql}: {err}"
+            );
+        }
     }
 }

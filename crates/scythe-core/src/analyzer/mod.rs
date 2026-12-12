@@ -176,6 +176,10 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         return Err(internal);
     }
 
+    if let Some(nested) = analyzer.nested_errors.into_iter().next() {
+        return Err(nested);
+    }
+
     if let Some(err_msg) = analyzer.type_errors.first() {
         return Err(ScytheError::type_mismatch(err_msg.clone()));
     }
