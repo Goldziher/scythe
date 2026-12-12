@@ -9,42 +9,42 @@
 
 use crate::sql_scan::{LexOptions, Token, TokenKind, code_tokens};
 
-/// A recognised PostgreSQL maintenance statement kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaintenanceKind {
-    /// `REINDEX ...`
-    Reindex,
-    /// `CLUSTER ...`
-    Cluster,
-    /// `DO [LANGUAGE ...] $$ ... $$`
-    Do,
-    /// `CREATE PUBLICATION ...`
-    CreatePublication,
-    /// `VACUUM ...`; the parenthesised option list form is the one the parser
-    /// cannot read.
-    Vacuum,
+/// Declares [`MaintenanceKind`], its `ALL` list and `keywords` from one list of
+/// variants, so a variant cannot be missing from either.
+macro_rules! maintenance_kinds {
+    ($($(#[$doc:meta])* $variant:ident => $keywords:literal,)+) => {
+        /// A recognised PostgreSQL maintenance statement kind.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum MaintenanceKind {
+            $($(#[$doc])* $variant,)+
+        }
+
+        impl MaintenanceKind {
+            /// Every kind, in the order [`classify_maintenance_statement`] tries them.
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            /// The statement's leading keywords, upper-cased (e.g. `CREATE PUBLICATION`).
+            pub fn keywords(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $keywords,)+
+                }
+            }
+        }
+    };
 }
 
-impl MaintenanceKind {
-    /// Every kind, in the order [`classify_maintenance_statement`] tries them.
-    const ALL: [Self; 5] = [
-        Self::Reindex,
-        Self::Cluster,
-        Self::Do,
-        Self::CreatePublication,
-        Self::Vacuum,
-    ];
-
-    /// The statement's leading keywords, upper-cased (e.g. `CREATE PUBLICATION`).
-    pub fn keywords(self) -> &'static str {
-        match self {
-            Self::Reindex => "REINDEX",
-            Self::Cluster => "CLUSTER",
-            Self::Do => "DO",
-            Self::CreatePublication => "CREATE PUBLICATION",
-            Self::Vacuum => "VACUUM",
-        }
-    }
+maintenance_kinds! {
+    /// `REINDEX ...`
+    Reindex => "REINDEX",
+    /// `CLUSTER ...`
+    Cluster => "CLUSTER",
+    /// `DO [LANGUAGE ...] $$ ... $$`
+    Do => "DO",
+    /// `CREATE PUBLICATION ...`
+    CreatePublication => "CREATE PUBLICATION",
+    /// `VACUUM ...`; the parenthesised option list form is the one the parser
+    /// cannot read.
+    Vacuum => "VACUUM",
 }
 
 /// Classify a single statement by its leading keywords.
@@ -60,7 +60,8 @@ impl MaintenanceKind {
 pub fn classify_maintenance_statement(sql: &str) -> Option<MaintenanceKind> {
     let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
     let kind = MaintenanceKind::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .find(|kind| starts_with_keywords(sql, &tokens, kind.keywords()))?;
     match kind {
         MaintenanceKind::Do if !do_code_follows(sql, &tokens[1..]) => None,
@@ -185,29 +186,10 @@ mod tests {
             (MaintenanceKind::CreatePublication, "CREATE PUBLICATION"),
             (MaintenanceKind::Vacuum, "VACUUM"),
         ];
-        assert_eq!(MaintenanceKind::ALL.map(|kind| (kind, kind.keywords())), expected);
-    }
-
-    /// The position of each kind in the declaration order. The `match` has no
-    /// wildcard, so adding a variant fails to compile here until it is given an
-    /// index, and [`KIND_COUNT`] (the number of arms) must grow with it; the
-    /// test below then fails until [`MaintenanceKind::ALL`] lists the new kind.
-    fn declaration_index(kind: MaintenanceKind) -> usize {
-        match kind {
-            MaintenanceKind::Reindex => 0,
-            MaintenanceKind::Cluster => 1,
-            MaintenanceKind::Do => 2,
-            MaintenanceKind::CreatePublication => 3,
-            MaintenanceKind::Vacuum => 4,
-        }
-    }
-
-    /// The number of arms of [`declaration_index`].
-    const KIND_COUNT: usize = 5;
-
-    #[test]
-    fn all_lists_every_kind_once_in_declaration_order() {
-        let indices: Vec<usize> = MaintenanceKind::ALL.into_iter().map(declaration_index).collect();
-        assert_eq!(indices, (0..KIND_COUNT).collect::<Vec<_>>());
+        let actual: Vec<_> = MaintenanceKind::ALL
+            .iter()
+            .map(|kind| (*kind, kind.keywords()))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }
