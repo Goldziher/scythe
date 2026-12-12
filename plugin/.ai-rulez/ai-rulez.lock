@@ -2,12 +2,12 @@
 # Refresh it with `ai-rulez lock`; `ai-rulez generate --locked` fails when it is stale.
 
 version = 1
-ai_rulez_version = '5.16.0'
+ai_rulez_version = '5.18.0'
 scope = 'all'
-tree = 'sha256:373111faa298530262fb5d4fbb79d55cb25b067e3de26be2d2c8a31b6a923733'
+tree = 'sha256:4fa3ec06c7d45ff8a18384f24f7eafb77a73ba06e31942bde60d910033ea14e6'
 
 [[item]]
 kind = 'skill'
 id = 'scythe'
 path = 'skills/scythe'
-digest = 'sha256:06fe9a91872c576cf9286c750304c656201cf10b9216719a4b16eadfb2d94050'
+digest = 'sha256:12071765b39c12e196da28f384bf0ac491954333a1e4c91e0bf0041407441ca5'

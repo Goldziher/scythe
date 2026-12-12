@@ -1,13 +1,13 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:7c770e8b191361ccb243b012fc2ad33bee1b58d8f1b250dd741318c6cf555534
-Source-Hash: blake3:c8c8fc59fa95a086a0bc2a7fe4bd1285bce8f25f9b0b523aac65a27d26254e8b
+Content-Hash: blake3:3c6e40547c5ca0a257dd80f959de456e9e2d9dcdbf818fde8211bfb4d5bcfd45
+Source-Hash: blake3:fe574e3966a843634550eba162223a54ba04388fb3ec73aac01eaae7aeb1d4ec
 Schema-Version: v1
 -->
 
 # Lint Rules Reference
 
-Scythe has 24 built-in lint rules and 35 audit rules (59 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 24 built-in lint rules and 36 audit rules (60 built-in), plus sqruff's 69 style rules via integration.
 
 The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 59. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
@@ -52,7 +52,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 
 | Rule | Default | Description |
 |------|---------|-------------|
-| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets |
+| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets; silent when every row source is a bounded CTE or derived table |
 | `SC-P02` | warn | LIKE pattern starting with % prevents index usage |
 | `SC-P03` | warn | NOT IN (SELECT ...) has unexpected NULL behavior -- prefer NOT EXISTS |
 

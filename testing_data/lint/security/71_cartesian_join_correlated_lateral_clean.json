@@ -1,0 +1,17 @@
+{
+  "name": "cartesian_join_correlated_lateral_clean",
+  "description": "CROSS JOIN LATERAL over a subquery that references the outer row should not trigger SC-SEC08",
+  "category": "lint/security",
+  "tags": ["lint", "security", "cartesian", "lateral"],
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "query_sql": "-- @name ListLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT max(created_at) AS at FROM users x WHERE x.id = u.id) l;",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

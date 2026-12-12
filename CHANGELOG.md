@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SC-SEC13` (`plpgsql-dynamic-sql-injection`, error, CWE-89, Postgres only)
+  reports `EXECUTE` statements in `LANGUAGE plpgsql` function bodies that
+  build the command string from a function parameter or variable with `||`,
+  `concat` or `format('%s')` instead of `quote_ident` / `quote_literal` /
+  `quote_nullable`, `%I` / `%L` or `USING`. The finding notes when the function
+  is `SECURITY DEFINER`. A body that cannot be tokenized is reported as not
+  inspected (issue #346).
+
+### Fixed
+
+- `SC-SEC08` no longer reports `CROSS JOIN LATERAL` or `JOIN LATERAL ... ON
+  true` when the lateral subquery or table function references a column of a
+  preceding `FROM` item. A `LATERAL` item that does not reference the outer
+  row is still reported (issue #313).
+- `SC-P01` no longer warns about an `ORDER BY` without `LIMIT` when every row
+  source of the query is a CTE or derived table bounded by `LIMIT` /
+  `FETCH FIRST` (or an aggregate without `GROUP BY`) (issue #315).
+
 ## [0.21.1] - 2026-12-02
 
 ### Fixed

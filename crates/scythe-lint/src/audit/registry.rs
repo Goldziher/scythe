@@ -119,6 +119,7 @@ mod tests {
             "select_star_over_pii_columns",
             "session_mutation",
             "function_search_path_mutable",
+            "plpgsql_dynamic_sql",
             "policy_references_user_metadata",
             "policy_always_permissive",
             "policy_uses_uncached_auth_function",

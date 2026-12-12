@@ -185,6 +185,17 @@ message = "function `{function_name}` has no SET search_path — pin it (e.g. `S
 matcher = "function_search_path_mutable"
 
 [[rule]]
+id = "SC-SEC13"
+name = "plpgsql-dynamic-sql-injection"
+category = "security"
+severity = "error"
+dialects = ["postgres"]
+cwe = ["CWE-89"]
+description = "PL/pgSQL EXECUTE that builds its command string from a function parameter or variable with `||` or `format('%s')` instead of quote_ident/quote_literal, `%I`/`%L` or USING (CWE-89)"
+message = "{msg}"
+matcher = "plpgsql_dynamic_sql"
+
+[[rule]]
 id = "SC-RLS01"
 name = "policy-references-user-metadata"
 category = "security"

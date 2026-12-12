@@ -10,6 +10,7 @@
 pub mod matcher_args;
 pub mod matcher_rule;
 pub mod matchers;
+pub mod plpgsql_scan;
 pub mod registry;
 pub mod spec;
 pub mod suppression;
@@ -100,12 +101,12 @@ mod tests {
     use spec::CANONICAL_RULE_IDS;
 
     #[test]
-    fn canonical_specs_returns_thirty_five() {
+    fn canonical_specs_returns_thirty_six() {
         let specs = canonical_specs();
         assert_eq!(
             specs.len(),
-            35,
-            "expected exactly 35 canonical specs (12 SC-SEC* + 3 SC-RLS* + 19 SC-MIG* + 1 SC-CHK*)"
+            36,
+            "expected exactly 36 canonical specs (13 SC-SEC* + 3 SC-RLS* + 19 SC-MIG* + 1 SC-CHK*)"
         );
     }
 

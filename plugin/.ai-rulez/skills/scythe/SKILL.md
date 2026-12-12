@@ -302,7 +302,7 @@ Common PostgreSQL extension mappings:
 
 ## Linting
 
-24 built-in scythe lint rules + 35 audit rules = 59 built-in, plus sqruff's 69 style rules via integration.
+24 built-in scythe lint rules + 36 audit rules = 60 built-in, plus sqruff's 69 style rules via integration.
 
 The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of the 59. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.

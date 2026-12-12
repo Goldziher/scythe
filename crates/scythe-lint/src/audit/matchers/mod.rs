@@ -20,6 +20,7 @@ pub mod function_name_in_set;
 pub mod function_search_path_mutable;
 pub mod grant_kind;
 pub mod grantee_includes;
+pub mod plpgsql_dynamic_sql;
 pub mod policy_always_permissive;
 pub mod policy_references_user_metadata;
 pub mod policy_uses_uncached_auth_function;
@@ -63,6 +64,7 @@ pub fn register_canonical(reg: &mut MatcherRegistry) {
         "function_search_path_mutable",
         function_search_path_mutable::match_function_search_path_mutable,
     );
+    reg.register("plpgsql_dynamic_sql", plpgsql_dynamic_sql::match_plpgsql_dynamic_sql);
     reg.register(
         "policy_references_user_metadata",
         policy_references_user_metadata::match_policy_references_user_metadata,

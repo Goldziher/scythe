@@ -67,8 +67,8 @@ point `SCYTHE_PG_PARSER_DIR` at them.
 
 ## Rule catalog
 
-The shipped rules span four prefixes: `SC-SEC*` (12 rules), `SC-RLS*` (3 rules), `SC-MIG*` (19
-rules), and `SC-CHK01` (1 rule) — 35 rules total. Use `scythe audit --list-rules` to print the
+The shipped rules span four prefixes: `SC-SEC*` (13 rules), `SC-RLS*` (3 rules), `SC-MIG*` (19
+rules), and `SC-CHK01` (1 rule) — 36 rules total. Use `scythe audit --list-rules` to print the
 current set with effective severities, and `scythe audit --explain <RULE_ID>` for the description
 and CWE references of a specific rule.
 
@@ -83,13 +83,58 @@ and CWE references of a specific rule.
 | SC-SEC05 | literal-password | error | Hard-coded literal password in `CREATE/ALTER ROLE` (CWE-798) — Postgres only |
 | SC-SEC06 | weak-hash-in-auth | error | `md5()` / `sha1()` over credential-like columns (CWE-327, CWE-916) |
 | SC-SEC07 | select-star-pii | warn | `SELECT *` against tables with PII or credential columns (CWE-200) |
-| SC-SEC08 | cartesian-join | error | Unconstrained join producing a cartesian product (CWE-400) |
+| SC-SEC08 | cartesian-join | error | Unconstrained join producing a cartesian product (CWE-400); a `LATERAL` item that references a preceding `FROM` item is correlated, not a cartesian product |
 | SC-SEC09 | unbounded-like | warn | `LIKE '%…%'` — both-side wildcards, full-scan, DoS-prone (CWE-1333) |
 | SC-SEC10 | security-definer-no-search-path | error | `SECURITY DEFINER` function without pinned `search_path` (CWE-426) — Postgres only |
 | SC-SEC11 | session-mutation | error | `SET ROLE` / `SET SESSION AUTHORIZATION` / `RESET ROLE` inside application SQL (CWE-269) — Postgres only |
 | SC-SEC12 | function-search-path-mutable | warn | `CREATE FUNCTION` without an explicit `SET search_path` (CWE-426) — Postgres only |
+| SC-SEC13 | plpgsql-dynamic-sql-injection | error | PL/pgSQL `EXECUTE` that concatenates a parameter or variable into the command without quoting (CWE-89) — Postgres only |
 
 PG-only rules are no-ops on other dialects: when the dialect is not PostgreSQL they skip the AST entirely instead of producing false positives.
+
+#### SC-SEC13: dynamic SQL in PL/pgSQL
+
+`SC-SEC13` reads the body of a `CREATE FUNCTION ... LANGUAGE plpgsql` statement and reports each
+`EXECUTE` whose command string embeds a function parameter or variable without quoting it. The
+message names the offending values and, for a `SECURITY DEFINER` function, notes that the injected SQL
+runs with the owner's privileges.
+
+```sql
+-- reported: tbl and name are concatenated into the command
+CREATE FUNCTION find_user(tbl text, name text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+  EXECUTE 'SELECT * FROM ' || tbl || ' WHERE name = ''' || name || '''';
+END $$;
+
+-- clean: identifier quoted with %I, value passed with USING
+CREATE FUNCTION find_user(tbl text, name text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+  EXECUTE format('SELECT * FROM %I WHERE name = $1', tbl) USING name;
+END $$;
+```
+
+The body is tokenized, not fully parsed, so the rule is deliberately conservative.
+
+- **Tainted values** are named input parameters of a text-like type (numeric, boolean, date/time and
+  `uuid` parameters and `OUT` parameters are excluded), `$n` references to them, and local variables
+  assigned with `:=` from an expression that interpolates a tainted value unquoted.
+- **Reported** when a tainted value is an operand of `||`, an argument of `concat`, `concat_ws`,
+  `lower` or any other function that is not a sanitizer, the whole command (`EXECUTE sql`), or the
+  argument of a `%s` specifier of `format`. `EXECUTE` is recognized at the start of a statement and
+  after `THEN`, `ELSE`, `LOOP`, `BEGIN`, a label, `FOR ... IN`, `RETURN QUERY` and `OPEN ... FOR`.
+- **Not reported** when the value is wrapped in `quote_ident`, `quote_literal` or `quote_nullable`,
+  consumed by `%I` or `%L`, cast to a type that cannot carry SQL (`::int`, `::bigint`, `::numeric`,
+  `::boolean`, `::regclass`, `::uuid`, ...), or passed through `USING`; nor when the command is a
+  constant string.
+- **Not detected**: dynamic SQL in `LANGUAGE sql` functions and `DO` blocks, a `format` template that
+  is not a string literal, and taint that flows through table reads or `SELECT ... INTO`.
+- A body that cannot be tokenized (an unterminated string or comment) is reported as not inspected
+  instead of passing silently.
+
+The rule has one severity (`error` by default). Lower it with `[lint.rules] "SC-SEC13" = "warn"`
+if findings should not fail the build.
 
 ### Row Level Security (`SC-RLS*`, category `security`)
 

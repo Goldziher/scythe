@@ -5,8 +5,8 @@ description: All 58 built-in scythe rules plus the check-time provenance and dri
 
 Scythe includes 23 built-in lint rules and integrates sqruff for additional SQL style and formatting
 rules. `default_registry()` -- the registry `scythe lint` and `scythe audit --list-rules` both read
-from -- also carries the 35 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
-59 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
+from -- also carries the 36 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
+60 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
 catalog.
 
 Two further families ship in their own registries and are **not** counted in that 58: the 11 `SC-PRV*`
@@ -58,9 +58,17 @@ these docs refers to the 58; the two check-time families are always stated separ
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
-| `SC-P01` | `order-without-limit` | ORDER BY without LIMIT may cause unnecessary sorting of large result sets | Warn |
+| `SC-P01` | `order-without-limit` | ORDER BY without LIMIT may cause unnecessary sorting of large result sets; not reported when every row source of the query is a bounded CTE or derived table (see below) | Warn |
 | `SC-P02` | `like-starts-with-wildcard` | LIKE pattern starting with % prevents index usage | Warn |
 | `SC-P03` | `not-in-subquery` | NOT IN (SELECT ...) has unexpected NULL behavior; prefer NOT EXISTS | Warn |
+
+`SC-P01` looks at the rows the final `ORDER BY` sorts. It stays silent when the query has its own
+`LIMIT` or `FETCH FIRST`, or when every `FROM` and `JOIN` item is bounded: a CTE or derived table that has
+a `LIMIT` (with a row count, not just an `OFFSET`) or `FETCH FIRST`, an aggregate without `GROUP BY`
+(one row), or a query that itself reads only bounded sources. A `UNION`, `INTERSECT` or `EXCEPT` is
+bounded when both sides are. A join of bounded items is bounded by the product of their limits. Plain
+tables, table functions and a recursive CTE's self-reference are never bounded, so a single unbounded
+item in the `FROM` list keeps the warning.
 
 ### Style
 
