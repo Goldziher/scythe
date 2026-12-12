@@ -3,6 +3,7 @@ use ahash::{AHashMap, AHashSet};
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 
+use super::identity::ReturnIdentity;
 use super::{
     Catalog, Column, CompositeField, CompositeType, DomainDef, EnumType, Function, FunctionArgument,
     FunctionArgumentMode, FunctionResultColumn, FunctionReturn, Table, ViewKind,
@@ -394,7 +395,7 @@ impl CatalogBuilder {
             dialect: self.dialect,
             engine: normalize_optional_engine(self.engine)?,
             search_path: normalize_search_path(self.search_path)?,
-            created_schemas: AHashSet::new(),
+            dropped_schemas: AHashSet::new(),
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
             relation_names: AHashMap::new(),
@@ -455,7 +456,9 @@ fn add_functions(catalog: &mut Catalog, definitions: Vec<FunctionDefinition>) ->
             .iter()
             .map(|argument| catalog.declared_type_identity(&argument.sql_type))
             .collect();
-        let function = Function::with_argument_identities(arguments, return_type, identities);
+        let return_identity =
+            ReturnIdentity::declared(&return_type, |sql_type| catalog.declared_type_identity(sql_type));
+        let function = Function::with_identities(arguments, return_type, identities, return_identity);
         let overloads = catalog.functions.entry(key.clone()).or_default();
         if overloads
             .iter()

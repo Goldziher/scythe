@@ -3,7 +3,9 @@
 //! A file changes it with `SET`, `SET LOCAL`, `RESET` and `set_config`, and
 //! `BEGIN` / `COMMIT` / `ROLLBACK` decide how long a change lasts. Each file
 //! starts with no path, so a path set in one file does not carry into the
-//! next, and `DEFAULT` or `RESET` return to no path.
+//! next, and `DEFAULT` or `RESET` return to no path. A migration runner wraps a
+//! file in a transaction, so a `SET LOCAL` outside an explicit `BEGIN` lasts
+//! until a `COMMIT` or `ROLLBACK`, or the end of the file.
 //!
 //! `SAVEPOINT` and `ROLLBACK TO`, `DISCARD ALL` and `SET SESSION
 //! AUTHORIZATION` do not change the path being replayed.
@@ -39,8 +41,8 @@ pub(super) enum SearchPathEvent {
 pub(super) struct ReplaySearchPath {
     /// The value a commit keeps.
     session: Option<Vec<String>>,
-    /// The value in force: `session`, or a `SET LOCAL` value inside a
-    /// transaction.
+    /// The value in force: `session`, or a `SET LOCAL` value until the
+    /// transaction (explicit, or the one the file runs in) ends.
     effective: Option<Vec<String>>,
     /// Inside a transaction block, the `session` value a rollback restores.
     transaction: Option<Option<Vec<String>>>,
@@ -57,10 +59,8 @@ impl ReplaySearchPath {
             SearchPathEvent::Set { schemas, local } => {
                 if !local {
                     self.session = schemas.clone();
-                    self.effective = schemas;
-                } else if self.transaction.is_some() {
-                    self.effective = schemas;
                 }
+                self.effective = schemas;
             }
             SearchPathEvent::Begin => {
                 if self.transaction.is_none() {
@@ -200,30 +200,12 @@ fn schema_names(sql: &str, tokens: &[Token]) -> Option<Vec<String>> {
 
 /// The lowercase name a word or quoted token spells, or `None` for any other
 /// token.
-fn schema_name(sql: &str, token: &Token) -> Option<String> {
+pub(super) fn schema_name(sql: &str, token: &Token) -> Option<String> {
     match token.kind {
         TokenKind::Word => Some(text(sql, token).to_lowercase()),
         TokenKind::Quoted => Some(unquote(text(sql, token))?.to_lowercase()),
         TokenKind::Symbol => None,
     }
-}
-
-/// The schema `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role]` creates,
-/// or `CREATE SCHEMA AUTHORIZATION role`, which is named after the role. `None`
-/// for any other statement.
-pub(super) fn parse_create_schema(statement: &str) -> Option<String> {
-    let tokens = code_tokens(statement, LexOptions::POSTGRESQL);
-    let keyword = |index: usize, word: &str| tokens.get(index).is_some_and(|token| token.is_keyword(statement, word));
-    if !(keyword(0, "CREATE") && keyword(1, "SCHEMA")) {
-        return None;
-    }
-    let after_if_not_exists = if keyword(2, "IF") && keyword(3, "NOT") && keyword(4, "EXISTS") {
-        5
-    } else {
-        2
-    };
-    let name = after_if_not_exists + usize::from(keyword(after_if_not_exists, "AUTHORIZATION"));
-    schema_name(statement, tokens.get(name)?)
 }
 
 /// The first keyword of `statement`, uppercased, without lexing the rest.
@@ -336,7 +318,35 @@ mod tests {
         let local = set(Some(&["app"]), true);
         let persistent = set(Some(&["tenant"]), false);
         let cases = [
-            ("local outside a transaction", vec![local.clone()], None),
+            (
+                "local outside a transaction lasts to the end of the file",
+                vec![local.clone()],
+                Some(vec!["app".to_string()]),
+            ),
+            (
+                "local outside a transaction ends with a commit",
+                vec![local.clone(), SearchPathEvent::End { commit: true }],
+                None,
+            ),
+            (
+                "local outside a transaction ends with a rollback",
+                vec![local.clone(), SearchPathEvent::End { commit: false }],
+                None,
+            ),
+            (
+                "local outside a transaction survives a later begin and ends with its commit",
+                vec![
+                    local.clone(),
+                    SearchPathEvent::Begin,
+                    SearchPathEvent::End { commit: true },
+                ],
+                None,
+            ),
+            (
+                "local outside a transaction is replaced by a session change",
+                vec![local.clone(), persistent.clone()],
+                Some(vec!["tenant".to_string()]),
+            ),
             (
                 "local inside a transaction, before commit",
                 vec![SearchPathEvent::Begin, local.clone()],
@@ -405,24 +415,6 @@ mod tests {
         ];
         for statement in cases {
             assert_eq!(parse_search_path_event(statement), None, "{statement}");
-        }
-    }
-
-    #[test]
-    fn should_name_the_schema_a_create_schema_statement_creates() {
-        let cases = [
-            ("CREATE SCHEMA app;", Some("app")),
-            ("create schema if not exists App;", Some("app")),
-            ("CREATE SCHEMA \"Tenant\" AUTHORIZATION owner;", Some("tenant")),
-            ("CREATE SCHEMA AUTHORIZATION owner;", Some("owner")),
-            ("CREATE SCHEMA IF NOT EXISTS AUTHORIZATION owner;", Some("owner")),
-            ("CREATE SCHEMA;", None),
-            ("CREATE SCHEMA IF NOT EXISTS;", None),
-            ("CREATE TABLE app.t (id int);", None),
-            ("DROP SCHEMA app;", None),
-        ];
-        for (statement, expected) in cases {
-            assert_eq!(parse_create_schema(statement).as_deref(), expected, "{statement}");
         }
     }
 }

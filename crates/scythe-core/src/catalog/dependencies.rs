@@ -23,9 +23,11 @@ pub(super) enum Dependency {
     Type(String),
     /// Every overload of a function: the view calls the name, and which
     /// overload it resolves to is not recorded, as built-in functions and
-    /// overloads make resolving a bare name unreliable. It never refuses a
-    /// drop; `CASCADE` removes the view when the last overload of the name is
-    /// dropped.
+    /// overloads make resolving a bare name unreliable. A call counts only when
+    /// its name is qualified or the replay `search_path` holds the function: a
+    /// bare name never matches a function of some other schema, which may well
+    /// be a built-in of that name. It never refuses a drop; `CASCADE` removes
+    /// the view when the last overload of the name is dropped.
     Function(String),
 }
 
@@ -181,7 +183,8 @@ impl Visitor for References {
 impl Catalog {
     /// The tables, views, types and functions of the catalog that `query`
     /// reads. Names that resolve to nothing (built-in functions and types,
-    /// `WITH` aliases) are not dependencies.
+    /// `WITH` aliases, a bare function name that only another schema holds) are
+    /// not dependencies.
     pub(super) fn query_dependencies(&self, query: &Query) -> Vec<Dependency> {
         let mut references = References::default();
         // The visitor never breaks, so the traversal always completes.
@@ -195,7 +198,7 @@ impl Catalog {
         let functions = references
             .functions
             .iter()
-            .filter_map(|name| resolve_key(&self.functions, &object_name_to_key(name), scope))
+            .filter_map(|name| resolve_key(&self.functions, &object_name_to_key(name), scope.without_any_schema()))
             .map(Dependency::Function);
         let types = references
             .types

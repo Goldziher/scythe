@@ -1,0 +1,529 @@
+//! The schemas of a replayed catalog: where an unqualified `CREATE` puts an
+//! object (including a temporary one), what `CREATE SCHEMA` brings with it and
+//! what `DROP SCHEMA` takes away.
+
+use ahash::AHashMap;
+use sqlparser::ast::ObjectName;
+
+use crate::dialect::SqlDialect;
+use crate::errors::ScytheError;
+use crate::sql_scan::{LexOptions, Token, TokenKind, code_tokens};
+
+use super::dependencies::Dependency;
+use super::search_path::schema_name;
+use super::type_normalizer::object_name_to_key;
+use super::{Catalog, DEFAULT_SCHEMA, ViewKind};
+
+/// The schema PostgreSQL keeps a session's temporary tables and views in.
+pub(super) const TEMP_SCHEMA: &str = "pg_temp";
+
+/// A `CREATE SCHEMA` statement.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CreateSchema {
+    /// The schema it creates: the name given, or for `AUTHORIZATION role`
+    /// alone, the role's.
+    pub(super) name: String,
+    /// The `CREATE` and `GRANT` statements written inside it, each as a
+    /// statement of its own. PostgreSQL creates them in the new schema.
+    pub(super) elements: Vec<String>,
+}
+
+/// The `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role] [element ...]`
+/// statement `statement` is, or `None` for any other statement and for one that
+/// names no schema.
+pub(super) fn parse_create_schema(statement: &str) -> Option<CreateSchema> {
+    let tokens = code_tokens(statement, LexOptions::POSTGRESQL);
+    let keyword = |index: usize, word: &str| tokens.get(index).is_some_and(|token| token.is_keyword(statement, word));
+    if !(keyword(0, "CREATE") && keyword(1, "SCHEMA")) {
+        return None;
+    }
+    let after_if_not_exists = if keyword(2, "IF") && keyword(3, "NOT") && keyword(4, "EXISTS") {
+        5
+    } else {
+        2
+    };
+    let authorization_first = keyword(after_if_not_exists, "AUTHORIZATION");
+    let name_index = after_if_not_exists + usize::from(authorization_first);
+    let name = schema_name(statement, tokens.get(name_index)?)?;
+    let mut elements_from = name_index + 1;
+    if !authorization_first && keyword(elements_from, "AUTHORIZATION") {
+        elements_from += 2;
+    }
+    let elements = schema_elements(statement, tokens.get(elements_from..).unwrap_or_default());
+    Some(CreateSchema { name, elements })
+}
+
+/// The statements of the schema elements `tokens` hold: each starts at a
+/// `CREATE` or `GRANT` outside parentheses.
+fn schema_elements(statement: &str, tokens: &[Token]) -> Vec<String> {
+    let mut depth = 0usize;
+    let mut starts = Vec::new();
+    for token in tokens {
+        match (token.kind, &statement[token.span.clone()]) {
+            (TokenKind::Symbol, "(") => depth += 1,
+            (TokenKind::Symbol, ")") => depth = depth.saturating_sub(1),
+            _ if depth == 0 && (token.is_keyword(statement, "CREATE") || token.is_keyword(statement, "GRANT")) => {
+                starts.push(token.span.start);
+            }
+            _ => {}
+        }
+    }
+    let ends = starts.iter().skip(1).copied().chain(std::iter::once(statement.len()));
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(start, end)| format!("{};", statement[*start..end].trim().trim_end_matches(';').trim_end()))
+        .collect()
+}
+
+/// What dropping a schema removes: the objects in it, and the views outside it
+/// that read them.
+struct SchemaRemoval {
+    relations: Vec<String>,
+    types: Vec<String>,
+    functions: Vec<String>,
+    views: Vec<String>,
+}
+
+impl Catalog {
+    /// The key a statement that creates `name` registers it under; see
+    /// [`Self::qualify_created`].
+    pub(super) fn creation_key(&self, name: &ObjectName) -> Result<String, ScytheError> {
+        self.qualify_created(object_name_to_key(name), name.0.len() == 1)
+    }
+
+    /// The key a statement that creates the table or view `name` registers it
+    /// under. A `TEMPORARY` one with no schema lives in `pg_temp` on PostgreSQL,
+    /// whatever the `search_path` is, even an empty one.
+    pub(super) fn relation_key(&self, name: &ObjectName, temporary: bool) -> Result<String, ScytheError> {
+        if temporary && self.dialect == SqlDialect::PostgreSQL && name.0.len() == 1 {
+            return Ok(format!("{TEMP_SCHEMA}.{}", object_name_to_key(name)));
+        }
+        self.creation_key(name)
+    }
+
+    /// The key an object created under `key` is registered under. On
+    /// PostgreSQL an unqualified name belongs to the schema
+    /// [`Self::creation_schema`] names; without a `search_path` it is
+    /// registered as written. An empty path (`pg_dump` sets one) has no schema
+    /// to create in, so an unqualified name is an error, as in PostgreSQL.
+    /// Other dialects register names as written.
+    pub(super) fn qualify_created(&self, key: String, unqualified: bool) -> Result<String, ScytheError> {
+        if self.dialect != SqlDialect::PostgreSQL || !unqualified {
+            return Ok(key);
+        }
+        match self.search_path.as_deref() {
+            None => Ok(key),
+            Some([]) => Err(ScytheError::syntax(format!(
+                "no schema has been selected to create \"{key}\" in"
+            ))),
+            Some(_) => Ok(format!("{}.{key}", self.creation_schema())),
+        }
+    }
+
+    /// The schema an unqualified `CREATE` goes to: the first one the
+    /// `search_path` names, unless a `DROP SCHEMA` of a replayed file removed
+    /// it. Schemas are commonly created outside the replayed files, so a named
+    /// one is taken to exist. `"$user"`, `pg_catalog` and `pg_temp` are not on
+    /// the path (see [`super::search_path::ReplaySearchPath`]). With no schema
+    /// left it is `public`.
+    pub(super) fn creation_schema(&self) -> &str {
+        self.search_path
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|schema| !self.dropped_schemas.contains(*schema))
+            .map_or(DEFAULT_SCHEMA, String::as_str)
+    }
+
+    /// Apply `DROP SCHEMA` (PostgreSQL). With `CASCADE` every table, view, type
+    /// and function of the schema goes, and the views elsewhere that read them;
+    /// without it a schema that holds any is an error. A schema the replayed
+    /// files never created is dropped without complaint, as schemas can come
+    /// from outside them. Every name of the statement is checked before any is
+    /// dropped.
+    pub(super) fn drop_schemas(&mut self, names: &[ObjectName], cascade: bool) -> Result<(), ScytheError> {
+        if self.dialect != SqlDialect::PostgreSQL {
+            return Ok(());
+        }
+        let schemas: Vec<String> = names.iter().map(object_name_to_key).collect();
+        let removals = schemas
+            .iter()
+            .map(|schema| self.plan_schema_drop(schema, cascade))
+            .collect::<Result<Vec<_>, _>>()?;
+        for removal in removals {
+            self.remove_views(&removal.views);
+            removal.relations.iter().for_each(|key| self.remove_relation(key));
+            removal.types.iter().for_each(|key| self.remove_type(key));
+            removal.functions.iter().for_each(|key| {
+                self.functions.remove(key);
+            });
+        }
+        self.dropped_schemas.extend(schemas);
+        Ok(())
+    }
+
+    /// What dropping `schema` removes, or the error that refuses it.
+    fn plan_schema_drop(&self, schema: &str, cascade: bool) -> Result<SchemaRemoval, ScytheError> {
+        let relations = keys_in_schema(&self.tables, schema);
+        let types: Vec<String> = [
+            keys_in_schema(&self.enums, schema),
+            keys_in_schema(&self.composites, schema),
+            keys_in_schema(&self.domains, schema),
+        ]
+        .concat();
+        let functions = keys_in_schema(&self.functions, schema);
+        if !cascade {
+            let held = self.schema_contents(&relations, &types, &functions);
+            if !held.is_empty() {
+                return Err(ScytheError::syntax(format!(
+                    "cannot drop schema {schema} because other objects depend on it: {}",
+                    held.join(", ")
+                )));
+            }
+        }
+        let description = format!("schema {schema}");
+        let mut views = Vec::new();
+        for relation in &relations {
+            let dependency = Dependency::Relation(relation.clone());
+            views.extend(self.views_to_drop(&dependency, &description, true, &relations)?);
+        }
+        for type_key in &types {
+            let dependency = Dependency::Type(type_key.clone());
+            views.extend(self.views_to_drop(&dependency, &description, true, &relations)?);
+        }
+        for function in &functions {
+            views.extend(self.views_calling(function, true));
+        }
+        views.sort();
+        views.dedup();
+        Ok(SchemaRemoval {
+            relations,
+            types,
+            functions,
+            views,
+        })
+    }
+
+    /// The objects of a schema as an error names them: `table app.t`.
+    fn schema_contents(&self, relations: &[String], types: &[String], functions: &[String]) -> Vec<String> {
+        let relation = |key: &String| match self.views.get(key) {
+            None => format!("table {key}"),
+            Some(ViewKind::Plain) => format!("view {key}"),
+            Some(ViewKind::Materialized) => format!("materialized view {key}"),
+        };
+        relations
+            .iter()
+            .map(relation)
+            .chain(types.iter().map(|key| format!("type {key}")))
+            .chain(functions.iter().map(|key| format!("function {key}")))
+            .collect()
+    }
+}
+
+/// The keys of `map`, in order, of the objects in `schema`. A key without a
+/// schema was registered as written, which PostgreSQL files under `public`.
+fn keys_in_schema<T>(map: &AHashMap<String, T>, schema: &str) -> Vec<String> {
+    let mut keys: Vec<String> = map
+        .keys()
+        .filter(|key| match key.split_once('.') {
+            Some((owner, _)) => owner == schema,
+            None => schema == DEFAULT_SCHEMA,
+        })
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlparser::parser::Parser;
+
+    use super::*;
+    use crate::errors::ErrorCode;
+
+    fn table_names(catalog: &Catalog) -> Vec<String> {
+        let mut names: Vec<String> = catalog.tables().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Run `sql` against `catalog` the way a replayed file would, so a test can
+    /// inspect the catalog after a refused statement.
+    fn replay(catalog: &mut Catalog, sql: &str) -> Result<(), ScytheError> {
+        Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
+            .unwrap()
+            .into_iter()
+            .try_for_each(|statement| catalog.process_statement(statement, &SqlDialect::PostgreSQL))
+    }
+
+    fn created(name: &str, elements: &[&str]) -> Option<CreateSchema> {
+        Some(CreateSchema {
+            name: name.to_string(),
+            elements: elements.iter().map(|element| (*element).to_string()).collect(),
+        })
+    }
+
+    #[test]
+    fn should_name_the_schema_and_split_the_elements_of_a_create_schema_statement() {
+        let cases = [
+            ("CREATE SCHEMA app;", created("app", &[])),
+            ("create schema if not exists App;", created("app", &[])),
+            ("CREATE SCHEMA \"Tenant\" AUTHORIZATION owner;", created("tenant", &[])),
+            ("CREATE SCHEMA AUTHORIZATION owner;", created("owner", &[])),
+            (
+                "CREATE SCHEMA IF NOT EXISTS AUTHORIZATION owner;",
+                created("owner", &[]),
+            ),
+            (
+                "CREATE SCHEMA app CREATE TABLE t (id int, note text DEFAULT 'create') \
+                 CREATE VIEW v AS SELECT id FROM t GRANT SELECT ON t TO reader;",
+                created(
+                    "app",
+                    &[
+                        "CREATE TABLE t (id int, note text DEFAULT 'create');",
+                        "CREATE VIEW v AS SELECT id FROM t;",
+                        "GRANT SELECT ON t TO reader;",
+                    ],
+                ),
+            ),
+            (
+                "CREATE SCHEMA app AUTHORIZATION owner CREATE TABLE t (id int)",
+                created("app", &["CREATE TABLE t (id int);"]),
+            ),
+            (
+                "CREATE SCHEMA AUTHORIZATION owner CREATE TABLE t (id int);",
+                created("owner", &["CREATE TABLE t (id int);"]),
+            ),
+            ("CREATE SCHEMA;", None),
+            ("CREATE SCHEMA IF NOT EXISTS;", None),
+            ("CREATE TABLE app.t (id int);", None),
+            ("DROP SCHEMA app;", None),
+        ];
+        for (statement, expected) in cases {
+            assert_eq!(parse_create_schema(statement), expected, "{statement}");
+        }
+    }
+
+    #[test]
+    fn should_key_the_objects_of_a_schema_in_order() {
+        let map: AHashMap<String, ()> = ["b.x", "a.z", "a.y", "plain", "ab.q"]
+            .into_iter()
+            .map(|key| (key.to_string(), ()))
+            .collect();
+        let cases = [
+            ("a", vec!["a.y", "a.z"]),
+            ("b", vec!["b.x"]),
+            ("public", vec!["plain"]),
+            ("missing", vec![]),
+        ];
+        for (schema, expected) in cases {
+            assert_eq!(keys_in_schema(&map, schema), expected, "{schema}");
+        }
+    }
+
+    #[test]
+    fn should_register_temporary_relations_in_pg_temp() {
+        let cases: [(&str, &[&str]); 8] = [
+            ("CREATE TEMP TABLE staging (id int);", &["pg_temp.staging"]),
+            (
+                "SET search_path = ''; CREATE TEMP TABLE staging (id int);",
+                &["pg_temp.staging"],
+            ),
+            (
+                "SET search_path = app, public; CREATE TEMPORARY TABLE staging (id int);",
+                &["pg_temp.staging"],
+            ),
+            (
+                "CREATE TABLE src (id int); CREATE TEMP TABLE staging AS SELECT id FROM src;",
+                &["pg_temp.staging", "src"],
+            ),
+            (
+                "CREATE TABLE src (id int); SELECT id INTO TEMP staging FROM src;",
+                &["pg_temp.staging", "src"],
+            ),
+            (
+                "CREATE TABLE src (id int); CREATE TEMP VIEW staging AS SELECT id FROM src;",
+                &["pg_temp.staging", "src"],
+            ),
+            (
+                "SET search_path = app; CREATE TEMP TABLE a (id int); CREATE TABLE b (id int);",
+                &["app.b", "pg_temp.a"],
+            ),
+            (
+                "CREATE TEMP TABLE staging (id int); CREATE TEMP TABLE IF NOT EXISTS staging (id int, extra int);",
+                &["pg_temp.staging"],
+            ),
+        ];
+        for (ddl, expected) in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert_eq!(table_names(&catalog), expected, "{ddl}");
+        }
+    }
+
+    #[test]
+    fn should_resolve_an_unqualified_name_to_the_temporary_relation_first() {
+        let catalog = Catalog::from_ddl(&["SET search_path = ''; CREATE TEMP TABLE staging (id int);"]).unwrap();
+        assert_eq!(catalog.get_table("staging").unwrap().columns[0].name, "id");
+
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE staging (kept int); CREATE TEMP TABLE staging (shadowing int);"])
+                .unwrap();
+        assert_eq!(catalog.get_table("staging").unwrap().columns[0].name, "shadowing");
+        assert_eq!(
+            catalog.get_table("pg_temp.staging").unwrap().columns[0].name,
+            "shadowing"
+        );
+        assert_eq!(catalog.get_table("public.staging").unwrap().columns[0].name, "kept");
+
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE staging (kept int); CREATE TEMP TABLE staging (shadowing int); DROP TABLE staging;",
+        ])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["staging"]);
+        assert_eq!(catalog.get_table("staging").unwrap().columns[0].name, "kept");
+    }
+
+    #[test]
+    fn should_drop_every_object_of_a_schema_with_cascade() {
+        let catalog = Catalog::from_ddl(&["CREATE SCHEMA app;
+             CREATE TABLE app.t (id int);
+             CREATE VIEW app.v AS SELECT id FROM app.t;
+             CREATE TYPE app.mood AS ENUM ('ok');
+             CREATE TYPE app.pair AS (a int, b int);
+             CREATE DOMAIN app.d AS text;
+             CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE TABLE keep (id int);
+             CREATE VIEW over_table AS SELECT id FROM app.t;
+             CREATE VIEW over_function AS SELECT app.f() AS one FROM keep;
+             DROP SCHEMA app CASCADE;"])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["keep"]);
+        assert!(catalog.enums.is_empty());
+        assert!(catalog.composites.is_empty());
+        assert!(catalog.domains.is_empty());
+        assert!(catalog.functions.is_empty());
+    }
+
+    #[test]
+    fn should_refuse_dropping_a_schema_that_holds_objects_without_cascade() {
+        let setup = "CREATE TABLE app.a (id int); CREATE VIEW app.v AS SELECT id FROM app.a;
+             CREATE TYPE app.mood AS ENUM ('ok'); CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1';";
+        let expected = "cannot drop schema app because other objects depend on it: \
+                        table app.a, view app.v, type app.mood, function app.f";
+        for statement in [
+            "DROP SCHEMA app;",
+            "DROP SCHEMA IF EXISTS app RESTRICT;",
+            "DROP SCHEMA other, app;",
+        ] {
+            let mut catalog = Catalog::from_ddl(&[setup]).unwrap();
+            let error = replay(&mut catalog, statement).unwrap_err();
+            assert_eq!(error.code, ErrorCode::SyntaxError, "{statement}");
+            assert_eq!(error.message, expected, "{statement}");
+            assert_eq!(table_names(&catalog), ["app.a", "app.v"], "{statement}");
+            assert!(catalog.dropped_schemas.is_empty(), "{statement}");
+        }
+    }
+
+    #[test]
+    fn should_drop_schemas_that_hold_nothing_the_catalog_knows() {
+        let cases = [
+            "DROP SCHEMA app;",
+            "DROP SCHEMA IF EXISTS app;",
+            "CREATE SCHEMA app; DROP SCHEMA app RESTRICT;",
+            "CREATE TABLE other.t (id int); DROP SCHEMA app CASCADE;",
+        ];
+        for ddl in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert!(catalog.dropped_schemas.contains("app"), "{ddl}");
+        }
+    }
+
+    #[test]
+    fn should_drop_every_schema_of_a_statement_together() {
+        let mut catalog = Catalog::from_ddl(&["CREATE TABLE a.t (id int); CREATE TABLE b.u (id int);"]).unwrap();
+        assert!(replay(&mut catalog, "DROP SCHEMA missing, a;").is_err());
+        assert_eq!(table_names(&catalog), ["a.t", "b.u"]);
+        assert!(catalog.dropped_schemas.is_empty());
+
+        replay(&mut catalog, "DROP SCHEMA b, a CASCADE;").unwrap();
+        assert!(table_names(&catalog).is_empty());
+        assert_eq!(catalog.dropped_schemas.len(), 2);
+    }
+
+    #[test]
+    fn should_empty_and_recreate_the_public_schema() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE users (id int); CREATE TABLE public.orders (id int);
+             CREATE TABLE app.t (id int); DROP SCHEMA public CASCADE; CREATE SCHEMA public;
+             CREATE TABLE after (id int);"])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["after", "app.t"]);
+        assert!(catalog.dropped_schemas.is_empty());
+    }
+
+    #[test]
+    fn should_remove_the_views_of_other_schemas_that_read_a_dropped_schema() {
+        let setup = "CREATE TABLE app.t (id int); CREATE TABLE other.t (id int);
+             CREATE VIEW other.over_app AS SELECT id FROM app.t;
+             CREATE VIEW other.over_other AS SELECT id FROM other.t;";
+        let catalog = Catalog::from_ddl(&[&format!("{setup} DROP SCHEMA app CASCADE;")]).unwrap();
+        assert_eq!(table_names(&catalog), ["other.over_other", "other.t"]);
+    }
+
+    #[test]
+    fn should_create_the_elements_of_a_create_schema_statement_in_that_schema() {
+        let cases: [(&str, &[&str]); 5] = [
+            (
+                "CREATE SCHEMA app CREATE TABLE t (id int) CREATE VIEW v AS SELECT id FROM t;",
+                &["app.t", "app.v"],
+            ),
+            (
+                "SET search_path = ''; CREATE SCHEMA app CREATE TABLE t (id int);",
+                &["app.t"],
+            ),
+            (
+                "SET search_path = other; CREATE SCHEMA app CREATE TABLE t (id int); CREATE TABLE u (id int);",
+                &["app.t", "other.u"],
+            ),
+            (
+                "CREATE SCHEMA app AUTHORIZATION owner CREATE TABLE t (id int) GRANT SELECT ON t TO reader;",
+                &["app.t"],
+            ),
+            ("CREATE SCHEMA AUTHORIZATION app CREATE TABLE t (id int);", &["app.t"]),
+        ];
+        for (ddl, expected) in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert_eq!(table_names(&catalog), expected, "{ddl}");
+        }
+    }
+
+    #[test]
+    fn should_alter_a_table_created_by_a_schema_element() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE SCHEMA app CREATE TABLE t (id int) CREATE VIEW v AS SELECT id FROM t;
+             ALTER TABLE app.t ADD COLUMN extra text;",
+        ])
+        .unwrap();
+        let columns: Vec<&str> = catalog
+            .get_table("app.t")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(columns, ["id", "extra"]);
+        assert_eq!(
+            catalog.view_dependencies["app.v"],
+            [Dependency::Relation("app.t".to_string())]
+        );
+    }
+
+    #[test]
+    fn should_restore_the_search_path_after_the_elements_of_a_create_schema_statement() {
+        let error = Catalog::from_ddl(&["SET search_path = ''; CREATE SCHEMA app CREATE TABLE t (id int);
+             CREATE TABLE u (id int);"])
+        .unwrap_err();
+        assert!(error.message.starts_with("no schema has been selected to create"));
+    }
+}

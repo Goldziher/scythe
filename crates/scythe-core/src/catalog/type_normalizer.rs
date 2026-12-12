@@ -5,6 +5,20 @@ use crate::dialect::SqlDialect;
 
 use super::DomainDef;
 
+/// The largest `float(p)` precision, in bits, that is `real`; a larger one is
+/// `double precision`.
+const REAL_MAX_FLOAT_PRECISION: u64 = 24;
+
+/// The type `float(precision)` is: `real` up to [`REAL_MAX_FLOAT_PRECISION`]
+/// bits, `double precision` above it.
+pub(crate) fn float_precision_type(precision: u64) -> &'static str {
+    if precision <= REAL_MAX_FLOAT_PRECISION {
+        "real"
+    } else {
+        "double precision"
+    }
+}
+
 /// Normalize a sqlparser DataType into a lowercase PostgreSQL type string.
 /// Returns (type_string, is_serial).
 pub(crate) fn normalize_data_type(
@@ -54,30 +68,17 @@ pub(crate) fn normalize_data_type(
 
         DataType::Real | DataType::Float4 => ("real".to_string(), false),
         DataType::DoublePrecision | DataType::Float8 => ("double precision".to_string(), false),
-        DataType::Float(info) => {
+        // MySQL's UNSIGNED numeric qualifier does not change the neutral width, so
+        // `FLOAT UNSIGNED` canonicalizes to the same string as `FLOAT`.
+        DataType::Float(info) | DataType::FloatUnsigned(info) => {
             use sqlparser::ast::ExactNumberInfo;
             match info {
-                ExactNumberInfo::Precision(p) if *p <= 24 => ("real".to_string(), false),
-                ExactNumberInfo::Precision(_) | ExactNumberInfo::PrecisionAndScale(_, _) => {
-                    ("double precision".to_string(), false)
-                }
+                ExactNumberInfo::Precision(p) => (float_precision_type(*p).to_string(), false),
+                ExactNumberInfo::PrecisionAndScale(_, _) => ("double precision".to_string(), false),
                 // ~keep Bare `FLOAT` with no precision: MySQL's bare `FLOAT` is a genuine
                 // 4-byte single-precision type. Every other engine here (PostgreSQL,
                 // MSSQL, Oracle, SQLite, Snowflake) defaults bare `FLOAT` to 8-byte
                 // double precision (equivalent to `FLOAT(53)`).
-                ExactNumberInfo::None if dialect == SqlDialect::MySQL => ("real".to_string(), false),
-                ExactNumberInfo::None => ("double precision".to_string(), false),
-            }
-        }
-        // MySQL's UNSIGNED numeric qualifier does not change the neutral width, so
-        // these canonicalize to the same string as their signed counterparts.
-        DataType::FloatUnsigned(info) => {
-            use sqlparser::ast::ExactNumberInfo;
-            match info {
-                ExactNumberInfo::Precision(p) if *p <= 24 => ("real".to_string(), false),
-                ExactNumberInfo::Precision(_) | ExactNumberInfo::PrecisionAndScale(_, _) => {
-                    ("double precision".to_string(), false)
-                }
                 ExactNumberInfo::None if dialect == SqlDialect::MySQL => ("real".to_string(), false),
                 ExactNumberInfo::None => ("double precision".to_string(), false),
             }

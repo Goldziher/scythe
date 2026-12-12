@@ -16,14 +16,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself or to the aliases declared after it. `DROP ... CASCADE` of a type or domain removes the dependent
   views but leaves table columns of that type in the catalog. A function never refuses a drop (built-in
   functions and overloads make resolving a bare name unreliable), but `DROP FUNCTION ... CASCADE` removes the
-  views that call it once its last overload is gone (issue #365).
+  views that call it once its last overload is gone. A call counts only through a qualified name or the
+  replay `search_path`, so a view calling the built-in `lower(...)` survives `DROP FUNCTION app.lower(...)
+  CASCADE` (issue #365).
 - `SET search_path`, `SET LOCAL`, `RESET` and `set_config('search_path', ...)` are applied while schema files
   are replayed (PostgreSQL), so unqualified names created after them land in the right schema and resolve
   through it. Each file starts with no path, and `DEFAULT` or `RESET` return to no path;
-  `CatalogBuilder::search_path` does not affect replay. An unqualified `CREATE` goes to the first schema of
-  the path that exists (`public`, or one a replayed file created with `CREATE SCHEMA`), and to the first one
-  named when none is known to exist, as schemas may come from outside the files. `"$user"` is skipped. An
-  unqualified `CREATE` under an empty path (as set by `pg_dump`) is an error (issue #366).
+  `CatalogBuilder::search_path` does not affect replay. An unqualified `CREATE` goes to the first schema the
+  path names, as schemas are commonly created outside the replayed files, unless a replayed `DROP SCHEMA`
+  removed it (`public` is the fallback). `"$user"` is skipped. An unqualified `CREATE` under an empty path (as
+  set by `pg_dump`) is an error. `SET LOCAL` outside an explicit `BEGIN` lasts to the end of the file, as
+  migration runners wrap each file in a transaction (issue #366).
+- `DROP SCHEMA [IF EXISTS] ... [CASCADE | RESTRICT]` is applied (PostgreSQL): `CASCADE` removes the tables,
+  views, types, domains and functions of the schema and the views elsewhere that read them, and without it a
+  schema that holds any is an error (`cannot drop schema app because other objects depend on it`) that
+  changes nothing. `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` empties `public`. The schema elements
+  of `CREATE SCHEMA app CREATE TABLE ... CREATE VIEW ...` are created in `app` (issue #366).
+- Temporary tables and views are registered under `pg_temp` whatever the `search_path`, even an empty one, and
+  an unqualified name resolves to the `pg_temp` relation first (issue #366).
 - `Function::new` builds a `Function` from its arguments and return type.
 
 ### Changed
@@ -38,8 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `DROP` of several names (`DROP TABLE a, b`, `DROP FUNCTION f(int), g(text)`) checks every name before
   removing any, so a refused or failing one changes nothing. `DROP FUNCTION f` of a name with several
   overloads is an error (`function name "f" is not unique`) instead of removing all of them (issue #365).
-- `CREATE OR REPLACE FUNCTION` that changes the return type of the overload it replaces is an error
-  (`cannot change return type of existing function`), as in PostgreSQL (issue #373).
+- `CREATE OR REPLACE FUNCTION` that changes the return type of the overload it replaces is an error on
+  PostgreSQL (`cannot change return type of existing function`), as in PostgreSQL; return types are compared
+  by the same type identity as arguments, so `varchar(10)`, `varchar` and `character varying` are one return
+  type. Other dialects (`CREATE OR ALTER`, `OR REPLACE`) replace the function whatever it now returns
+  (issue #373).
 - `Function` is `#[non_exhaustive]`: build one with `Function::new` instead of a struct literal (issue #373).
 
 ### Fixed
@@ -50,7 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   separate overloads (issue #373). An argument that is an enum, composite type or domain is identified by the
   key the `search_path` resolves its name to, so `f(mood)` and `f(app.mood)` are one overload; output
   arguments are not part of the identity, `INOUT` and `VARIADIC` ones are, `float` is `double precision`,
-  `float(p)` is `real` up to 24 bits and `double precision` above, and `"char"` stays apart from `char`.
+  `float(p)` is `real` up to 24 bits and `double precision` above, and `"char"` stays apart from `char`. A type
+  the catalog does not define is identified by its last name part (`citext` is `public.citext`), a table row
+  type by the key it resolves to, and `ALTER TYPE ... RENAME TO` renames the type in the functions declared
+  over it.
 - A `BEGIN ATOMIC ... END` function body stays in its statement while a schema file is replayed, so its `END`
   is never read as a `COMMIT` (issue #366).
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
@@ -90,8 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `app.users` there (queries still resolve an unqualified name to it). Renaming a relation onto another
   existing relation of its schema, in either spelling, is an error (a table of another schema with that
   name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
-  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name. A
-  `SET search_path` statement in a schema file is not applied.
+  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name.
 - `CREATE TABLE ... AS` on PostgreSQL and SQLite registers nullable columns, as `SELECT ... INTO` does,
   instead of keeping the source's `NOT NULL` (issue #367). MySQL keeps `NOT NULL`.
 - `CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged whether it names it with or without the

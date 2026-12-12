@@ -44,9 +44,10 @@ impl Catalog {
         view_columns: Vec<sqlparser::ast::ViewColumnDef>,
         query: sqlparser::ast::Query,
         materialized: bool,
+        temporary: bool,
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
-        let view_key = self.creation_key(&name)?;
+        let view_key = self.relation_key(&name, temporary)?;
         let raw_name = object_name_to_raw_name(&name);
         let dependencies = self.query_dependencies(&query);
 
