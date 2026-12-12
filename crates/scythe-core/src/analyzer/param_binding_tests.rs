@@ -75,6 +75,18 @@ fn expected(params: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
         .collect()
 }
 
+/// The subquery of a quantified comparison binds its own placeholders, as under `IN (SELECT ...)`.
+#[test]
+fn a_placeholder_in_a_quantified_subquery_is_bound() {
+    for sql in [
+        "SELECT id FROM users WHERE id = ANY (SELECT u.id FROM users u WHERE u.email = $1);",
+        "SELECT id FROM users WHERE id <> ALL (SELECT u.id FROM users u WHERE u.email = $1);",
+        "SELECT id FROM users WHERE id = SOME (SELECT u.id FROM users u WHERE u.email = $1);",
+    ] {
+        assert_eq!(bound_params(sql), expected(&[("email", "string", false)]), "{sql}");
+    }
+}
+
 #[test]
 fn placeholders_in_previously_dropped_positions_are_bound() {
     let cases: &[ParamCase] = &[
@@ -1094,6 +1106,87 @@ fn type_annotation_matching_the_explicit_cast_is_accepted() {
         .unwrap(),
         vec![("key".to_string(), "int32".to_string())]
     );
+}
+
+/// MySQL and MariaDB lex `$1` as an identifier, so it must fail loudly instead of
+/// analyzing as a query with no parameter. Each clause a placeholder can sit in.
+const NUMBERED_PLACEHOLDER_CLAUSES: [&str; 22] = [
+    "SELECT $1 FROM users",
+    "SELECT id FROM users WHERE id = $1",
+    "SELECT id FROM users WHERE name LIKE $1",
+    "SELECT id FROM users WHERE id IN ($1, 2)",
+    "SELECT id FROM users WHERE id BETWEEN $1 AND 9",
+    "SELECT id FROM users WHERE id = (SELECT max(id) FROM users WHERE name = $1)",
+    "SELECT id FROM users WHERE LOWER(name) = LOWER($1)",
+    "SELECT CASE WHEN id = 1 THEN $1 ELSE name END FROM users",
+    "SELECT u.id FROM users u JOIN users v ON v.id = $1",
+    "SELECT name FROM users GROUP BY name HAVING count(*) > $1",
+    "SELECT id FROM users ORDER BY $1",
+    "SELECT id FROM users GROUP BY $1",
+    "SELECT id FROM users LIMIT $1",
+    "SELECT id FROM users LIMIT 10 OFFSET $1",
+    "WITH s AS (SELECT id FROM users WHERE name = $1) SELECT id FROM s",
+    "INSERT INTO users (id, email) VALUES (1, $1)",
+    "INSERT INTO users (id, email) VALUES (1, 'a') ON DUPLICATE KEY UPDATE email = $1",
+    "INSERT INTO users (id, email) SELECT id, email FROM users WHERE id = $1",
+    "UPDATE users SET name = $1 WHERE id = 1",
+    "UPDATE users SET name = 'a' WHERE id = $1",
+    "DELETE FROM users WHERE id = $1",
+    "DELETE FROM users WHERE id IN (SELECT id FROM users WHERE email = $1)",
+];
+
+#[test]
+fn numbered_placeholder_is_rejected_on_mysql_and_mariadb_in_every_clause() {
+    for engine in ["mysql", "mariadb"] {
+        let catalog = mysql_catalog().with_engine(engine);
+        for body in NUMBERED_PLACEHOLDER_CLAUSES {
+            let query = parse_query_with_dialect(&query_source(body), &SqlDialect::MySQL).unwrap();
+            let err = analyze(&catalog, &query).expect_err(body);
+            assert_eq!(err.code, ErrorCode::TypeMismatch, "{engine} {body}: {err}");
+            assert!(
+                err.message
+                    .starts_with("query \"Q\": unsupported placeholder \"$1\" at line 1, column "),
+                "{engine} {body}: {err}"
+            );
+            assert!(
+                err.message
+                    .ends_with("MySQL and MariaDB use `?` placeholders, not numbered `$N` ones")
+            );
+        }
+    }
+}
+
+#[test]
+fn numbered_placeholder_error_names_the_position() {
+    let catalog = mysql_catalog().with_engine("mariadb");
+    let source = "-- @name InsertUser\n-- @returns :one\nINSERT INTO users (id, email) VALUES (1, $1) RETURNING id;";
+    let query = parse_query_with_dialect(source, &SqlDialect::MySQL).unwrap();
+    let err = analyze(&catalog, &query).expect_err("$1 is not a MariaDB placeholder");
+    assert_eq!(
+        err.to_string(),
+        "TYPE_MISMATCH: query \"InsertUser\": unsupported placeholder \"$1\" at line 1, column 42: MySQL and \
+         MariaDB use `?` placeholders, not numbered `$N` ones"
+    );
+}
+
+#[test]
+fn a_quoted_dollar_digits_identifier_and_question_marks_stay_valid_on_mysql() {
+    let catalog = Catalog::from_ddl_with_dialect(
+        &["CREATE TABLE t (id INT NOT NULL PRIMARY KEY, label VARCHAR(20) NOT NULL, `$1` INT NOT NULL);"],
+        &SqlDialect::MySQL,
+    )
+    .unwrap()
+    .with_engine("mariadb");
+    for (body, params) in [
+        ("SELECT `$1` FROM t", 0),
+        ("SELECT id FROM t WHERE `$1` = ?", 1),
+        ("SELECT id FROM t WHERE label = '$1'", 0),
+        ("SELECT id AS `$2` FROM t", 0),
+    ] {
+        let query = parse_query_with_dialect(&query_source(body), &SqlDialect::MySQL).unwrap();
+        let analyzed = analyze(&catalog, &query).unwrap_or_else(|err| panic!("{body}: {err}"));
+        assert_eq!(analyzed.params.len(), params, "{body}");
+    }
 }
 
 #[test]

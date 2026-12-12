@@ -230,13 +230,12 @@ fn optional_on_limit_depends_on_the_engine() {
     );
 }
 
-/// MySQL and MariaDB queries use `?` and their lexer reads `$1` as an
-/// identifier, so the `$N` rewrite cannot apply: `@optional` is rejected up
-/// front, whichever placeholder style the query uses.
+/// MySQL and MariaDB queries use `?`, so the `$N` rewrite cannot apply:
+/// `@optional` is rejected up front.
 #[test]
 fn optional_is_rejected_on_an_engine_without_numbered_placeholders() {
     let schema = ["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, status VARCHAR(20) NOT NULL);"];
-    for (engine, placeholder) in [("mysql", "?"), ("mysql", "$1"), ("mariadb", "?")] {
+    for (engine, placeholder) in [("mysql", "?"), ("mariadb", "?")] {
         let catalog = Catalog::from_ddl_with_dialect(&schema, &SqlDialect::MySQL)
             .unwrap()
             .with_engine(engine);

@@ -1,0 +1,25 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional is rejected inside a NOT IN subquery, where a NULL parameter would exclude every tagged post",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@optional cannot be applied to parameter 'tag'"
+    },
+    "success": false
+  },
+  "name": "optional_under_not_in",
+  "query_sql": "-- @name PostsWithoutTag\n-- @returns :many\n-- @optional tag\nSELECT id FROM posts p WHERE p.id NOT IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1);",
+  "schema_sql": [
+    "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+    "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "optional", "subquery"]
+}

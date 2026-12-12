@@ -41,7 +41,9 @@ use helpers::{
 };
 use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
 use param_annotations::resolve_optional_positions;
-use placeholders::{cast_placeholders, reject_unbound_placeholders, statement_placeholders};
+use placeholders::{
+    cast_placeholders, reject_numbered_placeholders_as_identifiers, reject_unbound_placeholders, statement_placeholders,
+};
 use type_conversion::datatype_to_neutral;
 use types::Analyzer;
 
@@ -142,6 +144,9 @@ fn param_type_overrides(
 /// A column literally named `$1` cannot take a `@type` override, because
 /// `@type $N` always targets the numbered parameter.
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
+    if catalog.dialect() == SqlDialect::MySQL {
+        reject_numbered_placeholders_as_identifiers(&query.name, &query.stmt)?;
+    }
     // `@type` is deliberately not a typed `Annotations` field: it is read
     // from the custom-annotation escape hatch so adding it cannot break every
     // downstream `Annotations { .. }` literal. A missing `=` or a blank side

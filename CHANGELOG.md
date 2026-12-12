@@ -155,6 +155,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `$N` written as a placeholder on MySQL or MariaDB is an error instead of a silent wrong answer
+  (issue #375): their lexer reads `$1` as an identifier, so the query used to analyze with no
+  parameter and generate a function without the argument. The error names the query and the
+  position and says to use `?`. A backtick-quoted `` `$1` `` is still an identifier.
+- `@optional` inside a subquery under `NOT EXISTS`, `NOT IN` (also `NOT x IN (...)`), `NOT x = ANY
+  (...)` or `<op> ALL`, or inside a negated group around such a subquery, is rejected with
+  `INVALID_ANNOTATION` instead of rewritten: a NULL parameter dropped the inner predicate, which
+  enlarged the subquery and inverted the outer filter (issue #369). The same goes for a subquery used
+  as a single value (`x = (SELECT ... WHERE y = $1)`, a select-list item), which could return several
+  rows at runtime. A subquery under `EXISTS`, `IN` or `ANY`, a derived table and a CTE are still
+  rewritten.
+- A placeholder inside the subquery of `x = ANY (SELECT ...)` or `x <> ALL (SELECT ...)` is bound
+  like one under `IN (SELECT ...)`; it used to fail with `UNBOUND_PLACEHOLDER` (issue #369).
 - DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare
   `?` is neither typed nor bound and reaches the generated SQL unchanged. This is now documented on the
   DuckDB page.

@@ -664,6 +664,11 @@ impl<'a> Analyzer<'a> {
                 }
             }
             Expr::Nested(inner) => self.collect_param_from_any(inner, left_ti, left_name),
+            // `x = ANY (SELECT ...)` and `x <> ALL (SELECT ...)`: the subquery binds
+            // its own placeholders, as under `IN (SELECT ...)`.
+            Expr::Subquery(subquery) => {
+                let _ = self.analyze_query(subquery);
+            }
             Expr::Array(arr) => {
                 for (i, elem) in arr.elem.iter().enumerate() {
                     if let Expr::Value(vws) = elem

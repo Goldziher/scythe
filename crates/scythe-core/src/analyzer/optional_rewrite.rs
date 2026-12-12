@@ -21,8 +21,10 @@
 //!   a quantified comparison `operand <op> ANY|ALL|SOME ($N)`; or a row-value
 //!   comparison `(a, b) <op> ($N, $M)`; the predicate must sit in a filter clause
 //!   (`WHERE`, `ON`, `HAVING`, or a `WHEN` condition inside one) and not under a
-//!   `NOT` or an `IS [NOT] TRUE`-style test, where the rewrite would change a
-//!   value or invert the filter for NULL;
+//!   `NOT`, an `IS [NOT] TRUE`-style test, a subquery under `NOT EXISTS`,
+//!   `NOT IN` or `<op> ALL`, or a subquery used as a single value (`x = (SELECT
+//!   ...)`, a select-list item), where the rewrite would change a value, invert
+//!   the filter for NULL or let the subquery return several rows;
 //! - itself a `$N IS [NOT] NULL` test;
 //! - inside the arm of a hand-written guard, `$N IS NULL OR <arm>`, up to the
 //!   end of its parenthesised group or the next set operator or clause keyword
@@ -124,6 +126,11 @@ const VALUE_CLAUSE_WORDS: [&str; 12] = [
     "then",
     "else",
 ];
+/// Words that end the reach of a `NOT`, besides the clause keywords: it governs
+/// the predicate after it only up to one of these.
+const EXPRESSION_BOUNDARY_WORDS: [&str; 4] = ["and", "or", "when", "case"];
+/// Words after which a parenthesised subquery is a single value.
+const VALUE_INTRODUCING_WORDS: [&str; 6] = ["select", "distinct", "then", "else", "when", "by"];
 /// Keywords that end a guard's arm at its own nesting level: a set operator
 /// starts another query, a clause keyword starts another clause.
 const ARM_TERMINATORS: [&str; 10] = [
@@ -520,15 +527,22 @@ fn match_predicate(scan: &Scan, i: usize, position: i64) -> Option<Match> {
 
 /// Whether the text at `i` is a row filter: the nearest clause keyword before
 /// it is `WHERE`, `ON` or `HAVING` (the condition of a `WHEN` belongs to the
-/// clause its `CASE` sits in), and no group between them is negated.
+/// clause its `CASE` sits in), and no group around it is negated.
 ///
 /// A select list, `ORDER BY`, `GROUP BY` and the like hold values, and wrapping
 /// a comparison in `$N IS NULL OR ...` there changes the value; under a `NOT`
 /// it inverts the filter for NULL. A `CASE ... END` that closes before `i` is
 /// skipped whole, so its `THEN`/`ELSE` do not count as the clause of `i`.
+///
+/// The walk continues outward past the nearest filter clause, so a predicate
+/// inside a subquery is judged by the groups the subquery sits in too: under
+/// `NOT EXISTS (...)`, `NOT IN (...)` or `<op> ALL (...)` a NULL parameter
+/// enlarges the subquery's rows and inverts the outer filter, and a subquery
+/// used as one value may then return several rows.
 fn in_filter_clause(scan: &Scan, i: usize) -> bool {
     let mut depth = 0usize;
     let mut closed_cases = 0usize;
+    let mut in_filter = false;
     for j in (0..i).rev() {
         if scan.is_opaque(j) {
             continue;
@@ -536,24 +550,24 @@ fn in_filter_clause(scan: &Scan, i: usize) -> bool {
         match scan[j] {
             ')' => depth += 1,
             '(' if depth > 0 => depth -= 1,
-            '(' if negates_group(scan, j) => return false,
-            _ if depth == 0 && ends_word(scan, j) => {
+            '(' if negates_group(scan, j) || negates_subquery(scan, j) => return false,
+            _ if in_filter || depth > 0 || !ends_word(scan, j) => {}
+            _ => {
                 let word = word_ending_at(scan, j + 1).to_ascii_lowercase();
                 match word.as_str() {
                     "end" => closed_cases += 1,
                     "case" if closed_cases > 0 => closed_cases -= 1,
                     _ if closed_cases > 0 => {}
-                    _ => {
-                        if let Some(is_filter) = clause_kind(scan, j + 1, &word) {
-                            return is_filter;
-                        }
-                    }
+                    _ => match clause_kind(scan, j + 1, &word) {
+                        Some(false) => return false,
+                        Some(true) => in_filter = true,
+                        None => {}
+                    },
                 }
             }
-            _ => {}
         }
     }
-    false
+    in_filter
 }
 
 /// Whether the character at `j` is the last of a word.
@@ -589,6 +603,102 @@ fn negates_group(scan: &Scan, open: usize) -> bool {
     let k = skip_whitespace_back(scan, open);
     let after_not = k > 0 && is_ident_char(scan[k - 1]) && word_ending_at(scan, k).eq_ignore_ascii_case("not");
     after_not || end_of_parentheses(scan, open).is_some_and(|end| continues_expression(scan, end))
+}
+
+/// Whether the group opened at `open` is a subquery whose rows a NULL
+/// parameter enlarges while the outer filter reads them negatively
+/// (`NOT EXISTS (...)`, `NOT IN (...)`, `NOT a IN (...)`, `NOT a = ANY (...)`
+/// and `<op> ALL (...)`), or one used as a single value, where more rows fail
+/// at runtime. `EXISTS`, `IN` and `ANY` are monotone in the subquery's rows, so
+/// the rewrite is correct there.
+fn negates_subquery(scan: &Scan, open: usize) -> bool {
+    let k = skip_whitespace_back(scan, open);
+    let word = word_ending_at(scan, k).to_ascii_lowercase();
+    let word_start = k - word.chars().count();
+    match word.as_str() {
+        "in" | "exists" | "any" | "some" => governed_by_not(scan, word_start),
+        "all" => {
+            let before = skip_whitespace_back(scan, word_start);
+            before > 0 && matches!(scan[before - 1], '=' | '<' | '>')
+        }
+        _ => is_scalar_subquery(scan, open),
+    }
+}
+
+/// Whether a `NOT` governs the predicate whose first word starts at `start`:
+/// one precedes it in the same expression, before any `AND`, `OR`, clause
+/// keyword or enclosing parenthesis (`NOT a IN (...)`, `NOT a = ANY (...)`).
+fn governed_by_not(scan: &Scan, start: usize) -> bool {
+    let mut depth = 0usize;
+    for j in (0..start).rev() {
+        if scan.is_opaque(j) {
+            continue;
+        }
+        match scan[j] {
+            ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            '(' => return false,
+            _ if depth == 0 && ends_word(scan, j) => {
+                let word = word_ending_at(scan, j + 1).to_ascii_lowercase();
+                if word == "not" {
+                    return true;
+                }
+                if EXPRESSION_BOUNDARY_WORDS.contains(&word.as_str()) || clause_kind(scan, j + 1, &word).is_some() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the group opened at `open` is a subquery standing as one value: an
+/// operand of an operator, a select-list or `ORDER BY` item, a `THEN` or
+/// `ELSE` result, or a function argument. A derived table, a CTE body, a set
+/// operand and the subquery of `EXISTS`, `IN` or `ANY` are not.
+fn is_scalar_subquery(scan: &Scan, open: usize) -> bool {
+    let inner = skip_whitespace(scan, open + 1);
+    if !["select", "with"]
+        .iter()
+        .any(|keyword| match_keyword(scan, inner, keyword).is_some())
+    {
+        return false;
+    }
+    let k = skip_whitespace_back(scan, open);
+    let Some(before) = k.checked_sub(1) else {
+        return false;
+    };
+    match scan[before] {
+        symbol if TRAILING_SYMBOLS.contains(symbol) => true,
+        '(' => before > 0 && is_ident_char(scan[before - 1]),
+        ',' => in_value_list(scan, before),
+        _ => VALUE_INTRODUCING_WORDS.contains(&word_ending_at(scan, k).to_ascii_lowercase().as_str()),
+    }
+}
+
+/// Whether the list item after the comma at `comma` belongs to a select list
+/// or an `ORDER BY` / `GROUP BY` list, not a `FROM` list.
+fn in_value_list(scan: &Scan, comma: usize) -> bool {
+    let mut depth = 0usize;
+    for j in (0..comma).rev() {
+        if scan.is_opaque(j) {
+            continue;
+        }
+        match scan[j] {
+            ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            '(' => return false,
+            _ if depth == 0 && ends_word(scan, j) => {
+                let word = word_ending_at(scan, j + 1).to_ascii_lowercase();
+                if clause_kind(scan, j + 1, &word).is_some() {
+                    return matches!(word.as_str(), "select" | "by");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A predicate starts at a token boundary that no other operator governs: not
@@ -1516,6 +1626,99 @@ mod tests {
         ] {
             assert_eq!(rewrite(sql, "p", "int32"), expected, "{sql}");
             assert!(check(sql, "p", true).is_ok(), "{sql}");
+        }
+    }
+
+    /// A NULL parameter drops the inner predicate, so the subquery returns more
+    /// rows: right under `EXISTS`, `IN` and `ANY`, inverted under a negation of
+    /// the subquery.
+    #[test]
+    fn a_subquery_predicate_is_wrapped_only_where_more_inner_rows_widen_the_outer_filter() {
+        for (sql, expected) in [
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1)",
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND \
+                 ($1 IS NULL OR t.tag = $1))",
+            ),
+            (
+                "SELECT id FROM posts p WHERE id = ANY (SELECT post_id FROM post_tags t WHERE t.tag = $1)",
+                "SELECT id FROM posts p WHERE id = ANY (SELECT post_id FROM post_tags t WHERE ($1 IS NULL OR t.tag = $1))",
+            ),
+            (
+                "SELECT id FROM a UNION ALL (SELECT id FROM b WHERE b.k = $1)",
+                "SELECT id FROM a UNION ALL (SELECT id FROM b WHERE ($1 IS NULL OR b.k = $1))",
+            ),
+            (
+                "SELECT x.id FROM (SELECT id FROM posts p WHERE p.id = $1) x",
+                "SELECT x.id FROM (SELECT id FROM posts p WHERE ($1 IS NULL OR p.id = $1)) x",
+            ),
+            (
+                "WITH s AS (SELECT id FROM posts p WHERE p.id = $1) SELECT id FROM s",
+                "WITH s AS (SELECT id FROM posts p WHERE ($1 IS NULL OR p.id = $1)) SELECT id FROM s",
+            ),
+            (
+                "SELECT p.id FROM posts p, (SELECT post_id FROM post_tags t WHERE t.tag = $1) s WHERE s.post_id = p.id",
+                "SELECT p.id FROM posts p, (SELECT post_id FROM post_tags t WHERE ($1 IS NULL OR t.tag = $1)) s WHERE \
+                 s.post_id = p.id",
+            ),
+            (
+                "SELECT id FROM posts p WHERE NOT p.archived AND EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1)",
+                "SELECT id FROM posts p WHERE NOT p.archived AND EXISTS (SELECT 1 FROM post_tags t WHERE ($1 IS NULL OR \
+                 t.tag = $1))",
+            ),
+            (
+                "SELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = 'x') AND p.id = $1",
+                "SELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = 'x') AND \
+                 ($1 IS NULL OR p.id = $1)",
+            ),
+        ] {
+            assert_eq!(rewrite(sql, "p", "int32"), expected, "{sql}");
+            assert!(check(sql, "p", true).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_predicate_in_a_negated_subquery_is_rejected() {
+        for sql in [
+            "SELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1)",
+            "SELECT id FROM posts p WHERE NOT EXISTS(SELECT 1 FROM post_tags t WHERE t.tag = $1)",
+            "SELECT id FROM posts p WHERE p.id NOT IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1)",
+            "SELECT id FROM posts p WHERE p.id <> ALL (SELECT t.post_id FROM post_tags t WHERE t.tag = $1)",
+            "SELECT id FROM posts p WHERE p.id = ALL (SELECT t.post_id FROM post_tags t WHERE t.tag = $1)",
+            "SELECT id FROM posts p WHERE NOT (p.id IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1))",
+            "SELECT id FROM posts p WHERE NOT (EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1))",
+            "SELECT id FROM posts p WHERE NOT p.id IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1)",
+            "SELECT id FROM posts p WHERE NOT p.id = ANY (SELECT t.post_id FROM post_tags t WHERE t.tag = $1)",
+            "SELECT id FROM posts p WHERE p.archived = false AND NOT p.id IN (SELECT t.post_id FROM post_tags t WHERE \
+             t.tag = $1)",
+            "SELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id IN \
+             (SELECT x.id FROM x WHERE x.k = $1))",
+        ] {
+            let error = check_error(sql);
+            assert!(error.contains("not a predicate it can guard"), "{sql}: {error}");
+            assert_eq!(rewrite(sql, "p", "int32"), sql, "{sql}");
+        }
+    }
+
+    /// A subquery used as one value returns one row only because its predicate
+    /// filters: with the predicate skipped it can return several and fail at
+    /// runtime, so the rewrite is refused wherever the subquery sits as a value.
+    #[test]
+    fn a_predicate_in_a_scalar_subquery_is_rejected() {
+        for sql in [
+            "SELECT id FROM posts p WHERE p.id = (SELECT max(t.post_id) FROM post_tags t WHERE t.tag = $1)",
+            "SELECT id FROM posts p WHERE (SELECT max(t.post_id) FROM post_tags t WHERE t.tag = $1) = p.id",
+            "SELECT id FROM posts p WHERE p.id > 1 + (SELECT max(t.post_id) FROM post_tags t WHERE t.tag = $1)",
+            "SELECT p.id, (SELECT count(*) FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1) AS n FROM posts p",
+            "SELECT (SELECT t.tag FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1) FROM posts p",
+            "SELECT DISTINCT (SELECT t.tag FROM post_tags t WHERE t.tag = $1) FROM posts p",
+            "SELECT coalesce((SELECT t.tag FROM post_tags t WHERE t.tag = $1), 'none') FROM posts p",
+            "SELECT CASE WHEN p.id > 1 THEN (SELECT t.tag FROM post_tags t WHERE t.tag = $1) ELSE 'x' END FROM posts p",
+            "SELECT id FROM posts p ORDER BY (SELECT count(*) FROM post_tags t WHERE t.tag = $1)",
+        ] {
+            let error = check_error(sql);
+            assert!(error.contains("not a predicate it can guard"), "{sql}: {error}");
+            assert_eq!(rewrite(sql, "p", "int32"), sql, "{sql}");
         }
     }
 

@@ -119,6 +119,17 @@ rewritten (`($1 IS NULL OR x)` would change what the expression returns or means
 as described below. A `CASE ... END` or an `IS DISTINCT FROM` that comes earlier in the same `WHERE`
 does not change that: `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wraps `b = $1`.
 
+A predicate inside a subquery is judged by the groups around the subquery too. Under `EXISTS`, `IN`
+or `ANY` a NULL parameter drops the inner predicate and the subquery returns more rows, which is the
+filter you want, so it is rewritten. Under `NOT EXISTS`, `NOT IN` (also written `NOT x IN (...)`),
+`NOT x = ANY (...)` or `<op> ALL` more inner rows exclude more outer rows, so the rewrite would invert
+the filter for NULL: it is rejected. A subquery used as a single value (`x = (SELECT ... WHERE y = $1)`,
+a select-list item, a function argument) is rejected too, since without its predicate it can return
+several rows and fail at runtime. A derived table, a CTE and a set operand are rewritten. To skip such
+a filter, write the guard on the outer query yourself, for example
+`WHERE $1::text IS NULL OR NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1)`
+(a hand-written guard needs no `@optional`, see below).
+
 Selecting parameters: `-- @optional status` selects every parameter named `status`, and
 `-- @optional $2` selects the second placeholder by position, which also works for a parameter that
 has no useful name.
