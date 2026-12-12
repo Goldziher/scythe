@@ -146,7 +146,7 @@ mod tests {
     }
 
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::run_last;
+    use crate::audit::matchers::test_support::{run_last, run_last_with_unparsed};
 
     #[test]
     fn exempts_index_on_table_created_earlier_in_the_file() {
@@ -242,5 +242,25 @@ mod tests {
         let sql =
             "CREATE TABLE posts (id BIGINT);\nALTER TABLE posts RENAME TO articles;\nCREATE INDEX i ON articles (id);";
         assert!(run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).is_empty());
+    }
+
+    #[test]
+    fn still_fires_after_a_statement_the_parser_rejected_called_set_config_by_a_quoted_name() {
+        let calls = [
+            "SELECT set_config('search_path', n, false) FROM names WHERE",
+            "SELECT \"set_config\"('search_path', n, false) FROM names WHERE",
+            "SELECT pg_catalog.\"set_config\"('search_path', n, false) FROM names WHERE",
+            "SELECT \"SET_CONFIG\"('search_path', n, false) FROM names WHERE",
+        ];
+        for call in calls {
+            let snippets = ["CREATE TABLE posts (id BIGINT)", call, "CREATE INDEX i ON posts (id)"];
+            let hits = run_last_with_unparsed(
+                match_create_index_concurrency,
+                &snippets,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{call}");
+        }
     }
 }

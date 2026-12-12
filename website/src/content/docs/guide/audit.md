@@ -203,27 +203,38 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   unreadable, and an argument is a literal only as `'x'`, `E'x'` (escapes decoded) or one of these
   under a cast to `text`, `varchar` or `character varying` without a length (the flag also under a cast to
   `boolean`). A statement the parser could not read has the same effect when its text starts with
-  `SET`, `RESET`, `DISCARD`, `DO`, `CALL` or `EXECUTE`, or calls `set_config`. Queries and data-changing
+  `SET`, `RESET`, `DISCARD`, `DO`, `CALL` or `EXECUTE`, or calls `set_config` (also quoted, whatever the
+  case: `"set_config"(...)`, `pg_catalog."Set_Config"(...)`). Queries and data-changing
   statements, `EXPLAIN`, `ALTER ROLE` / `DATABASE … SET`, unparsed DDL such as `CREATE`, other `ALTER`,
   `COMMENT`, `GRANT`, `REVOKE` and `DROP`, and `REINDEX`, `CLUSTER`, `VACUUM` and `CREATE PUBLICATION`
-  cannot, and leave it known, whether the parser read them or not. Until a session `SET search_path`,
+  cannot, and leave it known, whether the parser read them or not. A user function that changes
+  `search_path` inside its body is not followed, whether it is called directly or under `EXPLAIN ANALYZE`
+  (which runs the call it explains): `EXPLAIN ANALYZE SELECT f()` leaves the path known, as
+  `SELECT f()` does. Until a session `SET search_path`,
   `RESET` or `DISCARD ALL` (or a rollback of the span the statement ran in) no unqualified name resolves
   to something the file created, so SC-MIG03 does not exempt an index on an unqualified table, and the
   rules that match types and columns by an unqualified name stay silent for a table the file created,
   changed or moved (SC-MIG26 skips an unqualified table whose columns it cannot tell, and uses the
   catalog's columns for a table the file did not touch). Schema-qualified names still resolve.
   `SET LOCAL search_path` does not end the uncertainty, which is still there after the transaction ends.
-- **Moving objects.** An unparsed `ALTER TABLE … SET SCHEMA` that scythe can read moves the table it
-  names. One it cannot read (several objects in one statement) and an `ALTER TYPE … SET SCHEMA` may have
-  moved any object they mention, so the file forgets everything it knew of those names: SC-MIG03 does not
-  exempt an index on them and SC-MIG26 skips them. Neither changes the `search_path`. The same goes for a
-  table moved or renamed under an unqualified name while the `search_path` is unknown.
+- **Moving objects.** An unparsed `ALTER TABLE … SET SCHEMA` or `ALTER TYPE … SET SCHEMA` that scythe can
+  read moves the table or type it names: a value added to the type is used by its new name. A statement
+  it cannot read (several objects in one statement) may have moved any object it mentions, so the file
+  forgets everything it knew of those names (the objects, their columns, the changes made to them, the
+  renames of a type and the values added to it): SC-MIG03 does not exempt an index on them and SC-MIG26
+  skips them. Neither changes the `search_path`. The same goes for a table or type moved or renamed under
+  an unqualified name while the `search_path` is unknown.
 - **Columns.** SC-MIG26 reads a table's columns from the file when it created the table with a column
   list (`()` lists none), and from the catalog otherwise. A table created with `(LIKE source)` has the
-  columns `source` had then, and one created with `PARTITION OF parent` has the columns `parent` has;
-  the file's `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN … TYPE` and `ADD COLUMN` apply on top, also
-  after an `ALTER TABLE … RENAME TO` or `SET SCHEMA`. The columns of a table created with `AS` or
-  `INHERITS` cannot be told.
+  columns `source` had then, also after the table or `source` is renamed or moved, and one created with
+  `PARTITION OF parent` has the columns `parent` has, following `parent` through a rename or move the
+  file makes (if `parent` is not a table the file created, a rename or move of it leaves the partition's
+  columns unknown). `ALTER TABLE parent DETACH PARTITION p` leaves `p` the columns `parent` had at that
+  statement. The file's `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN … TYPE` and `ADD COLUMN` apply on
+  top, also after an `ALTER TABLE … RENAME TO` or `SET SCHEMA`; the ones made before a `DROP TABLE` do not
+  apply to a table of the same name created after it. The columns of a table created with `AS` or
+  `INHERITS` cannot be told, and neither can those of `CREATE TABLE t OF type`, which scythe does not
+  read: such a table has the catalog's columns.
 
 Whether the runner wraps files in a transaction is set with `migration_transaction`:
 

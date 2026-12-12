@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ALTER TYPE ... RENAME TO` update the tracked objects, and `SET LOCAL` is kept apart from `SET`.
   A `DO` block, a `CALL`, an `EXECUTE` and a `set_config(...)` call that can reach `search_path` make the
   `search_path` unknown, and so does a statement the parser could not read whose text starts with `SET`,
-  `RESET`, `DISCARD`, `DO`, `CALL` or `EXECUTE` or calls `set_config`; queries, data-changing statements,
+  `RESET`, `DISCARD`, `DO`, `CALL` or `EXECUTE` or calls `set_config` (also as a quoted name); queries, data-changing statements,
   `EXPLAIN`, `ALTER ROLE` / `DATABASE ... SET`, `REINDEX`, `CLUSTER`, `VACUUM`, `CREATE PUBLICATION` and
   other DDL do not, parsed or not: no unqualified name then resolves to something the file created, so
   SC-MIG03 does not exempt it. A session `SET search_path`, `RESET` or `DISCARD ALL` makes it known
@@ -36,8 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DISTINCT`, `GROUP BY`, `HAVING`, `INTO` and locking clauses are not) and whose arguments are literals
   (`'x'`, `E'x'` or either under a cast to `text`, `varchar` or `character varying` without a length) is
   read as the `SET` it stands for, whichever setting it names. An unparsed `ALTER TABLE ... SET SCHEMA`
-  moves the table it names; one it cannot read exactly and an `ALTER TYPE ... SET SCHEMA` make the file
-  forget the objects they mention, without touching the `search_path`. A statement before the first dbmate
+  or `ALTER TYPE ... SET SCHEMA` moves the table or type it names (a value added to the type is used by
+  its new name); one it cannot read exactly makes the file forget the objects it mentions (their
+  columns, changes, type renames and added values), without touching the `search_path`. A statement before the first dbmate
   or goose marker is not reported as unparseable or unanalysed either, since the runner never runs it.
 - `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the
   text of a statement the parser could not read, with the same file context as parsed statements.
@@ -59,8 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   come from the catalog with the file's `DROP COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE`
   applied, also after an `ALTER TABLE ... RENAME TO` or `SET SCHEMA`. A table the file creates with a
   column list (`()` lists none) has only the columns it lists, one created with `(LIKE source)` has the
-  columns `source` had then, and one created with `PARTITION OF parent` has the columns `parent` has; a
-  table created with `AS` or `INHERITS` has columns that cannot be told. A column follows an
+  columns `source` had then (also after a rename or move), and one created with `PARTITION OF parent` has
+  the columns `parent` has, following a rename or move of `parent` and keeping the columns it had when
+  `DETACH PARTITION` ran; the changes made before a `DROP TABLE` do not reach a table of the same name
+  created after it. A table created with `AS` or `INHERITS` has columns that cannot be told. A column follows an
   `ALTER TYPE ... RENAME TO` of its type. A table whose columns cannot be told is skipped: an unqualified
   name the file created, changed or moved in a schema scythe could not tell (the `search_path` was
   unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).

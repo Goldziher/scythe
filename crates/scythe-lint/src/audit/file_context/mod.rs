@@ -194,16 +194,18 @@ impl FileContext {
                 incompatible_in_transaction: text.and_then(statement_text::incompatible_in_transaction),
             };
             if !state.inert {
-                let effect = effect_of(view, text);
-                match (view, &effect) {
+                match (view, effect_of(view, text)) {
                     (StatementView::Parsed(stmt), _) => facts.record(&state.at(index), stmt),
                     (_, UnparsedEffect::MovesTable { table, schema }) => {
-                        facts.move_table_to_schema(&state.at(index), table, schema);
+                        facts.move_table_to_schema(&state.at(index), &table, &schema);
                     }
-                    (_, UnparsedEffect::MovesUnknown { names }) => facts.forget_names(&state.at(index), names),
+                    (_, UnparsedEffect::MovesType { name, schema }) => {
+                        facts.move_type_to_schema(&state.at(index), &name, &schema);
+                    }
+                    (_, UnparsedEffect::MovesUnknown { names }) => facts.forget_names(&state.at(index), &names),
                     _ => {}
                 }
-                if let Some(since) = machine.apply(index, view, &effect) {
+                if let Some(since) = machine.apply(index, view, text) {
                     facts.roll_back(since, index, current);
                 }
             }
@@ -1103,6 +1105,9 @@ mod tests {
             "RESET",
             "EXECUTE garbage +",
             "SELECT set_config('search_path', n, false) FROM",
+            "SELECT \"set_config\"('search_path', n, false) FROM",
+            "SELECT pg_catalog.\"set_config\"('search_path', n, false) FROM",
+            "SELECT \"SET_CONFIG\"('search_path', n, false) FROM",
             "INSERT INTO t SELECT set_config('search_path', n, false) FROM",
         ];
         for middle in cases {
@@ -1481,17 +1486,100 @@ mod tests {
 
     #[test]
     fn an_unreadable_alter_type_set_schema_forgets_the_values_added_to_the_type() {
+        let unreadable = "ALTER TYPE mood SET SCHEMA archive, other SET SCHEMA archive";
+        assert_unparsed(unreadable);
+        let file = build_file_with_unparsed(&["ALTER TYPE mood ADD VALUE 'ok'", unreadable, "SELECT 1"], PLAIN);
+        assert_eq!(file.enum_values_before(1).count(), 1);
+        assert_eq!(file.enum_values_before(2).count(), 0);
+    }
+
+    #[test]
+    fn a_readable_alter_type_set_schema_moves_the_type_and_the_values_added_to_it() {
+        let move_type = "ALTER TYPE mood SET SCHEMA archive";
+        assert_unparsed(move_type);
+        let file = build_file_with_unparsed(&["ALTER TYPE mood ADD VALUE 'ok'", move_type, "SELECT 1"], PLAIN);
+        let values: Vec<_> = file.enum_values_before(2).collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].value, "ok");
+        let added_to = &values[0].enum_type;
+        assert_eq!(
+            [
+                file.type_names(&key("mood"), added_to, 1),
+                file.type_names(&key("archive.mood"), added_to, 1),
+                file.type_names(&key("mood"), added_to, 2),
+                file.type_names(&key("archive.mood"), added_to, 2),
+                file.type_names(&key("other.mood"), added_to, 2),
+            ],
+            [true, false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn a_type_moved_after_a_rename_is_known_by_its_last_name() {
+        let move_type = "ALTER TYPE feelings SET SCHEMA archive";
+        assert_unparsed(move_type);
         let file = build_file_with_unparsed(
             &[
                 "ALTER TYPE mood ADD VALUE 'ok'",
+                "ALTER TYPE mood RENAME TO feelings",
+                move_type,
+                "SELECT 1",
+            ],
+            PLAIN,
+        );
+        let added_to = file.enum_values_before(3).next().unwrap().enum_type.clone();
+        assert_eq!(
+            [
+                file.type_names(&key("archive.feelings"), &added_to, 2),
+                file.type_names(&key("feelings"), &added_to, 3),
+                file.type_names(&key("archive.feelings"), &added_to, 3),
+                file.type_names(&key("archive.mood"), &added_to, 3),
+            ],
+            [false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn an_unqualified_alter_type_set_schema_under_an_unknown_search_path_forgets_the_values_added_to_the_type() {
+        let file = build_file_with_unparsed(
+            &[
+                "DO $$ BEGIN END $$",
+                "ALTER TYPE public.mood ADD VALUE 'ok'",
                 "ALTER TYPE mood SET SCHEMA archive",
                 "SELECT 1",
             ],
             PLAIN,
         );
-        assert_unparsed("ALTER TYPE mood SET SCHEMA archive");
-        assert_eq!(file.enum_values_before(1).count(), 1);
-        assert_eq!(file.enum_values_before(2).count(), 0);
+        assert_eq!(file.enum_values_before(2).count(), 1);
+        assert_eq!(file.enum_values_before(3).count(), 0);
+    }
+
+    #[test]
+    fn an_unreadable_set_schema_forgets_the_renames_and_changes_the_file_made_to_the_objects_it_names() {
+        let unreadable = "ALTER TABLE a SET SCHEMA x, mood SET SCHEMA y";
+        assert_unparsed(unreadable);
+        let file = build_file_with_unparsed(
+            &[
+                "CREATE TYPE mood AS ENUM ('sad')",
+                "ALTER TYPE mood RENAME TO feelings",
+                "ALTER TABLE a DROP COLUMN note",
+                unreadable,
+                "SELECT 1",
+            ],
+            PLAIN,
+        );
+        let created = file.facts.objects[0].name.clone();
+        assert!(file.type_names(&key("feelings"), &created, 3));
+        assert!(!file.type_names(&key("feelings"), &created, 4));
+        let catalog = catalog_with("a", vec![catalog_column("id", None), catalog_column("note", None)]);
+        assert_eq!(
+            names_of(file.columns_at(&name("public.a"), 3, &catalog)),
+            Some(vec!["id".to_string()])
+        );
+        assert_eq!(
+            names_of(file.columns_at(&name("public.a"), 4, &catalog)),
+            Some(vec!["id".to_string(), "note".to_string()])
+        );
     }
 
     #[test]
@@ -1517,6 +1605,206 @@ mod tests {
             [false, false]
         );
         assert_eq!(renamed.columns_at(&name("articles"), 3, &no_catalog), None);
+    }
+
+    /// `base` with the columns `id` and `m` (of type `mood`) and nothing else.
+    fn base_catalog() -> impl Fn(&ObjectKey, &SearchPath) -> Vec<TableColumn> {
+        catalog_with(
+            "base",
+            vec![catalog_column("id", None), catalog_column("m", Some("mood"))],
+        )
+    }
+
+    fn base_column_names(file: &FileContext, table: &str, index: usize) -> Option<Vec<String>> {
+        names_of(file.columns_at(&name(table), index, &base_catalog()))
+    }
+
+    fn strings(names: &[&str]) -> Option<Vec<String>> {
+        Some(names.iter().map(ToString::to_string).collect())
+    }
+
+    #[test]
+    fn a_like_table_keeps_the_columns_its_source_had_when_it_is_renamed_or_moved() {
+        let moved = "ALTER TABLE copy SET SCHEMA archive";
+        assert_unparsed(moved);
+        let cases = [
+            (
+                vec![
+                    "CREATE TABLE copy (LIKE base)",
+                    "ALTER TABLE base ADD COLUMN later mood",
+                    "ALTER TABLE copy RENAME TO copy2",
+                    "SELECT 1",
+                ],
+                "copy2",
+            ),
+            (
+                vec![
+                    "CREATE TABLE copy (LIKE base)",
+                    "ALTER TABLE base ADD COLUMN later mood",
+                    moved,
+                    "SELECT 1",
+                ],
+                "archive.copy",
+            ),
+            (
+                vec![
+                    "CREATE TABLE copy (LIKE base)",
+                    "ALTER TABLE base ADD COLUMN later mood",
+                    "ALTER TABLE copy RENAME TO copy2",
+                    "ALTER TABLE copy2 SET SCHEMA archive",
+                    "SELECT 1",
+                ],
+                "archive.copy2",
+            ),
+        ];
+        for (statements, table) in cases {
+            let file = build_file_with_unparsed(&statements, PLAIN);
+            let last = statements.len() - 1;
+            assert_eq!(base_column_names(&file, table, last), strings(&["id", "m"]), "{table}");
+            assert_eq!(
+                base_column_names(&file, "base", last),
+                strings(&["id", "m", "later"]),
+                "{table}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_created_again_after_a_drop_does_not_take_the_changes_made_before_it_was_dropped() {
+        let cases = [
+            "CREATE TABLE diary (LIKE base)",
+            "CREATE TABLE diary PARTITION OF base FOR VALUES IN (1)",
+        ];
+        for create in cases {
+            let file = build_file(
+                &format!("ALTER TABLE diary DROP COLUMN m; DROP TABLE diary; {create}; SELECT 1;"),
+                PLAIN,
+            );
+            assert_eq!(base_column_names(&file, "diary", 3), strings(&["id", "m"]), "{create}");
+        }
+        let kept = build_file(
+            "DROP TABLE diary; CREATE TABLE diary (LIKE base); ALTER TABLE diary DROP COLUMN m; SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(base_column_names(&kept, "diary", 3), strings(&["id"]));
+    }
+
+    #[test]
+    fn a_detached_partition_keeps_the_columns_its_parent_had_when_it_was_detached() {
+        let file = build_file(
+            "CREATE TABLE p PARTITION OF base FOR VALUES IN (1); ALTER TABLE base ADD COLUMN early text; \
+             ALTER TABLE base DETACH PARTITION p; ALTER TABLE base ADD COLUMN late text; SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(base_column_names(&file, "p", 2), strings(&["id", "m", "early"]));
+        assert_eq!(base_column_names(&file, "p", 4), strings(&["id", "m", "early"]));
+        assert_eq!(
+            base_column_names(&file, "base", 4),
+            strings(&["id", "m", "early", "late"])
+        );
+    }
+
+    #[test]
+    fn a_partition_follows_a_renamed_or_moved_parent() {
+        let moved = "ALTER TABLE parent SET SCHEMA archive";
+        assert_unparsed(moved);
+        let created_parent = "CREATE TABLE parent (id int) PARTITION BY RANGE (id)";
+        let partition = "CREATE TABLE p PARTITION OF parent FOR VALUES FROM (1) TO (2)";
+        let cases = [
+            (
+                vec![
+                    created_parent,
+                    partition,
+                    "ALTER TABLE parent RENAME TO ledger",
+                    "ALTER TABLE ledger ADD COLUMN n text",
+                    "SELECT 1",
+                ],
+                strings(&["id", "n"]),
+            ),
+            (
+                vec![
+                    created_parent,
+                    partition,
+                    moved,
+                    "ALTER TABLE archive.parent ADD COLUMN n text",
+                    "SELECT 1",
+                ],
+                strings(&["id", "n"]),
+            ),
+            (
+                vec![
+                    created_parent,
+                    partition,
+                    "ALTER TABLE parent RENAME TO ledger",
+                    "ALTER TABLE ledger DETACH PARTITION p",
+                    "ALTER TABLE ledger ADD COLUMN n text",
+                    "SELECT 1",
+                ],
+                strings(&["id"]),
+            ),
+            (
+                vec![
+                    partition,
+                    "ALTER TABLE parent RENAME TO ledger",
+                    "ALTER TABLE ledger ADD COLUMN n text",
+                    "SELECT 1",
+                ],
+                None,
+            ),
+            (vec![partition, moved, "SELECT 1"], None),
+        ];
+        for (statements, expected) in cases {
+            let file = build_file_with_unparsed(&statements, PLAIN);
+            let last = statements.len() - 1;
+            assert_eq!(
+                names_of(file.columns_at(
+                    &name("p"),
+                    last,
+                    &catalog_with("parent", vec![catalog_column("id", None)])
+                )),
+                expected,
+                "{statements:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rolled_back_detach_leaves_the_partition_with_its_parent() {
+        let file = build_file(
+            "CREATE TABLE p PARTITION OF base FOR VALUES IN (1); BEGIN; ALTER TABLE base DETACH PARTITION p; ROLLBACK; \
+             ALTER TABLE base ADD COLUMN late text; SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(base_column_names(&file, "p", 5), strings(&["id", "m", "late"]));
+    }
+
+    #[test]
+    fn a_table_derived_from_a_name_that_was_dropped_and_created_again_has_columns_that_can_be_told() {
+        let file = build_file(
+            "CREATE TABLE b (id int); CREATE TABLE a (LIKE b); DROP TABLE b; CREATE TABLE b (LIKE a); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(column_names(&file, "b", 4), ["id"]);
+        assert_eq!(column_names(&file, "a", 4), ["id"]);
+    }
+
+    #[test]
+    fn a_typed_table_is_not_read_so_it_has_the_catalog_columns() {
+        assert_unparsed("CREATE TABLE diary OF mood_row");
+        let file = build_file_with_unparsed(
+            &[
+                "CREATE TABLE diary OF mood_row",
+                "ALTER TABLE diary ADD COLUMN n text",
+                "SELECT 1",
+            ],
+            PLAIN,
+        );
+        let catalog = catalog_with("diary", vec![catalog_column("id", None)]);
+        assert!(!file.table_created_before(&name("diary"), 2));
+        assert_eq!(
+            names_of(file.columns_at(&name("diary"), 2, &catalog)),
+            strings(&["id", "n"])
+        );
     }
 
     #[test]

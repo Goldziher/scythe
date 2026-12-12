@@ -30,6 +30,8 @@ pub(super) enum UnparsedEffect {
     SearchPathMayChange,
     /// `ALTER TABLE table SET SCHEMA schema`, read exactly.
     MovesTable { table: ObjectKey, schema: String },
+    /// `ALTER TYPE name SET SCHEMA schema`, read exactly.
+    MovesType { name: ObjectKey, schema: String },
     /// An `ALTER TABLE` or `ALTER TYPE ... SET SCHEMA` that cannot be read
     /// exactly (several objects, an unusual form). It may have moved any of
     /// `names`, the bare names the statement mentions, to a schema the audit
@@ -78,10 +80,20 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
 
 fn may_change_search_path(words: &[&str]) -> bool {
     let first = words.iter().find(|word| **word != "(");
-    first.is_some_and(|first| RUNS_CODE.contains(first)) || words.contains(&"SET_CONFIG")
+    first.is_some_and(|first| RUNS_CODE.contains(first)) || words.iter().any(|word| names_set_config(word))
 }
 
-/// `ALTER TABLE | TYPE ... SET SCHEMA ...`: the table it moves when the
+/// Whether the code token `word` is the identifier `set_config`: a bare word
+/// (the tokens upper-case those) or a quoted one, whatever its case, as the
+/// parsed form of a statement is read.
+fn names_set_config(word: &str) -> bool {
+    match word.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\"").eq_ignore_ascii_case("set_config"),
+        None => word == "SET_CONFIG",
+    }
+}
+
+/// `ALTER TABLE | TYPE ... SET SCHEMA ...`: the table or type it moves when the
 /// statement can be read exactly, else every name it mentions.
 fn moves_object(words: &[&str]) -> Option<UnparsedEffect> {
     let ["ALTER", "TABLE" | "TYPE", rest @ ..] = words else {
@@ -90,9 +102,39 @@ fn moves_object(words: &[&str]) -> Option<UnparsedEffect> {
     if !words.windows(2).any(|pair| pair == ["SET", "SCHEMA"]) {
         return None;
     }
-    Some(moves_table(words).unwrap_or_else(|| UnparsedEffect::MovesUnknown {
+    Some(moves_exactly(words).unwrap_or_else(|| UnparsedEffect::MovesUnknown {
         names: mentioned_names(rest),
     }))
+}
+
+/// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema` and `ALTER TYPE name
+/// SET SCHEMA schema`.
+fn moves_exactly(words: &[&str]) -> Option<UnparsedEffect> {
+    match words {
+        ["ALTER", "TABLE", rest @ ..] => {
+            let rest = rest.strip_prefix(&["IF", "EXISTS"]).unwrap_or(rest);
+            let rest = rest.strip_prefix(&["ONLY"]).unwrap_or(rest);
+            let (table, schema) = name_and_schema(rest)?;
+            Some(UnparsedEffect::MovesTable { table, schema })
+        }
+        ["ALTER", "TYPE", rest @ ..] => {
+            let (name, schema) = name_and_schema(rest)?;
+            Some(UnparsedEffect::MovesType { name, schema })
+        }
+        _ => None,
+    }
+}
+
+/// The object and the schema of `name SET SCHEMA schema`.
+fn name_and_schema(words: &[&str]) -> Option<(ObjectKey, String)> {
+    let (name, tail) = words.split_at(qualified_name_len(words));
+    let ["SET", "SCHEMA", schema] = tail else {
+        return None;
+    };
+    Some((
+        ObjectKey::from_text(&name.concat())?,
+        ObjectKey::from_text(schema)?.name().to_string(),
+    ))
 }
 
 /// The case-folded bare names among `words`, in order.
@@ -103,23 +145,6 @@ fn mentioned_names(words: &[&str]) -> Vec<String> {
         .filter_map(|word| ObjectKey::from_text(word))
         .map(|key| key.name().to_string())
         .collect()
-}
-
-/// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema`.
-fn moves_table(words: &[&str]) -> Option<UnparsedEffect> {
-    let ["ALTER", "TABLE", rest @ ..] = words else {
-        return None;
-    };
-    let rest = rest.strip_prefix(&["IF", "EXISTS"]).unwrap_or(rest);
-    let rest = rest.strip_prefix(&["ONLY"]).unwrap_or(rest);
-    let (name, tail) = rest.split_at(qualified_name_len(rest));
-    let ["SET", "SCHEMA", schema] = tail else {
-        return None;
-    };
-    Some(UnparsedEffect::MovesTable {
-        table: ObjectKey::from_text(&name.concat())?,
-        schema: ObjectKey::from_text(schema)?.name().to_string(),
-    })
 }
 
 /// The number of words of the possibly qualified name that `words` start with
@@ -307,6 +332,10 @@ mod tests {
             "INSERT INTO t SELECT set_config('search_path', name, false) FROM names",
             "WITH c AS (SELECT set_config('search_path', 'x', true)) SELECT * FROM c",
             "CREATE TABLE t AS SELECT pg_catalog.set_config('search_path', name, false) FROM names",
+            "SELECT \"set_config\"('search_path', name, false) FROM names",
+            "SELECT pg_catalog.\"set_config\"('search_path', name, false) FROM names",
+            "SELECT \"SET_CONFIG\"('search_path', name, false) FROM names",
+            "SELECT pg_catalog . \"Set_Config\" ( 'search_path', name, false ) FROM names",
         ];
         for text in cases {
             assert_eq!(
@@ -344,6 +373,9 @@ mod tests {
             "TRUNCATE t",
             "SELECT f()",
             "(SELECT f())",
+            "SELECT 'set_config' FROM names",
+            "SELECT \"set_config_x\"(name) FROM names",
+            "SELECT \"set\"\"config\"(name) FROM names",
             "SELECT 1 +",
             "WITH c AS (SELECT 1) SELECT * FROM c",
             "VALUES (1)",
@@ -385,7 +417,7 @@ mod tests {
     fn an_alter_table_or_type_set_schema_that_cannot_be_read_exactly_may_move_every_name_it_mentions() {
         let cases = [
             ("ALTER TABLE a SET SCHEMA x, b SET SCHEMA y", vec!["a", "x", "b", "y"]),
-            ("ALTER TYPE mood SET SCHEMA archive", vec!["mood", "archive"]),
+            ("ALTER TYPE a SET SCHEMA x, b SET SCHEMA y", vec!["a", "x", "b", "y"]),
             ("alter type if exists \"Mood\" set schema \"Old\"", vec!["Mood", "Old"]),
             ("ALTER TABLE ONLY * SET SCHEMA archive", vec!["archive"]),
         ];
@@ -422,6 +454,30 @@ mod tests {
                 unparsed_effect(Some(text)),
                 UnparsedEffect::MovesTable {
                     table: table(moved),
+                    schema: schema.to_string(),
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn alter_type_set_schema_is_read_for_the_type_it_moves() {
+        let name = |text: &str| ObjectKey::from_text(text).unwrap();
+        let cases = [
+            ("ALTER TYPE mood SET SCHEMA archive", "mood", "archive"),
+            ("alter type public.Mood set schema Archive;", "public.mood", "archive"),
+            (
+                "ALTER TYPE \"Tenant\".\"Mood\" SET SCHEMA \"Old\"",
+                "\"Tenant\".\"Mood\"",
+                "Old",
+            ),
+        ];
+        for (text, moved, schema) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::MovesType {
+                    name: name(moved),
                     schema: schema.to_string(),
                 },
                 "{text}"

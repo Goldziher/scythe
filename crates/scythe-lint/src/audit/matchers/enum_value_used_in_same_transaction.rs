@@ -24,8 +24,10 @@
 //! says so and the file has not dropped it or given it another type. A table
 //! the file created with a column list (`()` lists none) has only the columns
 //! the file declared; one created with `(LIKE source)` has the columns
-//! `source` had then, and one created with `PARTITION OF parent` the columns
-//! `parent` has; any other table has the catalog's columns. The file's `DROP
+//! `source` had then (also after a rename or move), and one created with
+//! `PARTITION OF parent` the columns `parent` has (those it had when the
+//! partition was detached, once one is); any other table has the catalog's
+//! columns. The file's `DROP
 //! COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE` are applied to them,
 //! followed by the ones the file added. A table created with `AS` or
 //! `INHERITS` has columns that cannot be told. Column names are compared
@@ -863,5 +865,111 @@ mod tests {
                           ALTER TYPE mood ADD VALUE 'ok';\nINSERT INTO diary VALUES ('ok');";
         let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, note TEXT);"];
         assert_eq!(hits_with_schema(positional, &schema), 1);
+    }
+
+    /// The hits of the last of `snippets`, one statement each, with `schema` as
+    /// the catalog.
+    fn hits_for_snippets(snippets: &[&str], schema: &[&str]) -> usize {
+        run_last_with_unparsed(
+            match_enum_value_used_in_same_transaction,
+            snippets,
+            schema,
+            MigrationTransaction::Disabled,
+        )
+        .len()
+    }
+
+    const BASE_SCHEMA: [&str; 1] = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE base (id BIGINT);"];
+
+    #[test]
+    fn a_like_table_that_is_renamed_or_moved_keeps_the_columns_its_source_had_when_it_was_created() {
+        let cases = [
+            ("ALTER TABLE copy RENAME TO copy2", "UPDATE copy2 SET later = 'ok'"),
+            (
+                "ALTER TABLE copy SET SCHEMA archive",
+                "UPDATE archive.copy SET later = 'ok'",
+            ),
+        ];
+        for (relocate, update) in cases {
+            let snippets = [
+                "CREATE TABLE copy (LIKE base)",
+                "ALTER TABLE base ADD COLUMN later mood",
+                relocate,
+                "BEGIN",
+                "ALTER TYPE mood ADD VALUE 'ok'",
+                update,
+            ];
+            assert_eq!(hits_for_snippets(&snippets, &BASE_SCHEMA), 0, "{relocate}");
+        }
+    }
+
+    #[test]
+    fn a_table_created_again_after_a_drop_does_not_take_the_changes_made_before_it_was_dropped() {
+        let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE base (id BIGINT, m mood);"];
+        let cases = [
+            "CREATE TABLE diary (LIKE base)",
+            "CREATE TABLE diary PARTITION OF base FOR VALUES IN (1)",
+        ];
+        for create in cases {
+            let snippets = [
+                "ALTER TABLE diary DROP COLUMN m",
+                "DROP TABLE diary",
+                create,
+                "BEGIN",
+                "ALTER TYPE mood ADD VALUE 'ok'",
+                "UPDATE diary SET m = 'ok'",
+            ];
+            assert_eq!(hits_for_snippets(&snippets, &schema), 1, "{create}");
+        }
+    }
+
+    #[test]
+    fn a_detached_partition_does_not_take_the_columns_its_parent_gets_afterwards() {
+        let snippets = |detach: &'static str| {
+            [
+                "CREATE TABLE p PARTITION OF base FOR VALUES IN (1)",
+                detach,
+                "ALTER TABLE base ADD COLUMN x mood",
+                "BEGIN",
+                "ALTER TYPE mood ADD VALUE 'ok'",
+                "UPDATE p SET x = 'ok'",
+            ]
+        };
+        assert_eq!(
+            hits_for_snippets(&snippets("ALTER TABLE base DETACH PARTITION p"), &BASE_SCHEMA),
+            0
+        );
+        assert_eq!(hits_for_snippets(&snippets("SELECT 1"), &BASE_SCHEMA), 1);
+    }
+
+    #[test]
+    fn a_partition_follows_a_renamed_parent() {
+        let snippets = [
+            "CREATE TABLE parent (id BIGINT) PARTITION BY RANGE (id)",
+            "CREATE TABLE p PARTITION OF parent FOR VALUES FROM (1) TO (2)",
+            "ALTER TABLE parent RENAME TO ledger",
+            "ALTER TABLE ledger ADD COLUMN x mood",
+            "BEGIN",
+            "ALTER TYPE mood ADD VALUE 'ok'",
+            "UPDATE p SET x = 'ok'",
+        ];
+        assert_eq!(hits_for_snippets(&snippets, &BASE_SCHEMA), 1);
+    }
+
+    #[test]
+    fn a_value_added_to_a_type_that_was_moved_to_another_schema_is_used_by_its_new_name() {
+        let snippets = |usage: &'static str| {
+            [
+                "BEGIN",
+                "ALTER TYPE mood ADD VALUE 'ok'",
+                "ALTER TYPE mood SET SCHEMA archive",
+                usage,
+            ]
+        };
+        assert_eq!(
+            hits_for_snippets(&snippets("SELECT 'ok'::archive.mood"), &BASE_SCHEMA),
+            1
+        );
+        assert_eq!(hits_for_snippets(&snippets("SELECT 'ok'::text"), &BASE_SCHEMA), 0);
     }
 }

@@ -99,8 +99,11 @@ enum ColumnSource {
     /// ... ADD COLUMN` adds the rest. Also the source of a type, which has no
     /// columns.
     Listed,
-    /// `(LIKE source)`: the columns `source` had when the table was created.
-    Like(SourceTable),
+    /// `(LIKE source)`: the columns `source` had before the statement
+    /// `taken_at`, which created the table. A partition `DETACH`ed from its
+    /// parent takes the same form: it keeps the columns the parent had before
+    /// the detaching statement.
+    Like { source: SourceTable, taken_at: usize },
     /// `PARTITION OF parent`: the columns `parent` has.
     PartitionOf(SourceTable),
     /// `AS query`, `INHERITS`, `CLONE`, or a form the audit does not read:
@@ -115,6 +118,9 @@ pub(super) struct CreatedObject {
     pub(super) name: QualifiedName,
     pub(super) transaction: TransactionState,
     pub(super) life: Lifetime,
+    /// The statement that created the table; a rename or move gives the object
+    /// a new [`Lifetime`] but not a new birth.
+    born: usize,
     columns: ColumnSource,
 }
 
@@ -308,6 +314,7 @@ impl Facts {
             name,
             transaction: at.transaction,
             life: Lifetime::new(at),
+            born: at.index,
             columns,
         });
     }
@@ -356,12 +363,25 @@ impl Facts {
                     .iter_mut()
                     .filter(|fact| fact.enum_type.name() == name)
                     .map(|fact| &mut fact.life),
+            )
+            .chain(
+                self.column_edits
+                    .iter_mut()
+                    .filter(|fact| fact.table.name() == name)
+                    .map(|fact| &mut fact.life),
+            )
+            .chain(
+                self.type_renames
+                    .iter_mut()
+                    .filter(|fact| fact.from.name() == name || fact.to.name() == name)
+                    .map(|fact| &mut fact.life),
             );
         for life in lifetimes {
             if life.visible_at(at.index, at.section) {
                 life.remove(at.index);
             }
         }
+        self.follow_partition_parent(at, name, &[]);
         self.note_unplaced(at, name);
     }
 
@@ -437,11 +457,17 @@ impl Facts {
         }
     }
 
-    /// A dropped table takes its columns and constraints with it.
+    /// A dropped table takes its columns, the changes made to its columns and
+    /// its constraints with it.
     fn remove_table_members(&mut self, at: &At<'_>, table: &ObjectKey) {
         for column in &mut self.columns {
             if column.life.visible_at(at.index, at.section) && at.path.refers_to(table, &column.table) {
                 column.life.remove(at.index);
+            }
+        }
+        for edit in &mut self.column_edits {
+            if edit.life.visible_at(at.index, at.section) && at.path.refers_to(table, &edit.table) {
+                edit.life.remove(at.index);
             }
         }
         for constraint in &mut self.not_valid_constraints {
@@ -482,6 +508,11 @@ impl Facts {
             } => {
                 let retype = ColumnChange::Retype(ObjectKey::from_data_type(data_type));
                 self.change_column(at, table, &ObjectKey::from_ident(column_name), retype);
+            }
+            AlterTableOperation::DetachPartitionOf { partition, .. } => {
+                if let Some(partition) = ObjectKey::from_object_name(partition) {
+                    self.detach_partition(at, &partition);
+                }
             }
             AlterTableOperation::RenameTable { table_name } => {
                 let (RenameTableNameKind::To(new_name) | RenameTableNameKind::As(new_name)) = table_name;
@@ -580,7 +611,8 @@ impl Facts {
     /// A table the file created with a full column list has the columns the
     /// file declared. A table created with `LIKE source` has the columns
     /// `source` had then, one created with `PARTITION OF parent` the columns
-    /// `parent` has, each with the file's later drops, renames and type changes
+    /// `parent` has (those it had when the partition was detached from it, once
+    /// one is), each with the file's later drops, renames and type changes
     /// applied and followed by the columns the file added. Another table has
     /// the columns `catalog` gives for it (the catalog is asked for the table
     /// and the search path to resolve it with), with the same changes. The
@@ -598,14 +630,15 @@ impl Facts {
     }
 
     /// [`Self::columns_at`], with the tables whose columns are being derived in
-    /// `deriving`, so that a table that takes its columns from itself, through
-    /// others, has none that can be told.
+    /// `deriving` (each by its name and the statement that created it, as a
+    /// name can be created again after a `DROP`), so that a table that takes
+    /// its columns from itself, through others, has none that can be told.
     fn columns_of(
         &self,
         at: &At<'_>,
         table: &ObjectKey,
         catalog: &dyn Fn(&ObjectKey, &SearchPath) -> Vec<TableColumn>,
-        deriving: &mut Vec<QualifiedName>,
+        deriving: &mut Vec<(QualifiedName, usize)>,
     ) -> Option<Vec<TableColumn>> {
         if table.schema().is_none() && self.is_ambiguous(at, table.name()) {
             return None;
@@ -616,7 +649,7 @@ impl Facts {
                 && at.path.refers_to(table, &object.name)
         });
         let mut columns = match creation {
-            None => self.edited(at, table, catalog(table, at.path)),
+            None => self.edited(at, table, catalog(table, at.path), 0),
             Some(object) => self.created_columns(at, object, catalog, deriving)?,
         };
         let mut declared: Vec<&DeclaredColumn> = self
@@ -640,18 +673,19 @@ impl Facts {
         at: &At<'_>,
         object: &CreatedObject,
         catalog: &dyn Fn(&ObjectKey, &SearchPath) -> Vec<TableColumn>,
-        deriving: &mut Vec<QualifiedName>,
+        deriving: &mut Vec<(QualifiedName, usize)>,
     ) -> Option<Vec<TableColumn>> {
         let (source, index) = match &object.columns {
             ColumnSource::Listed => return Some(Vec::new()),
             ColumnSource::Unknown => return None,
-            ColumnSource::Like(source) => (source, object.life.created),
+            ColumnSource::Like { source, taken_at } => (source, *taken_at),
             ColumnSource::PartitionOf(source) => (source, at.index),
         };
-        if deriving.contains(&object.name) {
+        let deriving_key = (object.name.clone(), object.born);
+        if deriving.contains(&deriving_key) {
             return None;
         }
-        deriving.push(object.name.clone());
+        deriving.push(deriving_key);
         let at_source = At {
             index,
             path: &source.path,
@@ -659,7 +693,7 @@ impl Facts {
         };
         let taken = self.columns_of(&at_source, &source.table, catalog, deriving);
         deriving.pop();
-        Some(self.edited(at, &object.name.key(), taken?))
+        Some(self.edited(at, &object.name.key(), taken?, object.born))
     }
 
     /// Whether `name`, written without a schema at `at`, may be a table the
@@ -692,13 +726,15 @@ impl Facts {
                 .any(|edit| edit.table.name() == name && visible(&edit.life))
     }
 
-    /// `columns` of `table` with the file's changes to them applied.
-    fn edited(&self, at: &At<'_>, table: &ObjectKey, mut columns: Vec<TableColumn>) -> Vec<TableColumn> {
-        for edit in self
-            .column_edits
-            .iter()
-            .filter(|edit| edit.life.visible_at(at.index, at.section) && at.path.refers_to(table, &edit.table))
-        {
+    /// `columns` of `table` with the file's changes to them applied, leaving
+    /// out the ones made before statement `since`: a table of the same name
+    /// that was dropped, not this one.
+    fn edited(&self, at: &At<'_>, table: &ObjectKey, mut columns: Vec<TableColumn>, since: usize) -> Vec<TableColumn> {
+        for edit in self.column_edits.iter().filter(|edit| {
+            edit.life.created >= since
+                && edit.life.visible_at(at.index, at.section)
+                && at.path.refers_to(table, &edit.table)
+        }) {
             edit.apply(&mut columns);
         }
         columns
@@ -722,6 +758,63 @@ impl Facts {
         names.iter().any(|name| at.path.refers_to(written, name))
     }
 
+    /// `ALTER TABLE parent DETACH PARTITION partition`: the partition keeps the
+    /// columns its parent had before the statement, whatever the parent gets
+    /// later.
+    fn detach_partition(&mut self, at: &At<'_>, partition: &ObjectKey) {
+        self.rewrite_column_sources(at, |object| match &object.columns {
+            ColumnSource::PartitionOf(parent) if at.path.refers_to(partition, &object.name) => {
+                Some(ColumnSource::Like {
+                    source: parent.clone(),
+                    taken_at: at.index,
+                })
+            }
+            _ => None,
+        });
+    }
+
+    /// Give each table the file created whose columns `rewrite` says change
+    /// the column source it returns, from the next statement on.
+    fn rewrite_column_sources(&mut self, at: &At<'_>, rewrite: impl Fn(&CreatedObject) -> Option<ColumnSource>) {
+        let mut rewritten = Vec::new();
+        for object in &mut self.objects {
+            if object.kind != ObjectKind::Table || !object.life.visible_at(at.index, at.section) {
+                continue;
+            }
+            if let Some(columns) = rewrite(object) {
+                object.life.remove(at.index);
+                rewritten.push(CreatedObject {
+                    life: Lifetime::new(at),
+                    columns,
+                    ..object.clone()
+                });
+            }
+        }
+        self.objects.extend(rewritten);
+    }
+
+    /// A table was relocated: the file's partitions of it follow it where
+    /// `followed` (the old and the new name of each table the file created and
+    /// relocated) says it went, and those of a table named `name` that the file
+    /// did not create have columns that cannot be told from the statement on.
+    fn follow_partition_parent(&mut self, at: &At<'_>, name: &str, followed: &[(QualifiedName, QualifiedName)]) {
+        self.rewrite_column_sources(at, |object| {
+            let ColumnSource::PartitionOf(parent) = &object.columns else {
+                return None;
+            };
+            if let Some((_, moved)) = followed
+                .iter()
+                .find(|(old, _)| parent.path.refers_to(&parent.table, old))
+            {
+                return Some(ColumnSource::PartitionOf(SourceTable {
+                    table: moved.key(),
+                    path: parent.path.clone(),
+                }));
+            }
+            (parent.table.name() == name).then_some(ColumnSource::Unknown)
+        });
+    }
+
     /// `ALTER TABLE ... RENAME TO`: what the file knew of the table is known
     /// under the new name from the next statement on.
     fn rename_table(&mut self, at: &At<'_>, table: &ObjectKey, new_name: &str) {
@@ -741,25 +834,43 @@ impl Facts {
         }
     }
 
+    /// `ALTER TYPE ... SET SCHEMA`: the type is known in the new schema from
+    /// the next statement on, as it is under a new name after a `RENAME TO`.
+    pub(super) fn move_type_to_schema(&mut self, at: &At<'_>, name: &ObjectKey, schema: &str) {
+        let Some(from) = at.path.resolve(name) else {
+            self.forget_name(at, name.name());
+            return;
+        };
+        self.type_renames.push(TypeRename {
+            to: from.in_schema(schema),
+            from,
+            life: Lifetime::new(at),
+        });
+    }
+
     /// Give what the file knew of `table` (the table, its columns, the changes
     /// to its columns and its `NOT VALID` constraints) the name `relocated`
     /// computes from the old one, from the next statement on.
     fn relocate_table(&mut self, at: &At<'_>, table: &ObjectKey, relocated: impl Fn(&QualifiedName) -> QualifiedName) {
         let mut objects = Vec::new();
+        let mut followed = Vec::new();
         for object in &mut self.objects {
             if object.kind == ObjectKind::Table
                 && object.life.visible_at(at.index, at.section)
                 && at.path.refers_to(table, &object.name)
             {
                 object.life.remove(at.index);
+                let name = relocated(&object.name);
+                followed.push((object.name.clone(), name.clone()));
                 objects.push(CreatedObject {
-                    name: relocated(&object.name),
+                    name,
                     life: Lifetime::new(at),
                     ..object.clone()
                 });
             }
         }
         self.objects.extend(objects);
+        self.follow_partition_parent(at, table.name(), &followed);
 
         let mut columns = Vec::new();
         for column in &mut self.columns {
@@ -824,7 +935,10 @@ fn column_source(at: &At<'_>, create: &CreateTable) -> ColumnSource {
         (Some(CreateTableLikeKind::Parenthesized(like) | CreateTableLikeKind::Plain(like)), None)
             if create.columns.is_empty() =>
         {
-            source(&like.name).map_or(ColumnSource::Unknown, ColumnSource::Like)
+            source(&like.name).map_or(ColumnSource::Unknown, |source| ColumnSource::Like {
+                source,
+                taken_at: at.index,
+            })
         }
         (None, Some(parent)) => source(parent).map_or(ColumnSource::Unknown, ColumnSource::PartitionOf),
         _ => ColumnSource::Unknown,
