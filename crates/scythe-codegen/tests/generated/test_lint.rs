@@ -2516,6 +2516,41 @@ fn test_literal_password_fires() {
 }
 
 #[test]
+fn test_plpgsql_body_not_inspected_fires() {
+    // From: testing_data/lint/security/75_plpgsql_body_not_inspected_fires.json
+    // "A PL/pgSQL body with an unterminated block comment is reported as not inspected by SC-SEC14, not as an injection by SC-SEC13"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || tbl; /* unterminated END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for plpgsql_body_not_inspected_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC14")),
+        "expected violation SC-SEC14"
+    );
+}
+
+#[test]
 fn test_plpgsql_dynamic_sql_injection_clean() {
     // From: testing_data/lint/security/74_plpgsql_dynamic_sql_injection_clean.json
     // "EXECUTE with quote_ident and quote_literal should not trigger SC-SEC13"

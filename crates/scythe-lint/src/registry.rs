@@ -75,10 +75,10 @@ impl RuleRegistry {
     /// apply to `dialect`.
     ///
     /// This is the count `scythe audit` needs to stop reporting a clean bill
-    /// of health it did not earn (#167): 29 of the 36 canonical audit rules
+    /// of health it did not earn (#167): 30 of the 37 canonical audit rules
     /// declare `dialects = ["postgres"]`, so an audit of a MySQL project runs
     /// 7 rules, finds nothing, and prints "No findings" — indistinguishable,
-    /// to the reader, from 36 rules running and finding nothing.
+    /// to the reader, from 37 rules running and finding nothing.
     ///
     /// Derived from [`LintRule::is_applicable_to`], the same predicate the
     /// rules gate themselves on, so what is counted here and what is skipped
@@ -180,9 +180,8 @@ pub fn default_registry() -> RuleRegistry {
 /// to offer. Putting them in the default registry would have
 /// `scythe audit --list-rules` (via `load_registry_for_discovery`) and
 /// `scythe lint` advertise eleven rules that neither command can ever emit,
-/// and would move the documented "60 built-in rules" figure (58 before
-/// `SC-PARSE03`, #152/#167) that appears across the README, the website, and
-/// the skills bundle.
+/// and would move the documented "61 built-in rules" figure that
+/// appears across the README, the website, and the skills bundle.
 ///
 /// A registry rather than a bare list because that is what makes them
 /// configurable: `scythe check` calls [`RuleRegistry::apply_config`] on this
@@ -319,15 +318,15 @@ mod tests {
         assert_eq!(reg.active_rules().len(), 1);
     }
 
-    /// 24 SQL lint rules (23 plus `SC-PARSE03`, added for #152/#167) + 36
+    /// 24 SQL lint rules (23 plus `SC-PARSE03`, added for #152/#167) + 37
     /// canonical audit rules. This was the "58 built-in rules" figure quoted
-    /// across the README, the website, and the skills bundle; it is now 60
-    /// there too (out of this crate's territory to update). It moves only
-    /// when a rule a user can actually trigger is added or removed.
+    /// across the README, the website, and the skills bundle; it is now 61
+    /// there too. It moves only when a rule a user can actually trigger is
+    /// added or removed.
     #[test]
-    fn default_registry_has_60_rules() {
+    fn default_registry_has_61_rules() {
         let reg = default_registry();
-        assert_eq!(reg.rules.len(), 60);
+        assert_eq!(reg.rules.len(), 61);
     }
 
     /// `all_rules` is the source `scythe audit --list-rules` and `--explain`
@@ -356,8 +355,8 @@ mod tests {
         );
         assert_eq!(
             all_ids.len(),
-            60,
-            "the default registry now holds 60 built-in rules (58 + SC-PARSE03, #152/#167, + SC-SEC13)"
+            61,
+            "the default registry holds 61 built-in rules (24 lint + 37 audit)"
         );
     }
 
@@ -790,28 +789,28 @@ mod tests {
     /// gaining or losing a `dialects` restriction must be a deliberate,
     /// visible change.
     #[test]
-    fn canonical_rules_gated_to_postgres_is_29_of_60() {
+    fn canonical_rules_gated_to_postgres_is_30_of_61() {
         let reg = default_registry();
 
         let skipped_on_mysql = reg.rules_inapplicable_to(SqlDialect::MySQL);
         assert_eq!(
             skipped_on_mysql.len(),
-            29,
-            "29 canonical audit rules declare dialects = [\"postgres\"]"
+            30,
+            "30 canonical audit rules declare dialects = [\"postgres\"]"
         );
         assert!(
             reg.rules_inapplicable_to(SqlDialect::PostgreSQL).is_empty(),
             "no rule is gated away from PostgreSQL"
         );
 
-        // ~keep 60 registered, of which 58 are on by default (SC-A02 and SC-C01
+        // ~keep 61 registered, of which 59 are on by default (SC-A02 and SC-C01
         // default to `Off`; SC-PARSE03 defaults to `Warn`, so it counts as
-        // on), of which 29 are PostgreSQL-gated.
-        assert_eq!(reg.active_rules().len(), 58);
+        // on), of which 30 are PostgreSQL-gated.
+        assert_eq!(reg.active_rules().len(), 59);
         let active_on_mysql = reg.active_rules().len() - skipped_on_mysql.len();
         assert_eq!(
             active_on_mysql, 29,
-            "a MySQL audit runs 29 of the 58 on-by-default rules; that gap is what the summary must disclose"
+            "a MySQL audit runs 29 of the 59 on-by-default rules; that gap is what the summary must disclose"
         );
     }
 

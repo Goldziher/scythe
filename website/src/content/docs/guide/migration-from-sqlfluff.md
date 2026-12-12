@@ -3,7 +3,7 @@ title: Migration from sqlfluff
 description: Switch from sqlfluff to scythe -- command mapping, config format, and rule codes.
 ---
 
-If you use sqlfluff for SQL linting, scythe integrates [sqruff](https://github.com/quarylabs/sqruff) — a Rust reimplementation of sqlfluff — and adds 23 codegen-aware rules (plus 36 further `scythe audit` security/migration rules that also run under `scythe lint`).
+If you use sqlfluff for SQL linting, scythe integrates [sqruff](https://github.com/quarylabs/sqruff) — a Rust reimplementation of sqlfluff — and adds 24 codegen-aware rules (plus 37 further `scythe audit` security/migration rules that also run under `scythe lint`).
 
 ## Command replacement
 
@@ -47,7 +47,7 @@ sqruff uses the same rule codes as sqlfluff (LT01, CP01, AM01, etc.). Not all sq
 
 ## What scythe adds
 
-scythe's 23 rules (`SC-S*` safety, `SC-C*` codegen, `SC-N*` naming, `SC-A*` antipattern, `SC-P*` performance, `SC-T*` style) use schema and type information that sqlfluff does not have access to. These catch issues like:
+scythe's 24 rules (`SC-S*` safety, `SC-C*` codegen, `SC-N*` naming, `SC-A*` antipattern, `SC-P*` performance, `SC-T*` style) use schema and type information that sqlfluff does not have access to. These catch issues like:
 
 - UPDATE/DELETE without WHERE (SC-S01/S02)
 - Ambiguous columns in JOINs (SC-S06)

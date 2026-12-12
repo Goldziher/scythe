@@ -1,12 +1,12 @@
 # Lint Rules Reference
 
-Scythe has 24 built-in lint rules and 36 audit rules (60 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 24 built-in lint rules and 37 audit rules (61 built-in), plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 59. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 61. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse) and `SC-PARSE02` (query fails analysis) are also not counted in the
-59: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
+61: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
 so they live in their own `parse_registry()` (category `parse`) instead of the default one. They are
 configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
 

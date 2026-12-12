@@ -1,21 +1,21 @@
 ---
 title: Lint Rules
-description: All 58 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
+description: All 61 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
 ---
 
-Scythe includes 23 built-in lint rules and integrates sqruff for additional SQL style and formatting
+Scythe includes 24 built-in lint rules and integrates sqruff for additional SQL style and formatting
 rules. `default_registry()` -- the registry `scythe lint` and `scythe audit --list-rules` both read
-from -- also carries the 36 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
-60 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
+from -- also carries the 37 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
+61 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
 catalog.
 
-Two further families ship in their own registries and are **not** counted in that 58: the 11 `SC-PRV*`
+Two further families ship in their own registries and are **not** counted in that 61: the 11 `SC-PRV*`
 [provenance rules](#provenance-rules-11) and the 13 `SC-DRF*` [schema drift rules](#schema-drift-rules-13).
 Both fire only from `scythe check`, never from `scythe lint` or `scythe audit --list-rules`, so adding
-them to the 58 would advertise rules those commands can never report. Every rule count elsewhere in
-these docs refers to the 58; the two check-time families are always stated separately.
+them to the 61 would advertise rules those commands can never report. Every rule count elsewhere in
+these docs refers to the 61; the two check-time families are always stated separately.
 
-## Scythe rules (23)
+## Scythe rules (24)
 
 ### Safety
 
@@ -64,8 +64,8 @@ these docs refers to the 58; the two check-time families are always stated separ
 
 `SC-P01` looks at the rows the final `ORDER BY` sorts. It stays silent when the query has its own
 `LIMIT` or `FETCH FIRST`, or when every `FROM` and `JOIN` item is bounded: a CTE or derived table that has
-a `LIMIT` (with a row count, not just an `OFFSET`) or `FETCH FIRST`, an aggregate without `GROUP BY`
-(one row), or a query that itself reads only bounded sources. A `UNION`, `INTERSECT` or `EXCEPT` is
+a `LIMIT` (with a row count: `LIMIT ALL`, `LIMIT NULL` and a bare `OFFSET` do not count) or `FETCH FIRST`, an aggregate without `GROUP BY`
+(one row; a window such as `count(*) OVER ()` is not one), or a query that itself reads only bounded sources. A `UNION`, `INTERSECT` or `EXCEPT` is
 bounded when both sides are. A join of bounded items is bounded by the product of their limits. Plain
 tables, table functions and a recursive CTE's self-reference are never bounded, so a single unbounded
 item in the `FROM` list keeps the warning.
@@ -77,6 +77,12 @@ item in the `FROM` list keeps the warning.
 | `SC-T01` | `prefer-explicit-join` | Implicit join (FROM a, b WHERE ...) -- prefer explicit JOIN syntax | Warn |
 | `SC-T02` | `prefer-coalesce-over-case` | CASE WHEN x IS NULL THEN y ELSE x END can be COALESCE(x, y) | Warn |
 | `SC-T03` | `prefer-count-star` | COUNT(1) is equivalent to COUNT(*) -- prefer COUNT(*) for clarity | Warn |
+
+### Parse
+
+| Code | Name | Description | Default |
+|------|------|-------------|---------|
+| `SC-PARSE03` | `misspelled-annotation` | An unrecognised `-- @<name>` annotation is within edit distance of a supported annotation, so it was probably mistyped and had no effect | Warn |
 
 ## Configuration
 
@@ -104,7 +110,7 @@ against the current schema, queries, engine, backend, and scythe version -- plus
 `SC-PRV10`, whether the config `scythe generate` would need is even constructible. They run only from
 `scythe check` (no flag required) and are excluded from `scythe lint` and `scythe audit --list-rules` --
 neither command reads generated files, so neither can ever produce one of these findings. They are not
-part of the 23 scythe rules or the 58 built-in total quoted above.
+part of the 24 scythe rules or the 61 built-in total quoted above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -137,7 +143,7 @@ provenance = "off"      # skip provenance verification entirely
 
 `SC-DRF*` rules compare the committed DDL against a live database's catalog. They run only from
 [`scythe check --database-url`](/scythe/guide/cli-reference/#schema-drift) (PostgreSQL only) and are
-likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 23/58 counts above.
+likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 24/61 counts above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|

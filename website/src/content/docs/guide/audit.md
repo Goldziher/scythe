@@ -67,8 +67,8 @@ point `SCYTHE_PG_PARSER_DIR` at them.
 
 ## Rule catalog
 
-The shipped rules span four prefixes: `SC-SEC*` (13 rules), `SC-RLS*` (3 rules), `SC-MIG*` (19
-rules), and `SC-CHK01` (1 rule) — 36 rules total. Use `scythe audit --list-rules` to print the
+The shipped rules span four prefixes: `SC-SEC*` (14 rules), `SC-RLS*` (3 rules), `SC-MIG*` (19
+rules), and `SC-CHK01` (1 rule) — 37 rules total. Use `scythe audit --list-rules` to print the
 current set with effective severities, and `scythe audit --explain <RULE_ID>` for the description
 and CWE references of a specific rule.
 
@@ -83,18 +83,19 @@ and CWE references of a specific rule.
 | SC-SEC05 | literal-password | error | Hard-coded literal password in `CREATE/ALTER ROLE` (CWE-798) — Postgres only |
 | SC-SEC06 | weak-hash-in-auth | error | `md5()` / `sha1()` over credential-like columns (CWE-327, CWE-916) |
 | SC-SEC07 | select-star-pii | warn | `SELECT *` against tables with PII or credential columns (CWE-200) |
-| SC-SEC08 | cartesian-join | error | Unconstrained join producing a cartesian product (CWE-400); a `LATERAL` item that references a preceding `FROM` item is correlated, not a cartesian product |
+| SC-SEC08 | cartesian-join | error | Unconstrained join producing a cartesian product (CWE-400); a `LATERAL` subquery or a table function (`unnest(t.arr)`, `jsonb_array_elements(t.data)`) that references a preceding `FROM` item is correlated, not a cartesian product |
 | SC-SEC09 | unbounded-like | warn | `LIKE '%…%'` — both-side wildcards, full-scan, DoS-prone (CWE-1333) |
 | SC-SEC10 | security-definer-no-search-path | error | `SECURITY DEFINER` function without pinned `search_path` (CWE-426) — Postgres only |
 | SC-SEC11 | session-mutation | error | `SET ROLE` / `SET SESSION AUTHORIZATION` / `RESET ROLE` inside application SQL (CWE-269) — Postgres only |
 | SC-SEC12 | function-search-path-mutable | warn | `CREATE FUNCTION` without an explicit `SET search_path` (CWE-426) — Postgres only |
 | SC-SEC13 | plpgsql-dynamic-sql-injection | error | PL/pgSQL `EXECUTE` that concatenates a parameter or variable into the command without quoting (CWE-89) — Postgres only |
+| SC-SEC14 | plpgsql-body-not-inspected | warn | PL/pgSQL body that the SC-SEC13 scanner cannot read, so its `EXECUTE` statements were not checked (CWE-89) — Postgres only |
 
 PG-only rules are no-ops on other dialects: when the dialect is not PostgreSQL they skip the AST entirely instead of producing false positives.
 
 #### SC-SEC13: dynamic SQL in PL/pgSQL
 
-`SC-SEC13` reads the body of a `CREATE FUNCTION ... LANGUAGE plpgsql` statement and reports each
+`SC-SEC13` reads the body of a `CREATE FUNCTION` or `CREATE PROCEDURE ... LANGUAGE plpgsql` statement and reports each
 `EXECUTE` whose command string embeds a function parameter or variable without quoting it. The
 message names the offending values and, for a `SECURITY DEFINER` function, notes that the injected SQL
 runs with the owner's privileges.
@@ -119,22 +120,31 @@ The body is tokenized, not fully parsed, so the rule is deliberately conservativ
 
 - **Tainted values** are named input parameters of a text-like type (numeric, boolean, date/time and
   `uuid` parameters and `OUT` parameters are excluded), `$n` references to them, and local variables
-  assigned with `:=` from an expression that interpolates a tainted value unquoted.
+  assigned (`:=`, `=` or `DECLARE v text DEFAULT ...`) from an expression that can carry the tainted
+  text: a tainted name, a `||` chain, a text cast (`::text`, `::varchar`, `CAST(... AS text)`) or a call
+  to a text-producing function (`format`, `concat`, `concat_ws`, `replace`, `lower`, `upper`, `trim`,
+  `btrim`, `ltrim`, `rtrim`, `substr`, `substring`, `left`, `right`, `lpad`, `rpad`,
+  `regexp_replace`, `translate`, `string_agg`, `array_to_string`). Comparisons, `LIKE`, `strpos`,
+  `length` and other calls do not propagate taint. Quoted identifiers (`"Tbl"`) match the parameter
+  of the same exact spelling.
 - **Reported** when a tainted value is an operand of `||`, an argument of `concat`, `concat_ws`,
   `lower` or any other function that is not a sanitizer, the whole command (`EXECUTE sql`), or the
   argument of a `%s` specifier of `format`. `EXECUTE` is recognized at the start of a statement and
   after `THEN`, `ELSE`, `LOOP`, `BEGIN`, a label, `FOR ... IN`, `RETURN QUERY` and `OPEN ... FOR`.
-- **Not reported** when the value is wrapped in `quote_ident`, `quote_literal` or `quote_nullable`,
-  consumed by `%I` or `%L`, cast to a type that cannot carry SQL (`::int`, `::bigint`, `::numeric`,
-  `::boolean`, `::regclass`, `::uuid`, ...), or passed through `USING`; nor when the command is a
-  constant string.
+- **Not reported** when the value is wrapped in `quote_ident`, `quote_literal` or `quote_nullable`
+  (also when schema-qualified, e.g. `pg_catalog.quote_ident`), consumed by `%I` or `%L`, passed through
+  `USING`, or when the whole operand is cast to a type that cannot carry SQL (`::int`, `::bigint`,
+  `::numeric`, `::boolean`, `::regclass`, `::uuid`, `CAST(x AS bigint)`, ...); nor when the command is
+  a constant string. A cast inside a larger expression (`CASE WHEN a::int > 1 THEN tbl END`) does not
+  sanitize it.
 - **Not detected**: dynamic SQL in `LANGUAGE sql` functions and `DO` blocks, a `format` template that
   is not a string literal, and taint that flows through table reads or `SELECT ... INTO`.
-- A body that cannot be tokenized (an unterminated string or comment) is reported as not inspected
-  instead of passing silently.
+- The scanner is hand-written, not the PostgreSQL parser. A body it cannot read (an unterminated
+  string, quoted identifier or comment) is not an injection finding: `SC-SEC14` reports it as a
+  warning (`warn` by default) so the body is not mistaken for a clean one.
 
-The rule has one severity (`error` by default). Lower it with `[lint.rules] "SC-SEC13" = "warn"`
-if findings should not fail the build.
+`SC-SEC13` has one severity (`error` by default) for every finding. Lower it with
+`[lint.rules] "SC-SEC13" = "warn"` if findings should not fail the build.
 
 ### Row Level Security (`SC-RLS*`, category `security`)
 

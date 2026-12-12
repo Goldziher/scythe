@@ -1,0 +1,20 @@
+{
+  "name": "plpgsql_body_not_inspected_fires",
+  "description": "A PL/pgSQL body with an unterminated block comment is reported as not inspected by SC-SEC14, not as an injection by SC-SEC13",
+  "category": "lint/security",
+  "tags": ["lint", "security", "plpgsql", "sql-injection"],
+  "schema_sql": [],
+  "query_sql": "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || tbl; /* unterminated END $$",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-SEC14",
+          "message_contains": "could not be inspected"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

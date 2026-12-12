@@ -294,6 +294,19 @@ pub fn find_top(tokens: &[Token], from: usize, is_end: impl Fn(&Token) -> bool) 
     None
 }
 
+/// Index of the last token at paren depth 0 for which `is_end` holds.
+pub fn rfind_top(tokens: &[Token], is_end: impl Fn(&Token) -> bool) -> Option<usize> {
+    let mut depth = 0isize;
+    let mut found = None;
+    for (i, token) in tokens.iter().enumerate() {
+        if depth == 0 && is_end(token) {
+            found = Some(i);
+        }
+        depth += depth_delta(token);
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +398,12 @@ mod tests {
     fn find_top_skips_nested_matches() {
         let tokens = tokenize("a (using) using b").unwrap();
         assert_eq!(find_top(&tokens, 0, |t| t.is_word("using")), Some(4));
+    }
+
+    #[test]
+    fn rfind_top_returns_the_last_top_level_match() {
+        let tokens = tokenize("a::int (b::text) c::bigint").unwrap();
+        assert_eq!(rfind_top(&tokens, |t| t.is_punct("::")), Some(9));
+        assert_eq!(rfind_top(&tokens, |t| t.is_word("missing")), None);
     }
 }

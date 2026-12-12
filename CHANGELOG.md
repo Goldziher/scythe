@@ -10,22 +10,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `SC-SEC13` (`plpgsql-dynamic-sql-injection`, error, CWE-89, Postgres only)
-  reports `EXECUTE` statements in `LANGUAGE plpgsql` function bodies that
-  build the command string from a function parameter or variable with `||`,
-  `concat` or `format('%s')` instead of `quote_ident` / `quote_literal` /
-  `quote_nullable`, `%I` / `%L` or `USING`. The finding notes when the function
-  is `SECURITY DEFINER`. A body that cannot be tokenized is reported as not
-  inspected (issue #346).
+  reports `EXECUTE` statements in `LANGUAGE plpgsql` function and procedure
+  bodies that build the command string from a function parameter or variable
+  with `||`, `concat` or `format('%s')` instead of `quote_ident` /
+  `quote_literal` / `quote_nullable` (also schema-qualified), `%I` / `%L` or
+  `USING`. A variable is tainted only when it is assigned (`:=`, `=` or
+  `DECLARE v text DEFAULT`) an expression that can carry the tainted text, so
+  `n := strpos(tbl, 'x')` and comparisons do not taint it. Only a cast of the
+  whole operand to a safe type (`::int`, `CAST(x AS bigint)`) sanitizes it.
+  The finding notes when the routine is `SECURITY DEFINER`. The rule uses a
+  hand-written scanner and a single severity (issue #346).
+- `SC-SEC14` (`plpgsql-body-not-inspected`, warn, CWE-89, Postgres only)
+  reports a PL/pgSQL body the `SC-SEC13` scanner cannot read (an unterminated
+  string, quoted identifier or comment), so an unread body is neither an
+  injection error nor a silent pass (issue #346).
 
 ### Fixed
 
 - `SC-SEC08` no longer reports `CROSS JOIN LATERAL` or `JOIN LATERAL ... ON
   true` when the lateral subquery or table function references a column of a
-  preceding `FROM` item. A `LATERAL` item that does not reference the outer
-  row is still reported (issue #313).
+  preceding `FROM` item, nor a table function without `LATERAL`
+  (`FROM t, unnest(t.arr)`, `CROSS JOIN jsonb_array_elements(t.data)`) that
+  does. A table alias declared inside the lateral subquery shadows the outer
+  one. A `LATERAL` item that does not reference the outer row is still
+  reported (issue #313).
 - `SC-P01` no longer warns about an `ORDER BY` without `LIMIT` when every row
   source of the query is a CTE or derived table bounded by `LIMIT` /
-  `FETCH FIRST` (or an aggregate without `GROUP BY`) (issue #315).
+  `FETCH FIRST` (or an aggregate without `GROUP BY`). `LIMIT NULL` and a bare
+  `OFFSET` count as no limit, like `LIMIT ALL` (issue #315).
 
 ## [0.21.1] - 2026-12-02
 

@@ -1,14 +1,14 @@
 ---
 title: Linting
-description: Scythe's 23 built-in lint rules plus sqruff integration for SQL style and formatting.
+description: Scythe's 24 built-in lint rules plus sqruff integration for SQL style and formatting.
 ---
 
-Scythe includes 23 built-in lint rules plus sqruff integration for SQL style and formatting. The same
-`default_registry()` also carries the 36 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`,
-`SC-CHK01`), so `scythe lint` runs all 60 built-in rules together -- see [Audit](/scythe/guide/audit/)
+Scythe includes 24 built-in lint rules plus sqruff integration for SQL style and formatting. The same
+`default_registry()` also carries the 37 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`,
+`SC-CHK01`), so `scythe lint` runs all 61 built-in rules together -- see [Audit](/scythe/guide/audit/)
 for the audit-only catalog.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of that 58. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of that 61. They
 live in separate registries, fire only from [`scythe check`](/scythe/guide/cli-reference/#check), and
 never appear in `scythe lint` or `scythe audit --list-rules` output. See the
 [lint rules reference](/scythe/reference/lint-rules/) for both catalogs.
@@ -137,8 +137,8 @@ performance = "off"     # Disable all performance rules
 | `provenance` | `SC-PRV` | Check-time only: generated artifact vs. current schema/engine/backend/version. Not reachable from `scythe lint`. |
 | `drift` | `SC-DRF` | Check-time only: committed DDL vs. a live database. Not reachable from `scythe lint`. |
 
-`security` and `migration` between them cover 35 of the 60 built-in rules. `provenance` (11 rules) and
-`drift` (7 rules) are counted separately and only fire from `scythe check`; see the
+`security` and `migration` between them cover 36 of the 61 built-in rules. `provenance` (11 rules) and
+`drift` (13 rules) are counted separately and only fire from `scythe check`; see the
 [lint rules reference](/scythe/reference/lint-rules/).
 
 Category-level settings are overridden by rule-level settings.

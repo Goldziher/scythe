@@ -17,7 +17,9 @@ use crate::types::*;
 /// only bounded sources itself (set operations need both sides bounded). A
 /// join of bounded sources is bounded by the product of their limits. Table
 /// functions, plain tables and a recursive CTE's own reference are never
-/// bounded.
+/// bounded. `LIMIT ALL`, `LIMIT NULL` and a bare `OFFSET` are not limits, and
+/// a window `count(*) OVER ()` does not collapse the rows the way an
+/// aggregate does.
 pub struct OrderWithoutLimit;
 
 impl LintRule for OrderWithoutLimit {
@@ -40,8 +42,7 @@ impl LintRule for OrderWithoutLimit {
     fn check_query(&self, ctx: &LintContext<'_>) -> Vec<Violation> {
         if let Statement::Query(query) = ctx.stmt
             && query.order_by.is_some()
-            && query.limit_clause.is_none()
-            && query.fetch.is_none()
+            && !has_row_limit(query)
             && !query_is_bounded(query, &[])
         {
             return vec![Violation {
@@ -91,12 +92,20 @@ fn query_is_bounded<'a>(query: &'a Query, outer: &Scope<'a>) -> bool {
     set_expr_is_bounded(&query.body, &scope)
 }
 
+/// Whether the query caps its own row count. `LIMIT ALL` and `LIMIT NULL`
+/// both mean "no limit", and an `OFFSET` alone caps nothing.
 fn has_row_limit(query: &Query) -> bool {
     query.fetch.is_some()
-        || matches!(
-            query.limit_clause,
-            Some(LimitClause::LimitOffset { limit: Some(_), .. } | LimitClause::OffsetCommaLimit { .. })
-        )
+        || match &query.limit_clause {
+            Some(LimitClause::LimitOffset { limit: Some(limit), .. } | LimitClause::OffsetCommaLimit { limit, .. }) => {
+                !is_null_literal(limit)
+            }
+            _ => false,
+        }
+}
+
+fn is_null_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(ValueWithSpan { value: Value::Null, .. }))
 }
 
 fn set_expr_is_bounded<'a>(set_expr: &'a SetExpr, scope: &Scope<'a>) -> bool {
@@ -410,6 +419,9 @@ mod tests {
             "WITH a AS (SELECT id FROM users LIMIT 5), b AS (SELECT id FROM a) SELECT id FROM b ORDER BY id;",
             "WITH a AS (SELECT id FROM users LIMIT 5), b AS (SELECT id FROM users LIMIT 3) SELECT a.id FROM a JOIN b ON b.id = a.id ORDER BY a.id;",
             "WITH a AS (SELECT id FROM users LIMIT 5), b AS (SELECT id FROM users LIMIT 3) SELECT id FROM (SELECT id FROM a UNION ALL SELECT id FROM b) u ORDER BY id;",
+            "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5 LIMIT 5) SELECT n FROM t ORDER BY n;",
+            "SELECT count(*) AS n FROM users ORDER BY n;",
+            "SELECT id FROM users ORDER BY id LIMIT 10;",
         ] {
             assert_eq!(order_without_limit_count(sql), 0, "unexpected SC-P01 for: {sql}");
         }
@@ -425,6 +437,15 @@ mod tests {
             "SELECT id FROM (SELECT id FROM users) sub ORDER BY id;",
             "WITH a AS (SELECT id FROM users LIMIT 5) SELECT id FROM (SELECT id FROM a UNION ALL SELECT id FROM users) u ORDER BY id;",
             "WITH a AS (SELECT id FROM users LIMIT 5) SELECT id FROM users ORDER BY id;",
+            "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n FROM t ORDER BY n;",
+            "WITH r AS (SELECT id FROM users LIMIT ALL) SELECT id FROM r ORDER BY id;",
+            "WITH r AS (SELECT id FROM users LIMIT NULL) SELECT id FROM r ORDER BY id;",
+            "SELECT id FROM users ORDER BY id LIMIT ALL;",
+            "SELECT id FROM users ORDER BY id LIMIT NULL;",
+            "SELECT id FROM users ORDER BY id OFFSET 5;",
+            "WITH c AS (SELECT count(*) OVER () AS n FROM users) SELECT n FROM c ORDER BY n;",
+            "SELECT count(*) OVER () AS n FROM users ORDER BY n;",
+            "SELECT name, count(*) AS n FROM users GROUP BY name ORDER BY n;",
         ] {
             assert_eq!(order_without_limit_count(sql), 1, "expected SC-P01 for: {sql}");
         }

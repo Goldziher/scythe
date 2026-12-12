@@ -1,101 +1,91 @@
-//! Matcher `"plpgsql_dynamic_sql"` — SC-SEC13 plpgsql-dynamic-sql-injection.
+//! Matchers `"plpgsql_dynamic_sql"` (SC-SEC13 plpgsql-dynamic-sql-injection)
+//! and `"plpgsql_body_unreadable"` (SC-SEC14 plpgsql-body-not-inspected).
 //!
-//! No `matcher_args`. Fires once per `EXECUTE` statement inside a
-//! `CREATE FUNCTION ... LANGUAGE plpgsql` body whose command string embeds a
-//! tainted value without quoting it. Emits a `msg` binding with the full
-//! message, like `cartesian_join`.
+//! No `matcher_args`. `plpgsql_dynamic_sql` fires once per `EXECUTE`
+//! statement inside the `LANGUAGE plpgsql` body of a `CREATE FUNCTION` or
+//! `CREATE PROCEDURE` whose command string embeds a tainted value without
+//! quoting it. It emits a `msg` binding with the full message, like
+//! `cartesian_join`. `plpgsql_body_unreadable` fires for a body the
+//! hand-written lexer cannot read, which SC-SEC13 then skips, so a body that
+//! was not inspected is never mistaken for a clean one.
 //!
 //! The body is lexed (`audit::plpgsql_scan`), not parsed, so the analysis is
 //! deliberately conservative:
 //!
 //! - Tainted values are the text-like named input parameters (numeric,
 //!   boolean, date/time, uuid and `OUT` parameters are excluded), `$n`
-//!   references to them, and local variables assigned with `:=` from an
-//!   expression that interpolates a tainted value unquoted. `SELECT ... INTO`
-//!   and `FOR ... IN` targets are not tracked.
+//!   references to them, and local variables assigned (`:=`, `=` or
+//!   `DECLARE v t DEFAULT`) from an expression that can carry tainted text:
+//!   a tainted name, a `||` chain, a text cast, or a call to a text-producing
+//!   function such as `format`, `concat`, `lower` or `replace`. Comparisons,
+//!   `LIKE`, `strpos` and other calls do not propagate taint. `SELECT ...
+//!   INTO` and `FOR ... IN` targets are not tracked.
 //! - A value is interpolated unquoted when it appears as an operand of `||`,
 //!   as an argument of `concat` / `concat_ws` or any other function that is
 //!   not a sanitizer, as the whole command (`EXECUTE sql`), or as an argument
 //!   consumed by a `%s` specifier of `format`.
 //! - It is quoted, and ignored, inside `quote_ident`, `quote_literal`,
-//!   `quote_nullable`, for `%I` / `%L` specifiers, when cast to a type that
-//!   cannot carry SQL (`::int`, `::bigint`, `::numeric`, `::boolean`,
-//!   `::regclass`, `::uuid`, ...), and when passed through `USING`.
+//!   `quote_nullable` (optionally schema-qualified, e.g. `pg_catalog.`), for
+//!   `%I` / `%L` specifiers, when the whole operand is cast to a type that
+//!   cannot carry SQL (`::int`, `CAST(x AS bigint)`, `::regclass`, `::uuid`,
+//!   ...), and when passed through `USING`.
 //! - Not detected: a non-literal `format` string combined with tainted
 //!   arguments, dynamic SQL in `LANGUAGE sql` or `DO` blocks, values read
 //!   from tables, and taint that flows through `SELECT ... INTO`.
-//!
-//! A body that cannot be lexed is reported instead of silently passing.
 
 use std::collections::BTreeSet;
 
-use sqlparser::ast::{
-    ArgMode, CreateFunction, CreateFunctionBody, Expr, FunctionSecurity, OperateFunctionArg, Statement, Value,
-};
-
-use crate::audit::plpgsql_scan::{Token, find_top, matching_paren, split_top, tokenize};
+use crate::audit::plpgsql_routine::{Routine, SAFE_TYPES, plpgsql_routine};
+use crate::audit::plpgsql_scan::{Token, find_top, matching_paren, rfind_top, split_top, tokenize};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 const SANITIZERS: &[&str] = &["quote_ident", "quote_literal", "quote_nullable"];
 
 /// Functions whose result cannot carry attacker-controlled SQL text.
-const SAFE_RESULT_FUNCTIONS: &[&str] = &["length", "char_length", "octet_length", "cardinality", "md5"];
-
-/// Types a cast to which makes an interpolated value harmless.
-const SAFE_CAST_TYPES: &[&str] = &[
-    "int",
-    "int2",
-    "int4",
-    "int8",
-    "integer",
-    "smallint",
-    "bigint",
-    "numeric",
-    "decimal",
-    "real",
-    "float",
-    "float4",
-    "float8",
-    "double",
-    "boolean",
-    "bool",
-    "regclass",
-    "regtype",
-    "regproc",
-    "regprocedure",
-    "oid",
-    "uuid",
+const SAFE_RESULT_FUNCTIONS: &[&str] = &[
+    "length",
+    "char_length",
+    "octet_length",
+    "cardinality",
+    "md5",
+    "strpos",
+    "position",
 ];
 
-/// Leading words of a parameter type that cannot carry attacker-controlled SQL.
-const SAFE_PARAM_TYPES: &[&str] = &[
-    "int",
-    "int2",
-    "int4",
-    "int8",
-    "integer",
-    "smallint",
-    "bigint",
-    "numeric",
-    "decimal",
-    "real",
-    "float",
-    "float4",
-    "float8",
-    "double",
-    "boolean",
-    "bool",
-    "uuid",
-    "date",
-    "time",
-    "timetz",
-    "timestamp",
-    "timestamptz",
-    "interval",
-    "oid",
-    "regclass",
+/// Functions whose result is built from the text of their arguments.
+const TEXT_FUNCTIONS: &[&str] = &[
+    "format",
+    "concat",
+    "concat_ws",
+    "replace",
+    "lower",
+    "upper",
+    "trim",
+    "btrim",
+    "ltrim",
+    "rtrim",
+    "substr",
+    "substring",
+    "left",
+    "right",
+    "lpad",
+    "rpad",
+    "regexp_replace",
+    "translate",
+    "string_agg",
+    "array_to_string",
+    "cast",
 ];
+
+/// Operators that make an expression a boolean, which cannot carry SQL text.
+const COMPARISON_PUNCTS: &[&str] = &["=", "<>", "!=", "<", ">", "<=", ">="];
+
+/// Words that make an expression a boolean, which cannot carry SQL text.
+const COMPARISON_WORDS: &[&str] = &["like", "ilike", "in", "is", "between", "similar", "and", "or"];
+
+/// Words that may follow the first word of a multi-word type name.
+const TYPE_TAIL_WORDS: &[&str] = &["precision", "varying", "with", "without", "time", "zone"];
 
 /// Words after which a new statement (or a statement-like clause) starts, so
 /// an `EXECUTE` following one is the dynamic-SQL statement.
@@ -109,73 +99,53 @@ const EXECUTE_LEADERS: &[&str] = &["then", "else", "loop", "begin", "in", "query
 /// Words that end the command string of an `EXECUTE`.
 const COMMAND_TERMINATORS: &[&str] = &["into", "using", "loop"];
 
+/// SC-SEC13: one hit per `EXECUTE` that interpolates a tainted value unquoted.
 pub fn match_plpgsql_dynamic_sql(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
-    let Statement::CreateFunction(function) = ctx.stmt else {
+    let Some(routine) = plpgsql_routine(ctx.sql, ctx.stmt) else {
         return Vec::new();
     };
-    let Some(source) = plpgsql_source(function) else {
+    let Ok(tokens) = tokenize(&routine.body) else {
         return Vec::new();
     };
-    let name = function.name.to_string();
-    let tokens = match tokenize(source) {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            return vec![message_hit(format!(
-                "function `{name}` body could not be inspected ({error}); its dynamic EXECUTE statements were not checked for SQL injection"
-            ))];
-        }
-    };
-    let mut scope = Scope::for_function(function);
     let statements = split_top(&tokens, ";");
-    scope.propagate_through_assignments(&statements);
-    let context = match function.security {
-        Some(FunctionSecurity::Definer) => {
-            " — the function is SECURITY DEFINER, so injected SQL runs with its owner's privileges"
-        }
-        _ => "",
-    };
+    let mut taint = Taint::for_routine(&routine);
+    taint.propagate_through_assignments(&statements);
     statements
         .iter()
         .flat_map(|statement| execute_commands(statement))
-        .filter_map(|command| scope.describe_unsafe(command))
-        .map(|names| {
-            message_hit(format!(
-                "function `{name}` passes {names} into EXECUTE without quote_ident/quote_literal, format %I/%L or USING (SQL injection){context}"
-            ))
-        })
+        .filter_map(|command| taint.describe_unsafe(command))
+        .map(|names| message_hit(injection_message(&routine, &names)))
         .collect()
+}
+
+/// SC-SEC14: one hit for a PL/pgSQL body that cannot be tokenized.
+pub fn match_plpgsql_body_unreadable(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
+    let Some(routine) = plpgsql_routine(ctx.sql, ctx.stmt) else {
+        return Vec::new();
+    };
+    match tokenize(&routine.body) {
+        Ok(_) => Vec::new(),
+        Err(error) => vec![message_hit(format!(
+            "{} `{}` body could not be inspected ({error}); its dynamic EXECUTE statements were not checked for SQL injection",
+            routine.kind, routine.name
+        ))],
+    }
+}
+
+fn injection_message(routine: &Routine, names: &str) -> String {
+    let context = if routine.definer {
+        " — the routine is SECURITY DEFINER, so injected SQL runs with its owner's privileges"
+    } else {
+        ""
+    };
+    format!(
+        "{} `{}` passes {names} into EXECUTE without quote_ident/quote_literal, format %I/%L or USING (SQL injection){context}",
+        routine.kind, routine.name
+    )
 }
 
 fn message_hit(message: String) -> MatcherHit {
     MatcherHit::with_binding("msg", message)
-}
-
-/// The body of a `LANGUAGE plpgsql` function, when it is a string literal.
-fn plpgsql_source(function: &CreateFunction) -> Option<&str> {
-    let is_plpgsql = function
-        .language
-        .as_ref()
-        .is_some_and(|language| language.value.eq_ignore_ascii_case("plpgsql"));
-    if !is_plpgsql {
-        return None;
-    }
-    match function.function_body.as_ref()? {
-        CreateFunctionBody::AsBeforeOptions { body, .. } | CreateFunctionBody::AsAfterOptions(body) => {
-            string_literal(body)
-        }
-        _ => None,
-    }
-}
-
-fn string_literal(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Value(value) => match &value.value {
-            Value::DollarQuotedString(quoted) => Some(quoted.value.as_str()),
-            Value::SingleQuotedString(text) => Some(text.as_str()),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// The command-string tokens of every dynamic `EXECUTE` in one statement.
@@ -199,76 +169,91 @@ fn starts_dynamic_command(statement: &[Token], index: usize) -> bool {
     }
 }
 
-/// Which names carry attacker-controlled text inside one function.
-struct Scope {
-    /// Lower-cased unqualified function name, for `function.param` references.
+/// Which names carry attacker-controlled text inside one routine.
+struct Taint {
+    /// Normalized unqualified routine name, for `routine.param` references.
     function: String,
-    tainted: BTreeSet<String>,
-    tainted_positions: BTreeSet<usize>,
+    names: BTreeSet<String>,
+    positions: BTreeSet<usize>,
 }
 
-impl Scope {
-    fn for_function(function: &CreateFunction) -> Self {
-        let name = function
-            .name
-            .0
-            .last()
-            .and_then(|part| part.as_ident())
-            .map(|ident| ident.value.to_lowercase())
-            .unwrap_or_default();
-        let inputs = function
-            .args
+impl Taint {
+    fn for_routine(routine: &Routine) -> Self {
+        let mut names = BTreeSet::new();
+        let mut positions = BTreeSet::new();
+        for (index, input) in routine
+            .inputs
             .iter()
-            .flatten()
-            .filter(|arg| !matches!(arg.mode, Some(ArgMode::Out)));
-        let mut tainted = BTreeSet::new();
-        let mut tainted_positions = BTreeSet::new();
-        for (index, arg) in inputs.enumerate() {
-            if !carries_text(arg) {
-                continue;
-            }
-            tainted_positions.insert(index + 1);
-            tainted.extend(arg.name.iter().map(|ident| ident.value.to_lowercase()));
+            .enumerate()
+            .filter(|(_, input)| input.carries_text)
+        {
+            positions.insert(index + 1);
+            names.extend(input.name.clone());
         }
         Self {
-            function: name,
-            tainted,
-            tainted_positions,
+            function: routine.short_name.clone(),
+            names,
+            positions,
         }
     }
 
-    /// Mark variables assigned with `:=` from an unsafe expression as tainted,
-    /// until no further variable changes.
+    /// Mark variables assigned from an expression that can carry tainted text
+    /// as tainted, until no further variable changes.
     fn propagate_through_assignments(&mut self, statements: &[&[Token]]) {
         let assignments: Vec<(String, &[Token])> = statements.iter().filter_map(|s| assignment(s)).collect();
         loop {
+            let walk = self.walk(Flow::Value);
             let newly_tainted: Vec<String> = assignments
                 .iter()
-                .filter(|(variable, _)| !self.tainted.contains(variable))
-                .filter(|(_, value)| !self.unsafe_names(value).is_empty())
+                .filter(|(variable, _)| !self.names.contains(variable))
+                .filter(|(_, value)| !walk.unsafe_names(value).is_empty())
                 .map(|(variable, _)| variable.clone())
                 .collect();
             if newly_tainted.is_empty() {
                 return;
             }
-            self.tainted.extend(newly_tainted);
+            self.names.extend(newly_tainted);
         }
     }
 
     /// The tainted names of `command`, formatted for the message.
     fn describe_unsafe(&self, command: &[Token]) -> Option<String> {
-        let names = self.unsafe_names(command);
+        let names = self.walk(Flow::Command).unsafe_names(command);
         if names.is_empty() {
             return None;
         }
         Some(names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "))
     }
 
+    fn walk(&self, flow: Flow) -> Walk<'_> {
+        Walk { taint: self, flow }
+    }
+}
+
+/// What an expression is evaluated for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// The expression is (part of) a command string passed to `EXECUTE`: any
+    /// function that is not a sanitizer can pass tainted text through.
+    Command,
+    /// The expression is assigned to a variable: only text-producing
+    /// functions pass tainted text through.
+    Value,
+}
+
+/// Walks token slices looking for tainted names that are interpolated
+/// unquoted.
+struct Walk<'a> {
+    taint: &'a Taint,
+    flow: Flow,
+}
+
+impl Walk<'_> {
     /// Tainted names that `tokens` interpolates without quoting them.
     fn unsafe_names(&self, tokens: &[Token]) -> BTreeSet<String> {
         split_top(tokens, "||")
             .into_iter()
-            .filter(|operand| !has_safe_cast(operand))
+            .filter(|operand| !is_harmless(operand))
             .flat_map(|operand| self.operand_names(operand))
             .collect()
     }
@@ -285,16 +270,9 @@ impl Scope {
     /// Inspect the token at `i`; return the index to continue from.
     fn visit(&self, tokens: &[Token], i: usize, found: &mut Vec<String>) -> usize {
         match &tokens[i] {
-            Token::Word(word) if tokens.get(i + 1).is_some_and(|t| t.is_punct("(")) => {
-                let Some(close) = matching_paren(tokens, i + 1) else {
-                    return tokens.len();
-                };
-                found.extend(self.call_names(word, &tokens[i + 2..close]));
-                close + 1
-            }
-            Token::Word(word) => self.visit_word(word, tokens, i, found),
+            Token::Word(_) | Token::QuotedIdent(_) => self.visit_name(tokens, i, found),
             Token::Positional(n) => {
-                if self.tainted_positions.contains(n) {
+                if self.taint.positions.contains(n) {
                     found.push(format!("${n}"));
                 }
                 i + 1
@@ -311,21 +289,38 @@ impl Scope {
         }
     }
 
-    fn visit_word(&self, word: &str, tokens: &[Token], i: usize, found: &mut Vec<String>) -> usize {
-        let qualified = match (tokens.get(i + 1), tokens.get(i + 2)) {
-            (Some(dot), Some(Token::Word(field))) if dot.is_punct(".") => Some(field),
-            _ => None,
+    fn visit_name(&self, tokens: &[Token], i: usize, found: &mut Vec<String>) -> usize {
+        let Some((function, open)) = call_at(tokens, i) else {
+            return self.visit_reference(tokens, i, found);
         };
-        let Some(field) = qualified else {
-            if self.tainted.contains(word) {
-                found.push(word.to_string());
+        let Some(close) = matching_paren(tokens, open) else {
+            return tokens.len();
+        };
+        found.extend(self.call_names(function, &tokens[open + 1..close]));
+        close + 1
+    }
+
+    /// A bare name, or `qualifier.name` where the qualifier is the routine
+    /// itself or a record variable.
+    fn visit_reference(&self, tokens: &[Token], i: usize, found: &mut Vec<String>) -> usize {
+        let Some(name) = ident_name(&tokens[i]) else {
+            return i + 1;
+        };
+        let field = tokens
+            .get(i + 1)
+            .filter(|token| token.is_punct("."))
+            .and_then(|_| tokens.get(i + 2))
+            .and_then(ident_name);
+        let Some(field) = field else {
+            if self.taint.names.contains(name) {
+                found.push(name.to_string());
             }
             return i + 1;
         };
-        if word == self.function && self.tainted.contains(field) {
-            found.push(field.clone());
-        } else if self.tainted.contains(word) {
-            found.push(word.to_string());
+        if name == self.taint.function && self.taint.names.contains(field) {
+            found.push(field.to_string());
+        } else if self.taint.names.contains(name) {
+            found.push(name.to_string());
         }
         i + 3
     }
@@ -336,6 +331,9 @@ impl Scope {
         }
         if function == "format" {
             return self.format_names(arguments);
+        }
+        if self.flow == Flow::Value && !TEXT_FUNCTIONS.contains(&function) {
+            return Vec::new();
         }
         split_top(arguments, ",")
             .into_iter()
@@ -361,45 +359,120 @@ impl Scope {
     }
 }
 
-/// Whether a parameter's type can hold arbitrary text.
-fn carries_text(arg: &OperateFunctionArg) -> bool {
-    let rendered = arg.data_type.to_string().to_lowercase();
-    let base = rendered
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .next()
-        .unwrap_or_default();
-    !SAFE_PARAM_TYPES.contains(&base)
+/// The name an identifier token resolves to: unquoted words are already
+/// lower-cased, quoted identifiers keep their case.
+fn ident_name(token: &Token) -> Option<&str> {
+    match token {
+        Token::Word(name) | Token::QuotedIdent(name) => Some(name.as_str()),
+        _ => None,
+    }
 }
 
-/// `(variable, value)` of a `variable := value` statement.
+/// The function and the index of its `(` when the word at `i` starts a call,
+/// `name(` or `schema.name(`.
+fn call_at(tokens: &[Token], i: usize) -> Option<(&str, usize)> {
+    let Token::Word(word) = &tokens[i] else {
+        return None;
+    };
+    match (tokens.get(i + 1), tokens.get(i + 2), tokens.get(i + 3)) {
+        (Some(open), ..) if open.is_punct("(") => Some((word.as_str(), i + 1)),
+        (Some(dot), Some(Token::Word(function)), Some(open)) if dot.is_punct(".") && open.is_punct("(") => {
+            Some((function.as_str(), i + 3))
+        }
+        _ => None,
+    }
+}
+
+/// `(variable, value)` of the first assignment in a statement: `variable :=
+/// value`, `variable = value`, or `variable type DEFAULT value`.
 fn assignment(statement: &[Token]) -> Option<(String, &[Token])> {
-    let assign = find_top(statement, 0, |token| token.is_punct(":="))?;
-    let start = statement[..assign]
+    let mut from = 0;
+    while let Some(operator) = find_top(statement, from, is_assignment_operator) {
+        if let Some(variable) = assigned_variable(statement, operator) {
+            return Some((variable, &statement[operator + 1..]));
+        }
+        from = operator + 1;
+    }
+    None
+}
+
+fn is_assignment_operator(token: &Token) -> bool {
+    token.is_punct(":=") || token.is_punct("=") || token.is_word("default")
+}
+
+/// The variable the operator at `operator` assigns to. The variable starts
+/// the statement, or the clause after the last opener (`THEN`, `LOOP`, a
+/// label, ...); a bare `=` is only an assignment right after the variable.
+fn assigned_variable(statement: &[Token], operator: usize) -> Option<String> {
+    let start = statement[..operator]
         .iter()
         .rposition(|token| token.is_punct(">>") || STATEMENT_OPENERS.iter().any(|word| token.is_word(word)))
         .map_or(0, |opener| opener + 1);
-    let Some(Token::Word(variable)) = statement.get(start).filter(|_| start < assign) else {
+    let misplaced_equals = statement[operator].is_punct("=") && start + 1 != operator;
+    if start >= operator || misplaced_equals {
         return None;
-    };
-    Some((variable.clone(), &statement[assign + 1..]))
+    }
+    ident_name(&statement[start]).map(str::to_string)
 }
 
-/// Whether the operand ends in a cast to a type that cannot carry SQL.
-fn has_safe_cast(operand: &[Token]) -> bool {
-    let mut depth = 0isize;
-    for (i, token) in operand.iter().enumerate() {
-        match token {
-            Token::Punct("(") => depth += 1,
-            Token::Punct(")") => depth -= 1,
-            Token::Punct("::") if depth == 0 => {
-                if matches!(operand.get(i + 1), Some(Token::Word(ty)) if SAFE_CAST_TYPES.contains(&ty.as_str())) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
+/// Whether an operand cannot carry SQL text: a boolean expression, or a value
+/// cast to a type that cannot carry SQL.
+fn is_harmless(operand: &[Token]) -> bool {
+    has_safe_cast(operand) || is_predicate(operand)
+}
+
+/// A top-level comparison makes the operand a boolean, unless a `CASE` could
+/// still yield text from one of its branches.
+fn is_predicate(operand: &[Token]) -> bool {
+    find_top(operand, 0, |token| token.is_word("case")).is_none() && find_top(operand, 0, is_comparison).is_some()
+}
+
+fn is_comparison(token: &Token) -> bool {
+    match token {
+        Token::Punct(punct) => COMPARISON_PUNCTS.contains(punct),
+        Token::Word(word) => COMPARISON_WORDS.contains(&word.as_str()),
+        _ => false,
     }
-    false
+}
+
+/// Whether the whole operand is cast to a type that cannot carry SQL, with
+/// `value::type` or `CAST(value AS type)`.
+fn has_safe_cast(operand: &[Token]) -> bool {
+    ends_in_safe_cast(operand) || is_safe_cast_call(operand)
+}
+
+fn ends_in_safe_cast(operand: &[Token]) -> bool {
+    rfind_top(operand, |token| token.is_punct("::")).is_some_and(|cast| is_safe_type(&operand[cast + 1..]))
+}
+
+fn is_safe_cast_call(operand: &[Token]) -> bool {
+    let [Token::Word(function), open, inner @ .., close] = operand else {
+        return false;
+    };
+    function == "cast"
+        && open.is_punct("(")
+        && close.is_punct(")")
+        && matching_paren(operand, 1) == Some(operand.len() - 1)
+        && rfind_top(inner, |token| token.is_word("as")).is_some_and(|at| is_safe_type(&inner[at + 1..]))
+}
+
+/// Whether `type_tokens` is exactly one safe type: its name, then nothing, a
+/// `(modifier)`, or the trailing words of a multi-word name.
+fn is_safe_type(type_tokens: &[Token]) -> bool {
+    let Some((Token::Word(name), tail)) = type_tokens.split_first() else {
+        return false;
+    };
+    SAFE_TYPES.contains(&name.as_str()) && type_tail_is_plain(tail)
+}
+
+fn type_tail_is_plain(tail: &[Token]) -> bool {
+    match tail.first() {
+        None => true,
+        Some(open) if open.is_punct("(") => matching_paren(tail, 0) == Some(tail.len() - 1),
+        Some(_) => tail
+            .iter()
+            .all(|token| matches!(token, Token::Word(word) if TYPE_TAIL_WORDS.contains(&word.as_str()))),
+    }
 }
 
 /// Skip the type name (and optional `(n)` modifier) after `::`.
@@ -411,6 +484,15 @@ fn skip_type(tokens: &[Token], from: usize) -> usize {
         }
         _ => after_name,
     }
+}
+
+/// One `%` specifier of a `format` template.
+struct FormatSpecifier {
+    /// The `n$` position, when given.
+    explicit_position: Option<usize>,
+    /// Whether a `*` width consumes an argument.
+    star_width: bool,
+    kind: char,
 }
 
 /// 1-based argument positions consumed by `%s` specifiers of a `format`
@@ -427,36 +509,21 @@ fn raw_format_arguments(template: &str) -> Vec<usize> {
             i += 1;
             continue;
         }
-        i += 1;
-        let digits: String = chars[i..].iter().take_while(|c| c.is_ascii_digit()).collect();
-        let explicit = (chars.get(i + digits.len()) == Some(&'$'))
-            .then(|| digits.parse::<usize>().ok())
-            .flatten();
-        if explicit.is_some() {
-            i += digits.len() + 1;
-        }
-        if chars.get(i) == Some(&'-') {
-            i += 1;
-        }
-        if chars.get(i) == Some(&'*') {
-            next += 1;
-            i += 1;
-        }
-        while chars.get(i).is_some_and(char::is_ascii_digit) {
-            i += 1;
-        }
-        let Some(&kind) = chars.get(i) else {
+        let Some((specifier, end)) = read_specifier(&chars, i + 1) else {
             break;
         };
-        i += 1;
-        if kind == '%' {
+        i = end;
+        if specifier.star_width {
+            next += 1;
+        }
+        if specifier.kind == '%' {
             continue;
         }
-        let position = explicit.unwrap_or_else(|| {
+        let position = specifier.explicit_position.unwrap_or_else(|| {
             next += 1;
             next - 1
         });
-        if kind == 's' {
+        if specifier.kind == 's' {
             positions.push(position);
         }
     }
@@ -464,18 +531,62 @@ fn raw_format_arguments(template: &str) -> Vec<usize> {
     positions
 }
 
+/// Read the specifier that follows a `%` at `from`; return it and the index
+/// after its type character, or `None` when the template ends first.
+fn read_specifier(chars: &[char], from: usize) -> Option<(FormatSpecifier, usize)> {
+    let (explicit_position, mut i) = read_explicit_position(chars, from);
+    if chars.get(i) == Some(&'-') {
+        i += 1;
+    }
+    let star_width = chars.get(i) == Some(&'*');
+    if star_width {
+        i += 1;
+    }
+    while chars.get(i).is_some_and(char::is_ascii_digit) {
+        i += 1;
+    }
+    let kind = *chars.get(i)?;
+    Some((
+        FormatSpecifier {
+            explicit_position,
+            star_width,
+            kind,
+        },
+        i + 1,
+    ))
+}
+
+/// A leading `n$` position and the index after it, or `None` and `from`.
+fn read_explicit_position(chars: &[char], from: usize) -> (Option<usize>, usize) {
+    let digits: String = chars[from..].iter().take_while(|c| c.is_ascii_digit()).collect();
+    let after_digits = from + digits.len();
+    if chars.get(after_digits) != Some(&'$') {
+        return (None, from);
+    }
+    match digits.parse::<usize>() {
+        Ok(position) => (Some(position), after_digits + 1),
+        Err(_) => (None, from),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::registry::MatcherFn;
     use scythe_core::analyzer::AnalyzedQuery;
     use scythe_core::catalog::Catalog;
     use scythe_core::dialect::SqlDialect;
     use scythe_core::parser::{Annotations, QueryCommand};
+    use sqlparser::ast::{
+        ArgMode, ConditionalStatements, CreateProcedureBody, DataType, Ident, ObjectName, ProcedureParam, Statement,
+    };
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
-    fn make_parts(sql: &str) -> (Statement, AnalyzedQuery, Catalog, Annotations) {
-        let stmt = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().remove(0);
+    const DEFINER_SUFFIX: &str = " — the routine is SECURITY DEFINER, so injected SQL runs with its owner's privileges";
+
+    /// Messages `matcher` produces for `stmt`, whose source text is `sql`.
+    fn run(matcher: MatcherFn, sql: &str, stmt: &Statement) -> Vec<String> {
         let analyzed = AnalyzedQuery::build(|aq| {
             aq.name = "q".to_string();
             aq.command = QueryCommand::Exec;
@@ -504,29 +615,69 @@ mod tests {
             positional_param_docs: vec![],
             custom: vec![],
         };
-        (stmt, analyzed, catalog, annotations)
-    }
-
-    /// Messages the matcher produces for `CREATE FUNCTION f(<params>) ... <body>`.
-    fn messages(params: &str, attributes: &str, body: &str) -> Vec<String> {
-        let sql = format!("CREATE FUNCTION f({params}) RETURNS void LANGUAGE plpgsql {attributes} AS $fn$ {body} $fn$");
-        messages_for(&sql)
-    }
-
-    fn messages_for(sql: &str) -> Vec<String> {
-        let (stmt, analyzed, catalog, annotations) = make_parts(sql);
         let ctx = LintContext {
             sql,
-            stmt: &stmt,
+            stmt,
             analyzed: &analyzed,
             catalog: &catalog,
             annotations: &annotations,
             dialect: SqlDialect::PostgreSQL,
         };
-        match_plpgsql_dynamic_sql(&ctx, &toml::Table::new())
+        matcher(&ctx, &toml::Table::new())
             .into_iter()
             .map(|hit| hit.bindings["msg"].clone())
             .collect()
+    }
+
+    fn run_sql(matcher: MatcherFn, sql: &str) -> Vec<String> {
+        let stmt = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().remove(0);
+        run(matcher, sql, &stmt)
+    }
+
+    fn function_sql(params: &str, attributes: &str, body: &str) -> String {
+        format!("CREATE FUNCTION f({params}) RETURNS void LANGUAGE plpgsql {attributes} AS $fn$ {body} $fn$")
+    }
+
+    /// Injection messages for `CREATE FUNCTION f(<params>) ... <body>`.
+    fn messages(params: &str, attributes: &str, body: &str) -> Vec<String> {
+        run_sql(match_plpgsql_dynamic_sql, &function_sql(params, attributes, body))
+    }
+
+    /// Unreadable-body messages for `CREATE FUNCTION f(<params>) ... <body>`.
+    fn unreadable(params: &str, body: &str) -> Vec<String> {
+        run_sql(match_plpgsql_body_unreadable, &function_sql(params, "", body))
+    }
+
+    fn text_param(name: &str) -> ProcedureParam {
+        ProcedureParam {
+            name: Ident::new(name),
+            data_type: DataType::Text,
+            mode: None,
+            default: None,
+        }
+    }
+
+    /// Messages for a `CREATE PROCEDURE purge(<params>) LANGUAGE plpgsql ...`
+    /// statement. `sqlparser` does not parse a dollar-quoted procedure body,
+    /// so the statement is built by hand next to its source text.
+    fn procedure_messages(matcher: MatcherFn, attributes: &str, body: &str) -> Vec<String> {
+        let sql = format!("CREATE PROCEDURE purge(tbl text) LANGUAGE plpgsql {attributes} AS $fn$ {body} $fn$");
+        let stmt = Statement::CreateProcedure {
+            or_alter: false,
+            name: ObjectName::from(vec![Ident::new("purge")]),
+            params: Some(vec![
+                text_param("tbl"),
+                ProcedureParam {
+                    name: Ident::new("n"),
+                    data_type: DataType::Text,
+                    mode: Some(ArgMode::Out),
+                    default: None,
+                },
+            ]),
+            language: Some(Ident::new("plpgsql")),
+            body: CreateProcedureBody::As(ConditionalStatements::Sequence { statements: vec![] }),
+        };
+        run(matcher, &sql, &stmt)
     }
 
     #[test]
@@ -538,9 +689,9 @@ mod tests {
         );
         assert_eq!(
             found,
-            vec![
-                "function `f` passes `name`, `tbl` into EXECUTE without quote_ident/quote_literal, format %I/%L or USING (SQL injection) — the function is SECURITY DEFINER, so injected SQL runs with its owner's privileges"
-            ]
+            vec![format!(
+                "function `f` passes `name`, `tbl` into EXECUTE without quote_ident/quote_literal, format %I/%L or USING (SQL injection){DEFINER_SUFFIX}"
+            )]
         );
     }
 
@@ -570,6 +721,16 @@ mod tests {
             ),
             (
                 "tbl text",
+                "BEGIN IF true THEN NULL; ELSIF true THEN EXECUTE 'TRUNCATE ' || tbl; END IF; END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
+                "BEGIN PERFORM 1; EXCEPTION WHEN others THEN EXECUTE 'TRUNCATE ' || tbl; END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
                 "BEGIN RETURN QUERY EXECUTE 'SELECT 1 FROM ' || tbl; END",
                 "`tbl`",
             ),
@@ -594,10 +755,42 @@ mod tests {
             ("tbl text", "BEGIN EXECUTE 'SELECT * FROM ' || tbl::text; END", "`tbl`"),
             (
                 "tbl text",
+                "BEGIN EXECUTE 'SELECT * FROM ' || CAST(tbl AS text); END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
                 "BEGIN EXECUTE 'SELECT * FROM ' || tbl INTO STRICT total; END",
                 "`tbl`",
             ),
             ("tbl text", "<<main>> BEGIN EXECUTE 'DROP TABLE ' || tbl; END", "`tbl`"),
+            (
+                "tbl text",
+                "BEGIN EXECUTE pg_catalog.format('SELECT * FROM %s', tbl); END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE 'SELECT * FROM ' || pg_catalog.lower(tbl); END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE 'SELECT ' || CASE WHEN tbl IS NULL THEN 'x' ELSE tbl END; END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE 'SELECT ' || CASE WHEN 1::int > 0 THEN tbl END; END",
+                "`tbl`",
+            ),
+            ("tbl text", "BEGIN EXECUTE $$SELECT * FROM $$ || tbl; END", "`tbl`"),
+            (
+                "\"Tbl\" text",
+                "BEGIN EXECUTE 'SELECT * FROM ' || \"Tbl\"; END",
+                "`Tbl`",
+            ),
+            ("Tbl text", "BEGIN EXECUTE 'SELECT * FROM ' || \"tbl\"; END", "`tbl`"),
         ] {
             let found = messages(params, "", body);
             assert_eq!(found.len(), 1, "expected one finding for: {body}");
@@ -607,6 +800,54 @@ mod tests {
                 found[0]
             );
             assert!(!found[0].contains("SECURITY DEFINER"), "{body}");
+        }
+    }
+
+    #[test]
+    fn taint_flows_through_assignments_that_can_carry_text() {
+        for body in [
+            "DECLARE sql text; BEGIN sql := tbl; EXECUTE sql; END",
+            "DECLARE sql text; BEGIN sql := 'SELECT ' || tbl; EXECUTE sql; END",
+            "DECLARE sql text; BEGIN sql := lower(tbl); EXECUTE sql; END",
+            "DECLARE sql text; BEGIN sql := format('SELECT %s', tbl); EXECUTE sql; END",
+            "DECLARE sql text; BEGIN sql := concat('SELECT ', tbl); EXECUTE sql; END",
+            "DECLARE sql text; BEGIN sql := replace('SELECT x', 'x', tbl); EXECUTE sql; END",
+            "DECLARE sql text; BEGIN sql := tbl::varchar; EXECUTE sql; END",
+            "DECLARE sql text; BEGIN sql := CAST(tbl AS varchar); EXECUTE sql; END",
+            "DECLARE sql text; BEGIN sql = 'SELECT ' || tbl; EXECUTE sql; END",
+            "DECLARE sql text DEFAULT 'SELECT ' || tbl; BEGIN EXECUTE sql; END",
+            "DECLARE sql text := 'SELECT ' || tbl; BEGIN EXECUTE sql; END",
+            "DECLARE n int; sql text DEFAULT 'SELECT ' || tbl; BEGIN EXECUTE sql; END",
+            "DECLARE sql text; BEGIN IF true THEN sql = 'SELECT ' || tbl; END IF; EXECUTE sql; END",
+            "DECLARE a text; b text; BEGIN a := tbl; b := a; EXECUTE b; END",
+        ] {
+            let found = messages("tbl text", "", body);
+            assert_eq!(found.len(), 1, "expected one finding for: {body}");
+            assert!(
+                found[0].starts_with("function `f` passes `") && !found[0].starts_with("function `f` passes `tbl`"),
+                "the finding must name the variable, not the parameter, for: {body} ({:?})",
+                found[0]
+            );
+        }
+    }
+
+    #[test]
+    fn taint_does_not_flow_through_values_that_cannot_carry_text() {
+        for body in [
+            "DECLARE n int; BEGIN n := strpos(tbl, 'x'); EXECUTE 'SELECT ' || n; END",
+            "DECLARE n int; BEGIN n := position('x' IN tbl); EXECUTE 'SELECT ' || n; END",
+            "DECLARE n int; BEGIN n := length(tbl); EXECUTE 'SELECT ' || n; END",
+            "DECLARE n int; BEGIN n := my_len(tbl); EXECUTE 'SELECT ' || n; END",
+            "DECLARE ok boolean; BEGIN ok := tbl LIKE 'a%'; EXECUTE 'SELECT ' || ok; END",
+            "DECLARE ok boolean; BEGIN ok := (tbl = 'a'); EXECUTE 'SELECT ' || ok; END",
+            "DECLARE ok boolean; BEGIN ok := tbl = 'a'; EXECUTE 'SELECT ' || ok; END",
+            "DECLARE ok boolean; BEGIN ok = tbl IS NULL; EXECUTE 'SELECT ' || ok; END",
+            "DECLARE n int; BEGIN n := tbl::int; EXECUTE 'SELECT ' || n; END",
+            "DECLARE sql text; BEGIN sql = 'SELECT 1'; EXECUTE sql; END",
+            "DECLARE sql text DEFAULT 'SELECT 1'; BEGIN EXECUTE sql; END",
+        ] {
+            let found = messages("tbl text", "", body);
+            assert!(found.is_empty(), "unexpected finding {found:?} for: {body}");
         }
     }
 
@@ -642,6 +883,22 @@ mod tests {
                 "BEGIN EXECUTE format('SELECT * FROM %s', quote_ident(tbl)); END",
             ),
             (
+                "tbl text, name text",
+                "BEGIN EXECUTE 'SELECT * FROM ' || pg_catalog.quote_ident(tbl) || ' WHERE name = ' || pg_catalog.quote_literal(name); END",
+            ),
+            (
+                "name text",
+                "BEGIN EXECUTE 'SELECT ' || pg_catalog.quote_nullable(name); END",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE pg_catalog.format('SELECT * FROM %I', tbl); END",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE pg_catalog.format('SELECT * FROM %s', pg_catalog.quote_ident(tbl)); END",
+            ),
+            (
                 "id bigint, flag boolean",
                 "BEGIN EXECUTE 'SELECT * FROM t WHERE id = ' || id || ' AND ok = ' || flag; END",
             ),
@@ -650,7 +907,32 @@ mod tests {
                 "BEGIN EXECUTE 'SELECT * FROM t WHERE id = ' || raw::bigint; END",
             ),
             ("tbl text", "BEGIN EXECUTE 'SELECT * FROM ' || tbl::regclass; END"),
+            (
+                "tbl text",
+                "BEGIN EXECUTE 'SELECT * FROM t WHERE id = ' || CAST(tbl AS bigint); END",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE 'SELECT * FROM t WHERE x = ' || CAST(tbl AS numeric(10, 2)); END",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE 'SELECT * FROM t WHERE x = ' || tbl::numeric(10, 2); END",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE 'SELECT * FROM t WHERE x = ' || tbl::double precision; END",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE 'SELECT * FROM t WHERE at = ' || (tbl)::timestamptz; END",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE format('SELECT * FROM t WHERE id = %s', tbl::int); END",
+            ),
             ("tbl text", "BEGIN EXECUTE 'SELECT length(' || length(tbl) || ')'; END"),
+            ("tbl text", "BEGIN EXECUTE 'SELECT ' || strpos(tbl, 'x'); END"),
             (
                 "tbl text",
                 "DECLARE sql text := 'SELECT * FROM ' || quote_ident(tbl); BEGIN EXECUTE sql; END",
@@ -666,7 +948,14 @@ mod tests {
                 "DECLARE note text := 'EXECUTE ' || tbl; BEGIN RAISE NOTICE '%', note; END",
             ),
             ("tbl text", "BEGIN PERFORM 1 FROM t WHERE x = tbl; END"),
+            ("tbl text", "BEGIN IF tbl = 'a' THEN NULL; END IF; END"),
             ("OUT tbl text", "BEGIN EXECUTE 'SELECT ' || tbl; END"),
+            (
+                "tbl text",
+                "BEGIN EXECUTE $$SELECT * FROM t WHERE x = 'y' || tbl$$; END",
+            ),
+            ("\"Tbl\" text", "BEGIN EXECUTE 'SELECT * FROM ' || \"tbl\"; END"),
+            ("Tbl text", "BEGIN EXECUTE 'SELECT * FROM ' || \"Tbl\"; END"),
         ] {
             let found = messages(params, "", body);
             assert!(found.is_empty(), "unexpected finding {found:?} for: {body}");
@@ -676,19 +965,96 @@ mod tests {
     #[test]
     fn only_inspects_plpgsql_functions() {
         let sql = "CREATE FUNCTION f(tbl text) RETURNS void LANGUAGE sql AS $$ SELECT 'EXECUTE ' || tbl $$";
-        assert!(messages_for(sql).is_empty());
-        assert!(messages_for("CREATE TABLE t (id int)").is_empty());
+        assert!(run_sql(match_plpgsql_dynamic_sql, sql).is_empty());
+        assert!(run_sql(match_plpgsql_dynamic_sql, "CREATE TABLE t (id int)").is_empty());
+    }
+
+    #[test]
+    fn flags_a_plpgsql_procedure() {
+        let found = procedure_messages(match_plpgsql_dynamic_sql, "", "BEGIN EXECUTE 'DROP TABLE ' || tbl; END");
+        assert_eq!(
+            found,
+            vec![
+                "procedure `purge` passes `tbl` into EXECUTE without quote_ident/quote_literal, format %I/%L or USING (SQL injection)"
+            ]
+        );
+    }
+
+    #[test]
+    fn flags_a_security_definer_procedure() {
+        let found = procedure_messages(
+            match_plpgsql_dynamic_sql,
+            "SECURITY DEFINER",
+            "BEGIN EXECUTE 'DROP TABLE ' || tbl; END",
+        );
+        assert_eq!(
+            found,
+            vec![format!(
+                "procedure `purge` passes `tbl` into EXECUTE without quote_ident/quote_literal, format %I/%L or USING (SQL injection){DEFINER_SUFFIX}"
+            )]
+        );
+    }
+
+    #[test]
+    fn ignores_quoted_and_out_parameters_in_a_procedure() {
+        for body in [
+            "BEGIN EXECUTE 'DROP TABLE ' || quote_ident(tbl); END",
+            "BEGIN EXECUTE format('DROP TABLE %I', tbl); END",
+            "BEGIN EXECUTE 'SELECT ' || n; END",
+        ] {
+            let found = procedure_messages(match_plpgsql_dynamic_sql, "", body);
+            assert!(found.is_empty(), "unexpected finding {found:?} for: {body}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_lexed_is_not_an_injection_finding() {
+        let found = messages("tbl text", "", "BEGIN EXECUTE 'SELECT * FROM ' || tbl; /* open END");
+        assert!(found.is_empty(), "unexpected finding {found:?}");
     }
 
     #[test]
     fn reports_a_body_that_cannot_be_lexed() {
-        let found = messages("tbl text", "", "BEGIN EXECUTE 'SELECT * FROM ' || tbl; /* open END");
+        for (body, reason) in [
+            (
+                "BEGIN EXECUTE 'SELECT * FROM ' || tbl; /* open END",
+                "unterminated block comment",
+            ),
+            (
+                "BEGIN EXECUTE 'SELECT * FROM || tbl; END",
+                "unterminated quoted literal",
+            ),
+            (
+                "BEGIN EXECUTE $q$ SELECT * FROM ' || tbl; END",
+                "unterminated dollar-quoted string",
+            ),
+        ] {
+            assert_eq!(
+                unreadable("tbl text", body),
+                vec![format!(
+                    "function `f` body could not be inspected ({reason}); its dynamic EXECUTE statements were not checked for SQL injection"
+                )],
+                "body: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn reports_a_procedure_body_that_cannot_be_lexed() {
         assert_eq!(
-            found,
+            procedure_messages(match_plpgsql_body_unreadable, "", "BEGIN /* open END"),
             vec![
-                "function `f` body could not be inspected (unterminated block comment); its dynamic EXECUTE statements were not checked for SQL injection"
+                "procedure `purge` body could not be inspected (unterminated block comment); its dynamic EXECUTE statements were not checked for SQL injection"
             ]
         );
+    }
+
+    #[test]
+    fn readable_and_non_plpgsql_bodies_are_not_reported_as_unreadable() {
+        assert!(unreadable("tbl text", "BEGIN EXECUTE 'SELECT * FROM ' || tbl; END").is_empty());
+        let sql = "CREATE FUNCTION f(tbl text) RETURNS void LANGUAGE sql AS $$ SELECT /* open $$";
+        assert!(run_sql(match_plpgsql_body_unreadable, sql).is_empty());
+        assert!(run_sql(match_plpgsql_body_unreadable, "CREATE TABLE t (id int)").is_empty());
     }
 
     #[test]
@@ -699,8 +1065,11 @@ mod tests {
             ("%%s %s", vec![1]),
             ("%2$s %1$I %s", vec![2, 1]),
             ("%-10s|%*s", vec![1, 3]),
+            ("%0$s %s", vec![1]),
+            ("%$s", vec![]),
             ("no specifiers", vec![]),
             ("trailing %", vec![]),
+            ("trailing %-1", vec![]),
         ] {
             assert_eq!(raw_format_arguments(template), expected, "template: {template}");
         }
