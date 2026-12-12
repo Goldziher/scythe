@@ -458,6 +458,37 @@ the query and the parameter, and suggests an explicit cast such as `$1::text` or
 `-- @type $1 = <type>` annotation. `scythe check` and `scythe audit` report the failure as an
 analysis error (`SC-PARSE02`), the same as any other query that cannot be analyzed.
 
+A parameter compared only with a literal (`$1 > 0`, `COALESCE($1, 'x')`) is typed from the literal's
+default type, which is a guess: the lint rule `SC-S08` (`param-without-explicit-cast`) flags it and
+suggests the cast. A column comparison, a cast or a `-- @type` annotation elsewhere in the query pins the
+parameter and silences the rule.
+
+## Untyped literals
+
+An untyped quoted literal (`'1'`, `'2024-01-01'`, `'true'`) has no type of its own in PostgreSQL: it takes
+the type of the operand it is compared with, so `WHERE id = '1'` on a `bigint` column and
+`WHERE created_at > '2024-01-01'` analyze without error. A literal that PostgreSQL cannot read as an
+integer, float, numeric or boolean operand (`id = 'abc'`, `flag = 'maybe'`) is reported as
+`invalid input syntax for type bigint: "abc"`; other types are validated by the database. A cast
+(`'1'::text`, `CAST('1' AS text)`) or a text column is typed, and comparing it with a number is still
+`operator does not exist`. MySQL, SQLite and the other engines convert the operands at run time and never
+reject the literal.
+
+## Implicit columns
+
+Columns the engine provides without declaring them resolve with their types, but never appear in
+`SELECT *`, and a declared column of the same name always wins:
+
+| Engine | Columns | Type |
+|--------|---------|------|
+| SQLite | `rowid`, `_rowid_`, `oid` | `int64`, not null |
+| PostgreSQL | `ctid` | `string` (`tid`) |
+| PostgreSQL | `xmin`, `xmax`, `cmin`, `cmax`, `tableoid` | `int64` (`xid`, `cid`, `oid`) |
+
+They are provided by tables only: not by views, CTEs, derived tables or SQLite `WITHOUT ROWID` tables, and
+not by DuckDB, Redshift or CockroachDB. An unqualified `rowid` over two tables is ambiguous, as in the
+engine; qualify it (`docs.rowid`).
+
 ## Manual Overrides
 
 When the analyzer cannot determine nullability correctly, use annotations:

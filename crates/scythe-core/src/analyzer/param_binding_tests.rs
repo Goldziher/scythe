@@ -1113,3 +1113,50 @@ fn numbered_question_placeholder_is_rejected_on_sqlite_and_mysql() {
         );
     }
 }
+
+/// `(position, literal)` of every parameter typed only from a literal.
+fn weak_params(sql: &str) -> Vec<(i64, String)> {
+    let query = parse_query(&query_source(sql)).unwrap();
+    let analyzed = analyze(&catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    analyzed
+        .weak_params
+        .into_iter()
+        .map(|weak| (weak.position, weak.literal))
+        .collect()
+}
+
+#[test]
+fn parameter_typed_only_from_a_literal_is_weak() {
+    let cases: &[(&str, &[(i64, &str)])] = &[
+        ("SELECT id FROM users WHERE $1 > 0;", &[(1, "0")]),
+        ("SELECT id FROM users WHERE 'x' = $1;", &[(1, "'x'")]),
+        ("SELECT id FROM users WHERE $1 = ('x');", &[(1, "'x'")]),
+        ("SELECT id FROM users WHERE $1 = true;", &[(1, "true")]),
+        ("SELECT COALESCE($1, 0) AS total;", &[(1, "0")]),
+        ("SELECT COALESCE($1, $2, 'a') AS label;", &[(1, "'a'"), (2, "'a'")]),
+        ("SELECT id FROM users WHERE $2 = 1 AND id = $1;", &[(2, "1")]),
+    ];
+    for (sql, expected) in cases {
+        let expected: Vec<(i64, String)> = expected.iter().map(|(p, l)| (*p, l.to_string())).collect();
+        assert_eq!(weak_params(sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn parameter_with_a_column_cast_or_annotation_is_not_weak() {
+    for sql in [
+        "SELECT id FROM users WHERE id = $1;",
+        "SELECT id FROM users WHERE $1 = 0 AND id = $1;",
+        "SELECT id FROM users WHERE id = $1 AND $1 > 0;",
+        "SELECT id FROM users WHERE $1::bigint > 0;",
+        "SELECT COALESCE($1, email) AS label FROM users;",
+        "SELECT COALESCE($1, email, 'none') AS label FROM users;",
+        "SELECT COALESCE($1, NULL, 0) AS total;",
+        "UPDATE users SET email = $1 WHERE id = $2;",
+    ] {
+        assert!(weak_params(sql).is_empty(), "{sql}");
+    }
+    let annotated = "-- @name Q\n-- @returns :many\n-- @type $1 = int32\nSELECT id FROM users WHERE $1 > 0;";
+    let query = parse_query(annotated).unwrap();
+    assert!(analyze(&catalog(), &query).unwrap().weak_params.is_empty());
+}

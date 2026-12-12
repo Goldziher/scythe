@@ -63,6 +63,7 @@ fn output_columns_scope(columns: &[AnalyzedColumn]) -> Scope {
             table_name: String::new(),
             columns: columns.iter().map(ScopeColumn::from_analyzed_column).collect(),
             nullable_from_join: false,
+            implicit_columns: Vec::new(),
         }],
     }
 }

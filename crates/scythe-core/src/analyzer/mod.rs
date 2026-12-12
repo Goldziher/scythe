@@ -1,5 +1,8 @@
 mod expressions;
 mod helpers;
+mod implicit_columns;
+#[cfg(test)]
+mod literal_coercion_tests;
 mod naming;
 mod optional_rewrite;
 mod param_annotations;
@@ -21,7 +24,7 @@ pub use placeholders::numbered_placeholders;
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,
-    NestedFieldInfo, NestedStructInfo,
+    NestedFieldInfo, NestedStructInfo, WeakParam,
 };
 
 use std::collections::VecDeque;
@@ -286,6 +289,8 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         })
         .collect();
 
+    let weak_params = weak_params_of(&analyzer.params, &param_type_overrides);
+
     reject_unresolved_params(&params)?;
     reject_untyped_params(&query.name, &params, placeholders.has_positional())?;
 
@@ -517,7 +522,23 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         group_by,
         custom: query.annotations.custom.clone(),
         nested_structs,
+        weak_params,
     })
+}
+
+/// The parameters typed only from a literal, minus those an `@type` annotation
+/// types explicitly. In position order, like `params`.
+fn weak_params_of(params: &[types::ParamInfo], overrides: &AHashMap<i64, String>) -> Vec<WeakParam> {
+    params
+        .iter()
+        .filter(|param| !overrides.contains_key(&param.position))
+        .filter_map(|param| {
+            param.literal_evidence.as_ref().map(|literal| WeakParam {
+                position: param.position,
+                literal: literal.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Strip any number of `array<...>` / `nullable<...>` container wrappers from a

@@ -27,6 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (issue #318). A duplicate `@type $N`, or one that disagrees with an explicit cast on that
   placeholder, is an `INVALID_ANNOTATION` error.
 - New public API: `ErrorCode::UnboundPlaceholder` and `scythe_core::analyzer::numbered_placeholders`.
+- Lint rule `SC-S08` (`param-without-explicit-cast`, warn): flags a parameter whose type rests only
+  on a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`) and suggests the cast
+  (`$1::bigint`). `AnalyzedQuery::weak_params` and `WeakParam` expose the same classification. A
+  parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`, `$1 || $2`) is rejected by
+  analysis with `UNRESOLVED_TYPE` (`SC-PARSE02`), naming the query and the placeholder (issue #345).
+- Implicit columns resolve with their types: SQLite `rowid`, `_rowid_` and `oid` on a table that is not
+  `WITHOUT ROWID` (`int64`, never NULL), and the PostgreSQL system columns `ctid` (`string`), `xmin`,
+  `xmax`, `cmin`, `cmax` and `tableoid` (`int64`). They are not provided on views, CTEs, derived tables,
+  DuckDB, Redshift or CockroachDB, never appear in `SELECT *`, and never shadow a declared column of the
+  same name (issue #372).
 - `-- @nullable <name>` and `-- @nullable $N` mark a parameter nullable with no SQL rewrite. A bare name
   still means the output column when the query has one of that name; a name that matches neither a
   column nor a parameter is an `INVALID_ANNOTATION` error (issue #320).
@@ -155,6 +165,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An untyped quoted literal compared with a column (`id = '1'`, `created_at > '2024-01-01'`,
+  `flag = 'true'`) takes the column's type, as in PostgreSQL, instead of failing with
+  `TYPE_MISMATCH: operator does not exist: bigint = text`. A literal PostgreSQL cannot read as an
+  integer, float, numeric or boolean column's type (`id = 'abc'`) is `invalid input syntax for type
+  bigint: "abc"`. A typed text operand (`id = label`, `id = '1'::text`) is still an error. MySQL, SQLite
+  and the other engines convert at run time and accept any literal (issue #348).
 - DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare
   `?` is neither typed nor bound and reaches the generated SQL unchanged. This is now documented on the
   DuckDB page.

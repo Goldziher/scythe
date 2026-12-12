@@ -134,6 +134,22 @@ pub struct Table {
     /// Always the bare (unqualified) name, never schema-qualified, since
     /// every current consumer (SC-N02) only ever checks bare table casing.
     pub raw_name: String,
+    /// Whether the engine gives this relation implicit columns beyond
+    /// [`Table::columns`]: SQLite's `rowid`, PostgreSQL's system columns.
+    /// `false` for views and for a SQLite `WITHOUT ROWID` table, which have
+    /// none. Never part of `SELECT *`.
+    pub has_implicit_columns: bool,
+}
+
+impl Table {
+    /// A view: it exposes its projected columns and no implicit ones.
+    pub(crate) fn view(columns: Vec<Column>, raw_name: String) -> Self {
+        Self {
+            columns,
+            raw_name,
+            has_implicit_columns: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -975,6 +991,7 @@ impl Catalog {
     ) -> Result<(), ScytheError> {
         let table_name = object_name_to_key(&ct.name);
         let raw_name = object_name_to_raw_name(&ct.name);
+        let has_implicit_columns = !sqlite_without_rowid(&ct);
 
         let columns: Vec<Column> = if ct.columns.is_empty() {
             match ct.query {
@@ -1124,7 +1141,14 @@ impl Catalog {
             return Ok(());
         }
 
-        self.tables.insert(table_name, Table { columns, raw_name });
+        self.tables.insert(
+            table_name,
+            Table {
+                columns,
+                raw_name,
+                has_implicit_columns,
+            },
+        );
         Ok(())
     }
 

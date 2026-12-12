@@ -1632,6 +1632,70 @@ fn test_sql_syntax_error() {
 }
 
 #[test]
+fn test_text_cast_literal_vs_bigint() {
+    // From: testing_data/errors/type_mismatch/03_text_cast_literal_vs_bigint.json
+    // "A literal cast to text is typed, so comparing it with bigint still fails"
+    let schema_sql = &["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"];
+
+    let query_sql = "-- @name GetByTextId\n-- @returns :one\nSELECT id FROM t_a WHERE id = '1'::text;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("operator does not exist: bigint = text"),
+                "error should contain {:?}, got: {}",
+                "operator does not exist: bigint = text",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("operator does not exist: bigint = text"),
+                "error should contain {:?}, got: {}",
+                "operator does not exist: bigint = text",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("TYPE_MISMATCH"),
+            "error should contain code {:?}, got: {}",
+            "TYPE_MISMATCH",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("operator does not exist: bigint = text"),
+            "error should contain {:?}, got: {}",
+            "operator does not exist: bigint = text",
+            err_msg
+        );
+    }
+}
+
+#[test]
 fn test_type_mismatch() {
     // From: testing_data/errors/type_mismatch/01_type_mismatch.json
     // "Compare incompatible types in WHERE clause, expecting an error"
@@ -1692,6 +1756,70 @@ fn test_type_mismatch() {
             err_msg.contains("operator does not exist: integer = text"),
             "error should contain {:?}, got: {}",
             "operator does not exist: integer = text",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_unparseable_literal_for_bigint() {
+    // From: testing_data/errors/type_mismatch/02_unparseable_literal_for_bigint.json
+    // "A quoted literal PostgreSQL cannot read as bigint is a real error"
+    let schema_sql = &["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"];
+
+    let query_sql = "-- @name GetByBadId\n-- @returns :one\nSELECT id FROM t_a WHERE id = 'abc';";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+                "error should contain {:?}, got: {}",
+                "invalid input syntax for type bigint: \"abc\"",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+                "error should contain {:?}, got: {}",
+                "invalid input syntax for type bigint: \"abc\"",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("TYPE_MISMATCH"),
+            "error should contain code {:?}, got: {}",
+            "TYPE_MISMATCH",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+            "error should contain {:?}, got: {}",
+            "invalid input syntax for type bigint: \"abc\"",
             err_msg
         );
     }

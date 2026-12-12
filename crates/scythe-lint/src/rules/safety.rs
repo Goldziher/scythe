@@ -285,6 +285,56 @@ impl LintRule for UnboundSqlParam {
     }
 }
 
+/// Flags a parameter whose type is a guess: the analyzer took it from the
+/// default type of a literal it is compared with (`$1 > 0` is an integer,
+/// `COALESCE($1, 'x')` is text) and nothing else pins it. A column comparison,
+/// a cast, an insert target or an `@type` annotation pins a parameter, so none
+/// of those fire.
+///
+/// A parameter with no evidence at all (`$1 IS NULL`, `lower($1)`, `$1 || $2`)
+/// never reaches this rule: analysis rejects it with `UNRESOLVED_TYPE`, which
+/// `check` and `lint` report as `SC-PARSE02`, naming the query and the
+/// parameter and suggesting the cast.
+pub struct ParamWithoutExplicitCast;
+
+impl LintRule for ParamWithoutExplicitCast {
+    fn id(&self) -> &'static str {
+        "SC-S08"
+    }
+    fn name(&self) -> &'static str {
+        "param-without-explicit-cast"
+    }
+    fn category(&self) -> RuleCategory {
+        RuleCategory::Safety
+    }
+    fn default_severity(&self) -> Severity {
+        Severity::Warn
+    }
+    fn description(&self) -> &'static str {
+        "Parameter whose type is only inferred from a literal it is compared with, without an explicit cast"
+    }
+
+    fn check_query(&self, ctx: &LintContext<'_>) -> Vec<Violation> {
+        ctx.analyzed
+            .weak_params
+            .iter()
+            .filter_map(|weak| {
+                let param = ctx.analyzed.params.iter().find(|p| p.position == weak.position)?;
+                let sql_type = scythe_core::analyzer::neutral_to_sql_label(&param.neutral_type);
+                Some(Violation {
+                    rule_id: Cow::Borrowed(self.id()),
+                    message: format!(
+                        "query \"{}\": parameter ${} is typed {sql_type} only from the literal {} -- \
+                         add an explicit cast, e.g. ${}::{sql_type}",
+                        ctx.analyzed.name, weak.position, weak.literal, weak.position
+                    ),
+                    fix: None,
+                })
+            })
+            .collect()
+    }
+}
+
 fn walk_select_items(stmt: &Statement, visitor: &mut dyn FnMut(&SelectItem)) {
     if let Statement::Query(query) = stmt {
         walk_query_select_items(query, visitor)
@@ -732,6 +782,51 @@ mod tests {
         let ctx = make_ctx(&q, &a, &cat);
         let v = UnboundSqlParam.check_query(&ctx);
         assert!(v.is_empty(), "SC-S07 must read placeholders from the AST, got {v:?}");
+    }
+
+    #[test]
+    fn param_without_explicit_cast_fires_for_a_type_taken_only_from_a_literal() {
+        let cat = make_catalog();
+        let cases = [
+            ("SELECT id FROM users WHERE $1 > 0;", "integer", "0"),
+            ("SELECT id FROM users WHERE 'x' = $1;", "text", "'x'"),
+            ("SELECT COALESCE($1, 0) AS total;", "integer", "0"),
+        ];
+        for (sql, sql_type, literal) in cases {
+            let q = parse_query(&format!("-- @name Weak\n-- @returns :many\n{sql}")).unwrap();
+            let a = analyzer::analyze(&cat, &q).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let ctx = make_ctx(&q, &a, &cat);
+            let v = ParamWithoutExplicitCast.check_query(&ctx);
+            assert_eq!(v.len(), 1, "{sql}: {v:?}");
+            assert_eq!(v[0].rule_id, "SC-S08", "{sql}");
+            assert_eq!(
+                v[0].message,
+                format!(
+                    "query \"Weak\": parameter $1 is typed {sql_type} only from the literal {literal} -- \
+                     add an explicit cast, e.g. $1::{sql_type}"
+                ),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn param_without_explicit_cast_ignores_parameters_with_a_real_type_source() {
+        let cat = make_catalog();
+        for sql in [
+            "SELECT id FROM users WHERE id = $1;",
+            "SELECT id FROM users WHERE $1::bigint > 0;",
+            "SELECT id FROM users WHERE $1 = 0 AND id = $1;",
+            "SELECT id FROM users WHERE id = $1 AND name = 'x';",
+            "SELECT COALESCE($1, name) AS label FROM users;",
+            "UPDATE users SET name = $1 WHERE id = $2;",
+        ] {
+            let q = parse_query(&format!("-- @name Typed\n-- @returns :many\n{sql}")).unwrap();
+            let a = analyzer::analyze(&cat, &q).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let ctx = make_ctx(&q, &a, &cat);
+            let v = ParamWithoutExplicitCast.check_query(&ctx);
+            assert!(v.is_empty(), "{sql}: {v:?}");
+        }
     }
 
     #[test]

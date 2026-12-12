@@ -683,6 +683,86 @@ pub(super) fn avg_result_type(neutral: &str) -> String {
     }
 }
 
+/// The literal that is the only typed operand of a `COALESCE` argument list:
+/// every argument besides the placeholders is a literal, and at least one is.
+/// A placeholder in such a call is typed by that literal alone.
+pub(super) fn coalesce_literal(args: &[Expr]) -> Option<&Expr> {
+    let mut typed = args
+        .iter()
+        .filter(|arg| !matches!(arg, Expr::Value(vws) if value_is_placeholder(vws).is_some()));
+    let first = typed.next()?;
+    (is_literal(first) && typed.all(is_literal)).then_some(first)
+}
+
+/// Whether `ti` carries a real type, not the `unknown` or `__marker__` placeholders.
+pub(super) fn has_known_type(ti: &TypeInfo) -> bool {
+    ti.neutral_type != "unknown" && !ti.neutral_type.starts_with("__")
+}
+
+/// The text of `expr` when it is a bare quoted literal.
+///
+/// Such a literal is `unknown`-typed in PostgreSQL: it adopts the type of the
+/// other operand it meets. A cast (`'1'::text`) is a typed expression and is
+/// not matched.
+pub(super) fn untyped_string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(vws) => match &vws.value {
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        Expr::Nested(inner) => untyped_string_literal(inner),
+        _ => None,
+    }
+}
+
+/// The values PostgreSQL's boolean input accepts, including its unambiguous
+/// prefixes (`t`, `tr`, `ye`, `of`, ...), compared case-insensitively.
+const BOOLEAN_LITERALS: [&str; 19] = [
+    "t", "tr", "tru", "true", "f", "fa", "fal", "fals", "false", "y", "ye", "yes", "n", "no", "on", "of", "off", "1",
+    "0",
+];
+
+/// Inclusive bounds of an integer neutral type.
+fn integer_bounds(neutral: &str) -> Option<(i128, i128)> {
+    match neutral {
+        "int16" => Some((i16::MIN.into(), i16::MAX.into())),
+        "int32" => Some((i32::MIN.into(), i32::MAX.into())),
+        "int64" => Some((i64::MIN.into(), i64::MAX.into())),
+        _ => None,
+    }
+}
+
+fn integer_literal_is_valid(text: &str, (min, max): (i128, i128)) -> bool {
+    let trimmed = text.trim();
+    let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    // PostgreSQL 16 also reads `0x`, `0o` and `0b` integers; their value is not checked.
+    if ["0x", "0o", "0b"]
+        .iter()
+        .any(|prefix| unsigned.get(..2).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
+    {
+        return true;
+    }
+    !unsigned.is_empty()
+        && unsigned.bytes().all(|byte| byte.is_ascii_digit())
+        && trimmed.parse::<i128>().is_ok_and(|value| (min..=max).contains(&value))
+}
+
+/// Whether PostgreSQL can read `text` as a value of `neutral_type`.
+///
+/// Only the types whose input syntax is simple enough to decide statically are
+/// checked (integers, floats, `decimal` and booleans); every other type
+/// accepts any text, because the literal is validated by the database.
+pub(super) fn literal_is_valid_for_type(neutral_type: &str, text: &str) -> bool {
+    if let Some(bounds) = integer_bounds(neutral_type) {
+        return integer_literal_is_valid(text, bounds);
+    }
+    match neutral_type {
+        "float32" | "float64" | "decimal" => text.trim().parse::<f64>().is_ok(),
+        "bool" => BOOLEAN_LITERALS.contains(&text.trim().to_ascii_lowercase().as_str()),
+        _ => true,
+    }
+}
+
 pub(super) fn is_comparable_types(a: &str, b: &str) -> bool {
     let numeric = ["int16", "int32", "int64", "float32", "float64", "decimal"];
     if numeric.contains(&a) && numeric.contains(&b) {
@@ -1036,6 +1116,7 @@ mod tests {
                 table_name: "t".to_string(),
                 columns: vec![ScopeColumn::new("bio", "string", true)],
                 nullable_from_join: false,
+                implicit_columns: Vec::new(),
             }],
         }
     }
@@ -1048,12 +1129,14 @@ mod tests {
                     table_name: "users".to_string(),
                     columns: vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
                     nullable_from_join: false,
+                    implicit_columns: Vec::new(),
                 },
                 ScopeSource {
                     alias: "o".to_string(),
                     table_name: "orders".to_string(),
                     columns: vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
                     nullable_from_join: false,
+                    implicit_columns: Vec::new(),
                 },
             ],
         }

@@ -1,0 +1,32 @@
+{
+  "category": "select/implicit_columns",
+  "config": {
+    "engine": "sqlite"
+  },
+  "description": "SQLite rowid resolves as a non-null integer and stays out of SELECT *",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "rowid",
+          "nullable": false,
+          "type": "int64"
+        },
+        {
+          "name": "v",
+          "nullable": false,
+          "type": "int64"
+        }
+      ],
+      "command": "many",
+      "name": "ListRowIds",
+      "params": []
+    },
+    "success": true
+  },
+  "name": "sqlite_rowid",
+  "query_sql": "-- @name ListRowIds\n-- @returns :many\nSELECT rowid, v FROM docs;",
+  "schema_sql": ["CREATE TABLE docs (v INTEGER NOT NULL);"],
+  "source": "original",
+  "tags": ["select", "implicit_column", "rowid", "sqlite"]
+}

@@ -19,6 +19,38 @@ const MAKE_INTERVAL_SIGNATURE: &[(Option<&str>, &str)] = &[
     (Some("secs"), "float64"),
 ];
 
+/// The type of column `col_name` among the columns `columns_of` selects from
+/// each source of `scope`: the first match of a qualified reference, a marker
+/// when an unqualified one matches more than one source.
+fn lookup_scope_column(
+    scope: &Scope,
+    col_name: &str,
+    qualifier: Option<&str>,
+    columns_of: impl Fn(&ScopeSource) -> &[ScopeColumn],
+) -> Option<TypeInfo> {
+    let mut matches = scope
+        .sources
+        .iter()
+        .filter(|source| qualifier.is_none_or(|qual| source.alias == qual || source.table_name == qual))
+        .filter_map(|source| {
+            let col = columns_of(source).iter().find(|c| c.name == col_name)?;
+            Some(TypeInfo::from_scope_column(
+                col.sql_type.clone(),
+                col.neutral_type.clone(),
+                col.base_nullable,
+                &source.alias,
+                source.nullable_from_join,
+                &source.table_name,
+                col.untyped_literal,
+            ))
+        });
+    let first = matches.next()?;
+    if qualifier.is_none() && matches.next().is_some() {
+        return Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false));
+    }
+    Some(first)
+}
+
 impl<'a> Analyzer<'a> {
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
         match expr {
@@ -443,45 +475,14 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Resolve a column reference against the sources of `scope`. A declared
+    /// column wins over an implicit one of the same name (`rowid` of a table
+    /// that declares a `rowid` column is that column), in every source.
     pub(super) fn resolve_column_in_scope(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> TypeInfo {
-        if let Some(qual) = qualifier {
-            for source in &scope.sources {
-                if (source.alias == qual || source.table_name == qual)
-                    && let Some(col) = source.columns.iter().find(|c| c.name == col_name)
-                {
-                    return TypeInfo::from_scope_column(
-                        col.sql_type.clone(),
-                        col.neutral_type.clone(),
-                        col.base_nullable,
-                        &source.alias,
-                        source.nullable_from_join,
-                        &source.table_name,
-                        col.untyped_literal,
-                    );
-                }
-            }
-        } else {
-            let mut found: Option<TypeInfo> = None;
-            for source in &scope.sources {
-                if let Some(col) = source.columns.iter().find(|c| c.name == col_name) {
-                    let ti = TypeInfo::from_scope_column(
-                        col.sql_type.clone(),
-                        col.neutral_type.clone(),
-                        col.base_nullable,
-                        &source.alias,
-                        source.nullable_from_join,
-                        &source.table_name,
-                        col.untyped_literal,
-                    );
-                    if found.is_some() {
-                        return TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false);
-                    }
-                    found = Some(ti);
-                }
-            }
-            if let Some(ti) = found {
-                return ti;
-            }
+        if let Some(ti) = lookup_scope_column(scope, col_name, qualifier, |source| source.columns.as_slice())
+            .or_else(|| lookup_scope_column(scope, col_name, qualifier, |source| source.implicit_columns.as_slice()))
+        {
+            return ti;
         }
 
         let has_sources = scope.sources.iter().any(|s| !s.columns.is_empty());
@@ -619,7 +620,12 @@ impl<'a> Analyzer<'a> {
                         } else {
                             None
                         };
-                        self.register_param(pos, coalesce_name.clone(), param_type, true, None);
+                        match (param_type, coalesce_literal(&args)) {
+                            (Some(neutral), Some(literal)) => {
+                                self.register_literal_typed_param(pos, coalesce_name.clone(), neutral, true, literal);
+                            }
+                            (neutral, _) => self.register_param(pos, coalesce_name.clone(), neutral, true, None),
+                        }
                     }
                 }
 
@@ -1935,6 +1941,7 @@ mod tests {
                 table_name: "t".to_string(),
                 columns: vec![ScopeColumn::new("c", neutral_type, false)],
                 nullable_from_join: false,
+                implicit_columns: Vec::new(),
             }],
         }
     }
@@ -1949,6 +1956,7 @@ mod tests {
                 table_name: "t".to_string(),
                 columns: vec![ScopeColumn::new("c", neutral_type, true)],
                 nullable_from_join: false,
+                implicit_columns: Vec::new(),
             }],
         }
     }
@@ -2732,6 +2740,7 @@ mod tests {
                     .map(|(name, neutral_type, base_nullable)| ScopeColumn::new(name, neutral_type, base_nullable))
                     .collect(),
                 nullable_from_join,
+                implicit_columns: Vec::new(),
             }],
         }
     }
@@ -3059,6 +3068,7 @@ mod tests {
             table_name: "customers".to_string(),
             columns: vec![ScopeColumn::new("id", "int64", false)],
             nullable_from_join: false,
+            implicit_columns: Vec::new(),
         });
         let func = with_filter(
             make_func_with_arg_exprs("json_agg", vec![qualified_wildcard("o")]),
@@ -3392,6 +3402,7 @@ mod tests {
                 table_name: table_name.to_string(),
                 columns: vec![ScopeColumn::new("id", "int64", false)],
                 nullable_from_join: false,
+                implicit_columns: Vec::new(),
             }],
         }
     }

@@ -49,6 +49,28 @@ pub struct AnalyzedQuery {
     /// computed over the serialized `AnalyzedQuery`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub nested_structs: Vec<NestedStructInfo>,
+    /// Parameters whose type rests only on a literal, in position order. See
+    /// [`WeakParam`]. `#[serde(default)]` so payloads serialized before this
+    /// field existed keep deserializing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub weak_params: Vec<WeakParam>,
+}
+
+/// A parameter whose type is a guess: the only evidence for it is the default
+/// type of a literal it is compared with (`$1 > 0` types `$1` as an integer),
+/// not a column, a cast, an insert target or an annotation.
+///
+/// A parameter that is also bound to a column, cast or annotated type is not
+/// weak: that evidence pins it. Every other context that leaves a parameter
+/// without a type (`$1 IS NULL`, `lower($1)`, `$1 || $2`) fails analysis with
+/// `UNRESOLVED_TYPE` instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WeakParam {
+    /// The 1-based position of the parameter in [`AnalyzedQuery::params`].
+    pub position: i64,
+    /// The SQL text of the literal the type was taken from, e.g. `0` or `'x'`.
+    pub literal: String,
 }
 
 impl AnalyzedQuery {
@@ -306,6 +328,11 @@ pub(super) struct ScopeSource {
     pub(super) table_name: String,
     pub(super) columns: Vec<ScopeColumn>,
     pub(super) nullable_from_join: bool,
+    /// Columns the dialect provides without declaring them (SQLite `rowid`,
+    /// PostgreSQL `ctid`). Resolvable by name, but never part of `*`, and only
+    /// after every declared column of the scope has been tried. Empty for
+    /// everything but a catalog base table.
+    pub(super) implicit_columns: Vec<ScopeColumn>,
 }
 
 #[derive(Debug, Clone)]
@@ -414,6 +441,10 @@ pub(super) struct ParamInfo {
     pub(super) nullable: bool,
     /// See [`AnalyzedParam::source_relation`]; carried through unchanged into the public type.
     pub(super) source_relation: Option<String>,
+    /// The SQL text of the literal that is the only evidence for `neutral_type`,
+    /// cleared once a column, cast or annotation also binds the parameter.
+    /// See [`WeakParam`].
+    pub(super) literal_evidence: Option<String>,
 }
 
 /// Result of inferring an expression's type

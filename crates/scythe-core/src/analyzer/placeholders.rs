@@ -234,6 +234,7 @@ mod tests {
             neutral_type: None,
             nullable: false,
             source_relation: None,
+            literal_evidence: None,
         }
     }
 

@@ -13,6 +13,7 @@ use super::helpers::{
     UNRESOLVED_EXPR_MARKER, function_arg_exprs, join_constraint, object_name_to_string, unresolved_type_error,
     widen_neutral_type,
 };
+use super::implicit_columns::implicit_columns_of;
 use super::type_conversion::sql_type_to_neutral;
 use super::types::*;
 
@@ -139,9 +140,11 @@ impl<'a> Analyzer<'a> {
                         .unwrap_or_else(|| table_name.clone())
                 });
 
+                let mut implicit_columns = Vec::new();
                 let scope_cols = if let Some(cte_cols) = self.ctes.get(&table_name) {
                     cte_cols.clone()
                 } else if let Some(table) = self.catalog.get_table(&table_name) {
+                    implicit_columns = implicit_columns_of(self.catalog, &table_name);
                     table
                         .columns
                         .iter()
@@ -257,6 +260,7 @@ impl<'a> Analyzer<'a> {
                     table_name,
                     columns: scope_cols,
                     nullable_from_join,
+                    implicit_columns,
                 });
             }
             TableFactor::Derived { subquery, alias, .. } => {
@@ -285,6 +289,7 @@ impl<'a> Analyzer<'a> {
                     table_name: alias_name,
                     columns: scope_cols,
                     nullable_from_join,
+                    implicit_columns: Vec::new(),
                 });
             }
             TableFactor::NestedJoin {
@@ -309,6 +314,7 @@ impl<'a> Analyzer<'a> {
                     table_name: alias_name,
                     columns: Vec::new(),
                     nullable_from_join,
+                    implicit_columns: Vec::new(),
                 });
             }
             TableFactor::UNNEST {
@@ -378,6 +384,7 @@ impl<'a> Analyzer<'a> {
                     table_name: alias_name,
                     columns,
                     nullable_from_join,
+                    implicit_columns: Vec::new(),
                 });
             }
             TableFactor::Function { alias, name, args, .. } => {
@@ -448,6 +455,7 @@ impl<'a> Analyzer<'a> {
                     table_name: alias_name,
                     columns: cols,
                     nullable_from_join,
+                    implicit_columns: Vec::new(),
                 });
             }
             _ => {}
@@ -465,6 +473,7 @@ impl<'a> Analyzer<'a> {
                 table_name: table_name.to_string(),
                 columns: cte_cols.clone(),
                 nullable_from_join: false,
+                implicit_columns: Vec::new(),
             });
             return Ok(scope);
         }
@@ -496,6 +505,7 @@ impl<'a> Analyzer<'a> {
                 table_name: table_name.to_string(),
                 columns: scope_cols,
                 nullable_from_join: false,
+                implicit_columns: implicit_columns_of(self.catalog, table_name),
             });
         }
 
@@ -626,6 +636,7 @@ mod tests {
             table_name: alias.to_string(),
             columns: Vec::new(),
             nullable_from_join: false,
+            implicit_columns: Vec::new(),
         }
     }
 

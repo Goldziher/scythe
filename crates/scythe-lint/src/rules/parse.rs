@@ -14,7 +14,7 @@
 //! [`crate::rules::provenance`]: putting them in the default registry would
 //! have `scythe lint` and `scythe audit --list-rules` advertise two rules
 //! neither can ever emit through `check_query`/`check_catalog`, and would
-//! move the documented "59 built-in rules" figure.
+//! move the documented "60 built-in rules" figure.
 //!
 //! Unlike the provenance and drift rules, these two are not scoped to a
 //! single check-time command: `scythe check`, `scythe lint`, and

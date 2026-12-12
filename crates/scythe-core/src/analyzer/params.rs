@@ -4,6 +4,7 @@ use std::ops::Range;
 use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
 use sqlparser::tokenizer::Span;
 
+use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::*;
@@ -88,27 +89,69 @@ impl<'a> Analyzer<'a> {
         nullable: bool,
         source_relation: Option<String>,
     ) {
-        if let Some(existing) = self.params.iter_mut().find(|p| p.position == position) {
-            // A placeholder reused in several positions accepts NULL if any of
-            // them does, whichever position the walk reaches first.
-            existing.nullable |= nullable;
-            if existing.name.is_none() && name.is_some() {
-                existing.name = name;
-            }
-            if existing.neutral_type.is_none() && neutral_type.is_some() {
-                existing.neutral_type = neutral_type;
-            }
-            if existing.source_relation.is_none() && source_relation.is_some() {
-                existing.source_relation = source_relation;
-            }
-        } else {
+        self.register_param_with_evidence(position, name, neutral_type, nullable, source_relation, None);
+    }
+
+    /// Register a parameter whose type was taken from `literal`, the literal it
+    /// is compared with, and from nothing else (see `WeakParam`).
+    pub(super) fn register_literal_typed_param(
+        &mut self,
+        position: i64,
+        name: Option<String>,
+        neutral_type: String,
+        nullable: bool,
+        literal: &Expr,
+    ) {
+        self.register_param_with_evidence(
+            position,
+            name,
+            Some(neutral_type),
+            nullable,
+            None,
+            Some(literal.to_string()),
+        );
+    }
+
+    /// Merge one binding of a placeholder into its `ParamInfo`. `literal` is
+    /// the literal the binding's type came from, `None` for a typed binding
+    /// (column, cast, insert target, ...). The first type wins, and a typed
+    /// binding clears the literal evidence of a type taken earlier from one.
+    fn register_param_with_evidence(
+        &mut self,
+        position: i64,
+        name: Option<String>,
+        neutral_type: Option<String>,
+        nullable: bool,
+        source_relation: Option<String>,
+        literal: Option<String>,
+    ) {
+        let Some(existing) = self.params.iter_mut().find(|p| p.position == position) else {
             self.params.push(ParamInfo {
                 position,
                 name,
+                literal_evidence: neutral_type.as_ref().and(literal),
                 neutral_type,
                 nullable,
                 source_relation,
             });
+            return;
+        };
+        // A placeholder reused in several positions accepts NULL if any of
+        // them does, whichever position the walk reaches first.
+        existing.nullable |= nullable;
+        if existing.name.is_none() && name.is_some() {
+            existing.name = name;
+        }
+        if neutral_type.is_some() {
+            if existing.neutral_type.is_none() {
+                existing.neutral_type = neutral_type;
+                existing.literal_evidence = literal;
+            } else if literal.is_none() {
+                existing.literal_evidence = None;
+            }
+        }
+        if existing.source_relation.is_none() && source_relation.is_some() {
+            existing.source_relation = source_relation;
         }
     }
 
@@ -132,11 +175,30 @@ impl<'a> Analyzer<'a> {
 
     /// Record the "operator does not exist" error for a comparison whose two
     /// sides have known, incomparable types.
-    fn report_operator_type_mismatch(&mut self, op: &BinaryOperator, left: &TypeInfo, right: &TypeInfo) {
-        let known = |ti: &TypeInfo| ti.neutral_type != "unknown" && !ti.neutral_type.starts_with("__");
-        if !self.report_operator_mismatch
-            || !known(left)
-            || !known(right)
+    ///
+    /// An untyped quoted literal has no type of its own: it adopts the other
+    /// operand's (`id = '1'`), so it is only an error when it cannot be read as
+    /// that type (see [`Self::report_invalid_literal`]).
+    fn report_operator_type_mismatch(
+        &mut self,
+        op: &BinaryOperator,
+        (left, left_ti): (&Expr, &TypeInfo),
+        (right, right_ti): (&Expr, &TypeInfo),
+    ) {
+        if !self.report_operator_mismatch {
+            return;
+        }
+        match (untyped_string_literal(left), untyped_string_literal(right)) {
+            (Some(_), Some(_)) => {}
+            (Some(text), None) => self.report_invalid_literal(text, right_ti),
+            (None, Some(text)) => self.report_invalid_literal(text, left_ti),
+            (None, None) => self.report_typed_operator_mismatch(op, left_ti, right_ti),
+        }
+    }
+
+    fn report_typed_operator_mismatch(&mut self, op: &BinaryOperator, left: &TypeInfo, right: &TypeInfo) {
+        if !has_known_type(left)
+            || !has_known_type(right)
             || left.neutral_type == right.neutral_type
             || is_comparable_types(&left.neutral_type, &right.neutral_type)
         {
@@ -147,6 +209,23 @@ impl<'a> Analyzer<'a> {
             neutral_to_sql_label(&left.neutral_type),
             op,
             neutral_to_sql_label(&right.neutral_type)
+        ));
+    }
+
+    /// Record the error for a literal compared with a column it cannot be read
+    /// as (`id = 'abc'`). Only PostgreSQL rejects this when the query is
+    /// prepared; MySQL, SQLite and the other engines convert the operands at
+    /// run time and never fail on it, so they accept any literal.
+    fn report_invalid_literal(&mut self, text: &str, other: &TypeInfo) {
+        if self.catalog.dialect() != SqlDialect::PostgreSQL
+            || !has_known_type(other)
+            || literal_is_valid_for_type(&other.neutral_type, text)
+        {
+            return;
+        }
+        self.type_errors.push(format!(
+            "invalid input syntax for type {}: \"{text}\"",
+            neutral_to_sql_label(&other.neutral_type)
         ));
     }
 
@@ -167,7 +246,7 @@ impl<'a> Analyzer<'a> {
                     self.collect_operator_operand_params(right, scope);
                     let left_ti = self.infer_expr_type(left, scope);
                     let right_ti = self.infer_expr_type(right, scope);
-                    self.report_operator_type_mismatch(op, &left_ti, &right_ti);
+                    self.report_operator_type_mismatch(op, (left.as_ref(), &left_ti), (right.as_ref(), &right_ti));
                 }
                 BinaryOperator::And | BinaryOperator::Or => {
                     self.collect_params_from_where(left, scope);
@@ -388,13 +467,18 @@ impl<'a> Analyzer<'a> {
                     // unambiguous -- `col_side`'s own `source_relation`, the same field
                     // `AnalyzedColumn` carries for the same reason (#189). Everywhere else
                     // `register_param` is called from, the relation stays `None`.
-                    self.register_param(
-                        pos,
-                        param_name,
-                        Some(col_ti.neutral_type),
-                        nullable,
-                        col_ti.source_relation,
-                    );
+                    let compared = strip_nesting(col_side);
+                    if is_literal(compared) {
+                        self.register_literal_typed_param(pos, param_name, col_ti.neutral_type, nullable, compared);
+                    } else {
+                        self.register_param(
+                            pos,
+                            param_name,
+                            Some(col_ti.neutral_type),
+                            nullable,
+                            col_ti.source_relation,
+                        );
+                    }
                 }
             }
             (
@@ -825,6 +909,7 @@ mod tests {
                     ScopeColumn::new("name", "string", false),
                 ],
                 nullable_from_join: false,
+                implicit_columns: Vec::new(),
             }],
         };
 
@@ -859,6 +944,7 @@ mod tests {
                 table_name: "users".to_string(),
                 columns: vec![ScopeColumn::new("id", "int32", false)],
                 nullable_from_join: false,
+                implicit_columns: Vec::new(),
             }],
         };
 
@@ -886,6 +972,7 @@ mod tests {
                 table_name: "users".to_string(),
                 columns: vec![ScopeColumn::new("id", "int32", false)],
                 nullable_from_join: false,
+                implicit_columns: Vec::new(),
             }],
         };
         let expr = Expr::In {

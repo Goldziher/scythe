@@ -123,6 +123,7 @@ pub fn default_registry() -> RuleRegistry {
     reg.register(Box::new(rules::safety::MissingReturning));
     reg.register(Box::new(rules::safety::AmbiguousColumnInJoin));
     reg.register(Box::new(rules::safety::UnboundSqlParam));
+    reg.register(Box::new(rules::safety::ParamWithoutExplicitCast));
 
     reg.register(Box::new(rules::codegen::MissingReturnsAnnotation));
     reg.register(Box::new(rules::codegen::ExecWithReturning));
@@ -180,9 +181,8 @@ pub fn default_registry() -> RuleRegistry {
 /// to offer. Putting them in the default registry would have
 /// `scythe audit --list-rules` (via `load_registry_for_discovery`) and
 /// `scythe lint` advertise eleven rules that neither command can ever emit,
-/// and would move the documented "59 built-in rules" figure (58 before
-/// `SC-PARSE03`, #152/#167) that appears across the README, the website, and
-/// the skills bundle.
+/// and would move the documented "60 built-in rules" figure that appears
+/// across the README, the website, and the skills bundle.
 ///
 /// A registry rather than a bare list because that is what makes them
 /// configurable: `scythe check` calls [`RuleRegistry::apply_config`] on this
@@ -319,15 +319,14 @@ mod tests {
         assert_eq!(reg.active_rules().len(), 1);
     }
 
-    /// 24 SQL lint rules (23 plus `SC-PARSE03`, added for #152/#167) + 35
-    /// canonical audit rules. This was the "58 built-in rules" figure quoted
-    /// across the README, the website, and the skills bundle; it is now 59
-    /// there too (out of this crate's territory to update). It moves only
-    /// when a rule a user can actually trigger is added or removed.
+    /// 25 SQL lint rules (24 plus `SC-PARSE03`, added for #152/#167) + 35
+    /// canonical audit rules. It moves only when a rule a user can actually
+    /// trigger is added or removed, and the documented "60 built-in rules"
+    /// figure moves with it.
     #[test]
-    fn default_registry_has_59_rules() {
+    fn default_registry_has_60_rules() {
         let reg = default_registry();
-        assert_eq!(reg.rules.len(), 59);
+        assert_eq!(reg.rules.len(), 60);
     }
 
     /// `all_rules` is the source `scythe audit --list-rules` and `--explain`
@@ -354,11 +353,7 @@ mod tests {
             all_ids, registered_ids,
             "all_rules and the registry's rule list must agree on the exact id set"
         );
-        assert_eq!(
-            all_ids.len(),
-            59,
-            "the default registry now holds 59 built-in rules (58 + SC-PARSE03, #152/#167)"
-        );
+        assert_eq!(all_ids.len(), 60, "the default registry holds 60 built-in rules");
     }
 
     /// SC-A02 (`ImplicitTypeCoercion`) and SC-C01 (`MissingReturnsAnnotation`)
@@ -790,7 +785,7 @@ mod tests {
     /// gaining or losing a `dialects` restriction must be a deliberate,
     /// visible change.
     #[test]
-    fn canonical_rules_gated_to_postgres_is_28_of_59() {
+    fn canonical_rules_gated_to_postgres_is_28_of_60() {
         let reg = default_registry();
 
         let skipped_on_mysql = reg.rules_inapplicable_to(SqlDialect::MySQL);
@@ -804,14 +799,14 @@ mod tests {
             "no rule is gated away from PostgreSQL"
         );
 
-        // ~keep 59 registered, of which 57 are on by default (SC-A02 and SC-C01
-        // default to `Off`; SC-PARSE03 defaults to `Warn`, so it counts as
-        // on), of which 28 are PostgreSQL-gated.
-        assert_eq!(reg.active_rules().len(), 57);
+        // ~keep 60 registered, of which 58 are on by default (SC-A02 and SC-C01
+        // default to `Off`; SC-PARSE03 and SC-S08 default to `Warn`, so they
+        // count as on), of which 28 are PostgreSQL-gated.
+        assert_eq!(reg.active_rules().len(), 58);
         let active_on_mysql = reg.active_rules().len() - skipped_on_mysql.len();
         assert_eq!(
-            active_on_mysql, 29,
-            "a MySQL audit runs 29 of the 57 on-by-default rules; that gap is what the summary must disclose"
+            active_on_mysql, 30,
+            "a MySQL audit runs 30 of the 58 on-by-default rules; that gap is what the summary must disclose"
         );
     }
 

@@ -1,21 +1,21 @@
 ---
 title: Lint Rules
-description: All 58 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
+description: All 60 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
 ---
 
-Scythe includes 23 built-in lint rules and integrates sqruff for additional SQL style and formatting
+Scythe includes 24 built-in lint rules and integrates sqruff for additional SQL style and formatting
 rules. `default_registry()` -- the registry `scythe lint` and `scythe audit --list-rules` both read
 from -- also carries the 35 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
-59 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
+60 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
 catalog.
 
-Two further families ship in their own registries and are **not** counted in that 58: the 11 `SC-PRV*`
+Two further families ship in their own registries and are **not** counted in that 60: the 11 `SC-PRV*`
 [provenance rules](#provenance-rules-11) and the 13 `SC-DRF*` [schema drift rules](#schema-drift-rules-13).
 Both fire only from `scythe check`, never from `scythe lint` or `scythe audit --list-rules`, so adding
-them to the 58 would advertise rules those commands can never report. Every rule count elsewhere in
-these docs refers to the 58; the two check-time families are always stated separately.
+them to the 60 would advertise rules those commands can never report. Every rule count elsewhere in
+these docs refers to the 60; the two check-time families are always stated separately.
 
-## Scythe rules (23)
+## Scythe rules (24)
 
 ### Safety
 
@@ -28,6 +28,7 @@ these docs refers to the 58; the two check-time families are always stated separ
 | `SC-S05` | `missing-returning` | DML with :one/:many command should have a RETURNING clause (`:opt` does not trigger this rule) | Warn |
 | `SC-S06` | `ambiguous-column-in-join` | SELECT with JOIN has unqualified column references | Warn |
 | `SC-S07` | `unbound-sql-param` | SQL placeholder $N present in query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed | Error |
+| `SC-S08` | `param-without-explicit-cast` | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0` is an integer, `COALESCE($1, 'x')` is text); add an explicit cast such as `$1::bigint`. A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`, `$1 \|\| $2`) fails analysis with `UNRESOLVED_TYPE`, reported as `SC-PARSE02` | Warn |
 
 ### Codegen
 
@@ -96,7 +97,7 @@ against the current schema, queries, engine, backend, and scythe version -- plus
 `SC-PRV10`, whether the config `scythe generate` would need is even constructible. They run only from
 `scythe check` (no flag required) and are excluded from `scythe lint` and `scythe audit --list-rules` --
 neither command reads generated files, so neither can ever produce one of these findings. They are not
-part of the 23 scythe rules or the 58 built-in total quoted above.
+part of the 24 scythe rules or the 60 built-in total quoted above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -129,7 +130,7 @@ provenance = "off"      # skip provenance verification entirely
 
 `SC-DRF*` rules compare the committed DDL against a live database's catalog. They run only from
 [`scythe check --database-url`](/scythe/guide/cli-reference/#schema-drift) (PostgreSQL only) and are
-likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 23/58 counts above.
+likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 24/60 counts above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
