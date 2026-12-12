@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
+use scythe_core::errors::ScytheError;
+use scythe_core::fragments::{BlockSource, FragmentLibrary, SourceFile};
 use serde::Deserialize;
 
 const EXECUTABLE_SCHEMA_ENGINES: &[&str] = &["sqlite", "sqlite3", "duckdb"];
@@ -127,15 +129,17 @@ pub fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Bo
 }
 
 /// Splits a .sql file containing multiple queries separated by `-- name:` or
-/// `-- @name` annotations. Returns one string per query block (annotation +
-/// SQL). Content before the first annotation is discarded -- see
-/// [`has_unannotated_sql`] for detecting when that discard is silently
-/// dropping real SQL rather than an intentional header comment.
-pub fn split_query_file(content: &str) -> Vec<String> {
-    let mut blocks: Vec<String> = Vec::new();
-    let mut current_block: Option<String> = None;
+/// `-- @name` annotations into one `(first line, block)` pair per query block
+/// (annotation + SQL); the 1-based first line lets an error raised while
+/// expanding a block point into the original file. Content before the first
+/// annotation is discarded -- see [`has_unannotated_sql`] for detecting when
+/// that discard is silently dropping real SQL rather than an intentional
+/// header comment.
+pub fn split_query_blocks(content: &str) -> Vec<(usize, String)> {
+    let mut blocks: Vec<(usize, String)> = Vec::new();
+    let mut current_block: Option<(usize, String)> = None;
 
-    for line in content.lines() {
+    for (index, line) in content.lines().enumerate() {
         let trimmed = line.trim_start();
         let is_annotation = trimmed.starts_with("-- name:") || trimmed.starts_with("-- @name");
 
@@ -143,8 +147,8 @@ pub fn split_query_file(content: &str) -> Vec<String> {
             if let Some(block) = current_block.take() {
                 blocks.push(block);
             }
-            current_block = Some(String::from(line));
-        } else if let Some(ref mut block) = current_block {
+            current_block = Some((index + 1, String::from(line)));
+        } else if let Some((_, ref mut block)) = current_block {
             block.push('\n');
             block.push_str(line);
         }
@@ -157,7 +161,82 @@ pub fn split_query_file(content: &str) -> Vec<String> {
     blocks
 }
 
-/// Whether `content` has SQL text that [`split_query_file`] would silently
+/// One query file as the commands read it: its path and its text with every
+/// `-- @fragment` definition blanked out (see [`FragmentLibrary::collect`]),
+/// so splitting it into query blocks never sees a fragment's SQL.
+pub struct QueryFileText {
+    pub path: String,
+    pub content: String,
+}
+
+/// The query files of one `[[sql]]` block together with the fragments visible
+/// to all of them.
+pub struct QuerySources {
+    pub library: FragmentLibrary,
+    pub files: Vec<QueryFileText>,
+}
+
+/// Read the `queries` files and the `fragments` files of one `[[sql]]` block
+/// and collect every fragment they define.
+///
+/// Fragments defined in any of the files are visible to every query file;
+/// `fragment_files` may hold nothing but definitions.
+pub fn load_query_sources(
+    query_files: &[String],
+    fragment_files: &[String],
+) -> Result<QuerySources, Box<dyn std::error::Error>> {
+    let mut texts: Vec<(&String, String)> = Vec::new();
+    for path in query_files {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read query file '{}': {}", path, e))?;
+        texts.push((path, text));
+    }
+    for path in fragment_files {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("failed to read fragment file '{}': {}", path, e))?;
+        texts.push((path, text));
+    }
+    let sources: Vec<SourceFile<'_>> = texts
+        .iter()
+        .map(|(path, text)| SourceFile {
+            path: path.as_str(),
+            text: text.as_str(),
+        })
+        .collect();
+    let (library, mut stripped) = FragmentLibrary::collect(&sources)?;
+    stripped.truncate(query_files.len());
+    let files = query_files
+        .iter()
+        .zip(stripped)
+        .map(|(path, content)| QueryFileText {
+            path: path.clone(),
+            content,
+        })
+        .collect();
+    Ok(QuerySources { library, files })
+}
+
+/// Split `file` into query blocks and expand every `-- @include` in them.
+pub fn expanded_query_blocks(
+    library: &FragmentLibrary,
+    file: &QueryFileText,
+    dialect: SqlDialect,
+) -> Result<Vec<String>, ScytheError> {
+    split_query_blocks(&file.content)
+        .into_iter()
+        .map(|(line, text)| {
+            library.expand_block(
+                &BlockSource {
+                    path: &file.path,
+                    line,
+                    text: &text,
+                },
+                dialect,
+            )
+        })
+        .collect()
+}
+
+/// Whether `content` has SQL text that [`split_query_blocks`] would silently
 /// discard: a non-blank, non-`--`-comment line appearing before the first
 /// `-- name:`/`-- @name` annotation, or -- when the file has no annotation
 /// at all -- anywhere in the file.
@@ -771,7 +850,7 @@ mod tests {
     }
 
     /// A real statement sitting before the first annotation is exactly the
-    /// case `split_query_file` silently discards.
+    /// case `split_query_blocks` silently discards.
     #[test]
     fn has_unannotated_sql_detects_content_before_first_annotation() {
         let content = "DELETE FROM users;\n-- name: GetUser :one\nSELECT * FROM users WHERE id = $1;\n";

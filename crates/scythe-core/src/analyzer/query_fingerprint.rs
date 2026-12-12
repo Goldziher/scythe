@@ -107,6 +107,9 @@ impl AnalyzedQuery {
     ///   participated the two hashed identically and every drift check
     ///   reported the generated row type as current (#172).
     ///
+    /// - Each `-- @variants` declaration: its name and its options in order,
+    ///   which are the generated argument's name and its allowed values.
+    ///
     /// [`QueryCommand`]: crate::parser::QueryCommand
     ///
     /// # What is excluded, deliberately
@@ -180,6 +183,17 @@ where
             for (field_idx, field) in nested.fields.iter().enumerate() {
                 lines.push(nested_field_line(&name, idx, field_idx, field));
             }
+        }
+
+        // Like the nested-struct lines, emitted only for a query that declares
+        // variants: they change the generated signature and the SQL it selects.
+        for spec in &query.variants {
+            let options: Vec<String> = spec.options.iter().map(|option| escape_field(option)).collect();
+            lines.push(format!(
+                "variant\t{name}\t{}\t{}",
+                escape_field(&spec.name),
+                options.join("|")
+            ));
         }
 
         let mut composites: Vec<&CompositeInfo> = query.composites.iter().collect();
@@ -618,6 +632,34 @@ mod tests {
 
         assert!(query.nested_structs.is_empty(), "guard: no nested structs here");
         assert_eq!(AnalyzedQuery::fingerprint_set([&query]), "q1:b3ea4a697b34db86");
+    }
+
+    #[test]
+    fn test_variant_options_participate_in_the_fingerprint() {
+        let variants = |options: &str| {
+            analyzed(&format!(
+                "-- @name ListUsers\n-- @returns :many\n-- @variants order = {options}\n\
+                 SELECT id FROM users ORDER BY {{{{order}}}};"
+            ))
+        };
+        let base = variants("id | email");
+
+        assert_eq!(
+            AnalyzedQuery::fingerprint_set([&base]),
+            AnalyzedQuery::fingerprint_set([&variants("id | email")])
+        );
+        assert_ne!(
+            AnalyzedQuery::fingerprint_set([&base]),
+            AnalyzedQuery::fingerprint_set([&variants("id | name")]),
+            "an option change rewrites the generated argument type and the SQL table"
+        );
+        assert_ne!(
+            AnalyzedQuery::fingerprint_set([&base]),
+            AnalyzedQuery::fingerprint_set([&analyzed(
+                "-- @name ListUsers\n-- @returns :many\nSELECT id FROM users ORDER BY id;"
+            )]),
+            "declaring variants changes the generated signature"
+        );
     }
 
     #[test]

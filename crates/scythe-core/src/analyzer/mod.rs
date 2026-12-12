@@ -14,6 +14,7 @@ mod scope;
 mod statements;
 mod type_conversion;
 mod types;
+mod variant_analysis;
 
 pub use helpers::{neutral_to_sql_label, strip_nullable};
 pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
@@ -141,7 +142,19 @@ fn param_type_overrides(
 ///
 /// A column literally named `$1` cannot take a `@type` override, because
 /// `@type $N` always targets the numbered parameter.
+///
+/// A query that declares `-- @variants` is analyzed once per combination, each
+/// as an ordinary static query, and every combination must produce the same
+/// columns and parameters; see [`variant_analysis::analyze_variants`].
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
+    match &query.variants {
+        Some(template) => variant_analysis::analyze_variants(catalog, query, template),
+        None => analyze_single(catalog, query),
+    }
+}
+
+/// Analyze `query` as one static statement.
+fn analyze_single(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
     // `@type` is deliberately not a typed `Annotations` field: it is read
     // from the custom-annotation escape hatch so adding it cannot break every
     // downstream `Annotations { .. }` literal. A missing `=` or a blank side
@@ -517,6 +530,7 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         group_by,
         custom: query.annotations.custom.clone(),
         nested_structs,
+        variants: Vec::new(),
     })
 }
 

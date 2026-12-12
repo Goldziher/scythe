@@ -10,8 +10,9 @@ use scythe_lint::{SuppressionSet, emit_findings};
 use super::inspect::{build_driver_with_config, build_registry};
 use super::shared::{
     CatalogLoadRequest, ParseSeverities, SchemaSource, config_dir, engine_to_sqruff_dialect, load_catalog,
-    resolve_globs, split_query_file, validate_dialect, validate_schema_source,
+    load_query_sources, resolve_globs, split_query_blocks, validate_dialect, validate_schema_source,
 };
+use scythe_core::fragments::{BlockSource, FragmentLibrary, SourceFile};
 
 /// A combined lint violation that can come from either scythe rules, sqruff,
 /// or live-DB inspect checks.
@@ -390,7 +391,33 @@ fn lint_files(
             // arbitrary SQL (a bare schema file, a snippet), and it must
             // keep doing that even when a `scythe.toml` happens to sit
             // alongside it.
-            for block in split_query_file(&sql) {
+            let (library, stripped) = FragmentLibrary::collect(&[SourceFile {
+                path: path.as_str(),
+                text: &sql,
+            }])?;
+            let mut blocks: Vec<String> = Vec::new();
+            for (line, text) in split_query_blocks(&stripped[0]) {
+                let source = BlockSource {
+                    path: path.as_str(),
+                    line,
+                    text: &text,
+                };
+                match library.expand_block(&source, ctx.sql_dialect) {
+                    Ok(block) => blocks.push(block),
+                    Err(e) => all_violations.push(FileViolation {
+                        file: path.clone(),
+                        query_name: None,
+                        rule_id: Cow::Borrowed("SC-PARSE01"),
+                        severity: ctx.parse_severities.unparseable,
+                        message: format!("failed to parse query: {e} — no lint rule could examine it"),
+                        line_no: None,
+                        line_pos: None,
+                        source: None,
+                        cwe: Vec::new(),
+                    }),
+                }
+            }
+            for block in blocks {
                 match parse_query_with_dialect(&block, &ctx.sql_dialect) {
                     Ok(parsed) => match analyze(&ctx.catalog, &parsed) {
                         Ok(analyzed) => prepared.push(PreparedQuery {
@@ -542,6 +569,8 @@ fn lint_from_config(
         name: String,
         schema: Vec<String>,
         queries: Vec<String>,
+        #[serde(default)]
+        fragments: Vec<String>,
         #[allow(dead_code)]
         #[serde(default)]
         engine: String,
@@ -700,6 +729,12 @@ fn lint_from_config(
         .catalog;
 
         let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
+        let fragment_files = resolve_globs(
+            &sql_config.fragments,
+            base_dir,
+            &format!("[{}] fragments", sql_config.name),
+        )?;
+        let sources = load_query_sources(&query_files, &fragment_files)?;
 
         // Every query in this block, held until the whole block has been
         // read: `build_report` takes the complete set in one call so it can
@@ -708,11 +743,11 @@ fn lint_from_config(
         // unreachable.
         let mut prepared: Vec<PreparedQuery> = Vec::new();
 
-        for query_file in &query_files {
+        for (query_file, source_file) in query_files.iter().zip(&sources.files) {
             let content = std::fs::read_to_string(query_file)
                 .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
 
-            if super::shared::has_unannotated_sql(&content) {
+            if super::shared::has_unannotated_sql(&source_file.content) {
                 return Err(format!(
                     "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
                      that content is silently skipped, not linted. Add an annotation above every statement \
@@ -796,7 +831,28 @@ fn lint_from_config(
                 }
             }
 
-            let blocks = split_query_file(&content);
+            let mut blocks: Vec<String> = Vec::new();
+            for (line, text) in split_query_blocks(&source_file.content) {
+                let source = BlockSource {
+                    path: query_file,
+                    line,
+                    text: &text,
+                };
+                match sources.library.expand_block(&source, sql_dialect) {
+                    Ok(block) => blocks.push(block),
+                    Err(e) => all_violations.push(FileViolation {
+                        file: query_file.clone(),
+                        query_name: None,
+                        rule_id: Cow::Borrowed("SC-PARSE01"),
+                        severity: parse_severities.unparseable,
+                        message: format!("failed to parse query: {e} — no lint rule could examine it"),
+                        line_no: None,
+                        line_pos: None,
+                        source: None,
+                        cwe: Vec::new(),
+                    }),
+                }
+            }
             for block in &blocks {
                 // A parse or analyze failure is an error-severity finding,
                 // not a `continue`. Skipping meant every query-level rule --

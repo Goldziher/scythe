@@ -125,6 +125,7 @@ impl Catalog {
             sql: String::new(),
             stmt: sqlparser::ast::Statement::Query(Box::new(query)),
             annotations: crate::parser::Annotations::default(),
+            variants: None,
         };
 
         let analyzed = crate::analyzer::analyze(self, &wrapped)?;

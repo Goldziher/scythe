@@ -23,7 +23,9 @@
 //! responsibility.  A drifted parser will nearly always show up in the half the
 //! server does know about, which is what makes the check worth running.
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::AnalyzedQuery;
+use scythe_core::variants;
 use scythe_lint::reporters::Finding;
 use scythe_lint::types::Severity;
 use tokio_postgres::Client;
@@ -70,28 +72,49 @@ pub async fn verify_queries(client: &Client, file: &str, queries: &[AnalyzedQuer
     let mut findings = Vec::new();
 
     for query in queries {
-        let statement = match client.prepare(&query.sql).await {
-            Ok(statement) => statement,
-            Err(error) => {
-                findings.push(finding(
-                    file,
-                    &query.name,
-                    SC_VER01,
-                    "query-rejected-by-server",
-                    format!(
-                        "the database rejected this query: {}",
-                        crate::error::error_chain(&error)
-                    ),
-                ));
-                continue;
-            }
-        };
+        for (combination, sql) in statements(query) {
+            let statement = match client.prepare(&sql).await {
+                Ok(statement) => statement,
+                Err(error) => {
+                    findings.push(finding(
+                        file,
+                        &query.name,
+                        SC_VER01,
+                        "query-rejected-by-server",
+                        format!(
+                            "the database rejected this query{combination}: {}",
+                            crate::error::error_chain(&error)
+                        ),
+                    ));
+                    continue;
+                }
+            };
 
-        verify_columns(&mut findings, file, query, &statement);
-        verify_params(&mut findings, file, query, &statement);
+            verify_columns(&mut findings, file, query, &statement);
+            verify_params(&mut findings, file, query, &statement);
+        }
     }
 
     findings
+}
+
+/// The statements to prepare for `query`, each with a ` (name = option, ...)`
+/// label naming the `@variants` combination it is (empty for an ordinary
+/// query, which is its own single statement). A variant query's SQL is a
+/// template the database cannot prepare, so each combination is prepared.
+fn statements(query: &AnalyzedQuery) -> Vec<(String, String)> {
+    if query.variants.is_empty() {
+        return vec![(String::new(), query.sql.clone())];
+    }
+    variants::combinations(&query.variants)
+        .into_iter()
+        .map(|choice| {
+            (
+                format!(" ({})", variants::describe(&query.variants, &choice)),
+                variants::expand(&query.sql, SqlDialect::PostgreSQL, &query.variants, &choice),
+            )
+        })
+        .collect()
 }
 
 fn verify_columns(
@@ -205,6 +228,36 @@ mod tests {
         assert_eq!(f.query_name.as_deref(), Some("GetUser"));
         assert_eq!(f.rule_id, SC_VER02);
         assert_eq!(f.severity, Severity::Error);
+    }
+
+    #[test]
+    fn an_ordinary_query_is_one_statement() {
+        let query = AnalyzedQuery::build(|query| query.sql = "SELECT 1".to_string());
+        assert_eq!(statements(&query), vec![(String::new(), "SELECT 1".to_string())]);
+    }
+
+    #[test]
+    fn a_variant_query_is_one_statement_per_combination() {
+        let query = AnalyzedQuery::build(|query| {
+            query.sql = "SELECT id FROM users ORDER BY {{order}}".to_string();
+            query.variants = vec![scythe_core::variants::VariantSpec {
+                name: "order".to_string(),
+                options: vec!["id".to_string(), "email".to_string()],
+            }];
+        });
+        assert_eq!(
+            statements(&query),
+            vec![
+                (
+                    " (order = id)".to_string(),
+                    "SELECT id FROM users ORDER BY id".to_string()
+                ),
+                (
+                    " (order = email)".to_string(),
+                    "SELECT id FROM users ORDER BY email".to_string()
+                ),
+            ]
+        );
     }
 
     /// The rule IDs are part of the user-facing contract (suppression, SARIF

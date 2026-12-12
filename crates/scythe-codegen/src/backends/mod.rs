@@ -281,6 +281,45 @@ pub(crate) fn reject_unbindable_optional(
     .in_query(&analyzed.name))
 }
 
+/// Reject a query that declares `@variants` on a backend that cannot render
+/// it (see [`CodegenBackend::supports_sql_variants`]), or whose variant
+/// argument would share a name with a parameter's.
+pub(crate) fn reject_unsupported_variants(
+    analyzed: &AnalyzedQuery,
+    backend: &dyn CodegenBackend,
+) -> Result<(), ScytheError> {
+    if analyzed.variants.is_empty() {
+        return Ok(());
+    }
+    if !backend.supports_sql_variants() {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@variants is not supported by backend '{}': it has no way to select among SQL texts at run time. Use a \
+             backend that supports it (the TypeScript and JavaScript backends over pg, mysql2, better-sqlite3, \
+             node-sqlite, wasm sqlite, duckdb and snowflake; see the @variants section of the annotations guide), or \
+             write one query per variant",
+            backend.name()
+        ))
+        .in_query(&analyzed.name));
+    }
+    let naming = &backend.manifest().naming;
+    for spec in &analyzed.variants {
+        let argument = scythe_backend::naming::param_name(&spec.name, naming);
+        if analyzed
+            .params
+            .iter()
+            .any(|param| scythe_backend::naming::param_name(&param.name, naming) == argument)
+        {
+            return Err(ScytheError::invalid_annotation(format!(
+                "@variants {} becomes the argument `{argument}`, which a query parameter already uses; rename the \
+                 variant (or the parameter with `-- @param $N name`)",
+                spec.name
+            ))
+            .in_query(&analyzed.name));
+        }
+    }
+    Ok(())
+}
+
 /// Rewrite SQL placeholders (`$N` or `?`) to a target format, as
 /// [`rewrite_placeholders_indexed`] does, discarding the occurrence list.
 ///

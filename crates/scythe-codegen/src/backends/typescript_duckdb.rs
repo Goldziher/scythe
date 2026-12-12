@@ -17,6 +17,7 @@ use crate::backends::typescript_common::{
     generate_zod_union_row_struct, js_fn_signature_line, js_type_cast, parse_bool_option, ts_index_access,
     ts_member_access, ts_property_key, ts_row_not_found_throw,
 };
+use crate::backends::typescript_common::{ts_splice_variants, ts_variant_sig_params, ts_variant_tables};
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-duckdb.toml");
 
@@ -270,6 +271,10 @@ impl CodegenBackend for TypescriptDuckdbBackend {
         Ok(generate_ts_interface_row_struct(struct_name, query_name, columns))
     }
 
+    fn supports_sql_variants(&self) -> bool {
+        true
+    }
+
     fn generate_query_fn(
         &self,
         analyzed: &AnalyzedQuery,
@@ -285,7 +290,7 @@ impl CodegenBackend for TypescriptDuckdbBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
+        let mut out = ts_variant_tables(analyzed, true);
 
         let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
@@ -293,6 +298,7 @@ impl CodegenBackend for TypescriptDuckdbBackend {
             &analyzed.optional_params,
             &analyzed.params,
         ));
+        let sql = ts_splice_variants(&sql, analyzed, &self.manifest.naming);
 
         let write_fn_sig = |out: &mut String, name: &str, sig_params: &[(String, String)], ret: &str| {
             let params_inline = sig_params
@@ -314,6 +320,7 @@ impl CodegenBackend for TypescriptDuckdbBackend {
 
         let query_sig_params: Vec<(String, String)> =
             std::iter::once(("conn".to_string(), CONNECTION_TYPE.to_string()))
+                .chain(ts_variant_sig_params(analyzed, &self.manifest.naming))
                 .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
                 .collect();
 
@@ -709,7 +716,7 @@ impl TypescriptDuckdbBackend {
         const VALUE_ARRAY_TYPE: &str = "import(\"@duckdb/node-api\").DuckDBValue[]";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
+        let mut out = ts_variant_tables(analyzed, false);
 
         let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
@@ -717,8 +724,10 @@ impl TypescriptDuckdbBackend {
             &analyzed.optional_params,
             &analyzed.params,
         ));
+        let sql = ts_splice_variants(&sql, analyzed, &self.manifest.naming);
 
         let query_sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), DB_TYPE.to_string()))
+            .chain(ts_variant_sig_params(analyzed, &self.manifest.naming))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
             .collect();
 

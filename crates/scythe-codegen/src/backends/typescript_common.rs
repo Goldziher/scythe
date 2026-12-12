@@ -1,8 +1,11 @@
 use std::fmt::Write;
 
 use scythe_backend::manifest::BackendManifest;
-use scythe_backend::naming::{composite_type_name, enum_type_name, to_camel_case, to_pascal_case};
-use scythe_core::analyzer::{CompositeInfo, NestedStructInfo};
+use scythe_backend::naming::{
+    NamingConfig, composite_type_name, enum_type_name, param_name, to_camel_case, to_pascal_case,
+    to_screaming_snake_case,
+};
+use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, NestedStructInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
@@ -1273,6 +1276,78 @@ pub fn generate_js_enum_def(type_name: &str, variants: &[(String, String)]) -> S
     out
 }
 
+/// The lookup tables an `@variants` query needs, emitted ahead of its function
+/// (empty for an ordinary query).
+///
+/// One table per variant maps each allowed key to the fixed SQL text it
+/// stands for, so the generated function selects a string it contains and
+/// never builds SQL from what the caller passes. `typed` marks TypeScript
+/// output (`as const` keeps the keys literal); JavaScript output freezes the
+/// object instead.
+pub fn ts_variant_tables(analyzed: &AnalyzedQuery, typed: bool) -> String {
+    let (open, close) = if typed {
+        ("{", "} as const")
+    } else {
+        ("Object.freeze({", "})")
+    };
+    let mut out = String::new();
+    for spec in &analyzed.variants {
+        let _ = writeln!(
+            out,
+            "const {} = {open}",
+            ts_variant_table_name(&analyzed.name, &spec.name)
+        );
+        for option in &spec.options {
+            let _ = writeln!(out, "\t\"{option}\": \"{option}\",");
+        }
+        let _ = writeln!(out, "{close};\n");
+    }
+    out
+}
+
+/// The signature arguments an `@variants` query adds ahead of its SQL
+/// parameters: one per variant, typed as the union of its keys.
+pub fn ts_variant_sig_params(analyzed: &AnalyzedQuery, naming: &NamingConfig) -> Vec<(String, String)> {
+    analyzed
+        .variants
+        .iter()
+        .map(|spec| {
+            let union = spec
+                .options
+                .iter()
+                .map(|option| format!("\"{option}\""))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            (param_name(&spec.name, naming), union)
+        })
+        .collect()
+}
+
+/// Replace each `{{name}}` marker of already template-literal-escaped SQL
+/// with `${TABLE[name]}`, the lookup of the caller's key in the variant's
+/// table.
+pub fn ts_splice_variants(sql: &str, analyzed: &AnalyzedQuery, naming: &NamingConfig) -> String {
+    analyzed.variants.iter().fold(sql.to_string(), |sql, spec| {
+        sql.replace(
+            &format!("{{{{{}}}}}", spec.name),
+            &format!(
+                "${{{}[{}]}}",
+                ts_variant_table_name(&analyzed.name, &spec.name),
+                param_name(&spec.name, naming)
+            ),
+        )
+    })
+}
+
+/// The module-level table for one variant: `LIST_USERS_ORDER`.
+fn ts_variant_table_name(query_name: &str, variant: &str) -> String {
+    format!(
+        "{}_{}",
+        to_screaming_snake_case(query_name),
+        to_screaming_snake_case(variant)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1987,6 +2062,72 @@ mod tests {
                 .expect_err("non-boolean bool option")
                 .code,
             ErrorCode::InvalidConfig
+        );
+    }
+
+    fn variant_query() -> AnalyzedQuery {
+        AnalyzedQuery::build(|query| {
+            query.name = "ListUsers".to_string();
+            query.sql = "SELECT id FROM users ORDER BY {{order}} {{dir}} LIMIT $1".to_string();
+            query.variants = vec![
+                scythe_core::variants::VariantSpec {
+                    name: "order".to_string(),
+                    options: vec!["created_at".to_string(), "FOR UPDATE".to_string()],
+                },
+                scythe_core::variants::VariantSpec {
+                    name: "dir".to_string(),
+                    options: vec!["asc".to_string(), "desc".to_string()],
+                },
+            ];
+        })
+    }
+
+    #[test]
+    fn variant_tables_map_each_key_to_its_fixed_sql() {
+        assert_eq!(
+            ts_variant_tables(&variant_query(), true),
+            "const LIST_USERS_ORDER = {\n\t\"created_at\": \"created_at\",\n\t\"FOR UPDATE\": \"FOR UPDATE\",\n} as const;\n\n\
+             const LIST_USERS_DIR = {\n\t\"asc\": \"asc\",\n\t\"desc\": \"desc\",\n} as const;\n\n"
+        );
+    }
+
+    #[test]
+    fn javascript_variant_tables_are_frozen_instead_of_typed() {
+        assert_eq!(
+            ts_variant_tables(&variant_query(), false),
+            "const LIST_USERS_ORDER = Object.freeze({\n\t\"created_at\": \"created_at\",\n\t\"FOR UPDATE\": \"FOR UPDATE\",\n});\n\n\
+             const LIST_USERS_DIR = Object.freeze({\n\t\"asc\": \"asc\",\n\t\"desc\": \"desc\",\n});\n\n"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_query_emits_no_variant_tables_or_arguments() {
+        let query = AnalyzedQuery::build(|query| query.name = "GetUser".to_string());
+        assert_eq!(ts_variant_tables(&query, true), "");
+        assert_eq!(ts_variant_tables(&query, false), "");
+        assert!(ts_variant_sig_params(&query, &postgres_manifest().naming).is_empty());
+    }
+
+    #[test]
+    fn variant_arguments_are_unions_of_their_keys() {
+        assert_eq!(
+            ts_variant_sig_params(&variant_query(), &postgres_manifest().naming),
+            vec![
+                ("order".to_string(), "\"created_at\" | \"FOR UPDATE\"".to_string()),
+                ("dir".to_string(), "\"asc\" | \"desc\"".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn markers_become_table_lookups_of_the_matching_argument() {
+        assert_eq!(
+            ts_splice_variants(
+                "SELECT id FROM users ORDER BY {{order}} {{dir}} LIMIT $1",
+                &variant_query(),
+                &postgres_manifest().naming
+            ),
+            "SELECT id FROM users ORDER BY ${LIST_USERS_ORDER[order]} ${LIST_USERS_DIR[dir]} LIMIT $1"
         );
     }
 }

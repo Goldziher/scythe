@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `-- @fragment name(@a)` ... `-- @end` and `-- @include name` share SQL between queries. Fragments live
+  in the query files or in files listed under the new `fragments` key of `[[sql]]`, may include other
+  fragments, and are expanded before analysis. Named parameters are renumbered to the next free `$N`
+  (PostgreSQL-family engines). Unknown or duplicate fragments, cycles and unused fragment parameters
+  fail with the file and line, and `scythe check` reports them as `SC-PARSE01` (issue #327).
+- `-- @variants name = a | b` with `{{name}}` markers selects an `ORDER BY` column, direction, lock mode
+  or table name from an allowlist at run time. All combinations (at most 32) are analyzed and must
+  return the same columns and parameters. The `typescript-pg`, `typescript-mysql2`,
+  `typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`, `typescript-duckdb`
+  and `typescript-snowflake` backends (and their JavaScript forms) generate one function with a
+  union-typed argument that looks the SQL up in a fixed table; other backends reject the query with an
+  error naming the backend (issue #328).
 - `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
   over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
   finding writes nothing, reports the findings of all blocks together and exits 2, the code

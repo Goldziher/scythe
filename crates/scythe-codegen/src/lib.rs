@@ -223,6 +223,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     nested_composite_names: &AHashSet<String>,
 ) -> Result<GeneratedCode, ScytheError> {
     backends::reject_unbindable_optional(analyzed, backend)?;
+    backends::reject_unsupported_variants(analyzed, backend)?;
 
     let manifest = backend.manifest();
     let source_table = analyzed.source_table.as_deref().unwrap_or("");

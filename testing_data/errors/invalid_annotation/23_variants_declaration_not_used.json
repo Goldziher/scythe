@@ -1,0 +1,21 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A @variants declaration whose marker is absent from the SQL is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "does not appear in the SQL"
+    },
+    "success": false
+  },
+  "name": "variants_declaration_not_used",
+  "query_sql": "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email\nSELECT id FROM users;",
+  "schema_sql": [
+    "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "variants", "unused"]
+}
