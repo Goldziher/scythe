@@ -9,10 +9,10 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@sqlite.org/sqlite-wasm": "^3.54.1-build1"
+		"@sqlite.org/sqlite-wasm": "^3.55.0-build1"
 	},
 	"devDependencies": {
-		"@types/node": "^26.6.6",
+		"@types/node": "^26.6.12",
 		"tsx": "^4.23.15",
 		"typescript": "^7.0.2"
 	}
