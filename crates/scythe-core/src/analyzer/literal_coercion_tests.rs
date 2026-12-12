@@ -386,6 +386,24 @@ fn computed_operands_have_no_declared_type_and_accept_any_literal() {
         "WITH c AS (SELECT id + 1 AS next FROM events) SELECT next FROM c WHERE next = 'abc';",
         "SELECT next FROM (SELECT id + 1 AS next FROM events) s WHERE s.next = 'abc';",
         "SELECT id FROM events WHERE CAST(label AS text) = 'abc';",
+        "SELECT id FROM events WHERE |/ id = '1.5';",
+        "SELECT id FROM events WHERE @ seq = 'x';",
+        "SELECT id FROM events WHERE ||/ id = '1.5';",
+    ]);
+}
+
+#[test]
+fn a_sign_operator_keeps_the_declared_type_of_its_operand() {
+    assert_accepted(&["SELECT id FROM events WHERE -id = '1';"]);
+    assert_rejected(&[
+        (
+            "SELECT id FROM events WHERE -id = 'abc';",
+            "invalid input syntax for type bigint: \"abc\"",
+        ),
+        (
+            "SELECT id FROM events WHERE +seq = '40000';",
+            "value \"40000\" is out of range for type smallint",
+        ),
     ]);
 }
 

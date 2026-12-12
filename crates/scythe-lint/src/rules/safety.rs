@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use sqlparser::ast::*;
 
-use super::cast_hint::{cast_hint, written_placeholder};
+use super::cast_hint::{cast_hint, placeholder_label};
 use crate::rule::LintRule;
 use crate::types::*;
 use scythe_core::parser::QueryCommand;
@@ -322,14 +322,15 @@ impl LintRule for ParamWithoutExplicitCast {
             .filter_map(|weak| {
                 let param = ctx.analyzed.params.iter().find(|p| p.position == weak.position)?;
                 let sql_type = scythe_core::analyzer::neutral_to_sql_label(&param.neutral_type);
-                let hint = cast_hint(ctx.dialect, &weak.placeholder, &param.neutral_type);
+                let suggestion = cast_hint(ctx.dialect, &weak.placeholder, &param.neutral_type)
+                    .map_or_else(String::new, |hint| format!(", e.g. {hint}"));
                 Some(Violation {
                     rule_id: Cow::Borrowed(self.id()),
                     message: format!(
                         "query \"{}\": parameter {} is typed {sql_type} only from the literal {} -- \
-                         add an explicit cast, e.g. {hint}",
+                         add an explicit cast{suggestion}",
                         ctx.analyzed.name,
-                        written_placeholder(ctx.dialect, &weak.placeholder),
+                        placeholder_label(ctx.dialect, &weak.placeholder, weak.position),
                         weak.literal
                     ),
                     fix: None,
@@ -852,37 +853,37 @@ mod tests {
             (
                 SqlDialect::MySQL,
                 "SELECT id FROM users WHERE ? > 0;",
-                "query \"Weak\": parameter ? is typed integer only from the literal 0 -- \
+                "query \"Weak\": parameter ? (#1) is typed integer only from the literal 0 -- \
                  add an explicit cast, e.g. CAST(? AS SIGNED)",
             ),
             (
                 SqlDialect::MySQL,
                 "SELECT id FROM users WHERE id = ? AND name = ? AND ? = 'x';",
-                "query \"Weak\": parameter ? is typed text only from the literal 'x' -- \
+                "query \"Weak\": parameter ? (#3) is typed text only from the literal 'x' -- \
                  add an explicit cast, e.g. CAST(? AS CHAR)",
             ),
             (
                 SqlDialect::MySQL,
                 "SELECT id FROM users WHERE ? < 1.25;",
-                "query \"Weak\": parameter ? is typed numeric only from the literal 1.25 -- \
+                "query \"Weak\": parameter ? (#1) is typed numeric only from the literal 1.25 -- \
                  add an explicit cast, e.g. CAST(? AS DECIMAL(65, 30))",
             ),
             (
                 SqlDialect::SQLite,
                 "SELECT id FROM users WHERE ? = 'x';",
-                "query \"Weak\": parameter ? is typed text only from the literal 'x' -- \
+                "query \"Weak\": parameter ? (#1) is typed text only from the literal 'x' -- \
                  add an explicit cast, e.g. CAST(? AS TEXT)",
             ),
             (
                 SqlDialect::SQLite,
                 "SELECT id FROM users WHERE ? > 0;",
-                "query \"Weak\": parameter ? is typed integer only from the literal 0 -- \
+                "query \"Weak\": parameter ? (#1) is typed integer only from the literal 0 -- \
                  add an explicit cast, e.g. CAST(? AS INTEGER)",
             ),
             (
                 SqlDialect::SQLite,
                 "SELECT id FROM users WHERE ? < 1.25;",
-                "query \"Weak\": parameter ? is typed numeric only from the literal 1.25 -- \
+                "query \"Weak\": parameter ? (#1) is typed numeric only from the literal 1.25 -- \
                  add an explicit cast, e.g. CAST(? AS REAL)",
             ),
             (

@@ -32,8 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and suggests the cast in the dialect's syntax, with the placeholder as the query writes it:
   `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, and the
   equivalents on MSSQL, Oracle and Snowflake. The message names the placeholder as written (`?`, `@p1`,
-  `:1`, `$1`), and a decimal is cast to the dialect's widest exact type, `DECIMAL(65, 30)` (MySQL) or
-  `DECIMAL(38, 18)`/`NUMBER(38, 18)` (MSSQL, Oracle, Snowflake), so the cast never rounds the value. A typed binding of the placeholder
+  `:1`, `$1`; a positional `?` carries its number, `? (#2)`), and a decimal is cast to the dialect's
+  maximum precision: `DECIMAL(65, 30)` (MySQL) or `DECIMAL(38, 18)`/`NUMBER(38, 18)` (MSSQL, Oracle,
+  Snowflake). The scale is 30 on MySQL and 18 elsewhere, so a longer fraction rounds, and on MSSQL,
+  Oracle and Snowflake at most 20 integer digits fit. A typed binding of the placeholder
   elsewhere in the query (`$1 > 0 AND id = $1`) replaces the literal's type, whichever comes first.
   `AnalyzedQuery::weak_params` and `WeakParam` (position, literal and placeholder) expose the same
   classification (issue #345).
@@ -48,11 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   An implicit column as an `INSERT` or `UPDATE` target is not supported yet. Most PostgreSQL drivers do
   not return `xid`, `cid`, `oid` or `tid` as an `int64` or a string, so generating code for such a column
   fails with `UNRESOLVED_TYPE` and asks for a cast (`ctid::text`, `xmin::text::bigint`) unless the backend
-  decodes it: `python-asyncpg` decodes `oid`, `xid` and `cid`, `python-psycopg3` decodes `oid` and `tid`
-  (issue #372).
+  decodes it: `python-asyncpg` decodes `oid`, `xid`, `xid8` and `cid`, `python-psycopg3` decodes `oid` and
+  `tid` (issue #372).
 - `catalog::RelationKind::MaterializedView` and `RelationDefinition::materialized_view` declare an
   inspected PostgreSQL materialized view, which has the system columns; `catalog::Table` is
-  `#[non_exhaustive]` and built with `Table::new`.
+  `#[non_exhaustive]` and built with `Table::new`. A catalog built by inspecting a database never
+  declares a materialized view, so its queries do not see the system columns on one; declare it with
+  `RelationDefinition::materialized_view` or in the schema DDL.
 - `-- @nullable <name>` and `-- @nullable $N` mark a parameter nullable with no SQL rewrite. A bare name
   still means the output column when the query has one of that name; a name that matches neither a
   column nor a parameter is an `INVALID_ANNOTATION` error (issue #320).

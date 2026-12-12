@@ -26,12 +26,16 @@ fn catalog() -> Catalog {
     .unwrap()
 }
 
-fn mysql_catalog() -> Catalog {
+fn dialect_catalog(dialect: SqlDialect) -> Catalog {
     Catalog::from_ddl_with_dialect(
         &["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email VARCHAR(255) NOT NULL, name VARCHAR(255));"],
-        &SqlDialect::MySQL,
+        &dialect,
     )
     .unwrap()
+}
+
+fn mysql_catalog() -> Catalog {
+    dialect_catalog(SqlDialect::MySQL)
 }
 
 fn query_source(body: &str) -> String {
@@ -1181,6 +1185,30 @@ fn weak_parameter_records_the_placeholder_as_the_query_writes_it() {
             mysql_catalog(),
             "SELECT COALESCE(?, 'x') AS label;",
             vec![(1, "?")],
+        ),
+        (
+            SqlDialect::SQLite,
+            dialect_catalog(SqlDialect::SQLite),
+            "SELECT id FROM users WHERE id = ? AND ? > 0;",
+            vec![(2, "?")],
+        ),
+        (
+            SqlDialect::MsSql,
+            dialect_catalog(SqlDialect::MsSql),
+            "SELECT id FROM users WHERE id = @p1 AND @p2 > 0;",
+            vec![(2, "$2")],
+        ),
+        (
+            SqlDialect::Oracle,
+            dialect_catalog(SqlDialect::Oracle),
+            "SELECT id FROM users WHERE id = :1 AND :2 > 0;",
+            vec![(2, "$2")],
+        ),
+        (
+            SqlDialect::Snowflake,
+            dialect_catalog(SqlDialect::Snowflake),
+            "SELECT id FROM users WHERE id = ? AND ? > 0;",
+            vec![(2, "?")],
         ),
     ];
     for (dialect, catalog, sql, expected) in cases {

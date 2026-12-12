@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:297835c9d0905a6e76c149a2bc637f776fe4b86d270685275722d68738ffc731
-Source-Hash: blake3:ec1f86b4504ee8e83f8d8a20a60869a308dd4bcb06fdabfd22e404bc0657e76c
+Content-Hash: blake3:04ad181dc10f6bb5d91d5d714a512bb37207aba1257ce23988ce7a8aa173beb3
+Source-Hash: blake3:2bb5f0c75a96aa80361e9e28b6a9a0ea26863b35dfc5091b33d0fd29b1d87296
 Schema-Version: v1
 -->
 
@@ -30,7 +30,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
 | `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature. Backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
-| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it and a decimal cast to the dialect's widest exact type (`CAST(? AS DECIMAL(65, 30))` on MySQL) |
+| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it and a decimal cast to the dialect's maximum precision (`CAST(? AS DECIMAL(65, 30))` on MySQL) |
 
 ### Naming (SC-N)
 

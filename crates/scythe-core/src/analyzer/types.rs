@@ -71,8 +71,10 @@ pub struct WeakParam {
     pub position: i64,
     /// The SQL text of the literal the type was taken from, e.g. `0` or `'x'`.
     pub literal: String,
-    /// The placeholder as the query writes it at the place the literal types:
-    /// `$1`, or `?` for a positional placeholder.
+    /// The placeholder token the analyzer saw at the place the literal types:
+    /// `$N`, or `?` for a positional placeholder. Oracle's `:N` and MSSQL's
+    /// `@pN` reach the analyzer as `$N`, so they appear here as `$N`; every
+    /// `?` is the same token, so [`WeakParam::position`] tells them apart.
     pub placeholder: String,
 }
 

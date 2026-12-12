@@ -21,10 +21,33 @@ const SYSTEM_TYPES: [(&str, &str); 5] = [
     ("tid", "::text"),
 ];
 
-/// The backends known to return the neutral type of an internal type: the
+/// The backends known to return the neutral type of an internal type (an
+/// integer for `oid`, `xid`, `cid` and `xid8`; a string for `tid`): the
 /// backend name and the types it decodes.
+///
+/// Each entry is read from the driver's source (asyncpg v0.30 to master,
+/// psycopg 3.3 to master), not from memory:
+///
+/// - `python-asyncpg` decodes `oid`, `xid` and `cid` as unsigned 32-bit and
+///   `xid8` as unsigned 64-bit, all to a Python `int`
+///   (`asyncpg/protocol/codecs/pgproto.pyx`, `register_core_codec` for
+///   `OIDOID, XIDOID, CIDOID` with `uint4_decode` and for `XID8OID` with
+///   `uint8_decode`). It does not decode `tid` as text: the usage docs list
+///   `tid` as a Python `tuple` (<https://magicstack.github.io/asyncpg/current/usage.html>,
+///   "Type Conversion"; `TIDOID` is registered in the same file), so `tid` is
+///   absent.
+/// - `python-psycopg3` decodes `oid` to an `int` (`psycopg/types/numeric.py`:
+///   `register_loader("oid", IntLoader)` and `OidBinaryLoader`). It registers
+///   no loader for `xid`, `xid8` or `cid` before 3.4, so they come back as the
+///   `str` of the generic text loader (`psycopg/types/string.py`,
+///   `register_loader(INVALID_OID, TextLoader)`), and `xid`, `xid8` and `cid`
+///   are `str` subclasses in 3.4 (`psycopg/types/catalog.py`, `Xid`, `Xid8`,
+///   `Cid`): never an `int`, so they are absent. `tid` is a `str` in 3.3 and
+///   the `str` subclass `Tid` in 3.4, which is the string the analyzer gives it
+///   (<https://www.psycopg.org/psycopg3/docs/basic/adapt.html>, "Adapting
+///   basic Python types": a type with no adapter is returned as `str`).
 const DECODED_BY: [(&str, &[&str]); 2] = [
-    ("python-asyncpg", &["oid", "xid", "cid"]),
+    ("python-asyncpg", &["oid", "xid", "xid8", "cid"]),
     ("python-psycopg3", &["oid", "tid"]),
 ];
 
@@ -50,4 +73,45 @@ pub(crate) fn reject_undecodable(column: &AnalyzedColumn, manifest: &BackendMani
             name = column.name,
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use scythe_core::analyzer::AnalyzedColumn;
+
+    use super::*;
+    use crate::get_manifest_for_backend;
+
+    fn column(sql_type: &str) -> AnalyzedColumn {
+        AnalyzedColumn {
+            name: "v".to_string(),
+            neutral_type: "int64".to_string(),
+            sql_type: sql_type.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn each_backend_accepts_exactly_the_system_types_it_decodes() {
+        let cases = [
+            ("python-asyncpg", "oid", true),
+            ("python-asyncpg", "xid", true),
+            ("python-asyncpg", "xid8", true),
+            ("python-asyncpg", "cid", true),
+            ("python-asyncpg", "tid", false),
+            ("python-psycopg3", "oid", true),
+            ("python-psycopg3", "tid", true),
+            ("python-psycopg3", "xid", false),
+            ("python-psycopg3", "xid8", false),
+            ("python-psycopg3", "cid", false),
+            ("rust-sqlx", "oid", false),
+            ("python-asyncpg", "int4", true),
+            ("rust-sqlx", "int4", true),
+        ];
+        for (backend, sql_type, accepted) in cases {
+            let manifest = get_manifest_for_backend(backend).unwrap();
+            let result = reject_undecodable(&column(sql_type), &manifest);
+            assert_eq!(result.is_ok(), accepted, "{backend} {sql_type}: {result:?}");
+        }
+    }
 }

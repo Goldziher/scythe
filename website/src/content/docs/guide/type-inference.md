@@ -461,14 +461,18 @@ analysis error (`SC-PARSE02`), the same as any other query that cannot be analyz
 A parameter compared only with a literal (`$1 > 0`, `COALESCE($1, 'x')`) is typed from the literal's
 default type, which is a guess: the lint rule `SC-S08` (`param-without-explicit-cast`) flags it and
 suggests the cast, spelled for the dialect and with the placeholder as the query writes it (`$1::integer`
-on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite). A signed number (`$1 > -1`)
-counts as a literal, and `NULL` next to a literal in `COALESCE($1, NULL, 0)` does not change that. A column comparison, a cast or a `-- @type` annotation elsewhere in the query pins the
+on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite). A signed number
+(`$1 > -1`) counts as a literal, and `NULL` next to a literal in `COALESCE($1, NULL, 0)` does not
+change that. A column comparison, a cast or a `-- @type` annotation elsewhere in the query pins the
 parameter and silences the rule: such a binding also replaces the type a literal gave the parameter, in
 whichever order they appear (`$1 > 0 AND id = $1` is the type of `id`, not `integer`).
 
-The message names the placeholder as the query writes it (`$1`, `?`, `@p1`, `:1`). A decimal parameter is
-cast to the widest exact type of the dialect, so the cast never rounds the value: `DECIMAL(65, 30)` on
-MySQL, `DECIMAL(38, 18)` on MSSQL and `NUMBER(38, 18)` on Oracle and Snowflake. SQLite casts to `REAL`, PostgreSQL to `numeric`.
+The message names the placeholder as the query writes it (`$1`, `@p1`, `:1`), and a positional `?` with
+its number (`? (#2)`), because every `?` is the same token. A decimal parameter is cast to the
+dialect's maximum precision: `DECIMAL(65, 30)` on MySQL, `DECIMAL(38, 18)` on MSSQL and
+`NUMBER(38, 18)` on Oracle and Snowflake. The scale is 30 on MySQL and 18 elsewhere, so a longer
+fraction rounds, and on MSSQL, Oracle and Snowflake at most 20 integer digits fit. SQLite casts to
+`REAL`, PostgreSQL to `numeric`.
 
 ## Untyped literals
 
@@ -521,13 +525,18 @@ Columns the engine provides without declaring them resolve with their types, but
 
 Most PostgreSQL drivers do not return `xid`, `cid`, `oid` or `tid` as an `int64` or a string, so code
 generation for a column of one of those types fails with `UNRESOLVED_TYPE` unless the backend is known to
-decode it: `python-asyncpg` decodes `oid`, `xid` and `cid`, `python-psycopg3` decodes `oid` and `tid`. On
-every other backend cast the column in the query: `ctid::text`, `xmin::text::bigint`, `tableoid::bigint`.
+decode it: `python-asyncpg` decodes `oid`, `xid`, `xid8` and `cid`, `python-psycopg3` decodes `oid` and
+`tid`. On every other backend cast the column in the query: `ctid::text`, `xmin::text::bigint`,
+`tableoid::bigint`.
 Analysis, `scythe check` and `scythe lint` accept the bare column.
 
 Base tables and PostgreSQL materialized views provide them. Plain views, CTEs, derived tables, SQLite
 `WITHOUT ROWID` tables, DuckDB, Redshift and CockroachDB do not. SQLite matches the implicit names
 case-insensitively, even when quoted (`"ROWID"`); PostgreSQL folds only unquoted names.
+
+A catalog built by inspecting a live database never declares a materialized view, so the system columns of
+a materialized view are not available to queries checked against an inspected catalog; declare the view in
+the schema DDL to have them.
 
 Each source of a query is searched on its own, declared columns first, so an unqualified name that two
 sources provide, declared or implicit, is ambiguous (`SELECT rowid FROM a JOIN b` is `AMBIGUOUS_COLUMN`);

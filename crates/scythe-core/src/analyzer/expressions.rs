@@ -213,7 +213,10 @@ impl<'a> Analyzer<'a> {
                 match op {
                     UnaryOperator::Not => TypeInfo::new("bool", ti.nullable),
                     UnaryOperator::Minus | UnaryOperator::Plus => ti,
-                    _ => ti,
+                    // Square root, absolute value, factorial and the like
+                    // change the type, so the operand's declared type no
+                    // longer describes the result.
+                    _ => ti.computed(),
                 }
             }
 
