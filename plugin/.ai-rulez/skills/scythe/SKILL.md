@@ -143,6 +143,11 @@ SELECT id, name FROM users
 WHERE status = $1 AND name ILIKE $2;
 ```
 
+The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... ON` of the top-level
+query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
+`NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
+`CASE`, function argument, select list or `ORDER BY`, it is an `INVALID_ANNOTATION` error.
+
 ### @json typed mapping
 
 ```sql

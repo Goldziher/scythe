@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:20dc848e2a1d71f711222058ea875757491554be5964df4b6358f994d31de770
-Source-Hash: blake3:ac7acf25fb19e0f78c82e4cf5f58db1e912c6c22aa641be3085eecd97659bb72
+Content-Hash: blake3:2c2ee4194d7af178182d8fba59d931893a86a671e38c6eb5ff3e390854757d01
+Source-Hash: blake3:06729b7c8ab96be733cbb3417ab0d3a7cb954cc634408a7bed215416ae193cc8
 Schema-Version: v1
 -->
 
@@ -72,6 +72,16 @@ Every occurrence of the parameter must be covered: one that is not in a supporte
 `IN (...)`, an expression, a predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN` or `IN`, or a
 `?`, `:N` or `@pN` placeholder) is an `INVALID_ANNOTATION` error instead of a nullable type over unchanged
 SQL. Write placeholders as `$1`, `$2`, ... for `@optional`.
+
+Allowed positions: the parameter must sit where skipping its predicate can only add rows. Accepted: a
+condition of the `WHERE` or `HAVING` of the top-level `SELECT` (or the `WHERE` of an `UPDATE`,
+`DELETE` or `INSERT ... SELECT`) combined with `AND`, `OR` and parentheses; the `ON` of an
+`INNER JOIN`; and the `WHERE` of a plain subquery (no grouping, aggregate, window function, `DISTINCT
+ON`, `LIMIT`) reached through `EXISTS`, `IN` or `= ANY` only. Rejected with `INVALID_ANNOTATION`: under a
+`NOT`, inside `NOT EXISTS`, `NOT IN` or `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
+`UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a function argument, a select
+list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES` or `RETURNING`. Write the `$1 IS NULL OR ...` guard by hand
+to skip a filter in a rejected placement.
 
 Parameter names are validated against the query -- typos cause errors.
 

@@ -87,6 +87,20 @@ fn a_placeholder_in_a_quantified_subquery_is_bound() {
     }
 }
 
+/// A placeholder written inside a quantified subquery and again outside it is one
+/// parameter, under `AND` and under `NOT` alike.
+#[test]
+fn a_placeholder_repeated_around_a_quantified_subquery_is_one_parameter() {
+    for sql in [
+        "SELECT id FROM users WHERE email = $1 AND id = ANY (SELECT u.id FROM users u WHERE u.email = $1);",
+        "SELECT id FROM users WHERE id = ANY (SELECT u.id FROM users u WHERE u.email = $1) AND email = $1;",
+        "SELECT id FROM users WHERE NOT (id = ANY (SELECT u.id FROM users u WHERE u.email = $1)) AND email = $1;",
+        "SELECT id FROM users WHERE email = $1 AND NOT (id <> ALL (SELECT u.id FROM users u WHERE u.email = $1));",
+    ] {
+        assert_eq!(bound_params(sql), expected(&[("email", "string", false)]), "{sql}");
+    }
+}
+
 #[test]
 fn placeholders_in_previously_dropped_positions_are_bound() {
     let cases: &[ParamCase] = &[

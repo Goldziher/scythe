@@ -212,6 +212,107 @@ fn optional_rejects_a_placement_the_rewrite_cannot_reach() {
     }
 }
 
+/// #369: a placement where a NULL argument can only add rows is rewritten in
+/// place, wherever the statement nests it.
+#[test]
+fn optional_rewrites_a_placement_that_only_adds_rows() {
+    let cases = [
+        (
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = u.id AND e.id = $1);",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = u.id AND ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE e.id = $1);",
+            "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "SELECT id FROM users WHERE id = ANY (SELECT e.id FROM events e WHERE e.id = $1);",
+            "SELECT id FROM users WHERE id = ANY (SELECT e.id FROM events e WHERE ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "SELECT u.id FROM users u WHERE NOT NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1);",
+            "SELECT u.id FROM users u WHERE NOT NOT EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "SELECT u.id FROM users u JOIN events e ON e.id = u.id AND e.id = $1;",
+            "SELECT u.id FROM users u JOIN events e ON e.id = u.id AND ($1 IS NULL OR e.id = $1);",
+        ),
+        (
+            "SELECT id FROM users WHERE email = 'NOT EXISTS EXCEPT' AND id = $1;",
+            "SELECT id FROM users WHERE email = 'NOT EXISTS EXCEPT' AND ($1 IS NULL OR id = $1);",
+        ),
+    ];
+    for (sql, expected) in cases {
+        let query = analyzed(&format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"));
+        assert_eq!(
+            rewrite_optional_params(
+                &query.sql,
+                SqlDialect::PostgreSQL,
+                &query.optional_params,
+                &query.params
+            ),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+/// #369: a placement where a NULL argument would remove rows, invert a filter or
+/// change a value is rejected naming the placement, including every one an
+/// earlier token-based check accepted.
+#[test]
+fn optional_rejects_a_placement_where_a_null_argument_would_not_only_add_rows() {
+    let cases = [
+        (
+            "SELECT id FROM users EXCEPT SELECT e.id FROM events e WHERE e.id = $1;",
+            "inside an EXCEPT operand",
+        ),
+        (
+            "SELECT id FROM users WHERE id = $1 UNION SELECT e.id FROM events e;",
+            "inside a UNION operand",
+        ),
+        (
+            "SELECT x.id FROM (SELECT id FROM users WHERE id = $1) x;",
+            "inside a derived table",
+        ),
+        (
+            "WITH s AS (SELECT id FROM users WHERE id = $1) SELECT id FROM s;",
+            "inside a CTE body",
+        ),
+        (
+            "SELECT u.id FROM users u LEFT JOIN events e ON e.id = u.id AND e.id = $1 WHERE e.id IS NULL;",
+            "inside an outer join's ON",
+        ),
+        (
+            "SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1);",
+            "inside a NOT EXISTS subquery",
+        ),
+        (
+            "SELECT id FROM users WHERE id NOT IN (SELECT e.id FROM events e WHERE e.id = $1);",
+            "inside a NOT IN subquery",
+        ),
+        (
+            "SELECT id FROM users WHERE id <> ALL (SELECT e.id FROM events e WHERE e.id = $1);",
+            "inside an ALL subquery",
+        ),
+        (
+            "SELECT id FROM users WHERE id = (SELECT max(e.id) FROM events e WHERE e.id = $1);",
+            "inside a scalar subquery",
+        ),
+        ("SELECT id FROM users WHERE NOT (id = $1);", "under a NOT"),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE e.id = $1 LIMIT 1);",
+            "inside a subquery with LIMIT, OFFSET or FETCH",
+        ),
+    ];
+    for (sql, kind) in cases {
+        assert_invalid_annotation(
+            &format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"),
+            &format!("@optional cannot be applied to parameter 'id': `$1` is {kind}, where a NULL argument"),
+        );
+    }
+}
+
 /// `LIMIT NULL` only means "no limit" on engines that say so.
 #[test]
 fn optional_on_limit_depends_on_the_engine() {

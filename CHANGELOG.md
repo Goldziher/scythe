@@ -47,12 +47,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overriding the inferred parameter nullability (the opt-out for a placeholder scythe types nullable).
   A `@nonnull` target that matches no output column or parameter is an `INVALID_ANNOTATION` error;
   it was silently ignored.
-- `@optional` rewrites a predicate only in a `WHERE`, `ON` or `HAVING` clause (or a `WHEN` inside
-  one). A predicate under `NOT`, in a select list, `ORDER BY` or `GROUP BY` is rejected with
-  `INVALID_ANNOTATION` instead of being wrapped into a different expression. An `IS DISTINCT FROM`
-  or a finished `CASE ... END` earlier in the same `WHERE` does not hide the clause: `WHERE a IS
-  DISTINCT FROM c AND b = $1` and `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wrap
-  `b = $1`.
+- **Breaking (`@optional`)**: placement is checked on the parsed statement against an allowlist of
+  positions where a NULL argument can only add rows (issue #369), replacing the earlier text
+  heuristics. Accepted: a condition of the `WHERE` or `HAVING` of the top-level `SELECT` (or of the
+  `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`), combined with `AND`, `OR` and parentheses;
+  the `ON` of an `INNER JOIN`; and the `WHERE` of a subquery reached through `EXISTS`, `IN` or
+  `ANY` only. Every other placement is rejected with `INVALID_ANNOTATION` naming it: under a `NOT`,
+  `NOT EXISTS`, `NOT IN`, `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
+  `UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a function argument, a select
+  list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES`, `RETURNING`, or a subquery with grouping, an
+  aggregate, a window function, `DISTINCT ON` or `LIMIT`. Derived tables, CTEs and set operands used
+  to be accepted and rewritten, and an `EXCEPT` right operand or a `LEFT JOIN ... ON t.k = $1 WHERE
+  t.x IS NULL` anti-join was rewritten into a filter that inverts for NULL: the generated code
+  returned wrong rows with no error. To skip a filter in a rejected placement, write the
+  `$1 IS NULL OR ...` guard yourself on an accepted condition. An `IS DISTINCT FROM` or a finished `CASE
+  ... END` earlier in the same `WHERE` does not hide the clause: `WHERE a IS DISTINCT FROM c AND b = $1`
+  and `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wrap `b = $1`.
 - `@optional` is rejected on MySQL and MariaDB with `INVALID_ANNOTATION` (`@optional is not supported on
   mysql: its rewrite needs numbered $N placeholders, which this engine does not have`), whichever
   placeholder style the query uses: the engine has no numbered placeholders, and reads `$1` as an
@@ -159,13 +169,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (issue #375): their lexer reads `$1` as an identifier, so the query used to analyze with no
   parameter and generate a function without the argument. The error names the query and the
   position and says to use `?`. A backtick-quoted `` `$1` `` is still an identifier.
-- `@optional` inside a subquery under `NOT EXISTS`, `NOT IN` (also `NOT x IN (...)`), `NOT x = ANY
-  (...)` or `<op> ALL`, or inside a negated group around such a subquery, is rejected with
-  `INVALID_ANNOTATION` instead of rewritten: a NULL parameter dropped the inner predicate, which
-  enlarged the subquery and inverted the outer filter (issue #369). The same goes for a subquery used
-  as a single value (`x = (SELECT ... WHERE y = $1)`, a select-list item), which could return several
-  rows at runtime. A subquery under `EXISTS`, `IN` or `ANY`, a derived table and a CTE are still
-  rewritten.
+- `@optional` under `NOT EXISTS`, `NOT IN`, `<op> ALL`, in a scalar subquery, an `EXCEPT` operand, an
+  outer join's `ON` and the other placements listed under **Changed** is rejected instead of
+  rewritten into a filter that silently inverts or changes a value for NULL (issue #369).
 - A placeholder inside the subquery of `x = ANY (SELECT ...)` or `x <> ALL (SELECT ...)` is bound
   like one under `IN (SELECT ...)`; it used to fail with `UNBOUND_PLACEHOLDER` (issue #369).
 - DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare

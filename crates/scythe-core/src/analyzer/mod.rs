@@ -1,6 +1,7 @@
 mod expressions;
 mod helpers;
 mod naming;
+mod optional_placement;
 mod optional_rewrite;
 mod param_annotations;
 #[cfg(test)]
@@ -39,6 +40,7 @@ use helpers::{
     detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
     reject_unresolved_params, reject_untyped_params,
 };
+use optional_placement::check_optional_placement;
 use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
 use param_annotations::resolve_optional_positions;
 use placeholders::{
@@ -141,8 +143,8 @@ fn param_type_overrides(
 /// `@nullable_elements` and `@json` annotations, and collect the enums, composites and nested structs
 /// the generated code must define.
 ///
-/// A column literally named `$1` cannot take a `@type` override, because
-/// `@type $N` always targets the numbered parameter.
+/// A quoted column named `$1` (`"$1"`, or `` `$1` `` on MySQL) cannot take a
+/// `@type` override, because `@type $N` always targets the numbered parameter.
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
     if catalog.dialect() == SqlDialect::MySQL {
         reject_numbered_placeholders_as_identifiers(&query.name, &query.stmt)?;
@@ -321,6 +323,11 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
             param.nullable = true;
         }
     }
+
+    // ~keep The rewrite turns a NULL argument into "skip this predicate", which is
+    // only right where skipping it can add rows, never remove or change them: this
+    // is decided on the statement before the rewrite looks at the SQL text (#369).
+    check_optional_placement(&query.stmt, &optional_positions, &params).map_err(in_query)?;
 
     // ~keep Codegen rewrites the SQL for every `@optional` parameter; one the
     // rewrite cannot reach would be typed nullable with its SQL unchanged, so

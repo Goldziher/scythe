@@ -66,6 +66,16 @@ Every occurrence of the parameter must be covered: one that is not in a supporte
 `?`, `:N` or `@pN` placeholder) is an `INVALID_ANNOTATION` error instead of a nullable type over unchanged
 SQL. Write placeholders as `$1`, `$2`, ... for `@optional`.
 
+Allowed positions: the parameter must sit where skipping its predicate can only add rows. Accepted: a
+condition of the `WHERE` or `HAVING` of the top-level `SELECT` (or the `WHERE` of an `UPDATE`,
+`DELETE` or `INSERT ... SELECT`) combined with `AND`, `OR` and parentheses; the `ON` of an
+`INNER JOIN`; and the `WHERE` of a plain subquery (no grouping, aggregate, window function, `DISTINCT
+ON`, `LIMIT`) reached through `EXISTS`, `IN` or `= ANY` only. Rejected with `INVALID_ANNOTATION`: under a
+`NOT`, inside `NOT EXISTS`, `NOT IN` or `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
+`UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a function argument, a select
+list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES` or `RETURNING`. Write the `$1 IS NULL OR ...` guard by hand
+to skip a filter in a rejected placement.
+
 Parameter names are validated against the query -- typos cause errors.
 
 ## @param

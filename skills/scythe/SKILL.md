@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:827666cedaea7631e4fd957952889b0f7de06c9ffd5cc4ceebf34127eb261c40
-Source-Hash: blake3:ac7acf25fb19e0f78c82e4cf5f58db1e912c6c22aa641be3085eecd97659bb72
+Content-Hash: blake3:9e4f34db9c1c5acc6282cb39d8be26537c95ed0724558bfe632723c3dd7fb4f4
+Source-Hash: blake3:06729b7c8ab96be733cbb3417ab0d3a7cb954cc634408a7bed215416ae193cc8
 Schema-Version: v1
 -->
 
@@ -143,6 +143,11 @@ All annotations use `-- @` prefix in SQL comments.
 SELECT id, name FROM users
 WHERE status = $1 AND name ILIKE $2;
 ```
+
+The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... ON` of the top-level
+query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
+`NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
+`CASE`, function argument, select list or `ORDER BY`, it is an `INVALID_ANNOTATION` error.
 
 ### @json typed mapping
 
