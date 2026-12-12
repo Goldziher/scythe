@@ -426,7 +426,7 @@ sits in. Parameters are bound in these positions, among others:
 | `col ~ $1`, `!~`, `~*`, `!~*`, `RLIKE`, `SIMILAR TO` | text | the column |
 | `json -> $1`, `json ->> $1` | none -- a key or an index is valid, so cast it (`$1::text`, `$1::int`) or declare it with `-- @type $1 = <type>` | `key` |
 | `json #>> $1`, `#>` | text array | `path` |
-| `INSERT INTO t (a, b) SELECT $1, $2` | the target columns, by position, up to the first `*`; an explicit cast on the placeholder wins | `a`, `b` |
+| `INSERT INTO t (a, b) SELECT $1, $2` | the target columns, by position, up to the first `*`; an explicit cast on the projected placeholder wins, a cast on a reuse in `WHERE` does not | `a`, `b` |
 | `count(*) FILTER (WHERE col = $1)` (also inside a comparison such as `HAVING ... > 0`), `WITHIN GROUP`, window `PARTITION BY` / `ORDER BY` | as in any `WHERE` | as in any `WHERE` |
 | `make_interval(days => $1)` | the argument's declared type | the argument name |
 | `ORDER BY CASE WHEN col = $1 ...` | as in any `WHERE` | as in any `WHERE` |
@@ -437,10 +437,12 @@ sits in. Parameters are bound in these positions, among others:
 A parameter is named after the column it is compared with, in every position that names one
 (comparisons, `IN` lists, `= ANY(...)` / `<> ALL(...)`, `LIKE`, `CASE` operands). When there is no
 such column (a literal, an operator expression) the name is `p<N>`; a real column called `unknown`
-keeps that name. A function call on the compared side names the parameter after its only column
-argument (`lower(email) = $1` and `$1 = lower(email)` are `email`), and is `p<N>` when it has no
-column argument or several; an aggregate against a bound keeps its prefix (`count(*) > $1` is
-`min_count`). Repeated names are suffixed `_1`, `_2` in positional order, and `-- @param $N name`
+keeps that name. A type-preserving text function (`lower`, `upper`, `trim`, `btrim`, `ltrim`,
+`rtrim`, `unaccent`, `lcase`, `ucase`) on the compared side names the parameter after its only column
+argument, also through nested calls of them (`lower(email) = $1`, `$1 = lower(email)` and
+`lower(trim(email)) = $1` are `email`). Any other function (`length(email) = $1`) is `p<N>`, and so is
+a call with no column argument or several; an aggregate against a bound keeps its prefix
+(`count(*) > $1` is `min_count`). Repeated names are suffixed `_1`, `_2` in positional order, and `-- @param $N name`
 always wins over an inferred name.
 
 A placeholder reused in several positions is one parameter, nullable if any of its uses accepts
@@ -449,8 +451,15 @@ writes it to a `NOT NULL` column (`UPDATE users SET email = $1 WHERE name IS NOT
 which keeps it non-nullable. The same holds for a placeholder nested in parentheses, casts,
 operators and ordinary functions (`SET email = lower($1)`, `SET email = $1 || '@x'`), because a NULL
 input makes the written value NULL. A construct that can turn a NULL into a value makes it nullable
-instead: `COALESCE`, `IFNULL`, `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `GREATEST`, `LEAST`, `CASE`,
-`AND` / `OR`, the second argument of `NULLIF`, and a subquery (`SET email = COALESCE($1, email)`).
+instead: `COALESCE`, `IFNULL`, `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `CONCAT_WS`, `FORMAT`, `GREATEST`,
+`LEAST`, `IF`, `IIF`, `DECODE`, `ARRAY_APPEND`, `ARRAY_PREPEND`, `ARRAY_CAT`, the `JSON_BUILD_OBJECT`,
+`JSON_BUILD_ARRAY`, `JSONB_BUILD_OBJECT` and `JSONB_BUILD_ARRAY` builders, `JSON_OBJECT`,
+`JSON_ARRAY`, `CASE`, `AND` / `OR`, the second argument of `NULLIF`, and a subquery
+(`SET email = COALESCE($1, email)`). A function is matched on the last part of its name
+(`pg_catalog.coalesce` too). The list is explicit, not exhaustive: any other function is taken to
+return NULL for a NULL argument, with PostgreSQL semantics in every dialect (a MySQL `CONCAT` that
+returns NULL for a NULL argument is not modelled). A placeholder in the condition of a `CASE`
+(`CASE WHEN $1::int > 0 THEN $2 ...`) is not the written value: it keeps its own name and type.
 
 A placeholder written to a nullable column (`INSERT` values, `UPDATE ... SET` and
 `ON CONFLICT DO UPDATE SET` alike) is nullable. It is bound at any nesting depth through `TRIM`,
@@ -470,8 +479,10 @@ A statement uses either `$N` or bare `?` placeholders, not both, and a spelling 
 with `unsupported placeholder "<spelling>"`.
 
 Outside PostgreSQL `?` is always a placeholder, so `LIKE ?||'%'` and `c = ?-1` are a placeholder
-followed by an operator. PostgreSQL has no bare-`?` placeholder: `?|`, `?&`, `?-`, `?||` and `@?` are
-operators there.
+followed by an operator. PostgreSQL has no bare-`?` placeholder: `?|`, `?&`, `?-`, `?-|`, `?||` and
+`@?` are operators there. DuckDB and Redshift follow the PostgreSQL rules, so write their
+placeholders as `$N`. The code generators rewrite and count placeholders under the same dialect as
+the analyzer.
 
 If nothing in the query determines a parameter's type, analysis fails with `UNRESOLVED_TYPE` naming
 the query and the parameter, and suggests an explicit cast such as `$1::text` or a

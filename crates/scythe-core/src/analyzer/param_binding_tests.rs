@@ -1180,7 +1180,7 @@ fn placeholder_in_an_aggregate_filter_inside_a_comparison_is_bound() {
 }
 
 #[test]
-fn a_function_on_the_compared_side_names_the_parameter_after_its_only_column_argument() {
+fn a_type_preserving_text_function_on_the_compared_side_names_the_parameter_after_its_only_column_argument() {
     let cases: &[ParamCase] = &[
         (
             "SELECT id FROM users WHERE lower(email) = $1;",
@@ -1205,6 +1205,32 @@ fn a_function_on_the_compared_side_names_the_parameter_after_its_only_column_arg
         (
             "SELECT id FROM users WHERE email = lower($1::text);",
             &[("email", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE lower(trim(email)) = $1;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE upper(ltrim(rtrim(btrim(email)))) = $1;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE trim(email) = $1;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE $1 = lower((trim(email))::text);",
+            &[("email", "string", false)],
+        ),
+        // A function that changes the type does not name the parameter after its
+        // column: `length(email)` is a length, not an email.
+        (
+            "SELECT id FROM users WHERE length(email) = $1;",
+            &[("p1", "int32", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE lower(length(email)::text) = $1;",
+            &[("p1", "string", false)],
         ),
         // No column argument, or several: nothing to name the parameter after.
         (
@@ -1275,6 +1301,44 @@ fn insert_select_target_types_are_fallbacks_for_explicitly_cast_reuses() {
         bound_params("INSERT INTO users (id, email) SELECT $1, $1::bigint;"),
         expected(&[("id", "int64", false)])
     );
+}
+
+#[test]
+fn insert_select_projected_cast_wins_over_the_target_type_and_a_where_cast_does_not() {
+    let cases: &[ParamCase] = &[
+        (
+            "INSERT INTO users (id, email) SELECT $1, $1::int;",
+            &[("id", "int32", false)],
+        ),
+        (
+            "INSERT INTO users (id, email) SELECT $1::bigint, email FROM users WHERE id = $1;",
+            &[("id", "int64", false)],
+        ),
+        (
+            "INSERT INTO users (id, email) SELECT $1, email FROM users WHERE id = $1::bigint;",
+            &[("id", "int32", false)],
+        ),
+    ];
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn a_case_condition_placeholder_does_not_take_the_written_columns_name_or_type() {
+    let cases: &[ParamCase] = &[
+        (
+            "UPDATE users SET email = CASE WHEN $1::int > 0 THEN $2 ELSE email END WHERE id = $3;",
+            &[("p1", "int32", true), ("email", "string", true), ("id", "int32", false)],
+        ),
+        (
+            "INSERT INTO users (id, email) VALUES ($1, CASE WHEN $2::bool THEN $3 ELSE 'x' END);",
+            &[("id", "int32", false), ("p2", "bool", true), ("email", "string", true)],
+        ),
+    ];
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
 }
 
 #[test]
@@ -1372,7 +1436,7 @@ fn a_correlated_scalar_subquery_in_a_projection_is_typed_by_the_enclosing_query(
 }
 
 #[test]
-fn a_scalar_subquery_in_a_comparison_registers_each_placeholder_once() {
+fn a_scalar_subquery_in_a_comparison_binds_its_placeholder_to_the_inner_column_once() {
     let cases: &[ParamCase] = &[
         (
             "SELECT id FROM users WHERE id = (SELECT max(b.id) FROM users b WHERE b.email = $1);",
@@ -1380,6 +1444,10 @@ fn a_scalar_subquery_in_a_comparison_registers_each_placeholder_once() {
         ),
         (
             "SELECT id FROM users WHERE (SELECT max(b.id) FROM users b WHERE b.email = $1) = id;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE id = (SELECT max(b.id) FROM users b WHERE b.email = $1) AND email = $1;",
             &[("email", "string", false)],
         ),
     ];
@@ -1474,6 +1542,7 @@ fn a_placeholder_written_through_strict_expressions_is_required_by_a_not_null_co
         "$1 || '@x'",
         "'u-' || lower($1)",
         "NULLIF($1, '')",
+        "pg_catalog.lower($1)",
     ];
     for written in strict {
         let sql = format!("UPDATE users SET email = {written} WHERE name IS NOT DISTINCT FROM $1;");
@@ -1491,6 +1560,11 @@ fn a_placeholder_written_through_a_null_absorbing_expression_is_nullable() {
         "CASE WHEN id > 0 THEN $1 ELSE email END",
         "NULLIF('x', $1)",
         "concat($1, 'x')",
+        "iif(id > 0, $1, 'y')",
+        "pg_catalog.coalesce($1, 'x')",
+        "jsonb_build_object('k', $1)::text",
+        "json_build_array($1)::text",
+        "array_append($1, 'x')",
     ];
     for written in absorbing {
         let sql = format!("UPDATE users SET email = {written} WHERE id = $2;");
@@ -1679,10 +1753,9 @@ fn insert_select_target_column_names_and_types_a_projected_placeholder_wherever_
 #[test]
 fn row_values_of_different_arity_are_not_paired() {
     let sql = "SELECT id FROM users WHERE ROW(id, email) = ROW($1);";
-    assert!(
-        params_in(&catalog(), sql).is_err(),
-        "a placeholder of an arity-mismatched row comparison must not be typed from the first column"
-    );
+    let err = params_in(&catalog(), sql).expect_err("a placeholder of an arity-mismatched row comparison is untyped");
+    assert_eq!(err.code, ErrorCode::UnresolvedType, "{err}");
+    assert!(err.message.contains("-- @type $1 = <type>"), "{err}");
 }
 
 #[test]

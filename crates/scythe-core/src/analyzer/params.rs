@@ -530,10 +530,10 @@ impl<'a> Analyzer<'a> {
         self.collect_named_param(expr, Some(type_str), Some(name), false);
     }
 
-    /// Bind the placeholders of a value written to a column. `required` marks a
-    /// `NOT NULL` target: a placeholder whose NULL would make the written value
-    /// NULL is non-nullable, even when another use of it
-    /// (`col IS NOT DISTINCT FROM $1`) accepts NULL.
+    /// Bind the placeholders of a value written to a column. `nullable` is
+    /// whether the target column accepts NULL: a `NOT NULL` target makes every
+    /// placeholder whose NULL would make the written value NULL non-nullable,
+    /// even when another use of it (`col IS NOT DISTINCT FROM $1`) accepts NULL.
     ///
     /// That holds for the placeholder itself and for one nested in parentheses,
     /// casts, operators and ordinary (strict) function calls
@@ -542,17 +542,9 @@ impl<'a> Analyzer<'a> {
     /// `CASE`, `AND` / `OR` and the like (see [`absorbs_null_argument`]) -- and at
     /// a subquery or `IS [NOT] NULL` / `IS [NOT] DISTINCT FROM` test, whose
     /// placeholders accept NULL.
-    pub(super) fn collect_written_param(
-        &mut self,
-        expr: &Expr,
-        type_str: &str,
-        name: &str,
-        nullable: bool,
-        required: bool,
-    ) {
-        let accepts_null = nullable || (!required && !is_placeholder_or_cast(expr));
-        let previous = std::mem::replace(&mut self.requires_value, required);
-        self.collect_named_param(expr, Some(type_str), Some(name), accepts_null);
+    pub(super) fn collect_written_param(&mut self, expr: &Expr, type_str: &str, name: &str, nullable: bool) {
+        let previous = std::mem::replace(&mut self.requires_value, !nullable);
+        self.collect_named_param(expr, Some(type_str), Some(name), nullable);
         self.requires_value = previous;
     }
 
@@ -642,7 +634,8 @@ impl<'a> Analyzer<'a> {
                     self.collect_null_absorbed_param(op, type_str, name, nullable);
                 }
                 for case_when in conditions {
-                    self.collect_null_absorbed_param(&case_when.condition, type_str, name, nullable);
+                    let condition_type = is_bare_placeholder(&case_when.condition).then_some("bool");
+                    self.collect_null_absorbed_param(&case_when.condition, condition_type, None, nullable);
                     self.collect_null_absorbed_param(&case_when.result, type_str, name, nullable);
                 }
                 if let Some(else_expr) = else_result {

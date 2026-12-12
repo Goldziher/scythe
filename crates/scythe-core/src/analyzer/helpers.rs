@@ -483,12 +483,17 @@ pub(super) fn derive_param_name_from_comparison(
 ///
 /// Parentheses and casts around the compared operand are looked through. A
 /// function call names the parameter in one of two ways: an aggregate against a
-/// bound operator takes the bound rule (`count(*) > $1` is `min_count`), and any
-/// other function with exactly one column argument takes that column's name
-/// (`lower(email) = $1` and `$1 = lower(email)` are both `email`). A function
-/// with no column argument or several names nothing.
+/// bound operator takes the bound rule (`count(*) > $1` is `min_count`), and a
+/// function in [`TYPE_PRESERVING_TEXT_FUNCTIONS`] with exactly one column
+/// argument takes that column's name (`lower(email) = $1` and
+/// `$1 = lower(email)` are both `email`), also through nested calls of those
+/// functions (`lower(trim(email))`). Any other function (`length(email)`), and
+/// one with no column argument or several, names nothing.
 pub(super) fn comparison_param_name(col_side: &Expr, param_side: &Expr, op: Option<&BinaryOperator>) -> Option<String> {
     let col_side = strip_wrappers(col_side);
+    if let Expr::Trim { expr: inner, .. } = col_side {
+        return argument_column_name(inner);
+    }
     let Expr::Function(func) = col_side else {
         let col_name = expr_name(col_side)?;
         return Some(derive_param_name_from_comparison(&col_name, col_side, param_side, op));
@@ -504,23 +509,47 @@ pub(super) fn comparison_param_name(col_side: &Expr, param_side: &Expr, op: Opti
     single_column_argument_name(func)
 }
 
-/// The column a function call takes as its only column argument, or `None`
-/// when it has none or several.
+/// Text functions whose result is the same kind of value as their column
+/// argument, so a placeholder compared with the call stands for that column
+/// (`lower(email) = $1`). A function that changes the type (`length(email)`)
+/// is not listed: the column's name would misname the placeholder.
+const TYPE_PRESERVING_TEXT_FUNCTIONS: [&str; 9] = [
+    "lower", "upper", "trim", "btrim", "ltrim", "rtrim", "unaccent", "lcase", "ucase",
+];
+
+/// The column a [`TYPE_PRESERVING_TEXT_FUNCTIONS`] call takes as its only column
+/// argument, looking through nested calls of those functions, or `None` when it
+/// has none or several.
 fn single_column_argument_name(func: &ast::Function) -> Option<String> {
+    let name = object_name_to_string(&func.name).to_lowercase();
+    if !TYPE_PRESERVING_TEXT_FUNCTIONS.contains(&last_name_part(&name)) {
+        return None;
+    }
     let ast::FunctionArguments::List(list) = &func.args else {
         return None;
     };
     let mut columns = function_arg_exprs(&list.args)
         .into_iter()
-        .filter_map(|arg| column_name_of(&arg));
+        .filter_map(|arg| argument_column_name(&arg));
     let only = columns.next()?;
     columns.next().is_none().then_some(only)
 }
 
+/// The column an argument names: the column itself, or the only column of a
+/// nested type-preserving call (`TRIM(x)` parses as its own expression kind, not
+/// as a function call).
+fn argument_column_name(arg: &Expr) -> Option<String> {
+    match strip_wrappers(arg) {
+        Expr::Function(inner) => single_column_argument_name(inner),
+        Expr::Trim { expr: inner, .. } => argument_column_name(inner),
+        other => column_name_of(other),
+    }
+}
+
 /// Strip any number of enclosing parentheses and casts.
 fn strip_wrappers(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => strip_wrappers(inner),
+    match strip_nesting(expr) {
+        Expr::Cast { expr: inner, .. } => strip_wrappers(inner),
         other => other,
     }
 }
@@ -537,9 +566,14 @@ pub(super) fn is_placeholder_or_cast(expr: &Expr) -> bool {
 
 /// Functions that can return a value for a NULL argument, so a NULL placeholder
 /// passed to one does not make the call NULL. Every other function is taken to
-/// be strict. `concat`, `format`, `greatest` and `least` skip NULL arguments on
-/// PostgreSQL; the rest are the `COALESCE` family.
-const NULL_ABSORBING_FUNCTIONS: [&str; 10] = [
+/// be strict, so the list is explicit, not exhaustive: a function that is not
+/// named here is assumed to return NULL for a NULL argument.
+///
+/// The `COALESCE` family, `concat`, `format`, `greatest` and `least` (which skip
+/// NULL arguments on PostgreSQL), the conditionals `if`, `iif` and `decode`, and
+/// the array and JSON builders, which store a NULL element instead of returning
+/// NULL.
+const NULL_ABSORBING_FUNCTIONS: [&str; 22] = [
     "coalesce",
     "ifnull",
     "nvl",
@@ -550,15 +584,33 @@ const NULL_ABSORBING_FUNCTIONS: [&str; 10] = [
     "format",
     "greatest",
     "least",
+    "if",
+    "iif",
+    "decode",
+    "array_append",
+    "array_prepend",
+    "array_cat",
+    "json_build_object",
+    "json_build_array",
+    "jsonb_build_object",
+    "jsonb_build_array",
+    "json_object",
+    "json_array",
 ];
 
-/// Whether argument `index` of `function` (lowercase) can turn a NULL into a
-/// value. `NULLIF(a, b)` is NULL when `a` is, so only `b` can.
+/// Whether argument `index` of `function` (lowercase, possibly schema
+/// qualified: `pg_catalog.coalesce`) can turn a NULL into a value. `NULLIF(a,
+/// b)` is NULL when `a` is, so only `b` can.
 pub(super) fn absorbs_null_argument(function: &str, index: usize) -> bool {
-    match function {
+    match last_name_part(function) {
         "nullif" => index > 0,
-        _ => NULL_ABSORBING_FUNCTIONS.contains(&function),
+        name => NULL_ABSORBING_FUNCTIONS.contains(&name),
     }
+}
+
+/// The last identifier of a dotted function name.
+fn last_name_part(function: &str) -> &str {
+    function.rsplit('.').next().unwrap_or(function)
 }
 
 /// Whether `op` can return a value for a NULL operand: `NULL OR true` is true
@@ -592,6 +644,11 @@ pub(super) fn column_name_of(expr: &Expr) -> Option<String> {
         Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => column_name_of(inner),
         _ => None,
     }
+}
+
+/// Whether `expr`, inside any parentheses, is a placeholder and nothing else.
+pub(super) fn is_bare_placeholder(expr: &Expr) -> bool {
+    matches!(strip_nesting(expr), Expr::Value(value) if value_is_placeholder(value).is_some())
 }
 
 /// Strip any number of enclosing parentheses.

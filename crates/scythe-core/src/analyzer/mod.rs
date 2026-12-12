@@ -944,8 +944,8 @@ INSERT INTO users (name) VALUES (CASE WHEN $1 THEN 'x' ELSE 'y' END);",
         .unwrap();
         let result = analyze(&catalog, &query).unwrap();
         assert_eq!(result.params.len(), 1, "$1 inside CASE must be registered");
-        assert_eq!(result.params[0].name, "name");
-        assert_eq!(result.params[0].neutral_type, "string");
+        assert_eq!(result.params[0].name, "p1");
+        assert_eq!(result.params[0].neutral_type, "bool");
     }
 
     /// Placeholders nested in function calls in UPDATE SET must be collected.

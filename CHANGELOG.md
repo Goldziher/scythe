@@ -46,9 +46,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A placeholder written to a `NOT NULL` column stays non-nullable even when another use of it
   (`col IS NOT DISTINCT FROM $1`) accepts NULL. This holds for the placeholder itself and for one
   nested in parentheses, casts, operators and ordinary functions (`lower($1)`, `$1 || '@x'`), where
-  a NULL input makes the written value NULL. It stops at `COALESCE`, `IFNULL`, `NVL`, `NVL2`,
-  `ISNULL`, `CONCAT`, `GREATEST`, `LEAST`, `CASE`, `AND` / `OR`, the second argument of `NULLIF`
-  and subqueries (`SET email = COALESCE($1, email)`), which accept NULL.
+  a NULL input makes the written value NULL. It stops at the functions that can turn a NULL into a
+  value, matched on the last part of the name (`pg_catalog.coalesce` too): `COALESCE`, `IFNULL`,
+  `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `CONCAT_WS`, `FORMAT`, `GREATEST`, `LEAST`, `IF`, `IIF`,
+  `DECODE`, `ARRAY_APPEND`, `ARRAY_PREPEND`, `ARRAY_CAT` and the `JSON[B]_BUILD_OBJECT`,
+  `JSON[B]_BUILD_ARRAY`, `JSON_OBJECT` and `JSON_ARRAY` builders; at `CASE`, `AND` / `OR`, the
+  second argument of `NULLIF` and subqueries (`SET email = COALESCE($1, email)`). The function list
+  is explicit, not exhaustive: any other function is taken to return NULL for a NULL argument.
+  Nullability follows PostgreSQL semantics in every dialect; MySQL, SQLite, SQL Server, Oracle and
+  Snowflake functions that differ (`CONCAT` returning NULL in MySQL, say) are not modelled.
+  A placeholder in the condition of a `CASE` (`CASE WHEN $1::int > 0 THEN $2 ...`) is not the
+  written value, so it keeps its own name and type instead of the target column's.
 - A placeholder written to a nullable column by `UPDATE ... SET` or `ON CONFLICT DO UPDATE SET`
   (`UPDATE users SET nickname = $1`) is nullable, as it already was in `INSERT`; it was typed
   non-nullable. Regenerate and update call sites that passed a non-optional value.
@@ -57,10 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   typed from the target column at any nesting depth; it used to be reported as `UNBOUND_PLACEHOLDER`.
 - In `INSERT INTO t (a) SELECT $1 ... WHERE b = $1` the target column gives the parameter its name
   and type (`a`), wherever the placeholder is reused. An explicit cast on the projected placeholder
-  (`$1::bigint`) wins over the target column's type. Regenerate if you relied on the reuse naming it.
+  (`$1::bigint`) wins over the target column's type; a cast on a reuse in the `WHERE` clause
+  (`WHERE b = $1::bigint`) does not. Regenerate if you relied on the reuse naming it.
 - `?` is a placeholder in every dialect but PostgreSQL, so `LIKE ?||'%'` and `c = ?-1` in MySQL,
   SQLite, Snowflake, Oracle and SQL Server bind one parameter followed by an operator. In
   PostgreSQL, `?|`, `?&`, `?-`, `?-|`, `?||` and `@?` stay operators and `?` is never a placeholder.
+  Every code generator for a MySQL, SQLite, SQL Server, Oracle or Snowflake engine rewrites the
+  placeholders under that dialect, so the rewrite and the `?` count check always agree. DuckDB and
+  Redshift follow the PostgreSQL rules: write their placeholders as `$N`.
 - A numbered (`?1`) or named (`:name`, `$name`) placeholder is rejected with `TYPE_MISMATCH` and the
   message `unsupported placeholder "<spelling>": named placeholders are not supported; use $N
   (PostgreSQL) or ? (MySQL/SQLite) instead`.
@@ -76,8 +88,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generated parameter names change for a placeholder compared with a function call, in both operand
   orders. A function with exactly one column argument names the parameter after that column, looking
   through parentheses and casts: `lower(email) = $1`, `$1 = lower(email)`, `(lower(email)) = $1` and
-  `lower(email)::text = $1` are all `email`. A function with no column argument or several
-  (`concat(name, email) = $1`) names it `p<N>`, and an aggregate against a bound keeps its prefix
+  `lower(email)::text = $1` are all `email`. Only the type-preserving text functions `lower`,
+  `upper`, `trim`, `btrim`, `ltrim`, `rtrim`, `unaccent`, `lcase` and `ucase` name the parameter,
+  also through nested calls of them (`lower(trim(email))` is `email`); any other function
+  (`length(email) = $1`), and one with no column argument or several (`concat(name, email) = $1`),
+  names it `p<N>`, and an aggregate against a bound keeps its prefix
   (`count(*) > $1` is `min_count`). Regenerate and update call sites that use keyword arguments.
   A `-- @type $N` declaration is checked against every explicit cast on the placeholder, and
   types a bare projected `SELECT $N`.

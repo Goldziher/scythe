@@ -504,7 +504,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let sql = if self.is_pg {
             cleaned
         } else {
-            super::rewrite_pg_placeholders(&cleaned, |_| "?".to_string())
+            super::rewrite_placeholders(&cleaned, self.sql_dialect(), |_| "?".to_string())
         };
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 
@@ -1076,7 +1076,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let sql = if self.is_pg {
             cleaned
         } else {
-            super::rewrite_pg_placeholders(&cleaned, |_| "?".to_string())
+            super::rewrite_placeholders(&cleaned, self.sql_dialect(), |_| "?".to_string())
         };
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 

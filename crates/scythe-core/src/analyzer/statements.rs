@@ -580,7 +580,7 @@ impl<'a> Analyzer<'a> {
                 let col_name = assignment_target_name(&assign.target);
                 if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
                     let nullable = self.is_column_nullable(&table_name, &col_name);
-                    self.collect_written_param(&assign.value, &col_type, &col_name, nullable, !nullable);
+                    self.collect_written_param(&assign.value, &col_type, &col_name, nullable);
                 }
             }
             if let Some(ref selection) = do_update.selection {
@@ -612,7 +612,7 @@ impl<'a> Analyzer<'a> {
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
                         if let Some((col_name, col_type, nullable)) = effective_cols.get(i).and_then(|c| c.as_ref()) {
-                            self.collect_written_param(expr, col_type, col_name, *nullable, !*nullable);
+                            self.collect_written_param(expr, col_type, col_name, *nullable);
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
                             let name = target_cols.get(i).cloned().or_else(|| expr_name(expr));
@@ -634,9 +634,10 @@ impl<'a> Analyzer<'a> {
                 //
                 // Bound before the rest of the SELECT is analyzed, so the target
                 // column is the primary name and type of the placeholder and a
-                // use elsewhere (`WHERE big = $1`) cannot rename or retype it.
-                // An explicit cast on a projected placeholder (`$1::bigint`)
-                // still wins over the target type, so those casts bind first.
+                // use elsewhere (`WHERE big = $1`, `WHERE big = $1::bigint`)
+                // cannot rename or retype it. Only an explicit cast on a
+                // projected placeholder (`$1::bigint`) wins over the target
+                // type, so those casts bind first.
                 let effective_cols = self.insert_target_columns(table_name, target_cols);
                 let targets: Vec<(&Expr, &(String, String, bool))> = select
                     .projection
@@ -653,7 +654,7 @@ impl<'a> Analyzer<'a> {
                     self.collect_named_param(expr, None, None, false);
                 }
                 for (expr, (col_name, col_type, nullable)) in targets {
-                    self.collect_written_param(expr, col_type, col_name, *nullable, !*nullable);
+                    self.collect_written_param(expr, col_type, col_name, *nullable);
                 }
                 let _ = self.analyze_select(select)?;
             }
@@ -715,7 +716,7 @@ impl<'a> Analyzer<'a> {
             let col_name = assignment_target_name(&assign.target);
             if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
                 let nullable = self.is_column_nullable(&table_name, &col_name);
-                self.collect_written_param(&assign.value, &col_type, &col_name, nullable, !nullable);
+                self.collect_written_param(&assign.value, &col_type, &col_name, nullable);
             }
         }
 

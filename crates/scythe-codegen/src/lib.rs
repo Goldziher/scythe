@@ -2790,4 +2790,75 @@ mod tests {
             failures.join("\n")
         );
     }
+
+    /// A `?` glued to an operator is a placeholder followed by that operator
+    /// outside PostgreSQL, so every backend that targets another engine rewrites
+    /// it under its own dialect, in agreement with the placeholder count check.
+    #[test]
+    fn non_postgresql_backends_rewrite_a_question_mark_glued_to_an_operator_as_a_placeholder() {
+        let cases = [
+            (
+                "python-aiomysql",
+                "mysql",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = %s-1",
+            ),
+            (
+                "python-aiomysql",
+                "mysql",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE %s||'%%'",
+            ),
+            (
+                "python-aiosqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = ?-1",
+            ),
+            (
+                "python-aiosqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE ?||'%'",
+            ),
+            (
+                "csharp-microsoft-sqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = ?1-1",
+            ),
+            (
+                "csharp-microsoft-sqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE ?1||'%'",
+            ),
+        ];
+        for (name, engine, sql, expected) in cases {
+            let query = make_query(
+                "FindT",
+                QueryCommand::Many,
+                sql,
+                vec![AnalyzedColumn {
+                    name: "id".to_string(),
+                    neutral_type: "int32".to_string(),
+                    nullable: false,
+                    ..Default::default()
+                }],
+                vec![AnalyzedParam {
+                    name: "c".to_string(),
+                    neutral_type: "int32".to_string(),
+                    nullable: false,
+                    position: 1,
+                    source_relation: None,
+                }],
+            );
+            let backend = get_backend(name, engine).unwrap();
+            let query_fn = generate_with_backend(&query, &*backend)
+                .unwrap_or_else(|err| panic!("{name} ({engine}): {sql}: {err}"))
+                .query_fn
+                .unwrap();
+            assert!(query_fn.contains(expected), "{name} ({engine}): {sql}\n{query_fn}");
+        }
+    }
 }

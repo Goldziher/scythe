@@ -162,10 +162,11 @@ impl CodegenBackend for PythonAiomysqlBackend {
         } else {
             crate::sql_literal::double_percent_for_percent_paramstyle(&cleaned)
         };
-        let sql =
-            crate::sql_literal::escape_python_triple_double(&super::rewrite_pg_placeholders(&percent_doubled, |_| {
-                "%s".to_string()
-            }));
+        let sql = crate::sql_literal::escape_python_triple_double(&super::rewrite_placeholders(
+            &percent_doubled,
+            self.sql_dialect(),
+            |_| "%s".to_string(),
+        ));
 
         let args_tuple = if params.is_empty() {
             String::new()
@@ -415,10 +416,11 @@ impl CodegenBackend for PythonAiomysqlBackend {
         } else {
             crate::sql_literal::double_percent_for_percent_paramstyle(&cleaned)
         };
-        let sql =
-            crate::sql_literal::escape_python_triple_double(&super::rewrite_pg_placeholders(&percent_doubled, |_| {
-                "%s".to_string()
-            }));
+        let sql = crate::sql_literal::escape_python_triple_double(&super::rewrite_placeholders(
+            &percent_doubled,
+            self.sql_dialect(),
+            |_| "%s".to_string(),
+        ));
 
         let args_tuple = if params.is_empty() {
             None

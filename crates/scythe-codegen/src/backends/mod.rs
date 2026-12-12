@@ -845,12 +845,13 @@ fn is_ident_char(c: char) -> bool {
 /// and inside comments (see [`tokenize_sql`]). The `formatter` closure
 /// receives the parameter number (1-based) and returns the replacement.
 ///
-/// Dialect-blind, kept for the call sites this multi-agent change did not
-/// reach: whether a bare `?` is a placeholder is decided by scanning the code
-/// spans for a `$`-followed-by-digit occurrence, and treating a bare `?` as a
-/// placeholder only when none exists. That heuristic has a known gap --
-/// [`rewrite_placeholders_indexed`]'s doc comment explains why, and is what
-/// every owned call site now uses instead.
+/// Dialect-blind: whether a bare `?` is a placeholder is decided by scanning
+/// the code spans for a `$`-followed-by-digit occurrence, and treating a bare
+/// `?` as a placeholder only when none exists. For the backends whose engine
+/// lexes as PostgreSQL (PostgreSQL, Redshift, DuckDB) that is the whole story;
+/// every backend that can target another engine calls [`rewrite_placeholders`]
+/// with its own dialect instead, so the rewrite agrees with
+/// [`check_positional_placeholder_count`].
 ///
 /// `?|`, `?&`, `?-`, `?-|`, `?||`, and `@?` are multi-character PostgreSQL
 /// operators (JSONB key/path existence, geometric comparisons), so
@@ -864,6 +865,14 @@ pub(crate) fn rewrite_pg_placeholders(sql: &str, formatter: impl Fn(u32) -> Stri
         pg_operators: true,
     };
     rewrite_spans(sql, &spans, rules, formatter).sql
+}
+
+/// Dialect-aware rewrite of SQL placeholders (`$N` or bare `?`) to a target
+/// format. The placeholder rules come from `dialect` alone (see
+/// [`rewrite_placeholders_indexed`]), so the result matches
+/// [`check_positional_placeholder_count`] for the same dialect.
+pub(crate) fn rewrite_placeholders(sql: &str, dialect: SqlDialect, formatter: impl Fn(u32) -> String) -> String {
+    rewrite_placeholders_indexed(sql, dialect, formatter).0
 }
 
 /// Whether any code span of `spans` holds a `$N` placeholder.
@@ -1112,10 +1121,10 @@ const PG_QUESTION_OPERATORS: [&str; 6] = ["?-|", "?||", "?|", "?&", "?-", "@?"];
 /// If `chars[i..]` starts with one of [`PG_QUESTION_OPERATORS`], return its
 /// length so the caller can copy it through untouched.
 fn match_pg_question_operator(chars: &[char], i: usize) -> Option<usize> {
+    let rest = &chars[i..];
     PG_QUESTION_OPERATORS.iter().find_map(|op| {
-        let op_chars: Vec<char> = op.chars().collect();
-        let end = i + op_chars.len();
-        (end <= chars.len() && chars[i..end] == op_chars[..]).then_some(op_chars.len())
+        let matches = op.len() <= rest.len() && op.chars().zip(rest).all(|(expected, actual)| expected == *actual);
+        matches.then_some(op.len())
     })
 }
 
@@ -1405,12 +1414,12 @@ mod tests {
         }
     }
 
+    /// `(sql, dialect, count)` rows shared by the count and the rewrite tests:
     /// `None` means `?` is not how the statement binds; `Some(n)` is what the
     /// dialect-aware rewrite binds.
-    #[test]
-    fn bare_question_placeholder_count_follows_the_dialect_lexer() {
+    fn question_mark_cases() -> Vec<(&'static str, SqlDialect, Option<usize>)> {
         use SqlDialect::{MsSql, MySQL, Oracle, PostgreSQL, SQLite, Snowflake};
-        let cases: [(&str, SqlDialect, Option<usize>); 20] = [
+        vec![
             ("SELECT 1 FROM t WHERE data ? 'k'", PostgreSQL, None),
             ("SELECT 1 FROM t WHERE a = ?", PostgreSQL, None),
             ("SELECT 1 FROM t WHERE a = $1 AND b = ?", MySQL, None),
@@ -1431,11 +1440,47 @@ mod tests {
             ("SELECT 1 FROM t WHERE c = $1", Snowflake, None),
             ("SELECT 1 FROM [t?] WHERE c = ?", MsSql, Some(1)),
             ("SELECT 1 FROM t WHERE c = $1 AND d = $1", MsSql, None),
-        ];
-        for (sql, dialect, expected) in cases {
+            ("SELECT 1 FROM t WHERE tags ?| ARRAY['a']", MySQL, Some(1)),
+            ("SELECT 1 FROM t WHERE tags ?& ARRAY['a']", SQLite, Some(1)),
+            ("SELECT 1 FROM t WHERE a ?-| b", Snowflake, Some(1)),
+            ("SELECT 1 FROM t WHERE c = ?-1", Snowflake, Some(1)),
+            ("SELECT 1 FROM t WHERE c = ?||'x'", Oracle, Some(1)),
+            ("SELECT 1 FROM t WHERE c = ?-1", MsSql, Some(1)),
+            ("SELECT 1 FROM t WHERE tags ?& ARRAY['a'] AND c = ?", Oracle, Some(2)),
+            ("SELECT 1 FROM t WHERE a ?-| b AND c = ?", MsSql, Some(2)),
+        ]
+    }
+
+    #[test]
+    fn bare_question_placeholder_count_follows_the_dialect_lexer() {
+        for (sql, dialect, expected) in question_mark_cases() {
             assert_eq!(
                 bare_question_placeholder_count(sql, dialect),
                 expected,
+                "{sql} ({dialect:?})"
+            );
+        }
+    }
+
+    /// The count the codegen check compares with the analyzer's parameters is the
+    /// number of placeholders the rewrite binds, numbered `1..=count`, for every
+    /// row of the shared table.
+    #[test]
+    fn the_placeholder_count_equals_the_placeholders_the_rewrite_binds() {
+        for (sql, dialect, count) in question_mark_cases() {
+            let Some(count) = count else { continue };
+            let (_, occurrences) = rewrite_placeholders_indexed(sql, dialect, |n| format!("[P{n}]"));
+            let expected: Vec<u32> = (1..=u32::try_from(count).unwrap()).collect();
+            assert_eq!(occurrences, expected, "{sql} ({dialect:?})");
+        }
+    }
+
+    #[test]
+    fn rewrite_placeholders_is_the_text_of_the_indexed_rewrite() {
+        for (sql, dialect, _) in question_mark_cases() {
+            assert_eq!(
+                rewrite_placeholders(sql, dialect, |n| format!("[P{n}]")),
+                rewrite_placeholders_indexed(sql, dialect, |n| format!("[P{n}]")).0,
                 "{sql} ({dialect:?})"
             );
         }
@@ -1993,6 +2038,42 @@ mod tests {
                 vec![1, 2],
             ),
             (
+                "SELECT id FROM t WHERE c = ?||'x'",
+                SqlDialect::Snowflake,
+                "SELECT id FROM t WHERE c = [P1]||'x'",
+                vec![1],
+            ),
+            (
+                "SELECT id FROM t WHERE c = ?-1",
+                SqlDialect::Oracle,
+                "SELECT id FROM t WHERE c = [P1]-1",
+                vec![1],
+            ),
+            (
+                "SELECT id FROM t WHERE name LIKE ?||'%'",
+                SqlDialect::MsSql,
+                "SELECT id FROM t WHERE name LIKE [P1]||'%'",
+                vec![1],
+            ),
+            (
+                "SELECT id FROM t WHERE tags ?| ARRAY['a']",
+                SqlDialect::MySQL,
+                "SELECT id FROM t WHERE tags [P1]| ARRAY['a']",
+                vec![1],
+            ),
+            (
+                "SELECT id FROM t WHERE tags ?& ARRAY['a']",
+                SqlDialect::SQLite,
+                "SELECT id FROM t WHERE tags [P1]& ARRAY['a']",
+                vec![1],
+            ),
+            (
+                "SELECT id FROM t WHERE a ?-| b",
+                SqlDialect::Snowflake,
+                "SELECT id FROM t WHERE a [P1]-| b",
+                vec![1],
+            ),
+            (
                 "SELECT id FROM t WHERE tags ?| ARRAY['a'] AND id = $1",
                 SqlDialect::PostgreSQL,
                 "SELECT id FROM t WHERE tags ?| ARRAY['a'] AND id = [P1]",
@@ -2071,17 +2152,16 @@ mod tests {
     //
     // These exercise `rewrite_placeholders_indexed` and `clean_sql_dialect`/
     // `clean_sql_oneline_dialect` directly -- the dialect-driven replacements
-    // every owned backend (java-jdbc, kotlin-jdbc, kotlin-exposed, php-amphp)
-    // now calls instead of the heuristic-based `rewrite_pg_placeholders`/
-    // `clean_sql`/`clean_sql_oneline`. Each test states, in its doc comment or
+    // the backends that target a non-PostgreSQL engine call instead of the
+    // heuristic-based `rewrite_pg_placeholders`/`clean_sql`/`clean_sql_oneline`. Each test states, in its doc comment or
     // inline, what the OLD (heuristic-based, dialect-blind) code produced for
     // the same input.
     // -----------------------------------------------------------------
 
     /// The headline board #148 defect, reproduced against both the OLD heuristic
     /// entry point and the NEW dialect-driven one on the exact same input.
-    /// `rewrite_pg_placeholders` (unchanged, kept for callers this change did
-    /// not reach) has no `$N` to anchor its heuristic on, so it guesses "no
+    /// `rewrite_pg_placeholders` (the heuristic the PostgreSQL-lexed backends
+    /// keep) has no `$N` to anchor its heuristic on, so it guesses "no
     /// dollar placeholders exist -> bare `?` is positional" and corrupts the
     /// JSONB key-existence operator into a placeholder reference:
     /// `WHERE data $1 'active'`. `rewrite_placeholders_indexed` under
