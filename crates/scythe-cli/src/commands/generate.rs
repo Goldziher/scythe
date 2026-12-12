@@ -37,16 +37,17 @@ struct ScytheConfig {
 /// The `[check]` table of `scythe.toml`.
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CheckConfig {
+pub(crate) struct CheckConfig {
     /// Globs of live database objects the drift check (`--database-url`)
     /// leaves out, matched against `schema.name` or the bare `name`.
+    /// `scythe snapshot` leaves the same objects out of a snapshot.
     #[serde(default)]
-    ignore_objects: Vec<String>,
+    pub(crate) ignore_objects: Vec<String>,
 }
 
 impl CheckConfig {
     /// The `ignore_objects` globs as the matcher the drift check applies.
-    fn ignore_objects(&self) -> Result<scythe_inspect::IgnoreObjects, String> {
+    pub(crate) fn ignore_objects(&self) -> Result<scythe_inspect::IgnoreObjects, String> {
         scythe_inspect::IgnoreObjects::new(&self.ignore_objects)
             .map_err(|error| format!("invalid [check] ignore_objects: {error}"))
     }

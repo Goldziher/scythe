@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:1442e3461b8481624ce69b3f7b27411722f38de49e1fa33c08fc9e7b669602b9
-Source-Hash: blake3:c8c8fc59fa95a086a0bc2a7fe4bd1285bce8f25f9b0b523aac65a27d26254e8b
+Content-Hash: blake3:ef1e802e84830c9ae28bca65b61d77ef133943ba72d91c9385b10e6b966b0915
+Source-Hash: blake3:aa606a8dd7c97dda60588d7b92e4e9fadb9a1c87678ea1ad08ad428de14724b3
 Schema-Version: v1
 -->
 
@@ -119,6 +119,30 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 | `-o, --output` | stdout | Write reporter output to a file |
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--dialect` | from URL scheme | Engine to target: `postgres`/`postgresql` or `mysql`/`mariadb` |
+
+### snapshot
+
+Write a live PostgreSQL schema as a deterministic DDL file usable as `schema`
+input, for objects the migrations cannot rebuild (extensions, tables another
+tool creates at run time). Reads the catalog directly; `pg_dump` is not needed.
+
+```bash
+scythe snapshot [--database-url <url>] [--schema <name>]... [--exclude-schema <name>]... [--exclude <glob>]... [--comments] [-o <path>] [--check]
+```
+
+The URL resolves from `--database-url`, `$DATABASE_URL`, then
+`$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
+`--exclude` are left out, and so are views that read them (with a warning).
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--schema` | every user schema | Schema to include (repeatable); an unknown schema is an error |
+| `--exclude-schema` | none | Schema to leave out by exact name (repeatable) |
+| `--exclude` | none | Object-name glob to leave out (repeatable) |
+| `--comments` | false | Also write `COMMENT ON` statements |
+| `-o, --output` | stdout | Write the DDL to a file |
+| `--check` | false | Compare with the `--output` file instead of writing; exit 2 when stale |
+| `-c, --config` | `scythe.toml` if present | Read `[check] ignore_objects` |
 
 ### fmt
 

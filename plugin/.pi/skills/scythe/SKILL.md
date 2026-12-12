@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:f4a3a234f58d18e1ae4a857a7e738599eb9ff49b004faab89a5b25627b17dacc
-Source-Hash: blake3:c8c8fc59fa95a086a0bc2a7fe4bd1285bce8f25f9b0b523aac65a27d26254e8b
+Content-Hash: blake3:1f8b0d9a9f9236b17e8ee18bc9401ef875ec1c889aeb1df7d1003a9db2ee93d4
+Source-Hash: blake3:aa606a8dd7c97dda60588d7b92e4e9fadb9a1c87678ea1ad08ad428de14724b3
 Schema-Version: v1
 -->
 
@@ -73,6 +73,7 @@ scythe check [--config <path>]                 # Validate SQL without generating
 scythe lint [--config <path>] [--fix] [files]  # Lint SQL files
 scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
+scythe snapshot [-o path] [--check]               # Live schema as a DDL file
 scythe fmt [--config <path>] [--check] [files] # Format SQL files
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```

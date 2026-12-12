@@ -62,7 +62,7 @@ impl IgnoreObjects {
     }
 
     /// Whether an object called `name` (qualified or bare) is ignored.
-    fn matches(&self, name: &str) -> bool {
+    pub fn matches(&self, name: &str) -> bool {
         let qualified = name.replace('"', "");
         let bare = bare_name(name).trim_matches('"');
         self.patterns

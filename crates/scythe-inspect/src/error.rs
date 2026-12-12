@@ -180,6 +180,15 @@ pub enum InspectError {
         declared: Vec<String>,
     },
 
+    /// A schema named for a snapshot is not in the database. Reported rather
+    /// than skipped: a typo would otherwise write an empty snapshot that CI
+    /// records as a successful run.
+    #[error("cannot snapshot schema `{schema}`: it does not exist in this database")]
+    SnapshotSchemaNotFound {
+        /// The schema as requested.
+        schema: String,
+    },
+
     /// No connection URL could be resolved from CLI, env, or config.
     #[error("no database URL provided — pass a positional URL, set DATABASE_URL, or set SCYTHE_DATABASE_URL")]
     UrlMissing,

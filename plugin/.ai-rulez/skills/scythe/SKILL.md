@@ -72,6 +72,7 @@ scythe check [--config <path>]                 # Validate SQL without generating
 scythe lint [--config <path>] [--fix] [files]  # Lint SQL files
 scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
+scythe snapshot [-o path] [--check]               # Live schema as a DDL file
 scythe fmt [--config <path>] [--check] [files] # Format SQL files
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```

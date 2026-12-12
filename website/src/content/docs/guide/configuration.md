@@ -653,7 +653,7 @@ like `row_type` and `field_case`, requires the `[[sql.gen]]` array form above.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `ignore_objects` | string[] | no | Globs of live database objects that `scythe check --database-url` leaves out of the schema drift comparison. |
+| `ignore_objects` | string[] | no | Globs of live database objects that `scythe check --database-url` leaves out of the schema drift comparison, and that `scythe snapshot` leaves out of a snapshot. |
 
 In a database shared with other tools, objects the project does not own (another library's tables,
 extension-created objects, a job queue's schema) would be reported as drift. A glob matches an object's

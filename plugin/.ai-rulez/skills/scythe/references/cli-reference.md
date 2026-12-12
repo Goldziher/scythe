@@ -113,6 +113,30 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--dialect` | from URL scheme | Engine to target: `postgres`/`postgresql` or `mysql`/`mariadb` |
 
+### snapshot
+
+Write a live PostgreSQL schema as a deterministic DDL file usable as `schema`
+input, for objects the migrations cannot rebuild (extensions, tables another
+tool creates at run time). Reads the catalog directly; `pg_dump` is not needed.
+
+```bash
+scythe snapshot [--database-url <url>] [--schema <name>]... [--exclude-schema <name>]... [--exclude <glob>]... [--comments] [-o <path>] [--check]
+```
+
+The URL resolves from `--database-url`, `$DATABASE_URL`, then
+`$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
+`--exclude` are left out, and so are views that read them (with a warning).
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--schema` | every user schema | Schema to include (repeatable); an unknown schema is an error |
+| `--exclude-schema` | none | Schema to leave out by exact name (repeatable) |
+| `--exclude` | none | Object-name glob to leave out (repeatable) |
+| `--comments` | false | Also write `COMMENT ON` statements |
+| `-o, --output` | stdout | Write the DDL to a file |
+| `--check` | false | Compare with the `--output` file instead of writing; exit 2 when stale |
+| `-c, --config` | `scythe.toml` if present | Read `[check] ignore_objects` |
+
 ### fmt
 
 Format SQL files using sqruff.

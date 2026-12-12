@@ -52,6 +52,7 @@ is worth making.
 | **`scythe audit`** | Security and migration-safety scanning: dangerous functions, `GRANT` to `PUBLIC`, literal passwords, `SELECT *` over PII, plus 19 migration rules for locking `ALTER`s and destructive DDL. Human, SARIF or JSON. | [Audit](https://goldziher.github.io/scythe/guide/audit/) |
 | **`scythe check`** | Verifies committed code still matches the SQL it was generated from, via 11 provenance rules. Given `--database-url` it adds 7 schema-drift rules against a live PostgreSQL catalog. | [CLI reference](https://goldziher.github.io/scythe/guide/cli-reference/) |
 | **`scythe inspect`** | Live-database health checks: foreign keys without covering indexes, tables with policies but RLS disabled, duplicate indexes. PostgreSQL (13 checks) and MySQL/MariaDB (4 checks). | [Inspect](https://goldziher.github.io/scythe/guide/inspect/) |
+| **`scythe snapshot`** | Writes a live PostgreSQL schema as deterministic DDL usable as `schema` input, for objects the migrations cannot rebuild; `--check` fails when the committed file is stale. No `pg_dump` needed. | [CLI reference](https://goldziher.github.io/scythe/guide/cli-reference/) |
 | **Output you can shape** | Row types as Pydantic, msgspec, dataclasses, Zod schemas or plain interfaces, depending on backend; `structs_only` (TypeScript and `rust-sqlx`) for a types-only package; type overrides for `ltree`, `citext` or PostGIS. | [Configuration](https://goldziher.github.io/scythe/guide/configuration/) · [Custom types](https://goldziher.github.io/scythe/guide/custom-types/) |
 | **Annotations beyond `:one` / `:many`** | `@optional` compiles a parameter into a conditional filter, `:batch` for bulk operations, `@returns :grouped` with `@group_by` for nested results. | [Annotations](https://goldziher.github.io/scythe/guide/annotations/) |
 | **Coming from sqlc?** | `scythe migrate` converts an existing `sqlc.yaml` into a `scythe.toml`. | [Migration from sqlc](https://goldziher.github.io/scythe/getting-started/migration-from-sqlc/) |
@@ -336,6 +337,7 @@ scythe lint sql/                      # 24 correctness and performance rules
 scythe audit sql/ --format sarif      # 35 security and migration-safety rules
 scythe fmt sql/                       # format via sqruff
 scythe inspect $DATABASE_URL          # live-database health checks
+scythe snapshot -o schema/external.sql # live schema as DDL
 scythe migrate sqlc.yaml              # convert an sqlc config
 ```
 

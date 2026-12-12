@@ -328,13 +328,41 @@ scythe inspect [OPTIONS] [DATABASE_URL]
 
 Exits with code 2 when any error-severity finding is present (unless `--exit-zero` is set). Same convention as `scythe audit`.
 
+### snapshot
+
+Write a live PostgreSQL schema as a deterministic DDL file that can be listed in `schema = [...]`. It is for the objects a project's migrations cannot rebuild: extensions, tables another tool creates at run time, objects infrastructure code creates. The catalog is read directly, so `pg_dump` is not needed, and the output is built for scythe's own schema reader: replaying it gives the catalog the database has.
+
+```bash
+scythe snapshot --database-url postgres://user:pass@host/db --schema public -o schema/external.sql
+scythe snapshot --database-url "$DATABASE_URL" --schema public -o schema/external.sql --check
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--database-url <URL>` | (from env) | Connection URL. Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL` |
+| `--schema <SCHEMA>` | every schema a user can own | Schema to include; repeat for several. A schema the database does not have is an error |
+| `--exclude-schema <SCHEMA>` | -- | Schema to leave out, by exact name; repeat for several |
+| `--exclude <GLOB>` | -- | Objects to leave out, matched against `schema.name` or the bare `name`, ignoring case; repeat for several. Added to `[check] ignore_objects` |
+| `--comments` | false | Also write `COMMENT ON` statements for tables, views and columns |
+| `-o, --output <PATH>` | (stdout) | Write the DDL to a file |
+| `--check` | false | Compare the DDL with the `--output` file instead of writing it. Exits 2 when they differ, naming the first differing line; exits 1 when the file does not exist. Requires `--output` |
+| `-c, --config <PATH>` | `scythe.toml` when it exists | Path to config file, read for `[check] ignore_objects`. An explicit path must exist |
+
+The file holds, in an order that replays: schemas, extensions, enum, domain and composite types, sequences, tables (with defaults, generated and identity columns, primary-key and unique constraints), check and foreign-key constraints, functions and procedures (with their bodies), views and materialized views, and indexes. Partitioned, partition and foreign tables are written as plain tables. Triggers, rules, policies, grants, ownership, exclusion constraints and storage parameters do not change what scythe infers from a schema and are not written. Objects an extension owns are not written; `CREATE EXTENSION` is.
+
+Every name is schema qualified and objects are sorted by name, so the file changes only when the schema does and can be committed and diffed. Run it with `--check` in CI to fail when the database and the committed file drift apart.
+
+The glob syntax and the objects it matches are those of [`[check] ignore_objects`](/scythe/guide/configuration/#check). A foreign key to a left-out table is left out, and so is a view that reads a left-out object (and any view that reads that view): `scythe snapshot` prints a warning naming each one, because replaying such a view would fail on a relation that is not in the file.
+
+The session's `search_path` is set to `pg_catalog` on the connection the snapshot uses, so output does not depend on the role that runs it.
+
 ## Exit Codes
 
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
 | 1 | Operational failure (unreadable config, parse error, I/O error), or a `scythe lint` / `scythe fmt --check` failure |
-| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check` |
+| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`, or a stale file under `scythe snapshot --check` |
 
 ## Examples
 

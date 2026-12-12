@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `scythe snapshot` writes a live PostgreSQL schema as a deterministic DDL file usable as `schema` input, for
+  objects the migrations cannot rebuild: extensions, tables another tool creates at run time. It reads the
+  catalog directly (no `pg_dump`) and writes schemas, extensions, enum, domain and composite types, sequences,
+  tables with defaults, generated and identity columns and constraints, functions, views, materialized views
+  and indexes, optionally with comments, sorted by name so the file can be committed. `--schema`,
+  `--exclude-schema`, `--exclude` and `[check] ignore_objects` choose the objects; a view that reads a
+  left-out object is left out with a warning. `--check` compares the file with the database and exits 2 when
+  it is stale (issue #356).
 - `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
   only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose
   `StatementBegin` / `StatementEnd` markers), or the `*.up.sql` files of paired `*.up.sql` /
