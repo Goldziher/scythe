@@ -2608,6 +2608,7 @@ version = "0.21.1"
 dependencies = [
  "async-trait",
  "duckdb",
+ "glob",
  "mysql_async",
  "regex",
  "rusqlite",

@@ -9,8 +9,8 @@ use scythe_lint::{SuppressionSet, emit_findings};
 
 use super::inspect::{build_driver_with_config, build_registry};
 use super::shared::{
-    CatalogLoadRequest, ParseSeverities, SchemaSource, config_dir, engine_to_sqruff_dialect, load_catalog,
-    resolve_globs, split_query_file, validate_dialect, validate_schema_source,
+    MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource, config_dir, engine_to_sqruff_dialect,
+    resolve_and_load_schema, resolve_globs, split_query_file, validate_dialect, validate_schema_source,
 };
 
 /// A combined lint violation that can come from either scythe rules, sqruff,
@@ -176,6 +176,8 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
         #[serde(default)]
         schema_source: SchemaSource,
         #[serde(default)]
+        migration_format: MigrationFormat,
+        #[serde(default)]
         schema: Vec<String>,
     }
 
@@ -195,20 +197,22 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
     validate_schema_source("lint", &first.name, engine_label, first.schema_source)?;
 
     let base_dir = config_dir(config_path);
-    let schema_files = resolve_globs(&first.schema, base_dir, "[native lint] schema")?;
-    if schema_files.is_empty() {
+    if first.schema.is_empty() {
         return Ok(None);
     }
 
     let sql_dialect = resolve_sql_dialect(engine_label).map_err(|e| format!("[native lint] {}", e))?;
-    let catalog = load_catalog(CatalogLoadRequest {
+    let catalog = resolve_and_load_schema(&SchemaBlock {
         command: "lint",
         config_name: &first.name,
         engine: engine_label,
         dialect: sql_dialect,
-        schema_files: &schema_files,
+        patterns: &first.schema,
+        base_dir,
         source: first.schema_source,
+        migration_format: first.migration_format,
     })?
+    .loaded
     .catalog;
 
     let mut registry = default_registry();
@@ -547,6 +551,8 @@ fn lint_from_config(
         engine: String,
         #[serde(default)]
         schema_source: SchemaSource,
+        #[serde(default)]
+        migration_format: MigrationFormat,
     }
 
     let config_str =
@@ -686,17 +692,18 @@ fn lint_from_config(
         let sqruff_linter = sqruff_adapter::SqruffLinter::for_linting(sqruff_dialect, sqruff_config)
             .map_err(|e| format!("[{}] invalid [lint.sqruff] configuration: {}", sql_config.name, e))?;
 
-        let schema_files = resolve_globs(&sql_config.schema, base_dir, &format!("[{}] schema", sql_config.name))?;
-
         let sql_dialect = block_dialects[block_index];
-        let catalog = load_catalog(CatalogLoadRequest {
+        let catalog = resolve_and_load_schema(&SchemaBlock {
             command: "lint",
             config_name: &sql_config.name,
             engine: &sql_config.engine,
             dialect: sql_dialect,
-            schema_files: &schema_files,
+            patterns: &sql_config.schema,
+            base_dir,
             source: sql_config.schema_source,
+            migration_format: sql_config.migration_format,
         })?
+        .loaded
         .catalog;
 
         let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
