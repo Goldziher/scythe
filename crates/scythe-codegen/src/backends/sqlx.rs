@@ -228,7 +228,12 @@ impl CodegenBackend for SqlxBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql_raw = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_raw = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql =
             crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(&sql_raw, columns, &self.manifest));
 
@@ -512,7 +517,12 @@ impl CodegenBackend for SqlxBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql_raw = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_raw = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql = crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(
             &sql_raw,
             parent_columns.iter().chain(child_columns.iter()),

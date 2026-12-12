@@ -410,7 +410,12 @@ impl CodegenBackend for PythonPsycopg3Backend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         // Keyed off the *resolved* param, not a second snake_case of the raw
         // SQL name: the dict handed to `execute` below is keyed by
         // `field_name`, and `%(...)s` names have to match it exactly or
@@ -866,7 +871,12 @@ impl CodegenBackend for PythonPsycopg3Backend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         // Keyed off the *resolved* param, not a second snake_case of the raw
         // SQL name: the dict handed to `execute` below is keyed by
         // `field_name`, and `%(...)s` names have to match it exactly or

@@ -145,7 +145,12 @@ impl CodegenBackend for PythonAiomysqlBackend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let cleaned = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         // %-doubling MUST run before `rewrite_pg_placeholders` emits `%s` placeholders below
         // -- doubling after would corrupt every placeholder into `%%s`. At this point
         // `cleaned` still uses bare `?` placeholders (never `%`), so every `%` found here is
@@ -402,7 +407,12 @@ impl CodegenBackend for PythonAiomysqlBackend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let cleaned = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         // See the comment on the identical pattern in `generate_query_fn` above: %-doubling
         // must run before `rewrite_pg_placeholders`, and the old trailing `.replace('?',
         // "%s")` is gone because it was span-blind and corrupted `?` inside string literals

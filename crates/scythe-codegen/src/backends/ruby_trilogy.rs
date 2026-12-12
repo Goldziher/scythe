@@ -168,8 +168,9 @@ impl CodegenBackend for RubyTrilogyBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));
@@ -382,8 +383,9 @@ impl CodegenBackend for RubyTrilogyBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));

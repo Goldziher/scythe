@@ -1,4 +1,5 @@
 use scythe_backend::naming::row_struct_name;
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo, NestedStructInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 
@@ -128,6 +129,16 @@ pub trait CodegenBackend: Send + Sync {
     /// per-backend divergence that #82 was filed for. Making it required
     /// turns that into a compile error.
     fn manifest_mut(&mut self) -> &mut scythe_backend::manifest::BackendManifest;
+
+    /// The SQL dialect of the engine this backend was built for, from its
+    /// manifest.
+    ///
+    /// The one place a backend learns its dialect, so cleaning and rewriting
+    /// the query text reads the same backticks, brackets and comments the
+    /// analysis read (`catalog.dialect()`).
+    fn sql_dialect(&self) -> SqlDialect {
+        SqlDialect::from_str(&self.manifest().backend.engine).unwrap_or_default()
+    }
 
     /// The file extension for this backend's generated output, without a
     /// leading dot.

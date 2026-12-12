@@ -1,0 +1,37 @@
+{
+  "category": "annotations/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@nonnull <name> overrides the nullability inferred for the named parameter when no output column has that name",
+  "expected": {
+    "query": {
+      "columns": [],
+      "command": "exec",
+      "name": "SetName",
+      "params": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "name",
+          "nullable": false,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "nonnull_param_by_name",
+  "query_sql": "-- @name SetName\n-- @returns :exec\n-- @nonnull name\nUPDATE users SET name = $2 WHERE id = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "nonnull", "param", "name"]
+}

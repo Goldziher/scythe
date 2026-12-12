@@ -194,8 +194,8 @@ pub fn escape_python_triple_double(sql: &str) -> String {
 /// #201). Doubling `%` to `%%` is the driver's own escape for a literal percent, identical
 /// to Python's own `%` operator.
 ///
-/// Callers MUST run this over the *raw* SQL text -- after `clean_sql`/
-/// `clean_sql_with_optional`, before [`crate::backends::rewrite_pg_placeholders`] rewrites
+/// Callers MUST run this over the *raw* SQL text -- after `clean_sql_dialect`/
+/// `clean_sql_with_optional_dialect`, before [`crate::backends::rewrite_pg_placeholders`] rewrites
 /// placeholders to their `%`-paramstyle form. Doing it in the other order would double the
 /// `%` in every placeholder this function's caller is about to emit (`%(id)s` becomes
 /// `%%(id)s`, which the driver then reads as a literal percent followed by literal text

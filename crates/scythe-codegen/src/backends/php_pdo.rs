@@ -317,8 +317,12 @@ impl CodegenBackend for PhpPdoBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql =
             crate::sql_literal::escape_php_single_quoted(&super::rewrite_pg_placeholders(&cleaned_sql, |position| {
                 let placeholder = format!(":p{position}");
@@ -543,8 +547,12 @@ impl CodegenBackend for PhpPdoBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql =
             crate::sql_literal::escape_php_single_quoted(&super::rewrite_pg_placeholders(&cleaned_sql, |position| {
                 let placeholder = format!(":p{position}");

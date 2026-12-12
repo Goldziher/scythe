@@ -21,6 +21,8 @@ pub enum SqlSpanKind {
     /// Ordinary SQL: identifiers, keywords, operators, placeholders.
     Code,
     /// A `'...'` string literal, with `''` as the escape for an embedded quote.
+    /// A backslash also escapes the next character in a MySQL/MariaDB literal
+    /// and in a PostgreSQL `E'...'` literal.
     SingleQuoted,
     /// A `"..."` quoted identifier, with `""` as the escape for an embedded quote.
     DoubleQuoted,
@@ -99,8 +101,13 @@ pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)
         if c == '\'' {
             flush_code_buf(&mut code_buf, &mut spans);
             let start = i;
+            let escapes = backslash_escapes(&chars, i, dialect);
             i += 1;
             while i < len {
+                if escapes && chars[i] == '\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
                 if chars[i] == '\'' {
                     if i + 1 < len && chars[i + 1] == '\'' {
                         i += 2;
@@ -214,6 +221,21 @@ pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)
     spans
 }
 
+/// Whether a backslash escapes the next character inside the string literal
+/// whose opening quote is `chars[quote]`: every MySQL/MariaDB literal, and a
+/// PostgreSQL escape-string literal (`E'...'`).
+fn backslash_escapes(chars: &[char], quote: usize, dialect: SqlDialect) -> bool {
+    match dialect {
+        SqlDialect::MySQL => true,
+        SqlDialect::PostgreSQL => {
+            quote > 0
+                && matches!(chars[quote - 1], 'e' | 'E')
+                && (quote == 1 || !(chars[quote - 2].is_alphanumeric() || chars[quote - 2] == '_'))
+        }
+        _ => false,
+    }
+}
+
 fn flush_code_buf(code_buf: &mut String, spans: &mut Vec<(SqlSpanKind, String)>) {
     if !code_buf.is_empty() {
         spans.push((SqlSpanKind::Code, std::mem::take(code_buf)));
@@ -277,6 +299,37 @@ mod tests {
     fn mysql_hides_backticks_and_hash_comments() {
         assert_eq!(opaque("`a` = 1 # c", SqlDialect::MySQL), "`a`.....# c");
         assert_eq!(opaque("`a` = 1", SqlDialect::PostgreSQL), ".......");
+    }
+
+    #[test]
+    fn mysql_backslash_escapes_a_quote_inside_a_literal() {
+        assert_eq!(
+            opaque(r"a = 'it\'s' AND b = 1", SqlDialect::MySQL),
+            r"....'it\'s'.........."
+        );
+        assert_eq!(opaque(r"a = 'x\\' AND b", SqlDialect::MySQL), r"....'x\\'......");
+    }
+
+    #[test]
+    fn postgres_backslash_escapes_only_in_escape_strings() {
+        assert_eq!(
+            opaque(r"a = E'it\'s' AND b = 1", SqlDialect::PostgreSQL),
+            r".....'it\'s'.........."
+        );
+        assert_eq!(
+            opaque(r"a = e'it\'s' AND b", SqlDialect::PostgreSQL),
+            r".....'it\'s'......"
+        );
+        // A plain literal ends at the quote after the backslash.
+        assert_eq!(opaque(r"a = 'x\' AND b", SqlDialect::PostgreSQL), r"....'x\'......");
+        // An `e` that ends a longer word is not an escape-string prefix.
+        assert_eq!(opaque(r"SELECT name'x\' ", SqlDialect::PostgreSQL), r"...........'x\'.");
+    }
+
+    #[test]
+    fn an_unterminated_escape_does_not_overrun_the_text() {
+        let sql = r"a = 'x\";
+        assert_eq!(char_kinds(sql, SqlDialect::MySQL).len(), sql.chars().count());
     }
 
     #[test]

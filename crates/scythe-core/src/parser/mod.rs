@@ -255,6 +255,17 @@ fn validate_query_name(name: &str) -> Result<(), ScytheError> {
     Ok(())
 }
 
+/// Parse the value of `@json <target> = <Type>`; `None` when it has no `=` or
+/// either side is empty.
+fn parse_json_mapping(value: &str) -> Option<JsonMapping> {
+    let (column, rust_type) = value.split_once('=')?;
+    let (column, rust_type) = (column.trim(), rust_type.trim());
+    (!column.is_empty() && !rust_type.is_empty()).then(|| JsonMapping {
+        column: column.to_string(),
+        rust_type: rust_type.to_string(),
+    })
+}
+
 /// Parse a single annotated SQL query into a `Query` using the PostgreSQL dialect.
 pub fn parse_query(query_sql: &str) -> Result<Query, ScytheError> {
     parse_query_with_dialect(query_sql, &SqlDialect::PostgreSQL)
@@ -271,6 +282,7 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     let mut json_mappings = Vec::new();
     let mut deprecated: Option<String> = None;
     let mut optional_params = Vec::new();
+    let mut malformed_json: Vec<String> = Vec::new();
     let mut group_by: Option<String> = None;
     let mut custom: Vec<CustomAnnotation> = Vec::new();
 
@@ -361,13 +373,10 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
                         }
                     }
                 }
-                "json" => {
-                    if let Some(eq_pos) = value.find('=') {
-                        let column = value[..eq_pos].trim().to_string();
-                        let rust_type = value[eq_pos + 1..].trim().to_string();
-                        json_mappings.push(JsonMapping { column, rust_type });
-                    }
-                }
+                "json" => match parse_json_mapping(value) {
+                    Some(mapping) => json_mappings.push(mapping),
+                    None => malformed_json.push(value.to_string()),
+                },
                 "deprecated" => {
                     deprecated = Some(value.to_string());
                 }
@@ -399,6 +408,13 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     let name = name.ok_or_else(|| ScytheError::missing_annotation("name"))?;
     validate_query_name(&name)?;
     let command = command.ok_or_else(|| ScytheError::missing_annotation("returns"))?;
+
+    if let Some(value) = malformed_json.first() {
+        return Err(
+            ScytheError::invalid_annotation(format!("@json {value}: expected `@json <target> = <Type>`"))
+                .in_query(&name),
+        );
+    }
 
     if command == QueryCommand::Grouped && group_by.is_none() {
         return Err(ScytheError::invalid_annotation(
@@ -1126,6 +1142,21 @@ SELECT id FROM users WHERE id = $1";
                 ("types", Some("type")),
             ]
         );
+    }
+
+    /// `@json` without `<target> = <Type>` used to be dropped silently.
+    #[test]
+    fn test_malformed_json_annotation_is_rejected() {
+        for value in ["", "data", "data =", "= EventData", " = "] {
+            let input = format!("-- @name Foo\n-- @returns :one\n-- @json {value}\nSELECT 1");
+            let error = parse(&input).expect_err(value);
+            assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{value:?}: {error}");
+            assert!(
+                error.to_string().contains("query \"Foo\": @json")
+                    && error.to_string().contains("expected `@json <target> = <Type>`"),
+                "{value:?}: {error}"
+            );
+        }
     }
 
     // ---- @param positional form ----

@@ -43,6 +43,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `-- @nonnull $N` and `-- @nonnull <param>` now apply to parameters as well as output columns,
+  overriding the inferred parameter nullability (the opt-out for a placeholder scythe types nullable).
+  A `@nonnull` target that matches no output column or parameter is an `INVALID_ANNOTATION` error;
+  it was silently ignored.
+- `@optional` rewrites a predicate only in a `WHERE`, `ON` or `HAVING` clause (or a `WHEN` inside
+  one). A predicate under `NOT`, in a select list, `ORDER BY` or `GROUP BY` is rejected with
+  `INVALID_ANNOTATION` instead of being wrapped into a different expression.
+- `@optional` is rejected on MySQL and MariaDB with `INVALID_ANNOTATION` (`@optional is not supported on
+  mysql: its rewrite needs numbered $N placeholders`): their queries use `?`, and the engine reads `$1`
+  as an identifier, so the rewrite had nothing to wrap.
+- `@optional` is rejected, naming the backend, on backends that bind one value per declared
+  parameter and so cannot pass the repeated placeholder: python-aiomysql, python-aiosqlite,
+  python-duckdb, python-pyodbc, the Snowflake backends, typescript/javascript-mysql2, ruby-mysql2,
+  ruby-trilogy, elixir-myxql, and on MySQL and MariaDB (plus SQLite for the R2DBC pair) rust-sqlx,
+  go-database-sql, java-r2dbc and kotlin-r2dbc. It works on backends with numbered or named
+  placeholders and on those that bind every occurrence.
+- `LIMIT NULL` is treated as "no limit" for `@optional` on PostgreSQL, CockroachDB and DuckDB; every
+  other engine is not confirmed to do so and still rejects `@optional` on `LIMIT` and `OFFSET`.
+- Annotation errors (`@optional`, `@nullable`, `@nonnull`, `@json`, `@nullable_elements`) name the
+  query: `query "Name": ...`.
+- SQL for MySQL and SQL Server backends is cleaned with the engine's lexer, so MySQL `#` comments are
+  stripped and a backslash escapes a quote inside a MySQL literal.
+- `-- @optional $N` selects a parameter by position, like `@nullable $N`.
+- `-- @json` without `= <Type>` is an `INVALID_ANNOTATION` error, and a `@json` type that is not a
+  type name (`Foo Bar`, `Foo<`, empty) is rejected instead of reaching the generated code.
+- `@optional` wraps a cast written with several words or arguments (`double precision`,
+  `timestamp(3) with time zone`, `varchar(20)`, `int[]`) as a whole, and types the `IS NULL` guard
+  of an array parameter by its element type.
+- A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT` or
+  clause keyword, so a later `WHERE b = $1` is still wrapped.
+- A backslash escapes a quote inside a PostgreSQL `E'...'` literal, so the scanner no longer ends
+  the literal early.
 - `scythe generate` reads, analyzes and (under `--strict`) lints every `[[sql]]` block before it
   writes anything, with or without `--strict`. Schema loading for all blocks now happens first, and
   an analysis error in a later block writes nothing instead of leaving the earlier blocks' files

@@ -217,17 +217,46 @@ fn optional_rejects_a_placement_the_rewrite_cannot_reach() {
 fn optional_on_limit_depends_on_the_engine() {
     let source = "-- @name Q\n-- @returns :many\n-- @param $1 page_size\n-- @optional page_size\n\
                   SELECT id FROM users ORDER BY id LIMIT $1;";
-    for engine in ["postgresql", "cockroachdb"] {
+    for engine in ["postgresql", "cockroachdb", "duckdb"] {
         let catalog = catalog().with_engine(engine);
         assert!(run(&catalog, source).is_ok(), "{engine}");
     }
-    for engine in ["redshift", "duckdb"] {
-        let catalog = catalog().with_engine(engine);
-        let error = run(&catalog, source).expect_err(engine);
-        assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{engine}: {error}");
-        assert!(
-            error.to_string().contains("NULL does not mean \"no limit\""),
-            "{engine}: {error}"
+    let catalog = catalog().with_engine("redshift");
+    let error = run(&catalog, source).expect_err("redshift is not confirmed to read LIMIT NULL as unbounded");
+    assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{error}");
+    assert!(
+        error.to_string().contains("NULL is not known to mean \"no limit\""),
+        "{error}"
+    );
+}
+
+/// MySQL and MariaDB queries use `?` and their lexer reads `$1` as an
+/// identifier, so the `$N` rewrite cannot apply: `@optional` is rejected up
+/// front, whichever placeholder style the query uses.
+#[test]
+fn optional_is_rejected_on_an_engine_without_numbered_placeholders() {
+    let schema = ["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, status VARCHAR(20) NOT NULL);"];
+    for (engine, placeholder) in [("mysql", "?"), ("mysql", "$1"), ("mariadb", "?")] {
+        let catalog = Catalog::from_ddl_with_dialect(&schema, &SqlDialect::MySQL)
+            .unwrap()
+            .with_engine(engine);
+        let source = format!(
+            "-- @name ListUsers\n-- @returns :many\n-- @optional status\nSELECT id FROM users WHERE status = {placeholder};"
+        );
+        let query = parse_query_with_dialect(&source, &SqlDialect::MySQL).unwrap();
+        let error = analyze(&catalog, &query).expect_err(&source);
+        assert_eq!(
+            error.code,
+            ErrorCode::InvalidAnnotation,
+            "{engine} {placeholder}: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "INVALID_ANNOTATION: query \"ListUsers\": @optional is not supported on {engine}: its rewrite needs \
+                 numbered $N placeholders, and this engine's queries use `?`"
+            ),
+            "{engine} {placeholder}"
         );
     }
 }
@@ -236,8 +265,141 @@ fn optional_on_limit_depends_on_the_engine() {
 fn optional_still_rejects_an_unknown_parameter() {
     assert_invalid_annotation(
         "-- @name Q\n-- @returns :many\n-- @optional nope\nSELECT id FROM users WHERE email = $1;",
-        "@optional references unknown parameter 'nope'",
+        "query \"Q\": @optional references unknown parameter 'nope'",
     );
+}
+
+/// `@optional $N` selects a parameter by position, like `@nullable $N`.
+#[test]
+fn optional_selects_a_parameter_by_position() {
+    let query = optional_duplicates("-- @optional $2", "email = $1 AND name = $2");
+    assert_eq!(nullability_of(&query), [("email", false), ("name", true)]);
+    assert_eq!(query.optional_params, ["name"]);
+    assert_invalid_annotation(
+        "-- @name Q\n-- @returns :many\n-- @optional $9\nSELECT id FROM users WHERE email = $1;",
+        "query \"Q\": @optional references unknown parameter '$9'",
+    );
+}
+
+/// Every annotation that names a parameter resolves the target the same way: a
+/// bare name selects each parameter of that name, a renamed `id_1` one of
+/// them, and `$N` a position.
+#[test]
+fn nullable_and_nonnull_resolve_duplicated_names_like_optional() {
+    let guarded = "SELECT email FROM users WHERE ($1::int IS NULL OR id = $1) AND ($2::int IS NULL OR id = $2);";
+    for (annotation, expected) in [
+        ("-- @nonnull id", [false, false]),
+        ("-- @nonnull id_1", [false, true]),
+        ("-- @nonnull id_2", [true, false]),
+        ("-- @nonnull $2", [true, false]),
+    ] {
+        let source = format!("-- @name Q\n-- @returns :many\n{annotation}\n{guarded}");
+        let nullability: Vec<bool> = analyzed(&source).params.iter().map(|param| param.nullable).collect();
+        assert_eq!(nullability, expected, "{annotation}");
+    }
+    let plain = "SELECT email FROM users WHERE id = $1 OR id = $2;";
+    for (annotation, expected) in [
+        ("-- @nullable id", [true, true]),
+        ("-- @nullable id_1", [true, false]),
+        ("-- @nullable id_2", [false, true]),
+        ("-- @nullable $1", [true, false]),
+    ] {
+        let source = format!("-- @name Q\n-- @returns :many\n{annotation}\n{plain}");
+        let nullability: Vec<bool> = analyzed(&source).params.iter().map(|param| param.nullable).collect();
+        assert_eq!(nullability, expected, "{annotation}");
+    }
+}
+
+#[test]
+fn json_and_nullable_elements_resolve_duplicated_names_like_optional() {
+    let upsert = "INSERT INTO events (id, payload) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET payload = $3;";
+    for (annotation, expected) in [
+        ("-- @json payload = Doc", ["json_typed<Doc>", "json_typed<Doc>"]),
+        ("-- @json payload_1 = Doc", ["json_typed<Doc>", "json"]),
+        ("-- @json $3 = Doc", ["json", "json_typed<Doc>"]),
+    ] {
+        let source = format!("-- @name Q\n-- @returns :exec\n{annotation}\n{upsert}");
+        let types: Vec<String> = analyzed(&source)
+            .params
+            .into_iter()
+            .skip(1)
+            .map(|param| param.neutral_type)
+            .collect();
+        assert_eq!(types, expected, "{annotation}");
+    }
+
+    let any =
+        "-- @param $1 ids\n-- @param $2 ids\nSELECT id FROM users WHERE id = ANY($1::int[]) OR id = ANY($2::int[]);";
+    for (annotation, expected) in [
+        (
+            "-- @nullable_elements ids",
+            ["array<nullable<int32>>", "array<nullable<int32>>"],
+        ),
+        (
+            "-- @nullable_elements ids_2",
+            ["array<int32>", "array<nullable<int32>>"],
+        ),
+        ("-- @nullable_elements $1", ["array<nullable<int32>>", "array<int32>"]),
+    ] {
+        let source = format!("-- @name Q\n-- @returns :many\n{annotation}\n{any}");
+        let types: Vec<String> = analyzed(&source)
+            .params
+            .into_iter()
+            .map(|param| param.neutral_type)
+            .collect();
+        assert_eq!(types, expected, "{annotation}");
+    }
+}
+
+/// An inferred nullability has an opt-out: `@nonnull` on a parameter.
+#[test]
+fn nonnull_overrides_an_inferred_parameter_nullability() {
+    for annotation in ["-- @nonnull $2", "-- @nonnull name"] {
+        let source = format!("-- @name Q\n-- @returns :exec\n{annotation}\nUPDATE users SET name = $2 WHERE id = $1;");
+        assert_eq!(
+            params_of(&source),
+            expected(&[("id", "int32", false), ("name", "string", false)]),
+            "{annotation}"
+        );
+    }
+}
+
+#[test]
+fn nonnull_prefers_an_output_column_over_a_parameter() {
+    let query = analyzed(
+        "-- @name Q\n-- @returns :one\n-- @nonnull name\nSELECT id, name FROM users WHERE ($1::text IS NULL OR name = $1::text);",
+    );
+    assert!(!query.columns[1].nullable, "the output column takes the annotation");
+    assert!(query.params[0].nullable, "the parameter of the same name does not");
+}
+
+#[test]
+fn nonnull_rejects_an_unknown_target() {
+    for annotation in ["-- @nonnull nope", "-- @nonnull $9", "-- @nonnull id, nope"] {
+        let source = format!("-- @name Q\n-- @returns :one\n{annotation}\nSELECT id FROM users WHERE id = $1;");
+        assert_invalid_annotation(
+            &source,
+            "query \"Q\": @nonnull references unknown output column or parameter",
+        );
+    }
+}
+
+#[test]
+fn json_rejects_a_type_that_is_not_a_type_name() {
+    for type_name in ["Foo Bar", "Foo<", "Foo); x(", "Foo<Bar>", "2Foo", "Foo."] {
+        let source = format!(
+            "-- @name Q\n-- @returns :exec\n-- @json $2 = {type_name}\nINSERT INTO events (id, payload) VALUES ($1, $2);"
+        );
+        assert_invalid_annotation(&source, "the type must be a type name");
+    }
+}
+
+#[test]
+fn json_accepts_a_dotted_type_name() {
+    let params = params_of(
+        "-- @name Q\n-- @returns :exec\n-- @json $2 = models.EventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2);",
+    );
+    assert_eq!(params[1].1, "json_typed<models.EventPayload>");
 }
 
 /// #321: `@nullable_elements` makes the elements of an array parameter nullable.
@@ -322,15 +484,15 @@ fn json_annotation_rejects_misuse() {
         ),
         (
             "-- @json $7 = EventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2);",
-            "@json references unknown output column or parameter '$7'",
+            "query \"Q\": @json references unknown output column or parameter '$7'",
         ),
         (
             "-- @json paylaod = EventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2);",
             "@json references unknown output column or parameter 'paylaod'",
         ),
         (
-            "-- @json $2 = eventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2);",
-            "must be a type name starting with an uppercase letter",
+            "-- @json $2 = Event Payload\nINSERT INTO events (id, payload) VALUES ($1, $2);",
+            "the type must be a type name",
         ),
     ];
     for (annotated, fragment) in cases {
@@ -414,15 +576,15 @@ fn optional_requires_every_occurrence_to_be_covered() {
 
 #[test]
 fn optional_rejects_a_placeholder_style_it_cannot_rewrite() {
-    let dialect = SqlDialect::MySQL;
+    let dialect = SqlDialect::SQLite;
     let catalog = Catalog::from_ddl_with_dialect(
         &["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, name TEXT);"],
         &dialect,
     )
-    .expect("valid MySQL schema");
+    .expect("valid SQLite schema");
     let source =
         "-- @name Q\n-- @returns :many\n-- @param $1 name\n-- @optional name\nSELECT id FROM users WHERE name = ?;";
-    let query = parse_query_with_dialect(source, &dialect).expect("valid MySQL query");
+    let query = parse_query_with_dialect(source, &dialect).expect("valid SQLite query");
     let error = analyze(&catalog, &query).expect_err(source);
     assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{source}: {error}");
     assert!(

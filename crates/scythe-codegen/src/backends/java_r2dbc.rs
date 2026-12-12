@@ -14,7 +14,20 @@ use scythe_core::parser::QueryCommand;
 
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
-use crate::backends::jvm_common;
+use crate::backends::jvm_common::{self, box_primitive, java_array_element_type};
+
+/// The Java collection type array parameters are declared with.
+const PARAM_LIST_TYPE: &str = "java.util.List";
+
+/// Resolve the display type for a Java param, boxing primitives when nullable.
+fn java_param_type(param: &ResolvedParam, manifest: &BackendManifest) -> String {
+    jvm_common::java_param_type(param, manifest, PARAM_LIST_TYPE)
+}
+
+/// Format a Java parameter with nullability annotation.
+fn java_annotated_param(param: &ResolvedParam, manifest: &BackendManifest) -> String {
+    jvm_common::java_annotated_param(param, manifest, PARAM_LIST_TYPE)
+}
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/java-r2dbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/java-r2dbc.mysql.toml");
@@ -72,21 +85,6 @@ fn pg_to_r2dbc_params(sql: &str, is_pg: bool) -> String {
     result
 }
 
-/// Convert a Java primitive type to its boxed equivalent for nullable usage.
-fn box_primitive(java_type: &str) -> &str {
-    match java_type {
-        "boolean" => "Boolean",
-        "byte" => "Byte",
-        "short" => "Short",
-        "int" => "Integer",
-        "long" => "Long",
-        "float" => "Float",
-        "double" => "Double",
-        "char" => "Character",
-        _ => java_type,
-    }
-}
-
 /// The class literal to hand `Row.get(name, Class<T>)` for a column.
 ///
 /// `Row.get` is generic in its class argument, so the only class that produces
@@ -103,19 +101,6 @@ fn box_primitive(java_type: &str) -> &str {
 /// Class<T>)` the way the boxed form does).
 fn r2dbc_row_class(java_type: &str) -> String {
     jvm_common::java_class_literal(box_primitive(java_type))
-}
-
-/// The boxed Java element type for an array column's `List<{T}>`. See
-/// `java_jdbc.rs`'s `java_array_element_type` for the full reasoning --
-/// duplicated here rather than shared because the two backends have no other
-/// coupling and this is a five-line wrapper around `resolve_type`.
-/// A NULL-accepting element (`nullable<int32>`) is unwrapped first: the manifest spells it
-/// `@Nullable int`, which is neither boxed nor legal as a cast target.
-fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
-    let element = scythe_core::analyzer::strip_nullable(element_neutral).unwrap_or(element_neutral);
-    resolve_type(element, manifest, false)
-        .map(|t| box_primitive(&t).to_string())
-        .unwrap_or_else(|_| "Object".to_string())
 }
 
 /// The Java type an array column is declared *and* cast as: `List<{T}>` with
@@ -351,48 +336,6 @@ fn r2dbc_cast_type(col: &ResolvedColumn, manifest: &BackendManifest) -> String {
     box_primitive(&col.lang_type).to_string()
 }
 
-/// The Java type an array parameter is declared as: `java.util.List<T>` with `T` boxed,
-/// since a generic argument cannot be a primitive. A boxed element already
-/// accepts NULL, so `array<nullable<T>>` needs no annotation; the generated
-/// `javax.annotation.Nullable` has no `TYPE_USE` target and cannot mark a type
-/// argument. Not `param.full_type`, which keeps the manifest's unboxed scalar
-/// spelling (`List<int>`).
-fn java_array_param_type(element_neutral: &str, manifest: &BackendManifest) -> String {
-    format!("java.util.List<{}>", java_array_element_type(element_neutral, manifest))
-}
-
-/// Resolve the display type for a Java param, boxing primitives when nullable.
-fn java_param_type(param: &ResolvedParam, manifest: &BackendManifest) -> String {
-    if let Some(element) = jvm_common::array_element_neutral_type(&param.neutral_type) {
-        return java_array_param_type(element, manifest);
-    }
-    if param.nullable {
-        box_primitive(&param.lang_type).to_string()
-    } else {
-        param.full_type.clone()
-    }
-}
-
-/// Check whether a Java type is a primitive (not a reference type).
-fn is_java_primitive(java_type: &str) -> bool {
-    matches!(
-        java_type,
-        "boolean" | "byte" | "short" | "int" | "long" | "float" | "double" | "char"
-    )
-}
-
-/// Format a Java parameter with nullability annotation.
-fn java_annotated_param(param: &ResolvedParam, manifest: &BackendManifest) -> String {
-    let param_type = java_param_type(param, manifest);
-    if param.nullable {
-        format!("@Nullable {} {}", param_type, param.field_name)
-    } else if !is_java_primitive(&param.lang_type) {
-        format!("@Nonnull {} {}", param_type, param.field_name)
-    } else {
-        format!("{} {}", param_type, param.field_name)
-    }
-}
-
 /// ~keep The expression bound at an R2DBC placeholder for `param`.
 ///
 /// An enum parameter must be bound as its SQL spelling, not as the Java enum object:
@@ -613,7 +556,12 @@ impl CodegenBackend for JavaR2dbcBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = crate::sql_literal::escape_java_string(&pg_to_r2dbc_params(
             &add_pg_enum_casts(
-                &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+                &super::clean_sql_oneline_with_optional_dialect(
+                    &analyzed.sql,
+                    self.sql_dialect(),
+                    &analyzed.optional_params,
+                    &analyzed.params,
+                ),
                 &analyzed.params,
                 params,
                 self.is_pg,
@@ -1079,7 +1027,12 @@ impl CodegenBackend for JavaR2dbcBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = crate::sql_literal::escape_java_string(&pg_to_r2dbc_params(
             &add_pg_enum_casts(
-                &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+                &super::clean_sql_oneline_with_optional_dialect(
+                    &analyzed.sql,
+                    self.sql_dialect(),
+                    &analyzed.optional_params,
+                    &analyzed.params,
+                ),
                 &analyzed.params,
                 params,
                 self.is_pg,

@@ -132,8 +132,12 @@ impl CodegenBackend for GoDatabaseSqlBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let mut sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         if self.engine == "mssql" {
             sql = super::rewrite_pg_placeholders(&sql, |n| format!("@p{n}"));
         }
@@ -389,8 +393,12 @@ impl CodegenBackend for GoDatabaseSqlBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let mut sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         if self.engine == "mssql" {
             sql = super::rewrite_pg_placeholders(&sql, |n| format!("@p{n}"));
         }

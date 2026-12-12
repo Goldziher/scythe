@@ -133,7 +133,12 @@ impl CodegenBackend for PythonAiosqliteBackend {
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
         let sql = crate::sql_literal::escape_python_triple_double(&super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             |_| "?".to_string(),
         ));
 
@@ -380,7 +385,12 @@ impl CodegenBackend for PythonAiosqliteBackend {
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
         let sql = crate::sql_literal::escape_python_triple_double(&super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             |_| "?".to_string(),
         ));
 

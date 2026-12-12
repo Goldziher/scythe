@@ -39,7 +39,8 @@ use helpers::{
     detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
     reject_unresolved_params, reject_untyped_params,
 };
-use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, resolve_optional_positions};
+use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
+use param_annotations::resolve_optional_positions;
 use placeholders::{cast_placeholders, reject_unbound_placeholders, statement_placeholders};
 use type_conversion::datatype_to_neutral;
 use types::Analyzer;
@@ -288,14 +289,21 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
     reject_unresolved_params(&params)?;
     reject_untyped_params(&query.name, &params, placeholders.has_positional())?;
 
-    param_annotations::apply_nullable_overrides(&query.annotations, &columns, &mut params)?;
-    param_annotations::apply_json_param_mappings(&query.annotations.json_mappings, &columns, &mut params)?;
-    param_annotations::apply_nullable_elements(&query.annotations, &mut params)?;
+    let in_query = |error: ScytheError| error.in_query(&query.name);
+    param_annotations::apply_nullability_overrides(&query.annotations, &columns, &mut params).map_err(in_query)?;
+    param_annotations::apply_json_param_mappings(&query.annotations.json_mappings, &columns, &mut params)
+        .map_err(in_query)?;
+    param_annotations::apply_nullable_elements(&query.annotations, &mut params).map_err(in_query)?;
+
+    if !query.annotations.optional_params.is_empty() {
+        reject_unsupported_dialect(catalog.engine(), catalog.dialect()).map_err(in_query)?;
+    }
 
     // ~keep `@optional` names resolve to positions here, before duplicate names are
     // renamed below: a bare `id` selects every parameter called `id`, and codegen
     // looks the renamed ones up by their final, unique names.
-    let optional_positions = resolve_optional_positions(&query.annotations.optional_params, &params)?;
+    let optional_positions =
+        resolve_optional_positions(&query.annotations.optional_params, &params).map_err(in_query)?;
     for param in &mut params {
         if optional_positions.contains(&param.position) {
             param.nullable = true;
@@ -311,7 +319,8 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         &optional_positions,
         &params,
         engine_accepts_null_limit(catalog.engine(), catalog.dialect()),
-    )?;
+    )
+    .map_err(in_query)?;
 
     // Shared with the result-column path in `analyze_select` /
     // `analyze_returning` -- one rule for every identifier scythe generates

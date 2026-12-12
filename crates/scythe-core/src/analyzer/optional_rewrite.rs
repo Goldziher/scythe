@@ -19,10 +19,14 @@
 //!   `>=`, `[NOT] LIKE`, `[NOT] ILIKE`; the right side may be a `||`
 //!   concatenation containing the parameter (`name ILIKE '%' || $N || '%'`);
 //!   a quantified comparison `operand <op> ANY|ALL|SOME ($N)`; or a row-value
-//!   comparison `(a, b) <op> ($N, $M)`;
+//!   comparison `(a, b) <op> ($N, $M)`; the predicate must sit in a filter clause
+//!   (`WHERE`, `ON`, `HAVING`, or a `WHEN` condition inside one) and not under a
+//!   `NOT` or an `IS [NOT] TRUE`-style test, where the rewrite would change a
+//!   value or invert the filter for NULL;
 //! - itself a `$N IS [NOT] NULL` test;
 //! - inside the arm of a hand-written guard, `$N IS NULL OR <arm>`, up to the
-//!   end of its parenthesised group (`IS NOT NULL` guards nothing); or
+//!   end of its parenthesised group or the next set operator or clause keyword
+//!   at its own level (`IS NOT NULL` guards nothing); or
 //! - the operand of `LIMIT` / `OFFSET` on an engine where `NULL` means "no
 //!   limit", in which case nothing needs rewriting.
 //!
@@ -31,7 +35,8 @@
 
 use std::ops::{Deref, Range};
 
-use super::helpers::{disambiguate_duplicate_names, neutral_to_sql_label};
+use super::helpers::neutral_to_sql_label;
+use super::param_annotations::resolve_targets;
 use super::types::AnalyzedParam;
 use super::unwrap_neutral_containers;
 use crate::SqlDialect;
@@ -74,19 +79,104 @@ const PRECEDING_BLOCKERS: &str = "+-*/%|^&~<>=!,:";
 /// Words after which an operand is not the start of a predicate: `NOT a = $1`
 /// would invert the guard, and `SET a = $1` is an assignment, not a filter.
 const BLOCKING_WORDS: [&str; 2] = ["not", "set"];
-const MULTI_WORD_TYPE_HEADS: [&str; 6] = ["double", "character", "char", "timestamp", "time", "bit"];
-const MULTI_WORD_TYPE_TAILS: [&str; 4] = ["precision", "varying", "with time zone", "without time zone"];
+/// Interval fields and field ranges that follow `interval`, longest first.
+const INTERVAL_FIELDS: [&str; 13] = [
+    "year to month",
+    "day to hour",
+    "day to minute",
+    "day to second",
+    "hour to minute",
+    "hour to second",
+    "minute to second",
+    "year",
+    "month",
+    "day",
+    "hour",
+    "minute",
+    "second",
+];
+/// Type names that continue in further words, and the words that may follow.
+const MULTI_WORD_TYPE_TAILS: [(&str, &[&str]); 7] = [
+    ("double", &["precision"]),
+    ("character", &["varying"]),
+    ("char", &["varying"]),
+    ("bit", &["varying"]),
+    ("timestamp", &["with time zone", "without time zone"]),
+    ("time", &["with time zone", "without time zone"]),
+    ("interval", &INTERVAL_FIELDS),
+];
+/// Clause keywords whose expression is a filter condition: a predicate after
+/// one is a row filter the rewrite can skip.
+const FILTER_CLAUSE_WORDS: [&str; 3] = ["where", "on", "having"];
+/// Keywords after which an expression is a value or a list, not a condition:
+/// wrapping a predicate there changes the value, not the rows kept.
+const VALUE_CLAUSE_WORDS: [&str; 12] = [
+    "select",
+    "from",
+    "by",
+    "limit",
+    "offset",
+    "set",
+    "values",
+    "returning",
+    "window",
+    "using",
+    "then",
+    "else",
+];
+/// Keywords that end a guard's arm at its own nesting level: a set operator
+/// starts another query, a clause keyword starts another clause.
+const ARM_TERMINATORS: [&str; 10] = [
+    "union",
+    "intersect",
+    "except",
+    "order by",
+    "group by",
+    "limit",
+    "offset",
+    "having",
+    "window",
+    "returning",
+];
 /// Characters of context shown on each side of an occurrence in an error.
 const SNIPPET_CONTEXT: usize = 20;
 
+/// Engines besides the PostgreSQL family that read `LIMIT NULL` as "no limit"
+/// and `OFFSET NULL` as "no offset": DuckDB, whose binder and `LIMIT` operator
+/// map a NULL delimiter to the maximum limit and a zero offset.
+const NULL_LIMIT_ENGINES: [&str; 1] = ["duckdb"];
+
 /// Whether `LIMIT $N` with a `NULL` parameter means "no limit" on a query's
 /// engine.
+///
+/// Only engines confirmed to read it that way qualify: the PostgreSQL family
+/// and DuckDB. An engine not confirmed to (MySQL, SQLite, SQL Server, Oracle,
+/// Snowflake, Redshift) is treated as not reading it that way, so an
+/// `@optional` limit is rejected rather than risking a silently different
+/// result.
 ///
 /// An unstated engine takes its meaning from the catalog's `dialect`: scythe
 /// treats a catalog built without an engine as its flagship engine,
 /// PostgreSQL.
 pub(crate) fn engine_accepts_null_limit(engine: Option<&str>, dialect: SqlDialect) -> bool {
-    engine.map_or(dialect == SqlDialect::PostgreSQL, is_postgresql_engine)
+    engine.map_or(dialect == SqlDialect::PostgreSQL, |engine| {
+        is_postgresql_engine(engine) || NULL_LIMIT_ENGINES.contains(&engine)
+    })
+}
+
+/// Reject `@optional` on an engine where `$N` is not a placeholder.
+///
+/// The rewrite finds and writes `$N` placeholders. MySQL and MariaDB queries use
+/// `?`, and their lexer reads `$1` as an identifier, so the rewrite has nothing
+/// to wrap.
+pub(crate) fn reject_unsupported_dialect(engine: Option<&str>, dialect: SqlDialect) -> Result<(), ScytheError> {
+    if dialect != SqlDialect::MySQL {
+        return Ok(());
+    }
+    Err(ScytheError::invalid_annotation(format!(
+        "@optional is not supported on {}: its rewrite needs numbered $N placeholders, and this engine's queries use `?`",
+        engine.unwrap_or("mysql")
+    )))
 }
 
 /// SQL text with every character classified as live SQL, literal or comment.
@@ -101,6 +191,12 @@ impl Scan {
             chars: sql.chars().collect(),
             kinds: char_kinds(sql, dialect),
         }
+    }
+
+    /// Whether the character at `i` is inside a string literal, quoted
+    /// identifier, dollar-quoted body or comment.
+    fn is_opaque(&self, i: usize) -> bool {
+        self.kinds.get(i) != Some(&SqlSpanKind::Code)
     }
 
     fn is_comment(&self, i: usize) -> bool {
@@ -197,7 +293,7 @@ pub fn rewrite_optional_params(
     optional_params: &[String],
     params: &[AnalyzedParam],
 ) -> String {
-    plan(sql, dialect, &positions_named(optional_params, params), params, false).0
+    plan(sql, dialect, &resolve_targets(params, optional_params), params, false).0
 }
 
 /// PostgreSQL variant of [`rewrite_optional_params`] that types the placeholder
@@ -210,59 +306,11 @@ pub fn rewrite_optional_params_pg(sql: &str, optional_params: &[String], params:
     plan(
         sql,
         SqlDialect::PostgreSQL,
-        &positions_named(optional_params, params),
+        &resolve_targets(params, optional_params),
         params,
         true,
     )
     .0
-}
-
-/// The positions of the parameters named in `names`; a name carried by several
-/// parameters selects every one of them.
-fn positions_named(names: &[String], params: &[AnalyzedParam]) -> Vec<i64> {
-    let mut positions = Vec::new();
-    for position in names
-        .iter()
-        .flat_map(|name| params.iter().filter(move |param| param.name == *name))
-        .map(|param| param.position)
-    {
-        if !positions.contains(&position) {
-            positions.push(position);
-        }
-    }
-    positions
-}
-
-/// Resolve the `@optional` annotation's names to parameter positions, before
-/// duplicate parameter names are renamed.
-///
-/// A bare name selects every parameter of that name (`@optional id` for
-/// `a.id = $1 OR b.id = $2`); the name a parameter is given once duplicates are
-/// renamed (`id_1`) selects just that one.
-pub(super) fn resolve_optional_positions(names: &[String], params: &[AnalyzedParam]) -> Result<Vec<i64>, ScytheError> {
-    let mut renamed: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
-    disambiguate_duplicate_names(renamed.iter_mut());
-
-    let mut positions = Vec::new();
-    for name in names {
-        let selected: Vec<i64> = params
-            .iter()
-            .zip(&renamed)
-            .filter(|(param, renamed_name)| param.name == *name || **renamed_name == *name)
-            .map(|(param, _)| param.position)
-            .collect();
-        if selected.is_empty() {
-            return Err(ScytheError::invalid_annotation(format!(
-                "@optional references unknown parameter '{name}'"
-            )));
-        }
-        for position in selected {
-            if !positions.contains(&position) {
-                positions.push(position);
-            }
-        }
-    }
-    Ok(positions)
 }
 
 /// The names of the parameters at `positions`, in that order.
@@ -291,8 +339,9 @@ pub(crate) fn check_optional_params(
             (0, _) => "the SQL has no `$N` placeholder for it".to_string(),
             (_, Some((snippet, true))) => {
                 return Err(ScytheError::invalid_annotation(format!(
-                    "@optional cannot be applied to parameter '{}': `{snippet}` is a limit or offset, and NULL does \
-                     not mean \"no limit\" on this engine; pass an explicit limit instead of marking it @optional",
+                    "@optional cannot be applied to parameter '{}': `{snippet}` is a limit or offset, and NULL is not \
+                     known to mean \"no limit\" on this engine (only PostgreSQL, CockroachDB and DuckDB are); pass an \
+                     explicit limit instead of marking it @optional",
                     usage.name
                 )));
             }
@@ -400,11 +449,13 @@ fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
         .strip_prefix("array<")
         .and_then(|rest| rest.strip_suffix('>'))
     {
-        let element = match unwrap_neutral_containers(inner) {
-            "json" | "json_array" => "jsonb",
-            other => neutral_to_sql_label(other),
-        };
-        return Some(format!("{element}[]"));
+        let element = unwrap_neutral_containers(inner);
+        // A composite array has no cast spelling: its elements are bound as text.
+        if element.starts_with("composite::") {
+            return None;
+        }
+        let element = if element == "json_array" { "json" } else { element };
+        return pg_cast_suffix(element).map(|element| format!("{element}[]"));
     }
     match neutral_type {
         "json" => Some("jsonb".to_string()),
@@ -463,7 +514,63 @@ fn match_predicate(scan: &Scan, i: usize, position: i64) -> Option<Match> {
         .or_else(|| match_quantified(scan, i, position))
         .or_else(|| match_operand_op_operand(scan, i, position))
         .or_else(|| match_placeholder_op_operand(scan, i, position))?;
-    (!continues_expression(scan, found.end)).then_some(found)
+    (!continues_expression(scan, found.end) && in_filter_clause(scan, i)).then_some(found)
+}
+
+/// Whether the text at `i` is a row filter: the nearest clause keyword before
+/// it is `WHERE`, `ON` or `HAVING` (the condition of a `WHEN` belongs to the
+/// clause its `CASE` sits in), and no group between them is negated.
+///
+/// A select list, `ORDER BY`, `GROUP BY` and the like hold values, and wrapping
+/// a comparison in `$N IS NULL OR ...` there changes the value; under a `NOT`
+/// it inverts the filter for NULL.
+fn in_filter_clause(scan: &Scan, i: usize) -> bool {
+    let mut depth = 0usize;
+    for j in (0..i).rev() {
+        if scan.is_opaque(j) {
+            continue;
+        }
+        match scan[j] {
+            ')' => depth += 1,
+            '(' if depth > 0 => depth -= 1,
+            '(' if negates_group(scan, j) => return false,
+            _ if depth == 0 && ends_word(scan, j) => {
+                if let Some(is_filter) = clause_kind(scan, j + 1) {
+                    return is_filter;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the character at `j` is the last of a word.
+fn ends_word(scan: &Scan, j: usize) -> bool {
+    is_ident_char(scan[j]) && !scan.get(j + 1).is_some_and(|next| is_ident_char(*next))
+}
+
+/// Whether the word ending at `end` opens a filter clause (`Some(true)`), a
+/// value clause (`Some(false)`), or neither (`None`).
+fn clause_kind(scan: &Scan, end: usize) -> Option<bool> {
+    let word = word_ending_at(scan, end).to_ascii_lowercase();
+    if FILTER_CLAUSE_WORDS.contains(&word.as_str()) {
+        return (!is_distinct_on(scan, end - word.chars().count())).then_some(true);
+    }
+    VALUE_CLAUSE_WORDS.contains(&word.as_str()).then_some(false)
+}
+
+/// Whether the `ON` starting at `word_start` is the one in `DISTINCT ON (...)`.
+fn is_distinct_on(scan: &Scan, word_start: usize) -> bool {
+    word_ending_at(scan, skip_whitespace_back(scan, word_start)).eq_ignore_ascii_case("distinct")
+}
+
+/// Whether the group opened at `open` is negated, or is an operand of a larger
+/// expression: it follows `NOT`, or a comparison or `IS` test follows it.
+fn negates_group(scan: &Scan, open: usize) -> bool {
+    let k = skip_whitespace_back(scan, open);
+    let after_not = k > 0 && is_ident_char(scan[k - 1]) && word_ending_at(scan, k).eq_ignore_ascii_case("not");
+    after_not || end_of_parentheses(scan, open).is_some_and(|end| continues_expression(scan, end))
 }
 
 /// A predicate starts at a token boundary that no other operator governs: not
@@ -726,8 +833,13 @@ fn skip_casts(scan: &Scan, mut j: usize) -> usize {
     }
 }
 
-/// End of a type name: dotted identifier, an optional multi-word tail
-/// (`double precision`, `timestamp with time zone`), `(...)` arguments and `[]`.
+/// End of a type name: `ident [(args)] [multi-word tail] [(args)] [[]...]`.
+///
+/// The identifier may be dotted or quoted. The tail is what follows a head word
+/// in a multi-word type name (`double precision`, `character varying`,
+/// `timestamp with time zone`, `interval day to second`); the arguments may
+/// come before it (`timestamp(3) with time zone`) or after it
+/// (`character varying(10)`, `interval day to second(3)`).
 fn end_of_type_name(scan: &Scan, start: usize) -> Option<usize> {
     let mut j = start;
     if scan.get(j) == Some(&'"') {
@@ -740,23 +852,36 @@ fn end_of_type_name(scan: &Scan, start: usize) -> Option<usize> {
         return None;
     }
     let head = scan.text(start..j);
-    if MULTI_WORD_TYPE_HEADS.iter().any(|h| head.eq_ignore_ascii_case(h)) {
-        let after = skip_whitespace(scan, j);
-        if after > j
-            && let Some(end) = MULTI_WORD_TYPE_TAILS
-                .iter()
-                .find_map(|tail| match_keyword(scan, after, tail))
-        {
-            j = end;
-        }
-    }
-    if scan.get(j) == Some(&'(') {
-        j = end_of_parentheses(scan, j)?;
+    j = end_of_type_arguments(scan, j)?;
+    if let Some(end) = end_of_type_tail(scan, &head, j) {
+        j = end_of_type_arguments(scan, end)?;
     }
     while scan.get(j) == Some(&'[') && scan.get(j + 1) == Some(&']') {
         j += 2;
     }
     Some(j)
+}
+
+/// The index after the `(args)` that directly follows `j`, or `j` without them.
+fn end_of_type_arguments(scan: &Scan, j: usize) -> Option<usize> {
+    if scan.get(j) == Some(&'(') {
+        end_of_parentheses(scan, j)
+    } else {
+        Some(j)
+    }
+}
+
+/// The index after the multi-word tail of the type named `head` (`precision`
+/// for `double`), when the text after `j` spells one.
+fn end_of_type_tail(scan: &Scan, head: &str, j: usize) -> Option<usize> {
+    let (_, tails) = MULTI_WORD_TYPE_TAILS
+        .iter()
+        .find(|(type_head, _)| head.eq_ignore_ascii_case(type_head))?;
+    let after = skip_whitespace(scan, j);
+    if after == j {
+        return None;
+    }
+    tails.iter().find_map(|tail| match_keyword(scan, after, tail))
 }
 
 /// The `$N IS [NOT] NULL` test on `token`, as whether it negates and where it ends.
@@ -811,8 +936,9 @@ fn opens_disjunction(scan: &Scan, start: usize) -> bool {
     }
 }
 
-/// The index of the `)` closing the group that holds `start`, or the end of
-/// the SQL when it is not inside one.
+/// The end of the guard arm starting at `start`: the `)` closing the group that
+/// holds it, a set operator or clause keyword at its own nesting level, or the
+/// end of the SQL.
 fn end_of_group(scan: &Scan, start: usize) -> usize {
     let mut depth = 0usize;
     let mut j = start;
@@ -825,11 +951,21 @@ fn end_of_group(scan: &Scan, start: usize) -> usize {
             '(' => depth += 1,
             ')' if depth == 0 => return j,
             ')' => depth -= 1,
+            _ if depth == 0 && starts_arm_terminator(scan, j) => return j,
             _ => {}
         }
         j += 1;
     }
     scan.len()
+}
+
+/// Whether a set operator or clause keyword starts at `j`.
+fn starts_arm_terminator(scan: &Scan, j: usize) -> bool {
+    let starts_word = scan[j].is_alphabetic() && (j == 0 || !is_ident_char(scan[j - 1]));
+    starts_word
+        && ARM_TERMINATORS
+            .iter()
+            .any(|keyword| match_keyword(scan, j, keyword).is_some())
 }
 
 /// Whether `token` is the operand of `LIMIT` or `OFFSET`.
@@ -1198,6 +1334,22 @@ mod tests {
                 "SELECT 1 WHERE ($1::text::address IS NULL OR c = $1)",
             ),
             ("array<int32>", "SELECT 1 WHERE ($1::integer[] IS NULL OR c = $1)"),
+            (
+                "array<enum::user_status>",
+                "SELECT 1 WHERE ($1::user_status[] IS NULL OR c = $1)",
+            ),
+            (
+                "array<nullable<enum::user_status>>",
+                "SELECT 1 WHERE ($1::user_status[] IS NULL OR c = $1)",
+            ),
+            ("array<json>", "SELECT 1 WHERE ($1::jsonb[] IS NULL OR c = $1)"),
+            ("array<json_array>", "SELECT 1 WHERE ($1::jsonb[] IS NULL OR c = $1)"),
+            (
+                "array<json_typed<Payload>>",
+                "SELECT 1 WHERE ($1::jsonb[] IS NULL OR c = $1)",
+            ),
+            ("array<composite::address>", "SELECT 1 WHERE ($1 IS NULL OR c = $1)"),
+            ("array<unknown>", "SELECT 1 WHERE ($1 IS NULL OR c = $1)"),
             ("json", "SELECT 1 WHERE ($1::jsonb IS NULL OR c = $1)"),
             ("json_typed<Payload>", "SELECT 1 WHERE ($1::jsonb IS NULL OR c = $1)"),
             ("unknown", "SELECT 1 WHERE ($1 IS NULL OR c = $1)"),
@@ -1274,11 +1426,150 @@ mod tests {
             "WHERE flag = $1 IS TRUE",
             "WHERE a = $1 BETWEEN b AND c",
             "WHERE a = $1 IN (b)",
+            "WHERE NOT (a = $1)",
+            "WHERE NOT (a = 1 AND b = $1)",
+            "WHERE x = 1 AND NOT (y = 2 OR (b = $1))",
+            "WHERE (a = $1) IS NOT TRUE",
+            "WHERE ((a = $1)) IS FALSE",
+            "WHERE (a = $1) = false",
+            "SELECT a = $1 AS hit FROM t",
+            "SELECT id FROM t ORDER BY a = $1",
+            "SELECT id FROM t GROUP BY a = $1",
+            "SELECT CASE WHEN a = $1 THEN 1 ELSE 0 END AS hit FROM t",
+            "SELECT id FROM t WHERE CASE WHEN x THEN a = $1 ELSE false END",
+            "SELECT id FROM t WHERE x = 1 ORDER BY CASE WHEN a = $1 THEN 0 ELSE 1 END",
+            "SELECT DISTINCT ON (a = $1) id FROM t",
+            "UPDATE t SET flag = (a = $1) WHERE id = 1",
         ] {
             assert_eq!(rewrite(sql, "p", "string"), sql, "{sql}");
             let error = check_error(sql);
             assert!(error.contains("not a predicate it can guard"), "{sql}: {error}");
         }
+    }
+
+    #[test]
+    fn wraps_a_predicate_in_every_filter_clause() {
+        for (sql, expected) in [
+            (
+                "SELECT 1 FROM a JOIN b ON b.id = $1",
+                "SELECT 1 FROM a JOIN b ON ($1 IS NULL OR b.id = $1)",
+            ),
+            (
+                "SELECT c FROM t GROUP BY c HAVING count(*) > $1",
+                "SELECT c FROM t GROUP BY c HAVING ($1 IS NULL OR count(*) > $1)",
+            ),
+            (
+                "SELECT id FROM t WHERE CASE WHEN a = $1 THEN true ELSE false END",
+                "SELECT id FROM t WHERE CASE WHEN ($1 IS NULL OR a = $1) THEN true ELSE false END",
+            ),
+            (
+                "SELECT id FROM t WHERE x = 1 AND (y = 2 OR (b = $1)) ORDER BY id",
+                "SELECT id FROM t WHERE x = 1 AND (y = 2 OR (($1 IS NULL OR b = $1))) ORDER BY id",
+            ),
+            (
+                "SELECT id FROM t WHERE id IN (SELECT t_id FROM u WHERE u.k = $1)",
+                "SELECT id FROM t WHERE id IN (SELECT t_id FROM u WHERE ($1 IS NULL OR u.k = $1))",
+            ),
+            (
+                "SELECT id FROM t WHERE a = 1 AND b = $1 ORDER BY id",
+                "SELECT id FROM t WHERE a = 1 AND ($1 IS NULL OR b = $1) ORDER BY id",
+            ),
+            (
+                "SELECT id FROM t WHERE NOT a = 1 AND b = $1",
+                "SELECT id FROM t WHERE NOT a = 1 AND ($1 IS NULL OR b = $1)",
+            ),
+        ] {
+            assert_eq!(rewrite(sql, "p", "int32"), expected, "{sql}");
+            assert!(check(sql, "p", true).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn rewrites_a_cast_spelled_with_several_words_whole() {
+        for cast in [
+            "timestamp with time zone",
+            "timestamp without time zone",
+            "timestamp(3) with time zone",
+            "timestamp(3) without time zone",
+            "TIMESTAMP(3)",
+            "time with time zone",
+            "time(3) without time zone",
+            "time(3)",
+            "double precision",
+            "character varying",
+            "character varying(10)",
+            "character varying(10)[]",
+            "char varying(4)",
+            "bit varying(8)",
+            "interval",
+            "interval day to second",
+            "interval day to second(3)",
+            "interval year to month",
+            "interval second",
+            "interval(3)",
+            "numeric(10, 2)",
+            "timestamp(3) with time zone[]",
+            "public.my_type",
+            "\"MyType\"",
+        ] {
+            let sql = format!("WHERE c = $1::{cast}");
+            let expected = format!("WHERE ($1::{cast} IS NULL OR c = $1::{cast})");
+            assert_eq!(rewrite(&sql, "p", "string"), expected, "{cast}");
+            let followed = format!("{sql} AND d = 1");
+            assert_eq!(
+                rewrite(&followed, "p", "string"),
+                format!("{expected} AND d = 1"),
+                "{cast} then AND"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cast_word_that_is_not_a_type_tail_stays_outside_the_cast() {
+        assert_eq!(
+            rewrite("WHERE c = $1::timestamp AT TIME ZONE 'UTC'", "p", "datetime"),
+            "WHERE c = $1::timestamp AT TIME ZONE 'UTC'"
+        );
+        assert_eq!(
+            rewrite("WHERE c = $1::interval AND d = 1", "p", "interval"),
+            "WHERE ($1::interval IS NULL OR c = $1::interval) AND d = 1"
+        );
+    }
+
+    /// A guard arm ends at a set operator or clause keyword of its own query.
+    #[test]
+    fn a_guard_arm_stops_at_a_set_operator_or_clause_keyword() {
+        assert_eq!(
+            rewrite(
+                "SELECT id FROM a WHERE $1 IS NULL OR x = 1 UNION SELECT id FROM b WHERE y = $1",
+                "p",
+                "int32"
+            ),
+            "SELECT id FROM a WHERE $1 IS NULL OR x = 1 UNION SELECT id FROM b WHERE ($1 IS NULL OR y = $1)"
+        );
+        for terminator in [
+            "UNION",
+            "UNION ALL",
+            "INTERSECT",
+            "EXCEPT",
+            "ORDER BY",
+            "GROUP BY",
+            "LIMIT",
+            "OFFSET",
+            "HAVING",
+            "WINDOW",
+            "RETURNING",
+        ] {
+            let sql = format!("SELECT id FROM a WHERE $1 IS NULL OR x = 1 {terminator} SELECT $1::int");
+            let error = check_error(&sql);
+            assert!(error.contains("not a predicate it can guard"), "{terminator}: {error}");
+        }
+        let nested = "SELECT id FROM a WHERE $1 IS NULL OR x IN (SELECT y FROM b ORDER BY y LIMIT 1) AND z = $1";
+        assert_eq!(
+            rewrite(nested, "p", "int32"),
+            nested,
+            "a nested clause does not end the arm"
+        );
     }
 
     #[test]
@@ -1336,7 +1627,10 @@ mod tests {
         ] {
             assert!(check(sql, "n", true).is_ok(), "{sql}");
             let error = check(sql, "n", false).expect_err(sql).to_string();
-            assert!(error.contains("NULL does not mean \"no limit\""), "{sql}: {error}");
+            assert!(
+                error.contains("NULL is not known to mean \"no limit\""),
+                "{sql}: {error}"
+            );
         }
     }
 
@@ -1351,7 +1645,8 @@ mod tests {
         assert!(engine_accepts_null_limit(None, SqlDialect::PostgreSQL));
         assert!(engine_accepts_null_limit(Some("postgresql"), SqlDialect::PostgreSQL));
         assert!(engine_accepts_null_limit(Some("cockroachdb"), SqlDialect::PostgreSQL));
-        for engine in ["mysql", "sqlite", "mssql", "oracle", "snowflake", "duckdb", "redshift"] {
+        assert!(engine_accepts_null_limit(Some("duckdb"), SqlDialect::PostgreSQL));
+        for engine in ["mysql", "sqlite", "mssql", "oracle", "snowflake", "redshift"] {
             assert!(
                 !engine_accepts_null_limit(Some(engine), SqlDialect::from_str(engine).unwrap_or_default()),
                 "{engine}"
@@ -1419,11 +1714,32 @@ mod tests {
     }
 
     #[test]
-    fn dialect_blind_rewrite_still_accepts_backtick_operands() {
+    fn a_mysql_hash_comment_is_not_rewritten() {
+        let sql = "SELECT id FROM users WHERE a = $1 # AND b = $1\n AND c = $1";
         assert_eq!(
-            rewrite("WHERE `status` = $1", "p", "string"),
-            "WHERE ($1 IS NULL OR `status` = $1)"
+            rewrite_for(SqlDialect::MySQL, sql, "p", "int32"),
+            "SELECT id FROM users WHERE ($1 IS NULL OR a = $1) # AND b = $1\n AND ($1 IS NULL OR c = $1)"
         );
+        assert!(check_for(SqlDialect::MySQL, sql, "p", false).is_ok());
+    }
+
+    #[test]
+    fn a_backslash_escaped_quote_does_not_end_a_mysql_literal() {
+        let sql = "SELECT id FROM users WHERE note = 'it\\'s $1 = x' AND a = $1";
+        assert_eq!(
+            rewrite_for(SqlDialect::MySQL, sql, "p", "int32"),
+            "SELECT id FROM users WHERE note = 'it\\'s $1 = x' AND ($1 IS NULL OR a = $1)"
+        );
+    }
+
+    #[test]
+    fn a_backslash_escaped_quote_does_not_end_a_postgres_escape_string() {
+        let sql = "SELECT id FROM users WHERE note = E'it\\'s $1 = x' AND a = $1";
+        assert_eq!(
+            rewrite(sql, "p", "int32"),
+            "SELECT id FROM users WHERE note = E'it\\'s $1 = x' AND ($1 IS NULL OR a = $1)"
+        );
+        assert!(check(sql, "p", false).is_ok());
     }
 
     #[test]
@@ -1445,33 +1761,6 @@ mod tests {
         let sql = "WHERE tags[1] = $1";
         assert_eq!(rewrite(sql, "p", "string"), sql);
         assert!(check(sql, "p", true).is_err());
-    }
-
-    #[test]
-    fn resolves_a_bare_name_to_every_duplicate_and_a_renamed_name_to_one() {
-        let params = [
-            param("id", 1, "int32"),
-            param("id", 2, "int32"),
-            param("status", 3, "string"),
-        ];
-        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(
-            resolve_optional_positions(&names(&["id"]), &params).unwrap(),
-            vec![1, 2]
-        );
-        assert_eq!(resolve_optional_positions(&names(&["id_1"]), &params).unwrap(), vec![1]);
-        assert_eq!(resolve_optional_positions(&names(&["id_2"]), &params).unwrap(), vec![2]);
-        assert_eq!(
-            resolve_optional_positions(&names(&["status", "id_2", "id"]), &params).unwrap(),
-            vec![3, 2, 1]
-        );
-        let error = resolve_optional_positions(&names(&["id_3"]), &params)
-            .expect_err("no such parameter")
-            .to_string();
-        assert!(
-            error.contains("@optional references unknown parameter 'id_3'"),
-            "{error}"
-        );
     }
 
     #[test]

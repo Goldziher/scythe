@@ -81,6 +81,14 @@ SELECT id, name, email FROM users WHERE status = $1;
 
 Scythe rewrites `WHERE status = $1` into `WHERE ($1 IS NULL OR status = $1)`. At runtime, passing NULL returns all rows; passing a value filters normally.
 
+### Engines
+
+`@optional` works on engines whose queries use numbered `$N` placeholders: PostgreSQL, CockroachDB,
+DuckDB, Redshift, SQLite, SQL Server (`@pN`) and Oracle (`:N`), the last two converted to `$N` before
+the rewrite. MySQL and MariaDB queries use `?`, and the engine reads `$1` as an identifier, so
+`@optional` on them is an `INVALID_ANNOTATION` error: `@optional is not supported on mysql: its rewrite
+needs numbered $N placeholders`.
+
 ### Supported placements
 
 `@optional` rewrites a predicate only in the shapes below. Every occurrence of the parameter in one of
@@ -95,28 +103,55 @@ them is wrapped; a cast written on the placeholder stays inside the predicate an
 | `name ILIKE '%' \|\| $1 \|\| '%'` (a `\|\|` concatenation containing the placeholder on the right) | `($1 IS NULL OR name ILIKE '%' \|\| $1 \|\| '%')` |
 | `(a, b) < ($1, $2)` | `($1 IS NULL OR (a, b) < ($1, $2))`, once per optional placeholder in the tuple |
 | a predicate inside a hand-written `$1 IS NULL OR ...` arm | left as written |
-| `LIMIT $1`, `OFFSET $1` on PostgreSQL and CockroachDB | left as written: `LIMIT NULL` means no limit and `OFFSET NULL` means no offset |
+| `LIMIT $1`, `OFFSET $1` on PostgreSQL, CockroachDB and DuckDB | left as written: `LIMIT NULL` means no limit and `OFFSET NULL` means no offset |
 
 Operands can be qualified, function calls or cast (`lower(email) = $1`, `created_at :: date = $1`), and
 quoted as `"a"`, `` `a` `` (MySQL) or `[a]` (SQL Server). String literals, dollar-quoted bodies and
-comments are never read as predicates.
+comments are never read as predicates. A backslash inside a MySQL string literal, and inside a
+PostgreSQL `E'...'` string, escapes the next character, so `'it\'s'` is one literal.
+
+A predicate is rewritten only where it filters rows: in a `WHERE`, `ON` or `HAVING` clause, or in a
+`WHEN` condition inside one of them, in a plain or a subquery `WHERE`. A predicate in a select list,
+`ORDER BY`, `GROUP BY`, `SET`, `VALUES`, `THEN`/`ELSE` branch or `LIMIT`, or under `NOT`, is not
+rewritten (`($1 IS NULL OR x)` would change what the expression returns or means), and is rejected
+as described below.
+
+Selecting parameters: `-- @optional status` selects every parameter named `status`, and
+`-- @optional $2` selects the second placeholder by position, which also works for a parameter that
+has no useful name.
 
 A parameter the query already guards by hand, `($1::text IS NULL OR email = $1::text)`, needs no
 `@optional` (it is typed nullable on its own), and `@optional` on it does not wrap the predicate a
 second time. Only a `$1 IS NULL OR ...` disjunction guards, and only its own arm, up to the closing
 parenthesis: in `($1 IS NULL OR a = $1) AND b = $1` the predicate `b = $1` is still wrapped, and
-`$1 IS NOT NULL` guards nothing.
+`$1 IS NOT NULL` guards nothing. The arm also ends at the next set operator or clause keyword at its
+own level (`UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY`, `GROUP BY`, `LIMIT`, `OFFSET`, `HAVING`), so
+in `WHERE $1 IS NULL OR a = 1 UNION SELECT ... WHERE b = $1` the second `b = $1` is still wrapped.
 
 Every occurrence of the parameter must be covered. An occurrence in none of these placements is an
 `INVALID_ANNOTATION` error naming it: `BETWEEN`, an `IN (...)` list, `@>`, a parameter inside an
-expression (`a + $1 = b`), a `NOT` predicate, a `SET` assignment, a predicate followed by `AT TIME ZONE`,
+expression (`a + $1 = b`), a predicate under `NOT` or in a select list, `ORDER BY` or `GROUP BY`, a `SET` assignment, a predicate followed by `AT TIME ZONE`,
 `COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, a pattern built by a function
-(`ILIKE concat('%', $1, '%')`; write `ILIKE '%' || $1 || '%'`), or a `?`, `:N` or `@pN` placeholder
-(`@optional` rewrites `$N` placeholders, so number them `$1`, `$2`, ...). A nullable parameter whose SQL
+(`ILIKE concat('%', $1, '%')`; write `ILIKE '%' || $1 || '%'`), or a `?` placeholder
+(`@optional` rewrites `$N` placeholders, so on an engine that accepts them number them `$1`, `$2`, ...). A nullable parameter whose SQL
 did not change would make NULL match nothing instead of skipping the filter, so scythe refuses to
-generate it. On an engine where `LIMIT NULL` does not mean "no limit" (MySQL, SQLite, SQL Server,
-Oracle, Snowflake, DuckDB, Redshift), `@optional` on a `LIMIT` or `OFFSET` operand is rejected the
-same way.
+generate it. `LIMIT NULL` means "no limit" on PostgreSQL, CockroachDB and DuckDB. On every other
+engine (MySQL, SQLite, SQL Server, Oracle, Snowflake, Redshift) it is not confirmed to read
+`LIMIT NULL` as no limit, so `@optional` on a `LIMIT` or `OFFSET` operand is rejected the same way;
+pass an explicit limit instead.
+
+### Backends
+
+The rewrite writes the placeholder twice (`$1 IS NULL OR col = $1`). A backend that binds one value
+per declared parameter would pass too few values, so scythe refuses to generate an `@optional` query
+for it, with an `INVALID_ANNOTATION` error naming the backend. These backends bind each parameter once
+and do not support `@optional`: python-aiomysql, python-aiosqlite, python-duckdb, python-pyodbc,
+python-snowflake, typescript-snowflake, javascript-snowflake, go-gosnowflake, csharp-snowflake,
+typescript-mysql2, javascript-mysql2, ruby-mysql2, ruby-trilogy, elixir-myxql, and, on MySQL and
+MariaDB, rust-sqlx and go-database-sql, and java-r2dbc and kotlin-r2dbc on MySQL, MariaDB and SQLite.
+`@optional` works on the backends that bind a repeated numbered or named placeholder once
+(for example typescript-pg, go-pgx, rust-sqlx on PostgreSQL, csharp-sqlclient) and on those that bind
+every occurrence (java-jdbc, kotlin-jdbc, kotlin-exposed, php-amphp).
 
 ### Multiple optional parameters
 
@@ -135,7 +170,9 @@ Parameter names in `@optional` are validated against the query. If the name does
 
 When several parameters share a name (`WHERE a.id = $1 OR b.id = $2` infers `id` twice), scythe renames
 them `id_1`, `id_2`. `-- @optional id` applies to every parameter named `id`; `-- @optional id_1` applies to
-that one only.
+that one only. `@nullable`, `@nonnull`, `@json`, `@nullable_elements` and `@optional` resolve a target
+the same way: `$N` is a position, a name is every parameter of that name, and a renamed name (`id_1`)
+is one.
 
 ## @param
 
@@ -219,6 +256,12 @@ SELECT id, name, COALESCE(status, 'active') AS status FROM users WHERE id = $1;
 
 Useful when you know a column cannot be null due to application logic that the analyzer cannot infer.
 
+`-- @nonnull $N` and `-- @nonnull <param>` do the same for a parameter: they override the inferred
+nullability, so a placeholder that scythe types nullable (for example `col = $1 OR $1 IS NULL`)
+becomes a required, non-null argument. A bare name is an output column when the query has one of
+that name, and a parameter otherwise. A target that matches neither is an `INVALID_ANNOTATION`
+error. When a parameter has both `@nullable` and `@nonnull`, `@nonnull` wins.
+
 ## @json
 
 Maps a column or a parameter to a typed JSON struct instead of a generic JSON value.
@@ -245,8 +288,10 @@ INSERT INTO events (id, payload) VALUES ($1, $2);
 ```
 
 A bare name is an output column when the query has one of that name, and a parameter otherwise;
-`$N` always names the parameter. The type must be a type name starting with an uppercase letter that
-the generated code can refer to. An unknown `$N`, and a parameter that is not `json`/`jsonb`, are
+`$N` always names the parameter. The type must be a type name: identifiers joined by dots
+(`Payload`, `models.Payload`), matching `[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`. A
+`-- @json` without `= <Type>`, or with an empty side, is an `INVALID_ANNOTATION` error
+(expected `@json <target> = <Type>`). An unknown `$N`, and a parameter that is not `json`/`jsonb`, are
 `INVALID_ANNOTATION` errors. A `jsonb` cast on the placeholder (`$2::jsonb`) is accepted;
 `-- @type $2 = json_typed<EventPayload>` is the equivalent spelling.
 

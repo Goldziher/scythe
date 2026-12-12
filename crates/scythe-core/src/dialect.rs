@@ -12,7 +12,7 @@ pub enum SqlDialect {
 
 /// Engine names that are PostgreSQL or speak its wire protocol and SQL
 /// (CockroachDB). `duckdb` and `redshift` parse as PostgreSQL but are not here:
-/// they lack PostgreSQL features such as `json_agg` and `LIMIT NULL`.
+/// they lack PostgreSQL features such as `json_agg`.
 const POSTGRESQL_ENGINES: [&str; 5] = ["postgresql", "postgres", "pg", "cockroachdb", "crdb"];
 
 /// Whether `engine` is PostgreSQL proper or a wire-compatible engine.

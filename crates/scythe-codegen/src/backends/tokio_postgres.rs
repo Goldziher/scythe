@@ -318,8 +318,9 @@ impl CodegenBackend for TokioPostgresBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));
@@ -592,8 +593,9 @@ impl CodegenBackend for TokioPostgresBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));

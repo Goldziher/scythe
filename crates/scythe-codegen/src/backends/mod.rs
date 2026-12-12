@@ -161,11 +161,11 @@ pub(crate) fn csharp_typed_reader_method(lang_type: &str) -> String {
 /// Strip SQL comments, trailing semicolons, and excess whitespace.
 /// Preserves newlines between lines.
 ///
-/// Dialect-blind: kept for the call sites this multi-agent change did not
-/// reach (see [`clean_sql_dialect`] for the dialect-aware replacement, which
-/// every owned call site now uses). Passing `SqlDialect::PostgreSQL` into
-/// [`tokenize_sql`] here gates off the MySQL backtick/`#` and MSSQL bracket
-/// handling, reproducing this function's pre-board #148 behaviour exactly.
+/// Dialect-blind: only the characterization tests use it, to pin the
+/// pre-board #148 behaviour; every backend uses [`clean_sql_dialect`].
+/// Passing `SqlDialect::PostgreSQL` into [`tokenize_sql`] here gates off the
+/// MySQL backtick/`#` and MSSQL bracket handling.
+#[cfg(test)]
 pub(crate) fn clean_sql(sql: &str) -> String {
     clean_sql_lines(sql, SqlDialect::PostgreSQL)
         .join("\n")
@@ -176,7 +176,9 @@ pub(crate) fn clean_sql(sql: &str) -> String {
 }
 
 /// Like clean_sql but joins lines with spaces (for languages that embed SQL inline).
-/// Dialect-blind; see [`clean_sql`]'s doc comment.
+/// Dialect-blind; see `clean_sql`'s doc comment. Only the characterization
+/// tests use it: every backend uses [`clean_sql_oneline_dialect`].
+#[cfg(test)]
 pub(crate) fn clean_sql_oneline(sql: &str) -> String {
     clean_sql_lines(sql, SqlDialect::PostgreSQL)
         .join(" ")
@@ -186,21 +188,9 @@ pub(crate) fn clean_sql_oneline(sql: &str) -> String {
         .to_string()
 }
 
-/// Dialect-aware [`clean_sql`]: recognizes MySQL backtick identifiers/`#`
-/// comments and MSSQL `[bracketed]` identifiers per `dialect` (board #148).
-///
-/// ~keep No production caller yet: the four backends migrated to the
-/// dialect-aware pipeline all embed SQL as a single line and so reach for
-/// [`clean_sql_oneline_dialect`]. The multiline form is what the ~44
-/// still-unmigrated backends will need, and its tests below pin the MySQL
-/// backtick / `#`-comment and MSSQL bracket behaviour that only this
-/// signature exercises. `expect`, not `allow`, deliberately: it becomes a
-/// hard error the moment a caller appears, so the attribute cannot outlive
-/// the reason for it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged board #148 migration; see doc comment")
-)]
+/// Strip SQL comments, trailing semicolons, and excess whitespace, preserving
+/// newlines; recognizes MySQL backtick identifiers/`#` comments and MSSQL
+/// `[bracketed]` identifiers per `dialect` (board #148).
 pub(crate) fn clean_sql_dialect(sql: &str, dialect: SqlDialect) -> String {
     clean_sql_lines(sql, dialect)
         .join("\n")
@@ -210,7 +200,7 @@ pub(crate) fn clean_sql_dialect(sql: &str, dialect: SqlDialect) -> String {
         .to_string()
 }
 
-/// Dialect-aware [`clean_sql_oneline`]; see [`clean_sql_dialect`].
+/// [`clean_sql_dialect`] with the lines joined by spaces, for languages that embed SQL inline.
 pub(crate) fn clean_sql_oneline_dialect(sql: &str, dialect: SqlDialect) -> String {
     clean_sql_lines(sql, dialect)
         .join(" ")
@@ -268,32 +258,29 @@ fn clean_sql_lines(sql: &str, dialect: SqlDialect) -> Vec<String> {
 /// are rewritable (#319).
 pub(crate) use scythe_core::analyzer::{rewrite_optional_params, rewrite_optional_params_pg};
 
-/// Clean SQL and apply optional parameter rewriting.
-/// Dialect-blind; see [`clean_sql`]'s doc comment.
-pub(crate) fn clean_sql_with_optional(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
-    let cleaned = clean_sql(sql);
-    rewrite_optional_params(&cleaned, SqlDialect::PostgreSQL, optional_params, params)
-}
-
-/// PostgreSQL [`clean_sql_with_optional`]: types the placeholder it
-/// introduces so `IS NULL` does not leave it untyped (#298).
-pub(crate) fn clean_sql_with_optional_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
-    let cleaned = clean_sql(sql);
-    rewrite_optional_params_pg(&cleaned, optional_params, params)
-}
-
-/// Clean SQL (oneline) and apply optional parameter rewriting.
-/// Dialect-blind; see [`clean_sql`]'s doc comment.
-pub(crate) fn clean_sql_oneline_with_optional(
+/// Clean SQL under `dialect` and apply optional parameter rewriting.
+///
+/// The same `dialect` the analysis used (`catalog.dialect()`), so the cleaning
+/// and the rewrite agree with it on backticks, brackets and `#` comments.
+pub(crate) fn clean_sql_with_optional_dialect(
     sql: &str,
+    dialect: SqlDialect,
     optional_params: &[String],
     params: &[AnalyzedParam],
 ) -> String {
-    let cleaned = clean_sql_oneline(sql);
-    rewrite_optional_params(&cleaned, SqlDialect::PostgreSQL, optional_params, params)
+    let cleaned = clean_sql_dialect(sql, dialect);
+    rewrite_optional_params(&cleaned, dialect, optional_params, params)
 }
 
-/// Dialect-aware [`clean_sql_oneline_with_optional`]; see [`clean_sql_dialect`].
+/// PostgreSQL [`clean_sql_with_optional_dialect`]: types the placeholder it
+/// introduces so `IS NULL` does not leave it untyped (#298).
+pub(crate) fn clean_sql_with_optional_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
+    let cleaned = clean_sql_dialect(sql, SqlDialect::PostgreSQL);
+    rewrite_optional_params_pg(&cleaned, optional_params, params)
+}
+
+/// [`clean_sql_with_optional_dialect`] with the lines joined by spaces, for
+/// languages that embed SQL inline.
 pub(crate) fn clean_sql_oneline_with_optional_dialect(
     sql: &str,
     dialect: SqlDialect,
@@ -302,6 +289,69 @@ pub(crate) fn clean_sql_oneline_with_optional_dialect(
 ) -> String {
     let cleaned = clean_sql_oneline_dialect(sql, dialect);
     rewrite_optional_params(&cleaned, dialect, optional_params, params)
+}
+
+/// Backends, and the engines of each, whose generated call binds every declared
+/// parameter once while the SQL writes its placeholder anonymously (`?`, `%s`)
+/// or as `$N` where the engine has no such placeholder (MySQL, MariaDB).
+///
+/// `@optional` writes a parameter's placeholder twice (`$1 IS NULL OR col =
+/// $1`), so on these backends the generated call would pass too few values. An
+/// empty engine list means every engine the backend supports. A JavaScript
+/// variant is listed under its TypeScript name.
+const SINGLE_BIND_BACKENDS: [(&str, &[&str]); 16] = [
+    ("python-aiomysql", &[]),
+    ("python-aiosqlite", &[]),
+    ("python-duckdb", &[]),
+    ("python-pyodbc", &[]),
+    ("python-snowflake", &[]),
+    ("typescript-snowflake", &[]),
+    ("go-gosnowflake", &[]),
+    ("csharp-snowflake", &[]),
+    ("typescript-mysql2", &[]),
+    ("ruby-mysql2", &[]),
+    ("ruby-trilogy", &[]),
+    ("elixir-myxql", &[]),
+    ("rust-sqlx", &["mysql", "mariadb"]),
+    ("go-database-sql", &["mysql", "mariadb"]),
+    ("java-r2dbc", &["mysql", "mariadb", "sqlite"]),
+    ("kotlin-r2dbc", &["mysql", "mariadb", "sqlite"]),
+];
+
+/// Whether `backend_name` is the backend listed as `listed`, which names a
+/// JavaScript variant by its TypeScript name.
+fn is_listed_backend(backend_name: &str, listed: &str) -> bool {
+    backend_name == listed
+        || backend_name
+            .strip_prefix("javascript-")
+            .is_some_and(|rest| listed.strip_prefix("typescript-") == Some(rest))
+}
+
+/// Reject a query with `@optional` parameters on a backend that binds each
+/// declared parameter once; see [`SINGLE_BIND_BACKENDS`].
+pub(crate) fn reject_unbindable_optional(
+    analyzed: &AnalyzedQuery,
+    backend: &dyn CodegenBackend,
+) -> Result<(), ScytheError> {
+    if analyzed.optional_params.is_empty() {
+        return Ok(());
+    }
+    let name = backend.name();
+    let engine = backend.manifest().backend.engine.as_str();
+    let binds_once = SINGLE_BIND_BACKENDS
+        .iter()
+        .any(|(listed, engines)| is_listed_backend(name, listed) && (engines.is_empty() || engines.contains(&engine)));
+    if !binds_once {
+        return Ok(());
+    }
+    Err(ScytheError::invalid_annotation(format!(
+        "@optional is not supported by backend '{name}' on engine '{engine}': it binds each parameter once, but the \
+         rewrite writes the parameter's placeholder twice (`$1 IS NULL OR col = $1`), so the generated call would \
+         pass too few values. Use a backend that binds a repeated placeholder: java-jdbc, kotlin-jdbc, \
+         kotlin-exposed and php-amphp bind every occurrence, and the backends for engines with numbered or named \
+         placeholders (for example typescript-pg, go-pgx, rust-sqlx on PostgreSQL, csharp-sqlclient) bind it once"
+    ))
+    .in_query(&analyzed.name))
 }
 
 /// Rewrite SQL placeholders (`$N` or `?`) to a target format.
@@ -1015,17 +1065,35 @@ mod tests {
         let sql = "-- @optional status\nSELECT * FROM users WHERE status = $1;";
         let params = vec![param("status", 1)];
         let optional = ["status".to_string()];
-        assert_eq!(
-            clean_sql_with_optional(sql, &optional, &params),
-            "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)"
-        );
-        assert_eq!(
-            clean_sql_oneline_with_optional_dialect(sql, SqlDialect::MySQL, &optional, &params),
-            "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)"
-        );
+        for dialect in [SqlDialect::PostgreSQL, SqlDialect::MySQL, SqlDialect::MsSql] {
+            assert_eq!(
+                clean_sql_with_optional_dialect(sql, dialect, &optional, &params),
+                "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)",
+                "{dialect:?}"
+            );
+            assert_eq!(
+                clean_sql_oneline_with_optional_dialect(sql, dialect, &optional, &params),
+                "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)",
+                "{dialect:?}"
+            );
+        }
         assert_eq!(
             clean_sql_with_optional_pg(sql, &optional, &params),
             "SELECT * FROM users WHERE ($1::text IS NULL OR status = $1)"
+        );
+    }
+
+    /// The cleaning and the rewrite read the same dialect: a MySQL `#` comment is
+    /// stripped and never rewritten, a backtick identifier holding `--` survives
+    /// and is wrapped whole.
+    #[test]
+    fn test_clean_sql_with_optional_dialect_reads_mysql_comments_and_identifiers() {
+        let params = vec![param("status", 1)];
+        let optional = ["status".to_string()];
+        let sql = "SELECT `a -- b` FROM users WHERE `status` = $1 # AND status = $1\n";
+        assert_eq!(
+            clean_sql_with_optional_dialect(sql, SqlDialect::MySQL, &optional, &params),
+            "SELECT `a -- b` FROM users WHERE ($1 IS NULL OR `status` = $1)"
         );
     }
 

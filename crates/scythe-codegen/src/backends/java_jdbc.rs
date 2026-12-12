@@ -15,7 +15,20 @@ use scythe_core::parser::QueryCommand;
 
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
-use crate::backends::jvm_common;
+use crate::backends::jvm_common::{self, box_primitive, is_java_primitive, java_array_element_type};
+
+/// The Java collection type array parameters are declared with.
+const PARAM_LIST_TYPE: &str = "List";
+
+/// Resolve the display type for a Java param, boxing primitives when nullable.
+fn java_param_type(param: &ResolvedParam, manifest: &BackendManifest) -> String {
+    jvm_common::java_param_type(param, manifest, PARAM_LIST_TYPE)
+}
+
+/// Format a Java parameter with nullability annotation.
+fn java_annotated_param(param: &ResolvedParam, manifest: &BackendManifest) -> String {
+    jvm_common::java_annotated_param(param, manifest, PARAM_LIST_TYPE)
+}
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/java-jdbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/java-jdbc.mysql.toml");
@@ -56,21 +69,6 @@ impl JavaJdbcBackend {
             manifest,
             engine: engine.to_string(),
         })
-    }
-}
-
-/// Convert a Java primitive type to its boxed equivalent for nullable usage.
-fn box_primitive(java_type: &str) -> &str {
-    match java_type {
-        "boolean" => "Boolean",
-        "byte" => "Byte",
-        "short" => "Short",
-        "int" => "Integer",
-        "long" => "Long",
-        "float" => "Float",
-        "double" => "Double",
-        "char" => "Character",
-        _ => java_type,
     }
 }
 
@@ -209,25 +207,6 @@ fn ps_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiver
         let setter = ps_setter(&param.lang_type);
         format!("ps.{}({}, {});", setter, index + 1, receiver)
     }
-}
-
-/// The boxed Java element type for an array column's `List<{T}>`, derived
-/// from the element's own neutral type through the manifest's ordinary
-/// scalar/enum/composite resolution.
-///
-/// Deliberately not `col.lang_type`/`col.full_type`: those come from the
-/// manifest's `array` container pattern substituting `{T}` with whatever
-/// `[types.scalars]` spells the element as, which for Java is deliberately
-/// unboxed (`int32` -> `int`) because that is the right spelling for a plain
-/// field. `List<int>` is not legal Java, so the element is re-resolved here
-/// and boxed exactly like a nullable primitive *field* already is.
-/// A NULL-accepting element (`nullable<int32>`) is unwrapped first: the manifest spells it
-/// `@Nullable int`, which is neither boxed nor legal as a cast target.
-fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
-    let element = scythe_core::analyzer::strip_nullable(element_neutral).unwrap_or(element_neutral);
-    resolve_type(element, manifest, false)
-        .map(|t| box_primitive(&t).to_string())
-        .unwrap_or_else(|_| "Object".to_string())
 }
 
 /// Build the `List<T>` expression that turns a `java.sql.Array` (already
@@ -434,48 +413,6 @@ fn java_field_type(col: &ResolvedColumn, manifest: &BackendManifest) -> String {
         box_primitive(&col.lang_type).to_string()
     } else {
         col.full_type.clone()
-    }
-}
-
-/// The Java type an array parameter is declared as: `List<T>` with `T` boxed,
-/// since a generic argument cannot be a primitive. A boxed element already
-/// accepts NULL, so `array<nullable<T>>` needs no annotation; the generated
-/// `javax.annotation.Nullable` has no `TYPE_USE` target and cannot mark a type
-/// argument. Not `param.full_type`, which keeps the manifest's unboxed scalar
-/// spelling (`List<int>`).
-fn java_array_param_type(element_neutral: &str, manifest: &BackendManifest) -> String {
-    format!("List<{}>", java_array_element_type(element_neutral, manifest))
-}
-
-/// Resolve the display type for a Java param, boxing primitives when nullable.
-fn java_param_type(param: &ResolvedParam, manifest: &BackendManifest) -> String {
-    if let Some(element) = jvm_common::array_element_neutral_type(&param.neutral_type) {
-        return java_array_param_type(element, manifest);
-    }
-    if param.nullable {
-        box_primitive(&param.lang_type).to_string()
-    } else {
-        param.full_type.clone()
-    }
-}
-
-/// Check whether a Java type is a primitive (not a reference type).
-fn is_java_primitive(java_type: &str) -> bool {
-    matches!(
-        java_type,
-        "boolean" | "byte" | "short" | "int" | "long" | "float" | "double" | "char"
-    )
-}
-
-/// Format a Java parameter with nullability annotation.
-fn java_annotated_param(param: &ResolvedParam, manifest: &BackendManifest) -> String {
-    let param_type = java_param_type(param, manifest);
-    if param.nullable {
-        format!("@Nullable {} {}", param_type, param.field_name)
-    } else if !is_java_primitive(&param.lang_type) {
-        format!("@Nonnull {} {}", param_type, param.field_name)
-    } else {
-        format!("{} {}", param_type, param.field_name)
     }
 }
 

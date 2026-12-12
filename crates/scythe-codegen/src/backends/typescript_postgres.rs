@@ -445,7 +445,12 @@ impl CodegenBackend for TypescriptPostgresBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         // Escape the user's SQL before postgres.js's own `${}` interpolations
         // are inserted below — otherwise a literal `${` in the user's SQL
         // becomes a live binding, and escaping afterwards would also mangle
@@ -748,7 +753,12 @@ impl CodegenBackend for TypescriptPostgresBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql_clean = escape_ts_template_literal(&sql_clean);
         let param_map: std::collections::HashMap<u32, &ResolvedParam> = analyzed
             .params
@@ -996,7 +1006,12 @@ impl TypescriptPostgresBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql_clean = escape_ts_template_literal(&sql_clean);
         let param_map: std::collections::HashMap<u32, &ResolvedParam> = analyzed
             .params
@@ -1227,7 +1242,12 @@ impl TypescriptPostgresBackend {
         const SQL_TYPE: &str = "import(\"postgres\").Sql";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql_clean = escape_ts_template_literal(&sql_clean);
         let param_map: std::collections::HashMap<u32, &ResolvedParam> = analyzed
             .params

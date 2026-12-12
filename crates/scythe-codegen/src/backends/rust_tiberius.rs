@@ -225,7 +225,12 @@ impl CodegenBackend for RustTiberiusBackend {
         }
 
         let sql = crate::sql_literal::rust_raw_string_literal(&super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             |n| format!("@p{n}"),
         ));
 
@@ -486,7 +491,12 @@ impl CodegenBackend for RustTiberiusBackend {
         }
 
         let sql = crate::sql_literal::rust_raw_string_literal(&super::rewrite_pg_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             |n| format!("@p{n}"),
         ));
 
