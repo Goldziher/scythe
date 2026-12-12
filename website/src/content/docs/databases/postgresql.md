@@ -141,8 +141,10 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   through the catalog's `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to `public`,
   then to the matching schema whose name sorts first. A `public.`-qualified name (or one qualified with the
   first schema of the `search_path`) also matches a relation created without a schema; any other qualifier
-  does not. Renaming a relation onto a name that already exists is an error. A `SET search_path` statement
-  in a schema file is not applied.
+  does not. Renaming a relation onto a name that already exists in its schema is an error, and the new name
+  of a `RENAME TO` is one identifier, so `RENAME TO "a.b"` keeps the dot. Other dialects match names as
+  written: `DROP TABLE users` does not remove `app.users`. A `SET search_path` statement in a schema file is
+  not applied.
 - A single-file migration with both directions contributes only its "up" part: everything from a dbmate
   `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored (a line of that form
   inside a block comment or string does not count), so the `DROP`
@@ -161,8 +163,9 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
 alias in `SET`, `WHERE`, `ON CONFLICT ... DO UPDATE` and `RETURNING`, as do the relations of an
 `UPDATE ... FROM` or `DELETE ... USING` clause. A column of an outer-joined source stays nullable in
 `RETURNING p.*`, and a bare relation name in a `SET` value (`SET payload = s FROM users s`) is that
-relation's whole-row value, as is `excluded` in `ON CONFLICT ... DO UPDATE SET`. A relation with an alias
-is named by the alias only (`UPDATE users u SET bio = users` is an unknown column).
+relation's whole-row value, as is `excluded` in `ON CONFLICT ... DO UPDATE SET`. A name that is also a
+column is that column first, so it can be ambiguous, and other dialects have no whole-row value. A relation
+with an alias is named by the alias only (`UPDATE users u SET bio = users` is an unknown column).
 
 ## Placeholder syntax
 

@@ -11,6 +11,12 @@ use crate::backend_trait::{CodegenBackend, GroupedQueryFn, RbsGenerationContext,
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/ruby-tiny-tds.toml");
 
+/// `sql` with each placeholder (`$N` or `?`) named `@pN` for TinyTDS. Bracketed
+/// identifiers (`[a?b]`) are SQL Server syntax, so they are left alone.
+fn named_placeholder_sql(sql: &str) -> String {
+    super::rewrite_placeholders_indexed(sql, scythe_core::SqlDialect::MsSql, |n| format!("@p{n}")).0
+}
+
 /// Check if a neutral type should not be escaped (numeric or boolean types).
 /// Neutral types are core type identifiers like "int32", "bool", "decimal".
 fn is_numeric_or_bool_type(neutral_type: &str) -> bool {
@@ -154,9 +160,8 @@ impl CodegenBackend for RubyTinyTdsBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::rewrite_pg_placeholders(
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&named_placeholder_sql(
             &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
-            |n| format!("@p{n}"),
         ));
         let mut out = String::new();
 
@@ -326,9 +331,8 @@ impl CodegenBackend for RubyTinyTdsBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::rewrite_pg_placeholders(
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&named_placeholder_sql(
             &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
-            |n| format!("@p{n}"),
         ));
 
         let param_list = params
@@ -535,6 +539,36 @@ mod tests {
             query_fn.contains("GetUsersWithOrdersRow.new(**e)"),
             "must fold into parent; got:\n{query_fn}"
         );
+    }
+
+    #[test]
+    fn should_name_placeholders_without_touching_bracketed_identifiers() {
+        let cases = [
+            (
+                "SELECT o.[a?b] AS value FROM orders o",
+                "SELECT o.[a?b] AS value FROM orders o",
+            ),
+            (
+                "SELECT [a?b] FROM t WHERE x = $2 AND y = $1",
+                "SELECT [a?b] FROM t WHERE x = @p2 AND y = @p1",
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(named_placeholder_sql(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_grouped_ruby_tiny_tds_query_fn_keeps_bracketed_identifiers() {
+        let backend = RubyTinyTdsBackend::new("mssql").unwrap();
+        let mut query = make_grouped_query();
+        query.sql = "SELECT u.id, u.name, u.email, o.id AS order_id, o.[a?b] AS value, o.created_at AS order_date\nFROM users u\nJOIN orders o ON o.user_id = u.id".to_string();
+        query.params = Vec::new();
+        let result = crate::generate_with_backend(&query, &backend).unwrap();
+
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(query_fn.contains("o.[a?b] AS value"), "got:\n{query_fn}");
+        assert!(!query_fn.contains("@p"), "got:\n{query_fn}");
     }
 
     #[test]

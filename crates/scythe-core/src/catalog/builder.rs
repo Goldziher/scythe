@@ -623,7 +623,7 @@ fn duplicate_error(object_kind: &str, key: &str) -> ScytheError {
 mod tests {
     use crate::catalog::{
         Catalog, CatalogBuilder, CatalogObjectName, ColumnDefinition, CompositeDefinition, CompositeFieldDefinition,
-        DomainDefinition, EnumDefinition, RelationDefinition, RelationKind,
+        DomainDefinition, EnumDefinition, GeneratedColumnKind, RelationDefinition, RelationKind,
     };
     use crate::dialect::SqlDialect;
 
@@ -916,5 +916,29 @@ mod tests {
             .expect_err("blank search path schema must fail");
 
         assert!(error.to_string().contains("search path schema must not be empty"));
+    }
+
+    #[test]
+    fn should_read_generated_kind_from_the_relation_the_name_resolves_to() {
+        let catalog = CatalogBuilder::new(SqlDialect::PostgreSQL)
+            .relation(RelationDefinition::table(
+                CatalogObjectName::qualified("public", "t"),
+                vec![ColumnDefinition::new("id", "INTEGER", false)],
+            ))
+            .relation(RelationDefinition::table(
+                CatalogObjectName::qualified("archive", "t"),
+                vec![ColumnDefinition::new("id", "INTEGER", false).generated(GeneratedColumnKind::Stored)],
+            ))
+            .build()
+            .expect("valid inspected catalog");
+
+        let cases = [
+            ("t", None),
+            ("public.t", None),
+            ("archive.t", Some(GeneratedColumnKind::Stored)),
+        ];
+        for (relation, expected) in cases {
+            assert_eq!(catalog.column_generated_kind(relation, "id"), expected, "{relation}");
+        }
     }
 }

@@ -1,13 +1,44 @@
 use sqlparser::ast::{self, Expr, SelectItem, SetExpr, Statement};
 
 use crate::dialect::SqlDialect;
-use crate::errors::ScytheError;
+use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::*;
 use super::types::*;
 
 /// The pseudo-relation holding the row proposed for insertion in `ON CONFLICT DO UPDATE`.
 const EXCLUDED_ALIAS: &str = "excluded";
+
+/// The `ON` condition of a join, if it has one.
+fn join_on_condition(operator: &ast::JoinOperator) -> Option<&Expr> {
+    use ast::JoinOperator::{
+        Anti, AsOf, CrossJoin, FullOuter, Inner, Join, Left, LeftAnti, LeftOuter, LeftSemi, Right, RightAnti,
+        RightOuter, RightSemi, Semi, StraightJoin,
+    };
+    let (Join(constraint)
+    | Inner(constraint)
+    | Left(constraint)
+    | LeftOuter(constraint)
+    | Right(constraint)
+    | RightOuter(constraint)
+    | FullOuter(constraint)
+    | CrossJoin(constraint)
+    | Semi(constraint)
+    | LeftSemi(constraint)
+    | RightSemi(constraint)
+    | Anti(constraint)
+    | LeftAnti(constraint)
+    | RightAnti(constraint)
+    | StraightJoin(constraint)
+    | AsOf { constraint, .. }) = operator
+    else {
+        return None;
+    };
+    match constraint {
+        ast::JoinConstraint::On(condition) => Some(condition),
+        _ => None,
+    }
+}
 
 /// Whether `expr` is a bare identifier naming a relation in `scope` — the
 /// whole-row reference PostgreSQL allows as a value (`SET payload = s FROM users s`).
@@ -618,9 +649,17 @@ impl<'a> Analyzer<'a> {
             scope.sources.extend(from_scope.sources);
         }
 
+        // Placeholders bind in source order: the target's joins, then SET, then WHERE.
+        for condition in table
+            .joins
+            .iter()
+            .filter_map(|join| join_on_condition(&join.join_operator))
+        {
+            self.collect_params_from_where(condition, &scope);
+        }
         for assign in assignments {
-            let col_name = assignment_target_name(&assign.target);
-            if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
+            let (target_table, col_name) = assigned_column(&assign.target, &scope, &table_name);
+            if let Some(col_type) = self.get_column_type(target_table, &col_name) {
                 self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
             }
         }
@@ -642,8 +681,9 @@ impl<'a> Analyzer<'a> {
     /// Reject an assignment whose value is a column reference that does not
     /// resolve (`SET name = u.nope`). Only plain column references are
     /// checked; `excluded.<column>` of an `ON CONFLICT` resolves in `excluded`,
-    /// and a bare relation name (`SET payload = s FROM users s`, or on
-    /// PostgreSQL `excluded` itself) is that relation's whole-row value.
+    /// and on PostgreSQL a bare name that is no column but names a relation
+    /// (`SET payload = s FROM users s`, or `excluded` itself) is that
+    /// relation's whole-row value.
     fn reject_unknown_assignment_columns(
         &mut self,
         assignments: &[ast::Assignment],
@@ -673,11 +713,16 @@ impl<'a> Analyzer<'a> {
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => scope,
                 _ => continue,
             };
-            if names_whole_row_source(&assign.value, value_scope) {
-                continue;
-            }
             let value_type = self.infer_expr_type(&assign.value, value_scope);
-            if let Some(error) = column_resolution_error(&value_type.neutral_type) {
+            let Some(error) = column_resolution_error(&value_type.neutral_type) else {
+                continue;
+            };
+            // A column wins over a relation name, so the whole-row reading
+            // applies only to a name that is no column at all.
+            let whole_row = error.code == ErrorCode::UnknownColumn
+                && self.catalog.dialect() == SqlDialect::PostgreSQL
+                && names_whole_row_source(&assign.value, value_scope);
+            if !whole_row {
                 return Err(error);
             }
         }
@@ -779,6 +824,31 @@ impl<'a> Analyzer<'a> {
 
         Ok(columns)
     }
+}
+
+/// The table and column an `UPDATE ... SET` assignment writes. A qualified
+/// target (`SET p.title = ...`, as MySQL's multi-table `UPDATE` allows) names
+/// the source with that alias or table name; an unqualified one, or a
+/// qualifier that names no source, writes `target_table`.
+fn assigned_column<'a>(target: &ast::AssignmentTarget, scope: &'a Scope, target_table: &'a str) -> (&'a str, String) {
+    let ast::AssignmentTarget::ColumnName(name) = target else {
+        return (target_table, assignment_target_name(target));
+    };
+    let parts: Vec<String> = name
+        .0
+        .iter()
+        .filter_map(|part| part.as_ident())
+        .map(|ident| ident.value.to_lowercase())
+        .collect();
+    let [.., qualifier, column] = parts.as_slice() else {
+        return (target_table, assignment_target_name(target));
+    };
+    let table = scope
+        .sources
+        .iter()
+        .find(|source| &source.alias == qualifier || &source.table_name == qualifier)
+        .map_or(target_table, |source| source.table_name.as_str());
+    (table, column.clone())
 }
 
 #[cfg(test)]

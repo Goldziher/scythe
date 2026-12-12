@@ -163,8 +163,10 @@ pub(crate) fn code_tokens(sql: &str, options: LexOptions) -> Vec<Token> {
 /// Byte length of the opening `$tag$` (or `$$`) delimiter at the start of
 /// `value`, or `None` when `value` does not start with one.
 ///
-/// A tag is empty or an identifier that does not start with a digit, so a
-/// positional placeholder (`$1`, `$1$2`) is never a delimiter.
+/// A tag is empty or follows PostgreSQL's identifier rules without `$`: letters
+/// (including non-ASCII ones), digits after the first character, and
+/// underscores. A tag never starts with a digit, so a positional placeholder
+/// (`$1`, `$1$2`) is never a delimiter.
 fn dollar_quote_delimiter(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
     if bytes.first() != Some(&b'$') {
@@ -172,7 +174,8 @@ fn dollar_quote_delimiter(value: &str) -> Option<usize> {
     }
     let closing = value[1..].find('$')? + 1;
     let tag = &bytes[1..closing];
-    let valid = tag.iter().all(|byte| is_identifier_byte(*byte)) && !tag.first().is_some_and(u8::is_ascii_digit);
+    let valid = tag.iter().all(|byte| is_identifier_byte(*byte) || !byte.is_ascii())
+        && !tag.first().is_some_and(u8::is_ascii_digit);
     valid.then_some(closing + 1)
 }
 
@@ -385,6 +388,10 @@ mod tests {
             ("$a1$ x", Some(4)),
             ("$$ x", Some(2)),
             ("$_$ x", Some(3)),
+            ("$\u{e9}$ x", Some(4)),
+            ("$a\u{e9}1$ x", Some(6)),
+            ("$1\u{e9}$ x", None),
+            ("$\u{e9}a$b$ x", Some(5)),
         ];
         for (value, expected) in cases {
             assert_eq!(dollar_quote_delimiter(value), expected, "{value}");
@@ -405,6 +412,16 @@ mod tests {
         for (sql, first_masked) in cases {
             assert_eq!(visible(sql), format!("a {}", masked(sql.len() - first_masked)), "{sql}");
         }
+    }
+
+    #[test]
+    fn should_mask_a_dollar_quote_with_a_non_ascii_tag() {
+        let sql = "a $\u{e9}$\n-- migrate:down\n$\u{e9}$ b";
+        let mask = sql_outside_mask(sql, LexOptions::POSTGRESQL);
+        let body_start = sql.find("$\u{e9}$").unwrap();
+        assert!(mask[..body_start].iter().all(|outside| *outside));
+        assert!(mask[body_start..sql.len() - 2].iter().all(|outside| !*outside));
+        assert!(mask[sql.len() - 2..].iter().all(|outside| *outside));
     }
 
     #[test]

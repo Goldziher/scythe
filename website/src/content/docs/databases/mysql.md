@@ -44,6 +44,9 @@ column reference that does not resolve is an `UNKNOWN_COLUMN` error:
 UPDATE users u JOIN posts p ON u.id = p.user_id SET u.name = p.title WHERE p.id = ?;
 ```
 
+Placeholders in the join conditions are parameters too. Bare `?` placeholders bind in source order: the join
+conditions, then `SET`, then `WHERE`.
+
 ## AUTO_INCREMENT handling
 
 ```sql

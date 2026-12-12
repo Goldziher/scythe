@@ -270,10 +270,6 @@ pub(crate) fn object_name_to_raw_name(name: &ObjectName) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn bare_name(key: &str) -> &str {
-    key.rsplit_once('.').map_or(key, |(_, name)| name)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::catalog::Catalog;
@@ -464,12 +460,5 @@ mod tests {
         use sqlparser::ast::Ident;
         assert_eq!(ident_to_lower(&Ident::new("FooBar")), "foobar");
         assert_eq!(ident_to_lower(&Ident::with_quote('"', "FooBar")), "FooBar");
-    }
-
-    #[test]
-    fn test_bare_name() {
-        use super::bare_name;
-        assert_eq!(bare_name("public.users"), "users");
-        assert_eq!(bare_name("users"), "users");
     }
 }

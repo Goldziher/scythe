@@ -1149,6 +1149,89 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         assert!(error.message.contains("nope"), "{error}");
     }
 
+    /// Bare `?` placeholders bind in source order: the target's join
+    /// conditions, then `SET`, then `WHERE`.
+    #[test]
+    fn test_mysql_update_target_join_conditions_bind_params_in_source_order() {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &[
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);",
+            ],
+            &SqlDialect::MySQL,
+        )
+        .unwrap();
+        let cases = [
+            (
+                "UPDATE users u JOIN posts p ON u.id = p.user_id AND p.id = ? SET u.name = ? WHERE u.id = ?;",
+                vec![(1, "id_1", "int32"), (2, "name", "string"), (3, "id_2", "int32")],
+            ),
+            (
+                "UPDATE users u INNER JOIN posts p ON p.id = ? SET u.name = p.title WHERE u.id = ?;",
+                vec![(1, "id_1", "int32"), (2, "id_2", "int32")],
+            ),
+            (
+                "UPDATE users u JOIN posts p ON p.user_id = u.id SET p.title = ? WHERE u.id = ?;",
+                vec![(1, "title", "string"), (2, "id", "int32")],
+            ),
+            (
+                "UPDATE users u JOIN posts p ON u.id = p.user_id SET u.name = ? WHERE p.id = ?;",
+                vec![(1, "name", "string"), (2, "id", "int32")],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let query = crate::parser::parse_query_with_dialect(
+                &format!("-- @name Q\n-- @returns :exec\n{sql}"),
+                &SqlDialect::MySQL,
+            )
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let params: Vec<(i64, &str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.position, p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected, "{sql}");
+        }
+    }
+
+    /// A bare name that is a column of some source is that column, so a
+    /// relation alias of the same name never hides an ambiguity.
+    #[test]
+    fn test_update_whole_row_reference_does_not_hide_an_ambiguous_column() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\nUPDATE users u SET bio = id FROM posts id WHERE id.user_id = u.id;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::AmbiguousColumn);
+    }
+
+    /// A whole-row reference is PostgreSQL syntax: in SQLite and MySQL a bare
+    /// relation name in a `SET` value is an unknown column.
+    #[test]
+    fn test_whole_row_reference_in_update_set_is_postgresql_only() {
+        for dialect in [SqlDialect::SQLite, SqlDialect::MySQL] {
+            let catalog = Catalog::from_ddl_with_dialect(&["CREATE TABLE docs (v INTEGER);"], &dialect).unwrap();
+            let query = crate::parser::parse_query_with_dialect(
+                "-- @name Q\n-- @returns :exec\nUPDATE docs SET v = docs;",
+                &dialect,
+            )
+            .unwrap();
+            let error = analyze(&catalog, &query).unwrap_err();
+            assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn, "{dialect:?}");
+            assert!(error.message.contains("docs"), "{dialect:?}: {error}");
+
+            let query = crate::parser::parse_query_with_dialect(
+                "-- @name Q\n-- @returns :exec\nUPDATE docs SET v = v;",
+                &dialect,
+            )
+            .unwrap();
+            analyze(&catalog, &query).unwrap_or_else(|e| panic!("{dialect:?}: {e}"));
+        }
+    }
+
     /// `RETURNING <alias>.*` over a `LEFT JOIN`ed `FROM` source is nullable
     /// even when the column is `NOT NULL` in the table.
     #[test]

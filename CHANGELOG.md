@@ -22,15 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CASCADE` removes only the named objects: views over a dropped table stay in the catalog.
   `DROP TYPE` removes one type across enums, composites and domains, and `DROP FUNCTION name(types)`
   finds the overload with that signature in any schema. `SELECT ... INTO` (including over a set
-  operation) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is
+  operation, parenthesised or not) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is
   applied, a renamed table keeps its schema, and `CREATE VIEW IF NOT EXISTS` leaves an existing relation
   unchanged.
 - Qualified references through the alias of an `UPDATE`, `DELETE` or `INSERT ... AS` target
   (`UPDATE users u ... WHERE u.email = $1`, `INSERT INTO users AS u ... ON CONFLICT ... DO UPDATE SET
   name = u.name`), including `RETURNING`, the `FROM` / `USING` relations and the relations joined to an
   `UPDATE` target (MySQL's `UPDATE users u JOIN posts p ...`), resolve (issue #309). `RETURNING c.*` over an
-  outer-joined source stays nullable, and a whole-row reference (`SET payload = s FROM users s`) is accepted.
-- `pg_dump --schema-only` output parses as a schema: `ALTER SEQUENCE` statements are accepted (PostgreSQL),
+  outer-joined source stays nullable, and on PostgreSQL a whole-row reference (`SET payload = s FROM users s`)
+  is accepted unless the name is also a column. Bare `?` placeholders in the join conditions of a MySQL
+  `UPDATE` target bind before `SET` and `WHERE`, and a qualified `SET` target (`SET p.title = ?`) takes its
+  placeholder's type from the relation it names.
+- `pg_dump --schema-only` output parses as a schema: `ALTER SEQUENCE` statements are accepted (PostgreSQL;
+  comments between the two words are fine, as they are before the identity options),
   the `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` form marks the column `NOT NULL` with a default,
   inline identity columns are `NOT NULL`, `ALTER COLUMN ... DROP IDENTITY` is accepted (with `IF EXISTS`
   it keeps the ordinary default of a non-identity column), and `;` inside a `$_$` dollar-quoted body no
@@ -38,14 +42,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (issue #355).
 - Schema files that hold both directions of a migration contribute only the "up" part: everything after a
   dbmate `-- migrate:down` or goose `-- +goose Down` line is ignored (a line of that form inside a block
-  comment or string is not a directive), so the `DROP` statements of a down section no longer empty the
-  catalog.
+  comment, string or dollar-quoted body, whose tag may hold non-ASCII letters, is not a directive, and psql
+  client lines such as `\! echo don't` never hide one), so the `DROP` statements of a down section no longer
+  empty the catalog.
 - `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve an unqualified name through the catalog's
   `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to `public` and then to the
   schema that sorts first. On PostgreSQL, a name qualified with the first schema of the `search_path`
   (`public` when none is set) also matches a relation created without a schema; other dialects match names
-  as written. Renaming a relation onto another existing relation, in either spelling, is an error, while
-  renaming one to its own name in another case (`RENAME TO "Users"`) only updates its spelling. A
+  as written, so `DROP TABLE users` no longer removes `app.users` there. Renaming a relation onto another
+  existing relation of its schema, in either spelling, is an error (a table of another schema with that
+  name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
+  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name. A
   `SET search_path` statement in a schema file is not applied.
 - `CREATE TABLE ... AS` on PostgreSQL and SQLite registers nullable columns, as `SELECT ... INTO` does,
   instead of keeping the source's `NOT NULL` (issue #367). MySQL keeps `NOT NULL`.
