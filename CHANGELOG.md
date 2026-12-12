@@ -123,7 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Snowflake `'...'`), `#` comments (MySQL), `//` comments (Snowflake), backtick
   identifiers (MySQL, SQLite), `[...]` identifiers (SQL Server, SQLite) and
   `$$ ... $$` bodies (PostgreSQL, Snowflake) no longer split or hide a statement.
-  In MySQL `--` opens a comment only before whitespace, so `1--1` is an expression.
+  In MySQL `--` opens a comment only before whitespace (any Unicode whitespace), so `1--1` is an
+  expression and a `--` at the end of the input is code.
 - `FOR NO KEY UPDATE` and `FOR KEY SHARE` inside a string, quoted identifier,
   comment or dollar-quoted body are no longer mistaken for row-locking clauses,
   and a column such as `x_for` no longer matches the `FOR` keyword.

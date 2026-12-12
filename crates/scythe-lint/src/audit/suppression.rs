@@ -16,15 +16,17 @@
 //! # Attachment rules
 //!
 //! An annotation attaches only to the statement that starts at the first code
-//! byte of the first content line following it. Lines holding only whitespace
-//! and comments (`--` lines, and `/* ... */` blocks of one or several lines)
-//! are skipped, whereas a blank line between the annotation and the statement
-//! discards the pending annotation entirely (it does not "reach through" the
-//! blank line). So does a first content line that does not begin a statement:
-//! one that continues an earlier statement, or that opens with the tail of one
-//! before a second statement on the same line (an annotation inside a
-//! multi-line statement suppresses nothing). Multiple consecutive annotation
-//! lines stack their ID sets onto the statement that follows them.
+//! byte of the next code line, the first line after it that holds code. Lines
+//! holding only whitespace and comments (`--` lines, and `/* ... */` blocks of
+//! one or several lines) are skipped, whereas a blank line between the
+//! annotation and the statement discards the pending annotation entirely (it
+//! does not "reach through" the blank line). So does a code line that does not
+//! begin a statement: one that continues an earlier statement, or that opens
+//! with the tail of one before a second statement on the same line (an
+//! annotation inside a multi-line statement suppresses nothing). Multiple
+//! consecutive annotation lines stack their ID sets onto the statement that
+//! follows them. Whitespace is `char::is_whitespace`, and a byte order mark at
+//! the start of the input counts as whitespace.
 //!
 //! # Keying: statement index, not source line
 //!
@@ -45,11 +47,11 @@
 //!   and numbers annotations by those statements. The caller's enumeration and
 //!   the set therefore agree by construction, whatever the dialect's quoting,
 //!   empty statements (`;;`) or statements the parser skipped. An annotation
-//!   attaches to the statement that starts on the first content line after
-//!   it, and one inside a
-//!   string, quoted identifier or dollar-quoted body is not an annotation.
-//! - [`SuppressionSet::parse`] is for text that holds a single statement (one
-//!   query block of `scythe lint`): it counts the `;` on each line.
+//!   inside a string, quoted identifier, block comment or dollar-quoted body
+//!   is not an annotation.
+//! - [`SuppressionSet::parse_with_dialect`] is for text that holds a single
+//!   statement (one query block of `scythe lint`): it counts the `;` on each
+//!   code line, and reads comments and strings by the dialect's lexical rules.
 
 use ahash::{AHashMap, AHashSet};
 use scythe_core::{SqlDialect, code_byte_mask};
@@ -65,19 +67,22 @@ pub struct SuppressionSet {
 }
 
 impl SuppressionSet {
-    /// Parse a complete SQL string and build the suppression set from every
-    /// `-- scythe-audit: ignore[…]` annotation found in it. Statements are
-    /// numbered by counting the `;` on each content line textually, so it is
-    /// meant for the single-statement blocks of `scythe lint`; comment-only
-    /// lines are told apart from content under PostgreSQL's lexical rules. Use
+    /// Parse a complete SQL string in `dialect` and build the suppression set
+    /// from every `-- scythe-audit: ignore[…]` annotation found in it.
+    /// Statements are numbered by counting the `;` on each code line
+    /// textually, so it is meant for the single-statement blocks of
+    /// `scythe lint`; `dialect` decides which `--` lines are comments rather
+    /// than the inside of a string, quoted identifier, block comment or
+    /// dollar-quoted body. Use
     /// [`from_statement_starts`](Self::from_statement_starts) when the
     /// statements of the text are known.
-    pub fn parse(sql: &str) -> Self {
+    pub fn parse_with_dialect(sql: &str, dialect: &SqlDialect) -> Self {
+        let code = code_byte_mask(sql, dialect);
         let mut stmt_index = 0usize;
         Self::scan(
             sql,
-            &code_byte_mask(sql, &SqlDialect::PostgreSQL),
-            |_| true,
+            &code,
+            |offset| opens_comment(&code, offset),
             |_, line| {
                 // Advance the statement counter once per `;` crossed on the
                 // line. A statement that shares a line with an earlier,
@@ -129,21 +134,20 @@ impl SuppressionSet {
         for line in sql.split('\n') {
             let this_line_start = line_start;
             line_start += line.len() + 1;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let indent = indent_len(line, this_line_start);
+            if indent == line.len() {
                 pending.clear();
                 continue;
             }
 
-            let indent = line.len() - line.trim_start().len();
             if is_comment(this_line_start + indent)
-                && let Some(ids) = try_parse_annotation(trimmed)
+                && let Some(ids) = try_parse_annotation(line[indent..].trim_end())
             {
                 pending.extend(ids);
                 continue;
             }
 
-            let Some(first_code) = first_code_offset(sql, code, this_line_start, line) else {
+            let Some(first_code) = first_code_offset(code, this_line_start, line) else {
                 continue;
             };
 
@@ -184,11 +188,27 @@ fn opens_comment(code: &[bool], offset: usize) -> bool {
     code.get(offset) == Some(&false) && offset.checked_sub(1).is_none_or(|before| code[before])
 }
 
+/// Whether `ch` at byte `offset` of the input is whitespace: `char::is_whitespace`,
+/// or a byte order mark at the very start of the input.
+fn is_space(ch: char, offset: usize) -> bool {
+    ch.is_whitespace() || (offset == 0 && ch == '\u{feff}')
+}
+
+/// The length in bytes of the whitespace that opens the line at `line_start`
+/// (the whole line when it is blank).
+fn indent_len(line: &str, line_start: usize) -> usize {
+    line.char_indices()
+        .find(|(index, ch)| !is_space(*ch, line_start + index))
+        .map_or(line.len(), |(index, _)| index)
+}
+
 /// The offset of the first byte of the line at `line_start` that is code and not
 /// whitespace, or `None` when the line holds only whitespace and comments.
-fn first_code_offset(sql: &str, code: &[bool], line_start: usize, line: &str) -> Option<usize> {
-    let bytes = sql.as_bytes();
-    (line_start..line_start + line.len()).find(|offset| code[*offset] && !bytes[*offset].is_ascii_whitespace())
+fn first_code_offset(code: &[bool], line_start: usize, line: &str) -> Option<usize> {
+    line.char_indices()
+        .map(|(index, ch)| (line_start + index, ch))
+        .find(|(offset, ch)| code[*offset] && !is_space(*ch, *offset))
+        .map(|(offset, _)| offset)
 }
 
 /// Attempt to parse a trimmed line as a `-- scythe-audit: ignore[ID,...]`
@@ -229,10 +249,14 @@ fn is_valid_rule_id(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn parse(sql: &str) -> SuppressionSet {
+        SuppressionSet::parse_with_dialect(sql, &SqlDialect::PostgreSQL)
+    }
+
     #[test]
     fn single_rule_ignore_suppresses_next_statement() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON users TO bob;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC01", 0));
     }
@@ -240,7 +264,7 @@ mod tests {
     #[test]
     fn multi_rule_ignore_suppresses_both_ids() {
         let sql = "-- scythe-audit: ignore[SC-SEC01,SC-SEC02]\nSELECT 1;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC01", 0));
         assert!(set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC03", 0));
@@ -250,14 +274,14 @@ mod tests {
     fn reason_clause_is_parsed_and_discarded() {
         let sql = r#"-- scythe-audit: ignore[SC-SEC01] reason="vetted"
 SELECT pg_read_file('foo');"#;
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC01", 0));
     }
 
     #[test]
     fn stacked_annotations_union_ids() {
         let sql = "-- scythe-audit: ignore[SC-SEC01]\n-- scythe-audit: ignore[SC-SEC02]\nSELECT 1;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC01", 0));
         assert!(set.is_suppressed("SC-SEC02", 0));
     }
@@ -265,7 +289,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn multi_line_statement_suppressed_at_single_statement_index() {
         let sql = "-- scythe-audit: ignore[SC-SEC08]\nSELECT *\nFROM a, b\nWHERE a.id = b.id;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC08", 0));
         // There is only ever one statement here, so index 1 is meaningless,
         // but it must not spuriously appear suppressed either.
@@ -275,7 +299,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn blank_line_terminates_suppression_scope() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON a TO x;\n\nGRANT ALL ON b TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC02", 1));
     }
@@ -283,7 +307,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn semicolon_terminates_statement() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON a TO x;\nGRANT ALL ON b TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC02", 1));
     }
@@ -294,7 +318,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn two_statements_on_one_line_only_first_is_suppressed() {
         let sql = "-- scythe-audit: ignore[SC-MIG01]\nDROP TABLE a; DROP TABLE b;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(
             set.is_suppressed("SC-MIG01", 0),
             "the first statement on the annotated line must be suppressed"
@@ -314,7 +338,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn blank_line_between_annotation_and_statement_drops_the_suppression() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\n\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(
             !set.is_suppressed("SC-SEC02", 0),
             "a blank line between the annotation and the statement must drop the suppression"
@@ -324,7 +348,7 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn annotation_at_eof_with_no_following_statement_is_harmless() {
         let sql = "SELECT 1;\n-- scythe-audit: ignore[SC-SEC02]";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(!set.is_suppressed("SC-SEC02", 0));
         assert!(!set.is_suppressed("SC-SEC02", 1));
     }
@@ -332,49 +356,49 @@ SELECT pg_read_file('foo');"#;
     #[test]
     fn ordinary_comment_does_not_consume_pending_suppression() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\n-- just a comment\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC02", 0));
     }
 
     #[test]
     fn malformed_annotation_empty_brackets_is_silently_ignored() {
         let sql = "-- scythe-audit: ignore[]\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_empty());
     }
 
     #[test]
     fn malformed_annotation_space_in_id_is_silently_ignored() {
         let sql = "-- scythe-audit: ignore[SC SEC01]\nSELECT 1;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_empty());
     }
 
     #[test]
     fn is_suppressed_returns_false_for_unknown_id() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(!set.is_suppressed("SC-SEC99", 0));
     }
 
     #[test]
     fn is_suppressed_returns_true_for_known_id_on_suppressed_statement() {
         let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_suppressed("SC-SEC02", 0));
     }
 
     #[test]
     fn unsuppressed_statement_returns_false() {
         let sql = "GRANT ALL ON x TO y;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(!set.is_suppressed("SC-SEC02", 0));
     }
 
     #[test]
     fn is_empty_when_no_annotations() {
         let sql = "SELECT 1; SELECT 2;";
-        let set = SuppressionSet::parse(sql);
+        let set = parse(sql);
         assert!(set.is_empty());
     }
 
@@ -522,11 +546,166 @@ SELECT pg_read_file('foo');"#;
             let statements = [GRANT_USERS, GRANT_POSTS];
             let set = set_for(&sql, SqlDialect::PostgreSQL, &statements);
             assert_eq!(suppressed_statements(&set, 3), [0], "{name}");
-            assert!(
-                SuppressionSet::parse(&sql).is_suppressed("SC-SEC02", 0),
-                "{name} (parse)"
-            );
         }
+    }
+
+    #[test]
+    fn a_semicolon_in_a_comment_line_before_the_annotation_does_not_move_it() {
+        let cases = [
+            ("one-line block comment", "/* v1; */"),
+            ("multi-line block comment", "/* v1;\n   v2; */"),
+            ("line comment", "-- v1;"),
+        ];
+        for (name, comment) in cases {
+            let set = parse(&format!("{comment}\n-- scythe-audit: ignore[SC-SEC02]\nSELECT 1"));
+            assert_eq!(suppressed_statements(&set, 3), [0], "{name}");
+        }
+    }
+
+    #[test]
+    fn parse_ignores_an_annotation_inside_a_block_comment_or_dollar_quoted_body() {
+        let cases = [
+            ("block comment", "/*\n-- scythe-audit: ignore[SC-SEC02]\n*/\nSELECT 1;"),
+            (
+                "dollar-quoted body",
+                "SELECT $$\n-- scythe-audit: ignore[SC-SEC02]\n$$ ;",
+            ),
+            ("string", "SELECT 'a\n-- scythe-audit: ignore[SC-SEC02]\nb';"),
+        ];
+        for (name, sql) in cases {
+            assert!(parse(sql).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn parse_with_dialect_reads_comments_by_the_dialect() {
+        let sql = "# legacy; note\n-- scythe-audit: ignore[SC-SEC02]\nSELECT 1";
+        let mysql = SuppressionSet::parse_with_dialect(sql, &SqlDialect::MySQL);
+        assert_eq!(suppressed_statements(&mysql, 2), [0]);
+        // PostgreSQL has no `#` comments: the first line is a statement
+        // holding a `;`, so the annotation lands on the second index.
+        assert_eq!(suppressed_statements(&parse(sql), 2), [1]);
+    }
+
+    /// `(case, sql, dialect, statements, suppressed statement indices)`.
+    type AttachmentCase<'a> = (&'a str, String, SqlDialect, &'a [&'a str], Vec<usize>);
+
+    #[test]
+    fn statement_attachment_edge_cases() {
+        let ann = "-- scythe-audit: ignore[SC-SEC02]";
+        let both = [GRANT_USERS, GRANT_POSTS];
+        let tail = ["GRANT ALL ON a TO", "GRANT ALL ON b TO bob;"];
+        let cases: [AttachmentCase; 8] = [
+            (
+                "statement after the closing `*/` of a multi-line block comment",
+                format!("{ann}\n/* vetted\nby us\n*/ {GRANT_USERS}\n{GRANT_POSTS}"),
+                SqlDialect::PostgreSQL,
+                &both,
+                vec![0],
+            ),
+            (
+                "CRLF line endings",
+                format!("{ann}\r\n{GRANT_USERS}\r\n{GRANT_POSTS}"),
+                SqlDialect::PostgreSQL,
+                &both,
+                vec![0],
+            ),
+            (
+                "tab-indented statement",
+                format!("{ann}\n\t{GRANT_USERS}\n{GRANT_POSTS}"),
+                SqlDialect::PostgreSQL,
+                &both,
+                vec![0],
+            ),
+            (
+                "multibyte text before the statement on its line",
+                format!("{ann}\n/* é */ {GRANT_USERS}\n{GRANT_POSTS}"),
+                SqlDialect::PostgreSQL,
+                &both,
+                vec![0],
+            ),
+            (
+                "annotation at the end of the input",
+                format!("{GRANT_USERS}\n{ann}"),
+                SqlDialect::PostgreSQL,
+                &both[..1],
+                vec![],
+            ),
+            (
+                "MySQL `#` comment between annotation and statement",
+                format!("{ann}\n# note\n{GRANT_USERS}\n{GRANT_POSTS}"),
+                SqlDialect::MySQL,
+                &both,
+                vec![0],
+            ),
+            (
+                "line opening with the tail of the previous statement",
+                format!("GRANT ALL ON a TO\n{ann}\nbob; GRANT ALL ON b TO bob;"),
+                SqlDialect::PostgreSQL,
+                &tail,
+                vec![],
+            ),
+            (
+                "no-break space before the statement",
+                format!("{ann}\n\u{a0}{GRANT_USERS}\n{GRANT_POSTS}"),
+                SqlDialect::PostgreSQL,
+                &both,
+                vec![0],
+            ),
+        ];
+        for (name, sql, dialect, statements, expected) in cases {
+            let set = set_for(&sql, dialect, statements);
+            assert_eq!(suppressed_statements(&set, 2), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn consecutive_annotations_with_a_block_comment_between_stack() {
+        let sql = format!(
+            "-- scythe-audit: ignore[SC-SEC01]\n/* vetted */\n-- scythe-audit: ignore[SC-SEC02]\n{GRANT_USERS}"
+        );
+        let set = set_for(&sql, SqlDialect::PostgreSQL, &[GRANT_USERS]);
+        assert!(set.is_suppressed("SC-SEC01", 0));
+        assert!(set.is_suppressed("SC-SEC02", 0));
+    }
+
+    #[test]
+    fn byte_order_mark_at_the_start_is_whitespace() {
+        let cases = [
+            (
+                "before the annotation",
+                format!("\u{feff}-- scythe-audit: ignore[SC-SEC02]\n{GRANT_USERS}"),
+            ),
+            (
+                "on a line of its own",
+                format!("\u{feff}\n-- scythe-audit: ignore[SC-SEC02]\n{GRANT_USERS}"),
+            ),
+        ];
+        for (name, sql) in cases {
+            let set = set_for(&sql, SqlDialect::PostgreSQL, &[GRANT_USERS]);
+            assert_eq!(suppressed_statements(&set, 1), [0], "{name}");
+        }
+    }
+
+    #[test]
+    fn unicode_whitespace_is_whitespace_everywhere() {
+        let ann = "-- scythe-audit: ignore[SC-SEC02]";
+        let attached = [
+            ("indented annotation", format!("\u{3000}{ann}\n{GRANT_USERS}")),
+            ("indented statement", format!("{ann}\n\u{2003}{GRANT_USERS}")),
+        ];
+        for (name, sql) in attached {
+            let set = set_for(&sql, SqlDialect::PostgreSQL, &[GRANT_USERS]);
+            assert_eq!(suppressed_statements(&set, 1), [0], "{name}");
+        }
+        let blank = format!("{ann}\n\u{3000}\n{GRANT_USERS}");
+        assert!(set_for(&blank, SqlDialect::PostgreSQL, &[GRANT_USERS]).is_empty());
+    }
+
+    #[test]
+    fn a_byte_order_mark_after_the_start_is_not_whitespace() {
+        let sql = format!("SELECT 1;\n\u{feff}-- scythe-audit: ignore[SC-SEC02]\n{GRANT_USERS}");
+        assert!(set_for(&sql, SqlDialect::PostgreSQL, &["SELECT 1", GRANT_USERS]).is_empty());
     }
 
     #[test]
