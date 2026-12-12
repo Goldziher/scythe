@@ -156,6 +156,224 @@ fn placeholders_in_previously_dropped_positions_are_bound() {
 }
 
 #[test]
+fn placeholders_in_join_on_conditions_are_bound() {
+    let cases: &[ParamCase] = &[
+        (
+            "SELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;",
+            &[("name", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u INNER JOIN users c ON c.name = $1;",
+            &[("name", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u LEFT JOIN users c ON c.id = u.id AND c.created_at > $1;",
+            &[("created_at", "datetime_tz", false)],
+        ),
+        (
+            "SELECT u.id FROM users u RIGHT JOIN users c ON c.id = u.id AND c.email = $1;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u FULL OUTER JOIN users c ON c.id = u.id AND c.email = $1;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN users c ON c.name = $1 WHERE u.email = $2;",
+            &[("name", "string", false), ("email", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN users c ON c.id = u.id AND c.name = $1 \
+             JOIN users d ON d.id = c.id AND d.email = $2;",
+            &[("name", "string", false), ("email", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN (users c JOIN users d ON d.id = c.id AND d.email = $1) \
+             ON c.id = u.id AND c.name = $2;",
+            &[("email", "string", false), ("name", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN \
+             (SELECT c.id FROM users c JOIN users d ON d.id = c.id AND d.email = $1) s ON s.id = u.id;",
+            &[("email", "string", false)],
+        ),
+        (
+            "WITH s AS (SELECT c.id FROM users c JOIN users d ON d.id = c.id AND d.email = $1) \
+             SELECT id FROM s;",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN LATERAL (SELECT c.id FROM users c) s ON s.id = $1;",
+            &[("id", "int32", false)],
+        ),
+        (
+            "UPDATE users SET email = $1 FROM users c JOIN users d ON d.id = c.id AND d.created_by = $2 \
+             WHERE c.id = users.id;",
+            &[("email", "string", false), ("created_by", "string", false)],
+        ),
+        (
+            "DELETE FROM users USING users c JOIN users d ON d.id = c.id AND d.email = $1 WHERE c.id = users.id;",
+            &[("email", "string", false)],
+        ),
+    ];
+
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn using_and_natural_joins_bind_only_the_placeholders_they_are_filtered_by() {
+    let cases: &[ParamCase] = &[
+        (
+            "SELECT u.id FROM users u JOIN users c USING (id) WHERE c.name = $1;",
+            &[("name", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u NATURAL JOIN users c WHERE c.name = $1;",
+            &[("name", "string", false)],
+        ),
+        (
+            "SELECT u.id FROM users u CROSS JOIN users c WHERE c.name = $1;",
+            &[("name", "string", false)],
+        ),
+    ];
+
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+/// `(position, name, neutral type)` of every parameter of a MySQL query, in position order.
+fn mysql_params(sql: &str) -> Vec<(i64, String, String)> {
+    let query = parse_query_with_dialect(&query_source(sql), &SqlDialect::MySQL).unwrap();
+    let analyzed = analyze(&mysql_catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    analyzed
+        .params
+        .iter()
+        .map(|param| (param.position, param.name.clone(), param.neutral_type.clone()))
+        .collect()
+}
+
+fn mysql_expected(params: &[(&str, &str)]) -> Vec<(i64, String, String)> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, (name, neutral_type))| (index as i64 + 1, name.to_string(), neutral_type.to_string()))
+        .collect()
+}
+
+/// A bare `?` is numbered by where it is written, whichever clause the analyzer
+/// visits first: derived tables are analyzed while the `FROM` scope is built,
+/// before the projection and the `ON` predicates are walked.
+#[test]
+fn question_mark_placeholders_are_numbered_in_source_order_in_mysql() {
+    type MysqlCase<'a> = (&'a str, &'a [(&'a str, &'a str)]);
+    let cases: &[MysqlCase] = &[
+        (
+            "SELECT u.id FROM users u JOIN users c ON c.name = ? WHERE u.email = ?;",
+            &[("name", "string"), ("email", "string")],
+        ),
+        (
+            "SELECT u.email = ? AS hit FROM users u JOIN users c ON c.name = ?;",
+            &[("email", "string"), ("name", "string")],
+        ),
+        (
+            "SELECT u.email = ? AS hit FROM users u JOIN (SELECT id FROM users WHERE name = ?) s ON s.id = u.id;",
+            &[("email", "string"), ("name", "string")],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN users c ON c.name = ? \
+             JOIN (SELECT id FROM users WHERE email = ?) s ON s.id = u.id;",
+            &[("name", "string"), ("email", "string")],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN (SELECT id FROM users WHERE email = ?) s ON s.id = u.id \
+             JOIN users c ON c.name = ?;",
+            &[("email", "string"), ("name", "string")],
+        ),
+        (
+            "SELECT u.id FROM users u JOIN (users c JOIN users d ON d.id = c.id AND d.email = ?) \
+             ON c.id = u.id AND c.name = ?;",
+            &[("email", "string"), ("name", "string")],
+        ),
+        (
+            "SELECT a.id FROM (users a JOIN users b ON b.id = a.id AND b.email = ?) \
+             JOIN users c ON c.id = a.id AND c.name = ?;",
+            &[("email", "string"), ("name", "string")],
+        ),
+        (
+            "SELECT u.id FROM users u STRAIGHT_JOIN users c ON c.id = u.id AND c.name = ?;",
+            &[("name", "string")],
+        ),
+        (
+            "SELECT u.id FROM users u WHERE u.email = ? AND u.id IN (SELECT c.id FROM users c JOIN users d \
+             ON d.id = c.id AND d.name = ?);",
+            &[("email", "string"), ("name", "string")],
+        ),
+        (
+            "UPDATE users SET email = ? FROM users c JOIN users d ON d.id = c.id AND d.name = ? WHERE c.id = ?;",
+            &[("email", "string"), ("name", "string"), ("id", "int32")],
+        ),
+        (
+            "UPDATE users FROM users c JOIN users d ON d.id = c.id AND d.name = ? SET email = ? WHERE c.id = ?;",
+            &[("name", "string"), ("email", "string"), ("id", "int32")],
+        ),
+    ];
+
+    for (sql, params) in cases {
+        assert_eq!(mysql_params(sql), mysql_expected(params), "{sql}");
+    }
+}
+
+/// `?` inside a string literal or a comment is not a placeholder and must not
+/// shift the numbering of the ones after it.
+#[test]
+fn question_mark_lookalikes_do_not_shift_mysql_numbering() {
+    assert_eq!(
+        mysql_params(
+            "SELECT u.id FROM users u JOIN (SELECT id FROM users WHERE email = ?) s ON s.id = u.id \
+             /* ? */ WHERE u.name = ? AND '?' = '?';"
+        ),
+        mysql_expected(&[("email", "string"), ("name", "string")]),
+    );
+}
+
+/// `ON` is inferred against the relations joined so far, not the whole `FROM`
+/// list: `status` exists on `b` and on the later `c`, so it is not ambiguous at
+/// the first join.
+#[test]
+fn join_on_placeholder_resolves_against_the_relations_joined_so_far() {
+    let catalog = Catalog::from_ddl(&[
+        "CREATE TABLE a (id INT NOT NULL PRIMARY KEY);",
+        "CREATE TABLE b (id INT NOT NULL PRIMARY KEY, status TEXT NOT NULL);",
+        "CREATE TABLE c (id INT NOT NULL PRIMARY KEY, b_id INT NOT NULL, status INT NOT NULL);",
+    ])
+    .unwrap();
+    let cases: &[ParamCase] = &[
+        (
+            "SELECT a.id FROM a JOIN b ON status = $1 JOIN c ON c.b_id = b.id;",
+            &[("status", "string", false)],
+        ),
+        (
+            "SELECT a.id FROM a JOIN b ON b.id = a.id JOIN c ON c.b_id = b.id AND c.status = $1;",
+            &[("status", "int32", false)],
+        ),
+    ];
+
+    for (sql, params) in cases {
+        let query = parse_query(&query_source(sql)).unwrap();
+        let analyzed = analyze(&catalog, &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let bound: Vec<(String, String, bool)> = analyzed
+            .params
+            .iter()
+            .map(|param| (param.name.clone(), param.neutral_type.clone(), param.nullable))
+            .collect();
+        assert_eq!(bound, expected(params), "{sql}");
+    }
+}
+
+#[test]
 fn insert_select_binds_placeholders_to_target_columns() {
     let cases: &[ParamCase] = &[
         (

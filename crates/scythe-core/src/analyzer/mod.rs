@@ -158,15 +158,22 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         .partition(|(target, _)| parse_placeholder(target).is_some());
     let param_type_overrides = param_type_overrides(param_type_mappings, &query.stmt, catalog)?;
 
+    // ~keep Independent of the expression walks: every placeholder the statement
+    // contains must have been bound, whatever shape it sits in (#310). The `?`
+    // numbering below comes from the same collection.
+    let placeholders = statement_placeholders(&query.stmt);
+    let positional_ranks = placeholders.positional_ranks();
+
     let mut analyzer = Analyzer {
         catalog,
         params: Vec::new(),
         ctes: AHashMap::new(),
         type_errors: Vec::new(),
-        positional_param_counter: 0,
+        positional_param_counter: positional_ranks.len() as i64,
         pending_nested: Vec::new(),
         next_nested_id: 0,
         resolved_placeholders: AHashMap::new(),
+        positional_ranks,
         type_overrides: AHashMap::new(),
     };
 
@@ -178,9 +185,6 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         return Err(ScytheError::type_mismatch(err_msg.clone()));
     }
 
-    // ~keep Independent of the expression walks above: every placeholder the
-    // statement contains must have been bound, whatever shape it sits in (#310).
-    let placeholders = statement_placeholders(&query.stmt);
     reject_unbound_placeholders(
         &query.name,
         &placeholders,
@@ -1973,8 +1977,8 @@ SELECT (age BETWEEN ? AND ?) AS in_range FROM users;",
 
     /// Same double-traversal shape as above, but inside a derived subquery,
     /// to prove the occurrence memo survives the sub-analyzer boundary the
-    /// same way `positional_param_counter` and `next_nested_id` already do
-    /// (see `TableFactor::Derived` in `scope.rs`).
+    /// same way `next_nested_id` already does (see `TableFactor::Derived` in
+    /// `scope.rs`).
     #[test]
     fn test_bare_placeholder_in_between_inside_derived_subquery_is_not_double_counted() {
         let catalog = make_mysql_catalog();
@@ -1996,9 +2000,8 @@ SELECT * FROM (SELECT (age BETWEEN ? AND ?) AS in_range FROM users) sub;",
     }
 
     /// A placeholder inside a derived subquery and one outside it must number
-    /// sequentially across the boundary, exercising the same
-    /// into-and-back-out threading `positional_param_counter` already relies
-    /// on -- `resolved_placeholders` has to make the same round trip.
+    /// in source order across the boundary -- `resolved_placeholders` has to
+    /// make the round trip out of the sub-analyzer.
     #[test]
     fn test_bare_placeholder_numbers_sequentially_across_derived_subquery_boundary() {
         let catalog = make_mysql_catalog();
@@ -2286,7 +2289,7 @@ WITH cte AS (SELECT NULL AS tag FROM users) SELECT tag FROM cte;",
     /// `reject_unresolved_columns` unconditionally on *every* `SELECT` it
     /// analyzes, nested subqueries included. So the inner
     /// `SELECT jsonb_each(j) AS kv FROM t` is rejected at that inner call --
-    /// inside `build_scope_from_from`'s `TableFactor::Derived` arm, before the
+    /// inside `build_from_scope`'s `TableFactor::Derived` arm, before the
     /// outer `SELECT kv FROM (...) sub` is even analyzed -- the same way it
     /// would be rejected as a top-level query. Contrast
     /// `test_null_projection_through_derived_table_is_rejected`, where

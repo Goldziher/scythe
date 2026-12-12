@@ -395,8 +395,7 @@ impl<'a> Analyzer<'a> {
     /// they do not reach (`substr(email, $1::int)`, which parses as its own
     /// `SUBSTRING` node) is then taken from its own cast, or registered untyped
     /// so analysis asks for one, instead of being left unbound. Only `$N` is
-    /// handled here: a positional `?` is numbered by traversal order, which
-    /// this second pass must not disturb.
+    /// handled here: a positional `?` is bound by the first pass alone.
     fn analyze_projected_expr(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
         self.collect_params_from_where(expr, scope);
         let ti = self.infer_expr_type(expr, scope);
@@ -415,15 +414,12 @@ impl<'a> Analyzer<'a> {
     /// `FROM` clause built so the enclosing query can resolve its `ORDER BY`
     /// against it.
     fn analyze_select_in_scope(&mut self, select: &ast::Select) -> Result<(Vec<AnalyzedColumn>, Scope), ScytheError> {
-        let scope = self.build_scope_from_from(&select.from)?;
+        let FromScope { scope, joins } = self.build_from_scope(&select.from)?;
 
-        // ~keep Projection is analyzed before WHERE/HAVING even though the scope-building
-        // FROM clause runs first: `SELECT ... FROM ... WHERE ...` places the
-        // projection ahead of the WHERE/HAVING clauses in the source text, and a
-        // bare `?` placeholder's position is assigned in traversal order (`$N`
-        // placeholders carry their own number and are unaffected). Visiting
-        // WHERE/HAVING first inverted that order and bound a later `?` before an
-        // earlier one (#170).
+        // ~keep Projection is analyzed before the `ON` predicates and WHERE/HAVING, the
+        // order they are written in, so a `$N` used in several places takes its name
+        // and type from its first use. A bare `?` is numbered by source position and
+        // does not depend on this order.
         let mut columns = Vec::new();
         for item in &select.projection {
             match item {
@@ -498,6 +494,8 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+
+        self.collect_join_condition_params(&joins, &scope, 0);
 
         if let Some(ref selection) = select.selection {
             self.collect_params_from_where(selection, &scope);
@@ -668,12 +666,12 @@ impl<'a> Analyzer<'a> {
         let table_name = table_factor_name(&table.relation);
 
         let mut scope = self.build_scope_for_table(&table_name)?;
-        if let Some(from_kind) = from {
-            let tables = match from_kind {
-                ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables) => tables,
-            };
-            let from_scope = self.build_scope_from_from(tables)?;
-            scope.sources.extend(from_scope.sources);
+        let target_sources = scope.sources.len();
+        let mut joins = Vec::new();
+        if let Some(ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables)) = from {
+            let from_scope = self.build_from_scope(tables)?;
+            scope.sources.extend(from_scope.scope.sources);
+            joins = from_scope.joins;
         }
 
         for assign in assignments {
@@ -682,6 +680,8 @@ impl<'a> Analyzer<'a> {
                 self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
             }
         }
+
+        self.collect_join_condition_params(&joins, &scope, target_sources);
 
         if let Some(sel) = selection {
             self.collect_params_from_where(sel, &scope);
@@ -710,13 +710,15 @@ impl<'a> Analyzer<'a> {
             }
         };
 
-        let scope = self.build_scope_for_table(&table_name)?;
-
-        let mut full_scope = scope;
+        let mut full_scope = self.build_scope_for_table(&table_name)?;
+        let target_sources = full_scope.sources.len();
+        let mut joins = Vec::new();
         if let Some(ref using) = delete.using {
-            let using_scope = self.build_scope_from_from(using)?;
-            full_scope.sources.extend(using_scope.sources);
+            let using_scope = self.build_from_scope(using)?;
+            full_scope.sources.extend(using_scope.scope.sources);
+            joins = using_scope.joins;
         }
+        self.collect_join_condition_params(&joins, &full_scope, target_sources);
 
         if let Some(ref selection) = delete.selection {
             self.collect_params_from_where(selection, &full_scope);
@@ -844,6 +846,7 @@ mod union_sql_type_tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            positional_ranks: AHashMap::new(),
             type_overrides: AHashMap::new(),
         }
     }

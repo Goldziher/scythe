@@ -1811,6 +1811,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            positional_ranks: AHashMap::new(),
             type_overrides: AHashMap::new(),
         }
     }

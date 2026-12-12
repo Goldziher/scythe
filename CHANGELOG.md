@@ -69,6 +69,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A parameter compared with a literal after a cast (`$1::text = 'x'`) is named `p<N>` instead of
   `unknown`, and a placeholder inside a function call (`lower($1::text) = email`) is named after
   the compared column (issue #323).
+- A placeholder in a `JOIN ... ON` condition was dropped from the generated signature, or rejected
+  with `UNBOUND_PLACEHOLDER`. It is now bound, named and typed like the same predicate in `WHERE`,
+  against the relations joined up to that join. This covers inner, outer, `STRAIGHT_JOIN`, nested
+  and parenthesised joins in `SELECT`, in `UPDATE ... FROM` and in `DELETE ... USING`, including
+  joins inside subqueries and CTEs. A MySQL multi-table `UPDATE a JOIN b ON ... SET` and
+  `DELETE t1 FROM t1 JOIN t2 ON ...`, whose joined tables are the statement's targets, are not
+  covered.
+- A bare `?` placeholder is numbered by where it is written in the query. It was numbered in the
+  order the analyzer visited the query, so a `?` in a derived table (`FROM (SELECT ... ?) s`) was
+  numbered before one in the select list or in an `ON` condition written ahead of it, and the
+  generated parameters swapped names and types.
 
 ## [0.21.1] - 2026-12-02
 

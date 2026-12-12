@@ -10,21 +10,25 @@ impl<'a> Analyzer<'a> {
     /// For `$N` placeholders, returns the parsed number -- already idempotent,
     /// so `span` is ignored and the memo is never consulted or updated for
     /// this branch.
-    /// For `?` (MySQL positional), the same source-text occurrence can reach
-    /// this function twice (`collect_params_from_where` and `infer_expr_type`
-    /// both visit the same projection expression -- see `analyze_select`), so
-    /// `span` identifies the occurrence: a span already in
-    /// `self.resolved_placeholders` returns its previously assigned position
-    /// instead of auto-incrementing again (#170). `Span::empty()` -- which
-    /// only synthetic/test AST nodes carry -- bypasses the memo entirely and
-    /// falls back to the old always-increment behavior, since every such
-    /// node would otherwise collapse onto one memo entry.
+    /// For `?` (MySQL positional), the position is the placeholder's rank in
+    /// source order among all `?` of the statement (`self.positional_ranks`),
+    /// so it does not depend on the order the analyzer visits clauses in --
+    /// derived tables are analyzed before the projection and the `ON`
+    /// predicates, for one. The same occurrence can reach this function twice
+    /// (`collect_params_from_where` and `infer_expr_type` both visit a
+    /// projection expression -- see `analyze_select`); `self.resolved_placeholders`
+    /// records the occurrences that were given a slot, which
+    /// `reject_unbound_placeholders` reads (#170). A `?` without a ranked span
+    /// -- `Span::empty()`, which only synthetic/test AST nodes carry -- falls
+    /// back to the next number after the ranked ones and bypasses the memo,
+    /// since every such node would otherwise collapse onto one entry.
     /// For any other token (e.g. `:bucket` named placeholders) this is an error:
     /// a message is pushed to `self.type_errors` and `None` is returned so the
     /// caller's no-match path skips param registration. The error surfaces through
     /// `analyze()` which checks `type_errors` before returning.
-    /// Note: Oracle `:N` numeric placeholders are converted to `?` by
-    /// `preprocess_oracle_sql` before the AST is built, so they never reach here.
+    /// Note: Oracle `:N` and MSSQL `@pN` placeholders are converted to `$N` by
+    /// the parser's preprocessing before the AST is built, so they never reach
+    /// the `?` branch.
     pub(super) fn resolve_placeholder_position(&mut self, placeholder: &str, span: Span) -> Option<i64> {
         if let Some(pos) = parse_placeholder(placeholder) {
             Some(pos)
@@ -35,8 +39,10 @@ impl<'a> Analyzer<'a> {
             {
                 return Some(pos);
             }
-            self.positional_param_counter += 1;
-            let pos = self.positional_param_counter;
+            let pos = self.positional_ranks.get(&span).copied().unwrap_or_else(|| {
+                self.positional_param_counter += 1;
+                self.positional_param_counter
+            });
             if let Some(key) = memo_key {
                 self.resolved_placeholders.insert(key, pos);
             }
@@ -79,6 +85,24 @@ impl<'a> Analyzer<'a> {
                 nullable,
                 source_relation,
             });
+        }
+    }
+
+    /// Bind the placeholders of every `JOIN ... ON <predicate>` of a `FROM`
+    /// list, inferring each predicate like a `WHERE` predicate against the
+    /// sources of `scope` it can see (see [`JoinOn`]). The first `base` sources
+    /// of `scope` are not part of the `FROM` list and are always visible: the
+    /// target table of an `UPDATE ... FROM` or `DELETE ... USING`.
+    pub(super) fn collect_join_condition_params(&mut self, joins: &[JoinOn], scope: &Scope, base: usize) {
+        for join in joins {
+            let visible = Scope {
+                sources: scope.sources[..base]
+                    .iter()
+                    .chain(&scope.sources[base + join.sources.start..base + join.sources.end])
+                    .cloned()
+                    .collect(),
+            };
+            self.collect_params_from_where(join.predicate, &visible);
         }
     }
 
@@ -627,6 +651,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            positional_ranks: AHashMap::new(),
             type_overrides: AHashMap::new(),
         }
     }
@@ -753,6 +778,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            positional_ranks: AHashMap::new(),
             type_overrides: AHashMap::new(),
         };
         let scope = Scope {
@@ -800,6 +826,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            positional_ranks: AHashMap::new(),
             type_overrides: AHashMap::new(),
         };
         let scope = Scope {
@@ -837,6 +864,7 @@ mod tests {
             pending_nested: Vec::new(),
             next_nested_id: 0,
             resolved_placeholders: AHashMap::new(),
+            positional_ranks: AHashMap::new(),
             type_overrides: AHashMap::new(),
         };
         let scope = Scope {

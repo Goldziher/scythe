@@ -32,6 +32,20 @@ impl StatementPlaceholders {
     pub(super) fn has_positional(&self) -> bool {
         !self.positional.is_empty()
     }
+
+    /// The `?` placeholders in source order.
+    fn positional_in_source_order(&self) -> Vec<Span> {
+        let mut spans: Vec<Span> = self.positional.iter().copied().collect();
+        spans.sort_by_key(|span| (span.start.line, span.start.column));
+        spans
+    }
+
+    /// The position of every `?` placeholder: its 1-based rank in source order,
+    /// which is the order the generated code binds them in, whichever clause
+    /// the analyzer happens to visit first.
+    pub(super) fn positional_ranks(&self) -> AHashMap<Span, i64> {
+        self.positional_in_source_order().into_iter().zip(1..).collect()
+    }
 }
 
 struct PlaceholderCollector {
@@ -162,9 +176,8 @@ pub(super) fn reject_unbound_placeholders(
         ));
     }
 
-    let mut positional: Vec<Span> = placeholders.positional.iter().copied().collect();
-    positional.sort_by_key(|span| (span.start.line, span.start.column));
-    if let Some((index, span)) = positional
+    if let Some((index, span)) = placeholders
+        .positional_in_source_order()
         .iter()
         .enumerate()
         .find(|(_, span)| !bound_positional.contains_key(*span))
@@ -266,6 +279,24 @@ mod tests {
     fn accepts_when_every_numbered_placeholder_is_bound() {
         let found = placeholders_of("SELECT 1 FROM t WHERE a = $1 AND b = $2");
         assert!(reject_unbound_placeholders("Q", &found, &[param(1), param(2)], &AHashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn positional_ranks_follow_source_position_and_skip_lookalikes() {
+        let stmt = Parser::parse_sql(
+            &sqlparser::dialect::MySqlDialect {},
+            "SELECT a = ? FROM (SELECT id FROM t WHERE b = ?) s\nWHERE c = '?' /* ? */ AND d = ?",
+        )
+        .unwrap()
+        .remove(0);
+        let ranks = statement_placeholders(&stmt).positional_ranks();
+        let mut by_position: Vec<(Span, i64)> = ranks.into_iter().collect();
+        by_position.sort_by_key(|(span, _)| (span.start.line, span.start.column));
+        let columns: Vec<(u64, u64, i64)> = by_position
+            .iter()
+            .map(|(span, rank)| (span.start.line, span.start.column, *rank))
+            .collect();
+        assert_eq!(columns, vec![(1, 12, 1), (1, 47, 2), (2, 31, 3)]);
     }
 
     #[test]
