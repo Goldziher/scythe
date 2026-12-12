@@ -1,0 +1,15 @@
+{
+  "name": "plpgsql_dynamic_sql_sanitized_in_place_clean",
+  "description": "A parameter reassigned through quote_ident before every EXECUTE is clean, so SC-SEC13 does not fire",
+  "category": "lint/security",
+  "tags": ["lint", "security", "plpgsql", "sql-injection"],
+  "schema_sql": [],
+  "query_sql": "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN tbl := quote_ident(tbl); EXECUTE 'DROP TABLE ' || tbl; END $$",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

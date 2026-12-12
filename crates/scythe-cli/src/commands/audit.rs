@@ -707,6 +707,17 @@ struct StatementParseFailure {
     message: String,
 }
 
+/// A statement the audit runs its rules over.
+struct AuditedStatement {
+    statement: sqlparser::ast::Statement,
+    /// 1-based starting line.
+    line: usize,
+    /// The statement's own text when `statement` was recovered from it and
+    /// the rules must read it instead of the whole file; `None` for a parsed
+    /// statement.
+    source: Option<String>,
+}
+
 /// Parse `sql` into individual statements, recovering from a parse error on
 /// one statement by skipping to the next top-level `;` (or EOF) and
 /// continuing, instead of discarding every statement already parsed.
@@ -725,10 +736,16 @@ struct StatementParseFailure {
 /// separate post-hoc token walk keyed by statement *index*, which would
 /// drift out of sync with `sql`'s real line numbers the moment any
 /// statement is skipped), plus every statement that could not be parsed.
+///
+/// A PostgreSQL `CREATE PROCEDURE ... LANGUAGE plpgsql` is a parse error for
+/// `sqlparser` (it implements the T-SQL grammar). Such a statement is
+/// recovered from its tokens ([`scythe_lint::recover_plpgsql_procedure`]) and
+/// returned with its own text, so the PL/pgSQL rules can inspect it, and it is
+/// not reported as a failure.
 fn parse_statements_lenient(
     dialect: &dyn sqlparser::dialect::Dialect,
     sql: &str,
-) -> (Vec<(sqlparser::ast::Statement, usize)>, Vec<StatementParseFailure>) {
+) -> (Vec<AuditedStatement>, Vec<StatementParseFailure>) {
     use sqlparser::parser::Parser;
     use sqlparser::tokenizer::Token;
 
@@ -754,31 +771,84 @@ fn parse_statements_lenient(
             break;
         }
 
-        let start_line = (parser.peek_token_ref().span.start.line as usize).max(1);
+        let start = parser.peek_token_ref().span.start;
+        let start_line = (start.line as usize).max(1);
 
         match parser.parse_statement() {
-            Ok(stmt) => statements.push((stmt, start_line)),
+            Ok(statement) => statements.push(AuditedStatement {
+                statement,
+                line: start_line,
+                source: None,
+            }),
             Err(e) => {
-                failures.push(StatementParseFailure {
-                    line: start_line,
-                    message: e.to_string(),
-                });
                 // Recover by skipping to the next top-level `;` (or EOF) so
                 // the statements after this one still get a chance to parse
                 // and be audited, rather than aborting the whole file.
-                loop {
-                    match parser.peek_token_ref().token {
-                        Token::EOF | Token::SemiColon => break,
-                        _ => {
-                            parser.next_token();
-                        }
-                    }
+                let end = skip_to_statement_end(&mut parser);
+                match recover_procedure(sql, start, end) {
+                    Some((statement, source)) => statements.push(AuditedStatement {
+                        statement,
+                        line: start_line,
+                        source: Some(source),
+                    }),
+                    None => failures.push(StatementParseFailure {
+                        line: start_line,
+                        message: e.to_string(),
+                    }),
                 }
             }
         }
     }
 
     (statements, failures)
+}
+
+/// Consume tokens up to the next top-level `;` or EOF; the location of the
+/// `;`, or `None` at EOF.
+fn skip_to_statement_end(parser: &mut sqlparser::parser::Parser<'_>) -> Option<sqlparser::tokenizer::Location> {
+    use sqlparser::tokenizer::Token;
+
+    loop {
+        let next = parser.peek_token_ref();
+        match next.token {
+            Token::EOF => return None,
+            Token::SemiColon => return Some(next.span.start),
+            _ => {
+                parser.next_token();
+            }
+        }
+    }
+}
+
+/// The PL/pgSQL procedure the text of `sql` between `start` and `end` (EOF
+/// when `None`) defines, with that text.
+fn recover_procedure(
+    sql: &str,
+    start: sqlparser::tokenizer::Location,
+    end: Option<sqlparser::tokenizer::Location>,
+) -> Option<(sqlparser::ast::Statement, String)> {
+    let from = byte_offset(sql, start)?;
+    let to = end.map_or(Some(sql.len()), |location| byte_offset(sql, location))?;
+    let text = sql.get(from..to)?;
+    scythe_lint::recover_plpgsql_procedure(text).map(|statement| (statement, text.to_string()))
+}
+
+/// The byte offset of a 1-based line and column (counted in characters, as
+/// the tokenizer counts them) in `sql`.
+fn byte_offset(sql: &str, location: sqlparser::tokenizer::Location) -> Option<usize> {
+    let (mut line, mut column) = (1u64, 1u64);
+    for (offset, c) in sql.char_indices() {
+        if (line, column) == (location.line, location.column) {
+            return Some(offset);
+        }
+        if c == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    ((line, column) == (location.line, location.column)).then_some(sql.len())
 }
 
 /// Parse `sql` statement-by-statement and run every security rule over each.
@@ -792,7 +862,10 @@ fn parse_statements_lenient(
 /// discarding every statement already parsed. See #208. `parse_severity` is
 /// resolved by the caller from [`scythe_lint::parse_registry`] (see
 /// [`load_parse_severity`]) rather than hardcoded here, so `[lint.rules]
-/// "SC-PARSE01" = "warn"` reaches this finding too.
+/// "SC-PARSE01" = "warn"` reaches this finding too. A PostgreSQL
+/// `CREATE PROCEDURE ... LANGUAGE plpgsql` that `sqlparser` rejects is not a
+/// failure: it is recovered from its tokens and audited, and the rules read its
+/// own text instead of the whole file.
 ///
 /// # Rule set
 ///
@@ -866,12 +939,12 @@ pub(crate) fn run_security_rules_over_sql(
     let empty_annotations = Annotations::default();
     let empty_analyzed = AnalyzedQuery::default();
 
-    for (idx, (stmt, stmt_line)) in statements.iter().enumerate() {
-        let stmt_line = *stmt_line;
+    for (idx, audited) in statements.iter().enumerate() {
+        let stmt_line = audited.line;
 
         let ctx = LintContext {
-            sql,
-            stmt,
+            sql: audited.source.as_deref().unwrap_or(sql),
+            stmt: &audited.statement,
             analyzed: &empty_analyzed,
             catalog,
             annotations: &empty_annotations,

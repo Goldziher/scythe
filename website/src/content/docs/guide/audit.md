@@ -89,7 +89,7 @@ and CWE references of a specific rule.
 | SC-SEC11 | session-mutation | error | `SET ROLE` / `SET SESSION AUTHORIZATION` / `RESET ROLE` inside application SQL (CWE-269) — Postgres only |
 | SC-SEC12 | function-search-path-mutable | warn | `CREATE FUNCTION` without an explicit `SET search_path` (CWE-426) — Postgres only |
 | SC-SEC13 | plpgsql-dynamic-sql-injection | error | PL/pgSQL `EXECUTE` that concatenates a parameter or variable into the command without quoting (CWE-89) — Postgres only |
-| SC-SEC14 | plpgsql-body-not-inspected | warn | PL/pgSQL body that the SC-SEC13 scanner cannot read, so its `EXECUTE` statements were not checked (CWE-89) — Postgres only |
+| SC-SEC14 | plpgsql-body-not-inspected | warn | PL/pgSQL body that the SC-SEC13 scanner cannot read (an unterminated string, quoted identifier or comment, or a body that is not a string literal), so its `EXECUTE` statements were not checked (CWE-89) — Postgres only |
 
 PG-only rules are no-ops on other dialects: when the dialect is not PostgreSQL they skip the AST entirely instead of producing false positives.
 
@@ -119,29 +119,41 @@ END $$;
 The body is tokenized, not fully parsed, so the rule is deliberately conservative.
 
 - **Tainted values** are named input parameters of a text-like type (numeric, boolean, date/time and
-  `uuid` parameters and `OUT` parameters are excluded), `$n` references to them, and local variables
-  assigned (`:=`, `=` or `DECLARE v text DEFAULT ...`) from an expression that can carry the tainted
-  text: a tainted name, a `||` chain, a text cast (`::text`, `::varchar`, `CAST(... AS text)`) or a call
-  to a text-producing function (`format`, `concat`, `concat_ws`, `replace`, `lower`, `upper`, `trim`,
-  `btrim`, `ltrim`, `rtrim`, `substr`, `substring`, `left`, `right`, `lpad`, `rpad`,
-  `regexp_replace`, `translate`, `string_agg`, `array_to_string`). Comparisons, `LIKE`, `strpos`,
-  `length` and other calls do not propagate taint. Quoted identifiers (`"Tbl"`) match the parameter
-  of the same exact spelling.
+  `uuid` parameters and `OUT` parameters are excluded), `$n` references to them (`$n` counts every
+  declared parameter, `OUT` ones included), and local variables that receive one of them: by `:=`,
+  `=`, `DECLARE v text DEFAULT ...`, `v ALIAS FOR $n`, `SELECT <tainted> INTO v`,
+  `FOR v IN SELECT <tainted> ...` or `FOREACH v IN ARRAY <tainted>`. A value flows through every
+  function except `quote_ident`, `quote_literal`, `quote_nullable` and the functions whose result
+  cannot carry SQL text (`length`, `char_length`, `octet_length`, `cardinality`, `md5`, `strpos`,
+  `position`), so `coalesce(tbl, 't')`, `split_part(tbl, '.', 1)`, `(regexp_match(tbl, 'x'))[1]` and
+  a user-defined wrapper such as `my_fn(tbl)` keep the taint. Comparisons and `LIKE` yield booleans
+  and do not. Quoted identifiers (`"Tbl"`) match the parameter of the same exact spelling.
 - **Reported** when a tainted value is an operand of `||`, an argument of `concat`, `concat_ws`,
   `lower` or any other function that is not a sanitizer, the whole command (`EXECUTE sql`), or the
-  argument of a `%s` specifier of `format`. `EXECUTE` is recognized at the start of a statement and
+  argument of a `%s` specifier of `format`. JSON operators (`->`, `->>`, `#>`, `#>>`) carry the value
+  through: `EXECUTE cfg -> 'sql'` is reported. `EXECUTE` is recognized at the start of a statement and
   after `THEN`, `ELSE`, `LOOP`, `BEGIN`, a label, `FOR ... IN`, `RETURN QUERY` and `OPEN ... FOR`.
 - **Not reported** when the value is wrapped in `quote_ident`, `quote_literal` or `quote_nullable`
-  (also when schema-qualified, e.g. `pg_catalog.quote_ident`), consumed by `%I` or `%L`, passed through
-  `USING`, or when the whole operand is cast to a type that cannot carry SQL (`::int`, `::bigint`,
-  `::numeric`, `::boolean`, `::regclass`, `::uuid`, `CAST(x AS bigint)`, ...); nor when the command is
-  a constant string. A cast inside a larger expression (`CASE WHEN a::int > 1 THEN tbl END`) does not
-  sanitize it.
+  (unqualified or `pg_catalog.`-qualified; `myschema.quote_ident` is a different function and is not
+  trusted), consumed by `%I` or `%L`, passed through `USING`, or when the whole operand is cast to a
+  type that cannot carry SQL (`::int`, `::bigint`, `::numeric`, `::boolean`, `::regclass`, `::uuid`,
+  `CAST(x AS bigint)`, ...); nor when the command is a constant string. A cast inside a larger
+  expression (`CASE WHEN a::int > 1 THEN tbl END`) does not sanitize it, and in `cfg ->> 'k'::int`
+  the cast applies only to `'k'`.
+- **Sanitized in place**: a parameter that is reassigned only through those calls or constants
+  (`tbl := quote_ident(tbl)`) is clean in every `EXECUTE` after its first assignment that is not
+  inside an `IF`, `CASE` or loop. A body with an `EXCEPTION` handler does not get this treatment.
 - **Not detected**: dynamic SQL in `LANGUAGE sql` functions and `DO` blocks, a `format` template that
-  is not a string literal, and taint that flows through table reads or `SELECT ... INTO`.
-- The scanner is hand-written, not the PostgreSQL parser. A body it cannot read (an unterminated
-  string, quoted identifier or comment) is not an injection finding: `SC-SEC14` reports it as a
-  warning (`warn` by default) so the body is not mistaken for a clean one.
+  is not a string literal, and taint that flows through values read from table columns, `FETCH`,
+  `RETURNING ... INTO` or `GET DIAGNOSTICS`.
+- The scanner is hand-written, not the PostgreSQL parser. A routine whose body it cannot read (an
+  unterminated string, quoted identifier or comment, or a body that is not a string literal) is not
+  an injection finding: `SC-SEC14` reports it as a warning (`warn` by default) so the body is not
+  mistaken for a clean one.
+- PostgreSQL's `CREATE PROCEDURE ... LANGUAGE plpgsql` is not valid for the SQL parser `scythe audit`
+  uses, so `scythe audit` reads the procedure's name, parameters, language, security mode and body
+  from its tokens. A procedure read this way is inspected by `SC-SEC13` and `SC-SEC14` and is not
+  also reported as an unparseable statement (`SC-PARSE01`); a procedure in another language still is.
 
 `SC-SEC13` has one severity (`error` by default) for every finding. Lower it with
 `[lint.rules] "SC-SEC13" = "warn"` if findings should not fail the build.

@@ -26,15 +26,17 @@
 //! that qualifies a column with the name (alias, else table name) of a
 //! preceding FROM item is correlated: it runs once per outer row, so
 //! `CROSS JOIN LATERAL`, `JOIN LATERAL ... ON true`, `, LATERAL` and a comma
-//! or `CROSS JOIN` table function produce no hit. A name the item declares
-//! itself shadows the outer one. A `LATERAL` item or table function without
-//! such a reference is still reported.
+//! or `CROSS JOIN` table function produce no hit. Every kind of FROM item
+//! contributes its alias to the names later items may reference (tables,
+//! subqueries, table functions, `UNNEST`, `JSON_TABLE`, pivots, ...). A name a
+//! `SELECT` inside the item declares in its own `FROM` shadows the outer one
+//! within that `SELECT` only. A `LATERAL` item or table function without such
+//! a reference is still reported.
 
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     Expr, JoinConstraint, JoinOperator, Select, SetExpr, Statement, TableFactor, Value, ValueWithSpan, Visit, Visitor,
-    visit_expressions,
 };
 
 use crate::audit::registry::MatcherHit;
@@ -91,7 +93,9 @@ fn select_hits(select: &Select) -> Vec<MatcherHit> {
     hits
 }
 
-/// Lower-cased names a later FROM item can use to qualify a column of `factor`.
+/// Lower-cased names a later FROM item can use to qualify a column of `factor`:
+/// its alias, else its table name (or, for a wrapper such as a nested join or
+/// a pivot, the names of what it wraps).
 fn collect_names(factor: &TableFactor, names: &mut Vec<String>) {
     match factor {
         TableFactor::Table { name, alias, .. } => {
@@ -104,13 +108,31 @@ fn collect_names(factor: &TableFactor, names: &mut Vec<String>) {
                     .map(|i| i.value.to_lowercase()),
             );
         }
-        TableFactor::NestedJoin { table_with_joins, .. } => {
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias: None,
+            ..
+        } => {
             collect_names(&table_with_joins.relation, names);
             for join in &table_with_joins.joins {
                 collect_names(&join.relation, names);
             }
         }
-        TableFactor::Derived { alias, .. } | TableFactor::Function { alias, .. } => {
+        TableFactor::Pivot { table, alias: None, .. }
+        | TableFactor::Unpivot { table, alias: None, .. }
+        | TableFactor::MatchRecognize { table, alias: None, .. } => collect_names(table, names),
+        TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => {
             names.extend(alias.as_ref().map(|a| a.name.value.to_lowercase()));
         }
         _ => {}
@@ -137,40 +159,57 @@ fn can_reference_preceding_items(factor: &TableFactor) -> bool {
     )
 }
 
-/// Whether `factor` qualifies a column with one of `names`, ignoring names
-/// the item declares itself: those shadow the outer item of the same name.
+/// Whether `factor` qualifies a column with one of `names`, unless a query
+/// level between the reference and `factor` declares that name itself: such a
+/// name shadows the outer item of the same name, but only within its own
+/// `SELECT` (an alias declared in a nested `EXISTS` does not hide an outer
+/// reference).
 fn references_any(factor: &TableFactor, names: &[String]) -> bool {
-    let shadowed = declared_names(factor);
-    visit_expressions(factor, |expr| match expr {
-        Expr::CompoundIdentifier(parts)
-            if parts.len().checked_sub(2).is_some_and(|i| {
-                let qualifier = parts[i].value.to_lowercase();
-                names.contains(&qualifier) && !shadowed.contains(&qualifier)
-            }) =>
-        {
-            ControlFlow::Break(())
-        }
-        _ => ControlFlow::Continue(()),
-    })
-    .is_break()
+    let mut references = OuterReferences {
+        names,
+        scopes: Vec::new(),
+    };
+    factor.visit(&mut references).is_break()
 }
 
-/// Names the FROM items inside a lateral subquery introduce.
-fn declared_names(factor: &TableFactor) -> Vec<String> {
-    let mut declared = DeclaredNames(Vec::new());
-    if let TableFactor::Derived { subquery, .. } = factor {
-        let _ = subquery.visit(&mut declared);
-    }
-    declared.0
+/// Breaks on the first column qualified with an outer name.
+struct OuterReferences<'a> {
+    names: &'a [String],
+    /// The names each enclosing `SELECT` declares in its own `FROM`, innermost last.
+    scopes: Vec<Vec<String>>,
 }
 
-struct DeclaredNames(Vec<String>);
-
-impl Visitor for DeclaredNames {
+impl Visitor for OuterReferences<'_> {
     type Break = ();
 
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        collect_names(factor, &mut self.0);
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        let mut declared = Vec::new();
+        for twj in &select.from {
+            collect_names(&twj.relation, &mut declared);
+            for join in &twj.joins {
+                collect_names(&join.relation, &mut declared);
+            }
+        }
+        self.scopes.push(declared);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<()> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        let Expr::CompoundIdentifier(parts) = expr else {
+            return ControlFlow::Continue(());
+        };
+        let Some(qualifier) = parts.len().checked_sub(2).map(|i| parts[i].value.to_lowercase()) else {
+            return ControlFlow::Continue(());
+        };
+        let shadowed = self.scopes.iter().any(|scope| scope.contains(&qualifier));
+        if self.names.contains(&qualifier) && !shadowed {
+            return ControlFlow::Break(());
+        }
         ControlFlow::Continue(())
     }
 }
@@ -317,6 +356,12 @@ mod tests {
             "SELECT e.id, x FROM events e JOIN jsonb_array_elements(e.data) AS x ON true",
             "SELECT e.id, x FROM events e CROSS JOIN LATERAL jsonb_array_elements(e.data) AS x",
             "SELECT u.id, l.at FROM users u JOIN LATERAL (SELECT 1 AS at FROM users x) l ON l.at = u.id",
+            "SELECT p.id, l.at FROM posts p, unnest(p.tags) AS t CROSS JOIN LATERAL (SELECT 1 AS at FROM users x WHERE x.name = t.name) l",
+            "SELECT p.id, l.at FROM posts p, unnest(p.tags) AS t(name) CROSS JOIN LATERAL (SELECT 1 AS at FROM users x WHERE x.name = t.name) l",
+            "SELECT u.id, l.at FROM users u, generate_series(1, u.id) AS g CROSS JOIN LATERAL (SELECT 1 AS at FROM orders o WHERE o.n = g.g) l",
+            "SELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT 1 AS at FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = 2) AND o.user_id = u.id) l",
+            "SELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT 1 AS at FROM orders o WHERE o.user_id = u.id AND EXISTS (SELECT 1 FROM users u WHERE u.id = 2)) l",
+            "SELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT 1 AS at FROM orders o WHERE EXISTS (SELECT 1 FROM users v WHERE v.id = u.id)) l",
         ] {
             let (stmt, analyzed, catalog, annotations) = make_ctx_parts(sql);
             let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
@@ -367,6 +412,14 @@ mod tests {
             ("SELECT p.id, n FROM posts p, unnest(ARRAY[1, 2]) AS n", MSG_COMMA_FROM),
             (
                 "SELECT e.id, x FROM events e CROSS JOIN jsonb_array_elements(other.data) AS x",
+                MSG_UNCONSTRAINED_JOIN,
+            ),
+            (
+                "SELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT 1 AS at FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = 2)) l",
+                MSG_UNCONSTRAINED_JOIN,
+            ),
+            (
+                "SELECT p.id, l.at FROM posts p, unnest(p.tags) AS t CROSS JOIN LATERAL (SELECT 1 AS at FROM users x WHERE x.name = other.name) l",
                 MSG_UNCONSTRAINED_JOIN,
             ),
         ] {

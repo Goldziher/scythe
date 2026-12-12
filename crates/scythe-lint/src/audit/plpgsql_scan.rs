@@ -31,6 +31,15 @@ impl Token {
         matches!(self, Token::Word(w) if w == word)
     }
 
+    /// The name an identifier token resolves to: unquoted words are already
+    /// lower-cased, quoted identifiers keep their case.
+    pub fn ident_name(&self) -> Option<&str> {
+        match self {
+            Token::Word(name) | Token::QuotedIdent(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
     /// Whether this token is the punctuation `punct`.
     pub fn is_punct(&self, punct: &str) -> bool {
         matches!(self, Token::Punct(p) if *p == punct)
@@ -58,8 +67,15 @@ impl fmt::Display for ScanError {
     }
 }
 
-/// Multi-character punctuation, longest match first within the same prefix.
-const PUNCT_PAIRS: &[&str] = &["||", ":=", "::", "<<", ">>", "..", "<=", ">=", "<>", "!=", "=>"];
+/// Three-character operators, tried before [`PUNCT_PAIRS`] so `->>` never
+/// reads as `->` followed by a comparison.
+const PUNCT_TRIPLES: &[&str] = &["->>", "#>>", "<->"];
+
+/// Two-character punctuation. The JSON and containment operators (`->`, `#>`,
+/// `@>`, `<@`) are listed so their `>` and `<` never read as comparisons.
+const PUNCT_PAIRS: &[&str] = &[
+    "||", ":=", "::", "<<", ">>", "..", "<=", ">=", "<>", "!=", "=>", "->", "#>", "@>", "<@",
+];
 
 /// Single-character punctuation.
 const PUNCT_CHARS: &[&str] = &[
@@ -151,14 +167,59 @@ fn read_quoted(
             return Ok((contents, i + 1));
         }
         if backslash_escapes && c == '\\' {
-            contents.extend(chars.get(i + 1));
-            i += 2;
+            i = read_escape(chars, i + 1, &mut contents);
             continue;
         }
         contents.push(c);
         i += 1;
     }
     Err(ScanError::UnterminatedLiteral)
+}
+
+/// Decode the backslash escape whose first character after the backslash is at
+/// `from`, the way PostgreSQL does inside `E'...'`: `\n`-style control
+/// escapes, octal (`\101`), hex (`\x41`) and Unicode (`\u0041`, `\U00000041`)
+/// code points, and any other character as itself. Returns the position after
+/// the escape.
+fn read_escape(chars: &[char], from: usize, contents: &mut String) -> usize {
+    let Some(&first) = chars.get(from) else {
+        return from;
+    };
+    let (radix, max_digits, start) = match first {
+        'n' | 't' | 'r' | 'b' | 'f' => {
+            contents.push(match first {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                _ => '\u{c}',
+            });
+            return from + 1;
+        }
+        '0'..='7' => (8, 3, from),
+        'x' => (16, 2, from + 1),
+        'u' => (16, 4, from + 1),
+        'U' => (16, 8, from + 1),
+        other => {
+            contents.push(other);
+            return from + 1;
+        }
+    };
+    let digits: String = chars[start..]
+        .iter()
+        .take(max_digits)
+        .take_while(|c| c.is_digit(radix))
+        .collect();
+    match u32::from_str_radix(&digits, radix).ok().and_then(char::from_u32) {
+        Some(decoded) => {
+            contents.push(decoded);
+            start + digits.len()
+        }
+        None => {
+            contents.push(first);
+            from + 1
+        }
+    }
 }
 
 fn lex_string(
@@ -228,10 +289,13 @@ fn lex_word(chars: &[char], pos: usize, tokens: &mut Vec<Token>) -> Result<usize
 }
 
 fn lex_punct(chars: &[char], pos: usize, tokens: &mut Vec<Token>) -> usize {
-    let pair: String = chars[pos..].iter().take(2).collect();
-    if let Some(punct) = PUNCT_PAIRS.iter().find(|p| **p == pair) {
-        tokens.push(Token::Punct(punct));
-        return pos + 2;
+    for operators in [PUNCT_TRIPLES, PUNCT_PAIRS] {
+        let width = operators[0].len();
+        let text: String = chars[pos..].iter().take(width).collect();
+        if let Some(punct) = operators.iter().find(|p| **p == text) {
+            tokens.push(Token::Punct(punct));
+            return pos + width;
+        }
     }
     let single = chars[pos].to_string();
     // Characters outside the table (unicode symbols and the like) carry no
@@ -359,6 +423,65 @@ mod tests {
     }
 
     #[test]
+    fn json_and_containment_operators_are_single_tokens() {
+        let tokens = tokenize("a -> b ->> c #> d #>> e @> f <@ g <-> h").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                word("a"),
+                Token::Punct("->"),
+                word("b"),
+                Token::Punct("->>"),
+                word("c"),
+                Token::Punct("#>"),
+                word("d"),
+                Token::Punct("#>>"),
+                word("e"),
+                Token::Punct("@>"),
+                word("f"),
+                Token::Punct("<@"),
+                word("g"),
+                Token::Punct("<->"),
+                word("h"),
+            ]
+        );
+    }
+
+    #[test]
+    fn comparisons_next_to_a_sign_stay_comparisons() {
+        assert_eq!(
+            tokenize("a<-1 b>=2 c<>d").unwrap(),
+            vec![
+                word("a"),
+                Token::Punct("<"),
+                Token::Punct("-"),
+                Token::Number("1".to_string()),
+                word("b"),
+                Token::Punct(">="),
+                Token::Number("2".to_string()),
+                word("c"),
+                Token::Punct("<>"),
+                word("d"),
+            ]
+        );
+    }
+
+    #[test]
+    fn escape_strings_decode_their_escapes() {
+        for (source, decoded) in [
+            ("E'a\\nb'", "a\nb"),
+            ("E'it''s'", "it's"),
+            ("E'a\\\\b'", "a\\b"),
+            ("E'\\x41\\101\\u0042\\U00000043'", "AABC"),
+            ("E'\\q\\''", "q'"),
+            ("E'bad\\xZ'", "badxZ"),
+            ("E'tab\\there'", "tab\there"),
+        ] {
+            assert_eq!(tokenize(source).unwrap(), vec![string(decoded)], "source: {source}");
+        }
+    }
+
+    #[test]
     fn numbers_keep_their_fraction() {
         assert_eq!(tokenize("1.5").unwrap(), vec![Token::Number("1.5".to_string())]);
         assert_eq!(
@@ -377,6 +500,7 @@ mod tests {
         assert_eq!(tokenize("\"open"), Err(ScanError::UnterminatedLiteral));
         assert_eq!(tokenize("$q$ open"), Err(ScanError::UnterminatedDollarQuote));
         assert_eq!(tokenize("/* open"), Err(ScanError::UnterminatedComment));
+        assert_eq!(tokenize("E'open\\"), Err(ScanError::UnterminatedLiteral));
     }
 
     #[test]

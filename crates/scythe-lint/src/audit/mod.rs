@@ -10,6 +10,8 @@
 pub mod matcher_args;
 pub mod matcher_rule;
 pub mod matchers;
+pub mod plpgsql_assignments;
+pub mod plpgsql_procedure;
 pub mod plpgsql_routine;
 pub mod plpgsql_scan;
 pub mod registry;
@@ -18,6 +20,7 @@ pub mod suppression;
 
 pub use matcher_args::{MatcherArgsError, validate_matcher_args};
 pub use matcher_rule::{MatcherRule, render_template};
+pub use plpgsql_routine::recover_plpgsql_procedure;
 pub use registry::{MatcherFn, MatcherHit, MatcherRegistry};
 pub use spec::{
     AuditConfigError, CANONICAL_RULE_IDS, RuleFile, RuleSpec, SCHEMA_VERSION, SpecValidationError,

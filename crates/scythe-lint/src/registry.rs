@@ -318,11 +318,10 @@ mod tests {
         assert_eq!(reg.active_rules().len(), 1);
     }
 
-    /// 24 SQL lint rules (23 plus `SC-PARSE03`, added for #152/#167) + 37
-    /// canonical audit rules. This was the "58 built-in rules" figure quoted
-    /// across the README, the website, and the skills bundle; it is now 61
-    /// there too. It moves only when a rule a user can actually trigger is
-    /// added or removed.
+    /// 24 SQL lint rules + 37 canonical audit rules. This is the "61 built-in
+    /// rules" figure quoted across the README, the website, and the skills
+    /// bundle. It moves only when a rule a user can actually trigger is added
+    /// or removed.
     #[test]
     fn default_registry_has_61_rules() {
         let reg = default_registry();

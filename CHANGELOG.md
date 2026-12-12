@@ -13,17 +13,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports `EXECUTE` statements in `LANGUAGE plpgsql` function and procedure
   bodies that build the command string from a function parameter or variable
   with `||`, `concat` or `format('%s')` instead of `quote_ident` /
-  `quote_literal` / `quote_nullable` (also schema-qualified), `%I` / `%L` or
-  `USING`. A variable is tainted only when it is assigned (`:=`, `=` or
-  `DECLARE v text DEFAULT`) an expression that can carry the tainted text, so
-  `n := strpos(tbl, 'x')` and comparisons do not taint it. Only a cast of the
-  whole operand to a safe type (`::int`, `CAST(x AS bigint)`) sanitizes it.
-  The finding notes when the routine is `SECURITY DEFINER`. The rule uses a
-  hand-written scanner and a single severity (issue #346).
+  `quote_literal` / `quote_nullable` (unqualified or `pg_catalog.`-qualified),
+  `%I` / `%L` or `USING`. A variable is tainted when it receives a tainted
+  value by `:=`, `=`, `DECLARE v text DEFAULT`, `v ALIAS FOR $n`,
+  `SELECT ... INTO`, `FOR v IN SELECT ...` or `FOREACH v IN ARRAY ...`; the
+  value flows through every function except the sanitizers and `length`,
+  `strpos` and similar, and comparisons do not carry it. Only a cast of the
+  whole operand to a safe type (`::int`, `CAST(x AS bigint)`) sanitizes it,
+  and a parameter reassigned only through sanitizers (`tbl :=
+  quote_ident(tbl)`) is clean afterwards. `$n` counts every declared
+  parameter, `OUT` ones included. The finding notes when the routine is
+  `SECURITY DEFINER`. The rule uses a hand-written scanner and a single
+  severity (issue #346).
 - `SC-SEC14` (`plpgsql-body-not-inspected`, warn, CWE-89, Postgres only)
-  reports a PL/pgSQL body the `SC-SEC13` scanner cannot read (an unterminated
-  string, quoted identifier or comment), so an unread body is neither an
-  injection error nor a silent pass (issue #346).
+  reports a PL/pgSQL routine whose body the `SC-SEC13` scanner cannot read (an
+  unterminated string, quoted identifier or comment, or a body that is not a
+  string literal), so an unread body is neither an injection error nor a
+  silent pass (issue #346).
 
 ### Fixed
 
@@ -38,6 +44,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source of the query is a CTE or derived table bounded by `LIMIT` /
   `FETCH FIRST` (or an aggregate without `GROUP BY`). `LIMIT NULL` and a bare
   `OFFSET` count as no limit, like `LIMIT ALL` (issue #315).
+- `scythe audit` inspects PostgreSQL `CREATE PROCEDURE ... LANGUAGE plpgsql`
+  statements. `sqlparser` implements the T-SQL grammar and rejects them, so
+  the audit read nothing from a procedure and reported it as an unparseable
+  statement (`SC-PARSE01`). The procedure's name, parameters, language,
+  security mode and body are now read from its tokens and checked by
+  `SC-SEC13` and `SC-SEC14`; a recovered procedure is no longer reported as
+  unparseable (issue #346).
+- `SC-SEC08` knows the alias of every `FROM` item (`UNNEST`, table functions,
+  `JSON_TABLE`, pivots) when it decides whether a `LATERAL` item is
+  correlated, and a name declared in a nested `EXISTS` subquery no longer
+  hides an outer reference (issue #313).
+- Documentation rule counts, the `README` audit rule count (37) and the lint
+  rules reference now agree: 13 schema drift rules, 11 provenance rules, and
+  a Parse section for `SC-PARSE03`.
 
 ## [0.21.1] - 2026-12-02
 

@@ -202,7 +202,7 @@ category = "security"
 severity = "warn"
 dialects = ["postgres"]
 cwe = ["CWE-89"]
-description = "PL/pgSQL body that the SC-SEC13 lexer cannot read (unterminated string, quoted identifier or comment), so its dynamic EXECUTE statements were not checked for SQL injection (CWE-89)"
+description = "PL/pgSQL body that the SC-SEC13 lexer cannot read (unterminated string, quoted identifier or comment, or a body that is not a string literal), so its dynamic EXECUTE statements were not checked for SQL injection (CWE-89)"
 message = "{msg}"
 matcher = "plpgsql_body_unreadable"
 

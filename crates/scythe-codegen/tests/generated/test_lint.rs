@@ -2618,6 +2618,73 @@ fn test_plpgsql_dynamic_sql_injection_fires() {
 }
 
 #[test]
+fn test_plpgsql_dynamic_sql_sanitized_in_place_clean() {
+    // From: testing_data/lint/security/77_plpgsql_dynamic_sql_sanitized_in_place_clean.json
+    // "A parameter reassigned through quote_ident before every EXECUTE is clean, so SC-SEC13 does not fire"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN tbl := quote_ident(tbl); EXECUTE 'DROP TABLE ' || tbl; END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_wrapper_fires() {
+    // From: testing_data/lint/security/76_plpgsql_dynamic_sql_wrapper_fires.json
+    // "A variable assigned from a function call over a parameter carries the taint into EXECUTE, so SC-SEC13 fires"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ DECLARE target text; BEGIN target := coalesce(tbl, 'events'); EXECUTE 'DROP TABLE ' || target; END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for plpgsql_dynamic_sql_wrapper_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC13")),
+        "expected violation SC-SEC13"
+    );
+}
+
+#[test]
 fn test_policy_always_permissive_clean() {
     // From: testing_data/lint/security/66_policy_always_permissive_clean.json
     // "SELECT-only policy with USING (true) is the intentional everyone-can-read pattern; SC-RLS02 must not fire"

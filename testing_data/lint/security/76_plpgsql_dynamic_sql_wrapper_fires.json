@@ -1,0 +1,20 @@
+{
+  "name": "plpgsql_dynamic_sql_wrapper_fires",
+  "description": "A variable assigned from a function call over a parameter carries the taint into EXECUTE, so SC-SEC13 fires",
+  "category": "lint/security",
+  "tags": ["lint", "security", "plpgsql", "sql-injection"],
+  "schema_sql": [],
+  "query_sql": "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ DECLARE target text; BEGIN target := coalesce(tbl, 'events'); EXECUTE 'DROP TABLE ' || target; END $$",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-SEC13",
+          "message_contains": "`target`"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

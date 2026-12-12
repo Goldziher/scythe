@@ -1,16 +1,23 @@
 //! Locating the PL/pgSQL routine a statement defines.
 //!
 //! `scythe audit` matchers that look inside `LANGUAGE plpgsql` bodies need the
-//! routine's name, inputs, security mode and body text, whether it is a
+//! routine's name, parameters, security mode and body text, whether it is a
 //! `CREATE FUNCTION` or a `CREATE PROCEDURE`. [`plpgsql_routine`] reads them
 //! from the statement.
+//!
+//! `sqlparser` cannot parse a PostgreSQL `CREATE PROCEDURE` (its grammar is the
+//! T-SQL one), so a procedure is read from the statement's own tokens
+//! ([`crate::audit::plpgsql_procedure`]); [`recover_plpgsql_procedure`] builds
+//! the placeholder statement an audit hands to the matchers when the parser
+//! rejected one.
 
 use sqlparser::ast::{
-    ArgMode, CreateFunction, CreateFunctionBody, DataType, Expr, FunctionSecurity, Ident, ObjectName, ProcedureParam,
-    Statement, Value,
+    ArgMode, ConditionalStatements, CreateFunction, CreateFunctionBody, CreateProcedureBody, DataType, Expr,
+    FunctionSecurity, Ident, ObjectName, Statement, Value,
 };
 
-use crate::audit::plpgsql_scan::{Token, tokenize};
+use crate::audit::plpgsql_procedure;
+use crate::audit::plpgsql_scan::Token;
 
 /// Leading words of a type whose values cannot carry attacker-controlled SQL:
 /// a parameter of such a type is not tainted, and a cast to one sanitises the
@@ -46,41 +53,73 @@ pub const SAFE_TYPES: &[&str] = &[
     "regprocedure",
 ];
 
-/// One input parameter of a routine.
+/// Words that may follow the first word of a multi-word type name.
+pub const TYPE_TAIL_WORDS: &[&str] = &["precision", "varying", "with", "without", "time", "zone"];
+
+/// Why a body is reported as unreadable when it is not a string literal.
+pub const NOT_A_LITERAL: &str = "the body is not a string literal";
+
+/// One declared parameter of a routine. `$n` numbers every parameter, `OUT`
+/// ones included.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Input {
+pub struct Param {
     /// The name as PL/pgSQL resolves it: lower-cased when unquoted, verbatim
     /// when quoted. `None` for a parameter that is only reachable as `$n`.
     pub name: Option<String>,
-    /// Whether the parameter's type can hold arbitrary text.
+    /// Whether a caller can pass arbitrary text through the parameter: its
+    /// type can hold text and it is not an `OUT` parameter.
     pub carries_text: bool,
 }
 
-/// A `LANGUAGE plpgsql` function or procedure and its body text.
+/// The body of a routine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Body {
+    /// The text between the dollar quotes (or single quotes) of the body.
+    Source(String),
+    /// A body that is not a readable string literal, with the reason.
+    Unreadable(String),
+}
+
+/// A `LANGUAGE plpgsql` function or procedure and its body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routine {
     /// `"function"` or `"procedure"`.
     pub kind: &'static str,
     /// The routine name as written, schema included.
     pub name: String,
-    /// The unqualified name, normalized like [`Input::name`].
+    /// The unqualified name, normalized like [`Param::name`].
     pub short_name: String,
     /// Whether the routine is `SECURITY DEFINER`.
     pub definer: bool,
-    /// Input parameters in declaration order; `OUT` parameters are left out.
-    pub inputs: Vec<Input>,
-    /// The text between the dollar quotes (or single quotes) of the body.
-    pub body: String,
+    /// Parameters in declaration order.
+    pub params: Vec<Param>,
+    /// The routine body.
+    pub body: Body,
 }
 
-/// The PL/pgSQL routine `stmt` defines, when it defines one with a literal body.
-/// `sql` is the statement's source text.
+/// The PL/pgSQL routine `stmt` defines. `sql` is the statement's own source
+/// text; a procedure is read from it, not from the AST.
 pub fn plpgsql_routine(sql: &str, stmt: &Statement) -> Option<Routine> {
     match stmt {
         Statement::CreateFunction(function) => from_function(function),
-        Statement::CreateProcedure { name, params, .. } => from_procedure(sql, name, params.as_deref().unwrap_or(&[])),
+        Statement::CreateProcedure { name, .. } => from_procedure(sql, name),
         _ => None,
     }
+}
+
+/// The placeholder statement for a `CREATE PROCEDURE ... LANGUAGE plpgsql`
+/// that `sqlparser` rejected, so the audit can run the PL/pgSQL matchers on
+/// it. `sql` is the statement's own source text; `None` when it is not such a
+/// procedure.
+pub fn recover_plpgsql_procedure(sql: &str) -> Option<Statement> {
+    let parsed = plpgsql_procedure::parse(sql).filter(plpgsql_procedure::Parsed::is_plpgsql)?;
+    Some(Statement::CreateProcedure {
+        or_alter: false,
+        name: parsed.name,
+        params: None,
+        language: Some(Ident::new("plpgsql")),
+        body: CreateProcedureBody::As(ConditionalStatements::Sequence { statements: vec![] }),
+    })
 }
 
 fn from_function(function: &CreateFunction) -> Option<Routine> {
@@ -91,72 +130,53 @@ fn from_function(function: &CreateFunction) -> Option<Routine> {
     if !is_plpgsql {
         return None;
     }
-    let body = match function.function_body.as_ref()? {
-        CreateFunctionBody::AsBeforeOptions { body, .. } | CreateFunctionBody::AsAfterOptions(body) => {
-            string_literal(body)?
-        }
-        _ => return None,
-    };
-    let inputs = function
+    let params = function
         .args
         .iter()
         .flatten()
-        .filter(|arg| !matches!(arg.mode, Some(ArgMode::Out)))
-        .map(|arg| input(arg.name.as_ref(), &arg.data_type))
+        .map(|arg| {
+            param(
+                arg.name.as_ref(),
+                carries_text(&arg.data_type) && !matches!(arg.mode, Some(ArgMode::Out)),
+            )
+        })
         .collect();
     Some(Routine {
         kind: "function",
         name: function.name.to_string(),
         short_name: short_name(&function.name),
         definer: matches!(function.security, Some(FunctionSecurity::Definer)),
-        inputs,
-        body: body.to_string(),
+        params,
+        body: function_body(function.function_body.as_ref()),
     })
 }
 
-/// A procedure's body is not an AST node `sqlparser` keeps for PL/pgSQL, so
-/// the language, security mode and body come from the statement's tokens; the
-/// name and parameters come from the AST.
-fn from_procedure(sql: &str, name: &ObjectName, params: &[ProcedureParam]) -> Option<Routine> {
-    let tokens = tokenize(sql).ok()?;
-    if !declares_language_plpgsql(&tokens) {
-        return None;
-    }
-    let inputs = params
-        .iter()
-        .filter(|param| !matches!(param.mode, Some(ArgMode::Out)))
-        .map(|param| input(Some(&param.name), &param.data_type))
-        .collect();
-    Some(Routine {
-        kind: "procedure",
-        name: name.to_string(),
-        short_name: short_name(name),
-        definer: tokens
-            .windows(2)
-            .any(|pair| pair[0].is_word("security") && pair[1].is_word("definer")),
-        inputs,
-        body: body_after_as(&tokens)?,
-    })
+/// The procedure `sql` defines, when it is a PL/pgSQL one named like `name`;
+/// the name check keeps a multi-statement `sql` from lending another
+/// statement's body.
+fn from_procedure(sql: &str, name: &ObjectName) -> Option<Routine> {
+    let parsed = plpgsql_procedure::parse(sql).filter(plpgsql_procedure::Parsed::is_plpgsql)?;
+    (parsed.routine.short_name == short_name(name)).then_some(parsed.routine)
 }
 
-fn declares_language_plpgsql(tokens: &[Token]) -> bool {
-    tokens.windows(2).any(|pair| {
-        pair[0].is_word("language")
-            && matches!(&pair[1], Token::Word(language) | Token::Str(language) if language.eq_ignore_ascii_case("plpgsql"))
-    })
-}
-
-fn body_after_as(tokens: &[Token]) -> Option<String> {
-    tokens.windows(2).find_map(|pair| match (&pair[0], &pair[1]) {
-        (keyword, Token::Str(body)) if keyword.is_word("as") => Some(body.clone()),
+fn function_body(body: Option<&CreateFunctionBody>) -> Body {
+    let literal = match body {
+        Some(CreateFunctionBody::AsBeforeOptions { body, .. } | CreateFunctionBody::AsAfterOptions(body)) => {
+            string_literal(body)
+        }
         _ => None,
-    })
+    };
+    literal.map_or_else(
+        || Body::Unreadable(NOT_A_LITERAL.to_string()),
+        |text| Body::Source(text.to_string()),
+    )
 }
 
-fn input(name: Option<&Ident>, data_type: &DataType) -> Input {
-    Input {
+/// A parameter named `name` (`None` when only `$n` reaches it).
+fn param(name: Option<&Ident>, carries_text: bool) -> Param {
+    Param {
         name: name.map(normalized),
-        carries_text: carries_text(data_type),
+        carries_text,
     }
 }
 
@@ -185,11 +205,18 @@ fn carries_text(data_type: &DataType) -> bool {
     !SAFE_TYPES.contains(&base)
 }
 
+/// Whether a type written as `tokens` can hold arbitrary text.
+pub(crate) fn tokens_carry_text(tokens: &[Token]) -> bool {
+    !matches!(tokens.first(), Some(Token::Word(base)) if SAFE_TYPES.contains(&base.as_str()))
+}
+
+/// The text of a string-literal body. `sqlparser` hands `E'...'` bodies over
+/// with their escapes already decoded.
 fn string_literal(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Value(value) => match &value.value {
             Value::DollarQuotedString(quoted) => Some(quoted.value.as_str()),
-            Value::SingleQuotedString(text) => Some(text.as_str()),
+            Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => Some(text.as_str()),
             _ => None,
         },
         _ => None,
@@ -199,7 +226,6 @@ fn string_literal(expr: &Expr) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::ast::{ConditionalStatements, CreateProcedureBody};
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
@@ -208,29 +234,22 @@ mod tests {
         plpgsql_routine(sql, &stmt)
     }
 
-    fn procedure(name: &str, params: Vec<ProcedureParam>) -> Statement {
-        Statement::CreateProcedure {
-            or_alter: false,
-            name: ObjectName::from(vec![Ident::new(name)]),
-            params: Some(params),
-            language: None,
-            body: CreateProcedureBody::As(ConditionalStatements::Sequence { statements: vec![] }),
-        }
+    fn recovered_routine_of(sql: &str) -> Option<Routine> {
+        let stmt = recover_plpgsql_procedure(sql)?;
+        plpgsql_routine(sql, &stmt)
     }
 
-    fn param(name: &str, data_type: DataType, mode: Option<ArgMode>) -> ProcedureParam {
-        ProcedureParam {
-            name: Ident::new(name),
-            data_type,
-            mode,
-            default: None,
+    fn param(name: &str, carries_text: bool) -> Param {
+        Param {
+            name: Some(name.to_string()),
+            carries_text,
         }
     }
 
     #[test]
     fn reads_a_plpgsql_function() {
         let routine = routine_of(
-            "CREATE FUNCTION public.Find_User(\"Tbl\" text, Id bigint, OUT total int) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $fn$ BEGIN NULL; END $fn$",
+            "CREATE FUNCTION public.Find_User(\"Tbl\" text, Id bigint, OUT total text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $fn$ BEGIN NULL; END $fn$",
         )
         .unwrap();
         assert_eq!(
@@ -240,18 +259,34 @@ mod tests {
                 name: "public.Find_User".to_string(),
                 short_name: "find_user".to_string(),
                 definer: true,
-                inputs: vec![
-                    Input {
-                        name: Some("Tbl".to_string()),
-                        carries_text: true
-                    },
-                    Input {
-                        name: Some("id".to_string()),
-                        carries_text: false
-                    },
-                ],
-                body: " BEGIN NULL; END ".to_string(),
+                params: vec![param("Tbl", true), param("id", false), param("total", false)],
+                body: Body::Source(" BEGIN NULL; END ".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn reads_function_bodies_written_as_string_literals() {
+        for sql in [
+            "CREATE FUNCTION f(a text) RETURNS void LANGUAGE plpgsql AS 'BEGIN EXECUTE ''x'' || a; END'",
+            "CREATE FUNCTION f(a text) RETURNS void LANGUAGE plpgsql AS E'BEGIN EXECUTE \\'x\\' || a; END'",
+            "CREATE FUNCTION f(a text) RETURNS void LANGUAGE plpgsql AS E'BEGIN EXECUTE ''x'' || a; END'",
+            "CREATE FUNCTION f(a text) RETURNS void AS $$BEGIN EXECUTE 'x' || a; END$$ LANGUAGE plpgsql",
+        ] {
+            assert_eq!(
+                routine_of(sql).unwrap().body,
+                Body::Source("BEGIN EXECUTE 'x' || a; END".to_string()),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plpgsql_function_without_a_literal_body_is_unreadable() {
+        let sql = "CREATE FUNCTION f(a text) RETURNS text LANGUAGE plpgsql RETURN a";
+        assert_eq!(
+            routine_of(sql).unwrap().body,
+            Body::Unreadable(NOT_A_LITERAL.to_string())
         );
     }
 
@@ -265,42 +300,59 @@ mod tests {
     }
 
     #[test]
+    fn sqlparser_rejects_the_postgres_procedure_form() {
+        let sql = "CREATE PROCEDURE purge(tbl text) LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN NULL; END $$";
+        assert!(Parser::parse_sql(&PostgreSqlDialect {}, sql).is_err());
+    }
+
+    #[test]
     fn reads_a_plpgsql_procedure_from_its_tokens() {
         let sql = "CREATE PROCEDURE purge(tbl text, OUT n int, days int) LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN NULL; END $$";
-        let stmt = procedure(
-            "purge",
-            vec![
-                param("tbl", DataType::Text, None),
-                param("n", DataType::Int(None), Some(ArgMode::Out)),
-                param("days", DataType::Int(None), None),
-            ],
-        );
-        let routine = plpgsql_routine(sql, &stmt).unwrap();
-        assert_eq!(routine.kind, "procedure");
-        assert_eq!(routine.name, "purge");
-        assert!(routine.definer);
-        assert_eq!(routine.body, " BEGIN NULL; END ");
         assert_eq!(
-            routine.inputs,
-            vec![
-                Input {
-                    name: Some("tbl".to_string()),
-                    carries_text: true
-                },
-                Input {
-                    name: Some("days".to_string()),
-                    carries_text: false
-                },
-            ]
+            recovered_routine_of(sql),
+            Some(Routine {
+                kind: "procedure",
+                name: "purge".to_string(),
+                short_name: "purge".to_string(),
+                definer: true,
+                params: vec![param("tbl", true), param("n", false), param("days", false)],
+                body: Body::Source(" BEGIN NULL; END ".to_string()),
+            })
         );
     }
 
     #[test]
-    fn a_procedure_in_another_language_is_ignored() {
-        let sql = "CREATE PROCEDURE purge(tbl text) LANGUAGE sql AS $$ SELECT 1 $$";
-        assert_eq!(
-            plpgsql_routine(sql, &procedure("purge", vec![param("tbl", DataType::Text, None)])),
-            None
-        );
+    fn a_procedure_in_another_language_is_not_recovered() {
+        for sql in [
+            "CREATE PROCEDURE purge(tbl text) LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE PROCEDURE purge(tbl text) AS $$ SELECT 1 $$",
+            "CREATE FUNCTION f(a text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+            "CREATE TABLE t (id int)",
+        ] {
+            assert_eq!(recover_plpgsql_procedure(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_recovered_statement_names_the_procedure() {
+        let stmt = recover_plpgsql_procedure(
+            "CREATE PROCEDURE app.\"Purge\"(tbl text) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+        )
+        .unwrap();
+        let Statement::CreateProcedure { name, language, .. } = stmt else {
+            panic!("expected a procedure statement");
+        };
+        assert_eq!(name.to_string(), "app.\"Purge\"");
+        assert_eq!(language.unwrap().value, "plpgsql");
+    }
+
+    #[test]
+    fn a_procedure_statement_never_lends_the_body_of_another_procedure() {
+        let sql = "CREATE PROCEDURE first_one(a text) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$; \
+                   CREATE PROCEDURE second_one(a text) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$";
+        let stmt =
+            recover_plpgsql_procedure("CREATE PROCEDURE second_one(a text) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$")
+                .unwrap();
+        assert_eq!(plpgsql_routine(sql, &stmt), None);
     }
 }

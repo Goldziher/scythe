@@ -333,7 +333,7 @@ flow with full function bodies for every language.
 scythe generate                       # compile SQL to code
 scythe check                          # is the committed code still in sync?
 scythe lint sql/                      # 24 correctness and performance rules
-scythe audit sql/ --format sarif      # 36 security and migration-safety rules
+scythe audit sql/ --format sarif      # 37 security and migration-safety rules
 scythe fmt sql/                       # format via sqruff
 scythe inspect $DATABASE_URL          # live-database health checks
 scythe migrate sqlc.yaml              # convert an sqlc config
