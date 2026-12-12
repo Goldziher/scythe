@@ -56,6 +56,13 @@ impl IgnoreObjects {
         Ok(Self { patterns })
     }
 
+    /// The matcher for the globs of `self` and of `other`.
+    #[must_use]
+    pub fn merged(mut self, other: Self) -> Self {
+        self.patterns.extend(other.patterns);
+        self
+    }
+
     /// Whether no glob is configured.
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()
@@ -275,6 +282,22 @@ mod tests {
                 "{glob} vs {name}"
             );
         }
+    }
+
+    #[test]
+    fn should_match_the_globs_of_both_matchers_when_merged() {
+        let merged = IgnoreObjects::new(&["queue_*"])
+            .unwrap()
+            .merged(IgnoreObjects::new(&["tmp_*"]).unwrap());
+
+        assert_eq!(merged, IgnoreObjects::new(&["queue_*", "tmp_*"]).unwrap());
+        assert!(merged.matches("public.queue_jobs"));
+        assert!(merged.matches("public.tmp_x"));
+        assert!(!merged.matches("public.orders"));
+        assert_eq!(
+            IgnoreObjects::default().merged(IgnoreObjects::default()),
+            IgnoreObjects::default()
+        );
     }
 
     #[test]

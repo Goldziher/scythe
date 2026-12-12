@@ -126,6 +126,16 @@ scythe snapshot [--database-url <url>] [--schema <name>]... [--exclude-schema <n
 The URL resolves from `--database-url`, `$DATABASE_URL`, then
 `$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
 `--exclude` are left out, and so are views that read them (with a warning).
+Objects are written in dependency order (extensions after the ones they
+require; objects that wait for each other are written last with a warning).
+Foreign tables are written as ordinary tables. Also written: range types, domain
+collations and `NOT VALID` constraints, `OWNED BY`, identity options,
+partitions (`PARTITION BY` / `PARTITION OF`). A skipped foreign key,
+extension, base type or view is a warning; a table, type or function that uses
+a type from an unselected schema, or a partition whose parent is not
+selected, is an error. No TLS (as `scythe inspect`).
+Not written: triggers, rules, policies, grants, ownership, exclusion
+constraints, storage parameters, base types.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -134,7 +144,7 @@ The URL resolves from `--database-url`, `$DATABASE_URL`, then
 | `--exclude` | none | Object-name glob to leave out (repeatable) |
 | `--comments` | false | Also write `COMMENT ON` statements |
 | `-o, --output` | stdout | Write the DDL to a file |
-| `--check` | false | Compare with the `--output` file instead of writing; exit 2 when stale |
+| `--check` | false | Compare with the `--output` file (line endings ignored) instead of writing; exit 2 when stale, showing the first differing line |
 | `-c, --config` | `scythe.toml` if present | Read `[check] ignore_objects` |
 
 ### fmt

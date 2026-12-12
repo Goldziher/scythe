@@ -440,6 +440,10 @@ impl Catalog {
                 // ~keep A sequence contributes no columns or types, and
                 // `ALTER SEQUENCE ... OWNED BY` (emitted by pg_dump for every
                 // owned sequence) is not understood by sqlparser.
+            } else if *dialect == SqlDialect::PostgreSQL && alters_domain_constraint(no_comments) {
+                // ~keep The catalog keeps a domain's base type and nullability, not
+                // its constraints, and sqlparser has no `ALTER DOMAIN`. This is how
+                // a constraint that is not valid is added to a domain.
             } else if (*dialect == SqlDialect::Oracle && upper.starts_with("CREATE SEQUENCE"))
                 || (matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::Oracle) && Self::is_create_trigger(&upper))
             {
@@ -452,7 +456,8 @@ impl Catalog {
             } else {
                 let rewritten = if *dialect == SqlDialect::PostgreSQL {
                     let statement = Self::rewrite_returns_table(raw_stmt);
-                    Self::strip_identity_sequence_options(&Self::rewrite_drop_identity(&statement))
+                    let statement = Self::strip_identity_sequence_options(&Self::rewrite_drop_identity(&statement));
+                    Self::rewrite_virtual_generated(&statement)
                 } else {
                     raw_stmt.to_string()
                 };
@@ -529,6 +534,34 @@ impl Catalog {
             }
             cursor = tokens[last].span.end;
             index = last + 1;
+        }
+        result.push_str(&sql[cursor..]);
+        result
+    }
+
+    /// Read `GENERATED ALWAYS AS (expression) VIRTUAL` (PostgreSQL 18) as
+    /// `STORED`: sqlparser's PostgreSQL dialect knows only the stored form, and
+    /// the catalog keeps the same type, nullability and default for either.
+    /// Only `CREATE TABLE` and `ALTER TABLE` can declare a column, so a
+    /// `(expression) virtual` alias in a query is left as written.
+    fn rewrite_virtual_generated(sql: &str) -> String {
+        const KEYWORD: &str = "VIRTUAL";
+        let mentions_keyword = sql
+            .as_bytes()
+            .windows(KEYWORD.len())
+            .any(|word| word.eq_ignore_ascii_case(KEYWORD.as_bytes()));
+        if !mentions_keyword || !declares_table_columns(sql) {
+            return sql.to_string();
+        }
+        let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
+        let mut result = String::with_capacity(sql.len());
+        let mut cursor = 0;
+        for (index, token) in tokens.iter().enumerate().skip(1) {
+            if token.is_keyword(sql, KEYWORD) && &sql[tokens[index - 1].span.clone()] == ")" {
+                result.push_str(&sql[cursor..token.span.start]);
+                result.push_str("STORED");
+                cursor = token.span.end;
+            }
         }
         result.push_str(&sql[cursor..]);
         result
@@ -1259,7 +1292,14 @@ impl Catalog {
                         columns
                     }
                 }
-                None => Vec::new(),
+                // `CREATE TABLE ... PARTITION OF parent` lists no columns: a
+                // partition has its parent's.
+                None => ct
+                    .partition_of
+                    .as_ref()
+                    .and_then(|parent| self.get_table(&object_name_to_key(parent)))
+                    .map(|parent| parent.columns.clone())
+                    .unwrap_or_default(),
             }
         } else {
             let mut columns: Vec<Column> = Vec::new();
@@ -2025,6 +2065,49 @@ fn starts_with_words(sql: &str, words: &[&str]) -> bool {
     words
         .iter()
         .all(|word| tokens.next().is_some_and(|token| token.is_keyword(sql, word)))
+}
+
+/// Whether `sql` is a `CREATE TABLE` or `ALTER TABLE` statement, which are the
+/// ones that declare columns. The words between `CREATE` and `TABLE` that
+/// qualify the table (`TEMPORARY`, `UNLOGGED`, `FOREIGN` ...) are allowed.
+fn declares_table_columns(sql: &str) -> bool {
+    const TABLE_QUALIFIERS: [&str; 6] = ["GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED", "FOREIGN"];
+    let mut tokens = code_token_iter(sql, LexOptions::POSTGRESQL);
+    if !tokens
+        .next()
+        .is_some_and(|token| token.is_keyword(sql, "CREATE") || token.is_keyword(sql, "ALTER"))
+    {
+        return false;
+    }
+    tokens
+        .find(|token| !TABLE_QUALIFIERS.iter().any(|word| token.is_keyword(sql, word)))
+        .is_some_and(|token| token.is_keyword(sql, "TABLE"))
+}
+
+/// Whether `sql` adds, drops, validates or renames a constraint of a domain
+/// (`ALTER DOMAIN name ADD CONSTRAINT ...`). A `NOT NULL` constraint is not one:
+/// it changes the domain's nullability. Only the words right after `ADD
+/// CONSTRAINT <name>` decide that, so `CHECK (VALUE IS NOT NULL)` is a check.
+fn alters_domain_constraint(sql: &str) -> bool {
+    const COMMANDS: [&str; 4] = ["ADD", "DROP", "VALIDATE", "RENAME"];
+    if !starts_with_words(sql, &["ALTER", "DOMAIN"]) {
+        return false;
+    }
+    let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
+    let command = (2..tokens.len().saturating_sub(1)).find(|&index| {
+        tokens[index + 1].is_keyword(sql, "CONSTRAINT")
+            && COMMANDS.iter().any(|word| tokens[index].is_keyword(sql, word))
+    });
+    command.is_some_and(|index| {
+        let adds_not_null = tokens[index].is_keyword(sql, "ADD") && is_not_null_constraint(sql, &tokens[index + 2..]);
+        !adds_not_null
+    })
+}
+
+/// Whether `after_constraint`, the tokens after the keyword `CONSTRAINT`, are a
+/// name followed by `NOT NULL`.
+fn is_not_null_constraint(sql: &str, after_constraint: &[Token]) -> bool {
+    matches!(after_constraint, [_, not, null, ..] if not.is_keyword(sql, "NOT") && null.is_keyword(sql, "NULL"))
 }
 
 /// Byte offset of the first non-whitespace character in `s` at or after
@@ -3624,7 +3707,7 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
                      CACHE 1
                  );"
             );
-            let catalog = Catalog::from_ddl(&[&ddl]).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let catalog = Catalog::from_ddl(&[ddl.as_str()]).unwrap_or_else(|e| panic!("{kind}: {e}"));
             let columns = &catalog.get_table("events").unwrap().columns;
             assert!(!columns[0].nullable, "{kind}: identity column must be NOT NULL");
             assert_eq!(columns[0].default.as_deref(), Some(expected_default));
@@ -4418,6 +4501,136 @@ ALTER TABLE ONLY public.orders
         for ddl in cases {
             let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
             assert!(catalog.get_table("x").is_none(), "{ddl}");
+        }
+    }
+
+    #[test]
+    fn should_give_a_partition_the_columns_of_its_parent() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE events (id bigint NOT NULL, occurred_at timestamptz NOT NULL, note text)
+                 PARTITION BY RANGE (occurred_at);
+             CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+             CREATE TABLE events_other PARTITION OF events DEFAULT;
+             CREATE TABLE orphan PARTITION OF missing DEFAULT;",
+        ])
+        .unwrap();
+
+        let columns = |table: &str| -> Vec<(String, bool)> {
+            catalog
+                .get_table(table)
+                .unwrap()
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.nullable))
+                .collect()
+        };
+        let expected = [
+            ("id".to_string(), false),
+            ("occurred_at".to_string(), false),
+            ("note".to_string(), true),
+        ];
+        assert_eq!(columns("events"), expected);
+        assert_eq!(columns("events_2024"), expected);
+        assert_eq!(columns("events_other"), expected);
+        assert!(columns("orphan").is_empty());
+    }
+
+    #[test]
+    fn should_read_a_virtual_generated_column_like_a_stored_one() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE t (a integer NOT NULL, b integer GENERATED ALWAYS AS (a * 2) VIRTUAL,
+                 c text DEFAULT 'x) VIRTUAL', d integer GENERATED ALWAYS AS ((a + 1)) virtual NOT NULL);",
+        ])
+        .unwrap();
+
+        let columns: Vec<(&str, bool, Option<&str>)> = catalog
+            .get_table("t")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.nullable, c.default.as_deref()))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("a", false, None),
+                ("b", true, Some("GENERATED ALWAYS AS (a * 2)")),
+                ("c", true, Some("'x) VIRTUAL'")),
+                ("d", false, Some("GENERATED ALWAYS AS ((a + 1))")),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_skip_alter_domain_constraint_statements() {
+        let statements = [
+            "ALTER DOMAIN positive ADD CONSTRAINT positive_check CHECK (VALUE > 0) NOT VALID;",
+            "ALTER DOMAIN public.positive VALIDATE CONSTRAINT positive_check;",
+            "ALTER DOMAIN positive DROP CONSTRAINT IF EXISTS positive_check;",
+            "ALTER DOMAIN positive RENAME CONSTRAINT positive_check TO positive_ok;",
+        ];
+        for statement in statements {
+            let ddl = format!("CREATE DOMAIN positive AS integer; {statement} CREATE TABLE t (n positive);");
+
+            let catalog = Catalog::from_ddl(&[ddl.as_str()]).unwrap_or_else(|e| panic!("{statement}: {e}"));
+
+            assert_eq!(catalog.get_table("t").unwrap().columns.len(), 1, "{statement}");
+        }
+    }
+
+    #[test]
+    fn should_not_skip_an_alter_domain_that_changes_nullability() {
+        for statement in [
+            "ALTER DOMAIN positive ADD CONSTRAINT p_nn NOT NULL;",
+            "ALTER DOMAIN positive ADD CONSTRAINT \"p nn\" NOT NULL;",
+        ] {
+            let ddl = format!("CREATE DOMAIN positive AS integer; {statement}");
+
+            assert!(Catalog::from_ddl(&[ddl.as_str()]).is_err(), "{statement}");
+        }
+    }
+
+    #[test]
+    fn should_skip_a_domain_check_that_mentions_not_null() {
+        let ddl = "CREATE DOMAIN positive AS integer; \
+                   ALTER DOMAIN positive ADD CONSTRAINT p_set CHECK (VALUE IS NOT NULL) NOT VALID; \
+                   CREATE TABLE t (n positive);";
+
+        let catalog = Catalog::from_ddl(&[ddl]).unwrap();
+
+        assert_eq!(catalog.get_table("t").unwrap().columns.len(), 1);
+    }
+
+    #[test]
+    fn should_leave_a_virtual_alias_in_a_query_alone() {
+        let statements = [
+            "CREATE VIEW v AS SELECT (a) virtual FROM t",
+            "CREATE MATERIALIZED VIEW v AS SELECT (a) VIRTUAL FROM t",
+            "SELECT (a) virtual FROM t",
+        ];
+        for statement in statements {
+            assert_eq!(Catalog::rewrite_virtual_generated(statement), statement);
+        }
+    }
+
+    #[test]
+    fn should_rewrite_virtual_in_every_statement_that_declares_columns() {
+        let cases = [
+            (
+                "CREATE TABLE t (a integer, b integer GENERATED ALWAYS AS (a) VIRTUAL)",
+                "CREATE TABLE t (a integer, b integer GENERATED ALWAYS AS (a) STORED)",
+            ),
+            (
+                "-- note\nCREATE UNLOGGED TABLE t (b integer GENERATED ALWAYS AS (a) virtual)",
+                "-- note\nCREATE UNLOGGED TABLE t (b integer GENERATED ALWAYS AS (a) STORED)",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN b integer GENERATED ALWAYS AS (a) VIRTUAL",
+                "ALTER TABLE t ADD COLUMN b integer GENERATED ALWAYS AS (a) STORED",
+            ),
+        ];
+        for (statement, expected) in cases {
+            assert_eq!(Catalog::rewrite_virtual_generated(statement), expected);
         }
     }
 

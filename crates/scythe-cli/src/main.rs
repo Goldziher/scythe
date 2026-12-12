@@ -215,13 +215,17 @@ enum Commands {
     /// `schema` input: for objects the migrations cannot rebuild (extensions,
     /// tables another tool creates at run time). Reads the catalog directly;
     /// `pg_dump` is not needed. Exits 2 under --check when the file is stale.
+    /// Connects without TLS, as `scythe inspect` does.
     ///
     /// Connection URL is resolved in order: --database-url, then
     /// $DATABASE_URL, then $SCYTHE_DATABASE_URL.
     ///
     /// Objects matching `[check] ignore_objects` in scythe.toml (read when the
     /// file exists) or --exclude are left out. A view that reads a left-out
-    /// object is left out too, with a warning.
+    /// object, a foreign key to one, and an extension in a schema that is not
+    /// selected are left out too, with a warning. A table, type, function or
+    /// check constraint that uses a type that is not part of the snapshot is an
+    /// error.
     Snapshot {
         /// Database URL (e.g. postgres://user:pass@host/db)
         #[arg(long)]
@@ -361,7 +365,7 @@ fn main() {
             output,
             check,
             config,
-        } => commands::snapshot::run_snapshot(commands::snapshot::RunSnapshotOpts {
+        } => match commands::snapshot::run_snapshot(commands::snapshot::RunSnapshotOpts {
             database_url,
             schemas,
             exclude_schemas,
@@ -370,7 +374,11 @@ fn main() {
             output,
             check,
             config_path: config,
-        }),
+        }) {
+            Ok(commands::snapshot::SnapshotOutcome::Done) => Ok(()),
+            Ok(commands::snapshot::SnapshotOutcome::Stale) => std::process::exit(2),
+            Err(error) => Err(error),
+        },
     };
 
     if let Err(e) = result {

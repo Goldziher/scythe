@@ -5,13 +5,24 @@
 //! Ordering is by raw (unquoted) name, byte for byte, never by what the
 //! database returned: a snapshot is committed and diffed, so two runs against
 //! the same schema must write the same bytes.
+//!
+//! What a kept object needs decides what else is left out or refused:
+//!
+//! - a view that reads something outside the snapshot is left out, with a
+//!   warning, and so is every view that reads that view;
+//! - a foreign key to a table outside the snapshot is left out, with a warning;
+//! - an index follows its table or materialized view;
+//! - a table, type, function or check constraint that uses a type outside the
+//!   snapshot is an error, because the snapshot could not be replayed, and so is
+//!   a partition whose parent is outside it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::InspectError;
 use crate::schema_diff::IgnoreObjects;
 
-use super::model::{ObjectId, Objects, View};
+use super::model::{ConstraintKind, Dependencies, Dependency, Fetched, ObjectId, Objects, Ref, View};
+use super::order::{Slot, emission_order};
 
 /// Which objects a snapshot contains and how it is written.
 #[derive(Debug, Clone, Default)]
@@ -38,14 +49,29 @@ impl SnapshotOptions {
     }
 }
 
-/// Keep the selected objects, sorted, and report each view that had to be left
-/// out because something it reads is not part of the snapshot.
+/// The objects a snapshot writes, the order to write them in, and what was left
+/// out or could not be ordered.
+#[derive(Debug)]
+pub(crate) struct Selection {
+    pub objects: Objects,
+    pub order: Vec<Slot>,
+    pub warnings: Vec<String>,
+}
+
+/// Keep the selected objects, sorted, and order them by what they need.
 ///
 /// # Errors
 ///
-/// [`InspectError::SnapshotSchemaNotFound`] when a schema named in
-/// `options.schemas` does not exist.
-pub(crate) fn select(mut objects: Objects, options: &SnapshotOptions) -> Result<(Objects, Vec<String>), InspectError> {
+/// - [`InspectError::SnapshotSchemaNotFound`] when a schema named in
+///   `options.schemas` does not exist.
+/// - [`InspectError::SnapshotMissingDependency`] when a kept object uses a type
+///   that is not part of the snapshot, or is a partition of a table that is not.
+pub(crate) fn select(fetched: Fetched, options: &SnapshotOptions) -> Result<Selection, InspectError> {
+    let Fetched {
+        mut objects,
+        dependencies,
+        base_types,
+    } = fetched;
     if let Some(missing) = options
         .schemas
         .iter()
@@ -55,35 +81,108 @@ pub(crate) fn select(mut objects: Objects, options: &SnapshotOptions) -> Result<
             schema: missing.clone(),
         });
     }
+    let dependencies = dependency_map(dependencies);
+    let extension_schemas = extension_schemas(&objects);
 
+    let mut warnings = retain_extensions(&mut objects, options);
+    warnings.extend(base_types.iter().filter(|id| options.selects(id)).map(|id| {
+        format!(
+            "skipped base type {}: a snapshot cannot write a base type",
+            id.qualified()
+        )
+    }));
+    retain_schemas_and_types(&mut objects, options);
+    retain_tables(&mut objects, options);
+    retain_sequences(&mut objects, options);
+    retain_functions(&mut objects, options);
+
+    let mut present = present_refs(&objects);
+    warnings.extend(retain_foreign_keys(&mut objects, &present));
+
+    let views: Vec<View> = objects
+        .views
+        .drain(..)
+        .filter(|view| options.selects(&view.name.id))
+        .collect();
+    let (views, view_warnings) = retain_readable_views(views, &mut present, &dependencies);
+    objects.views = views;
+    warnings.extend(view_warnings);
+
+    retain_indexes(&mut objects, options, &present);
+    require_partition_parents(&objects, &present)?;
+    require_used_types(&objects, &present, &dependencies, &extension_schemas)?;
+
+    let (order, cycle_warnings) = emission_order(&objects, &dependencies);
+    warnings.extend(cycle_warnings);
+    Ok(Selection {
+        objects,
+        order,
+        warnings,
+    })
+}
+
+/// What each object needs, without an object needing itself.
+fn dependency_map(dependencies: Vec<Dependency>) -> Dependencies {
+    let mut map = Dependencies::new();
+    for dependency in dependencies
+        .into_iter()
+        .filter(|dependency| dependency.from != dependency.to)
+    {
+        map.entry(dependency.from)
+            .or_default()
+            .insert((dependency.to, dependency.uses_type));
+    }
+    map
+}
+
+/// Drop extensions of a schema or name that is left out, with a warning each.
+fn retain_extensions(objects: &mut Objects, options: &SnapshotOptions) -> Vec<String> {
+    let mut warnings = Vec::new();
+    objects.extensions.retain(|extension| {
+        let reason = if !options.selects_schema(&extension.schema.name) {
+            format!("its schema {} is not part of the snapshot", extension.schema.name)
+        } else if options.ignore.matches(&extension.name) {
+            "it matches an exclude pattern".to_string()
+        } else {
+            return true;
+        };
+        warnings.push(format!("skipped extension {}: {reason}", extension.name));
+        false
+    });
+    objects.extensions.sort_by(|a, b| a.name.cmp(&b.name));
+    warnings.sort();
+    warnings
+}
+
+fn retain_schemas_and_types(objects: &mut Objects, options: &SnapshotOptions) {
     objects.schemas.retain(|schema| options.selects_schema(&schema.name));
     objects.schemas.sort_by(|a, b| a.name.cmp(&b.name));
-
-    objects
-        .extensions
-        .retain(|extension| options.selects_schema(&extension.schema.name) && !options.ignore.matches(&extension.name));
-    objects.extensions.sort_by(|a, b| a.name.cmp(&b.name));
 
     objects.enums.retain(|item| options.selects(&item.name.id));
     objects.enums.sort_by(|a, b| a.name.id.cmp(&b.name.id));
     objects.domains.retain(|item| options.selects(&item.name.id));
     objects.domains.sort_by(|a, b| a.name.id.cmp(&b.name.id));
+    for domain in &mut objects.domains {
+        domain.constraints.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     objects.composites.retain(|item| options.selects(&item.name.id));
     objects.composites.sort_by(|a, b| a.name.id.cmp(&b.name.id));
+    objects.ranges.retain(|item| options.selects(&item.name.id));
+    objects.ranges.sort_by(|a, b| a.name.id.cmp(&b.name.id));
+}
 
+fn retain_tables(objects: &mut Objects, options: &SnapshotOptions) {
     objects.tables.retain(|table| options.selects(&table.name.id));
     objects.tables.sort_by(|a, b| a.name.id.cmp(&b.name.id));
-    let tables: HashSet<ObjectId> = objects.tables.iter().map(|table| table.name.id.clone()).collect();
     for table in &mut objects.tables {
-        table.constraints.retain(|constraint| {
-            constraint
-                .references
-                .as_ref()
-                .is_none_or(|target| tables.contains(target))
-        });
-        table.constraints.sort_by(|a, b| a.sql_name.cmp(&b.sql_name));
+        table.constraints.sort_by(|a, b| a.name.cmp(&b.name));
     }
+}
 
+/// Keep a sequence unless it is an identity column's own or belongs to a table
+/// that is not part of the snapshot.
+fn retain_sequences(objects: &mut Objects, options: &SnapshotOptions) {
+    let tables: HashSet<&ObjectId> = objects.tables.iter().map(|table| &table.name.id).collect();
     objects.sequences.retain(|sequence| {
         options.selects(&sequence.name.id)
             && sequence
@@ -92,9 +191,124 @@ pub(crate) fn select(mut objects: Objects, options: &SnapshotOptions) -> Result<
                 .is_none_or(|owner| !owner.identity && tables.contains(&owner.table))
     });
     objects.sequences.sort_by(|a, b| a.name.id.cmp(&b.name.id));
+}
 
+fn retain_functions(objects: &mut Objects, options: &SnapshotOptions) {
+    objects.functions.retain(|function| options.selects(&function.name.id));
+    objects
+        .functions
+        .sort_by(|a, b| (&a.name.id, &a.arguments).cmp(&(&b.name.id, &b.arguments)));
+}
+
+/// What objects of the snapshot are called, besides views and indexes, which
+/// are decided last.
+fn present_refs(objects: &Objects) -> HashSet<Ref> {
+    let relations = objects
+        .tables
+        .iter()
+        .map(|table| &table.name.id)
+        .chain(objects.sequences.iter().map(|sequence| &sequence.name.id))
+        .map(|id| Ref::Relation(id.clone()));
+    let functions = objects
+        .functions
+        .iter()
+        .map(|function| Ref::Function(function.name.id.clone(), function.arguments.clone()));
+    let extensions = objects
+        .extensions
+        .iter()
+        .map(|extension| Ref::Extension(extension.name.clone()));
+    objects
+        .type_refs()
+        .chain(relations)
+        .chain(functions)
+        .chain(extensions)
+        .collect()
+}
+
+/// Drop each foreign key whose target is not part of the snapshot, with a
+/// warning naming it.
+fn retain_foreign_keys(objects: &mut Objects, present: &HashSet<Ref>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for table in &mut objects.tables {
+        let table_id = &table.name.id;
+        table.constraints.retain(|constraint| {
+            let missing = match (&constraint.kind, &constraint.references) {
+                (ConstraintKind::ForeignKey, Some(target)) if !present.contains(target) => target,
+                _ => return true,
+            };
+            warnings.push(format!(
+                "skipped foreign key {} on {}: it references {}, which is not part of the snapshot",
+                constraint.name,
+                table_id.qualified(),
+                missing.label()
+            ));
+            false
+        });
+    }
+    warnings
+}
+
+/// The first thing `object` needs that is not in `present`.
+fn first_missing<'a>(object: &Ref, present: &HashSet<Ref>, dependencies: &'a Dependencies) -> Option<&'a Ref> {
+    dependencies
+        .get(object)?
+        .iter()
+        .map(|(target, _)| target)
+        .filter(|target| !present.contains(*target))
+        .min()
+}
+
+/// Keep the views that read only what is part of the snapshot, ordered by name:
+/// replaying a view that reads a relation that is not in the file would fail.
+/// A view that was dropped is not part of the snapshot either, so the views
+/// that read it go next. A warning names each dropped view and the first thing
+/// it needs that is missing.
+fn retain_readable_views(
+    views: Vec<View>,
+    present: &mut HashSet<Ref>,
+    dependencies: &Dependencies,
+) -> (Vec<View>, Vec<String>) {
+    let mut remaining: BTreeMap<ObjectId, View> = views.into_iter().map(|view| (view.name.id.clone(), view)).collect();
+    present.extend(remaining.keys().map(|id| Ref::Relation(id.clone())));
+
+    let mut dropped: Vec<ObjectId> = Vec::new();
+    loop {
+        let unreadable: Vec<ObjectId> = remaining
+            .keys()
+            .filter(|id| first_missing(&Ref::Relation((*id).clone()), present, dependencies).is_some())
+            .cloned()
+            .collect();
+        if unreadable.is_empty() {
+            break;
+        }
+        for id in unreadable {
+            remaining.remove(&id);
+            present.remove(&Ref::Relation(id.clone()));
+            dropped.push(id);
+        }
+    }
+
+    dropped.sort();
+    let warnings = dropped
+        .iter()
+        .map(|id| {
+            let missing = first_missing(&Ref::Relation(id.clone()), present, dependencies)
+                .map(Ref::label)
+                .unwrap_or_default();
+            format!(
+                "skipped view {}: it reads {missing}, which is not part of the snapshot",
+                id.qualified()
+            )
+        })
+        .collect();
+    (remaining.into_values().collect(), warnings)
+}
+
+/// Keep an index whose table or materialized view is part of the snapshot and
+/// that is not excluded by name.
+fn retain_indexes(objects: &mut Objects, options: &SnapshotOptions, present: &HashSet<Ref>) {
     objects.indexes.retain(|index| {
-        tables.contains(&index.table)
+        present.contains(&Ref::Relation(index.table.clone()))
             && !options
                 .ignore
                 .matches(&ObjectId::new(&index.table.schema, &index.name).qualified())
@@ -102,111 +316,111 @@ pub(crate) fn select(mut objects: Objects, options: &SnapshotOptions) -> Result<
     objects
         .indexes
         .sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
-
-    objects.functions.retain(|function| options.selects(&function.name.id));
-    objects
-        .functions
-        .sort_by(|a, b| (&a.name.id, &a.arguments).cmp(&(&b.name.id, &b.arguments)));
-
-    let views: Vec<View> = objects
-        .views
-        .drain(..)
-        .filter(|view| options.selects(&view.name.id))
-        .collect();
-    let (ordered, warnings) = order_views(views, tables);
-    objects.views = ordered;
-
-    Ok((objects, warnings))
 }
 
-/// Order views so each follows everything it reads, and drop the ones that read
-/// something outside the snapshot (an ignored table, another schema, a view
-/// that was itself dropped): replaying such a view would fail on a relation
-/// that does not exist. Views that depend on nothing in common are ordered by
-/// name, so the result is deterministic.
-fn order_views(views: Vec<View>, mut available: HashSet<ObjectId>) -> (Vec<View>, Vec<String>) {
-    let mut remaining: BTreeMap<ObjectId, View> = views.into_iter().map(|view| (view.name.id.clone(), view)).collect();
-    let mut ordered = Vec::with_capacity(remaining.len());
-
-    loop {
-        let ready: Vec<ObjectId> = remaining
+/// The objects that cannot be left out of a snapshot that is to replay: tables,
+/// types, functions and check constraints.
+fn required_objects(objects: &Objects) -> Vec<Ref> {
+    let tables = objects.tables.iter().flat_map(|table| {
+        let constraints = table
+            .constraints
             .iter()
-            .filter(|(_, view)| view.depends_on.iter().all(|source| available.contains(source)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        if ready.is_empty() {
-            break;
-        }
-        for id in ready {
-            if let Some(view) = remaining.remove(&id) {
-                available.insert(id);
-                ordered.push(view);
+            .map(move |constraint| Ref::Constraint(table.name.id.clone(), constraint.name.clone()));
+        std::iter::once(Ref::Relation(table.name.id.clone())).chain(constraints)
+    });
+    let functions = objects
+        .functions
+        .iter()
+        .map(|function| Ref::Function(function.name.id.clone(), function.arguments.clone()));
+    tables.chain(objects.type_refs()).chain(functions).collect()
+}
+
+/// The schema of each extension, by name, before any is left out.
+fn extension_schemas(objects: &Objects) -> HashMap<String, String> {
+    objects
+        .extensions
+        .iter()
+        .map(|extension| (extension.name.clone(), extension.schema.name.clone()))
+        .collect()
+}
+
+/// How to bring `missing` into the snapshot: for a type, its schema or its
+/// name pattern; for an extension, its schema (the one it is installed in) or
+/// its name pattern.
+fn missing_hint(missing: &Ref, extension_schemas: &HashMap<String, String>) -> String {
+    match missing {
+        Ref::Extension(name) => match extension_schemas.get(name) {
+            Some(schema) => {
+                format!("add --schema {schema} to select the extension's schema, or stop excluding the extension")
             }
+            None => "stop excluding the extension".to_string(),
+        },
+        _ => "select its schema or stop excluding it".to_string(),
+    }
+}
+
+fn missing_dependency(object: &Ref, missing: &Ref, extension_schemas: &HashMap<String, String>) -> InspectError {
+    InspectError::SnapshotMissingDependency {
+        object: object.label(),
+        depends_on: missing.label(),
+        hint: missing_hint(missing, extension_schemas),
+    }
+}
+
+/// Refuse a snapshot in which a table, type, function or check constraint uses
+/// a type the snapshot does not have.
+fn require_used_types(
+    objects: &Objects,
+    present: &HashSet<Ref>,
+    dependencies: &Dependencies,
+    extension_schemas: &HashMap<String, String>,
+) -> Result<(), InspectError> {
+    for object in required_objects(objects) {
+        let missing = dependencies.get(&object).and_then(|targets| {
+            targets
+                .iter()
+                .find(|(target, uses_type)| *uses_type && !present.contains(target))
+        });
+        if let Some((target, _)) = missing {
+            return Err(missing_dependency(&object, target, extension_schemas));
         }
     }
+    Ok(())
+}
 
-    let warnings = remaining
-        .values()
-        .map(|view| {
-            let missing = view
-                .depends_on
-                .iter()
-                .filter(|source| !available.contains(*source))
-                .min()
-                .map(ObjectId::qualified)
-                .unwrap_or_default();
-            format!(
-                "skipped view {}: it reads {missing}, which is not part of the snapshot",
-                view.name.id.qualified()
-            )
-        })
-        .collect();
-    (ordered, warnings)
+/// Refuse a snapshot that has a partition and not the table it is a partition
+/// of: `PARTITION OF` needs the parent to exist.
+fn require_partition_parents(objects: &Objects, present: &HashSet<Ref>) -> Result<(), InspectError> {
+    for table in &objects.tables {
+        let Some(partition) = &table.partition_of else {
+            continue;
+        };
+        let parent = Ref::Relation(partition.parent.clone());
+        if !present.contains(&parent) {
+            return Err(missing_dependency(
+                &Ref::Relation(table.name.id.clone()),
+                &parent,
+                &HashMap::new(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::model::{
-        Constraint, ConstraintKind, Extension, Function, Index, Named, Schema, Sequence, SequenceOwner, Table,
+    use crate::snapshot::fixtures::{
+        constraint, dependency, enum_type, foreign_key, function, function_ref, id, relation, schema, sequence, table,
+        type_dependency, type_ref, view,
     };
+    use crate::snapshot::model::{Domain, Extension, Index, Named, Partition};
 
-    fn id(schema: &str, name: &str) -> ObjectId {
-        ObjectId::new(schema, name)
-    }
-
-    fn schema(name: &str) -> Schema {
-        Schema {
-            name: name.to_string(),
-            sql: name.to_string(),
-        }
-    }
-
-    fn table(schema: &str, name: &str) -> Table {
-        Table {
-            name: Named::new(schema, name, &format!("{schema}.{name}")),
-            columns: Vec::new(),
-            constraints: Vec::new(),
-            comment: None,
-        }
-    }
-
-    fn view(schema: &str, name: &str, depends_on: &[(&str, &str)]) -> View {
-        View {
-            name: Named::new(schema, name, &format!("{schema}.{name}")),
-            materialized: false,
-            query: "SELECT 1".to_string(),
-            comment: None,
-            depends_on: depends_on.iter().map(|(s, n)| id(s, n)).collect(),
-        }
-    }
-
-    fn foreign_key(name: &str, target: (&str, &str)) -> Constraint {
-        Constraint {
-            sql_name: name.to_string(),
-            kind: ConstraintKind::ForeignKey,
-            definition: "FOREIGN KEY (user_id) REFERENCES x(id)".to_string(),
-            references: Some(id(target.0, target.1)),
+    fn fetched(objects: Objects, dependencies: Vec<Dependency>) -> Fetched {
+        Fetched {
+            objects,
+            dependencies,
+            base_types: Vec::new(),
         }
     }
 
@@ -219,8 +433,24 @@ mod tests {
         }
     }
 
+    fn select_objects(objects: Objects, options: &SnapshotOptions) -> Selection {
+        select(fetched(objects, Vec::new()), options).unwrap()
+    }
+
     fn table_names(objects: &Objects) -> Vec<String> {
         objects.tables.iter().map(|table| table.name.id.qualified()).collect()
+    }
+
+    fn view_names(objects: &Objects) -> Vec<&str> {
+        objects.views.iter().map(|view| view.name.id.name.as_str()).collect()
+    }
+
+    fn extension(name: &str, schema_name: &str) -> Extension {
+        Extension {
+            name: name.to_string(),
+            sql: name.to_string(),
+            schema: schema(schema_name),
+        }
     }
 
     #[test]
@@ -234,9 +464,12 @@ mod tests {
             ..Objects::default()
         };
 
-        let (selected, _) = select(objects, &SnapshotOptions::default()).unwrap();
+        let selected = select_objects(objects, &SnapshotOptions::default());
 
-        assert_eq!(table_names(&selected), ["app.users", "public.events", "public.orders"]);
+        assert_eq!(
+            table_names(&selected.objects),
+            ["app.users", "public.events", "public.orders"]
+        );
     }
 
     #[test]
@@ -254,9 +487,9 @@ mod tests {
                 ..Objects::default()
             };
 
-            let (selected, _) = select(objects, &options(include, exclude, &[])).unwrap();
+            let selected = select_objects(objects, &options(include, exclude, &[]));
 
-            assert_eq!(table_names(&selected), expected, "{include:?} {exclude:?}");
+            assert_eq!(table_names(&selected.objects), expected, "{include:?} {exclude:?}");
         }
     }
 
@@ -267,7 +500,7 @@ mod tests {
             ..Objects::default()
         };
 
-        let error = select(objects, &options(&["publik"], &[], &[])).unwrap_err();
+        let error = select(fetched(objects, Vec::new()), &options(&["publik"], &[], &[])).unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -283,73 +516,159 @@ mod tests {
                 table("public", "queue_jobs"),
                 table("jobs", "runs"),
             ],
-            functions: vec![
-                Function {
-                    name: Named::new("public", "queue_push", "public.queue_push"),
-                    arguments: String::new(),
-                    definition: "CREATE FUNCTION".to_string(),
-                },
-                Function {
-                    name: Named::new("public", "total", "public.total"),
-                    arguments: String::new(),
-                    definition: "CREATE FUNCTION".to_string(),
-                },
-            ],
-            extensions: vec![Extension {
-                name: "pg_trgm".to_string(),
-                sql: "pg_trgm".to_string(),
-                schema: schema("public"),
-            }],
+            functions: vec![function("public", "queue_push", ""), function("public", "total", "")],
+            extensions: vec![extension("pg_trgm", "public")],
             ..Objects::default()
         };
 
-        let (selected, _) = select(objects, &options(&[], &[], &["queue_*", "jobs.*", "pg_trgm"])).unwrap();
+        let selected = select_objects(objects, &options(&[], &[], &["queue_*", "jobs.*", "pg_trgm"]));
 
-        assert_eq!(table_names(&selected), ["public.orders"]);
-        assert_eq!(selected.functions.len(), 1);
-        assert_eq!(selected.functions[0].name.id.name, "total");
-        assert!(selected.extensions.is_empty());
+        assert_eq!(table_names(&selected.objects), ["public.orders"]);
+        assert_eq!(selected.objects.functions.len(), 1);
+        assert_eq!(selected.objects.functions[0].name.id.name, "total");
+        assert!(selected.objects.extensions.is_empty());
+    }
+
+    #[test]
+    fn should_warn_for_every_extension_that_is_left_out() {
+        let objects = Objects {
+            extensions: vec![
+                extension("pgcrypto", "public"),
+                extension("citext", "ext"),
+                extension("pg_trgm", "public"),
+            ],
+            schemas: vec![schema("public"), schema("ext")],
+            ..Objects::default()
+        };
+
+        let selected = select_objects(objects, &options(&["public"], &[], &["pg_trgm"]));
+
+        let kept: Vec<&str> = selected.objects.extensions.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(kept, ["pgcrypto"]);
+        assert_eq!(
+            selected.warnings,
+            [
+                "skipped extension citext: its schema ext is not part of the snapshot",
+                "skipped extension pg_trgm: it matches an exclude pattern",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_warn_for_every_user_defined_base_type_that_is_selected() {
+        let mut input = fetched(
+            Objects {
+                schemas: vec![schema("app"), schema("queue")],
+                ..Objects::default()
+            },
+            Vec::new(),
+        );
+        input.base_types = vec![id("app", "money"), id("queue", "ticket")];
+
+        let selected = select(input, &options(&["app"], &[], &[])).unwrap();
+
+        assert_eq!(
+            selected.warnings,
+            ["skipped base type app.money: a snapshot cannot write a base type"]
+        );
     }
 
     #[test]
     fn should_order_overloaded_functions_by_arguments() {
-        let function = |arguments: &str| Function {
-            name: Named::new("public", "f", "public.f"),
-            arguments: arguments.to_string(),
-            definition: String::new(),
-        };
         let objects = Objects {
-            functions: vec![function("text"), function("integer")],
+            functions: vec![function("public", "f", "text"), function("public", "f", "integer")],
             ..Objects::default()
         };
 
-        let (selected, _) = select(objects, &SnapshotOptions::default()).unwrap();
+        let selected = select_objects(objects, &SnapshotOptions::default());
 
-        let arguments: Vec<&str> = selected.functions.iter().map(|f| f.arguments.as_str()).collect();
+        let arguments: Vec<&str> = selected
+            .objects
+            .functions
+            .iter()
+            .map(|f| f.arguments.as_str())
+            .collect();
         assert_eq!(arguments, ["integer", "text"]);
     }
 
     #[test]
-    fn should_drop_foreign_keys_to_tables_outside_the_snapshot() {
+    fn should_sort_constraints_by_raw_name_not_by_quoted_name() {
+        let mut quoted = foreign_key("x B", relation("public", "users"));
+        quoted.sql_name = "\"x B\"".to_string();
         let mut orders = table("public", "orders");
         orders.constraints = vec![
-            foreign_key("orders_user_fk", ("public", "users")),
-            foreign_key("orders_queue_fk", ("public", "queue_jobs")),
+            constraint("a_check", ConstraintKind::Check, None),
+            quoted,
+            constraint("C_check", ConstraintKind::Check, None),
+        ];
+        let objects = Objects {
+            tables: vec![orders, table("public", "users")],
+            ..Objects::default()
+        };
+
+        let selected = select_objects(objects, &SnapshotOptions::default());
+
+        let names: Vec<&str> = selected.objects.tables[0]
+            .constraints
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["C_check", "a_check", "x B"]);
+    }
+
+    #[test]
+    fn should_drop_foreign_keys_to_tables_outside_the_snapshot_with_a_warning() {
+        let mut orders = table("public", "orders");
+        orders.constraints = vec![
+            foreign_key("orders_user_fk", relation("public", "users")),
+            foreign_key("orders_queue_fk", relation("public", "queue_jobs")),
         ];
         let objects = Objects {
             tables: vec![orders, table("public", "users"), table("public", "queue_jobs")],
             ..Objects::default()
         };
 
-        let (selected, _) = select(objects, &options(&[], &[], &["queue_jobs"])).unwrap();
+        let selected = select_objects(objects, &options(&[], &[], &["queue_jobs"]));
 
-        let orders = &selected.tables[0];
-        let names: Vec<&str> = orders.constraints.iter().map(|c| c.sql_name.as_str()).collect();
+        let orders = &selected.objects.tables[0];
+        let names: Vec<&str> = orders.constraints.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["orders_user_fk"]);
+        assert_eq!(
+            selected.warnings,
+            [
+                "skipped foreign key orders_queue_fk on public.orders: it references public.queue_jobs, \
+              which is not part of the snapshot"
+            ]
+        );
     }
 
     #[test]
-    fn should_keep_indexes_only_of_selected_tables_and_not_of_ignored_index_names() {
+    fn should_keep_a_foreign_key_to_a_table_an_extension_owns_only_while_the_extension_is_kept() {
+        let mut orders = table("public", "orders");
+        orders.constraints = vec![foreign_key("orders_tenant_fk", Ref::Extension("tenancy".to_string()))];
+        let objects = || Objects {
+            tables: vec![orders.clone()],
+            extensions: vec![extension("tenancy", "public")],
+            ..Objects::default()
+        };
+
+        let kept = select_objects(objects(), &SnapshotOptions::default());
+        let dropped = select_objects(objects(), &options(&[], &[], &["tenancy"]));
+
+        assert_eq!(kept.objects.tables[0].constraints.len(), 1);
+        assert!(dropped.objects.tables[0].constraints.is_empty());
+        assert_eq!(
+            dropped.warnings,
+            [
+                "skipped extension tenancy: it matches an exclude pattern",
+                "skipped foreign key orders_tenant_fk on public.orders: it references extension tenancy, \
+                 which is not part of the snapshot",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_keep_indexes_of_selected_tables_and_views_but_not_of_ignored_index_names() {
         let index = |table: &str, name: &str| Index {
             table: id("public", table),
             name: name.to_string(),
@@ -357,51 +676,71 @@ mod tests {
         };
         let objects = Objects {
             tables: vec![table("public", "orders"), table("public", "queue_jobs")],
+            views: vec![view("public", "order_totals")],
             indexes: vec![
                 index("orders", "orders_b_idx"),
                 index("orders", "orders_a_idx"),
                 index("orders", "tmp_orders_idx"),
                 index("queue_jobs", "queue_jobs_idx"),
+                index("order_totals", "order_totals_idx"),
             ],
             ..Objects::default()
         };
+        let needs = vec![dependency(
+            relation("public", "order_totals"),
+            relation("public", "orders"),
+        )];
 
-        let (selected, _) = select(objects, &options(&[], &[], &["queue_jobs", "tmp_*"])).unwrap();
+        let selected = select(fetched(objects, needs), &options(&[], &[], &["queue_jobs", "tmp_*"])).unwrap();
 
-        let names: Vec<&str> = selected.indexes.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["orders_a_idx", "orders_b_idx"]);
+        let names: Vec<&str> = selected.objects.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["order_totals_idx", "orders_a_idx", "orders_b_idx"]);
+    }
+
+    #[test]
+    fn should_drop_the_indexes_of_a_materialized_view_that_is_left_out() {
+        let objects = Objects {
+            tables: vec![table("public", "queue_jobs")],
+            views: vec![view("public", "job_totals")],
+            indexes: vec![Index {
+                table: id("public", "job_totals"),
+                name: "job_totals_idx".to_string(),
+                definition: "CREATE INDEX job_totals_idx ON public.job_totals (id)".to_string(),
+            }],
+            ..Objects::default()
+        };
+        let needs = vec![dependency(
+            relation("public", "job_totals"),
+            relation("public", "queue_jobs"),
+        )];
+
+        let selected = select(fetched(objects, needs), &options(&[], &[], &["queue_jobs"])).unwrap();
+
+        assert!(selected.objects.views.is_empty());
+        assert!(selected.objects.indexes.is_empty());
     }
 
     #[test]
     fn should_drop_identity_sequences_and_sequences_of_ignored_tables() {
-        let sequence = |name: &str, owner: Option<(&str, bool)>| Sequence {
-            name: Named::new("public", name, &format!("public.{name}")),
-            data_type: "bigint".to_string(),
-            start: "1".to_string(),
-            increment: "1".to_string(),
-            minimum: "1".to_string(),
-            maximum: "9223372036854775807".to_string(),
-            cache: "1".to_string(),
-            cycle: false,
-            owner: owner.map(|(table, identity)| SequenceOwner {
-                table: id("public", table),
-                identity,
-            }),
-        };
         let objects = Objects {
             tables: vec![table("public", "orders"), table("public", "queue_jobs")],
             sequences: vec![
-                sequence("orders_id_seq", Some(("orders", false))),
-                sequence("orders_number_seq", Some(("orders", true))),
-                sequence("queue_jobs_id_seq", Some(("queue_jobs", false))),
-                sequence("standalone_seq", None),
+                sequence("public", "orders_id_seq", Some(("orders", false))),
+                sequence("public", "orders_number_seq", Some(("orders", true))),
+                sequence("public", "queue_jobs_id_seq", Some(("queue_jobs", false))),
+                sequence("public", "standalone_seq", None),
             ],
             ..Objects::default()
         };
 
-        let (selected, _) = select(objects, &options(&[], &[], &["queue_jobs"])).unwrap();
+        let selected = select_objects(objects, &options(&[], &[], &["queue_jobs"]));
 
-        let names: Vec<&str> = selected.sequences.iter().map(|s| s.name.id.name.as_str()).collect();
+        let names: Vec<&str> = selected
+            .objects
+            .sequences
+            .iter()
+            .map(|s| s.name.id.name.as_str())
+            .collect();
         assert_eq!(names, ["orders_id_seq", "standalone_seq"]);
     }
 
@@ -410,18 +749,35 @@ mod tests {
         let objects = Objects {
             tables: vec![table("public", "orders")],
             views: vec![
-                view("public", "a_summary", &[("public", "z_base")]),
-                view("public", "z_base", &[("public", "orders")]),
-                view("public", "b_standalone", &[("public", "orders")]),
+                view("public", "a_summary"),
+                view("public", "z_base"),
+                view("public", "b_standalone"),
             ],
             ..Objects::default()
         };
+        let needs = vec![
+            dependency(relation("public", "a_summary"), relation("public", "z_base")),
+            dependency(relation("public", "z_base"), relation("public", "orders")),
+            dependency(relation("public", "b_standalone"), relation("public", "orders")),
+        ];
 
-        let (selected, warnings) = select(objects, &SnapshotOptions::default()).unwrap();
+        let selected = select(fetched(objects, needs), &SnapshotOptions::default()).unwrap();
 
-        let names: Vec<&str> = selected.views.iter().map(|v| v.name.id.name.as_str()).collect();
+        let written: Vec<Slot> = selected
+            .order
+            .iter()
+            .copied()
+            .filter(|s| matches!(s, Slot::View(_)))
+            .collect();
+        let names: Vec<&str> = written
+            .iter()
+            .map(|slot| match slot {
+                Slot::View(index) => selected.objects.views[*index].name.id.name.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
         assert_eq!(names, ["b_standalone", "z_base", "a_summary"]);
-        assert!(warnings.is_empty());
+        assert!(selected.warnings.is_empty());
     }
 
     #[test]
@@ -429,23 +785,209 @@ mod tests {
         let objects = Objects {
             tables: vec![table("public", "orders"), table("public", "queue_jobs")],
             views: vec![
-                view("public", "job_summary", &[("public", "queue_jobs")]),
-                view("public", "job_report", &[("public", "job_summary")]),
-                view("public", "order_summary", &[("public", "orders")]),
+                view("public", "job_summary"),
+                view("public", "job_report"),
+                view("public", "order_summary"),
             ],
             ..Objects::default()
         };
+        let needs = vec![
+            dependency(relation("public", "job_summary"), relation("public", "queue_jobs")),
+            dependency(relation("public", "job_report"), relation("public", "job_summary")),
+            dependency(relation("public", "order_summary"), relation("public", "orders")),
+        ];
 
-        let (selected, warnings) = select(objects, &options(&[], &[], &["queue_jobs"])).unwrap();
+        let selected = select(fetched(objects, needs), &options(&[], &[], &["queue_jobs"])).unwrap();
 
-        let names: Vec<&str> = selected.views.iter().map(|v| v.name.id.name.as_str()).collect();
-        assert_eq!(names, ["order_summary"]);
+        assert_eq!(view_names(&selected.objects), ["order_summary"]);
         assert_eq!(
-            warnings,
+            selected.warnings,
             [
                 "skipped view public.job_report: it reads public.job_summary, which is not part of the snapshot",
                 "skipped view public.job_summary: it reads public.queue_jobs, which is not part of the snapshot",
             ]
         );
+    }
+
+    #[test]
+    fn should_skip_a_view_that_reads_a_function_or_extension_outside_the_snapshot() {
+        let objects = Objects {
+            schemas: vec![schema("public")],
+            tables: vec![table("public", "orders")],
+            views: vec![view("public", "scored"), view("public", "lowered")],
+            functions: vec![function("helpers", "score", "integer")],
+            extensions: vec![extension("citext", "public")],
+            ..Objects::default()
+        };
+        let needs = vec![
+            dependency(
+                relation("public", "scored"),
+                function_ref("helpers", "score", "integer"),
+            ),
+            dependency(relation("public", "lowered"), Ref::Extension("citext".to_string())),
+        ];
+
+        let selected = select(fetched(objects, needs), &options(&["public"], &[], &["citext"])).unwrap();
+
+        assert!(selected.objects.views.is_empty());
+        assert_eq!(
+            selected.warnings,
+            [
+                "skipped extension citext: it matches an exclude pattern",
+                "skipped view public.lowered: it reads extension citext, which is not part of the snapshot",
+                "skipped view public.scored: it reads helpers.score(integer), which is not part of the snapshot",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_refuse_an_object_that_uses_a_type_outside_the_snapshot_naming_both() {
+        let objects = Objects {
+            schemas: vec![schema("app"), schema("shared")],
+            tables: vec![table("app", "orders")],
+            enums: vec![enum_type("shared", "status")],
+            ..Objects::default()
+        };
+        let needs = vec![type_dependency(relation("app", "orders"), type_ref("shared", "status"))];
+
+        let error = select(fetched(objects, needs), &options(&["app"], &[], &[])).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "cannot snapshot app.orders: it uses shared.status, which is not part of the snapshot \
+             (select its schema or stop excluding it)"
+        );
+    }
+
+    #[test]
+    fn should_refuse_each_kind_of_object_that_uses_a_missing_type() {
+        let mut orders = table("app", "orders");
+        orders.constraints = vec![constraint("orders_check", ConstraintKind::Check, None)];
+        let domain = Domain {
+            name: Named::new("app", "code", "app.code"),
+            base_type: "integer".to_string(),
+            collation: None,
+            default: None,
+            not_null: false,
+            constraints: Vec::new(),
+        };
+        let cases = [
+            (
+                Objects {
+                    tables: vec![orders],
+                    ..Objects::default()
+                },
+                Ref::Constraint(id("app", "orders"), "orders_check".to_string()),
+                "constraint orders_check on app.orders",
+            ),
+            (
+                Objects {
+                    domains: vec![domain],
+                    ..Objects::default()
+                },
+                type_ref("app", "code"),
+                "app.code",
+            ),
+            (
+                Objects {
+                    functions: vec![function("app", "label", "integer")],
+                    ..Objects::default()
+                },
+                function_ref("app", "label", "integer"),
+                "app.label(integer)",
+            ),
+        ];
+        for (objects, from, label) in cases {
+            let needs = vec![type_dependency(from, type_ref("elsewhere", "kind"))];
+
+            let error = select(fetched(objects, needs), &SnapshotOptions::default()).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot snapshot {label}: it uses elsewhere.kind, which is not part of the snapshot \
+                     (select its schema or stop excluding it)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn should_say_how_to_select_the_extension_a_kept_object_needs() {
+        let objects = Objects {
+            schemas: vec![schema("app"), schema("ext")],
+            tables: vec![table("app", "members")],
+            extensions: vec![extension("citext", "ext")],
+            ..Objects::default()
+        };
+        let needs = vec![type_dependency(
+            relation("app", "members"),
+            Ref::Extension("citext".to_string()),
+        )];
+
+        let error = select(fetched(objects, needs), &options(&["app"], &[], &[])).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "cannot snapshot app.members: it uses extension citext, which is not part of the snapshot \
+             (add --schema ext to select the extension's schema, or stop excluding the extension)"
+        );
+    }
+
+    #[test]
+    fn should_refuse_a_partition_whose_parent_is_not_part_of_the_snapshot() {
+        let partition = |parent_schema: &str| {
+            let mut child = table("parts", "events_2024");
+            child.partition_of = Some(Partition {
+                parent: id(parent_schema, "events"),
+                parent_sql: format!("{parent_schema}.events"),
+                bound: "DEFAULT".to_string(),
+            });
+            Objects {
+                schemas: vec![schema("app"), schema("parts")],
+                tables: vec![child, table("app", "events")],
+                ..Objects::default()
+            }
+        };
+
+        let error = select(fetched(partition("app"), Vec::new()), &options(&["parts"], &[], &[])).unwrap_err();
+        let kept = select(fetched(partition("app"), Vec::new()), &SnapshotOptions::default()).unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "cannot snapshot parts.events_2024: it uses app.events, which is not part of the snapshot \
+             (select its schema or stop excluding it)"
+        );
+        assert_eq!(table_names(&kept.objects), ["app.events", "parts.events_2024"]);
+    }
+
+    #[test]
+    fn should_not_refuse_an_object_that_merely_calls_something_outside_the_snapshot() {
+        let objects = Objects {
+            tables: vec![table("app", "orders")],
+            ..Objects::default()
+        };
+        let needs = vec![
+            dependency(relation("app", "orders"), function_ref("helpers", "next_id", "")),
+            dependency(relation("app", "orders"), relation("helpers", "ids_seq")),
+        ];
+
+        let selected = select(fetched(objects, needs), &SnapshotOptions::default()).unwrap();
+
+        assert_eq!(table_names(&selected.objects), ["app.orders"]);
+    }
+
+    #[test]
+    fn should_order_what_remains_by_what_it_needs() {
+        let mut orders = table("public", "a_orders");
+        orders.constraints = vec![foreign_key("a_orders_fk", relation("public", "z_users"))];
+        let objects = Objects {
+            tables: vec![orders, table("public", "z_users")],
+            ..Objects::default()
+        };
+
+        let selected = select_objects(objects, &SnapshotOptions::default());
+
+        assert_eq!(selected.order, [Slot::Table(0), Slot::Table(1), Slot::Constraint(0, 0)]);
     }
 }

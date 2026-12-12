@@ -19,7 +19,7 @@ use scythe_core::parser::{QueryCommand, parse_query_with_dialect};
 use scythe_lint::{QueryViolation, RuleRegistry, Severity};
 
 use super::shared::{
-    MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource, config_dir, has_unannotated_sql, redact_url_password,
+    MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource, config_dir, describe_connection, has_unannotated_sql,
     resolve_and_load_schema, resolve_contained_output, resolve_globs, split_query_file, validate_schema_source,
 };
 
@@ -2368,7 +2368,7 @@ fn verify_against_database(
             .map_err(|e| {
                 format!(
                     "failed to connect to '{}': {}",
-                    redact_url_password(url),
+                    describe_connection(url),
                     scythe_inspect::error::error_chain(&e)
                 )
             })?;

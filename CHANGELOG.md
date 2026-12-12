@@ -11,12 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `scythe snapshot` writes a live PostgreSQL schema as a deterministic DDL file usable as `schema` input, for
   objects the migrations cannot rebuild: extensions, tables another tool creates at run time. It reads the
-  catalog directly (no `pg_dump`) and writes schemas, extensions, enum, domain and composite types, sequences,
-  tables with defaults, generated and identity columns and constraints, functions, views, materialized views
-  and indexes, optionally with comments, sorted by name so the file can be committed. `--schema`,
-  `--exclude-schema`, `--exclude` and `[check] ignore_objects` choose the objects; a view that reads a
-  left-out object is left out with a warning. `--check` compares the file with the database and exits 2 when
-  it is stale (issue #356).
+  catalog directly (no `pg_dump`) in one read-only `REPEATABLE READ` transaction and writes schemas,
+  extensions, enum, domain (with collations and `NOT VALID` constraints), composite and range types,
+  sequences (with `OWNED BY` and identity options), tables (defaults, generated and identity columns,
+  collations, constraints, partitioning as `PARTITION BY` / `PARTITION OF`), functions, views, materialized
+  views and indexes, optionally with comments. Objects are written in dependency order, so a check or
+  default that calls a function, a type built on another type and a function over a view all replay;
+  extension members count as available while the extension is written, and an extension follows the ones it
+  requires. An index on a partitioned table is written once, on the table, and a partition whose parent is
+  not selected is an error. `--schema`, `--exclude-schema`, `--exclude` and
+  `[check] ignore_objects` choose the objects. Every foreign key, extension, base type or view that is left
+  out is reported as a warning, and a table, type or function that uses a type from a schema that is not
+  selected is an error naming both. `--check` ignores line-ending differences, shows the first differing
+  line (expected and actual) and exits 2 when the file is stale (issue #356).
 - `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
   only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose
   `StatementBegin` / `StatementEnd` markers), or the `*.up.sql` files of paired `*.up.sql` /
@@ -42,6 +49,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scythe check` and `scythe snapshot` no longer print any part of a database connection string when they
+  fail to connect: the error names only the host, port, database and user (issue #356).
+- Schema replay reads `CREATE TABLE ... PARTITION OF` partitions with their parent's columns, accepts
+  `GENERATED ALWAYS AS (...) VIRTUAL` (PostgreSQL 18) as a generated column, and ignores
+  `ALTER DOMAIN ... ADD CONSTRAINT` (a `NOT NULL` one still changes the domain) instead of failing on it, and
+  reads `virtual` after a parenthesis as a generated-column keyword only in `CREATE TABLE` and
+  `ALTER TABLE` (issue #356).
 - Backtick-quoted identifiers are recognised when schema SQL is scanned before parsing for MySQL and
   SQLite, so `` `t#1` `` in MySQL no longer starts a comment. MySQL `# ...` comments are recognised too,
   so a quote or semicolon inside one no longer opens a string or splits a statement, and a `#` comment

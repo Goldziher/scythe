@@ -348,13 +348,35 @@ scythe snapshot --database-url "$DATABASE_URL" --schema public -o schema/externa
 | `--check` | false | Compare the DDL with the `--output` file instead of writing it. Exits 2 when they differ, naming the first differing line; exits 1 when the file does not exist. Requires `--output` |
 | `-c, --config <PATH>` | `scythe.toml` when it exists | Path to config file, read for `[check] ignore_objects`. An explicit path must exist |
 
-The file holds, in an order that replays: schemas, extensions, enum, domain and composite types, sequences, tables (with defaults, generated and identity columns, primary-key and unique constraints), check and foreign-key constraints, functions and procedures (with their bodies), views and materialized views, and indexes. Partitioned, partition and foreign tables are written as plain tables. Triggers, rules, policies, grants, ownership, exclusion constraints and storage parameters do not change what scythe infers from a schema and are not written. Objects an extension owns are not written; `CREATE EXTENSION` is.
+The file is written in dependency order (one topological order over everything it holds, ties broken by kind and then by name), after `SET check_function_bodies = false;`, so a `CHECK` or `DEFAULT` that calls a function, a type built on another type, a domain over a composite, a function that returns a view's rows and a `LANGUAGE sql` function that reads a view all replay. A dependency on an object an extension owns counts as available while the extension itself is written. Extensions are written after the extensions they require.
 
-Every name is schema qualified and objects are sorted by name, so the file changes only when the schema does and can be committed and diffed. Run it with `--check` in CI to fail when the database and the committed file drift apart.
+Objects that wait for each other cannot be ordered. `pg_dump` breaks some of those cycles with shell types; a snapshot does not, so a `DEFAULT` or a domain `CHECK` that calls a function whose signature uses the type, and a range type and its canonical function, are written last, in name order, with a warning that names the objects that wait for each other.
 
-The glob syntax and the objects it matches are those of [`[check] ignore_objects`](/scythe/guide/configuration/#check). A foreign key to a left-out table is left out, and so is a view that reads a left-out object (and any view that reads that view): `scythe snapshot` prints a warning naming each one, because replaying such a view would fail on a relation that is not in the file.
+What is written:
 
-The session's `search_path` is set to `pg_catalog` on the connection the snapshot uses, so output does not depend on the role that runs it.
+- schemas, and `CREATE EXTENSION` for extensions whose schema is selected;
+- enum, domain (with `COLLATE`, defaults, `NOT NULL`, and `NOT VALID` constraints as `ALTER DOMAIN ... ADD CONSTRAINT ... NOT VALID`), composite and range types (the implicit multirange type comes with the range);
+- sequences, with `ALTER SEQUENCE ... OWNED BY` for the ones a column owns; the sequence of an identity column is not written, its non-default options are written on the column (`GENERATED ... AS IDENTITY (START WITH ...)`);
+- tables (foreign tables as ordinary tables, so scythe can type their columns), with defaults, stored and virtual generated columns, identity columns, column collations that differ from the type's, primary key, unique and check constraints, and foreign keys; partitioned tables as `PARTITION BY` and partitions as `PARTITION OF ... FOR VALUES` (a constraint a partition inherits is not repeated, and neither is an index a partition inherits: the index on the partitioned table is written once);
+- functions and procedures with their bodies, views, materialized views and indexes (including the indexes of a materialized view);
+- with `--comments`, `COMMENT ON` for tables, views and columns.
+
+What is not written: triggers, rules, policies, grants, ownership, exclusion constraints, storage parameters, event triggers, casts, operators and other objects that do not change what scythe infers from a schema; base types (`CREATE TYPE ... (INPUT = ...)`), which a snapshot cannot write; objects an extension owns (`CREATE EXTENSION` is written instead).
+
+Every name is schema qualified and objects are sorted by name, so the file changes only when the schema does and can be committed and diffed. Run it with `--check` in CI to fail when the database and the committed file drift apart; line endings are ignored in the comparison, and the output shows the first differing line, as expected (database) and actual (file).
+
+The glob syntax and the objects it matches are those of [`[check] ignore_objects`](/scythe/guide/configuration/#check). Each object left out of the file because of what is not selected is reported as a warning on stderr:
+
+- a foreign key to a table that is left out;
+- a view that reads a left-out object, and any view that reads that view;
+- an extension whose schema is not selected, or that matches an exclude pattern;
+- a base type.
+
+A table, type, function or check constraint that uses a type from a schema that is not selected is an error naming both, because the file could not be replayed without it: select that schema or stop excluding it. So is a partition whose parent table is not selected, and so is a column of a type that an extension owns when the extension is left out; that error names the extension's schema, to select with `--schema`.
+
+The snapshot reads in one `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction with `SET LOCAL search_path = pg_catalog`, so the file is one consistent view of the catalog and does not depend on the role that runs it; the session's own settings are untouched. The connection uses no TLS, as `scythe inspect` does; reach a database that requires it through a tunnel or a local proxy.
+
+A default `scythe.toml` that cannot be parsed is set aside with a warning when `--config` is not given; an explicit `--config` that cannot be read is an error. A failed connection prints the host, port, database and user, never the connection string.
 
 ## Exit Codes
 

@@ -439,20 +439,43 @@ pub fn dialect_from_config(config_path: &str) -> Result<Option<String>, String> 
         .map(|e| engine_to_sqruff_dialect(e).to_string()))
 }
 
-/// Redact the password component of a connection URL like
-/// `postgres://user:secret@host:5432/db` before it is printed to stderr, a
-/// log line, or a CI console — never the URL itself.
+/// Describe where a connection string points -- its host, port, database and
+/// user -- for an error message, a log line or a CI console. The connection
+/// string itself is never printed: a password can be anywhere in it (the
+/// userinfo of a URL, a `?password=` parameter, a `password=` keyword).
 ///
-/// Only the password between `:` and `@` in the userinfo component is
-/// replaced with `***`; the scheme, username, host, port, path, and query
-/// string are left intact so the message stays useful for debugging. URLs
-/// with no `user:password@` component (or non-URL strings) are returned
-/// unchanged since there is nothing to redact.
-pub fn redact_url_password(url: &str) -> String {
-    let Ok(re) = regex::Regex::new(r"(?P<prefix>://[^:/?#@\s]+):[^@/?#\s]+@") else {
-        return url.to_string();
+/// A string that does not parse is described as such; the parser's own message
+/// is what `tokio_postgres::connect` reports for it.
+pub fn describe_connection(connection: &str) -> String {
+    let Ok(config) = connection.parse::<tokio_postgres::Config>() else {
+        return "<unparsable connection string>".to_string();
     };
-    re.replace(url, "${prefix}:***@").into_owned()
+    let hosts: Vec<String> = config.get_hosts().iter().map(host_name).collect();
+    let ports: Vec<String> = config.get_ports().iter().map(u16::to_string).collect();
+    let parts = [
+        ("host", hosts.join(",")),
+        ("port", ports.join(",")),
+        ("dbname", config.get_dbname().unwrap_or_default().to_string()),
+        ("user", config.get_user().unwrap_or_default().to_string()),
+    ];
+    let described: Vec<String> = parts
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    if described.is_empty() {
+        "<no connection details>".to_string()
+    } else {
+        described.join(" ")
+    }
+}
+
+fn host_name(host: &tokio_postgres::config::Host) -> String {
+    match host {
+        tokio_postgres::config::Host::Tcp(name) => name.clone(),
+        #[cfg(unix)]
+        tokio_postgres::config::Host::Unix(path) => path.display().to_string(),
+    }
 }
 
 /// The directory a `scythe.toml` config file lives in. `schema`/`queries`
@@ -1566,28 +1589,36 @@ mod tests {
     }
 
     #[test]
-    fn redact_url_password_masks_password_only() {
-        let redacted = redact_url_password("postgres://scythe:hunter2@localhost:5432/mydb?sslmode=disable");
-        assert_eq!(redacted, "postgres://scythe:***@localhost:5432/mydb?sslmode=disable");
-        assert!(!redacted.contains("hunter2"), "password must not survive redaction");
+    fn describe_connection_names_the_target_of_each_connection_form_without_the_password() {
+        let cases = [
+            (
+                "postgres://scythe:hunter2@localhost:5432/mydb?sslmode=disable",
+                "host=localhost port=5432 dbname=mydb user=scythe",
+            ),
+            (
+                "host=localhost port=5432 dbname=mydb user=scythe password=hunter2",
+                "host=localhost port=5432 dbname=mydb user=scythe",
+            ),
+            (
+                "postgres://scythe@127.0.0.1:1/shop?password=hunter2",
+                "host=127.0.0.1 port=1 dbname=shop user=scythe",
+            ),
+            ("postgres://localhost/mydb", "host=localhost port=5432 dbname=mydb"),
+        ];
+        for (connection, expected) in cases {
+            let described = describe_connection(connection);
+
+            assert_eq!(described, expected, "{connection}");
+            assert!(!described.contains("hunter2"), "{connection}");
+        }
     }
 
     #[test]
-    fn redact_url_password_leaves_urls_without_password_unchanged() {
+    fn describe_connection_does_not_echo_a_string_it_cannot_parse() {
         assert_eq!(
-            redact_url_password("postgres://localhost:5432/mydb"),
-            "postgres://localhost:5432/mydb"
+            describe_connection("not a url at all"),
+            "<unparsable connection string>"
         );
-        assert_eq!(
-            redact_url_password("postgres://scythe@localhost:5432/mydb"),
-            "postgres://scythe@localhost:5432/mydb"
-        );
-    }
-
-    #[test]
-    fn redact_url_password_leaves_non_url_strings_unchanged() {
-        assert_eq!(redact_url_password("not a url at all"), "not a url at all");
-        assert_eq!(redact_url_password(""), "");
     }
 
     /// Absolute patterns pass through untouched regardless of `base_dir`.

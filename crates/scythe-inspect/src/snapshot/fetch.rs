@@ -1,25 +1,32 @@
 //! Read the objects of a live PostgreSQL database out of `pg_catalog`.
 //!
-//! All of the snapshot's I/O is here. The session's `search_path` is set to
-//! `pg_catalog` first: `format_type`, `pg_get_expr`, `pg_get_viewdef` and the
-//! other deparsers omit the schema of anything visible on the search path, so
-//! with the connection's own path the same database would print differently
-//! for two roles. With `pg_catalog` alone every other object is schema
-//! qualified, as `pg_dump` writes it.
+//! All of the snapshot's I/O is here. Every query runs in one `REPEATABLE READ`,
+//! read-only transaction, so the objects and the dependencies between them come
+//! from the same moment, and with `search_path` set to `pg_catalog` for the
+//! transaction: `format_type`, `pg_get_expr`, `pg_get_viewdef` and the other
+//! deparsers omit the schema of anything visible on the search path, so with
+//! the connection's own path the same database would print differently for two
+//! roles. With `pg_catalog` alone every other object is schema qualified, as
+//! `pg_dump` writes it. The transaction ends with the read, so the session's
+//! own settings are left as they were.
+//!
+//! The client has to be idle: the read begins a transaction of its own, so a
+//! transaction that is already open on the connection makes it fail.
 //!
 //! Objects owned by an extension are left out: `CREATE EXTENSION` recreates
 //! them. `public` is read like any other schema; selecting schemas is
 //! [`super::select`]'s job.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use tokio_postgres::{Client, Row};
 
 use crate::error::InspectError;
 
 use super::model::{
-    Column, ColumnValue, Composite, CompositeField, Constraint, ConstraintKind, Domain, EnumType, Extension, Function,
-    Index, Named, ObjectId, Objects, Schema, Sequence, SequenceOwner, Table, View,
+    Column, ColumnValue, Composite, CompositeField, Constraint, ConstraintKind, Dependency, Domain, DomainConstraint,
+    EnumType, Extension, Fetched, Function, Index, Named, ObjectId, Objects, Partition, RangeType, Ref, Schema,
+    Sequence, SequenceOwner, SequenceParams, Table, View,
 };
 
 /// Label used for the `check_id` of any [`InspectError::Query`] raised here.
@@ -33,8 +40,18 @@ const RELATION_NAME: &str = "n.nspname::text AS schema, c.relname::text AS name,
      quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS sql_name";
 
 /// Relation kinds written as `CREATE TABLE`: ordinary, partitioned and foreign
-/// tables. Partitions are plain tables of their own here.
+/// tables.
 const TABLE_KINDS: &str = "'r', 'p', 'f'";
+
+/// The first server version with multirange types, and with them
+/// `pg_range.rngmultitypid`.
+const MULTIRANGE_VERSION: i32 = 140_000;
+
+/// Starts the transaction every query of a snapshot runs in.
+const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog";
+
+/// The suffix `pg_get_constraintdef` gives a constraint that is not valid.
+const NOT_VALID: &str = " NOT VALID";
 
 /// A clause that is true unless the object `oid` of system catalog `class` is a
 /// member of an extension.
@@ -42,6 +59,31 @@ fn not_extension_member(class: &str, oid: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM pg_depend ext WHERE ext.classid = '{class}'::regclass \
          AND ext.objid = {oid} AND ext.deptype = 'e')"
+    )
+}
+
+/// `quote_ident(schema) || '.' || quote_ident(name)`.
+fn qualified_sql(schema: &str, name: &str) -> String {
+    format!("quote_ident({schema}) || '.' || quote_ident({name})")
+}
+
+/// A scalar subquery for the collation `collation` as `schema.name`, or NULL
+/// when it is `default_collation`, the one the type brings with it.
+fn collation_name(collation: &str, default_collation: &str) -> String {
+    format!(
+        "(SELECT {} FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace \
+         WHERE co.oid = {collation} AND {collation} <> {default_collation})",
+        qualified_sql("cn.nspname", "co.collname")
+    )
+}
+
+/// A scalar subquery for the function `function` as `schema.name`, or NULL
+/// when there is none.
+fn function_name(function: &str) -> String {
+    format!(
+        "(SELECT {} FROM pg_proc fp JOIN pg_namespace fns ON fns.oid = fp.pronamespace \
+         WHERE fp.oid = {function}::oid)",
+        qualified_sql("fns.nspname", "fp.proname")
     )
 }
 
@@ -69,25 +111,55 @@ fn named(row: &Row) -> Named {
     )
 }
 
-/// Read every user-visible object of the database behind `client`.
-pub(crate) async fn fetch(client: &Client) -> Result<Objects, InspectError> {
-    client
-        .batch_execute("SET search_path = pg_catalog")
+/// Read every user-visible object of the database behind `client`, and how they
+/// depend on each other.
+pub(crate) async fn fetch(client: &Client) -> Result<Fetched, InspectError> {
+    let read = async {
+        client
+            .batch_execute(BEGIN)
+            .await
+            .map_err(|error| query_error("session", error))?;
+        fetch_all(client).await
+    }
+    .await;
+    // A failed read is the error to report; the transaction only has to end.
+    let end = client
+        .batch_execute(if read.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .await
-        .map_err(|error| query_error("session", error))?;
+        .map_err(|error| query_error("session", error));
+    let fetched = read?;
+    end?;
+    Ok(fetched)
+}
 
-    Ok(Objects {
+async fn fetch_all(client: &Client) -> Result<Fetched, InspectError> {
+    let multirange = server_version(client).await? >= MULTIRANGE_VERSION;
+    let objects = Objects {
         schemas: fetch_schemas(client).await?,
         extensions: fetch_extensions(client).await?,
         enums: fetch_enums(client).await?,
         domains: fetch_domains(client).await?,
         composites: fetch_composites(client).await?,
+        ranges: fetch_ranges(client, multirange).await?,
         sequences: fetch_sequences(client).await?,
         tables: fetch_tables(client).await?,
         indexes: fetch_indexes(client).await?,
         views: fetch_views(client).await?,
         functions: fetch_functions(client).await?,
+    };
+    Ok(Fetched {
+        objects,
+        dependencies: fetch_dependencies(client, multirange).await?,
+        base_types: fetch_base_types(client).await?,
     })
+}
+
+async fn server_version(client: &Client) -> Result<i32, InspectError> {
+    let row = client
+        .query_one("SELECT current_setting('server_version_num')::int4", &[])
+        .await
+        .map_err(|error| query_error("version", error))?;
+    Ok(row.get(0))
 }
 
 fn schema_of(name: String, sql: String) -> Schema {
@@ -126,14 +198,15 @@ async fn fetch_extensions(client: &Client) -> Result<Vec<Extension>, InspectErro
 async fn fetch_enums(client: &Client) -> Result<Vec<EnumType>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, t.typname::text AS name, \
-         quote_ident(n.nspname) || '.' || quote_ident(t.typname) AS sql_name, \
-         coalesce(array_agg(e.enumlabel::text ORDER BY e.enumsortorder) \
+         {} AS sql_name, \
+         coalesce(array_agg(quote_literal(e.enumlabel::text) ORDER BY e.enumsortorder) \
                   FILTER (WHERE e.enumlabel IS NOT NULL), ARRAY[]::text[]) AS labels \
          FROM pg_type t \
          JOIN pg_namespace n ON n.oid = t.typnamespace \
          LEFT JOIN pg_enum e ON e.enumtypid = t.oid \
          WHERE t.typtype = 'e' AND {USER_SCHEMA} AND {} \
          GROUP BY n.nspname, t.typname",
+        qualified_sql("n.nspname", "t.typname"),
         not_extension_member("pg_type", "t.oid")
     );
     let rows = query(client, "enums", &sql).await?;
@@ -149,28 +222,59 @@ async fn fetch_enums(client: &Client) -> Result<Vec<EnumType>, InspectError> {
 async fn fetch_domains(client: &Client) -> Result<Vec<Domain>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, t.typname::text AS name, \
-         quote_ident(n.nspname) || '.' || quote_ident(t.typname) AS sql_name, \
+         {} AS sql_name, \
          format_type(t.typbasetype, t.typtypmod) AS base_type, \
-         pg_get_expr(t.typdefaultbin, 0) AS default_expr, t.typnotnull AS not_null, \
-         coalesce((SELECT array_agg('CONSTRAINT ' || quote_ident(c.conname) || ' ' \
-                                    || pg_get_constraintdef(c.oid) ORDER BY c.conname) \
-                   FROM pg_constraint c WHERE c.contypid = t.oid AND c.contype = 'c'), \
-                  ARRAY[]::text[]) AS constraints \
-         FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+         {} AS collation, \
+         pg_get_expr(t.typdefaultbin, 0) AS default_expr, t.typnotnull AS not_null \
+         FROM pg_type t \
+         JOIN pg_namespace n ON n.oid = t.typnamespace \
+         JOIN pg_type bt ON bt.oid = t.typbasetype \
          WHERE t.typtype = 'd' AND {USER_SCHEMA} AND {}",
+        qualified_sql("n.nspname", "t.typname"),
+        collation_name("t.typcollation", "bt.typcollation"),
         not_extension_member("pg_type", "t.oid")
     );
     let rows = query(client, "domains", &sql).await?;
+    let mut constraints = fetch_domain_constraints(client).await?;
     Ok(rows
         .iter()
-        .map(|row| Domain {
-            name: named(row),
-            base_type: row.get("base_type"),
-            default: row.get("default_expr"),
-            not_null: row.get("not_null"),
-            constraints: row.get("constraints"),
+        .map(|row| {
+            let name = named(row);
+            Domain {
+                constraints: constraints.remove(&name.id).unwrap_or_default(),
+                name,
+                base_type: row.get("base_type"),
+                collation: row.get("collation"),
+                default: row.get("default_expr"),
+                not_null: row.get("not_null"),
+            }
         })
         .collect())
+}
+
+async fn fetch_domain_constraints(client: &Client) -> Result<BTreeMap<ObjectId, Vec<DomainConstraint>>, InspectError> {
+    let sql = format!(
+        "SELECT n.nspname::text AS schema, t.typname::text AS name, c.conname::text AS constraint_name, \
+         quote_ident(c.conname) AS constraint_sql, pg_get_constraintdef(c.oid) AS definition, \
+         c.convalidated AS valid \
+         FROM pg_constraint c \
+         JOIN pg_type t ON t.oid = c.contypid \
+         JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE c.contype = 'c' AND t.typtype = 'd' AND {USER_SCHEMA} AND {}",
+        not_extension_member("pg_type", "t.oid")
+    );
+    let rows = query(client, "domain-constraints", &sql).await?;
+    let mut constraints: BTreeMap<ObjectId, Vec<DomainConstraint>> = BTreeMap::new();
+    for row in &rows {
+        let definition: String = row.get("definition");
+        constraints.entry(object_id(row)).or_default().push(DomainConstraint {
+            name: row.get("constraint_name"),
+            sql_name: row.get("constraint_sql"),
+            definition: definition.strip_suffix(NOT_VALID).unwrap_or(&definition).to_string(),
+            valid: row.get("valid"),
+        });
+    }
+    Ok(constraints)
 }
 
 async fn fetch_composites(client: &Client) -> Result<Vec<Composite>, InspectError> {
@@ -202,25 +306,101 @@ async fn fetch_composites(client: &Client) -> Result<Vec<Composite>, InspectErro
     Ok(composites.into_values().collect())
 }
 
+/// Range types. The multirange type PostgreSQL 14 and later creates with each
+/// is named explicitly, so replaying the snapshot there creates the same one.
+async fn fetch_ranges(client: &Client, multirange: bool) -> Result<Vec<RangeType>, InspectError> {
+    let multirange_name = if multirange {
+        "(SELECT quote_ident(m.typname) FROM pg_type m WHERE m.oid = r.rngmultitypid)"
+    } else {
+        "NULL::text"
+    };
+    let sql = format!(
+        "SELECT n.nspname::text AS schema, t.typname::text AS name, {} AS sql_name, \
+         format_type(r.rngsubtype, NULL) AS subtype, \
+         (SELECT {} FROM pg_opclass oc JOIN pg_namespace ocn ON ocn.oid = oc.opcnamespace \
+          WHERE oc.oid = r.rngsubopc AND NOT oc.opcdefault) AS opclass, \
+         {} AS collation, {} AS canonical, {} AS subtype_diff, {multirange_name} AS multirange_name \
+         FROM pg_range r \
+         JOIN pg_type t ON t.oid = r.rngtypid \
+         JOIN pg_type st ON st.oid = r.rngsubtype \
+         JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE {USER_SCHEMA} AND {}",
+        qualified_sql("n.nspname", "t.typname"),
+        qualified_sql("ocn.nspname", "oc.opcname"),
+        collation_name("r.rngcollation", "st.typcollation"),
+        function_name("r.rngcanonical"),
+        function_name("r.rngsubdiff"),
+        not_extension_member("pg_type", "t.oid")
+    );
+    let rows = query(client, "ranges", &sql).await?;
+    Ok(rows
+        .iter()
+        .map(|row| RangeType {
+            name: named(row),
+            subtype: row.get("subtype"),
+            opclass: row.get("opclass"),
+            collation: row.get("collation"),
+            canonical: row.get("canonical"),
+            subtype_diff: row.get("subtype_diff"),
+            multirange_name: row.get("multirange_name"),
+        })
+        .collect())
+}
+
+/// User-defined base types, which have no `CREATE` PostgreSQL can deparse. An
+/// array type belongs to its element type and is not one of them.
+async fn fetch_base_types(client: &Client) -> Result<Vec<ObjectId>, InspectError> {
+    let sql = format!(
+        "SELECT n.nspname::text AS schema, t.typname::text AS name \
+         FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE t.typtype = 'b' AND {USER_SCHEMA} AND {} \
+           AND NOT EXISTS (SELECT 1 FROM pg_type element WHERE element.typarray = t.oid)",
+        not_extension_member("pg_type", "t.oid")
+    );
+    let rows = query(client, "base-types", &sql).await?;
+    Ok(rows.iter().map(object_id).collect())
+}
+
+/// The sequence parameters in the columns `{prefix}data_type`,
+/// `{prefix}start_value`, `{prefix}increment_by`, `{prefix}min_value`,
+/// `{prefix}max_value`, `{prefix}cache_size` and `{prefix}cycles` of `row`.
+fn sequence_params(row: &Row, prefix: &str) -> SequenceParams {
+    let text = |column: &str| row.get::<_, String>(format!("{prefix}{column}").as_str());
+    SequenceParams {
+        data_type: text("data_type"),
+        start: text("start_value"),
+        increment: text("increment_by"),
+        minimum: text("min_value"),
+        maximum: text("max_value"),
+        cache: text("cache_size"),
+        cycle: row.get::<_, bool>(format!("{prefix}cycles").as_str()),
+    }
+}
+
 async fn fetch_sequences(client: &Client) -> Result<Vec<Sequence>, InspectError> {
     let sql = format!(
         "SELECT {RELATION_NAME}, format_type(s.seqtypid, NULL) AS data_type, \
          s.seqstart::text AS start_value, s.seqincrement::text AS increment_by, \
          s.seqmin::text AS min_value, s.seqmax::text AS max_value, \
          s.seqcache::text AS cache_size, s.seqcycle AS cycles, \
-         owner.schema AS owner_schema, owner.name AS owner_name, owner.kind AS owner_kind \
+         owner.schema AS owner_schema, owner.name AS owner_name, \
+         owner.column_sql AS owner_column, owner.kind AS owner_kind \
          FROM pg_sequence s \
          JOIN pg_class c ON c.oid = s.seqrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN LATERAL ( \
-             SELECT tn.nspname::text AS schema, t.relname::text AS name, d.deptype::text AS kind \
+             SELECT tn.nspname::text AS schema, t.relname::text AS name, \
+                    {} || '.' || quote_ident(a.attname) AS column_sql, d.deptype::text AS kind \
              FROM pg_depend d \
              JOIN pg_class t ON t.oid = d.refobjid \
              JOIN pg_namespace tn ON tn.oid = t.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid \
              WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass \
-               AND d.objid = c.oid AND d.deptype IN ('a', 'i') \
+               AND d.objid = c.oid AND d.deptype IN ('a', 'i') AND d.refobjsubid > 0 AND {} \
              LIMIT 1) owner ON true \
          WHERE c.relkind = 'S' AND {USER_SCHEMA} AND {}",
+        qualified_sql("tn.nspname", "t.relname"),
+        not_extension_member("pg_class", "t.oid"),
         not_extension_member("pg_class", "c.oid")
     );
     let rows = query(client, "sequences", &sql).await?;
@@ -228,13 +408,7 @@ async fn fetch_sequences(client: &Client) -> Result<Vec<Sequence>, InspectError>
         .iter()
         .map(|row| Sequence {
             name: named(row),
-            data_type: row.get("data_type"),
-            start: row.get("start_value"),
-            increment: row.get("increment_by"),
-            minimum: row.get("min_value"),
-            maximum: row.get("max_value"),
-            cache: row.get("cache_size"),
-            cycle: row.get("cycles"),
+            params: sequence_params(row, ""),
             owner: sequence_owner(row),
         })
         .collect())
@@ -243,34 +417,35 @@ async fn fetch_sequences(client: &Client) -> Result<Vec<Sequence>, InspectError>
 fn sequence_owner(row: &Row) -> Option<SequenceOwner> {
     let schema: Option<String> = row.get("owner_schema");
     let name: Option<String> = row.get("owner_name");
+    let column_sql: Option<String> = row.get("owner_column");
     let kind: Option<String> = row.get("owner_kind");
     Some(SequenceOwner {
         table: ObjectId::new(schema?, name?),
+        column_sql: column_sql?,
         identity: kind? == "i",
     })
 }
 
 async fn fetch_tables(client: &Client) -> Result<Vec<Table>, InspectError> {
     let table_sql = format!(
-        "SELECT {RELATION_NAME}, obj_description(c.oid, 'pg_class') AS comment \
-         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+        "SELECT {RELATION_NAME}, quote_literal(obj_description(c.oid, 'pg_class')) AS comment, \
+         CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END AS partition_key, \
+         CASE WHEN c.relispartition THEN pg_get_expr(c.relpartbound, c.oid) END AS partition_bound, \
+         pn.nspname::text AS parent_schema, pc.relname::text AS parent_name, \
+         {} AS parent_sql \
+         FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_inherits i ON i.inhrelid = c.oid AND c.relispartition AND c.relkind IN ('r', 'p') \
+         LEFT JOIN pg_class pc ON pc.oid = i.inhparent \
+         LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace \
          WHERE c.relkind IN ({TABLE_KINDS}) AND {USER_SCHEMA} AND {}",
+        qualified_sql("pn.nspname", "pc.relname"),
         not_extension_member("pg_class", "c.oid")
     );
     let mut tables: BTreeMap<ObjectId, Table> = query(client, "tables", &table_sql)
         .await?
         .iter()
-        .map(|row| {
-            (
-                object_id(row),
-                Table {
-                    name: named(row),
-                    columns: Vec::new(),
-                    constraints: Vec::new(),
-                    comment: row.get("comment"),
-                },
-            )
-        })
+        .map(|row| (object_id(row), table(row)))
         .collect();
 
     for row in &fetch_column_rows(client).await? {
@@ -286,20 +461,58 @@ async fn fetch_tables(client: &Client) -> Result<Vec<Table>, InspectError> {
     Ok(tables.into_values().collect())
 }
 
+fn table(row: &Row) -> Table {
+    let parent_schema: Option<String> = row.get("parent_schema");
+    let parent_name: Option<String> = row.get("parent_name");
+    let parent_sql: Option<String> = row.get("parent_sql");
+    let bound: Option<String> = row.get("partition_bound");
+    let partition_of = match (parent_schema, parent_name, parent_sql, bound) {
+        (Some(schema), Some(name), Some(parent_sql), Some(bound)) => Some(Partition {
+            parent: ObjectId::new(schema, name),
+            parent_sql,
+            bound,
+        }),
+        _ => None,
+    };
+    Table {
+        name: named(row),
+        columns: Vec::new(),
+        constraints: Vec::new(),
+        comment: row.get("comment"),
+        partition_key: row.get("partition_key"),
+        partition_of,
+    }
+}
+
 async fn fetch_column_rows(client: &Client) -> Result<Vec<Row>, InspectError> {
     let sql = format!(
         "SELECT {RELATION_NAME}, quote_ident(a.attname) AS column_name, \
-         format_type(a.atttypid, a.atttypmod) AS column_type, a.attnotnull AS not_null, \
+         format_type(a.atttypid, a.atttypmod) AS column_type, \
+         {} AS collation, a.attnotnull AS not_null, \
          a.attgenerated::text AS generated, a.attidentity::text AS identity, \
          pg_get_expr(d.adbin, d.adrelid) AS default_expr, \
-         col_description(c.oid, a.attnum) AS comment \
+         quote_literal(col_description(c.oid, a.attnum)) AS comment, \
+         seq.data_type AS seq_data_type, seq.start_value AS seq_start_value, \
+         seq.increment_by AS seq_increment_by, seq.min_value AS seq_min_value, \
+         seq.max_value AS seq_max_value, seq.cache_size AS seq_cache_size, seq.cycles AS seq_cycles \
          FROM pg_attribute a \
          JOIN pg_class c ON c.oid = a.attrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_type ty ON ty.oid = a.atttypid \
          LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+         LEFT JOIN LATERAL ( \
+             SELECT format_type(s.seqtypid, NULL) AS data_type, s.seqstart::text AS start_value, \
+                    s.seqincrement::text AS increment_by, s.seqmin::text AS min_value, \
+                    s.seqmax::text AS max_value, s.seqcache::text AS cache_size, s.seqcycle AS cycles \
+             FROM pg_depend sd JOIN pg_sequence s ON s.seqrelid = sd.objid \
+             WHERE a.attidentity <> '' AND sd.classid = 'pg_class'::regclass \
+               AND sd.refclassid = 'pg_class'::regclass AND sd.refobjid = a.attrelid \
+               AND sd.refobjsubid = a.attnum AND sd.deptype = 'i' \
+             LIMIT 1) seq ON true \
          WHERE c.relkind IN ({TABLE_KINDS}) AND a.attnum > 0 AND NOT a.attisdropped \
            AND {USER_SCHEMA} AND {} \
          ORDER BY n.nspname, c.relname, a.attnum",
+        collation_name("a.attcollation", "ty.typcollation"),
         not_extension_member("pg_class", "c.oid")
     );
     query(client, "columns", &sql).await
@@ -310,8 +523,14 @@ fn column(row: &Row) -> Column {
     let generated: String = row.get("generated");
     let default: Option<String> = row.get("default_expr");
     let value = match (identity.as_str(), generated.as_str(), default) {
-        ("a", _, _) => Some(ColumnValue::Identity { always: true }),
-        ("d", _, _) => Some(ColumnValue::Identity { always: false }),
+        ("a", _, _) => Some(ColumnValue::Identity {
+            always: true,
+            options: identity_options(row),
+        }),
+        ("d", _, _) => Some(ColumnValue::Identity {
+            always: false,
+            options: identity_options(row),
+        }),
         (_, "s", Some(expression)) => Some(ColumnValue::Generated {
             expression,
             stored: true,
@@ -326,27 +545,44 @@ fn column(row: &Row) -> Column {
     Column {
         sql_name: row.get("column_name"),
         sql_type: row.get("column_type"),
+        collation: row.get("collation"),
         not_null: row.get("not_null"),
         value,
         comment: row.get("comment"),
     }
 }
 
-/// Primary-key, unique, check and foreign-key constraints. Exclusion
-/// constraints and constraint triggers have no `CREATE TABLE` form scythe's
-/// schema reader accepts and are not part of a snapshot.
+/// The options of an identity column's sequence, when they are not the
+/// defaults. A column without a readable sequence has none to write.
+fn identity_options(row: &Row) -> Option<String> {
+    row.get::<_, Option<String>>("seq_data_type")?;
+    sequence_params(row, "seq_").identity_options()
+}
+
+/// Primary-key, unique, check and foreign-key constraints a table declares
+/// itself: the copies a partitioned table passes down to its partitions come
+/// back with `PARTITION OF`. Exclusion constraints and constraint triggers have
+/// no `CREATE TABLE` form scythe's schema reader accepts and are not part of a
+/// snapshot.
 async fn fetch_constraint_rows(client: &Client) -> Result<Vec<Row>, InspectError> {
     let sql = format!(
-        "SELECT {RELATION_NAME}, quote_ident(con.conname) AS constraint_name, \
+        "SELECT {RELATION_NAME}, con.conname::text AS constraint_raw, \
+         quote_ident(con.conname) AS constraint_name, \
          con.contype::text AS kind, pg_get_constraintdef(con.oid) AS definition, \
-         rn.nspname::text AS ref_schema, rc.relname::text AS ref_name \
+         rn.nspname::text AS ref_schema, rc.relname::text AS ref_name, owner.name AS ref_extension \
          FROM pg_constraint con \
          JOIN pg_class c ON c.oid = con.conrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          LEFT JOIN pg_class rc ON rc.oid = con.confrelid \
          LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
-         WHERE con.contype IN ('p', 'u', 'c', 'f') AND c.relkind IN ({TABLE_KINDS}) \
-           AND {USER_SCHEMA} AND {}",
+         LEFT JOIN LATERAL ( \
+             SELECT x.extname::text AS name FROM pg_depend m \
+             JOIN pg_extension x ON x.oid = m.refobjid \
+             WHERE m.classid = 'pg_class'::regclass AND m.objid = rc.oid \
+               AND m.refclassid = 'pg_extension'::regclass AND m.deptype = 'e' \
+             LIMIT 1) owner ON true \
+         WHERE con.contype IN ('p', 'u', 'c', 'f') AND con.conparentid = 0 \
+           AND c.relkind IN ({TABLE_KINDS}) AND {USER_SCHEMA} AND {}",
         not_extension_member("pg_class", "c.oid")
     );
     query(client, "constraints", &sql).await
@@ -360,31 +596,39 @@ fn constraint(row: &Row) -> Option<Constraint> {
         "f" => ConstraintKind::ForeignKey,
         _ => return None,
     };
+    let extension: Option<String> = row.get("ref_extension");
     let ref_schema: Option<String> = row.get("ref_schema");
     let ref_name: Option<String> = row.get("ref_name");
+    let references = match (extension, ref_schema, ref_name) {
+        (Some(extension), _, _) => Some(Ref::Extension(extension)),
+        (None, Some(schema), Some(name)) => Some(Ref::Relation(ObjectId::new(schema, name))),
+        _ => None,
+    };
     Some(Constraint {
+        name: row.get("constraint_raw"),
         sql_name: row.get("constraint_name"),
         kind,
         definition: row.get("definition"),
-        references: ref_schema
-            .zip(ref_name)
-            .map(|(schema, name)| ObjectId::new(schema, name)),
+        references,
     })
 }
 
 /// Indexes that no constraint owns (a constraint's index is recreated by the
-/// constraint) and that are valid. An index on a partitioned table is written
-/// `ON ONLY`, which the schema reader does not accept, so those are left out;
-/// each partition's own index is kept.
+/// constraint), that are valid and that are not a partition's copy of its
+/// parent's index (creating the parent's index creates those). An index on a
+/// partitioned table is written on the table itself: `pg_get_indexdef` says
+/// `ON ONLY`, which creates an index that has no partitions yet.
 async fn fetch_indexes(client: &Client) -> Result<Vec<Index>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, tc.relname::text AS name, ic.relname::text AS index_name, \
+         quote_ident(ic.relname) AS index_sql, i.indisunique AS is_unique, \
          pg_get_indexdef(i.indexrelid) AS definition \
          FROM pg_index i \
          JOIN pg_class ic ON ic.oid = i.indexrelid \
          JOIN pg_class tc ON tc.oid = i.indrelid \
          JOIN pg_namespace n ON n.oid = tc.relnamespace \
-         WHERE tc.relkind IN ('r', 'm', 'f') AND i.indisvalid AND {USER_SCHEMA} AND {} \
+         WHERE tc.relkind IN ('r', 'p', 'm', 'f') AND i.indisvalid AND {USER_SCHEMA} AND {} \
+           AND NOT EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhrelid = i.indexrelid) \
            AND NOT EXISTS (SELECT 1 FROM pg_constraint con \
                            WHERE con.conindid = i.indexrelid AND con.contype IN ('p', 'u', 'x'))",
         not_extension_member("pg_class", "tc.oid")
@@ -395,33 +639,44 @@ async fn fetch_indexes(client: &Client) -> Result<Vec<Index>, InspectError> {
         .map(|row| Index {
             table: object_id(row),
             name: row.get("index_name"),
-            definition: row.get("definition"),
+            definition: index_definition(
+                row.get("definition"),
+                &row.get::<_, String>("index_sql"),
+                row.get("is_unique"),
+            ),
         })
         .collect())
 }
 
+/// `definition` without the `ONLY` of `CREATE INDEX name ON ONLY table`.
+fn index_definition(definition: String, index_sql: &str, unique: bool) -> String {
+    let unique = if unique { "UNIQUE " } else { "" };
+    let with_only = format!("CREATE {unique}INDEX {index_sql} ON ONLY ");
+    match definition.strip_prefix(&with_only) {
+        Some(rest) => format!("CREATE {unique}INDEX {index_sql} ON {rest}"),
+        None => definition,
+    }
+}
+
+/// Views and materialized views. The query is deparsed without pretty
+/// printing, which parenthesizes every expression so the text does not depend
+/// on the server version's layout rules.
 async fn fetch_views(client: &Client) -> Result<Vec<View>, InspectError> {
     let sql = format!(
-        "SELECT {RELATION_NAME}, c.relkind::text AS kind, pg_get_viewdef(c.oid, true) AS query, \
-         obj_description(c.oid, 'pg_class') AS comment \
+        "SELECT {RELATION_NAME}, c.relkind::text AS kind, pg_get_viewdef(c.oid, false) AS query, \
+         quote_literal(obj_description(c.oid, 'pg_class')) AS comment \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind IN ('v', 'm') AND {USER_SCHEMA} AND {}",
         not_extension_member("pg_class", "c.oid")
     );
     let rows = query(client, "views", &sql).await?;
-    let mut dependencies = fetch_view_dependencies(client).await?;
-
     Ok(rows
         .iter()
-        .map(|row| {
-            let name = named(row);
-            View {
-                depends_on: dependencies.remove(&name.id).unwrap_or_default(),
-                name,
-                materialized: row.get::<_, String>("kind") == "m",
-                query: view_query(&row.get::<_, String>("query")),
-                comment: row.get("comment"),
-            }
+        .map(|row| View {
+            name: named(row),
+            materialized: row.get::<_, String>("kind") == "m",
+            query: view_query(&row.get::<_, String>("query")),
+            comment: row.get("comment"),
         })
         .collect())
 }
@@ -431,43 +686,17 @@ fn view_query(definition: &str) -> String {
     definition.trim().trim_end_matches(';').trim_end().to_string()
 }
 
-/// The user tables and views each view reads, from the dependencies of its
-/// rewrite rule. System relations are always present and are not recorded.
-async fn fetch_view_dependencies(client: &Client) -> Result<HashMap<ObjectId, Vec<ObjectId>>, InspectError> {
-    let sql = "SELECT DISTINCT vn.nspname::text AS schema, v.relname::text AS name, \
-               sn.nspname::text AS source_schema, s.relname::text AS source_name \
-               FROM pg_depend d \
-               JOIN pg_rewrite r ON r.oid = d.objid \
-               JOIN pg_class v ON v.oid = r.ev_class \
-               JOIN pg_namespace vn ON vn.oid = v.relnamespace \
-               JOIN pg_class s ON s.oid = d.refobjid \
-               JOIN pg_namespace sn ON sn.oid = s.relnamespace \
-               WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass \
-                 AND v.relkind IN ('v', 'm') AND s.relkind IN ('r', 'p', 'f', 'v', 'm') \
-                 AND s.oid <> v.oid \
-                 AND left(sn.nspname::text, 3) <> 'pg_' AND sn.nspname <> 'information_schema'";
-    let rows = query(client, "view-dependencies", sql).await?;
-
-    let mut dependencies: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
-    for row in &rows {
-        dependencies.entry(object_id(row)).or_default().push(ObjectId::new(
-            row.get::<_, String>("source_schema"),
-            row.get::<_, String>("source_name"),
-        ));
-    }
-    Ok(dependencies)
-}
-
 /// Functions and procedures. Aggregates have no `CREATE` text PostgreSQL can
 /// deparse and are left out.
 async fn fetch_functions(client: &Client) -> Result<Vec<Function>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, p.proname::text AS name, \
-         quote_ident(n.nspname) || '.' || quote_ident(p.proname) AS sql_name, \
+         {} AS sql_name, \
          pg_get_function_identity_arguments(p.oid) AS arguments, \
          pg_get_functiondef(p.oid) AS definition \
          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
          WHERE p.prokind IN ('f', 'p') AND {USER_SCHEMA} AND {}",
+        qualified_sql("n.nspname", "p.proname"),
         not_extension_member("pg_proc", "p.oid")
     );
     let rows = query(client, "functions", &sql).await?;
@@ -479,6 +708,161 @@ async fn fetch_functions(client: &Client) -> Result<Vec<Function>, InspectError>
             definition: row.get::<_, String>("definition").trim().to_string(),
         })
         .collect())
+}
+
+/// The object a row `d` of `pg_depend` belongs to, as `kind`, `schema`, `name`
+/// and `args`. Only objects a snapshot writes have one: a column default is the
+/// table it is on, a check constraint the constraint (or the domain), a view's
+/// rewrite rule the view. System objects, and sequences, whose dependency on
+/// their owning table points the other way, have none.
+const DEPENDENT: &str = "\
+SELECT s.kind, s.schema, s.name, s.args FROM ( \
+  SELECT CASE WHEN c.relkind = 'c' THEN 'type' ELSE 'relation' END AS kind, \
+         n.nspname::text AS schema, c.relname::text AS name, ''::text AS args \
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+  WHERE d.classid = 'pg_class'::regclass AND c.oid = d.objid \
+    AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'c', 'i') \
+  UNION ALL \
+  SELECT 'type', n.nspname::text, t.typname::text, ''::text \
+  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+  WHERE d.classid = 'pg_type'::regclass AND t.oid = d.objid AND t.typtype IN ('d', 'r') \
+  UNION ALL \
+  SELECT 'relation', n.nspname::text, c.relname::text, ''::text \
+  FROM pg_attrdef ad JOIN pg_class c ON c.oid = ad.adrelid \
+  JOIN pg_namespace n ON n.oid = c.relnamespace \
+  WHERE d.classid = 'pg_attrdef'::regclass AND ad.oid = d.objid \
+  UNION ALL \
+  SELECT 'constraint', n.nspname::text, c.relname::text, con.conname::text \
+  FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid \
+  JOIN pg_namespace n ON n.oid = c.relnamespace \
+  WHERE d.classid = 'pg_constraint'::regclass AND con.oid = d.objid \
+    AND con.contype = 'c' AND con.conrelid <> 0 \
+  UNION ALL \
+  SELECT 'type', n.nspname::text, t.typname::text, ''::text \
+  FROM pg_constraint con JOIN pg_type t ON t.oid = con.contypid \
+  JOIN pg_namespace n ON n.oid = t.typnamespace \
+  WHERE d.classid = 'pg_constraint'::regclass AND con.oid = d.objid \
+    AND con.contype = 'c' AND con.contypid <> 0 \
+  UNION ALL \
+  SELECT 'function', n.nspname::text, p.proname::text, pg_get_function_identity_arguments(p.oid) \
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+  WHERE d.classid = 'pg_proc'::regclass AND p.oid = d.objid \
+  UNION ALL \
+  SELECT 'relation', n.nspname::text, v.relname::text, ''::text \
+  FROM pg_rewrite r JOIN pg_class v ON v.oid = r.ev_class \
+  JOIN pg_namespace n ON n.oid = v.relnamespace \
+  WHERE d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid AND v.relkind IN ('v', 'm') \
+) s WHERE left(s.schema, 3) <> 'pg_' AND s.schema <> 'information_schema'";
+
+/// The object a row `d` of `pg_depend` points at, as `kind`, `schema`, `name`
+/// and `args`, plus the catalog `rclass` and `roid` it is an object of, to find
+/// the extension that owns it. An array type is its element type, a multirange
+/// type its range type and the row type of a table the table.
+fn depended_on(multirange: bool) -> String {
+    let range_of = if multirange {
+        "COALESCE((SELECT m.rngtypid FROM pg_range m WHERE m.rngmultitypid = e.oid), e.oid)"
+    } else {
+        "e.oid"
+    };
+    format!(
+        "SELECT s.kind, s.schema, s.name, s.args, s.rclass, s.roid FROM ( \
+  SELECT CASE WHEN c.relkind = 'c' THEN 'type' ELSE 'relation' END AS kind, \
+         n.nspname::text AS schema, c.relname::text AS name, ''::text AS args, \
+         'pg_class'::regclass AS rclass, c.oid AS roid \
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+  WHERE d.refclassid = 'pg_class'::regclass AND c.oid = d.refobjid \
+    AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S', 'c') \
+  UNION ALL \
+  SELECT CASE WHEN t.typtype = 'c' AND tc.relkind <> 'c' THEN 'relation' ELSE 'type' END, \
+         n.nspname::text, t.typname::text, ''::text, \
+         CASE WHEN t.typtype = 'c' THEN 'pg_class'::regclass ELSE 'pg_type'::regclass END, \
+         CASE WHEN t.typtype = 'c' THEN t.typrelid ELSE t.oid END \
+  FROM pg_type a \
+  JOIN pg_type e ON e.oid = CASE WHEN a.typcategory = 'A' AND a.typelem <> 0 THEN a.typelem ELSE a.oid END \
+  JOIN pg_type t ON t.oid = {range_of} \
+  JOIN pg_namespace n ON n.oid = t.typnamespace \
+  LEFT JOIN pg_class tc ON tc.oid = t.typrelid \
+  WHERE d.refclassid = 'pg_type'::regclass AND a.oid = d.refobjid \
+    AND t.typtype IN ('b', 'c', 'd', 'e', 'r') \
+  UNION ALL \
+  SELECT 'function', n.nspname::text, p.proname::text, pg_get_function_identity_arguments(p.oid), \
+         'pg_proc'::regclass, p.oid \
+  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+  WHERE d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid \
+) s WHERE left(s.schema, 3) <> 'pg_' AND s.schema <> 'information_schema'"
+    )
+}
+
+/// The dependencies between user objects, from `pg_depend`, and between the
+/// extensions that require each other. A dependency on a member of an extension
+/// is a dependency on the extension.
+async fn fetch_dependencies(client: &Client, multirange: bool) -> Result<Vec<Dependency>, InspectError> {
+    let mut dependencies = fetch_object_dependencies(client, multirange).await?;
+    dependencies.extend(fetch_extension_requirements(client).await?);
+    Ok(dependencies)
+}
+
+/// The extensions an extension requires (`CREATE EXTENSION ... CASCADE` installs
+/// them), so that a snapshot creates them first.
+async fn fetch_extension_requirements(client: &Client) -> Result<Vec<Dependency>, InspectError> {
+    let sql = "SELECT e.extname::text AS from_name, r.extname::text AS to_name \
+               FROM pg_depend d \
+               JOIN pg_extension e ON e.oid = d.objid \
+               JOIN pg_extension r ON r.oid = d.refobjid \
+               WHERE d.classid = 'pg_extension'::regclass AND d.refclassid = 'pg_extension'::regclass \
+                 AND d.deptype = 'n'";
+    let rows = query(client, "extension-requirements", sql).await?;
+    Ok(rows
+        .iter()
+        .map(|row| Dependency {
+            from: Ref::Extension(row.get("from_name")),
+            to: Ref::Extension(row.get("to_name")),
+            uses_type: false,
+        })
+        .collect())
+}
+
+async fn fetch_object_dependencies(client: &Client, multirange: bool) -> Result<Vec<Dependency>, InspectError> {
+    let sql = format!(
+        "SELECT DISTINCT f.kind AS from_kind, f.schema AS from_schema, f.name AS from_name, f.args AS from_args, \
+         CASE WHEN owner.name IS NULL THEN t.kind ELSE 'extension' END AS to_kind, \
+         CASE WHEN owner.name IS NULL THEN t.schema ELSE '' END AS to_schema, \
+         COALESCE(owner.name, t.name) AS to_name, \
+         CASE WHEN owner.name IS NULL THEN t.args ELSE '' END AS to_args, \
+         d.refclassid = 'pg_type'::regclass AS uses_type \
+         FROM pg_depend d \
+         CROSS JOIN LATERAL ({DEPENDENT}) f \
+         CROSS JOIN LATERAL ({}) t \
+         LEFT JOIN LATERAL ( \
+             SELECT x.extname::text AS name FROM pg_depend m \
+             JOIN pg_extension x ON x.oid = m.refobjid \
+             WHERE m.classid = t.rclass AND m.objid = t.roid \
+               AND m.refclassid = 'pg_extension'::regclass AND m.deptype = 'e' \
+             LIMIT 1) owner ON true \
+         WHERE d.deptype IN ('n', 'a') \
+           AND d.classid IN ('pg_class'::regclass, 'pg_type'::regclass, 'pg_attrdef'::regclass, \
+                             'pg_constraint'::regclass, 'pg_proc'::regclass, 'pg_rewrite'::regclass) \
+           AND d.refclassid IN ('pg_class'::regclass, 'pg_type'::regclass, 'pg_proc'::regclass)",
+        depended_on(multirange)
+    );
+    let rows = query(client, "dependencies", &sql).await?;
+    Ok(rows.iter().filter_map(dependency).collect())
+}
+
+fn dependency(row: &Row) -> Option<Dependency> {
+    let reference = |prefix: &str| {
+        Ref::from_catalog(
+            &row.get::<_, String>(format!("{prefix}_kind").as_str()),
+            row.get::<_, String>(format!("{prefix}_schema").as_str()),
+            row.get::<_, String>(format!("{prefix}_name").as_str()),
+            row.get::<_, String>(format!("{prefix}_args").as_str()),
+        )
+    };
+    Some(Dependency {
+        from: reference("from")?,
+        to: reference("to")?,
+        uses_type: row.get("uses_type"),
+    })
 }
 
 #[cfg(test)]
@@ -498,5 +882,48 @@ mod tests {
             "NOT EXISTS (SELECT 1 FROM pg_depend ext WHERE ext.classid = 'pg_type'::regclass \
              AND ext.objid = t.oid AND ext.deptype = 'e')"
         );
+    }
+
+    #[test]
+    fn should_name_a_collation_only_when_it_differs_from_the_types_own() {
+        assert_eq!(
+            collation_name("a.attcollation", "ty.typcollation"),
+            "(SELECT quote_ident(cn.nspname) || '.' || quote_ident(co.collname) FROM pg_collation co \
+             JOIN pg_namespace cn ON cn.oid = co.collnamespace \
+             WHERE co.oid = a.attcollation AND a.attcollation <> ty.typcollation)"
+        );
+    }
+
+    #[test]
+    fn should_write_the_index_of_a_partitioned_table_on_the_table_itself() {
+        let cases = [
+            (
+                "CREATE INDEX events_kind_idx ON ONLY app.events USING btree (kind)",
+                "events_kind_idx",
+                false,
+                "CREATE INDEX events_kind_idx ON app.events USING btree (kind)",
+            ),
+            (
+                "CREATE UNIQUE INDEX \"ON ONLY \" ON ONLY app.events USING btree (kind)",
+                "\"ON ONLY \"",
+                true,
+                "CREATE UNIQUE INDEX \"ON ONLY \" ON app.events USING btree (kind)",
+            ),
+            (
+                "CREATE INDEX orders_idx ON app.orders USING btree (id)",
+                "orders_idx",
+                false,
+                "CREATE INDEX orders_idx ON app.orders USING btree (id)",
+            ),
+        ];
+        for (definition, index_sql, unique, expected) in cases {
+            assert_eq!(index_definition(definition.to_string(), index_sql, unique), expected);
+        }
+    }
+
+    #[test]
+    fn should_only_read_multirange_ranges_from_postgresql_14() {
+        assert!(depended_on(true).contains("rngmultitypid"));
+        assert!(!depended_on(false).contains("rngmultitypid"));
     }
 }

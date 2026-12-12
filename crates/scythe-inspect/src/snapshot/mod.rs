@@ -10,27 +10,57 @@
 //!
 //! ## Shape
 //!
-//! - [`fetch`] is all of the I/O: queries against `pg_catalog`.
-//! - [`select`] chooses and orders objects, purely.
+//! - [`fetch`] is all of the I/O: queries against `pg_catalog`, in one
+//!   read-only transaction.
+//! - [`select`] chooses objects, leaves out what cannot be replayed without
+//!   them, and refuses a snapshot that would be unusable. It is pure.
+//! - [`order`] puts the statements in one dependency order. It is pure.
 //! - [`render`] writes DDL, purely and deterministically, so a committed
 //!   snapshot differs only when the schema does.
 //!
 //! ## What a snapshot holds
 //!
-//! Schemas, extensions, enums, domains, composite types, sequences, tables
-//! (partitioned, partition and foreign tables as plain tables), their columns
-//! with defaults, generated and identity columns, primary-key, unique, check
-//! and foreign-key constraints, indexes, views, materialized views and
-//! functions and procedures, and with [`SnapshotOptions::comments`] their
-//! comments. Triggers, rules, policies, grants, ownership, exclusion
-//! constraints and storage parameters do not change what scythe infers from a
-//! schema and are not written. Objects an extension owns are not written; the
-//! extension is.
+//! Schemas, extensions, enum, domain, composite and range types (with the
+//! multirange type of a range on PostgreSQL 14 and later), sequences and who
+//! owns them, tables (foreign tables as ordinary tables, which is what scythe
+//! types their columns from), their columns with defaults, collations, generated and
+//! identity columns (with the identity sequence's options), primary-key,
+//! unique, check and foreign-key constraints, indexes, views, materialized
+//! views and functions and procedures, and with [`SnapshotOptions::comments`]
+//! their comments. A partitioned table is written with `PARTITION BY` and each
+//! partition as `PARTITION OF` its parent, with the bound the catalog holds.
+//! Everything is written in the order of what it needs, as `pg_depend` reports
+//! it, and `check_function_bodies` is turned off first so that a SQL function
+//! may read an object that comes later. An extension follows the extensions it
+//! requires. A dependency on an object an extension owns counts as available
+//! while the extension itself is written. Objects that wait for each other
+//! (a `DEFAULT` or a domain `CHECK` that calls a function whose signature uses
+//! the type, a range type and its canonical function) are not broken apart as
+//! `pg_dump` does with shell types: they are written last, with a warning.
+//!
+//! What is not written: triggers, rules, policies, grants, ownership,
+//! exclusion constraints, storage parameters, inheritance (a table that
+//! inherits is written with all its columns), aggregates, operators, casts,
+//! user-defined base types (each is reported as a warning) and objects an
+//! extension owns; the extension is written, so `CREATE EXTENSION` recreates
+//! them. A view that reads something outside the snapshot, a foreign key to a
+//! table outside it and an extension in a schema that is not selected are left
+//! out with a warning; a table, type, function or check constraint that uses a
+//! type outside the snapshot, and a partition whose parent is outside it, are
+//! an error.
+//!
+//! The connection is the caller's: a snapshot reads it in a transaction and
+//! leaves its settings as they were. `scythe snapshot` connects without TLS,
+//! as `scythe inspect` does.
 
 mod fetch;
 mod model;
+mod order;
 mod render;
 mod select;
+
+#[cfg(test)]
+mod fixtures;
 
 use tokio_postgres::Client;
 
@@ -43,27 +73,36 @@ pub use select::SnapshotOptions;
 pub struct Snapshot {
     /// The DDL, ending in a newline.
     pub ddl: String,
-    /// Objects left out of `ddl` that the options did not ask to leave out: a
-    /// view that reads an object outside the snapshot cannot be replayed.
+    /// Objects left out of `ddl` or written without something the options did
+    /// not ask to leave out: a view that reads an object outside the snapshot
+    /// cannot be replayed, and nor can a foreign key to a table outside it.
     pub warnings: Vec<String>,
 }
 
 /// Read the schema behind `client` and render it as DDL.
 ///
-/// Sets the session's `search_path` to `pg_catalog` so every object name is
-/// written schema qualified whatever the role's own path is; use a connection
-/// that is not shared with other work.
+/// `client` has to be idle: the read begins a transaction of its own, which
+/// fails inside one that is already open (`scythe snapshot` opens a connection
+/// for it).
+///
+/// Everything is read in one `REPEATABLE READ`, read-only transaction whose
+/// `search_path` is `pg_catalog`, so every object name is written schema
+/// qualified whatever the role's own path is, and the session's own settings are
+/// untouched.
 ///
 /// # Errors
 ///
 /// - [`InspectError::SnapshotSchemaNotFound`] when `options.schemas` names a
 ///   schema the database does not have.
+/// - [`InspectError::SnapshotMissingDependency`] when a table, type, function
+///   or check constraint of the snapshot uses a type that is not part of it, or
+///   a partition's parent is not.
 /// - [`InspectError::Query`] when a catalog query fails, naming the step.
 pub async fn snapshot_schema(client: &Client, options: &SnapshotOptions) -> Result<Snapshot, InspectError> {
-    let objects = fetch::fetch(client).await?;
-    let (objects, warnings) = select::select(objects, options)?;
+    let fetched = fetch::fetch(client).await?;
+    let selection = select::select(fetched, options)?;
     Ok(Snapshot {
-        ddl: render::render(&objects, options.comments),
-        warnings,
+        ddl: render::render(&selection.objects, &selection.order, options.comments),
+        warnings: selection.warnings,
     })
 }

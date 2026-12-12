@@ -4,10 +4,10 @@
 version = 1
 ai_rulez_version = '5.18.0'
 scope = 'all'
-tree = 'sha256:999ebc775c993def62911985a22448326c4c373e797738c4d748f14a692231de'
+tree = 'sha256:84a003d977846f97ab552bda87a2a742b50f20cdb0d07f8c1270bdfb3d3c4c6d'
 
 [[item]]
 kind = 'skill'
 id = 'scythe'
 path = 'skills/scythe'
-digest = 'sha256:7f48e670187888575bf20bc14b03ecd2ec9f9a66971227619ddc69720843122d'
+digest = 'sha256:170c778a4a4fa9b029d33a4ead19e2be60d63886d1a44e034e4ddebf72530bea'

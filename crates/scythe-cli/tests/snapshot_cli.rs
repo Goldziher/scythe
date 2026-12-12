@@ -66,18 +66,47 @@ fn invalid_arguments_and_config_fail_before_a_connection_is_attempted() {
 }
 
 #[test]
-fn a_failed_connection_is_reported_without_the_password() {
+fn a_failed_connection_names_its_target_without_any_part_of_the_connection_string() {
     let dir = TempDir::new().unwrap();
+    let cases = [
+        (UNREACHABLE_URL, "host=127.0.0.1 port=1 dbname=shop user=scythe"),
+        (
+            "host=127.0.0.1 port=1 dbname=shop user=scythe password=hunter2",
+            "host=127.0.0.1 port=1 dbname=shop user=scythe",
+        ),
+        (
+            "postgres://scythe@127.0.0.1:1/shop?password=hunter2",
+            "host=127.0.0.1 port=1 dbname=shop user=scythe",
+        ),
+    ];
+    for (url, expected) in cases {
+        let output = snapshot(&dir, &["--database-url", url]);
+
+        let message = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{url}: {message}");
+        assert!(
+            message.contains(&format!("failed to connect to '{expected}'")),
+            "{url}: {message}"
+        );
+        assert!(!message.contains("hunter2"), "{url}: {message}");
+        assert!(!message.contains(url), "{url}: {message}");
+    }
+}
+
+#[test]
+fn an_unparsable_default_config_is_set_aside_with_a_warning() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("scythe.toml"), "[check\nignore_objects = ").unwrap();
 
     let output = snapshot(&dir, &["--database-url", UNREACHABLE_URL]);
 
     let message = stderr(&output);
     assert_eq!(output.status.code(), Some(1), "{message}");
     assert!(
-        message.contains("failed to connect to 'postgres://scythe:***@127.0.0.1:1/shop'"),
+        message.contains("warning: failed to parse config 'scythe.toml': "),
         "{message}"
     );
-    assert!(!message.contains("hunter2"), "{message}");
+    assert!(message.contains("failed to connect to 'host=127.0.0.1"), "{message}");
 }
 
 #[test]
