@@ -1,7 +1,7 @@
 {
 	"name": "scythe-integration-test-kysely-mssql",
 	"version": "0.1.0",
-	"packageManager": "pnpm@12.29.0",
+	"packageManager": "pnpm@12.21.0",
 	"private": true,
 	"type": "module",
 	"scripts": {
