@@ -19,6 +19,39 @@ const MAKE_INTERVAL_SIGNATURE: &[(Option<&str>, &str)] = &[
     (Some("secs"), "float64"),
 ];
 
+/// The column `col_name` (optionally under `qualifier`) names among the
+/// sources of `scope`: its type, an ambiguity marker when an unqualified name
+/// matches several sources, or `None` when no source has it.
+fn find_column_in_sources(col_name: &str, qualifier: Option<&str>, scope: &Scope) -> Option<TypeInfo> {
+    let type_info = |source: &ScopeSource, col: &ScopeColumn| {
+        TypeInfo::from_scope_column(
+            col.sql_type.clone(),
+            col.neutral_type.clone(),
+            col.base_nullable,
+            &source.alias,
+            source.nullable_from_join,
+            &source.table_name,
+            col.untyped_literal,
+        )
+    };
+    let mut matches = scope
+        .sources
+        .iter()
+        .filter(|source| qualifier.is_none_or(|qual| source.alias == qual || source.table_name == qual))
+        .filter_map(|source| {
+            source
+                .columns
+                .iter()
+                .find(|c| c.name == col_name)
+                .map(|col| type_info(source, col))
+        });
+    let first = matches.next()?;
+    match (qualifier, matches.next()) {
+        (None, Some(_)) => Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false)),
+        _ => Some(first),
+    }
+}
+
 impl<'a> Analyzer<'a> {
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
         match expr {
@@ -78,8 +111,15 @@ impl<'a> Analyzer<'a> {
                     // (#170). `resolve_placeholder_position` handles both: it parses
                     // `$N` exactly as before and, for `?`, assigns (and memoizes by
                     // span) the next positional slot.
-                    if let Some(pos) = self.resolve_placeholder_position(p, vws.span) {
+                    let position = self.resolve_placeholder_position(p, vws.span);
+                    if let Some(pos) = position {
                         self.register_param(pos, None, None, false, None);
+                    }
+                    // A `-- @type $N = <type>` declaration is the type this
+                    // placeholder was given, so the projected column has one.
+                    // Nullable like the `$N::<type>` cast it stands in for.
+                    if let Some(declared) = position.and_then(|pos| self.param_type_overrides.get(&pos)) {
+                        return TypeInfo::new(declared.clone(), true);
                     }
                     // ~keep Same "nothing to infer a type from" shape as the NULL arm
                     // above -- a bare placeholder reached with no CAST/comparison/
@@ -443,60 +483,19 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Resolve a column against `scope`, then against the enclosing queries'
+    /// scopes (innermost first) when `scope` does not have it, so a local
+    /// column always wins over an outer one.
     pub(super) fn resolve_column_in_scope(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> TypeInfo {
-        if let Some(qual) = qualifier {
-            for source in &scope.sources {
-                if (source.alias == qual || source.table_name == qual)
-                    && let Some(col) = source.columns.iter().find(|c| c.name == col_name)
-                {
-                    return TypeInfo::from_scope_column(
-                        col.sql_type.clone(),
-                        col.neutral_type.clone(),
-                        col.base_nullable,
-                        &source.alias,
-                        source.nullable_from_join,
-                        &source.table_name,
-                        col.untyped_literal,
-                    );
-                }
-            }
-        } else {
-            let mut found: Option<TypeInfo> = None;
-            for source in &scope.sources {
-                if let Some(col) = source.columns.iter().find(|c| c.name == col_name) {
-                    let ti = TypeInfo::from_scope_column(
-                        col.sql_type.clone(),
-                        col.neutral_type.clone(),
-                        col.base_nullable,
-                        &source.alias,
-                        source.nullable_from_join,
-                        &source.table_name,
-                        col.untyped_literal,
-                    );
-                    if found.is_some() {
-                        return TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false);
-                    }
-                    found = Some(ti);
-                }
-            }
-            if let Some(ti) = found {
-                return ti;
-            }
-        }
-
-        let has_sources = scope.sources.iter().any(|s| !s.columns.is_empty());
-        if has_sources {
-            return TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true);
-        }
-
-        // ~keep No source in scope carries any typed columns at all (no FROM clause,
-        // or every FROM-clause function is one scythe cannot type). The name still
-        // resolves against nothing, so this is the same user error as the branch
-        // above and reports identically -- PostgreSQL says `column "x" does not
-        // exist` for `SELECT COALESCE(x, 'y')` too. Deliberately not the generic
-        // #223 marker: "scythe could not determine a type for this expression" would
-        // describe scythe's difficulty rather than the user's typo.
-        TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true)
+        std::iter::once(scope)
+            .chain(self.outer_scopes.iter().rev())
+            .find_map(|candidate| find_column_in_sources(col_name, qualifier, candidate))
+            // ~keep Nothing in scope has the column -- including a scope with no typed
+            // columns at all (no FROM clause, or only FROM-clause functions scythe
+            // cannot type). It is a user error either way, reported as PostgreSQL
+            // does (`column "x" does not exist`), not as the generic #223 marker
+            // "scythe could not determine a type for this expression".
+            .unwrap_or_else(|| TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true))
     }
 
     pub(super) fn infer_function_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {
@@ -1163,7 +1162,7 @@ impl<'a> Analyzer<'a> {
                 None => signature.get(index),
             };
             if let Some((slot_name, neutral_type)) = slot
-                && let Expr::Value(vws) = expression
+                && let Expr::Value(vws) = strip_nesting(expression)
                 && let Some(placeholder) = value_is_placeholder(vws)
                 && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)
             {

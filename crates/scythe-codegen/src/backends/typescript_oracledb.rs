@@ -1035,7 +1035,7 @@ impl TypescriptOracledbBackend {
 mod tests {
     use super::TypescriptOracledbBackend;
     use crate::backend_trait::CodegenBackend;
-    use scythe_core::analyzer::{AnalyzedColumn, AnalyzedQuery, GroupByConfig};
+    use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
     fn make_one_query(sql: &str) -> AnalyzedQuery {
@@ -1385,7 +1385,13 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![AnalyzedParam {
+                name: "id".to_string(),
+                neutral_type: "int32".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+            }];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1462,7 +1468,13 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![AnalyzedParam {
+                name: "id".to_string(),
+                neutral_type: "int32".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+            }];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1665,7 +1677,7 @@ mod tests {
             "`:one` must not be nullable; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("export async function getUserById(conn) {"),
+            query_fn.contains("export async function getUserById(conn, id) {"),
             "got:\n{query_fn}"
         );
         assert!(

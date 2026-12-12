@@ -1074,7 +1074,13 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![AnalyzedParam {
+                name: "id".to_string(),
+                neutral_type: "int32".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+            }];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1551,7 +1557,7 @@ mod tests {
             "`:one` must not be nullable; got:\n{one_fn}"
         );
         assert!(
-            one_fn.contains("export async function getSession(pool) {"),
+            one_fn.contains("export async function getSession(pool, id) {"),
             "got:\n{one_fn}"
         );
         assert!(one_fn.contains("const row = result.recordset[0];"), "got:\n{one_fn}");

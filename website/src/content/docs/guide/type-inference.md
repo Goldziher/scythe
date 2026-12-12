@@ -422,12 +422,12 @@ sits in. Parameters are bound in these positions, among others:
 | Position | Type | Name |
 |----------|------|------|
 | `col = $1`, `col < $1`, `col IS [NOT] DISTINCT FROM $1` | the column's type (`IS [NOT] DISTINCT FROM` accepts NULL) | the column |
-| `(a, b) < ($1, $2)` and the other row comparisons | pairwise from `a` and `b` | `a`, `b` |
+| `(a, b) < ($1, $2)`, `ROW(a, b) < ROW($1, $2)` and the other row comparisons | pairwise from `a` and `b` | `a`, `b` |
 | `col ~ $1`, `!~`, `~*`, `!~*`, `RLIKE`, `SIMILAR TO` | text | the column |
 | `json -> $1`, `json ->> $1` | none -- a key or an index is valid, so cast it (`$1::text`, `$1::int`) or declare it with `-- @type $1 = <type>` | `key` |
 | `json #>> $1`, `#>` | text array | `path` |
-| `INSERT INTO t (a, b) SELECT $1, $2` | the target columns, by position | `a`, `b` |
-| `count(*) FILTER (WHERE col = $1)`, `WITHIN GROUP`, window `PARTITION BY` / `ORDER BY` | as in any `WHERE` | as in any `WHERE` |
+| `INSERT INTO t (a, b) SELECT $1, $2` | the target columns, by position, up to the first `*`; an explicit cast on the placeholder wins | `a`, `b` |
+| `count(*) FILTER (WHERE col = $1)` (also inside a comparison such as `HAVING ... > 0`), `WITHIN GROUP`, window `PARTITION BY` / `ORDER BY` | as in any `WHERE` | as in any `WHERE` |
 | `make_interval(days => $1)` | the argument's declared type | the argument name |
 | `ORDER BY CASE WHEN col = $1 ...` | as in any `WHERE` | as in any `WHERE` |
 | `$1::boolean IS [NOT] TRUE / FALSE / UNKNOWN` | the cast type | `p1` |
@@ -441,7 +441,16 @@ that name. Repeated names are suffixed `_1`, `_2` in positional order, and `-- @
 always wins over an inferred name.
 
 A placeholder reused in several positions is one parameter, nullable if any of its uses accepts
-NULL (for example `IS NOT DISTINCT FROM`), whichever use comes first.
+NULL (for example `IS NOT DISTINCT FROM`), whichever use comes first -- unless one of its uses
+writes it to a `NOT NULL` column (`UPDATE users SET email = $1 WHERE name IS NOT DISTINCT FROM $1`),
+which keeps it non-nullable.
+
+A column that a subquery does not have resolves against the query around it, so the placeholders of
+a correlated subquery (`EXISTS (SELECT 1 WHERE b.id = $1)`, in `WHERE` or a join `ON`) are typed by
+the outer column. The subquery's own columns win over the outer ones.
+
+A statement uses either `$N` or bare `?` placeholders, not both, and a spelling scythe cannot number
+(`?1`, `:name`) is rejected wherever it appears, including in clauses such as `GROUP BY`.
 
 If nothing in the query determines a parameter's type, analysis fails with `UNRESOLVED_TYPE` naming
 the query and the parameter, and suggests an explicit cast such as `$1::text` or a

@@ -93,7 +93,7 @@ type TypeMapping = (String, String);
 /// Turn the `@type $N = <type>` mappings into a position -> neutral type map.
 ///
 /// A second `@type` for the same placeholder is ambiguous, and one that
-/// disagrees with an explicit cast on that placeholder would make the
+/// disagrees with any explicit cast on that placeholder would make the
 /// generated parameter type contradict the SQL, so both are rejected.
 fn param_type_overrides(
     mappings: Vec<TypeMapping>,
@@ -111,7 +111,7 @@ fn param_type_overrides(
                 "@type ${position} is declared more than once"
             )));
         }
-        if let Some((_, data_type)) = casts.iter().find(|(cast_position, _)| *cast_position == position) {
+        for (_, data_type) in casts.iter().filter(|(cast_position, _)| *cast_position == position) {
             let cast_type = datatype_to_neutral(data_type, catalog);
             if cast_type != neutral_type {
                 return Err(ScytheError::invalid_annotation(format!(
@@ -163,10 +163,12 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
     // contains must have been bound, whatever shape it sits in (#310). The `?`
     // numbering below comes from the same collection.
     let placeholders = statement_placeholders(&query.stmt);
+    placeholders.reject_unsupported_or_mixed()?;
     let positional_ranks = placeholders.positional_ranks()?;
 
     let mut analyzer = Analyzer::new(catalog, Rc::new(positional_ranks));
     analyzer.type_overrides = type_mappings.iter().cloned().collect();
+    analyzer.param_type_overrides = param_type_overrides.clone();
 
     let (columns, _) = analyzer.analyze_statement(&query.stmt)?;
 
@@ -277,7 +279,7 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         .collect();
 
     reject_unresolved_params(&params)?;
-    reject_untyped_params(&query.name, &params, placeholders.has_positional())?;
+    reject_untyped_params(&query.name, &params, placeholders.has_positional(), catalog.dialect())?;
 
     for opt_name in &query.annotations.optional_params {
         for p in &mut params {

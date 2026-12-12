@@ -56,10 +56,7 @@ impl<'a> Analyzer<'a> {
             return Some(pos);
         }
         if !is_positional_placeholder(placeholder) {
-            self.type_errors.push(format!(
-                "unsupported placeholder \"{placeholder}\": named placeholders are not supported; \
-                 use $N (PostgreSQL) or ? (MySQL/SQLite) instead",
-            ));
+            self.type_errors.push(unsupported_placeholder_message(placeholder));
             return None;
         }
         if let Some(&pos) = self.resolved_placeholders.get(&span) {
@@ -88,10 +85,13 @@ impl<'a> Analyzer<'a> {
         nullable: bool,
         source_relation: Option<String>,
     ) {
+        let required = self.requires_value;
         if let Some(existing) = self.params.iter_mut().find(|p| p.position == position) {
             // A placeholder reused in several positions accepts NULL if any of
-            // them does, whichever position the walk reaches first.
-            existing.nullable |= nullable;
+            // them does, whichever position the walk reaches first -- unless
+            // one of them writes it to a NOT NULL column.
+            existing.required |= required;
+            existing.nullable = (existing.nullable || nullable) && !existing.required;
             if existing.name.is_none() && name.is_some() {
                 existing.name = name;
             }
@@ -106,7 +106,8 @@ impl<'a> Analyzer<'a> {
                 position,
                 name,
                 neutral_type,
-                nullable,
+                nullable: nullable && !required,
+                required,
                 source_relation,
             });
         }
@@ -281,13 +282,13 @@ impl<'a> Analyzer<'a> {
                 target: InTarget::Subquery(subquery),
                 ..
             } => {
-                let _ = self.analyze_query(subquery);
+                let _ = self.analyze_subquery(subquery, scope);
             }
             Expr::Exists { subquery, .. } => {
-                let _ = self.analyze_query(subquery);
+                let _ = self.analyze_subquery(subquery, scope);
             }
             Expr::Subquery(subquery) => {
-                let _ = self.analyze_query(subquery);
+                let _ = self.analyze_subquery(subquery, scope);
             }
             Expr::Case {
                 operand,
@@ -341,8 +342,8 @@ impl<'a> Analyzer<'a> {
     /// is compared with. `nullable` marks the parameter as accepting NULL, which
     /// the null-safe `IS [NOT] DISTINCT FROM` comparison needs and `=` does not.
     ///
-    /// Row values bind pairwise: `(a, b) < ($1, $2)` types `$1` from `a` and
-    /// `$2` from `b`.
+    /// Row values bind pairwise, in both spellings: `(a, b) < ($1, $2)` and
+    /// `ROW(a, b) < ROW($1, $2)` type `$1` from `a` and `$2` from `b`.
     pub(super) fn bind_param_from_comparison(
         &mut self,
         param_side: &Expr,
@@ -351,12 +352,15 @@ impl<'a> Analyzer<'a> {
         op: Option<&BinaryOperator>,
         nullable: bool,
     ) {
-        match (param_side, col_side) {
-            (Expr::Tuple(params), Expr::Tuple(columns)) if params.len() == columns.len() => {
-                for (param, column) in params.iter().zip(columns) {
-                    self.bind_param_from_comparison(param, column, scope, op, nullable);
-                }
+        if let (Some(params), Some(columns)) = (row_elements(param_side), row_elements(col_side))
+            && params.len() == columns.len()
+        {
+            for (param, column) in params.iter().zip(columns.iter()) {
+                self.bind_param_from_comparison(param, column, scope, op, nullable);
             }
+            return;
+        }
+        match (param_side, col_side) {
             (Expr::Value(vws), _) => {
                 if let Some(p) = value_is_placeholder(vws)
                     && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
@@ -416,9 +420,14 @@ impl<'a> Analyzer<'a> {
     /// Walk into a comparison operand that is itself an operator expression
     /// (`to_jsonb(t) ->> $1 = $2`, `email ~ $1 = true`), whose placeholders the
     /// comparison binding above does not reach.
+    ///
+    /// A function operand (`count(*) FILTER (WHERE email = $1) > 0`) is typed by
+    /// the comparison, but the clauses it carries are walked here.
     fn collect_operator_operand_params(&mut self, operand: &Expr, scope: &Scope) {
-        if matches!(strip_nesting(operand), Expr::BinaryOp { .. }) {
-            self.collect_params_from_where(operand, scope);
+        match strip_nesting(operand) {
+            Expr::BinaryOp { .. } => self.collect_params_from_where(operand, scope),
+            Expr::Function(func) => self.collect_function_clause_params(func, scope),
+            _ => {}
         }
     }
 
@@ -521,14 +530,20 @@ impl<'a> Analyzer<'a> {
         self.collect_named_param(expr, Some(type_str), Some(name), false);
     }
 
-    pub(super) fn collect_param_from_expr_with_type_nullable(
+    /// Bind the placeholders of a value written to a column. `required` marks a
+    /// `NOT NULL` target: a placeholder written to it stays non-nullable even
+    /// when another use of it (`col IS NOT DISTINCT FROM $1`) accepts NULL.
+    pub(super) fn collect_written_param(
         &mut self,
         expr: &Expr,
         type_str: &str,
         name: &str,
         nullable: bool,
+        required: bool,
     ) {
+        let previous = std::mem::replace(&mut self.requires_value, required);
         self.collect_named_param(expr, Some(type_str), Some(name), nullable);
+        self.requires_value = previous;
     }
 
     /// Register every placeholder reachable from `expr` through casts,

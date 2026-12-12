@@ -202,7 +202,8 @@ value must be a neutral type: a scalar (`string`, `int64`, `float64`, `json`, ..
 type is an error. Use `@json` when you want a typed object from a JSON column.
 
 `-- @type $N = <neutral_type>` declares the type of parameter `$N` instead. It is the escape hatch for
-a placeholder no cast can type, such as the key of a `json ->` accessor:
+a placeholder whose type inference cannot choose, such as the key of a `json ->` accessor, where a cast
+(`$1::text`) is the alternative. A bare `SELECT $1 AS value` is typed by the declaration too:
 
 ```sql
 -- @name FindByAttribute

@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::dialect::SqlDialect;
+
 #[derive(Debug)]
 pub struct ScytheError {
     pub code: ErrorCode,
@@ -238,12 +240,19 @@ impl ScytheError {
     /// A parameter whose type nothing in the query determines (#318).
     ///
     /// `positional` selects the cast spelling in the hint: `CAST(? AS <type>)`
-    /// for `?` placeholders, `$N::<type>` for numbered ones.
-    pub fn unresolved_param_type(query: &str, position: i64, name: &str, positional: bool) -> Self {
-        let cast_hint = if positional {
-            "CAST(? AS text)".to_string()
-        } else {
-            format!("${position}::text")
+    /// for `?` placeholders, `$N::<type>` for numbered ones. `dialect` picks a
+    /// text type the engine accepts as a cast target (MySQL has no `TEXT`).
+    pub fn unresolved_param_type(
+        query: &str,
+        position: i64,
+        name: &str,
+        positional: bool,
+        dialect: SqlDialect,
+    ) -> Self {
+        let cast_hint = match (positional, dialect) {
+            (true, SqlDialect::MySQL) => "CAST(? AS CHAR)".to_string(),
+            (true, _) => "CAST(? AS text)".to_string(),
+            (false, _) => format!("${position}::text"),
         };
         Self::new(
             ErrorCode::UnresolvedType,

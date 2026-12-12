@@ -1110,7 +1110,13 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![AnalyzedParam {
+                name: "id".to_string(),
+                neutral_type: "int32".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+            }];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1651,7 +1657,7 @@ mod tests {
             "`:one` must not be nullable; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("export async function getSession(conn) {"),
+            query_fn.contains("export async function getSession(conn, id) {"),
             "no type annotations on a plain .js signature; got:\n{query_fn}"
         );
         assert!(
@@ -1659,8 +1665,8 @@ mod tests {
             "must not use a TS `as` assertion; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("binds: /** @type {import(\"snowflake-sdk\").Binds} */ (/** @type {unknown} */ ([])),"),
-            "binds must route through the unknown hop, even with no params; got:\n{query_fn}"
+            query_fn.contains("binds: /** @type {import(\"snowflake-sdk\").Binds} */ (/** @type {unknown} */ ([id])),"),
+            "binds must route through the unknown hop; got:\n{query_fn}"
         );
         assert!(
             query_fn.contains("if (rows.length === 0) {\n\t\tthrow new Error(\"no row found for query: GetSession\");"),

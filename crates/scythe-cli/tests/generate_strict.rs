@@ -362,3 +362,61 @@ fn strict_ignores_placeholder_text_in_literals_and_comments() {
 
     assert!(output.status.success(), "stderr: {}", stderr(&output));
 }
+
+/// A later block that fails analysis is an operational error (exit 1), but the
+/// findings collected from the earlier blocks are still reported and nothing is
+/// written.
+#[test]
+fn strict_reports_earlier_findings_when_a_later_block_fails_analysis() {
+    let dir = TempDir::new().unwrap();
+    let config_path = project_with_blocks(
+        dir.path(),
+        &[
+            ("first", UNSAFE_UPDATE),
+            (
+                "second",
+                "-- @name Missing\n-- @returns :many\nSELECT id FROM no_such_table;\n",
+            ),
+        ],
+        "",
+        "",
+    );
+
+    let output = generate(&config_path, &["--strict"]);
+
+    let err = stderr(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an analysis failure stays operational; stderr: {err}"
+    );
+    assert!(err.contains("[first] query:RenameAll"), "{err}");
+    assert!(err.contains("SC-S01"), "{err}");
+    assert!(
+        err.contains("no_such_table"),
+        "the analysis error must still be reported: {err}"
+    );
+    assert!(
+        !dir.path().join("gen_first").exists() && !dir.path().join("gen_second").exists(),
+        "nothing may be written on failure"
+    );
+}
+
+/// The cross-query duplicate-`@name` rule (SC-C03) is part of the `--strict`
+/// gate, like the per-query rules.
+#[test]
+fn strict_fails_on_duplicate_query_names_before_writing() {
+    let dir = TempDir::new().unwrap();
+    let queries = format!("{SAFE_SELECT}\n{SAFE_SELECT}");
+    let config_path = project(dir.path(), &queries, "");
+
+    let output = generate(&config_path, &["--strict"]);
+
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "stderr: {err}");
+    assert!(err.contains("[main] query:GetUser [SC-C03]"), "{err}");
+    assert!(
+        !dir.path().join("gen_main").exists(),
+        "nothing may be written on failure"
+    );
+}

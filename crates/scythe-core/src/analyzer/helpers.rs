@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
     self, BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, SelectItem,
@@ -187,6 +189,7 @@ pub(super) fn reject_untyped_params(
     query_name: &str,
     params: &[AnalyzedParam],
     positional: bool,
+    dialect: SqlDialect,
 ) -> Result<(), ScytheError> {
     match params
         .iter()
@@ -197,6 +200,7 @@ pub(super) fn reject_untyped_params(
             param.position,
             &param.name,
             positional,
+            dialect,
         )),
         None => Ok(()),
     }
@@ -436,6 +440,14 @@ pub(super) fn parse_placeholder(s: &str) -> Option<i64> {
     s.strip_prefix('$')?.parse::<i64>().ok()
 }
 
+/// The error for a placeholder spelling scythe cannot number.
+pub(super) fn unsupported_placeholder_message(placeholder: &str) -> String {
+    format!(
+        "unsupported placeholder \"{placeholder}\": named placeholders are not supported; \
+         use $N (PostgreSQL) or ? (MySQL/SQLite) instead"
+    )
+}
+
 /// Returns `true` when the placeholder string is a MySQL-style `?`.
 pub(super) fn is_positional_placeholder(s: &str) -> bool {
     s == "?"
@@ -468,9 +480,35 @@ pub(super) fn derive_param_name_from_comparison(
 /// The name a placeholder compared with `col_side` takes, or `None` when the
 /// other operand says nothing about it: comparing against a literal
 /// (`$1::text = 'x'`) used to name the parameter `unknown` (#323).
+///
+/// A function call names the parameter only through the aggregate bound rule
+/// (`count(*) > $1` is `min_count`): `$1 = lower(email)` names nothing, since
+/// `lower` says nothing about what the value is for.
 pub(super) fn comparison_param_name(col_side: &Expr, param_side: &Expr, op: Option<&BinaryOperator>) -> Option<String> {
+    if matches!(col_side, Expr::Function(_))
+        && !matches!(
+            op,
+            Some(BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq)
+        )
+    {
+        return None;
+    }
     let col_name = expr_name(col_side)?;
     Some(derive_param_name_from_comparison(&col_name, col_side, param_side, op))
+}
+
+/// The elements of a row constructor, in either spelling: the tuple
+/// `(a, b)` and the explicit `ROW(a, b)`, which parses as a function call.
+/// `None` for any other expression, ordinary functions included.
+pub(super) fn row_elements(expr: &Expr) -> Option<Cow<'_, [Expr]>> {
+    match expr {
+        Expr::Tuple(items) => Some(Cow::Borrowed(items)),
+        Expr::Function(func) if object_name_to_string(&func.name).eq_ignore_ascii_case("row") => match &func.args {
+            ast::FunctionArguments::List(list) => Some(Cow::Owned(function_arg_exprs(&list.args))),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The column an operand names, looking through parentheses and casts, or

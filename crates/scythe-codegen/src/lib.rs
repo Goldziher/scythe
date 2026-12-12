@@ -251,7 +251,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
         manifest,
         overrides,
     )?;
-    backends::check_positional_placeholder_count(analyzed)?;
+    backends::check_positional_placeholder_count(analyzed, backend.sql_dialect())?;
     let params = resolve::resolve_params(&analyzed.params, manifest, overrides, source_table)?;
 
     let mut result = GeneratedCode::default();
@@ -2652,6 +2652,45 @@ mod tests {
                       the check to find once comments are stripped",
         },
     ];
+
+    /// The placeholder count check lexes under `backend.sql_dialect()`, so it
+    /// must be the dialect of the engine the backend was requested for.
+    #[test]
+    fn test_sql_dialect_matches_the_requested_engine_for_every_backend() {
+        const ENGINES: &[&str] = &[
+            "postgresql",
+            "cockroachdb",
+            "mysql",
+            "mariadb",
+            "sqlite",
+            "duckdb",
+            "redshift",
+            "mssql",
+            "oracle",
+            "snowflake",
+        ];
+        for &name in ALL_BACKEND_NAMES {
+            let mut pairs: Vec<String> = ENGINES
+                .iter()
+                .filter(|engine| get_backend(name, engine).is_ok())
+                .map(|engine| (*engine).to_string())
+                .collect();
+            assert!(!pairs.is_empty(), "{name}: no engine in ENGINES builds this backend");
+            for engine in &pairs.clone() {
+                let backend = get_backend(name, engine).unwrap();
+                pairs.extend(backend.supported_engines().iter().map(|e| (*e).to_string()));
+            }
+            for engine in pairs {
+                let backend = get_backend(name, &engine)
+                    .unwrap_or_else(|err| panic!("{name} advertises engine {engine} but cannot build it: {err}"));
+                assert_eq!(
+                    Some(backend.sql_dialect()),
+                    scythe_core::SqlDialect::from_str(&engine),
+                    "{name} built for {engine}"
+                );
+            }
+        }
+    }
 
     /// Ratcheting guard for #164: `SELECT *` must declare and reference the
     /// same struct name. Every backend not in [`KNOWN_DIVERGENT_BACKENDS`]

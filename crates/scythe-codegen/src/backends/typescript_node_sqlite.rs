@@ -1099,6 +1099,27 @@ mod tests {
         );
     }
 
+    /// The single `id` parameter that a `WHERE id = <placeholder>` fixture binds.
+    fn id_param() -> AnalyzedParam {
+        AnalyzedParam {
+            name: "id".to_string(),
+            neutral_type: "int32".to_string(),
+            nullable: false,
+            position: 1,
+            source_relation: None,
+        }
+    }
+
+    /// The parameters the analyzer would number for `sql`: one `id` for a
+    /// statement with a placeholder, none otherwise.
+    fn params_for(sql: &str) -> Vec<AnalyzedParam> {
+        if sql.contains('?') || sql.contains("$1") {
+            vec![id_param()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn make_query(command: QueryCommand, sql: &str) -> AnalyzedQuery {
         AnalyzedQuery::build(|aq| {
             aq.name = "GetUserById".to_string();
@@ -1110,7 +1131,7 @@ mod tests {
                 nullable: false,
                 ..Default::default()
             }];
-            aq.params = vec![];
+            aq.params = params_for(sql);
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];
@@ -1140,7 +1161,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1191,7 +1212,7 @@ mod tests {
         let query_fn = result.query_fn.as_deref().unwrap();
 
         assert!(
-            query_fn.contains("const rows = stmt.all() as Record<string, unknown>[];"),
+            query_fn.contains("const rows = stmt.all(id) as Record<string, unknown>[];"),
             "must not trust a blind cast; got:\n{query_fn}"
         );
         assert!(
@@ -1696,7 +1717,7 @@ mod tests {
             "`:one` must not be nullable; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("export function getSession(db) {"),
+            query_fn.contains("export function getSession(db, id) {"),
             "node:sqlite is sync -- no `async`, no type annotations; got:\n{query_fn}"
         );
         assert!(!query_fn.contains("async"), "got:\n{query_fn}");
@@ -1706,7 +1727,7 @@ mod tests {
             "must not use a TS `as` assertion; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("/** @type {GetSessionRow | undefined} */ (stmt.get())"),
+            query_fn.contains("/** @type {GetSessionRow | undefined} */ (stmt.get(id))"),
             "the blind cast must use the JSDoc inline-cast form; got:\n{query_fn}"
         );
         assert!(
@@ -1739,7 +1760,7 @@ mod tests {
 
         assert!(query_fn.contains("@returns {GetSessionRow[]}"), "got:\n{query_fn}");
         assert!(
-            query_fn.contains("return /** @type {GetSessionRow[]} */ (stmt.all());"),
+            query_fn.contains("return /** @type {GetSessionRow[]} */ (stmt.all(id));"),
             "got:\n{query_fn}"
         );
         assert!(!query_fn.contains("@type {unknown}"), "got:\n{query_fn}");

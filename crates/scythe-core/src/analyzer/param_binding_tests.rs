@@ -34,6 +34,14 @@ fn mysql_catalog() -> Catalog {
     .unwrap()
 }
 
+fn sqlite_catalog() -> Catalog {
+    Catalog::from_ddl_with_dialect(
+        &["CREATE TABLE t (id INTEGER NOT NULL PRIMARY KEY, name TEXT);"],
+        &SqlDialect::SQLite,
+    )
+    .unwrap()
+}
+
 fn query_source(body: &str) -> String {
     let command = if body.starts_with("SELECT") { ":many" } else { ":exec" };
     format!("-- @name Q\n-- @returns {command}\n{body}")
@@ -611,8 +619,18 @@ fn untypeable_positional_placeholder_suggests_a_cast_expression() {
     let query = parse_query_with_dialect(&query_source(sql), &SqlDialect::MySQL).unwrap();
     let err = analyze(&mysql_catalog(), &query).expect_err("untypeable");
     assert_eq!(err.code, ErrorCode::UnresolvedType, "{err}");
-    assert!(err.message.contains("CAST(? AS text)"), "{err}");
+    assert!(err.message.contains("CAST(? AS CHAR)"), "{err}");
+    assert!(!err.message.contains("AS text"), "MySQL has no TEXT cast target: {err}");
     assert!(!err.message.contains("$1::text"), "{err}");
+}
+
+#[test]
+fn untypeable_positional_placeholder_outside_mysql_suggests_a_text_cast() {
+    let sql = "SELECT id FROM t WHERE ? IS NOT NULL;";
+    let query = parse_query_with_dialect(&query_source(sql), &SqlDialect::SQLite).unwrap();
+    let err = analyze(&sqlite_catalog(), &query).expect_err("untypeable");
+    assert_eq!(err.code, ErrorCode::UnresolvedType, "{err}");
+    assert!(err.message.contains("CAST(? AS text)"), "{err}");
 }
 
 #[test]
@@ -1075,6 +1093,11 @@ fn conflicting_or_duplicate_type_annotations_are_rejected() {
             "SELECT id FROM users WHERE attrs -> $1::int IS NOT NULL;",
             "conflicts with the explicit cast to int32",
         ),
+        (
+            "-- @type $1 = string",
+            "SELECT $1::text AS t, $1::int AS n FROM users;",
+            "conflicts with the explicit cast to int32",
+        ),
     ];
 
     for (annotations, sql, message) in cases {
@@ -1094,4 +1117,151 @@ fn type_annotation_matching_the_explicit_cast_is_accepted() {
         .unwrap(),
         vec![("key".to_string(), "int32".to_string())]
     );
+}
+
+#[test]
+fn type_annotation_types_a_directly_projected_placeholder() {
+    assert_eq!(
+        annotated_params("-- @type $1 = int32", "SELECT $1 AS value;").unwrap(),
+        vec![("p1".to_string(), "int32".to_string())]
+    );
+
+    let query = parse_query(&query_source("SELECT $1 AS value;")).unwrap();
+    let err = analyze(&catalog(), &query).expect_err("a bare placeholder with no declaration stays untyped");
+    assert_eq!(err.code, ErrorCode::TypeMismatch, "{err}");
+}
+
+#[test]
+fn correlated_subqueries_resolve_outer_columns_in_join_on_and_where() {
+    let cases: &[ParamCase] = &[
+        (
+            "SELECT a.id FROM users a JOIN users b ON EXISTS (SELECT 1 WHERE b.id = $1) WHERE a.id = $1;",
+            &[("id", "int32", false)],
+        ),
+        (
+            "SELECT a.id FROM users a WHERE EXISTS (SELECT 1 WHERE a.id = $1);",
+            &[("id", "int32", false)],
+        ),
+        (
+            "SELECT a.id FROM users a WHERE a.id = (SELECT max(b.id) FROM users b WHERE b.id < a.id AND b.email = $1);",
+            &[("email", "string", false)],
+        ),
+        // The subquery's own columns win over the outer query's: the unqualified
+        // `email` is not ambiguous between the two.
+        (
+            "SELECT id FROM users WHERE EXISTS (SELECT 1 FROM users u2 WHERE email = $1);",
+            &[("email", "string", false)],
+        ),
+    ];
+
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn explicit_row_constructors_bind_pairwise() {
+    for row in ["ROW", "row"] {
+        let sql = format!("SELECT id FROM users WHERE {row}(created_at, id) < {row}($1, $2);");
+        assert_eq!(
+            bound_params(&sql),
+            expected(&[("created_at", "datetime_tz", false), ("id", "int32", false)]),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn placeholder_in_an_aggregate_filter_inside_a_comparison_is_bound() {
+    assert_eq!(
+        bound_params("SELECT created_by FROM users GROUP BY created_by HAVING count(*) FILTER (WHERE email = $1) > 0;"),
+        expected(&[("email", "string", false)])
+    );
+}
+
+#[test]
+fn a_function_on_the_compared_side_does_not_name_the_parameter() {
+    let cases: &[ParamCase] = &[
+        (
+            "SELECT id FROM users WHERE $1 = lower(email);",
+            &[("p1", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE $1::text = lower(email);",
+            &[("p1", "string", false)],
+        ),
+        (
+            "SELECT id FROM users WHERE email = lower($1::text);",
+            &[("email", "string", false)],
+        ),
+        (
+            "SELECT created_by FROM users GROUP BY created_by HAVING count(*) > $1;",
+            &[("min_count", "int64", false)],
+        ),
+    ];
+
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn parenthesized_make_interval_argument_is_bound() {
+    assert_eq!(
+        bound_params("SELECT now() + make_interval(days => ($1)) AS t;"),
+        expected(&[("days", "int32", false)])
+    );
+}
+
+#[test]
+fn a_write_to_a_not_null_column_stays_non_nullable_when_another_use_accepts_null() {
+    let cases: &[ParamCase] = &[
+        (
+            "UPDATE users SET email = $1 WHERE name IS NOT DISTINCT FROM $1;",
+            &[("email", "string", false)],
+        ),
+        (
+            "UPDATE users SET name = $1 WHERE name IS NOT DISTINCT FROM $1;",
+            &[("name", "string", true)],
+        ),
+    ];
+
+    for (sql, params) in cases {
+        assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn insert_select_binds_the_projection_before_the_first_wildcard() {
+    assert_eq!(
+        bound_params("INSERT INTO users (id, email) SELECT $1, u.* FROM users u;"),
+        expected(&[("id", "int32", false)])
+    );
+}
+
+#[test]
+fn insert_select_target_types_are_fallbacks_for_explicitly_cast_reuses() {
+    assert_eq!(
+        bound_params("INSERT INTO users (id, email) SELECT $1, $1::bigint;"),
+        expected(&[("id", "int64", false)])
+    );
+}
+
+#[test]
+fn mixing_numbered_and_bare_placeholders_is_rejected() {
+    let sql = "SELECT id FROM t WHERE id = $1 AND id = ?;";
+    let query = parse_query_with_dialect(&query_source(sql), &SqlDialect::SQLite).unwrap();
+    let err = analyze(&sqlite_catalog(), &query).expect_err("$1 and ? number independently");
+    assert_eq!(err.code, ErrorCode::TypeMismatch, "{err}");
+    assert!(err.message.contains("mixes numbered ($N) and bare (?)"), "{err}");
+}
+
+#[test]
+fn unsupported_placeholder_spellings_are_rejected_in_every_clause() {
+    for sql in ["SELECT id FROM t GROUP BY id, ?1;", "SELECT id FROM t WHERE id = ?1;"] {
+        let query = parse_query_with_dialect(&query_source(sql), &SqlDialect::SQLite).unwrap();
+        let err = analyze(&sqlite_catalog(), &query).expect_err(sql);
+        assert_eq!(err.code, ErrorCode::TypeMismatch, "{sql}: {err}");
+        assert!(err.message.contains("unsupported placeholder \"?1\""), "{sql}: {err}");
+    }
 }

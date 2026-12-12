@@ -860,28 +860,56 @@ fn is_ident_char(c: char) -> bool {
 /// zero-placeholder query that has no `$N` to anchor that heuristic on.
 pub(crate) fn rewrite_pg_placeholders(sql: &str, formatter: impl Fn(u32) -> String) -> String {
     let spans = tokenize_sql(sql, SqlDialect::PostgreSQL);
-    let uses_dollar_placeholders = spans
-        .iter()
-        .any(|(kind, text)| *kind == SqlSpanKind::Code && code_span_has_dollar_number(text));
+    let uses_dollar_placeholders = spans_have_dollar_number(&spans);
+    rewrite_spans(sql, &spans, !uses_dollar_placeholders, formatter).sql
+}
 
-    let mut result = String::with_capacity(sql.len());
-    let mut positional_counter: u32 = 0;
-    let mut occurrences: Vec<u32> = Vec::new();
-    for (kind, text) in &spans {
+/// Whether any code span of `spans` holds a `$N` placeholder.
+fn spans_have_dollar_number(spans: &[(SqlSpanKind, String)]) -> bool {
+    spans
+        .iter()
+        .any(|(kind, text)| *kind == SqlSpanKind::Code && code_span_has_dollar_number(text))
+}
+
+/// What rewriting every code span of a statement produced.
+struct SpanRewrite {
+    sql: String,
+    /// The position each rewritten placeholder resolved to, in output order.
+    occurrences: Vec<u32>,
+    /// How many bare `?` were rewritten.
+    bare_question_count: u32,
+}
+
+/// Rewrite the placeholders of every `Code` span of `spans` (the tokenized
+/// `sql`) and copy the other spans through. The one loop behind
+/// [`rewrite_pg_placeholders`], [`rewrite_placeholders_indexed`] and
+/// [`bare_question_placeholder_count`].
+fn rewrite_spans(
+    sql: &str,
+    spans: &[(SqlSpanKind, String)],
+    bare_question_is_placeholder: bool,
+    formatter: impl Fn(u32) -> String,
+) -> SpanRewrite {
+    let mut rewrite = SpanRewrite {
+        sql: String::with_capacity(sql.len()),
+        occurrences: Vec::new(),
+        bare_question_count: 0,
+    };
+    for (kind, text) in spans {
         if *kind == SqlSpanKind::Code {
             rewrite_code_span_placeholders(
                 text,
-                !uses_dollar_placeholders,
+                bare_question_is_placeholder,
                 &formatter,
-                &mut positional_counter,
-                &mut result,
-                &mut occurrences,
+                &mut rewrite.bare_question_count,
+                &mut rewrite.sql,
+                &mut rewrite.occurrences,
             );
         } else {
-            result.push_str(text);
+            rewrite.sql.push_str(text);
         }
     }
-    result
+    rewrite
 }
 
 /// Whether a bare `?` can ever be a placeholder under `dialect`, decided from
@@ -931,25 +959,8 @@ pub(crate) fn rewrite_placeholders_indexed(
 ) -> (String, Vec<u32>) {
     let spans = tokenize_sql(sql, dialect);
     let bare_question_is_placeholder = dialect_allows_bare_question_mark_placeholder(dialect);
-
-    let mut result = String::with_capacity(sql.len());
-    let mut positional_counter: u32 = 0;
-    let mut occurrences: Vec<u32> = Vec::new();
-    for (kind, text) in &spans {
-        if *kind == SqlSpanKind::Code {
-            rewrite_code_span_placeholders(
-                text,
-                bare_question_is_placeholder,
-                &formatter,
-                &mut positional_counter,
-                &mut result,
-                &mut occurrences,
-            );
-        } else {
-            result.push_str(text);
-        }
-    }
-    (result, occurrences)
+    let rewrite = rewrite_spans(sql, &spans, bare_question_is_placeholder, formatter);
+    (rewrite.sql, rewrite.occurrences)
 }
 
 /// Resolve the [`ResolvedParam`] that a [`rewrite_placeholders_indexed`]
@@ -988,52 +999,48 @@ pub(crate) fn resolved_param_for_position<'a>(
 /// Every backend binds one argument per `?` it rewrites, taken from
 /// `analyzed.params`; a count that differs would bind the wrong values or
 /// read past the parameter list, so it is reported here once, before any
-/// backend runs. A `?` counts under the same rule [`rewrite_pg_placeholders`]
-/// applies: only in a statement without `$N` placeholders. A query without
-/// parameters is not checked: it has nothing to mis-bind, and a PostgreSQL
-/// `?` operator reads as a bare `?` here.
-pub(crate) fn check_positional_placeholder_count(analyzed: &AnalyzedQuery) -> Result<(), ScytheError> {
-    let rewritten = bare_question_placeholder_count(&analyzed.sql);
-    if rewritten == 0 || analyzed.params.is_empty() || rewritten == analyzed.params.len() {
+/// backend runs. The count is taken under `dialect` (see
+/// [`bare_question_placeholder_count`]), so a `?` inside a MySQL backtick
+/// identifier or `#` comment is not counted, and a PostgreSQL `?` operator is
+/// never a placeholder.
+pub(crate) fn check_positional_placeholder_count(
+    analyzed: &AnalyzedQuery,
+    dialect: SqlDialect,
+) -> Result<(), ScytheError> {
+    let Some(rewritten) = bare_question_placeholder_count(&analyzed.sql, dialect) else {
+        return Ok(());
+    };
+    if rewritten == analyzed.params.len() {
         return Ok(());
     }
     Err(ScytheError::new(
         ErrorCode::InternalError,
         format!(
             "query \"{}\": the generated code binds {rewritten} `?` placeholders but the analyzer numbered {} parameter(s); \
-             the analyzer and the code generators disagree about the statement",
+             the placeholder scanner and the analyzer may have lexed the statement differently: {}",
             analyzed.name,
-            analyzed.params.len()
+            analyzed.params.len(),
+            analyzed.sql
         ),
     ))
 }
 
-/// How many bare `?` placeholders [`rewrite_pg_placeholders`] would rewrite in `sql`.
-fn bare_question_placeholder_count(sql: &str) -> usize {
-    let spans = tokenize_sql(sql, SqlDialect::PostgreSQL);
-    let code_spans = || {
-        spans
-            .iter()
-            .filter(|(kind, _)| *kind == SqlSpanKind::Code)
-            .map(|(_, text)| text)
-    };
-    if code_spans().any(|text| code_span_has_dollar_number(text)) {
-        return 0;
+/// How many bare `?` placeholders the dialect-aware rewrite
+/// ([`rewrite_placeholders_indexed`]) rewrites in `sql`, or `None` when `?`
+/// is not how this statement binds: the dialect has no bare-`?` placeholders
+/// (PostgreSQL), or the statement uses `$N` placeholders. Oracle `:N` and
+/// MSSQL `@pN` arrive here already converted to `$N`, so they are `None`
+/// too.
+fn bare_question_placeholder_count(sql: &str, dialect: SqlDialect) -> Option<usize> {
+    if !dialect_allows_bare_question_mark_placeholder(dialect) {
+        return None;
     }
-    let mut counter: u32 = 0;
-    let mut occurrences: Vec<u32> = Vec::new();
-    let mut discarded = String::new();
-    for text in code_spans() {
-        rewrite_code_span_placeholders(
-            text,
-            true,
-            &|_| String::new(),
-            &mut counter,
-            &mut discarded,
-            &mut occurrences,
-        );
+    let spans = tokenize_sql(sql, dialect);
+    if spans_have_dollar_number(&spans) {
+        return None;
     }
-    occurrences.len()
+    let rewrite = rewrite_spans(sql, &spans, true, |_| String::new());
+    Some(rewrite.bare_question_count as usize)
 }
 
 /// ~keep Rewrite live SQL placeholders and append PostgreSQL casts derived from their resolved types.
@@ -1309,23 +1316,68 @@ mod tests {
 
     #[test]
     fn positional_placeholder_count_must_match_the_analyzed_params() {
-        // (sql, params, whether the check passes)
+        // (sql, dialect, params, whether the check passes)
+        let mysql = SqlDialect::MySQL;
         let cases = [
-            ("SELECT id FROM t WHERE a = ? AND b = ?", 2_i64, true),
-            ("SELECT id FROM t WHERE a = ? AND b = ?", 1, false),
-            ("SELECT id FROM t WHERE a = ?", 2, false),
-            ("SELECT id FROM t WHERE a = '?' /* ? */ AND b = ?", 1, true),
-            ("SELECT id FROM t WHERE a = $1 AND b = $2", 2, true),
-            ("SELECT id FROM t WHERE data ? 'k'", 0, true),
+            ("SELECT id FROM t WHERE a = ? AND b = ?", mysql, 2_i64, true),
+            ("SELECT id FROM t WHERE a = ? AND b = ?", mysql, 1, false),
+            ("SELECT id FROM t WHERE a = ?", mysql, 2, false),
+            ("SELECT id FROM t WHERE a = ?", mysql, 0, false),
+            ("SELECT id FROM t WHERE a = '?' /* ? */ AND b = ?", mysql, 1, true),
+            ("SELECT `a?b` FROM t WHERE c = ?", mysql, 1, true),
+            ("SELECT id FROM t WHERE a = ? # why?", mysql, 1, true),
+            ("SELECT id FROM t WHERE a = $1 AND b = $2", mysql, 2, true),
+            ("SELECT id FROM t WHERE data ? 'k'", SqlDialect::PostgreSQL, 0, true),
+            ("SELECT id FROM t WHERE a = ?", SqlDialect::PostgreSQL, 2, true),
         ];
-        for (sql, param_count, passes) in cases {
+        for (sql, dialect, param_count, passes) in cases {
             let analyzed = AnalyzedQuery::build(|q| {
                 q.name = "FindT".to_string();
                 q.sql = sql.to_string();
                 q.params = (1..=param_count).map(|n| param(&format!("p{n}"), n)).collect();
             });
-            let result = check_positional_placeholder_count(&analyzed);
-            assert_eq!(result.is_ok(), passes, "{sql} with {param_count} params: {result:?}");
+            let result = check_positional_placeholder_count(&analyzed, dialect);
+            assert_eq!(
+                result.is_ok(),
+                passes,
+                "{sql} ({dialect:?}) with {param_count} params: {result:?}"
+            );
+        }
+    }
+
+    /// `None` means `?` is not how the statement binds; `Some(n)` is what the
+    /// dialect-aware rewrite binds.
+    #[test]
+    fn bare_question_placeholder_count_follows_the_dialect_lexer() {
+        use SqlDialect::{MsSql, MySQL, Oracle, PostgreSQL, SQLite, Snowflake};
+        let cases: [(&str, SqlDialect, Option<usize>); 20] = [
+            ("SELECT 1 FROM t WHERE data ? 'k'", PostgreSQL, None),
+            ("SELECT 1 FROM t WHERE a = ?", PostgreSQL, None),
+            ("SELECT 1 FROM t WHERE a = $1 AND b = ?", MySQL, None),
+            ("SELECT 1 FROM t WHERE a = ? AND b = ?", MySQL, Some(2)),
+            ("SELECT `a?b` FROM t WHERE c = ?", MySQL, Some(1)),
+            ("SELECT 1 FROM t -- why?\nWHERE c = ?", MySQL, Some(1)),
+            ("SELECT 1 FROM t # why?\nWHERE c = ?", MySQL, Some(1)),
+            ("SELECT 1 FROM t WHERE c = ?-1", MySQL, Some(0)),
+            ("SELECT 1 FROM t WHERE c = ?||'x'", MySQL, Some(0)),
+            ("SELECT 1 FROM t WHERE c = ?1", MySQL, Some(0)),
+            ("SELECT 1 FROM t WHERE c = ? AND d = '?' /* ? */", SQLite, Some(1)),
+            ("SELECT 1 FROM t WHERE c = ?", SQLite, Some(1)),
+            ("SELECT 1 FROM t WHERE c = ?1", SQLite, Some(0)),
+            ("SELECT 1 FROM t WHERE c = $1", SQLite, None),
+            ("SELECT 1 FROM t WHERE c = ? AND d = \"x?\"", Oracle, Some(1)),
+            ("SELECT 1 FROM t WHERE c = $1 AND d = $2", Oracle, None),
+            ("SELECT 1 FROM t WHERE c = ? AND d = 'what?'", Snowflake, Some(1)),
+            ("SELECT 1 FROM t WHERE c = $1", Snowflake, None),
+            ("SELECT 1 FROM [t?] WHERE c = ?", MsSql, Some(1)),
+            ("SELECT 1 FROM t WHERE c = $1 AND d = $1", MsSql, None),
+        ];
+        for (sql, dialect, expected) in cases {
+            assert_eq!(
+                bare_question_placeholder_count(sql, dialect),
+                expected,
+                "{sql} ({dialect:?})"
+            );
         }
     }
 
@@ -1336,7 +1388,8 @@ mod tests {
             q.sql = "SELECT id FROM t WHERE a = ? AND b = ?".to_string();
             q.params = vec![param("a", 1)];
         });
-        let err = check_positional_placeholder_count(&analyzed).expect_err("2 `?` against 1 parameter");
+        let err =
+            check_positional_placeholder_count(&analyzed, SqlDialect::MySQL).expect_err("2 `?` against 1 parameter");
         assert_eq!(err.code, ErrorCode::InternalError);
         assert!(
             err.message.contains(
@@ -1345,6 +1398,12 @@ mod tests {
             "{}",
             err.message
         );
+        assert!(
+            err.message.contains("may have lexed the statement differently"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains(&analyzed.sql), "{}", err.message);
     }
 
     fn resolved_param(name: &str, neutral_type: &str) -> ResolvedParam {

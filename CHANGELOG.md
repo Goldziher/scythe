@@ -43,6 +43,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A placeholder used in several positions is nullable if any use accepts NULL, regardless of which
   use comes first. `a = $1 OR b IS NOT DISTINCT FROM $1` now yields a nullable parameter in both
   orders.
+- A placeholder written to a `NOT NULL` column stays non-nullable even when another use of it
+  (`col IS NOT DISTINCT FROM $1`) accepts NULL.
+- A statement that mixes `$N` and bare `?` placeholders, or uses a spelling scythe cannot number
+  (`?1`, `:name`) in a clause the analyzer does not walk (`GROUP BY`), is rejected with
+  `TYPE_MISMATCH` instead of generating a call with the wrong number of arguments.
+- `generate --strict` also runs the duplicate-`@name` rule (`SC-C03`) before writing, and still
+  reports the findings collected from earlier blocks when a later block fails analysis (exit 1).
+- The code generators check that the bare `?` count they bind equals the analyzer's parameter count
+  under the engine's own SQL dialect (a `?` in a MySQL backtick identifier or `#` comment is not a
+  placeholder), and no longer skip the check for a query without parameters.
+- The `UNRESOLVED_TYPE` hint for an untyped MySQL `?` suggests `CAST(? AS CHAR)`.
+- A placeholder compared with a function call (`$1 = lower(email)`) is named `p<N>`, not after the
+  function. A `-- @type $N` declaration is checked against every explicit cast on the placeholder, and
+  types a bare projected `SELECT $N`.
+- A column a correlated subquery does not have resolves against the enclosing query, so
+  `EXISTS (SELECT 1 WHERE b.id = $1)` types `$1`; `ROW(a, b) < ROW($1, $2)` binds pairwise like the
+  tuple form; `make_interval(days => ($1))` binds.
 - A placeholder inside `COALESCE($1, col)` is nullable: the expression exists to accept NULL. It was
   typed non-null, so callers could not pass the NULL the query is written for.
 - A projected `col ~ 'x'`, `!~`, `~*` and `!~*` is `bool` (nullable when an operand is) instead of

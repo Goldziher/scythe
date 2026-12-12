@@ -569,9 +569,17 @@ fn run_generate_inner(
     let mut prepared: Vec<PreparedBlock<'_>> = Vec::new();
     let mut strict_findings: Vec<String> = Vec::new();
     for sql_config in &config.sql {
-        let (block, findings) = prepare_block(sql_config, base_dir, strict_engine.as_ref())?;
-        prepared.push(block);
-        strict_findings.extend(findings);
+        match prepare_block(sql_config, base_dir, strict_engine.as_ref(), &mut strict_findings) {
+            Ok(block) => prepared.push(block),
+            Err(err) => {
+                // The failure stays the operational error (exit 1), but the
+                // findings collected before it are still reported.
+                if !strict_findings.is_empty() {
+                    eprintln!("{}", StrictFindings(strict_findings));
+                }
+                return Err(err);
+            }
+        }
     }
     if !strict_findings.is_empty() {
         return Err(Box::new(StrictFindings(strict_findings)));
@@ -776,13 +784,16 @@ fn lint_query(
 
 /// Read one `[[sql]]` block's schema and queries and analyze every query.
 ///
-/// With a lint `engine`, also returns the error-severity findings of its query
-/// rules, rendered one line each.
+/// With a lint `engine`, also appends the error-severity findings of its query
+/// rules and of the cross-query duplicate-`@name` rule to `findings`, rendered
+/// one line each. They are appended as they are found, so the caller still has
+/// them when a later query fails to analyze.
 fn prepare_block<'a>(
     sql_config: &'a SqlConfig,
     base_dir: &Path,
     engine: Option<&LintEngine>,
-) -> Result<(PreparedBlock<'a>, Vec<String>), Box<dyn std::error::Error>> {
+    findings: &mut Vec<String>,
+) -> Result<PreparedBlock<'a>, Box<dyn std::error::Error>> {
     eprintln!(
         "[{}] {} schema...",
         sql_config.name,
@@ -825,7 +836,6 @@ fn prepare_block<'a>(
     eprintln!("[{}] Analyzing {} queries...", sql_config.name, all_query_blocks.len());
 
     let mut analyzed_queries: Vec<AnalyzedQuery> = Vec::new();
-    let mut findings: Vec<String> = Vec::new();
     for block in &all_query_blocks {
         let parsed = parse_query_with_dialect(block, &dialect)?;
         let analyzed = analyze(&catalog, &parsed)?;
@@ -835,24 +845,40 @@ fn prepare_block<'a>(
                     .into_iter()
                     .filter(|(_, severity)| matches!(severity, Severity::Error))
                     .map(|(violation, _)| {
-                        format!(
-                            "[{}] query:{} [{}] {}",
-                            sql_config.name, analyzed.name, violation.rule_id, violation.message
-                        )
+                        strict_finding_line(&sql_config.name, &analyzed.name, &violation.rule_id, &violation.message)
                     }),
             );
         }
         analyzed_queries.push(analyzed);
     }
 
-    Ok((
-        PreparedBlock {
-            sql_config,
-            schema_fingerprint,
-            analyzed_queries,
-        },
-        findings,
-    ))
+    if let Some(engine) = engine {
+        findings.extend(
+            engine
+                .check_duplicate_query_names(analyzed_queries.iter().map(|query| query.name.as_str()))
+                .into_iter()
+                .filter(|violation| matches!(violation.severity, Severity::Error))
+                .map(|violation| {
+                    strict_finding_line(
+                        &sql_config.name,
+                        &violation.query_name,
+                        &violation.rule_id,
+                        &violation.message,
+                    )
+                }),
+        );
+    }
+
+    Ok(PreparedBlock {
+        sql_config,
+        schema_fingerprint,
+        analyzed_queries,
+    })
+}
+
+/// One `generate --strict` finding, rendered as a single line.
+fn strict_finding_line(block: &str, query: &str, rule_id: &str, message: &str) -> String {
+    format!("[{block}] query:{query} [{rule_id}] {message}")
 }
 
 /// Read the per-target manifest overlay at `manifest_path` and merge it into

@@ -410,6 +410,9 @@ pub(super) struct ParamInfo {
     pub(super) name: Option<String>,
     pub(super) neutral_type: Option<String>,
     pub(super) nullable: bool,
+    /// Some use of the placeholder writes it to a `NOT NULL` column, so it
+    /// stays non-nullable whatever else accepts NULL.
+    pub(super) required: bool,
     /// See [`AnalyzedParam::source_relation`]; carried through unchanged into the public type.
     pub(super) source_relation: Option<String>,
 }
@@ -573,6 +576,18 @@ pub(super) struct Analyzer<'a> {
     /// before unresolved-column rejection so the escape hatch can rescue a
     /// column the analyzer could not type on its own (#300).
     pub(super) type_overrides: AHashMap<String, String>,
+    /// Neutral types declared for a parameter with `-- @type $N = <type>`, by
+    /// position. A bare placeholder with a declaration is typed by it where it
+    /// is projected, so the output column does not need a cast.
+    pub(super) param_type_overrides: AHashMap<i64, String>,
+    /// Outer query scopes visible to the subquery being analyzed, innermost
+    /// last. A column that does not resolve in the subquery's own scope
+    /// resolves against these, so a correlated reference types its placeholders.
+    pub(super) outer_scopes: Vec<Scope>,
+    /// Whether the placeholders registered now are the value of a write to a
+    /// `NOT NULL` column, which no other use of the placeholder can make
+    /// nullable.
+    pub(super) requires_value: bool,
 }
 
 impl<'a> Analyzer<'a> {
@@ -591,6 +606,9 @@ impl<'a> Analyzer<'a> {
             resolved_placeholders: AHashMap::new(),
             positional_ranks,
             type_overrides: AHashMap::new(),
+            param_type_overrides: AHashMap::new(),
+            outer_scopes: Vec::new(),
+            requires_value: false,
         }
     }
 

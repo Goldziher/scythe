@@ -106,6 +106,20 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Analyze a subquery that may refer to columns of the query around it
+    /// (`EXISTS (SELECT 1 WHERE b.id = $1)`): `outer` is the scope those
+    /// columns resolve against when the subquery's own scope lacks them.
+    pub(super) fn analyze_subquery(
+        &mut self,
+        query: &ast::Query,
+        outer: &Scope,
+    ) -> Result<Vec<AnalyzedColumn>, ScytheError> {
+        self.outer_scopes.push(outer.clone());
+        let result = self.analyze_query(query);
+        self.outer_scopes.pop();
+        result
+    }
+
     pub(super) fn analyze_query(&mut self, query: &ast::Query) -> Result<Vec<AnalyzedColumn>, ScytheError> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
@@ -556,7 +570,8 @@ impl<'a> Analyzer<'a> {
             for assign in &do_update.assignments {
                 let col_name = assignment_target_name(&assign.target);
                 if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                    self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
+                    let required = !self.is_column_nullable(&table_name, &col_name);
+                    self.collect_written_param(&assign.value, &col_type, &col_name, false, required);
                 }
             }
             if let Some(ref selection) = do_update.selection {
@@ -588,7 +603,7 @@ impl<'a> Analyzer<'a> {
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
                         if let Some((col_name, col_type, nullable)) = effective_cols.get(i).and_then(|c| c.as_ref()) {
-                            self.collect_param_from_expr_with_type_nullable(expr, col_type, col_name, *nullable);
+                            self.collect_written_param(expr, col_type, col_name, *nullable, !*nullable);
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
                             let name = target_cols.get(i).cloned().or_else(|| expr_name(expr));
@@ -605,20 +620,21 @@ impl<'a> Analyzer<'a> {
                 // a placeholder (or a cast of one) takes the column's type; a
                 // placeholder nested deeper (`substr(email, $1)`) is typed by
                 // its own context. A wildcard expands to an unknown number of
-                // columns, so positions after it cannot be matched. Bound
-                // before the projection is analyzed so the column's nullability
-                // is what the parameter first registers with.
-                if !select.projection.iter().any(is_wildcard_item) {
-                    let effective_cols = self.insert_target_columns(table_name, target_cols);
-                    for (item, column) in select.projection.iter().zip(&effective_cols) {
-                        if let (Some(expr), Some((col_name, col_type, nullable))) = (projected_expr(item), column)
-                            && is_placeholder_or_cast(expr)
-                        {
-                            self.collect_param_from_expr_with_type_nullable(expr, col_type, col_name, *nullable);
-                        }
+                // columns, so only the positions before the first one can be
+                // matched. Bound after the projection is analyzed, so the
+                // column's type is the fallback for a placeholder the
+                // projection leaves untyped, not an override of a cast on a
+                // reuse of it (`SELECT $1, $1::int`).
+                let _ = self.analyze_select(select)?;
+                let effective_cols = self.insert_target_columns(table_name, target_cols);
+                let before_wildcard = select.projection.iter().take_while(|item| !is_wildcard_item(item));
+                for (item, column) in before_wildcard.zip(&effective_cols) {
+                    if let (Some(expr), Some((col_name, col_type, nullable))) = (projected_expr(item), column)
+                        && is_placeholder_or_cast(expr)
+                    {
+                        self.collect_written_param(expr, col_type, col_name, *nullable, !*nullable);
                     }
                 }
-                let _ = self.analyze_select(select)?;
             }
             SetExpr::Query(query) => {
                 let _ = self.analyze_query(query)?;
@@ -677,7 +693,8 @@ impl<'a> Analyzer<'a> {
         for assign in assignments {
             let col_name = assignment_target_name(&assign.target);
             if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
+                let required = !self.is_column_nullable(&table_name, &col_name);
+                self.collect_written_param(&assign.value, &col_type, &col_name, false, required);
             }
         }
 

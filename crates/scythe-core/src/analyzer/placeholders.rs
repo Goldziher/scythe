@@ -7,7 +7,9 @@ use sqlparser::tokenizer::Span;
 
 use crate::errors::{ErrorCode, ScytheError};
 
-use super::helpers::{is_positional_placeholder, parse_placeholder, strip_nesting, value_is_placeholder};
+use super::helpers::{
+    is_positional_placeholder, parse_placeholder, strip_nesting, unsupported_placeholder_message, value_is_placeholder,
+};
 use super::types::ParamInfo;
 
 /// Every placeholder that appears anywhere in a statement, collected by a
@@ -25,9 +27,29 @@ pub(super) struct StatementPlaceholders {
     numbered: BTreeSet<i64>,
     /// Source spans of the positional `?` placeholders, one per occurrence.
     positional: Vec<Span>,
+    /// Placeholder spellings that are neither `$N` nor a bare `?` (`?1`, `:name`),
+    /// in source order.
+    unsupported: Vec<String>,
 }
 
 impl StatementPlaceholders {
+    /// Fail on a placeholder spelling scythe cannot number, wherever in the
+    /// statement it sits (including clauses the analyzer does not walk), and on
+    /// a statement that mixes `$N` and `?`: the two number parameters
+    /// independently, so the generated code could not bind one argument per
+    /// slot for both.
+    pub(super) fn reject_unsupported_or_mixed(&self) -> Result<(), ScytheError> {
+        if let Some(placeholder) = self.unsupported.first() {
+            return Err(ScytheError::type_mismatch(unsupported_placeholder_message(placeholder)));
+        }
+        if !self.numbered.is_empty() && !self.positional.is_empty() {
+            return Err(ScytheError::type_mismatch(
+                "the statement mixes numbered ($N) and bare (?) placeholders; use one style throughout",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the statement uses `?` placeholders.
     pub(super) fn has_positional(&self) -> bool {
         !self.positional.is_empty()
@@ -82,6 +104,8 @@ impl Visitor for PlaceholderCollector {
                 self.found.numbered.insert(position);
             } else if is_positional_placeholder(text) {
                 self.found.positional.push(value.span);
+            } else {
+                self.found.unsupported.push(text.to_string());
             }
         }
         ControlFlow::Continue(())
@@ -233,6 +257,7 @@ mod tests {
             name: None,
             neutral_type: None,
             nullable: false,
+            required: false,
             source_relation: None,
         }
     }
@@ -336,8 +361,8 @@ mod tests {
     #[test]
     fn a_placeholder_without_a_span_is_not_ranked() {
         let found = StatementPlaceholders {
-            numbered: BTreeSet::new(),
             positional: vec![Span::empty()],
+            ..StatementPlaceholders::default()
         };
         assert!(found.positional_ranks().unwrap().is_empty());
     }

@@ -59,11 +59,12 @@ Parameter names are validated against the query -- typos cause errors.
 
 ## @param
 
-Documents a query parameter (does not affect code generation).
+Documents a query parameter. The docs-only form `-- @param <name>: <description>` does not affect code generation; `-- @param $N <name>` renames the generated parameter `$N`.
 
 ```sql
 -- @param id: the user's unique identifier
 -- @param status: filter by account status
+-- @param $1 user_id
 ```
 
 ## @nullable
@@ -99,7 +100,7 @@ type: a scalar (`string`, `int64`, `float64`, `json`, ...), `array<scalar>`, `en
 `composite::<name>`, or `json_typed<<type>>`. An unknown column or an invalid neutral type is an error.
 
 `-- @type $N = <neutral_type>` declares the type of parameter `$N` instead. It is the escape hatch for
-a placeholder no cast can type, such as the key of a `json ->` accessor. It replaces any inferred type
+a placeholder whose type inference cannot choose, such as the key of a `json ->` accessor, where a cast (`$1::text`) is the alternative. It replaces any inferred type
 and combines with `-- @param $N name`. A `$N` the query does not use, a second `@type $N` for the same
 placeholder, and one that disagrees with an explicit cast on that placeholder are errors. A column
 literally named `$1` cannot take a `@type` override.
