@@ -32,8 +32,8 @@ pub(crate) struct LexOptions {
     pub backslash_escapes: BackslashEscapes,
     /// Whether `#` starts a comment that runs to the end of the line.
     pub hash_comments: bool,
-    /// Whether `--` starts a comment only when followed by whitespace, a control
-    /// character or the end of the input (MySQL: `1--1` is `1 - -1`).
+    /// Whether `--` starts a comment only when a whitespace character follows
+    /// (MySQL: `1--1` is `1 - -1`), as `sqlparser` tokenizes it.
     pub dash_comments_need_space: bool,
     /// Whether `//` starts a comment that runs to the end of the line.
     pub double_slash_comments: bool,
@@ -120,8 +120,7 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 /// - `"..."` with `""` as the escape (and `\` escapes for MySQL);
 /// - backtick identifiers when [`LexOptions::backtick_identifiers`] and `[...]`
 ///   identifiers when [`LexOptions::bracket_identifiers`];
-/// - `-- ...` to the end of the line (only before whitespace, a control
-///   character or the end of the input when
+/// - `-- ...` to the end of the line (only before a whitespace character when
 ///   [`LexOptions::dash_comments_need_space`]), and likewise `# ...` when
 ///   [`LexOptions::hash_comments`] and `// ...` when
 ///   [`LexOptions::double_slash_comments`];
@@ -316,7 +315,7 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
         ))),
         b'`' if options.backtick_identifiers => Some(Region::quoted(quoted_end(bytes, start, b'`', false))),
         b'[' if options.bracket_identifiers => Some(Region::quoted(quoted_end(bytes, start, b']', false))),
-        b'-' if next_is(b'-') && dash_comment_opens(bytes, start, options) => {
+        b'-' if next_is(b'-') && dash_comment_opens(sql, start, options) => {
             Some(Region::comment(line_comment_end(bytes, start)))
         }
         b'#' if options.hash_comments => Some(Region::comment(line_comment_end(bytes, start))),
@@ -332,11 +331,8 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
 }
 
 /// Whether the `--` at `start` opens a comment under `options`.
-fn dash_comment_opens(bytes: &[u8], start: usize, options: LexOptions) -> bool {
-    !options.dash_comments_need_space
-        || bytes
-            .get(start + 2)
-            .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+fn dash_comment_opens(sql: &str, start: usize, options: LexOptions) -> bool {
+    !options.dash_comments_need_space || sql[start + 2..].chars().next().is_some_and(char::is_whitespace)
 }
 
 /// Whether the quote at `quote` opens an `E'...'` string.
@@ -620,7 +616,11 @@ mod tests {
             (SqlDialect::MySQL, "a --x ; c", "a --x ; c".to_string()),
             (SqlDialect::MySQL, "a -- x ; c", format!("a {}", masked(8))),
             (SqlDialect::MySQL, "a --\nb", format!("a {}\nb", masked(2))),
-            (SqlDialect::MySQL, "a --", format!("a {}", masked(2))),
+            (SqlDialect::MySQL, "a --", "a --".to_string()),
+            (SqlDialect::MySQL, "a --\tx ; c", format!("a {}", masked(8))),
+            (SqlDialect::MySQL, "a --\rx\nb", format!("a {}\nb", masked(4))),
+            (SqlDialect::MySQL, "a --\u{a0}x ; c", format!("a {}", masked(9))),
+            (SqlDialect::MySQL, "a --\u{1}x ; c", "a --\u{1}x ; c".to_string()),
             (SqlDialect::PostgreSQL, "a --x ; c", format!("a {}", masked(7))),
             (SqlDialect::Snowflake, "a // x'y ;\nb", format!("a {}\nb", masked(8))),
             (SqlDialect::Snowflake, "a `x ; c", "a `x ; c".to_string()),
