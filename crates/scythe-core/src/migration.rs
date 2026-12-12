@@ -21,8 +21,9 @@
 //! returns the whole file with everything outside the up section blanked, so
 //! byte offsets and line numbers still point into the original file.
 //! [`strip_down_section`] is the lenient reader the catalog applies to schema
-//! files read as written: it drops everything from the first down marker of
-//! any format and leaves a file without markers untouched.
+//! files read as written: it drops everything from the first dbmate or goose
+//! down marker and leaves a file without such markers untouched. It does not
+//! know node-pg-migrate, whose loose pattern also matches ordinary comments.
 //!
 //! A marker is a `--` comment that is the only thing on its line and starts
 //! outside any string, block comment or dollar-quoted body, so a function body
@@ -159,12 +160,15 @@ fn lines(text: &str, regions: &[Range<usize>]) -> Vec<Line> {
         .collect()
 }
 
-/// The start of the first down marker that is not inside a goose
-/// `StatementBegin` / `StatementEnd` body.
+/// The start of the first dbmate or goose down marker that is not inside a
+/// goose `StatementBegin` / `StatementEnd` body. node-pg-migrate markers are
+/// ignored: its loose pattern also matches ordinary comments, so only a reader
+/// told the file is node-pg-migrate may act on them.
 fn first_down_marker(lines: &[Line]) -> Option<usize> {
     let mut in_statement = false;
     for line in lines {
         match line.marker {
+            Some((SectionFormat::NodePgMigrate, _)) => {}
             Some((_, Directive::StatementBegin)) => in_statement = true,
             Some((_, Directive::StatementEnd)) => in_statement = false,
             Some((_, Directive::Down)) if !in_statement => return Some(line.start),
@@ -175,8 +179,9 @@ fn first_down_marker(lines: &[Line]) -> Option<usize> {
 }
 
 /// `sql` up to the first dbmate or goose down marker line. The down section
-/// undoes the change and must not feed the catalog. A file without a down
-/// marker is returned whole.
+/// undoes the change and must not feed the catalog. A file without such a
+/// marker is returned whole, node-pg-migrate markers included: use
+/// [`up_section`] to read a node-pg-migrate file.
 pub(crate) fn strip_down_section(sql: &str, options: LexOptions) -> Cow<'_, str> {
     let text = without_byte_order_mark(sql);
     let end = first_down_marker(&lines(&text, &sql_regions(&text, options))).unwrap_or(text.len());
@@ -671,13 +676,16 @@ mod tests {
     }
 
     #[test]
-    fn should_stop_the_lenient_reader_at_a_node_pg_migrate_down_marker() {
-        let input = "-- Up Migration\nCREATE TABLE t (id int);\n-- Down Migration\nDROP TABLE t;\n";
-
-        assert_eq!(
-            strip_down_section(input, POSTGRES),
-            "-- Up Migration\nCREATE TABLE t (id int);\n"
-        );
+    fn should_keep_everything_when_the_lenient_reader_meets_node_pg_migrate_markers() {
+        let cases = [
+            "-- Down migrations live in ../down\nCREATE TABLE t (id int);\n",
+            "-- Down migration notes\nCREATE TABLE t (id int);\n",
+            "-- Down Migrations are generated\nCREATE TABLE t (id int);\n",
+            "-- Up Migration\nCREATE TABLE t (id int);\n-- Down Migration\nDROP TABLE t;\n",
+        ];
+        for input in cases {
+            assert_eq!(strip_down_section(input, POSTGRES), input, "{input:?}");
+        }
     }
 
     #[test]

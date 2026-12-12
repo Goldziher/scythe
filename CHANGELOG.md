@@ -12,11 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
   only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose
   `StatementBegin` / `StatementEnd` markers), or the `*.up.sql` files of paired `*.up.sql` /
-  `*.down.sql` migrations. A malformed file is an error (issue #359).
+  `*.down.sql` migrations. A malformed file is an error (issue #359). A leading byte order mark is ignored,
+  the `*.up.sql` / `*.down.sql` suffixes match ignoring case, and MySQL `#` comments count as comments
+  before the up marker. The default `plain` format stops at a dbmate or goose down marker only, not at
+  node-pg-migrate's, whose loose markers also match ordinary comments.
 - `[check] ignore_objects` lists globs of live database objects that `scythe check --database-url` leaves
   out of the schema drift comparison, so a database shared with other tools can gate CI. `check` prints how
-  many live objects the globs matched (issue #357). A glob that is not valid, or that uses `**`, is an error
-  that names it, and a qualified glob also ignores a DDL object written without a schema.
+  many live objects the globs matched (issue #357). A glob that is not valid is an error
+  that names it before any database is contacted, `**` means the same as `*`, and a qualified glob also ignores a DDL object written without a schema.
 
 ### Changed
 
@@ -32,12 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Backtick-quoted identifiers are recognised when schema SQL is scanned before parsing for MySQL and
-  SQLite, so `` `t#1` `` in MySQL no longer starts a comment. A `#` comment before a `CREATE SCHEMA` or
-  `CREATE DOMAIN` statement is skipped for MySQL.
-- A leading byte order mark in a `*.up.sql` file of an `updown` migration set is ignored, as it is in the
-  other formats, and the `*.down.sql` suffix is matched ignoring case.
-- MySQL `# ...` comments are recognised when schema SQL is scanned before parsing, so a quote or semicolon
-  inside one no longer opens a string or splits a statement.
+  SQLite, so `` `t#1` `` in MySQL no longer starts a comment. MySQL `# ...` comments are recognised too,
+  so a quote or semicolon inside one no longer opens a string or splits a statement, and a `#` comment
+  before a `CREATE SCHEMA` or `CREATE DOMAIN` statement is skipped.
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
   schema files now remove the object from the catalog instead of being ignored, in statement order, so
   `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).

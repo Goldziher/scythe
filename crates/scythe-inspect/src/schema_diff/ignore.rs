@@ -35,7 +35,8 @@ pub struct InvalidGlob {
 ///
 /// A glob matches an object when it matches the object's qualified name
 /// (`schema.name`) or its bare `name`, ignoring case. The syntax is the one of
-/// the `schema = [...]` globs: `*`, `?`, `[abc]` and `[!abc]`.
+/// the `schema = [...]` globs: `*`, `?`, `[abc]` and `[!abc]`. `*` matches
+/// any run of characters, `.` included, and `**` means the same as `*`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IgnoreObjects {
     patterns: Vec<Pattern>,
@@ -46,8 +47,7 @@ impl IgnoreObjects {
     ///
     /// # Errors
     ///
-    /// The first glob that is not valid glob syntax, such as an unclosed `[`,
-    /// or that uses `**`, which has no meaning for object names.
+    /// The first glob that is not valid glob syntax, such as an unclosed `[`.
     pub fn new<S: AsRef<str>>(globs: &[S]) -> Result<Self, InvalidGlob> {
         let patterns = globs
             .iter()
@@ -150,16 +150,19 @@ impl IgnoreObjects {
     }
 }
 
-/// Compile one configured glob.
+/// Compile one configured glob. A run of `*` is one `*`: object names have no
+/// path components for a recursive `**` to span, and `*` already crosses `.`.
 fn compile(glob: &str) -> Result<Pattern, InvalidGlob> {
-    let invalid = |reason: String| InvalidGlob {
-        glob: glob.to_string(),
-        reason,
-    };
-    if glob.contains("**") {
-        return Err(invalid("`**` has no meaning for object names; use `*`".to_string()));
+    let mut collapsed = String::with_capacity(glob.len());
+    for character in glob.chars() {
+        if character != '*' || !collapsed.ends_with('*') {
+            collapsed.push(character);
+        }
     }
-    Pattern::new(glob).map_err(|error| invalid(error.to_string()))
+    Pattern::new(&collapsed).map_err(|error| InvalidGlob {
+        glob: glob.to_string(),
+        reason: error.to_string(),
+    })
 }
 
 /// The part of `name` after its schema qualifier. The qualifier ends at the
@@ -256,12 +259,22 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_a_double_star_glob_and_name_it() {
-        let error = IgnoreObjects::new(&["ok_*", "queue.**"]).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "invalid glob 'queue.**': `**` has no meaning for object names; use `*`"
-        );
+    fn should_read_a_double_star_like_a_single_star() {
+        let cases = [
+            ("queue.**", "queue.job", true),
+            ("queue.*", "queue.job", true),
+            ("**", "public.users", true),
+            ("a**b", "a_x_b", true),
+            ("a***b", "a_x_b", true),
+            ("queue.**", "public.job", false),
+        ];
+        for (glob, name, expected) in cases {
+            assert_eq!(
+                IgnoreObjects::new(&[glob]).unwrap().matches(name),
+                expected,
+                "{glob} vs {name}"
+            );
+        }
     }
 
     #[test]
