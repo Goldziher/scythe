@@ -10,8 +10,8 @@ use super::expressions::{
     array_element_type, catalog_call_arguments_from_args, catalog_function_return_neutral, match_catalog_function,
 };
 use super::helpers::{
-    UNRESOLVED_EXPR_MARKER, function_arg_exprs, join_constraint, object_name_to_string, unresolved_type_error,
-    widen_neutral_type,
+    UNRESOLVED_EXPR_MARKER, function_arg_exprs, join_constraint, object_name_to_string, table_factor_name,
+    unresolved_type_error, widen_neutral_type,
 };
 use super::type_conversion::sql_type_to_neutral;
 use super::types::*;
@@ -110,16 +110,28 @@ impl<'a> Analyzer<'a> {
         for twj in from {
             let group_start = scope.sources.len();
             self.add_table_factor_to_scope(&twj.relation, &mut scope, &mut joins, false)?;
-
-            for join in &twj.joins {
-                let nullable_from_join = join_nullability(&mut scope.sources, &join.join_operator, false);
-
-                self.add_table_factor_to_scope(&join.relation, &mut scope, &mut joins, nullable_from_join)?;
-                record_join_on(&mut joins, &join.join_operator, group_start..scope.sources.len());
-            }
+            self.add_joins_to_scope(&twj.joins, group_start, &mut scope, &mut joins)?;
         }
 
         Ok(FromScope { scope, joins })
+    }
+
+    /// Add the relations of `joins` to `scope` in order, widening nullability
+    /// per join operator and recording each `ON` predicate with the sources it
+    /// can see: those from `group_start` up to and including its own relation.
+    fn add_joins_to_scope<'q>(
+        &mut self,
+        joins: &'q [ast::Join],
+        group_start: usize,
+        scope: &mut Scope,
+        recorded: &mut Vec<JoinOn<'q>>,
+    ) -> Result<(), ScytheError> {
+        for join in joins {
+            let nullable_from_join = join_nullability(&mut scope.sources, &join.join_operator, false);
+            self.add_table_factor_to_scope(&join.relation, scope, recorded, nullable_from_join)?;
+            record_join_on(recorded, &join.join_operator, group_start..scope.sources.len());
+        }
+        Ok(())
     }
 
     fn add_table_factor_to_scope<'q>(
@@ -469,6 +481,39 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
+    /// Scope of an `UPDATE` target together with the relations joined to it
+    /// (MySQL's `UPDATE users u JOIN posts p ON ... SET ...`).
+    pub(super) fn build_scope_for_target_with_joins<'q>(
+        &mut self,
+        target: &'q ast::TableWithJoins,
+    ) -> Result<FromScope<'q>, ScytheError> {
+        let mut scope = self.build_scope_for_target(&target.relation)?;
+        let mut joins = Vec::new();
+        self.add_joins_to_scope(&target.joins, 0, &mut scope, &mut joins)?;
+        Ok(FromScope { scope, joins })
+    }
+
+    /// Scope of an `UPDATE` / `DELETE` target relation, under its alias
+    /// (`UPDATE users u ...`) when it has one.
+    pub(super) fn build_scope_for_target(&self, target: &TableFactor) -> Result<Scope, ScytheError> {
+        let alias = match target {
+            TableFactor::Table { alias, .. } => alias.as_ref().map(|alias| &alias.name),
+            _ => None,
+        };
+        self.scope_with_alias(&table_factor_name(target), alias)
+    }
+
+    /// Scope of the relation `table_name`. With an alias the relation's
+    /// columns are qualified by it (`UPDATE users u`, `INSERT INTO users AS u`),
+    /// lowercased like every other table alias in a scope.
+    pub(super) fn scope_with_alias(&self, table_name: &str, alias: Option<&ast::Ident>) -> Result<Scope, ScytheError> {
+        let mut scope = self.build_scope_for_table(table_name)?;
+        if let (Some(alias), Some(source)) = (alias, scope.sources.first_mut()) {
+            source.alias = alias.value.to_lowercase();
+        }
+        Ok(scope)
+    }
+
     pub(super) fn build_scope_for_table(&self, table_name: &str) -> Result<Scope, ScytheError> {
         let mut scope = Scope { sources: Vec::new() };
 
@@ -639,6 +684,34 @@ mod tests {
             table_name: alias.to_string(),
             columns: Vec::new(),
             nullable_from_join: false,
+        }
+    }
+
+    #[test]
+    fn should_record_an_on_condition_only_on_joins_that_have_one() {
+        let condition = ast::Expr::Identifier(ast::Ident::new("ok"));
+        let on = || JoinConstraint::On(condition.clone());
+        let operators = [
+            (JoinOperator::Join(on()), true),
+            (JoinOperator::Left(on()), true),
+            (JoinOperator::StraightJoin(on()), true),
+            (JoinOperator::Inner(JoinConstraint::Natural), false),
+            (JoinOperator::Inner(JoinConstraint::None), false),
+            (JoinOperator::Inner(JoinConstraint::Using(Vec::new())), false),
+            (JoinOperator::CrossApply, false),
+            (JoinOperator::OuterApply, false),
+            (JoinOperator::ArrayJoin, false),
+            (JoinOperator::LeftArrayJoin, false),
+            (JoinOperator::InnerArrayJoin, false),
+        ];
+        for (operator, recorded) in operators {
+            let mut joins = Vec::new();
+            record_join_on(&mut joins, &operator, 0..2);
+            assert_eq!(joins.len(), usize::from(recorded), "{operator:?}");
+            if let Some(join) = joins.first() {
+                assert_eq!(join.predicate, &condition, "{operator:?}");
+                assert_eq!(join.sources, 0..2, "{operator:?}");
+            }
         }
     }
 

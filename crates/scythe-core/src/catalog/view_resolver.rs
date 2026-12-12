@@ -4,7 +4,7 @@ use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 
 use super::type_normalizer::{ident_to_lower, normalize_data_type, object_name_to_key, object_name_to_raw_name};
-use super::{Catalog, Column, Table};
+use super::{Catalog, Column, Table, ViewKind};
 
 /// The analyzer's neutral-type vocabulary spellings that never appear as a
 /// genuine catalog `sql_type` string (`normalize_data_type` always emits
@@ -42,7 +42,7 @@ impl Catalog {
         name: ObjectName,
         view_columns: Vec<sqlparser::ast::ViewColumnDef>,
         query: sqlparser::ast::Query,
-        _materialized: bool,
+        materialized: bool,
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
         let view_key = object_name_to_key(&name);
@@ -102,13 +102,23 @@ impl Catalog {
                     }
                 })
                 .collect();
-            self.tables.insert(view_key, Table { columns, raw_name });
+            self.register_view(view_key, Table { columns, raw_name }, materialized);
             return Ok(());
         }
 
         let columns = self.resolve_select_columns(query)?;
-        self.tables.insert(view_key, Table { columns, raw_name });
+        self.register_view(view_key, Table { columns, raw_name }, materialized);
         Ok(())
+    }
+
+    fn register_view(&mut self, key: String, table: Table, materialized: bool) {
+        let kind = if materialized {
+            ViewKind::Materialized
+        } else {
+            ViewKind::Plain
+        };
+        self.views.insert(key.clone(), kind);
+        self.tables.insert(key, table);
     }
 
     /// Resolve a raw `SELECT` query's projected output columns by

@@ -1,11 +1,46 @@
-use sqlparser::ast::{self, Expr, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{self, Expr, ObjectName, SelectItem, SetExpr, Statement};
 
-use crate::errors::ScytheError;
+use crate::dialect::SqlDialect;
+use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::*;
 use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
 use super::type_conversion::datatype_to_neutral;
 use super::types::*;
+
+/// The pseudo-relation holding the row proposed for insertion in `ON CONFLICT DO UPDATE`.
+const EXCLUDED_ALIAS: &str = "excluded";
+
+/// Whether `expr` is a bare identifier naming a relation in `scope` — the
+/// whole-row reference PostgreSQL allows as a value (`SET payload = s FROM users s`).
+/// A source's alias (the table's own name when it has none) is the only name
+/// it answers to: `UPDATE users u SET bio = users` names no relation.
+fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
+    let Expr::Identifier(ident) = expr else {
+        return false;
+    };
+    let name = ident.value.to_lowercase();
+    scope.sources.iter().any(|source| source.alias == name)
+}
+
+/// A column a `RETURNING` wildcard expands to. Built like a `SELECT` wildcard
+/// column so a column of an outer-joined `FROM` source stays nullable.
+fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn) -> AnalyzedColumn {
+    let mut column = AnalyzedColumn::from_type_info(
+        col.name.clone(),
+        TypeInfo::from_scope_column(
+            col.sql_type.clone(),
+            col.neutral_type.clone(),
+            col.base_nullable,
+            &source.alias,
+            source.nullable_from_join,
+            &source.table_name,
+            col.untyped_literal,
+        ),
+    );
+    column.quoted = col.quoted;
+    column
+}
 
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
 /// column alias list (`WITH t(a, b) AS ...`). A body projection that carries
@@ -561,6 +596,7 @@ impl<'a> Analyzer<'a> {
             }
         };
 
+        let alias = insert.table_alias.as_ref().map(|alias| &alias.alias);
         let target_cols: Vec<String> = insert
             .columns
             .iter()
@@ -571,27 +607,38 @@ impl<'a> Analyzer<'a> {
             self.collect_insert_params(&table_name, &target_cols, &source.body)?;
         }
 
-        if let Some(ref on_conflict) = insert.on
-            && let ast::OnInsert::OnConflict(oc) = on_conflict
-            && let ast::OnConflictAction::DoUpdate(do_update) = &oc.action
-        {
-            let scope = self.build_scope_for_table(&table_name)?;
+        let do_update = match &insert.on {
+            Some(ast::OnInsert::OnConflict(oc)) => match &oc.action {
+                ast::OnConflictAction::DoUpdate(do_update) => Some(do_update),
+                _ => None,
+            },
+            _ => None,
+        };
+        let scope = if do_update.is_some() || insert.returning.is_some() {
+            Some(self.scope_with_alias(&table_name, alias)?)
+        } else {
+            None
+        };
+
+        if let (Some(do_update), Some(scope)) = (do_update, &scope) {
             for assign in &do_update.assignments {
-                let col_name = assignment_target_name(&assign.target);
-                if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                    let nullable = self.is_column_nullable(&table_name, &col_name);
-                    self.collect_written_param(&assign.value, &col_type, &col_name, nullable);
+                for (target_table, column, value) in assigned_values(assign, scope, &table_name)? {
+                    if let Some(col_type) = self.get_column_type(target_table, &column) {
+                        let nullable = self.is_column_nullable(target_table, &column);
+                        self.collect_written_param(value, &col_type, &column, nullable);
+                    }
                 }
             }
+            let excluded = self.scope_with_alias(&table_name, Some(&ast::Ident::new(EXCLUDED_ALIAS)))?;
+            self.reject_unknown_assignment_columns(&do_update.assignments, scope, Some(&excluded))?;
             if let Some(ref selection) = do_update.selection {
-                self.collect_params_from_where(selection, &scope);
+                self.collect_params_from_where(selection, scope);
             }
         }
 
-        let columns = if let Some(ref returning) = insert.returning {
-            self.analyze_returning(&table_name, returning)?
-        } else {
-            Vec::new()
+        let columns = match (&insert.returning, &scope) {
+            (Some(returning), Some(scope)) => self.analyze_returning(scope, returning)?,
+            _ => Vec::new(),
         };
 
         Ok((columns, self.params.clone()))
@@ -703,7 +750,9 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
         let table_name = table_factor_name(&table.relation);
 
-        let mut scope = self.build_scope_for_table(&table_name)?;
+        let target_scope = self.build_scope_for_target_with_joins(table)?;
+        let mut scope = target_scope.scope;
+        let target_joins = target_scope.joins;
         let target_sources = scope.sources.len();
         let mut joins = Vec::new();
         if let Some(ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables)) = from {
@@ -712,13 +761,17 @@ impl<'a> Analyzer<'a> {
             joins = from_scope.joins;
         }
 
+        // Placeholders bind in source order: the target's joins, then SET, then WHERE.
+        self.collect_join_condition_params(&target_joins, &scope, 0);
         for assign in assignments {
-            let col_name = assignment_target_name(&assign.target);
-            if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                let nullable = self.is_column_nullable(&table_name, &col_name);
-                self.collect_written_param(&assign.value, &col_type, &col_name, nullable);
+            for (target_table, column, value) in assigned_values(assign, &scope, &table_name)? {
+                if let Some(col_type) = self.get_column_type(target_table, &column) {
+                    let nullable = self.is_column_nullable(target_table, &column);
+                    self.collect_written_param(value, &col_type, &column, nullable);
+                }
             }
         }
+        self.reject_unknown_assignment_columns(assignments, &scope, None)?;
 
         self.collect_join_condition_params(&joins, &scope, target_sources);
 
@@ -727,7 +780,7 @@ impl<'a> Analyzer<'a> {
         }
 
         let columns = if let Some(returning) = returning {
-            self.analyze_returning(&table_name, returning)?
+            self.analyze_returning(&scope, returning)?
         } else {
             Vec::new()
         };
@@ -735,36 +788,84 @@ impl<'a> Analyzer<'a> {
         Ok((columns, self.params.clone()))
     }
 
+    /// Reject an assignment whose value is a column reference that does not
+    /// resolve (`SET name = u.nope`). Only plain column references are
+    /// checked; `excluded.<column>` of an `ON CONFLICT` resolves in `excluded`,
+    /// and on PostgreSQL a bare name that is no column but names a relation
+    /// (`SET payload = s FROM users s`, or `excluded` itself) is that
+    /// relation's whole-row value.
+    fn reject_unknown_assignment_columns(
+        &mut self,
+        assignments: &[ast::Assignment],
+        scope: &Scope,
+        excluded: Option<&Scope>,
+    ) -> Result<(), ScytheError> {
+        for assign in assignments {
+            let value_scope = match &assign.value {
+                Expr::Identifier(ident)
+                    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default") =>
+                {
+                    continue;
+                }
+                Expr::Identifier(ident)
+                    if excluded.is_some()
+                        && self.catalog.dialect() == SqlDialect::PostgreSQL
+                        && ident.quote_style.is_none()
+                        && ident.value.eq_ignore_ascii_case(EXCLUDED_ALIAS) =>
+                {
+                    continue;
+                }
+                Expr::CompoundIdentifier(parts)
+                    if parts.len() == 2 && parts[0].value.eq_ignore_ascii_case(EXCLUDED_ALIAS) =>
+                {
+                    excluded.unwrap_or(scope)
+                }
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => scope,
+                _ => continue,
+            };
+            let value_type = self.infer_expr_type(&assign.value, value_scope);
+            let Some(error) = column_resolution_error(&value_type.neutral_type) else {
+                continue;
+            };
+            // A column wins over a relation name, so the whole-row reading
+            // applies only to a name that is no column at all.
+            let whole_row = error.code == ErrorCode::UnknownColumn
+                && self.catalog.dialect() == SqlDialect::PostgreSQL
+                && names_whole_row_source(&assign.value, value_scope);
+            if !whole_row {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn analyze_delete(
         &mut self,
         delete: &ast::Delete,
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
-        let table_name = match &delete.from {
-            ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables) => {
-                if let Some(twj) = tables.first() {
-                    table_factor_name(&twj.relation)
-                } else {
-                    String::new()
-                }
-            }
+        let (ast::FromTable::WithFromKeyword(tables) | ast::FromTable::WithoutKeyword(tables)) = &delete.from;
+        let Some(target) = tables.first() else {
+            return Err(ScytheError::syntax("DELETE requires a target table"));
         };
-
-        let mut full_scope = self.build_scope_for_table(&table_name)?;
-        let target_sources = full_scope.sources.len();
+        let target_scope = self.build_scope_for_target_with_joins(target)?;
+        let mut scope = target_scope.scope;
+        let target_joins = target_scope.joins;
+        let target_sources = scope.sources.len();
         let mut joins = Vec::new();
         if let Some(ref using) = delete.using {
             let using_scope = self.build_from_scope(using)?;
-            full_scope.sources.extend(using_scope.scope.sources);
+            scope.sources.extend(using_scope.scope.sources);
             joins = using_scope.joins;
         }
-        self.collect_join_condition_params(&joins, &full_scope, target_sources);
+        self.collect_join_condition_params(&target_joins, &scope, 0);
+        self.collect_join_condition_params(&joins, &scope, target_sources);
 
         if let Some(ref selection) = delete.selection {
-            self.collect_params_from_where(selection, &full_scope);
+            self.collect_params_from_where(selection, &scope);
         }
 
         let columns = if let Some(ref returning) = delete.returning {
-            self.analyze_returning(&table_name, returning)?
+            self.analyze_returning(&scope, returning)?
         } else {
             Vec::new()
         };
@@ -774,29 +875,28 @@ impl<'a> Analyzer<'a> {
 
     pub(super) fn analyze_returning(
         &mut self,
-        table_name: &str,
+        scope: &Scope,
         returning: &[SelectItem],
     ) -> Result<Vec<AnalyzedColumn>, ScytheError> {
-        let scope = self.build_scope_for_table(table_name)?;
         let mut columns = Vec::new();
 
         for item in returning {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.infer_expr_type(expr, scope);
                     let name = expr_to_name(expr);
                     let mut column = AnalyzedColumn::from_type_info(name, ti);
                     column.quoted = expr_is_quoted(expr);
                     columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.infer_expr_type(expr, scope);
                     let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
                     column.quoted = alias.quote_style.is_some();
                     columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.infer_expr_type(expr, scope);
                     for alias in aliases {
                         let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti.clone());
                         column.quoted = alias.quote_style.is_some();
@@ -805,17 +905,7 @@ impl<'a> Analyzer<'a> {
                 }
                 SelectItem::Wildcard(_) => {
                     for source in &scope.sources {
-                        for col in &source.columns {
-                            columns.push(AnalyzedColumn {
-                                name: col.name.clone(),
-                                sql_type: col.sql_type.clone(),
-                                neutral_type: col.neutral_type.clone(),
-                                nullable: col.base_nullable,
-                                source_relation: Some(source.table_name.clone()),
-                                quoted: col.quoted,
-                                ..Default::default()
-                            });
-                        }
+                        columns.extend(source.columns.iter().map(|col| returning_wildcard_column(source, col)));
                     }
                 }
                 SelectItem::QualifiedWildcard(kind, _) => {
@@ -827,17 +917,7 @@ impl<'a> Analyzer<'a> {
                     };
                     for source in &scope.sources {
                         if source.alias == qualifier || source.table_name == qualifier {
-                            for col in &source.columns {
-                                columns.push(AnalyzedColumn {
-                                    name: col.name.clone(),
-                                    sql_type: col.sql_type.clone(),
-                                    neutral_type: col.neutral_type.clone(),
-                                    nullable: col.base_nullable,
-                                    source_relation: Some(source.table_name.clone()),
-                                    quoted: col.quoted,
-                                    ..Default::default()
-                                });
-                            }
+                            columns.extend(source.columns.iter().map(|col| returning_wildcard_column(source, col)));
                         }
                     }
                 }
@@ -861,6 +941,76 @@ impl<'a> Analyzer<'a> {
 
         Ok(columns)
     }
+}
+
+/// The `(table, column, value)` triples an assignment writes. A tuple target
+/// (`SET (a, b) = ($1, $2)`) pairs each column with its own value; one whose
+/// value is not a tuple of the same length (`SET (a, b) = (SELECT ...)`) has no
+/// per-column value to type.
+fn assigned_values<'a>(
+    assign: &'a ast::Assignment,
+    scope: &'a Scope,
+    target_table: &'a str,
+) -> Result<Vec<(&'a str, String, &'a Expr)>, ScytheError> {
+    let (names, values): (Vec<&ObjectName>, Vec<&Expr>) = match (&assign.target, &assign.value) {
+        (ast::AssignmentTarget::ColumnName(name), value) => (vec![name], vec![value]),
+        (ast::AssignmentTarget::Tuple(names), Expr::Tuple(values)) => (names.iter().collect(), values.iter().collect()),
+        (ast::AssignmentTarget::Tuple(names), value) => (names.iter().collect(), vec![value]),
+    };
+    if names.len() != values.len() {
+        return Ok(Vec::new());
+    }
+    names
+        .into_iter()
+        .zip(values)
+        .map(|(name, value)| {
+            let (table, column) = assigned_column(name, scope, target_table)?;
+            Ok((table, column, value))
+        })
+        .collect()
+}
+
+/// The table and column an assignment target writes. A qualified target
+/// (`SET p.title = ...`, as MySQL's multi-table `UPDATE` allows) names a source
+/// of `scope` by its alias or table name, like a column reference does
+/// (`resolve_column_in_scope`); a qualifier that names none is an unknown
+/// column. An unqualified target writes `target_table`. When the scope has no
+/// source at all the target table is not in the catalog, which is no error
+/// elsewhere in a DML statement, so the target keeps `target_table`.
+fn assigned_column<'a>(
+    name: &ObjectName,
+    scope: &'a Scope,
+    target_table: &'a str,
+) -> Result<(&'a str, String), ScytheError> {
+    let identifiers: Vec<&ast::Ident> = name.0.iter().filter_map(|part| part.as_ident()).collect();
+    let Some((column, qualifier)) = identifiers.split_last() else {
+        return Err(ScytheError::syntax("an assignment target must name a column"));
+    };
+    let column = quoted_sql_name(column);
+    if qualifier.is_empty() || scope.sources.is_empty() {
+        return Ok((target_table, column));
+    }
+    let qualifier: Vec<String> = qualifier.iter().map(|part| part.value.to_lowercase()).collect();
+    match scope
+        .sources
+        .iter()
+        .find(|source| source_has_qualifier(source, &qualifier))
+    {
+        Some(source) => Ok((source.table_name.as_str(), column)),
+        None => Err(ScytheError::unknown_column(&column)),
+    }
+}
+
+/// Whether `qualifier` (the lowercased parts before a column) names `source`:
+/// its alias, or its table name with or without the schema (`posts` and
+/// `db.posts` both name `db.posts`).
+fn source_has_qualifier(source: &ScopeSource, qualifier: &[String]) -> bool {
+    if source.alias == qualifier.join(".") {
+        return true;
+    }
+    let table: Vec<&str> = source.table_name.split('.').collect();
+    let qualifier: Vec<&str> = qualifier.iter().map(String::as_str).collect();
+    table.ends_with(&qualifier) || qualifier.ends_with(&table)
 }
 
 #[cfg(test)]
@@ -946,5 +1096,116 @@ mod union_sql_type_tests {
             "mismatched sql_types across a UNION must fall back to the neutral type; got sql_type = {:?}",
             notes.sql_type
         );
+    }
+}
+
+#[cfg(test)]
+mod assignment_target_tests {
+    use super::*;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    fn source(alias: &str, table_name: &str) -> ScopeSource {
+        ScopeSource {
+            alias: alias.to_string(),
+            table_name: table_name.to_string(),
+            columns: Vec::new(),
+            nullable_from_join: false,
+        }
+    }
+
+    fn assignment(target: &str, value: &str) -> ast::Assignment {
+        let sql = format!("UPDATE t SET {target} = {value}");
+        let Statement::Update(update) = Parser::parse_sql(&PostgreSqlDialect {}, &sql).unwrap().remove(0) else {
+            unreachable!("{sql} is an UPDATE");
+        };
+        update.assignments.into_iter().next().unwrap()
+    }
+
+    fn resolve(target: &str, sources: Vec<ScopeSource>) -> Result<(String, String), ScytheError> {
+        let scope = Scope { sources };
+        let assign = assignment(target, "1");
+        let triples = assigned_values(&assign, &scope, "fallback")?;
+        assert_eq!(triples.len(), 1, "{target}");
+        Ok((triples[0].0.to_string(), triples[0].1.clone()))
+    }
+
+    #[test]
+    fn should_resolve_an_assignment_target_to_its_table_and_column() {
+        let cases = [
+            ("\"P\".title", vec![source("p", "posts")], ("posts", "title")),
+            ("P.title", vec![source("p", "posts")], ("posts", "title")),
+            ("posts.title", vec![source("p", "posts")], ("posts", "title")),
+            ("posts.title", vec![source("posts", "posts")], ("posts", "title")),
+            (
+                "db.posts.title",
+                vec![source("posts", "db.posts")],
+                ("db.posts", "title"),
+            ),
+            ("posts.title", vec![source("p", "db.posts")], ("db.posts", "title")),
+            ("db.posts.title", vec![source("p", "posts")], ("posts", "title")),
+            ("p.\"createdAt\"", vec![source("p", "posts")], ("posts", "createdAt")),
+            ("p.createdAt", vec![source("p", "posts")], ("posts", "createdat")),
+            ("\"createdAt\"", vec![source("p", "posts")], ("fallback", "createdAt")),
+            ("title", vec![source("p", "posts")], ("fallback", "title")),
+            (
+                "u.name",
+                vec![source("u", "users"), source("p", "posts")],
+                ("users", "name"),
+            ),
+            (
+                "p.title",
+                vec![source("u", "users"), source("p", "posts")],
+                ("posts", "title"),
+            ),
+            ("p.title", Vec::new(), ("fallback", "title")),
+        ];
+        for (target, sources, (table, column)) in cases {
+            let resolved = resolve(target, sources).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert_eq!(resolved, (table.to_string(), column.to_string()), "{target}");
+        }
+    }
+
+    #[test]
+    fn should_reject_an_assignment_qualifier_that_names_no_source() {
+        let cases = [
+            ("zz.name", vec![source("u", "users")]),
+            ("other.posts.title", vec![source("p", "db.posts")]),
+            ("db.users.name", vec![source("u", "app.users")]),
+        ];
+        for (target, sources) in cases {
+            let error = resolve(target, sources).unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnknownColumn, "{target}");
+            let column = target.rsplit('.').next().unwrap();
+            assert_eq!(error.message, format!("column \"{column}\" does not exist"), "{target}");
+        }
+    }
+
+    #[test]
+    fn should_pair_each_tuple_target_with_its_own_value() {
+        let scope = Scope {
+            sources: vec![source("u", "users")],
+        };
+        let assign = assignment("(name, \"Email\")", "($1, $2 + 1)");
+        let pairs: Vec<(String, String)> = assigned_values(&assign, &scope, "users")
+            .unwrap()
+            .into_iter()
+            .map(|(table, column, value)| (format!("{table}.{column}"), value.to_string()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("users.name".to_string(), "$1".to_string()),
+                ("users.Email".to_string(), "$2 + 1".to_string())
+            ]
+        );
+
+        for (target, value) in [("(a, b)", "(SELECT 1, 2)"), ("(a, b)", "($1)")] {
+            let assign = assignment(target, value);
+            assert!(
+                assigned_values(&assign, &scope, "users").unwrap().is_empty(),
+                "{target} = {value}"
+            );
+        }
     }
 }
