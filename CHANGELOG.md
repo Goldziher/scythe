@@ -152,6 +152,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On MySQL, SQLite, MSSQL, Oracle and Snowflake, `?` followed by `-`, `|`, `||` or `&` (`a = ?-1`,
+  `name = ?||'x'`) is a placeholder and is rewritten; only PostgreSQL reads those as JSONB and
+  geometric operators.
+- A `/* ... */` comment nests only on PostgreSQL and MSSQL. On MySQL, SQLite, Oracle and Snowflake it
+  ends at the first `*/`, so SQL after `/* a /* b */` is no longer swallowed by the comment.
 - Placeholders in `count(*) FILTER (WHERE ...)`, `IS [NOT] DISTINCT FROM`, named function arguments
   (`make_interval(days => $1)`), `ORDER BY` expressions and `IS [NOT] TRUE / FALSE / UNKNOWN` were
   silently dropped from the generated signature. They are now bound (issue #310).

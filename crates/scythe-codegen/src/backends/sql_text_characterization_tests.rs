@@ -676,14 +676,6 @@ fn the_jsonpath_exists_operator_survives() {
 }
 
 #[test]
-fn a_skipped_operator_does_not_advance_the_positional_counter() {
-    assert_eq!(
-        rewrite(SqlDialect::SQLite, "WHERE tags ?| ARRAY['a'] AND b = ?"),
-        "WHERE tags ?| ARRAY['a'] AND b = [P1]"
-    );
-}
-
-#[test]
 fn the_positional_counter_runs_across_string_and_comment_spans_in_order() {
     assert_eq!(
         rewrite(SqlDialect::SQLite, "SELECT ?, '?' , ? /* ? */, ?"),

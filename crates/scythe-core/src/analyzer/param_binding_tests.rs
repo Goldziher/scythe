@@ -1095,3 +1095,21 @@ fn type_annotation_matching_the_explicit_cast_is_accepted() {
         vec![("key".to_string(), "int32".to_string())]
     );
 }
+
+#[test]
+fn numbered_question_placeholder_is_rejected_on_sqlite_and_mysql() {
+    for dialect in [SqlDialect::SQLite, SqlDialect::MySQL] {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email VARCHAR(255) NOT NULL);"],
+            &dialect,
+        )
+        .unwrap();
+        let query = parse_query_with_dialect(&query_source("SELECT id FROM users WHERE id = ?1;"), &dialect).unwrap();
+        let err = analyze(&catalog, &query).expect_err("?1 cannot be bound");
+        assert_eq!(err.code, ErrorCode::TypeMismatch, "{dialect:?}: {err}");
+        assert!(
+            err.message.contains("unsupported placeholder \"?1\""),
+            "{dialect:?}: {err}"
+        );
+    }
+}

@@ -465,34 +465,21 @@ pub(crate) fn rewrite_pg_typed_placeholders(
     })
 }
 
-/// Multi-character PostgreSQL operators built on `?` or `@?` that are never
-/// placeholder syntax in any dialect this crate targets -- JSONB key-array
-/// existence (`?|`, `?&`) and jsonpath existence (`@?`), plus the geometric
-/// comparison operators (`?-`, `?-|`, `?||`). Longer operators are listed
-/// before the shorter operators they prefix (`?-|` before `?-`, `?||` before
-/// `?|`) so the greedy match in [`match_unambiguous_operator`] picks the
-/// longest one, not "the first two characters".
-const UNAMBIGUOUS_OPERATORS: [&str; 6] = ["?-|", "?||", "?|", "?&", "?-", "@?"];
-
-/// If `chars[i..]` starts with one of [`UNAMBIGUOUS_OPERATORS`], return its
-/// length so the caller can copy it through untouched.
-fn match_unambiguous_operator(chars: &[char], i: usize) -> Option<usize> {
-    UNAMBIGUOUS_OPERATORS.iter().find_map(|op| {
-        let op_chars: Vec<char> = op.chars().collect();
-        let end = i + op_chars.len();
-        (end <= chars.len() && chars[i..end] == op_chars[..]).then_some(op_chars.len())
-    })
-}
-
 /// Rewrite `$N` and (when `bare_question_is_placeholder` is true) bare `?`
 /// placeholders within a single `Code` span, appending the result to `out`,
 /// advancing `counter` for each `?` consumed, and recording each rewritten
 /// occurrence's resolved position (in output order) into `occurrences`.
 ///
 /// Called by [`rewrite_placeholders_indexed`], which computes
-/// `bare_question_is_placeholder` from the dialect. The multi-character
-/// operators in [`UNAMBIGUOUS_OPERATORS`] have no such ambiguity and are always
-/// passed through, regardless of `bare_question_is_placeholder`.
+/// `bare_question_is_placeholder` from the dialect. Where it is false
+/// (PostgreSQL) every `?` belongs to a JSONB or geometric operator (`?`, `?|`,
+/// `?&`, `?-`, `?-|`, `?||`, `@?`) and is copied through. Where it is true
+/// (MySQL, SQLite, MSSQL, Oracle, Snowflake) none of those operators exist, so
+/// `?-1` and `?||'x'` are a placeholder followed by an operator.
+///
+/// A `?` followed by a digit (SQLite's numbered `?NNN`) is copied through: the
+/// analyzer rejects it before any backend renders SQL, because it cannot
+/// number it consistently with `$N`.
 fn rewrite_code_span_placeholders(
     text: &str,
     bare_question_is_placeholder: bool,
@@ -505,12 +492,6 @@ fn rewrite_code_span_placeholders(
     let len = chars.len();
     let mut i = 0;
     while i < len {
-        if let Some(op_len) = match_unambiguous_operator(&chars, i) {
-            out.extend(&chars[i..i + op_len]);
-            i += op_len;
-            continue;
-        }
-
         let ch = chars[i];
         if ch == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
             let mut j = i + 1;
@@ -1216,6 +1197,86 @@ mod tests {
         let (result, occurrences) = rewrite_placeholders_indexed(sql, SqlDialect::MySQL, |n| format!("${n}"));
         assert_eq!(result, "SELECT * FROM docs WHERE data $1 'active'");
         assert_eq!(occurrences, vec![1]);
+    }
+
+    const BARE_QUESTION_DIALECTS: [SqlDialect; 5] = [
+        SqlDialect::MySQL,
+        SqlDialect::SQLite,
+        SqlDialect::MsSql,
+        SqlDialect::Oracle,
+        SqlDialect::Snowflake,
+    ];
+
+    /// Where bare `?` is the placeholder syntax, `?-1`, `?||'x'`, `?|`, `?&`
+    /// and `LIMIT ?` are a placeholder next to an ordinary operator or
+    /// keyword; the PostgreSQL operator reading does not exist there.
+    #[test]
+    fn test_question_mark_before_operator_characters_is_a_placeholder_where_bare_question_mark_is_one() {
+        let cases = [
+            ("SELECT id FROM t WHERE a = ?-1", "SELECT id FROM t WHERE a = $1-1"),
+            (
+                "SELECT id FROM t WHERE name = ?||'x'",
+                "SELECT id FROM t WHERE name = $1||'x'",
+            ),
+            ("SELECT id FROM t WHERE a = ?| b", "SELECT id FROM t WHERE a = $1| b"),
+            ("SELECT id FROM t WHERE a = ?& b", "SELECT id FROM t WHERE a = $1& b"),
+            ("SELECT id FROM t LIMIT ?", "SELECT id FROM t LIMIT $1"),
+        ];
+        for dialect in BARE_QUESTION_DIALECTS {
+            for (sql, expected) in cases {
+                let (result, occurrences) = rewrite_placeholders_indexed(sql, dialect, |n| format!("${n}"));
+                assert_eq!(result, expected, "{dialect:?}: {sql}");
+                assert_eq!(occurrences, vec![1], "{dialect:?}: {sql}");
+            }
+        }
+    }
+
+    /// The same text under PostgreSQL is the JSONB/geometric operator, left
+    /// byte-for-byte with no occurrence recorded.
+    #[test]
+    fn test_question_mark_operators_are_left_untouched_under_postgresql() {
+        for sql in [
+            "SELECT id FROM t WHERE a = ?-1",
+            "SELECT id FROM t WHERE name = ?||'x'",
+            "SELECT id FROM t WHERE a ?| b AND c ?& d AND e ?-| f AND g @? h",
+        ] {
+            let (result, occurrences) = rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |n| format!("${n}"));
+            assert_eq!(result, sql);
+            assert_eq!(occurrences, Vec::<u32>::new(), "{sql}");
+        }
+    }
+
+    /// A numbered `?1` is not a bare placeholder: codegen cannot number it
+    /// consistently with `$N`, so it is copied verbatim and every later `?`
+    /// keeps its own count. The analyzer rejects such a query before any
+    /// backend renders it (`analyzer::placeholders`).
+    #[test]
+    fn test_question_mark_with_a_digit_is_not_rewritten_as_a_bare_placeholder() {
+        for dialect in BARE_QUESTION_DIALECTS {
+            let (result, occurrences) =
+                rewrite_placeholders_indexed("WHERE a = ?1 AND b = ?", dialect, |n| format!("${n}"));
+            assert_eq!(result, "WHERE a = ?1 AND b = $1", "{dialect:?}");
+            assert_eq!(occurrences, vec![1], "{dialect:?}");
+        }
+    }
+
+    /// `/* a /* b */ SELECT 1`: PostgreSQL and MSSQL nest block comments, so
+    /// the comment never closes; everywhere else it ends at the first `*/`
+    /// and `SELECT 1` is live SQL.
+    #[test]
+    fn test_clean_sql_block_comment_nesting_follows_the_dialect() {
+        let sql = "/* a /* b */ SELECT 1";
+        for (dialect, expected) in [
+            (SqlDialect::PostgreSQL, ""),
+            (SqlDialect::MsSql, ""),
+            (SqlDialect::MySQL, "SELECT 1"),
+            (SqlDialect::SQLite, "SELECT 1"),
+            (SqlDialect::Oracle, "SELECT 1"),
+            (SqlDialect::Snowflake, "SELECT 1"),
+        ] {
+            assert_eq!(clean_sql_oneline_dialect(sql, dialect), expected, "{dialect:?}");
+            assert_eq!(clean_sql_dialect(sql, dialect), expected, "{dialect:?}");
+        }
     }
 
     /// GH #149: `$2` declared before `$1` in the SQL text must report its

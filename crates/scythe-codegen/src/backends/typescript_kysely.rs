@@ -225,8 +225,8 @@ const DEFAULT_MANIFEST_MSSQL: &str = include_str!("../../manifests/typescript-ky
 /// (matching what the underlying driver naturally returns), never the SQL
 /// placeholder text: scythe's analyzer already normalizes every engine's
 /// native placeholder syntax (`$N` for PostgreSQL/Redshift, bare `?` for
-/// MySQL/SQLite, and `@pN` rewritten to `?` for MSSQL — see
-/// `convert_mssql_placeholders` in `scythe-core`) down to positional
+/// MySQL/SQLite, and `@pN` rewritten to `$N` for MSSQL — see
+/// `convert_mssql_placeholders` in `scythe-core`) down to `$N` or bare `?`
 /// placeholders before any backend sees the SQL, so a single interpolation
 /// pass handles all five engines identically. Redshift is wire-compatible
 /// with PostgreSQL over `pg` (Kysely's `PostgresDialect` works against it
@@ -343,9 +343,9 @@ impl TypescriptKyselyBackend {
 /// A single pass suffices for every supported engine: `analyzed.sql` (which
 /// this receives after [`super::clean_sql_with_optional`]) always carries
 /// scythe's canonical placeholder form by the time it reaches a backend —
-/// MSSQL's native `@pN` is already rewritten to bare `?` by the core parser,
-/// the same form MySQL/SQLite queries use natively, and PostgreSQL keeps
-/// `$N`. [`super::rewrite_placeholders`] recognises both.
+/// MSSQL's native `@pN` is already rewritten to `$N` by the core parser, the
+/// form PostgreSQL uses, while MySQL/SQLite queries keep their native bare `?`.
+/// [`super::rewrite_placeholders`] recognises both.
 ///
 /// `sql` must already have passed through [`escape_ts_template_literal`]
 /// before it reaches this function. Escaping afterwards would be wrong: it
@@ -1234,10 +1234,10 @@ mod tests {
         );
     }
 
-    /// Bare `?` covers MySQL and SQLite queries natively, and MSSQL too: the
-    /// core parser rewrites `@pN` down to bare `?` before any backend sees
-    /// the SQL (see `convert_mssql_placeholders` in scythe-core), so the
-    /// same interpolation pass must handle all three.
+    /// Bare `?` is the placeholder MySQL and SQLite queries carry natively, so
+    /// the interpolation pass must handle it under every engine's manifest
+    /// (MSSQL's `@pN` reaches the backend as `$N`, see
+    /// `convert_mssql_placeholders` in scythe-core).
     #[test]
     fn test_query_fn_interpolates_bare_placeholders_for_mysql_sqlite_and_mssql() {
         // (engine, bool, decimal, datetime, json) -- the manifests genuinely

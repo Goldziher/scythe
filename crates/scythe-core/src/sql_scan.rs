@@ -42,8 +42,9 @@ pub enum SqlSpanKind {
     /// A `-- ...` comment, running to end of line (the newline itself is not
     /// part of the span).
     LineComment,
-    /// A `/* ... */` comment. PostgreSQL nests these, so this tracks nesting
-    /// depth; an unterminated comment consumes to end of input.
+    /// A `/* ... */` comment. PostgreSQL and MSSQL nest these (see
+    /// [`block_comments_nest`]); every other dialect ends the comment at the
+    /// first `*/`. An unterminated comment consumes to end of input.
     BlockComment,
 }
 
@@ -58,7 +59,8 @@ pub enum SqlSpanKind {
 /// (only under [`SqlDialect::MsSql`]) -- `#` in particular collides with
 /// PostgreSQL's `#>`/`#>>` JSON operators, and `[`/`]` collide with
 /// PostgreSQL array-subscript syntax, so neither can be recognized
-/// dialect-blind (board #148).
+/// dialect-blind (board #148). Block comments nest only where
+/// [`block_comments_nest`] says so.
 pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)> {
     let chars: Vec<char> = sql.chars().collect();
     let len = chars.len();
@@ -84,9 +86,10 @@ pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)
             flush_code_buf(&mut code_buf, &mut spans);
             let start = i;
             i += 2;
+            let nests = block_comments_nest(dialect);
             let mut depth = 1u32;
             while i < len && depth > 0 {
-                if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
+                if nests && chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
                     depth += 1;
                     i += 2;
                 } else if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
@@ -183,6 +186,15 @@ pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)
 
     flush_code_buf(&mut code_buf, &mut spans);
     spans
+}
+
+/// Whether a `/* ... */` comment may contain another one under `dialect`, so
+/// that `/* a /* b */ c */` is one comment. True for PostgreSQL and MSSQL (as
+/// in sqlparser's `Dialect::supports_nested_comments`); MySQL, SQLite, Oracle
+/// and Snowflake end the comment at the first `*/`, so what follows it is live
+/// SQL.
+fn block_comments_nest(dialect: SqlDialect) -> bool {
+    matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::MsSql)
 }
 
 /// The index just past the quoted run that opens at `chars[open]`: the next
@@ -340,6 +352,23 @@ mod tests {
     fn an_unterminated_escape_does_not_overrun_the_text() {
         let sql = r"a = 'x\";
         assert_eq!(char_kinds(sql, SqlDialect::MySQL).len(), sql.chars().count());
+    }
+
+    #[test]
+    fn block_comments_nest_only_in_postgresql_and_mssql() {
+        let sql = "/* a /* b */ SELECT 1";
+        let nested_unterminated = sql;
+        let ended_at_first_close = "/* a /* b */.........";
+        for (dialect, expected) in [
+            (SqlDialect::PostgreSQL, nested_unterminated),
+            (SqlDialect::MsSql, nested_unterminated),
+            (SqlDialect::MySQL, ended_at_first_close),
+            (SqlDialect::SQLite, ended_at_first_close),
+            (SqlDialect::Oracle, ended_at_first_close),
+            (SqlDialect::Snowflake, ended_at_first_close),
+        ] {
+            assert_eq!(opaque(sql, dialect), expected, "{dialect:?}");
+        }
     }
 
     #[test]
