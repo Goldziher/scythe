@@ -485,7 +485,8 @@ impl Catalog {
         let mut result = String::with_capacity(sql.len());
         let mut cursor = 0;
         while let Some(keywords) = generated_identity_span(sql, &outside, cursor) {
-            let open = sql.len() - Self::strip_leading_comments(&sql[keywords.end..]).len();
+            let open = sql.len()
+                - Self::strip_leading_comments(&sql[keywords.end..], LexOptions::POSTGRESQL.hash_comments).len();
             let options_end = (outside.get(open) == Some(&true) && sql[open..].starts_with('('))
                 .then(|| matching_parenthesis(sql, &outside, open))
                 .flatten();
