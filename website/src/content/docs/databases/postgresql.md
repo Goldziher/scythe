@@ -115,25 +115,35 @@ key handling.
 Scythe replays the files listed under `schema` in order to build its catalog, so a migration set and a
 `pg_dump --schema-only` snapshot both work as input.
 
-- `CREATE`, `ALTER TABLE` (including `RENAME COLUMN` and `RENAME TO`) and `DROP TABLE`, `DROP VIEW`,
-  `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` are applied. A dropped object
-  is no longer visible to queries.
+- `CREATE`, `ALTER TABLE` (including `RENAME COLUMN` and `RENAME TO`), `ALTER VIEW ... RENAME TO` and
+  `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` are
+  applied, in statement order. A dropped object is no longer visible to queries. A renamed relation stays in
+  its schema, and a view stays a view.
+- An unqualified `DROP TYPE` removes one type: enums, composite types and domains share a namespace, and
+  the name resolves to a single one of them. `DROP FUNCTION name(types)` removes the overload with that
+  signature from the first schema that has one; a qualified name only looks in its own schema.
 - Dropping a table or view that is not in the catalog is an `UNKNOWN_TABLE` error unless `IF EXISTS` is
   given, and so is dropping a view with `DROP TABLE` (or a table with `DROP VIEW`): a drop of the wrong
   relation kind reports the same `UNKNOWN_TABLE` code, as there is no separate code for it. A table created with
-  `CREATE TABLE ... AS`, `SELECT ... INTO`, `(LIKE ...)` or `PARTITION OF` is in the catalog. Missing
+  `CREATE TABLE ... AS`, `SELECT ... INTO` (also over a `UNION`, `INTERSECT` or `EXCEPT`; its columns are
+  nullable), `(LIKE ...)` or `PARTITION OF` is in the catalog. `CREATE ... VIEW IF NOT EXISTS` leaves an
+  existing relation of that name unchanged. Missing
   types, domains and functions are ignored, because the catalog does not model every kind of them
   (range and base types, procedures).
 - Views carry no link to their source tables, so `CASCADE` removes only the objects named: a view over a
   dropped table stays in the catalog, and dropping a table never fails because a view depends on it.
-- `ALTER TABLE` resolves an unqualified table name through the configured `search_path`, like `DROP`.
+- `ALTER TABLE` and `DROP` resolve an unqualified name the way queries do: through the catalog's
+  `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to the matching schema whose
+  name sorts first. A `SET search_path` statement in a schema file is not applied.
 - A single-file migration with both directions contributes only its "up" part: everything from a dbmate
-  `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored, so the `DROP`
+  `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored (a line of that form
+  inside a block comment or string does not count), so the `DROP`
   statements of the down section do not empty the catalog. Files with separate up and down files must
   list only the up files under `schema`.
 - Identity columns, inline or added with `ALTER TABLE ... ALTER COLUMN ... ADD GENERATED ... AS IDENTITY
   (SEQUENCE NAME ...)`, are `NOT NULL` and have a default. The sequence options are ignored.
-  `ALTER COLUMN ... DROP IDENTITY` removes the default and keeps the column `NOT NULL`.
+  `ALTER COLUMN ... DROP IDENTITY` removes the default and keeps the column `NOT NULL`; with `IF EXISTS`
+  it leaves the ordinary default of a column that is not an identity column.
 - `ALTER SEQUENCE` (for example `OWNED BY`) is accepted and has no effect on the catalog. This applies to
   the PostgreSQL dialect only.
 
@@ -141,7 +151,10 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
 
 `UPDATE users u`, `DELETE FROM users u` and `INSERT INTO users AS u` qualify the target's columns with the
 alias in `SET`, `WHERE`, `ON CONFLICT ... DO UPDATE` and `RETURNING`, as do the relations of an
-`UPDATE ... FROM` or `DELETE ... USING` clause.
+`UPDATE ... FROM` or `DELETE ... USING` clause, and the relations joined to an `UPDATE` target
+(`UPDATE users u JOIN posts p ON ...`). A column of an outer-joined source stays nullable in
+`RETURNING p.*`, and a bare relation name in a `SET` value (`SET payload = s FROM users s`) is that
+relation's whole-row value.
 
 ## Placeholder syntax
 

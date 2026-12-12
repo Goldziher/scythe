@@ -84,6 +84,9 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 /// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
 /// - `$$ ... $$` and `$tag$ ... $tag$` when [`LexOptions::dollar_quotes`].
 ///
+/// A word is consumed whole before the next region is looked for, so a `$`
+/// inside an identifier (`c$1`, `a$$tag$`) never opens a dollar quote.
+///
 /// An unterminated region extends to the end of the input.
 pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
     let bytes = sql.as_bytes();
@@ -91,7 +94,7 @@ pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
     let mut index = 0usize;
     while index < bytes.len() {
         let Some(end) = region_end(sql, index, options) else {
-            index += 1;
+            index = word_end(bytes, index);
             continue;
         };
         outside[index..end].fill(false);
@@ -143,9 +146,8 @@ pub(crate) fn code_tokens(sql: &str, options: LexOptions) -> Vec<Token> {
                 continue;
             }
             (TokenKind::Quoted, end)
-        } else if continues_word(byte) {
-            let length = bytes[index..].iter().take_while(|byte| continues_word(**byte)).count();
-            (TokenKind::Word, index + length)
+        } else if starts_word(byte) {
+            (TokenKind::Word, word_end(bytes, index))
         } else if byte.is_ascii_whitespace() {
             index += 1;
             continue;
@@ -211,9 +213,24 @@ fn is_escape_string(bytes: &[u8], quote: usize) -> bool {
 }
 
 /// Whether `byte` extends a word to its right, so that a `$` or `E` after it
-/// is part of that word rather than the start of a token.
+/// is part of that word rather than the start of a token. PostgreSQL allows
+/// `$` after the first character of an identifier.
 fn continues_word(byte: u8) -> bool {
-    is_identifier_byte(byte) || !byte.is_ascii()
+    is_identifier_byte(byte) || byte == b'$' || !byte.is_ascii()
+}
+
+/// Whether `byte` can begin a word: a `$` cannot, it begins a placeholder or
+/// a dollar quote.
+fn starts_word(byte: u8) -> bool {
+    byte != b'$' && continues_word(byte)
+}
+
+/// End of the word that starts at `start`, or `start + 1` when no word does.
+fn word_end(bytes: &[u8], start: usize) -> usize {
+    if !starts_word(bytes[start]) {
+        return start + 1;
+    }
+    start + bytes[start..].iter().take_while(|byte| continues_word(**byte)).count()
 }
 
 /// End of the quoted region opening at `start`; `backslash_escapes` makes
@@ -265,9 +282,6 @@ fn block_comment_end(bytes: &[u8], start: usize, nested: bool) -> usize {
 }
 
 fn dollar_quote_end(sql: &str, start: usize) -> Option<usize> {
-    if start > 0 && continues_word(sql.as_bytes()[start - 1]) {
-        return None;
-    }
     let tag_len = dollar_quote_delimiter(&sql[start..])?;
     let tag = &sql[start..start + tag_len];
     let body = start + tag_len;
@@ -336,6 +350,22 @@ mod tests {
                 .iter()
                 .all(|outside| *outside)
         );
+    }
+
+    #[test]
+    fn should_not_open_a_dollar_quote_inside_an_identifier_with_consecutive_dollars() {
+        for sql in [
+            "CREATE TABLE t (a$$tag$ int); CREATE DOMAIN d AS int;",
+            "SELECT a$$ FROM t; SELECT 1",
+        ] {
+            assert_eq!(visible(sql), sql);
+        }
+    }
+
+    #[test]
+    fn should_open_adjacent_dollar_quotes_after_a_closing_delimiter() {
+        assert_eq!(visible("a $$x$$$$y$$ b"), format!("a {} b", masked(10)));
+        assert_eq!(visible("$$x$$ $t$y$t$"), format!("{} {}", masked(5), masked(7)));
     }
 
     #[test]
@@ -455,12 +485,20 @@ mod tests {
                 (TokenKind::Word, "a"),
                 (TokenKind::Quoted, "\"q;\""),
                 (TokenKind::Symbol, ";"),
-                (TokenKind::Word, "x"),
-                (TokenKind::Symbol, "$"),
-                (TokenKind::Word, "1"),
+                (TokenKind::Word, "x$1"),
                 (TokenKind::Quoted, "'\u{e9}'"),
             ]
         );
+    }
+
+    #[test]
+    fn should_keep_a_dollar_inside_a_word_but_not_start_one() {
+        let sql = "c$1 $1 d$$";
+        let rendered: Vec<&str> = code_tokens(sql, LexOptions::POSTGRESQL)
+            .into_iter()
+            .map(|token| &sql[token.span])
+            .collect();
+        assert_eq!(rendered, ["c$1", "$", "1", "d$$"]);
     }
 
     #[test]

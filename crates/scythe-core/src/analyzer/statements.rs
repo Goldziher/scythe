@@ -8,6 +8,38 @@ use super::types::*;
 /// The pseudo-relation holding the row proposed for insertion in `ON CONFLICT DO UPDATE`.
 const EXCLUDED_ALIAS: &str = "excluded";
 
+/// Whether `expr` is a bare identifier naming a relation in `scope` — the
+/// whole-row reference PostgreSQL allows as a value (`SET payload = s FROM users s`).
+fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
+    let Expr::Identifier(ident) = expr else {
+        return false;
+    };
+    let name = ident.value.to_lowercase();
+    scope
+        .sources
+        .iter()
+        .any(|source| source.alias == name || source.table_name == name)
+}
+
+/// A column a `RETURNING` wildcard expands to. Built like a `SELECT` wildcard
+/// column so a column of an outer-joined `FROM` source stays nullable.
+fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn) -> AnalyzedColumn {
+    let mut column = AnalyzedColumn::from_type_info(
+        col.name.clone(),
+        TypeInfo::from_scope_column(
+            col.sql_type.clone(),
+            col.neutral_type.clone(),
+            col.base_nullable,
+            &source.alias,
+            source.nullable_from_join,
+            &source.table_name,
+            col.untyped_literal,
+        ),
+    );
+    column.quoted = col.quoted;
+    column
+}
+
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
 /// column alias list (`WITH t(a, b) AS ...`). A body projection that carries
 /// no names of its own — e.g. `SELECT 1` — otherwise names its columns
@@ -577,7 +609,7 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
         let table_name = table_factor_name(&table.relation);
 
-        let mut scope = self.build_scope_for_target(&table.relation)?;
+        let mut scope = self.build_scope_for_target_with_joins(table)?;
         if let Some(from_kind) = from {
             let tables = match from_kind {
                 ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables) => tables,
@@ -609,7 +641,9 @@ impl<'a> Analyzer<'a> {
 
     /// Reject an assignment whose value is a column reference that does not
     /// resolve (`SET name = u.nope`). Only plain column references are
-    /// checked; `excluded.<column>` of an `ON CONFLICT` resolves in `excluded`.
+    /// checked; `excluded.<column>` of an `ON CONFLICT` resolves in `excluded`,
+    /// and a bare relation name (`SET payload = s FROM users s`) is that
+    /// relation's whole-row value.
     fn reject_unknown_assignment_columns(
         &mut self,
         assignments: &[ast::Assignment],
@@ -631,6 +665,9 @@ impl<'a> Analyzer<'a> {
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => scope,
                 _ => continue,
             };
+            if names_whole_row_source(&assign.value, value_scope) {
+                continue;
+            }
             let value_type = self.infer_expr_type(&assign.value, value_scope);
             if let Some(error) = column_resolution_error(&value_type.neutral_type) {
                 return Err(error);
@@ -698,17 +735,7 @@ impl<'a> Analyzer<'a> {
                 }
                 SelectItem::Wildcard(_) => {
                     for source in &scope.sources {
-                        for col in &source.columns {
-                            columns.push(AnalyzedColumn {
-                                name: col.name.clone(),
-                                sql_type: col.sql_type.clone(),
-                                neutral_type: col.neutral_type.clone(),
-                                nullable: col.base_nullable,
-                                source_relation: Some(source.table_name.clone()),
-                                quoted: col.quoted,
-                                ..Default::default()
-                            });
-                        }
+                        columns.extend(source.columns.iter().map(|col| returning_wildcard_column(source, col)));
                     }
                 }
                 SelectItem::QualifiedWildcard(kind, _) => {
@@ -720,17 +747,7 @@ impl<'a> Analyzer<'a> {
                     };
                     for source in &scope.sources {
                         if source.alias == qualifier || source.table_name == qualifier {
-                            for col in &source.columns {
-                                columns.push(AnalyzedColumn {
-                                    name: col.name.clone(),
-                                    sql_type: col.sql_type.clone(),
-                                    neutral_type: col.neutral_type.clone(),
-                                    nullable: col.base_nullable,
-                                    source_relation: Some(source.table_name.clone()),
-                                    quoted: col.quoted,
-                                    ..Default::default()
-                                });
-                            }
+                            columns.extend(source.columns.iter().map(|col| returning_wildcard_column(source, col)));
                         }
                     }
                 }

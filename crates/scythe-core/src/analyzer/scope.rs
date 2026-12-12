@@ -64,37 +64,41 @@ impl<'a> Analyzer<'a> {
 
         for twj in from {
             self.add_table_factor_to_scope(&twj.relation, &mut scope, false)?;
-
-            for join in &twj.joins {
-                let nullable_from_join = match &join.join_operator {
-                    JoinOperator::Left(_)
-                    | JoinOperator::LeftOuter(_)
-                    | JoinOperator::LeftSemi(_)
-                    | JoinOperator::LeftAnti(_) => true,
-                    JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
-                        for source in &mut scope.sources {
-                            source.nullable_from_join = true;
-                        }
-                        false
-                    }
-                    JoinOperator::FullOuter(_) => {
-                        for source in &mut scope.sources {
-                            source.nullable_from_join = true;
-                        }
-                        true
-                    }
-                    JoinOperator::CrossJoin(_)
-                    | JoinOperator::Inner(_)
-                    | JoinOperator::CrossApply
-                    | JoinOperator::OuterApply => false,
-                    _ => false,
-                };
-
-                self.add_table_factor_to_scope(&join.relation, &mut scope, nullable_from_join)?;
-            }
+            self.add_joins_to_scope(&twj.joins, &mut scope)?;
         }
 
         Ok(scope)
+    }
+
+    fn add_joins_to_scope(&mut self, joins: &[ast::Join], scope: &mut Scope) -> Result<(), ScytheError> {
+        for join in joins {
+            let nullable_from_join = match &join.join_operator {
+                JoinOperator::Left(_)
+                | JoinOperator::LeftOuter(_)
+                | JoinOperator::LeftSemi(_)
+                | JoinOperator::LeftAnti(_) => true,
+                JoinOperator::Right(_) | JoinOperator::RightOuter(_) => {
+                    for source in &mut scope.sources {
+                        source.nullable_from_join = true;
+                    }
+                    false
+                }
+                JoinOperator::FullOuter(_) => {
+                    for source in &mut scope.sources {
+                        source.nullable_from_join = true;
+                    }
+                    true
+                }
+                JoinOperator::CrossJoin(_)
+                | JoinOperator::Inner(_)
+                | JoinOperator::CrossApply
+                | JoinOperator::OuterApply => false,
+                _ => false,
+            };
+
+            self.add_table_factor_to_scope(&join.relation, scope, nullable_from_join)?;
+        }
+        Ok(())
     }
 
     fn add_table_factor_to_scope(
@@ -448,6 +452,17 @@ impl<'a> Analyzer<'a> {
         }
 
         Ok(())
+    }
+
+    /// Scope of an `UPDATE` target together with the relations joined to it
+    /// (MySQL's `UPDATE users u JOIN posts p ON ... SET ...`).
+    pub(super) fn build_scope_for_target_with_joins(
+        &mut self,
+        target: &ast::TableWithJoins,
+    ) -> Result<Scope, ScytheError> {
+        let mut scope = self.build_scope_for_target(&target.relation)?;
+        self.add_joins_to_scope(&target.joins, &mut scope)?;
+        Ok(scope)
     }
 
     /// Scope of an `UPDATE` / `DELETE` target relation, under its alias

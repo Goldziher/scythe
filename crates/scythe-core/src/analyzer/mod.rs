@@ -1015,6 +1015,82 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         assert_eq!(result.params.len(), 1);
     }
 
+    /// A relation joined to the `UPDATE` target is in scope for the `SET`
+    /// values and the `WHERE` clause (MySQL's `UPDATE users u JOIN posts p`).
+    #[test]
+    fn test_update_target_joins_are_in_scope() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             UPDATE users u JOIN posts p ON u.id = p.user_id SET name = p.title WHERE p.id = $1;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [("id", "int32")]);
+    }
+
+    #[test]
+    fn test_update_target_joins_do_not_hide_unknown_columns() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             UPDATE users u JOIN posts p ON u.id = p.user_id SET name = p.nope WHERE p.id = $1;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    /// A bare relation name in a `SET` value is that relation's whole-row
+    /// value; a bare name that is neither a column nor a relation is not.
+    #[test]
+    fn test_update_set_value_accepts_a_whole_row_reference() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\nUPDATE users u SET bio = p FROM posts p WHERE p.user_id = u.id;",
+        )
+        .unwrap();
+        analyze(&catalog, &query).unwrap();
+
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\nUPDATE users u SET bio = nope FROM posts p WHERE p.user_id = u.id;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+    }
+
+    /// `RETURNING <alias>.*` over a `LEFT JOIN`ed `FROM` source is nullable
+    /// even when the column is `NOT NULL` in the table.
+    #[test]
+    fn test_returning_qualified_wildcard_keeps_outer_join_nullability() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :many\n\
+             UPDATE users u SET name = 'x' FROM posts p LEFT JOIN comments c ON c.post_id = p.id \
+             WHERE u.id = p.user_id RETURNING c.*;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let columns: Vec<(&str, bool)> = result.columns.iter().map(|c| (c.name.as_str(), c.nullable)).collect();
+        assert_eq!(
+            columns,
+            [
+                ("id", true),
+                ("post_id", true),
+                ("user_id", true),
+                ("body", true),
+                ("created_at", true)
+            ]
+        );
+    }
+
     #[test]
     fn test_insert_alias_does_not_hide_unknown_columns() {
         let catalog = make_catalog();

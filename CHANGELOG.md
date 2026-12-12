@@ -17,21 +17,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
-  schema files now remove the object from the catalog instead of being ignored (issue #308). `CASCADE`
-  removes only the named objects: views over a dropped table stay in the catalog. `SELECT ... INTO` now
-  registers the table it creates.
+  schema files now remove the object from the catalog instead of being ignored, in statement order, so
+  `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).
+  `CASCADE` removes only the named objects: views over a dropped table stay in the catalog.
+  `DROP TYPE` removes one type across enums, composites and domains, and `DROP FUNCTION name(types)`
+  finds the overload with that signature in any schema. `SELECT ... INTO` (including over a set
+  operation) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is
+  applied, a renamed table keeps its schema, and `CREATE VIEW IF NOT EXISTS` leaves an existing relation
+  unchanged.
 - Qualified references through the alias of an `UPDATE`, `DELETE` or `INSERT ... AS` target
   (`UPDATE users u ... WHERE u.email = $1`, `INSERT INTO users AS u ... ON CONFLICT ... DO UPDATE SET
-  name = u.name`), including `RETURNING` and the `FROM` / `USING` relations, resolve (issue #309).
+  name = u.name`), including `RETURNING`, the `FROM` / `USING` relations and the relations joined to an
+  `UPDATE` target, resolve (issue #309). `RETURNING c.*` over an outer-joined source stays nullable, and
+  a whole-row reference (`SET payload = s FROM users s`) is accepted.
 - `pg_dump --schema-only` output parses as a schema: `ALTER SEQUENCE` statements are accepted (PostgreSQL),
   the `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` form marks the column `NOT NULL` with a default,
-  inline identity columns are `NOT NULL`, `ALTER COLUMN ... DROP IDENTITY` is accepted, and `;` inside a
-  `$_$` dollar-quoted body no longer splits a statement (issue #355).
+  inline identity columns are `NOT NULL`, `ALTER COLUMN ... DROP IDENTITY` is accepted (with `IF EXISTS`
+  it keeps the ordinary default of a non-identity column), and `;` inside a `$_$` dollar-quoted body no
+  longer splits a statement. A `$` inside an identifier (`a$$tag$`, `c$1`) never opens a dollar quote
+  (issue #355).
 - Schema files that hold both directions of a migration contribute only the "up" part: everything after a
-  dbmate `-- migrate:down` or goose `-- +goose Down` line is ignored, so the `DROP` statements of a down
-  section no longer empty the catalog.
-- `ALTER TABLE` in schema files resolves an unqualified table name through the configured `search_path`,
-  as `DROP` does.
+  dbmate `-- migrate:down` or goose `-- +goose Down` line is ignored (a line of that form inside a block
+  comment or string is not a directive), so the `DROP` statements of a down section no longer empty the
+  catalog.
+- `ALTER TABLE` and `DROP` in schema files resolve an unqualified name through the catalog's `search_path`
+  when one is set (`CatalogBuilder::search_path`), otherwise to the schema that sorts first. A `SET
+  search_path` statement in a schema file is not applied.
 - A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
   assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
   instead of being ignored.
