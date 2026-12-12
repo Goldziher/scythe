@@ -511,11 +511,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
             params,
             self.is_pg,
         );
-        let sql = if self.is_pg {
-            cleaned
-        } else {
-            super::rewrite_placeholders(&cleaned, self.sql_dialect(), |_| "?".to_string())
-        };
+        let (sql, binds) = jvm_common::r2dbc_statement(&cleaned, self.sql_dialect(), &analyzed.params, params);
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 
         let use_multiline_params = !params.is_empty();
@@ -530,8 +526,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
             // here means `write_r2dbc_bind` gets pure indentation without touching any of those
             // call sites.
             let indent = prefix.strip_suffix("stmt").unwrap_or(prefix);
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(out, indent, i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(out, indent, *index, param);
             }
         };
 
@@ -770,9 +766,9 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "    var first = true");
                         let _ = writeln!(out, "    for (item in items) {{");
                         let _ = writeln!(out, "        if (!first) stmt.add()");
-                        for (i, param) in params.iter().enumerate() {
+                        for (index, param) in &binds {
                             let receiver = format!("item.{}", param.field_name);
-                            write_r2dbc_bind_for(&mut out, "        ", i, param, &receiver);
+                            write_r2dbc_bind_for(&mut out, "        ", *index, param, &receiver);
                         }
                         let _ = writeln!(out, "        first = false");
                         let _ = writeln!(out, "    }}");
@@ -787,9 +783,9 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "        var first = true");
                         let _ = writeln!(out, "        for (item in items) {{");
                         let _ = writeln!(out, "            if (!first) stmt.add()");
-                        for (i, param) in params.iter().enumerate() {
+                        for (index, param) in &binds {
                             let receiver = format!("item.{}", param.field_name);
-                            write_r2dbc_bind_for(&mut out, "            ", i, param, &receiver);
+                            write_r2dbc_bind_for(&mut out, "            ", *index, param, &receiver);
                         }
                         let _ = writeln!(out, "            first = false");
                         let _ = writeln!(out, "        }}");
@@ -819,7 +815,9 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "    var first = true");
                         let _ = writeln!(out, "    for (item in items) {{");
                         let _ = writeln!(out, "        if (!first) stmt.add()");
-                        write_r2dbc_bind_for(&mut out, "        ", 0, &params[0], "item");
+                        for (index, param) in &binds {
+                            write_r2dbc_bind_for(&mut out, "        ", *index, param, "item");
+                        }
                         let _ = writeln!(out, "        first = false");
                         let _ = writeln!(out, "    }}");
                         let _ = writeln!(out, "    Flux.from(stmt.execute()).then().awaitFirstOrNull()");
@@ -833,7 +831,9 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "        var first = true");
                         let _ = writeln!(out, "        for (item in items) {{");
                         let _ = writeln!(out, "            if (!first) stmt.add()");
-                        write_r2dbc_bind_for(&mut out, "            ", 0, &params[0], "item");
+                        for (index, param) in &binds {
+                            write_r2dbc_bind_for(&mut out, "            ", *index, param, "item");
+                        }
                         let _ = writeln!(out, "            first = false");
                         let _ = writeln!(out, "        }}");
                         let _ = writeln!(out, "        Flux.from(stmt.execute()).then().awaitFirstOrNull()");
@@ -1088,11 +1088,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
             params,
             self.is_pg,
         );
-        let sql = if self.is_pg {
-            cleaned
-        } else {
-            super::rewrite_placeholders(&cleaned, self.sql_dialect(), |_| "?".to_string())
-        };
+        let (sql, binds) = jvm_common::r2dbc_statement(&cleaned, self.sql_dialect(), &analyzed.params, params);
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 
         let ext = self.extension_functions;
@@ -1120,8 +1116,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
                 let _ = writeln!(out, "suspend fun Connection.{}(){ret} {{", func_name);
             }
             let _ = writeln!(out, "    val stmt = createStatement(\"{sql}\")");
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(&mut out, "    ", i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(&mut out, "    ", *index, param);
             }
         } else if use_multiline_params {
             let _ = writeln!(out, "suspend fun {}(", func_name);
@@ -1133,8 +1129,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
             let _ = writeln!(out, "    val conn = Mono.from(cf.create()).awaitFirst()");
             let _ = writeln!(out, "    try {{");
             let _ = writeln!(out, "        val stmt = conn.createStatement(\"{sql}\")");
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(&mut out, "        ", i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(&mut out, "        ", *index, param);
             }
         } else {
             let _ = writeln!(out, "suspend fun {}(cf: ConnectionFactory){ret} {{", func_name);

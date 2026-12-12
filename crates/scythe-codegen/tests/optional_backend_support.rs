@@ -167,6 +167,28 @@ fn a_backend_that_binds_each_parameter_once_rejects_optional() {
     }
 }
 
+/// The error points at the documentation for the backends that do support
+/// `@optional` instead of naming them, so the message cannot go stale when a
+/// backend changes.
+#[test]
+fn the_rejection_points_at_the_guide_instead_of_listing_backends() {
+    let query = list_users(&["status"]);
+    for (backend_name, engine) in SINGLE_BIND {
+        let message = generate(&query, backend_name, engine)
+            .err()
+            .unwrap_or_else(|| panic!("{backend_name} on {engine} must reject @optional"))
+            .to_string();
+        assert!(
+            message.ends_with(
+                "Use a backend that binds every occurrence of a placeholder, or one whose engine numbers or names \
+                 its placeholders; the @optional section of the annotations guide lists them"
+            ),
+            "{backend_name} on {engine}: {message}"
+        );
+        assert!(!message.contains("java-jdbc"), "{backend_name} on {engine}: {message}");
+    }
+}
+
 #[test]
 fn the_same_backends_generate_a_query_without_optional() {
     let query = list_users(&[]);

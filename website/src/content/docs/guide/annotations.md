@@ -303,10 +303,11 @@ INSERT INTO events (id, payload) VALUES ($1, $2);
 
 A bare name is an output column when the query has one of that name, and a parameter otherwise;
 `$N` always names the parameter. The type must be a type name, whether the target is a column or a
-parameter: identifiers joined by dots (`Payload`, `models.Payload`), matching
-`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`. Anything else (`Foo Bar`, `Foo<Bar>`) is an
-`INVALID_ANNOTATION` error when the annotation is parsed, since the name is written into generated
-code as it stands. A
+parameter, written the way the target language spells it: identifiers joined by `.` or `::`
+(`Payload`, `models.Payload`, `crate::models::Payload`), optionally with generic arguments
+(`Vec<Item>`, `Map<String, Item>`) and `[]` array markers on either side (`Item[]`, `[]Item`). The
+name is written into the generated code exactly as given. Anything else (`Foo Bar`, `Foo<`,
+`Foo<>`, `Foo-Bar`) is an `INVALID_ANNOTATION` error when the annotation is parsed. A
 `-- @json` without `= <Type>`, or with an empty side, is an `INVALID_ANNOTATION` error too
 (expected `@json <target> = <Type>`). An unknown `$N`, and a parameter that is not `json`/`jsonb`, are
 `INVALID_ANNOTATION` errors. A `jsonb` cast on the placeholder (`$2::jsonb`) is accepted;

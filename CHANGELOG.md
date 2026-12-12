@@ -82,8 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"..."` string, so neither ends the literal early.
 - `-- @optional $N` selects a parameter by position, like `@nullable $N`.
 - `-- @json` without `= <Type>` is an `INVALID_ANNOTATION` error, and a `@json` type that is not a
-  type name (`Foo Bar`, `Foo<`, empty) is rejected, for an output column and for a parameter alike,
-  when the annotation is parsed, instead of reaching the generated code.
+  type name (`Foo Bar`, `Foo<`, `Foo<>`, empty) is rejected, for an output column and for a parameter alike,
+  when the annotation is parsed, instead of reaching the generated code. A type name is written as the
+  target language spells it and emitted as written: identifiers joined by `.` or `::`, optional generic
+  arguments and `[]` array markers (`Payload`, `models.Payload`, `crate::models::Payload`, `Vec<Item>`,
+  `Item[]`, `[]Item`); `json_typed<...>` resolves such a name verbatim instead of failing as an unknown type.
 - `-- @nonnull` and `-- @optional` on the same parameter is an `INVALID_ANNOTATION` error; `@optional`
   used to win silently.
 - `@optional` wraps a cast written with several words or arguments (`double precision`,
@@ -152,6 +155,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare
+  `?` is neither typed nor bound and reaches the generated SQL unchanged. This is now documented on the
+  DuckDB page.
+- `java-r2dbc` and `kotlin-r2dbc` on MySQL, MariaDB and SQLite bind once per placeholder occurrence in
+  the statement text, as the JDBC backends do: `$2 ... $1` no longer swaps the two values and a
+  repeated `$1` is bound at each of its `?` slots.
+- `csharp-microsoft-sqlite` no longer appends a number to a `?` inside a quoted identifier or string
+  (`"what?"` was rewritten to `"what?1"`).
+- The error for `@optional` on a backend that binds each parameter once points at the annotations
+  guide instead of naming backends.
 - On MySQL, SQLite, MSSQL, Oracle and Snowflake, `?` followed by `-`, `|`, `||` or `&` (`a = ?-1`,
   `name = ?||'x'`) is a placeholder and is rewritten; only PostgreSQL reads those as JSONB and
   geometric operators.

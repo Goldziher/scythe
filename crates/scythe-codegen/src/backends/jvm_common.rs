@@ -33,7 +33,45 @@
 use scythe_backend::manifest::BackendManifest;
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
+use scythe_core::analyzer::AnalyzedParam;
+
 use crate::backend_trait::ResolvedParam;
+
+/// One bind the generated code makes: the zero-based placeholder index and the
+/// parameter whose value goes there.
+pub(crate) type R2dbcBind<'a> = (usize, &'a ResolvedParam);
+
+/// The statement text for an R2DBC driver and the binds that go with it.
+///
+/// PostgreSQL R2DBC numbers its placeholders (`$1`, `$2`, ...) and a repeated
+/// `$N` is one placeholder, so the statement is kept as written and each
+/// declared parameter is bound once, at its own index. MySQL and SQLite
+/// R2DBC drivers take positional `?`: every occurrence of a placeholder in the
+/// text is its own slot, so `$2 ... $1` binds the second parameter first and a
+/// repeated `$1` binds twice, each at the slot of its occurrence.
+pub(crate) fn r2dbc_statement<'a>(
+    sql: &str,
+    dialect: SqlDialect,
+    analyzed_params: &[AnalyzedParam],
+    params: &'a [ResolvedParam],
+) -> (String, Vec<R2dbcBind<'a>>) {
+    if dialect == SqlDialect::PostgreSQL {
+        return (sql.to_string(), params.iter().enumerate().collect());
+    }
+    let (rewritten, occurrences) = super::rewrite_placeholders_indexed(sql, dialect, |_| "?".to_string());
+    let binds = occurrences
+        .iter()
+        .enumerate()
+        .map(|(slot, position)| {
+            (
+                slot,
+                super::resolved_param_for_position(analyzed_params, params, *position),
+            )
+        })
+        .collect();
+    (rewritten, binds)
+}
 
 /// Strip generic arguments from a declared type, leaving something that can be
 /// suffixed into a class literal.

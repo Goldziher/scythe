@@ -275,24 +275,75 @@ fn parse_json_mapping(value: &str) -> Result<JsonMapping, ScytheError> {
     })
 }
 
-/// A `@json` type is a name the backends resolve by name: identifiers joined
-/// by dots (`Payload`, `models.Payload`). Generics, whitespace and punctuation
-/// would be pasted into generated code as written.
+/// A `@json` type is written the way the target language spells a type, and
+/// pasted into generated code as written, so only that spelling is accepted:
+/// identifiers joined by `.` or `::` (`Payload`, `models.Payload`,
+/// `crate::models::Payload`), optionally with generic arguments (`Vec<Item>`,
+/// `Map<String, Item>`) and `[]` array markers on either side (`Item[]`,
+/// `[]Item`). Whitespace other than after a generic argument's comma, and
+/// every other punctuation, is rejected.
 fn validate_json_type_name(target: &str, type_name: &str) -> Result<(), ScytheError> {
-    let is_identifier = |segment: &str| {
-        let mut chars = segment.chars();
-        chars
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
-    if type_name.split('.').all(is_identifier) {
+    if type_expression_rest(type_name) == Some("") {
         return Ok(());
     }
     Err(ScytheError::invalid_annotation(format!(
-        "@json {target} = {type_name}: the type must be a type name (identifiers joined by dots, e.g. `Payload` \
-         or `models.Payload`)"
+        "@json {target} = {type_name}: the type must be a type name (identifiers joined by `.` or `::`, with \
+         optional generic arguments and `[]` array markers, e.g. `Payload`, `models.Payload`, \
+         `crate::models::Payload`, `Vec<Item>`, `Item[]` or `[]Item`)"
     )))
+}
+
+/// Consume one type expression from the front of `s` and return what follows
+/// it, or `None` when `s` does not start with one:
+/// `[]* path [ '<' type { ',' ' '* type } '>' ] []*`.
+fn type_expression_rest(s: &str) -> Option<&str> {
+    let mut rest = s;
+    while let Some(after) = rest.strip_prefix("[]") {
+        rest = after;
+    }
+    rest = type_path_rest(rest)?;
+    if let Some(args) = rest.strip_prefix('<') {
+        rest = type_arguments_rest(args)?;
+    }
+    while let Some(after) = rest.strip_prefix("[]") {
+        rest = after;
+    }
+    Some(rest)
+}
+
+/// Consume `ident { ('.' | '::') ident }`.
+fn type_path_rest(s: &str) -> Option<&str> {
+    let mut rest = identifier_rest(s)?;
+    while let Some(after) = rest.strip_prefix("::").or_else(|| rest.strip_prefix('.')) {
+        rest = identifier_rest(after)?;
+    }
+    Some(rest)
+}
+
+/// Consume `type { ',' ' '* type } '>'`, the inside of a generic argument list
+/// and its closing bracket.
+fn type_arguments_rest(s: &str) -> Option<&str> {
+    let mut rest = s;
+    loop {
+        rest = type_expression_rest(rest)?;
+        if let Some(after) = rest.strip_prefix('>') {
+            return Some(after);
+        }
+        rest = rest.strip_prefix(',')?.trim_start_matches(' ');
+    }
+}
+
+/// Consume `[A-Za-z_][A-Za-z0-9_]*`.
+fn identifier_rest(s: &str) -> Option<&str> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return None;
+    }
+    let end = chars
+        .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '_')
+        .map_or(s.len(), |(index, _)| index);
+    Some(&s[end..])
 }
 
 /// Parse a single annotated SQL query into a `Query` using the PostgreSQL dialect.
@@ -1193,14 +1244,27 @@ SELECT id FROM users WHERE id = $1";
             for invalid in [
                 "Foo Bar",
                 "Foo<",
-                "Foo<Bar>",
+                "Foo<>",
+                "Foo<Bar",
+                "Foo>",
+                "Foo<Bar>>",
+                "Foo<Bar Baz>",
+                "Foo<,Bar>",
+                "Foo<Bar,>",
                 "Foo); drop(",
                 "2Foo",
                 "Foo.",
                 ".Foo",
                 "Foo..Bar",
+                "Foo::",
+                "Foo:Bar",
                 "Foo-Bar",
-                "Foo[]",
+                "Foo[",
+                "Foo[]]",
+                "Foo[0]",
+                "Foo<Bar>Baz",
+                "Foo'Bar",
+                "Fo\u{f6}",
             ] {
                 let input = format!("-- @name Foo\n-- @returns :one\n-- @json {target} = {invalid}\nSELECT 1");
                 let error = parse(&input).expect_err(&input);
@@ -1209,7 +1273,9 @@ SELECT id FROM users WHERE id = $1";
                     error.to_string(),
                     format!(
                         "INVALID_ANNOTATION: query \"Foo\": @json {target} = {invalid}: the type must be a type \
-                         name (identifiers joined by dots, e.g. `Payload` or `models.Payload`)"
+                         name (identifiers joined by `.` or `::`, with optional generic arguments and `[]` array \
+                         markers, e.g. `Payload`, `models.Payload`, `crate::models::Payload`, `Vec<Item>`, \
+                         `Item[]` or `[]Item`)"
                     ),
                     "{input:?}"
                 );
@@ -1219,7 +1285,27 @@ SELECT id FROM users WHERE id = $1";
 
     #[test]
     fn test_json_type_that_is_a_type_name_is_accepted() {
-        for valid in ["Payload", "payload", "_Payload", "Payload2", "models.Payload", "a.b.C"] {
+        for valid in [
+            "Payload",
+            "payload",
+            "_Payload",
+            "Payload2",
+            "models.Payload",
+            "a.b.C",
+            "crate::models::Payload",
+            "Vec<Item>",
+            "Option<Vec<Item>>",
+            "HashMap<String, Item>",
+            "HashMap<String,Item>",
+            "Map<string, models.Item>",
+            "std::collections::HashMap<String, Vec<Item>>",
+            "Item[]",
+            "Item[][]",
+            "[]Item",
+            "[][]Item",
+            "[]models.Item",
+            "Array<Item>[]",
+        ] {
             let input = format!("-- @name Foo\n-- @returns :one\n-- @json data = {valid}\nSELECT 1");
             let q = parse(&input).expect(valid);
             assert_eq!(q.annotations.json_mappings.len(), 1, "{valid}");

@@ -137,3 +137,50 @@ fn csharp_mysqlconnector_ignores_a_question_mark_after_a_backslash_escaped_quote
         "{code}"
     );
 }
+
+/// `csharp-microsoft-sqlite` numbers its placeholders in the one dialect-aware
+/// rewrite: a `?` inside a double-quoted identifier or string stays as written,
+/// and `$N` and bare `?` both become `?N`. A second, quote-unaware pass used to
+/// turn `"what?"` into `"what?1"`.
+#[test]
+fn csharp_microsoft_sqlite_numbers_only_real_placeholders() {
+    for (source, rewritten) in [
+        (
+            "SELECT \"what?\" FROM t WHERE id = ?",
+            "SELECT \"\"what?\"\" FROM t WHERE id = ?1",
+        ),
+        (
+            "SELECT \"what?\" FROM t WHERE id = $1",
+            "SELECT \"\"what?\"\" FROM t WHERE id = ?1",
+        ),
+        (
+            "SELECT 'it''s ?' FROM t WHERE id = ?",
+            "SELECT 'it''s ?' FROM t WHERE id = ?1",
+        ),
+    ] {
+        let query = one_param_query(source);
+        let code = backend_query_fn("csharp-microsoft-sqlite", "sqlite", &query);
+        assert!(code.contains(rewritten), "{source}:\n{code}");
+    }
+}
+
+/// DuckDB is lexed as PostgreSQL, so only `$N` is a placeholder: `$1` becomes
+/// `?`, while a `?` written in the source is not a parameter and is copied
+/// through unchanged (documented on the DuckDB page).
+#[test]
+fn python_duckdb_rewrites_dollar_placeholders_and_leaves_a_written_question_mark_alone() {
+    let numbered = backend_query_fn(
+        "python-duckdb",
+        "duckdb",
+        &one_param_query("SELECT * FROM t WHERE id = $1"),
+    );
+    assert!(numbered.contains("SELECT * FROM t WHERE id = ?"), "{numbered}");
+    assert!(!numbered.contains("$1"), "{numbered}");
+
+    let written = backend_query_fn(
+        "python-duckdb",
+        "duckdb",
+        &zero_param_exec_query("SELECT * FROM t WHERE a = ?"),
+    );
+    assert!(written.contains("SELECT * FROM t WHERE a = ?"), "{written}");
+}

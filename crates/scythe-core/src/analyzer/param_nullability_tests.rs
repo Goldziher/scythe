@@ -443,7 +443,7 @@ fn nonnull_rejects_an_unknown_target() {
 
 #[test]
 fn json_rejects_a_type_that_is_not_a_type_name() {
-    for type_name in ["Foo Bar", "Foo<", "Foo); x(", "Foo<Bar>", "2Foo", "Foo."] {
+    for type_name in ["Foo Bar", "Foo<", "Foo); x(", "Foo<Bar", "2Foo", "Foo."] {
         let source = format!(
             "-- @name Q\n-- @returns :exec\n-- @json $2 = {type_name}\nINSERT INTO events (id, payload) VALUES ($1, $2);"
         );
@@ -453,7 +453,7 @@ fn json_rejects_a_type_that_is_not_a_type_name() {
 
 #[test]
 fn json_rejects_a_type_that_is_not_a_type_name_on_an_output_column() {
-    for type_name in ["Foo Bar", "Foo); drop(", "Foo<Bar>"] {
+    for type_name in ["Foo Bar", "Foo); drop(", "Foo<Bar"] {
         let source = format!(
             "-- @name Q\n-- @returns :one\n-- @json payload = {type_name}\nSELECT payload FROM events WHERE id = $1;"
         );

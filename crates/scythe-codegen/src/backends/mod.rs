@@ -275,9 +275,8 @@ pub(crate) fn reject_unbindable_optional(
     Err(ScytheError::invalid_annotation(format!(
         "@optional is not supported by backend '{name}' on engine '{engine}': it binds each parameter once, but the \
          rewrite writes the parameter's placeholder twice (`$1 IS NULL OR col = $1`), so the generated call would \
-         pass too few values. Use a backend that binds a repeated placeholder: java-jdbc, kotlin-jdbc, \
-         kotlin-exposed and php-amphp bind every occurrence, and the backends for engines with numbered or named \
-         placeholders (for example typescript-pg, go-pgx, rust-sqlx on PostgreSQL, csharp-sqlclient) bind it once"
+         pass too few values. Use a backend that binds every occurrence of a placeholder, or one whose engine \
+         numbers or names its placeholders; the @optional section of the annotations guide lists them"
     ))
     .in_query(&analyzed.name))
 }

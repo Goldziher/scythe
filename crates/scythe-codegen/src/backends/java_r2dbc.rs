@@ -50,16 +50,6 @@ impl JavaR2dbcBackend {
     }
 }
 
-/// Convert `$1, $2, ...` placeholders for R2DBC drivers.
-/// PostgreSQL R2DBC uses `$1, $2, ...` natively (no conversion needed).
-/// MySQL/SQLite R2DBC drivers use `?` placeholders.
-fn pg_to_r2dbc_params(sql: &str, dialect: SqlDialect) -> String {
-    if dialect == SqlDialect::PostgreSQL {
-        return sql.to_string();
-    }
-    super::rewrite_placeholders(sql, dialect, |_| "?".to_string())
-}
-
 /// The class literal to hand `Row.get(name, Class<T>)` for a column.
 ///
 /// `Row.get` is generic in its class argument, so the only class that produces
@@ -533,7 +523,7 @@ impl CodegenBackend for JavaR2dbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_java_string(&pg_to_r2dbc_params(
+        let (sql, binds) = jvm_common::r2dbc_statement(
             &add_pg_enum_casts(
                 &super::clean_sql_oneline_with_optional_dialect(
                     &analyzed.sql,
@@ -546,7 +536,10 @@ impl CodegenBackend for JavaR2dbcBackend {
                 self.is_pg,
             ),
             self.sql_dialect(),
-        ));
+            &analyzed.params,
+            params,
+        );
+        let sql = crate::sql_literal::escape_java_string(&sql);
 
         let param_list = params
             .iter()
@@ -563,8 +556,8 @@ impl CodegenBackend for JavaR2dbcBackend {
             // off here means `write_r2dbc_bind` gets pure indentation without touching any of
             // those call sites.
             let indent = prefix.strip_suffix("stmt").unwrap_or(prefix);
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(out, indent, i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(out, indent, *index, param);
             }
         };
 
@@ -715,9 +708,9 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let _ = writeln!(out, "                    boolean first = true;");
                     let _ = writeln!(out, "                    for (var item : items) {{");
                     let _ = writeln!(out, "                        if (!first) stmt.add();");
-                    for (i, param) in params.iter().enumerate() {
+                    for (index, param) in &binds {
                         let receiver = format!("item.{}()", param.field_name);
-                        write_r2dbc_bind_for(&mut out, "                        ", i, param, &receiver);
+                        write_r2dbc_bind_for(&mut out, "                        ", *index, param, &receiver);
                     }
                     let _ = writeln!(out, "                        first = false;");
                     let _ = writeln!(out, "                    }}");
@@ -750,7 +743,9 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let _ = writeln!(out, "                    boolean first = true;");
                     let _ = writeln!(out, "                    for (var item : items) {{");
                     let _ = writeln!(out, "                        if (!first) stmt.add();");
-                    write_r2dbc_bind_for(&mut out, "                        ", 0, param, "item");
+                    for (index, param) in &binds {
+                        write_r2dbc_bind_for(&mut out, "                        ", *index, param, "item");
+                    }
                     let _ = writeln!(out, "                        first = false;");
                     let _ = writeln!(out, "                    }}");
                     let _ = writeln!(out, "                    return Flux.from(stmt.execute()).then();");
@@ -1010,7 +1005,7 @@ impl CodegenBackend for JavaR2dbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_java_string(&pg_to_r2dbc_params(
+        let (sql, binds) = jvm_common::r2dbc_statement(
             &add_pg_enum_casts(
                 &super::clean_sql_oneline_with_optional_dialect(
                     &analyzed.sql,
@@ -1023,7 +1018,10 @@ impl CodegenBackend for JavaR2dbcBackend {
                 self.is_pg,
             ),
             self.sql_dialect(),
-        ));
+            &analyzed.params,
+            params,
+        );
+        let sql = crate::sql_literal::escape_java_string(&sql);
 
         let param_list = params
             .iter()
@@ -1047,8 +1045,8 @@ impl CodegenBackend for JavaR2dbcBackend {
         let _ = writeln!(out, "        cf.create(),");
         let _ = writeln!(out, "        conn -> {{");
         let _ = writeln!(out, "            var stmt = conn.createStatement(\"{sql}\");");
-        for (i, param) in params.iter().enumerate() {
-            write_r2dbc_bind(&mut out, "            ", i, param);
+        for (index, param) in &binds {
+            write_r2dbc_bind(&mut out, "            ", *index, param);
         }
         let _ = writeln!(out, "            return Flux.from(stmt.execute())");
         let _ = writeln!(
