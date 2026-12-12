@@ -32,6 +32,9 @@ pub(crate) struct LexOptions {
     pub backslash_escapes: BackslashEscapes,
     /// Whether `#` starts a comment that runs to the end of the line.
     pub hash_comments: bool,
+    /// Whether `--` starts a comment only when followed by whitespace, a control
+    /// character or the end of the input (MySQL: `1--1` is `1 - -1`).
+    pub dash_comments_need_space: bool,
     /// Whether `//` starts a comment that runs to the end of the line.
     pub double_slash_comments: bool,
     /// Whether backticks quote an identifier, with a doubled backtick as the escape.
@@ -48,6 +51,7 @@ impl LexOptions {
         dollar_quotes: false,
         backslash_escapes: BackslashEscapes::Never,
         hash_comments: false,
+        dash_comments_need_space: false,
         double_slash_comments: false,
         backtick_identifiers: false,
         bracket_identifiers: false,
@@ -75,6 +79,7 @@ impl LexOptions {
             SqlDialect::MySQL => Self {
                 backslash_escapes: BackslashEscapes::AllStrings,
                 hash_comments: true,
+                dash_comments_need_space: true,
                 backtick_identifiers: true,
                 ..Self::STANDARD
             },
@@ -86,7 +91,6 @@ impl LexOptions {
             SqlDialect::Snowflake => Self {
                 dollar_quotes: true,
                 backslash_escapes: BackslashEscapes::SingleQuotedStrings,
-                hash_comments: true,
                 double_slash_comments: true,
                 ..Self::STANDARD
             },
@@ -116,7 +120,9 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 /// - `"..."` with `""` as the escape (and `\` escapes for MySQL);
 /// - backtick identifiers when [`LexOptions::backtick_identifiers`] and `[...]`
 ///   identifiers when [`LexOptions::bracket_identifiers`];
-/// - `-- ...` to the end of the line, and likewise `# ...` when
+/// - `-- ...` to the end of the line (only before whitespace, a control
+///   character or the end of the input when
+///   [`LexOptions::dash_comments_need_space`]), and likewise `# ...` when
 ///   [`LexOptions::hash_comments`] and `// ...` when
 ///   [`LexOptions::double_slash_comments`];
 /// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
@@ -310,7 +316,9 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
         ))),
         b'`' if options.backtick_identifiers => Some(Region::quoted(quoted_end(bytes, start, b'`', false))),
         b'[' if options.bracket_identifiers => Some(Region::quoted(quoted_end(bytes, start, b']', false))),
-        b'-' if next_is(b'-') => Some(Region::comment(line_comment_end(bytes, start))),
+        b'-' if next_is(b'-') && dash_comment_opens(bytes, start, options) => {
+            Some(Region::comment(line_comment_end(bytes, start)))
+        }
         b'#' if options.hash_comments => Some(Region::comment(line_comment_end(bytes, start))),
         b'/' if next_is(b'/') && options.double_slash_comments => Some(Region::comment(line_comment_end(bytes, start))),
         b'/' if next_is(b'*') => Some(Region::comment(block_comment_end(
@@ -321,6 +329,14 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
         b'$' if options.dollar_quotes => dollar_quote_end(sql, start).map(Region::quoted),
         _ => None,
     }
+}
+
+/// Whether the `--` at `start` opens a comment under `options`.
+fn dash_comment_opens(bytes: &[u8], start: usize, options: LexOptions) -> bool {
+    !options.dash_comments_need_space
+        || bytes
+            .get(start + 2)
+            .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
 }
 
 /// Whether the quote at `quote` opens an `E'...'` string.
@@ -600,7 +616,12 @@ mod tests {
                 format!("a {}y{}", masked(8), masked(3)),
             ),
             (SqlDialect::Snowflake, "a \"x\\\" ; c", format!("a {} ; c", masked(4))),
-            (SqlDialect::Snowflake, "a # it's ;\nb", format!("a {}\nb", masked(8))),
+            (SqlDialect::Snowflake, "a # ; c", "a # ; c".to_string()),
+            (SqlDialect::MySQL, "a --x ; c", "a --x ; c".to_string()),
+            (SqlDialect::MySQL, "a -- x ; c", format!("a {}", masked(8))),
+            (SqlDialect::MySQL, "a --\nb", format!("a {}\nb", masked(2))),
+            (SqlDialect::MySQL, "a --", format!("a {}", masked(2))),
+            (SqlDialect::PostgreSQL, "a --x ; c", format!("a {}", masked(7))),
             (SqlDialect::Snowflake, "a // x'y ;\nb", format!("a {}\nb", masked(8))),
             (SqlDialect::Snowflake, "a `x ; c", "a `x ; c".to_string()),
             (
@@ -680,6 +701,10 @@ mod tests {
             (SqlDialect::SQLite, "SELECT $$; SELECT 2;", vec![9, 19]),
             (SqlDialect::PostgreSQL, "SELECT $$; SELECT 2; $$;", vec![23]),
             (SqlDialect::PostgreSQL, "SELECT 1 # it's;\n;", vec![]),
+            (SqlDialect::Snowflake, "SELECT 1 # it's;\n;", vec![]),
+            (SqlDialect::MySQL, "SELECT 1--1;", vec![11]),
+            (SqlDialect::MySQL, "SELECT 1-- 1;\n;", vec![14]),
+            (SqlDialect::PostgreSQL, "SELECT 1--1;", vec![]),
             (SqlDialect::PostgreSQL, "SELECT 'a\\';b';", vec![11]),
             (SqlDialect::SQLite, "SELECT 'a\\';b';", vec![11]),
             (SqlDialect::MsSql, "SELECT 'a\\';b';", vec![11]),
@@ -721,7 +746,6 @@ mod tests {
             (SqlDialect::MsSql, "SELECT [a]];b] FROM t;"),
             (SqlDialect::MsSql, "SELECT 1 /* a /* ; */ ; */ ;"),
             (SqlDialect::Snowflake, "SELECT $$a;$$;"),
-            (SqlDialect::Snowflake, "SELECT 1 # it's;\n;"),
             (SqlDialect::Snowflake, "SELECT 1 // it's;\n;"),
             (SqlDialect::Snowflake, "SELECT 1 -- it's;\n;"),
             (SqlDialect::Oracle, "SELECT 1 /* a /* ; */ ;"),

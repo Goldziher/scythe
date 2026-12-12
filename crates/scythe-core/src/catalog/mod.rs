@@ -422,16 +422,16 @@ impl Catalog {
                 || (*dialect == SqlDialect::PostgreSQL && classify_maintenance_statement(no_comments).is_some())
             {
                 // ~keep Sequences contribute no columns or types to the catalog, and
-                // ~keep Oracle allows their START WITH / INCREMENT BY options in any
-                // ~keep order, which sqlparser's positional option parser rejects.
-                // ~keep Trigger definitions do not add catalog state and may contain
-                // ~keep dialect-specific bodies or argument literals that sqlparser
-                // ~keep cannot parse. They are dropped before parser handoff.
-                // ~keep REINDEX, CLUSTER, DO, CREATE PUBLICATION and VACUUM with an
-                // ~keep option list change no catalog state and sqlparser rejects them,
-                // ~keep so migrations that contain them skip them here rather than
-                // ~keep failing the schema load. Anything a skipped statement does (DDL
-                // ~keep inside a `DO` body, for example) is therefore not in the catalog.
+                // Oracle allows their START WITH / INCREMENT BY options in any
+                // order, which sqlparser's positional option parser rejects.
+                // Trigger definitions do not add catalog state and may contain
+                // dialect-specific bodies or argument literals that sqlparser
+                // cannot parse. They are dropped before parser handoff.
+                // REINDEX, CLUSTER, DO, CREATE PUBLICATION and VACUUM with an
+                // option list change no catalog state and sqlparser rejects them,
+                // so migrations that contain them skip them here rather than
+                // failing the schema load. Anything a skipped statement does (DDL
+                // inside a `DO` body, for example) is therefore not in the catalog.
             } else {
                 let rewritten = if *dialect == SqlDialect::PostgreSQL {
                     let statement = Self::rewrite_returns_table(raw_stmt);
@@ -3799,8 +3799,8 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
             ),
             (
                 SqlDialect::Snowflake,
-                "SELECT 1 # it's;\n; SELECT 2;",
-                &["SELECT 1 # it's;\n;", " SELECT 2;"],
+                "SELECT 1 # x; SELECT 2;",
+                &["SELECT 1 # x;", " SELECT 2;"],
             ),
             (
                 SqlDialect::Snowflake,

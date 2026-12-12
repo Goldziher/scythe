@@ -187,4 +187,28 @@ mod tests {
         ];
         assert_eq!(MaintenanceKind::ALL.map(|kind| (kind, kind.keywords())), expected);
     }
+
+    /// The `match` has no wildcard, so adding a variant fails to compile here
+    /// until it is listed in [`MaintenanceKind::ALL`] as well.
+    #[test]
+    fn all_lists_every_kind() {
+        let every_kind = [
+            MaintenanceKind::Reindex,
+            MaintenanceKind::Cluster,
+            MaintenanceKind::Do,
+            MaintenanceKind::CreatePublication,
+            MaintenanceKind::Vacuum,
+        ];
+        for kind in every_kind {
+            let listed = match kind {
+                MaintenanceKind::Reindex
+                | MaintenanceKind::Cluster
+                | MaintenanceKind::Do
+                | MaintenanceKind::CreatePublication
+                | MaintenanceKind::Vacuum => MaintenanceKind::ALL.contains(&kind),
+            };
+            assert!(listed, "{kind:?} is missing from MaintenanceKind::ALL");
+        }
+        assert_eq!(MaintenanceKind::ALL.len(), every_kind.len());
+    }
 }
