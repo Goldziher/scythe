@@ -188,27 +188,26 @@ mod tests {
         assert_eq!(MaintenanceKind::ALL.map(|kind| (kind, kind.keywords())), expected);
     }
 
-    /// The `match` has no wildcard, so adding a variant fails to compile here
-    /// until it is listed in [`MaintenanceKind::ALL`] as well.
-    #[test]
-    fn all_lists_every_kind() {
-        let every_kind = [
-            MaintenanceKind::Reindex,
-            MaintenanceKind::Cluster,
-            MaintenanceKind::Do,
-            MaintenanceKind::CreatePublication,
-            MaintenanceKind::Vacuum,
-        ];
-        for kind in every_kind {
-            let listed = match kind {
-                MaintenanceKind::Reindex
-                | MaintenanceKind::Cluster
-                | MaintenanceKind::Do
-                | MaintenanceKind::CreatePublication
-                | MaintenanceKind::Vacuum => MaintenanceKind::ALL.contains(&kind),
-            };
-            assert!(listed, "{kind:?} is missing from MaintenanceKind::ALL");
+    /// The position of each kind in the declaration order. The `match` has no
+    /// wildcard, so adding a variant fails to compile here until it is given an
+    /// index, and [`KIND_COUNT`] (the number of arms) must grow with it; the
+    /// test below then fails until [`MaintenanceKind::ALL`] lists the new kind.
+    fn declaration_index(kind: MaintenanceKind) -> usize {
+        match kind {
+            MaintenanceKind::Reindex => 0,
+            MaintenanceKind::Cluster => 1,
+            MaintenanceKind::Do => 2,
+            MaintenanceKind::CreatePublication => 3,
+            MaintenanceKind::Vacuum => 4,
         }
-        assert_eq!(MaintenanceKind::ALL.len(), every_kind.len());
+    }
+
+    /// The number of arms of [`declaration_index`].
+    const KIND_COUNT: usize = 5;
+
+    #[test]
+    fn all_lists_every_kind_once_in_declaration_order() {
+        let indices: Vec<usize> = MaintenanceKind::ALL.into_iter().map(declaration_index).collect();
+        assert_eq!(indices, (0..KIND_COUNT).collect::<Vec<_>>());
     }
 }
