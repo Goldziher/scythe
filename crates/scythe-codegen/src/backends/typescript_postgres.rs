@@ -3,6 +3,7 @@ use scythe_backend::naming::{composite_type_name, enum_type_name, enum_variant_n
 use scythe_backend::types::resolve_type;
 use std::fmt::Write;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -198,7 +199,7 @@ fn ts_composite_aware_row_access(columns: &[ResolvedColumn]) -> impl Fn(&str, &s
 /// case -- see [`pg_bind_expr`]).
 ///
 /// This exists so the `:batch` path goes through the same literal-aware
-/// [`super::rewrite_pg_placeholders`] the `:one`/`:many`/`:exec` paths use
+/// [`super::rewrite_placeholders`] the `:one`/`:many`/`:exec` paths use
 /// (#219). It previously ran `sql.replace("$1", "${item.a}")` over the raw
 /// text, which does not know what a SQL string literal is: given
 /// `VALUES ($1, 'lit $1 end')` it rewrote *both* occurrences, so the inert
@@ -210,7 +211,7 @@ fn batch_item_sql(
     param_map: &std::collections::HashMap<u32, &ResolvedParam>,
     composites: &[CompositeInfo],
 ) -> String {
-    super::rewrite_pg_placeholders(sql, |n| {
+    super::rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| {
         param_map.get(&n).map_or_else(
             || "${item.?}".to_string(),
             |rp| pg_bind_expr(&ts_member_access("item", &rp.field_name), &rp.neutral_type, composites),
@@ -224,17 +225,19 @@ fn batch_item_sql(
 ///
 /// This used to be `sql_template.replace(&format!("${{{}}}", field_name),
 /// "${item}")`, run over the *already placeholder-rewritten* SQL. That is
-/// literal-safe against a bare `$N` -- `rewrite_pg_placeholders` had already
+/// literal-safe against a bare `$N` -- `rewrite_placeholders` had already
 /// turned every real one into `${field_name}` by that point -- but not
 /// against a SQL string literal that itself contains the text
 /// `${field_name}`: `escape_ts_template_literal` turns that into the inert
 /// `\${field_name}`, and the blind `.replace` still matches its tail,
 /// silently corrupting the stored literal to `\${item}`. Rewriting straight
 /// from the escaped-but-not-yet-placeholder-rewritten SQL, through the same
-/// span-aware [`super::rewrite_pg_placeholders`] the multi-parameter branch
+/// span-aware [`super::rewrite_placeholders`] the multi-parameter branch
 /// uses, closes that gap the same way #219 closed it there.
 fn batch_item_sql_single(sql: &str, param: &ResolvedParam, composites: &[CompositeInfo]) -> String {
-    super::rewrite_pg_placeholders(sql, |_| pg_bind_expr("item", &param.neutral_type, composites))
+    super::rewrite_placeholders(sql, SqlDialect::PostgreSQL, |_| {
+        pg_bind_expr("item", &param.neutral_type, composites)
+    })
 }
 
 /// Render the postgres.js binding text for a parameter read through
@@ -462,7 +465,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
             .zip(params.iter())
             .map(|(ap, rp)| (ap.position as u32, rp))
             .collect();
-        let sql_template = super::rewrite_pg_placeholders(&sql_clean, |n| {
+        let sql_template = super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             param_map.get(&n).map_or_else(
                 || "${?}".to_string(),
                 |rp| pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites),
@@ -766,7 +769,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
             .zip(params.iter())
             .map(|(ap, rp)| (ap.position as u32, rp))
             .collect();
-        let sql_template = super::rewrite_pg_placeholders(&sql_clean, |n| {
+        let sql_template = super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             param_map.get(&n).map_or_else(
                 || "${?}".to_string(),
                 |rp| pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites),
@@ -1019,7 +1022,7 @@ impl TypescriptPostgresBackend {
             .zip(params.iter())
             .map(|(ap, rp)| (ap.position as u32, rp))
             .collect();
-        let sql_template = super::rewrite_pg_placeholders(&sql_clean, |n| {
+        let sql_template = super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             param_map.get(&n).map_or_else(
                 || "${?}".to_string(),
                 |rp| pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites),
@@ -1255,7 +1258,7 @@ impl TypescriptPostgresBackend {
             .zip(params.iter())
             .map(|(ap, rp)| (ap.position as u32, rp))
             .collect();
-        let sql_template = super::rewrite_pg_placeholders(&sql_clean, |n| {
+        let sql_template = super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             param_map.get(&n).map_or_else(
                 || "${?}".to_string(),
                 |rp| pg_bind_expr(&rp.field_name, &rp.neutral_type, &analyzed.composites),
@@ -1838,7 +1841,7 @@ mod tests {
     /// got rewritten right alongside the real `$1` placeholder, so
     /// postgres.js sent one extra live binding for text that was never meant
     /// to be one. `batch_item_sql` now routes through the literal-aware
-    /// `rewrite_pg_placeholders`, so only the real placeholder is live.
+    /// `rewrite_placeholders`, so only the real placeholder is live.
     #[test]
     fn test_batch_multi_param_does_not_rewrite_dollar_n_inside_sql_string_literal() {
         let backend = TypescriptPostgresBackend::new("postgresql").unwrap();
@@ -1882,7 +1885,7 @@ mod tests {
     /// already-escaped, already-placeholder-rewritten SQL. That blindly
     /// matched the tail of an *escaped* `\${field}` a SQL string literal
     /// could itself contain, silently corrupting it to `\${item}`.
-    /// `batch_item_sql_single` now runs `rewrite_pg_placeholders` on the
+    /// `batch_item_sql_single` now runs `rewrite_placeholders` on the
     /// escaped-but-not-yet-rewritten SQL, so it only ever touches the real
     /// `$N` placeholder.
     #[test]

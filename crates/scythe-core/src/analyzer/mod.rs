@@ -304,6 +304,13 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
     // looks the renamed ones up by their final, unique names.
     let optional_positions =
         resolve_optional_positions(&query.annotations.optional_params, &params).map_err(in_query)?;
+    param_annotations::reject_nonnull_optional(
+        &query.annotations.nonnull_overrides,
+        &columns,
+        &params,
+        &optional_positions,
+    )
+    .map_err(in_query)?;
     for param in &mut params {
         if optional_positions.contains(&param.position) {
             param.nullable = true;

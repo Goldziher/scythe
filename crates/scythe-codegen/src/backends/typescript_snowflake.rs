@@ -114,6 +114,10 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         &["snowflake"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn file_header(&self) -> String {
         // ~keep See the `js_mode` field doc: unlike every other `javascript-*`
         // backend's `file_header` (which returns `String::new()` -- see
@@ -189,13 +193,14 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(
             &super::clean_sql_with_optional_dialect(
                 &analyzed.sql,
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
             ),
+            self.sql_dialect(),
             |_| "?".to_string(),
         ));
 
@@ -473,7 +478,9 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
             &analyzed.optional_params,
             &analyzed.params,
         );
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(&sql_clean, |_n| "?".to_string()));
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |_n| {
+            "?".to_string()
+        }));
 
         let param_list = params
             .iter()
@@ -678,13 +685,14 @@ impl TypescriptSnowflakeBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(
             &super::clean_sql_with_optional_dialect(
                 &analyzed.sql,
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
             ),
+            self.sql_dialect(),
             |_| "?".to_string(),
         ));
 
@@ -920,7 +928,9 @@ impl TypescriptSnowflakeBackend {
             &analyzed.optional_params,
             &analyzed.params,
         );
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(&sql_clean, |_n| "?".to_string()));
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |_n| {
+            "?".to_string()
+        }));
 
         let sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), CONN_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))

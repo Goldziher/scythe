@@ -49,25 +49,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it was silently ignored.
 - `@optional` rewrites a predicate only in a `WHERE`, `ON` or `HAVING` clause (or a `WHEN` inside
   one). A predicate under `NOT`, in a select list, `ORDER BY` or `GROUP BY` is rejected with
-  `INVALID_ANNOTATION` instead of being wrapped into a different expression.
+  `INVALID_ANNOTATION` instead of being wrapped into a different expression. An `IS DISTINCT FROM`
+  or a finished `CASE ... END` earlier in the same `WHERE` does not hide the clause: `WHERE a IS
+  DISTINCT FROM c AND b = $1` and `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wrap
+  `b = $1`.
 - `@optional` is rejected on MySQL and MariaDB with `INVALID_ANNOTATION` (`@optional is not supported on
-  mysql: its rewrite needs numbered $N placeholders`): their queries use `?`, and the engine reads `$1`
-  as an identifier, so the rewrite had nothing to wrap.
-- `@optional` is rejected, naming the backend, on backends that bind one value per declared
-  parameter and so cannot pass the repeated placeholder: python-aiomysql, python-aiosqlite,
-  python-duckdb, python-pyodbc, the Snowflake backends, typescript/javascript-mysql2, ruby-mysql2,
-  ruby-trilogy, elixir-myxql, and on MySQL and MariaDB (plus SQLite for the R2DBC pair) rust-sqlx,
-  go-database-sql, java-r2dbc and kotlin-r2dbc. It works on backends with numbered or named
-  placeholders and on those that bind every occurrence.
+  mysql: its rewrite needs numbered $N placeholders, which this engine does not have`), whichever
+  placeholder style the query uses: the engine has no numbered placeholders, and reads `$1` as an
+  identifier, so the rewrite had nothing to wrap.
+- Code generation rejects `@optional`, naming the backend and the engine, on backends that bind one
+  value per declared parameter and so cannot pass the repeated placeholder: python-aiomysql,
+  python-aiosqlite, python-duckdb, python-pyodbc, the Snowflake backends, typescript/javascript-mysql2,
+  ruby-mysql2, ruby-trilogy, elixir-myxql, and on MySQL and MariaDB (plus SQLite for the R2DBC pair)
+  rust-sqlx, go-database-sql, php-pdo, java-r2dbc and kotlin-r2dbc. It works on backends with
+  numbered placeholders and on those that bind every occurrence. A query on MySQL or MariaDB never
+  reaches that check from `scythe generate`, because analysis rejects `@optional` there first; the
+  backend error is what a caller of the code generation library sees. Each backend states this through
+  `CodegenBackend::binds_each_placeholder_once`.
 - `LIMIT NULL` is treated as "no limit" for `@optional` on PostgreSQL, CockroachDB and DuckDB; every
   other engine is not confirmed to do so and still rejects `@optional` on `LIMIT` and `OFFSET`.
 - Annotation errors (`@optional`, `@nullable`, `@nonnull`, `@json`, `@nullable_elements`) name the
   query: `query "Name": ...`.
 - SQL for MySQL and SQL Server backends is cleaned with the engine's lexer, so MySQL `#` comments are
   stripped and a backslash escapes a quote inside a MySQL literal.
+- The generated SQL of every backend that rewrites placeholders (MySQL, SQL Server, Oracle, SQLite,
+  DuckDB and Snowflake backends, and the PostgreSQL ones) is rewritten with the same lexer, so a `?`
+  inside a MySQL backtick identifier, a SQL Server `[bracketed]` identifier, or a string with a
+  backslash-escaped quote (`'it\'s ?'`) is no longer taken for a placeholder, which shifted every later
+  parameter. `scythe_codegen`'s dialect-blind `rewrite_pg_placeholders` is replaced by
+  `rewrite_placeholders(sql, dialect, formatter)`.
+- A backslash also escapes a quote inside a Snowflake string literal and inside a MySQL/MariaDB
+  `"..."` string, so neither ends the literal early.
 - `-- @optional $N` selects a parameter by position, like `@nullable $N`.
 - `-- @json` without `= <Type>` is an `INVALID_ANNOTATION` error, and a `@json` type that is not a
-  type name (`Foo Bar`, `Foo<`, empty) is rejected instead of reaching the generated code.
+  type name (`Foo Bar`, `Foo<`, empty) is rejected, for an output column and for a parameter alike,
+  when the annotation is parsed, instead of reaching the generated code.
+- `-- @nonnull` and `-- @optional` on the same parameter is an `INVALID_ANNOTATION` error; `@optional`
+  used to win silently.
 - `@optional` wraps a cast written with several words or arguments (`double precision`,
   `timestamp(3) with time zone`, `varchar(20)`, `int[]`) as a whole, and types the `IS NULL` guard
   of an array parameter by its element type.
@@ -114,9 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `INVALID_ANNOTATION` error instead of a nullable parameter over unchanged SQL, and so is any single
   occurrence of an `@optional` parameter that none of those covers (`WHERE a > $1 AND b BETWEEN $1 AND
   now()`). This now rejects `@optional` on `BETWEEN`, `IN (...)`, expressions, `SET` assignments, a
-  predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, and `?`,
-  `:N` or `@pN` placeholders, and on `LIMIT` / `OFFSET` for engines where `LIMIT NULL` does not mean
-  "no limit" (issue #319).
+  predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, and `?`
+  placeholders, and on `LIMIT` / `OFFSET` for engines where `LIMIT NULL` does not mean "no limit"
+  (issue #319). SQL Server `@pN` and Oracle `:N` placeholders are converted to `$N` when the query
+  is parsed, so `@optional` applies to them.
 - `@optional` now also guards `col = ANY($N::int[])` (and `ALL`, `SOME`), row-value comparisons, and
   `[NOT] LIKE` / `[NOT] ILIKE` regardless of case (including `name ILIKE '%' || $1 || '%'`), and matches
   operands that are qualified, function calls or cast, with or without spaces around `::`

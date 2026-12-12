@@ -3,6 +3,7 @@ use scythe_backend::naming::{enum_type_name, enum_variant_name, fn_name};
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -243,6 +244,10 @@ impl CodegenBackend for PhpPdoBackend {
         ]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        self.sql_dialect() == SqlDialect::MySQL
+    }
+
     fn apply_options(&mut self, options: &HashMap<String, String>) -> Result<(), ScytheError> {
         reject_unknown_options(&["namespace"], options)?;
 
@@ -323,8 +328,10 @@ impl CodegenBackend for PhpPdoBackend {
             &analyzed.optional_params,
             &analyzed.params,
         );
-        let sql =
-            crate::sql_literal::escape_php_single_quoted(&super::rewrite_pg_placeholders(&cleaned_sql, |position| {
+        let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
+            &cleaned_sql,
+            self.sql_dialect(),
+            |position| {
                 let placeholder = format!(":p{position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
                 if self.manifest.backend.engine == "postgresql" {
@@ -337,7 +344,8 @@ impl CodegenBackend for PhpPdoBackend {
                 } else {
                     placeholder
                 }
-            }));
+            },
+        ));
         let mut out = String::new();
 
         if matches!(analyzed.command, QueryCommand::Batch) {
@@ -553,8 +561,10 @@ impl CodegenBackend for PhpPdoBackend {
             &analyzed.optional_params,
             &analyzed.params,
         );
-        let sql =
-            crate::sql_literal::escape_php_single_quoted(&super::rewrite_pg_placeholders(&cleaned_sql, |position| {
+        let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
+            &cleaned_sql,
+            self.sql_dialect(),
+            |position| {
                 let placeholder = format!(":p{position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
                 param
@@ -563,7 +573,8 @@ impl CodegenBackend for PhpPdoBackend {
                     .map_or(placeholder.clone(), |sql_type| {
                         format!("{placeholder}::text::{sql_type}")
                     })
-            }));
+            },
+        ));
         let mut out = String::new();
 
         let param_list = params

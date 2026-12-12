@@ -7,6 +7,7 @@ use scythe_backend::naming::{
 };
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -421,6 +422,10 @@ impl CodegenBackend for KotlinR2dbcBackend {
         &["postgresql", "mysql", "mariadb", "sqlite"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        matches!(self.sql_dialect(), SqlDialect::MySQL | SqlDialect::SQLite)
+    }
+
     fn file_header(&self) -> String {
         if self.extension_functions {
             "package generated\n\
@@ -509,7 +514,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let sql = if self.is_pg {
             cleaned
         } else {
-            super::rewrite_pg_placeholders(&cleaned, |_| "?".to_string())
+            super::rewrite_placeholders(&cleaned, self.sql_dialect(), |_| "?".to_string())
         };
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 
@@ -1086,7 +1091,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let sql = if self.is_pg {
             cleaned
         } else {
-            super::rewrite_pg_placeholders(&cleaned, |_| "?".to_string())
+            super::rewrite_placeholders(&cleaned, self.sql_dialect(), |_| "?".to_string())
         };
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 

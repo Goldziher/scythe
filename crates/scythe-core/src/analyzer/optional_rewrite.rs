@@ -142,8 +142,9 @@ const ARM_TERMINATORS: [&str; 10] = [
 const SNIPPET_CONTEXT: usize = 20;
 
 /// Engines besides the PostgreSQL family that read `LIMIT NULL` as "no limit"
-/// and `OFFSET NULL` as "no offset": DuckDB, whose binder and `LIMIT` operator
-/// map a NULL delimiter to the maximum limit and a zero offset.
+/// and `OFFSET NULL` as "no offset": DuckDB, whose `LIMIT` operator
+/// (`PhysicalLimit::ComputeOffset`) maps a NULL limit to the maximum limit and a
+/// NULL offset to zero.
 const NULL_LIMIT_ENGINES: [&str; 1] = ["duckdb"];
 
 /// Whether `LIMIT $N` with a `NULL` parameter means "no limit" on a query's
@@ -160,21 +161,21 @@ const NULL_LIMIT_ENGINES: [&str; 1] = ["duckdb"];
 /// PostgreSQL.
 pub(crate) fn engine_accepts_null_limit(engine: Option<&str>, dialect: SqlDialect) -> bool {
     engine.map_or(dialect == SqlDialect::PostgreSQL, |engine| {
-        is_postgresql_engine(engine) || NULL_LIMIT_ENGINES.contains(&engine)
+        let engine = engine.to_lowercase();
+        is_postgresql_engine(&engine) || NULL_LIMIT_ENGINES.contains(&engine.as_str())
     })
 }
 
 /// Reject `@optional` on an engine where `$N` is not a placeholder.
 ///
-/// The rewrite finds and writes `$N` placeholders. MySQL and MariaDB queries use
-/// `?`, and their lexer reads `$1` as an identifier, so the rewrite has nothing
-/// to wrap.
+/// The rewrite finds and writes `$N` placeholders, which MySQL and MariaDB do
+/// not have: their lexer reads `$1` as an identifier.
 pub(crate) fn reject_unsupported_dialect(engine: Option<&str>, dialect: SqlDialect) -> Result<(), ScytheError> {
     if dialect != SqlDialect::MySQL {
         return Ok(());
     }
     Err(ScytheError::invalid_annotation(format!(
-        "@optional is not supported on {}: its rewrite needs numbered $N placeholders, and this engine's queries use `?`",
+        "@optional is not supported on {}: its rewrite needs numbered $N placeholders, which this engine does not have",
         engine.unwrap_or("mysql")
     )))
 }
@@ -352,7 +353,7 @@ pub(crate) fn check_optional_params(
             "@optional cannot be applied to parameter '{}': {reason}, so NULL would match nothing instead of \
              skipping a filter. Use `column <op> $N`, `column <op> ANY($N)`, `column ILIKE '%' || $N || '%'` or a \
              row value `(a, b) <op> ($N, ...)`, or guard it yourself with `$N IS NULL OR ...`. `@optional` rewrites \
-             `$N` placeholders only, so number placeholders `$1`, `$2`, ... instead of `?`, `:N` or `@pN`",
+             `$N` placeholders only, so number placeholders `$1`, `$2`, ... instead of `?`",
             usage.name
         )));
     }
@@ -523,9 +524,11 @@ fn match_predicate(scan: &Scan, i: usize, position: i64) -> Option<Match> {
 ///
 /// A select list, `ORDER BY`, `GROUP BY` and the like hold values, and wrapping
 /// a comparison in `$N IS NULL OR ...` there changes the value; under a `NOT`
-/// it inverts the filter for NULL.
+/// it inverts the filter for NULL. A `CASE ... END` that closes before `i` is
+/// skipped whole, so its `THEN`/`ELSE` do not count as the clause of `i`.
 fn in_filter_clause(scan: &Scan, i: usize) -> bool {
     let mut depth = 0usize;
+    let mut closed_cases = 0usize;
     for j in (0..i).rev() {
         if scan.is_opaque(j) {
             continue;
@@ -535,8 +538,16 @@ fn in_filter_clause(scan: &Scan, i: usize) -> bool {
             '(' if depth > 0 => depth -= 1,
             '(' if negates_group(scan, j) => return false,
             _ if depth == 0 && ends_word(scan, j) => {
-                if let Some(is_filter) = clause_kind(scan, j + 1) {
-                    return is_filter;
+                let word = word_ending_at(scan, j + 1).to_ascii_lowercase();
+                match word.as_str() {
+                    "end" => closed_cases += 1,
+                    "case" if closed_cases > 0 => closed_cases -= 1,
+                    _ if closed_cases > 0 => {}
+                    _ => {
+                        if let Some(is_filter) = clause_kind(scan, j + 1, &word) {
+                            return is_filter;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -550,18 +561,25 @@ fn ends_word(scan: &Scan, j: usize) -> bool {
     is_ident_char(scan[j]) && !scan.get(j + 1).is_some_and(|next| is_ident_char(*next))
 }
 
-/// Whether the word ending at `end` opens a filter clause (`Some(true)`), a
-/// value clause (`Some(false)`), or neither (`None`).
-fn clause_kind(scan: &Scan, end: usize) -> Option<bool> {
-    let word = word_ending_at(scan, end).to_ascii_lowercase();
-    if FILTER_CLAUSE_WORDS.contains(&word.as_str()) {
-        return (!is_distinct_on(scan, end - word.chars().count())).then_some(true);
+/// Whether the lowercase `word`, ending at `end`, opens a filter clause
+/// (`Some(true)`), a value clause (`Some(false)`), or neither (`None`).
+///
+/// `ON` after `DISTINCT` and `FROM` after `DISTINCT` (`IS DISTINCT FROM`) are
+/// not clauses.
+fn clause_kind(scan: &Scan, end: usize, word: &str) -> Option<bool> {
+    let after_distinct = || follows_distinct(scan, end - word.chars().count());
+    if FILTER_CLAUSE_WORDS.contains(&word) {
+        return (!after_distinct()).then_some(true);
     }
-    VALUE_CLAUSE_WORDS.contains(&word.as_str()).then_some(false)
+    if word == "from" && after_distinct() {
+        return None;
+    }
+    VALUE_CLAUSE_WORDS.contains(&word).then_some(false)
 }
 
-/// Whether the `ON` starting at `word_start` is the one in `DISTINCT ON (...)`.
-fn is_distinct_on(scan: &Scan, word_start: usize) -> bool {
+/// Whether the word starting at `word_start` comes right after `DISTINCT`, as
+/// the `ON` of `DISTINCT ON (...)` and the `FROM` of `IS DISTINCT FROM` do.
+fn follows_distinct(scan: &Scan, word_start: usize) -> bool {
     word_ending_at(scan, skip_whitespace_back(scan, word_start)).eq_ignore_ascii_case("distinct")
 }
 
@@ -1478,10 +1496,48 @@ mod tests {
                 "SELECT id FROM t WHERE NOT a = 1 AND b = $1",
                 "SELECT id FROM t WHERE NOT a = 1 AND ($1 IS NULL OR b = $1)",
             ),
+            (
+                "SELECT id FROM t WHERE a IS DISTINCT FROM c AND b = $1",
+                "SELECT id FROM t WHERE a IS DISTINCT FROM c AND ($1 IS NULL OR b = $1)",
+            ),
+            (
+                "SELECT id FROM t WHERE a IS NOT DISTINCT FROM c AND b = $1",
+                "SELECT id FROM t WHERE a IS NOT DISTINCT FROM c AND ($1 IS NULL OR b = $1)",
+            ),
+            (
+                "SELECT id FROM t WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1",
+                "SELECT id FROM t WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND ($1 IS NULL OR b = $1)",
+            ),
+            (
+                "SELECT id FROM t WHERE CASE WHEN CASE WHEN x THEN true ELSE false END THEN a ELSE false END AND b = $1",
+                "SELECT id FROM t WHERE CASE WHEN CASE WHEN x THEN true ELSE false END THEN a ELSE false END AND \
+                 ($1 IS NULL OR b = $1)",
+            ),
         ] {
             assert_eq!(rewrite(sql, "p", "int32"), expected, "{sql}");
             assert!(check(sql, "p", true).is_ok(), "{sql}");
         }
+    }
+
+    /// A `THEN`/`ELSE` value belongs to its `CASE`: an open one makes the text a
+    /// value, and a closed one is skipped to reach the clause that holds it.
+    #[test]
+    fn then_and_else_are_value_clauses_only_inside_their_case() {
+        for sql in [
+            "SELECT CASE WHEN x THEN b = $1 ELSE false END FROM t",
+            "SELECT CASE WHEN x THEN 1 ELSE b = $1 END FROM t",
+            "SELECT CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1 FROM t",
+        ] {
+            assert!(check(sql, "p", true).is_err(), "{sql}");
+        }
+        assert!(
+            check(
+                "SELECT id FROM t WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1",
+                "p",
+                true
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1646,6 +1702,12 @@ mod tests {
         assert!(engine_accepts_null_limit(Some("postgresql"), SqlDialect::PostgreSQL));
         assert!(engine_accepts_null_limit(Some("cockroachdb"), SqlDialect::PostgreSQL));
         assert!(engine_accepts_null_limit(Some("duckdb"), SqlDialect::PostgreSQL));
+        for engine in ["DuckDB", "PostgreSQL", "CockroachDB"] {
+            assert!(
+                engine_accepts_null_limit(Some(engine), SqlDialect::PostgreSQL),
+                "{engine}"
+            );
+        }
         for engine in ["mysql", "sqlite", "mssql", "oracle", "snowflake", "redshift"] {
             assert!(
                 !engine_accepts_null_limit(Some(engine), SqlDialect::from_str(engine).unwrap_or_default()),
@@ -1672,7 +1734,7 @@ mod tests {
         let error = check_error("SELECT id FROM t WHERE a = ?");
         assert!(error.contains("no `$N` placeholder for it"), "{error}");
         assert!(
-            error.contains("number placeholders `$1`, `$2`, ... instead of `?`, `:N` or `@pN`"),
+            error.contains("number placeholders `$1`, `$2`, ... instead of `?`"),
             "{error}"
         );
     }

@@ -1,7 +1,7 @@
 //! Parameter nullability, `@optional` placement, array element nullability and
 //! typed JSON parameters (#312, #319, #320, #321, #322).
 
-use super::{AnalyzedQuery, analyze};
+use super::{AnalyzedQuery, analyze, rewrite_optional_params};
 use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
@@ -25,7 +25,7 @@ fn catalog() -> Catalog {
 }
 
 fn run(catalog: &Catalog, source: &str) -> Result<AnalyzedQuery, ScytheError> {
-    let query = parse_query(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    let query = parse_query(source)?;
     analyze(catalog, &query)
 }
 
@@ -254,7 +254,7 @@ fn optional_is_rejected_on_an_engine_without_numbered_placeholders() {
             error.to_string(),
             format!(
                 "INVALID_ANNOTATION: query \"ListUsers\": @optional is not supported on {engine}: its rewrite needs \
-                 numbered $N placeholders, and this engine's queries use `?`"
+                 numbered $N placeholders, which this engine does not have"
             ),
             "{engine} {placeholder}"
         );
@@ -279,6 +279,63 @@ fn optional_selects_a_parameter_by_position() {
         "-- @name Q\n-- @returns :many\n-- @optional $9\nSELECT id FROM users WHERE email = $1;",
         "query \"Q\": @optional references unknown parameter '$9'",
     );
+}
+
+/// MSSQL `@pN` and Oracle `:N` placeholders are converted to `$N` when the query
+/// is parsed, before the `@optional` check and rewrite read it.
+#[test]
+fn optional_applies_to_mssql_and_oracle_numbered_placeholders() {
+    for (dialect, engine, schema, placeholder) in [
+        (
+            SqlDialect::MsSql,
+            "mssql",
+            "CREATE TABLE users (id INT NOT NULL, email NVARCHAR(255) NOT NULL);",
+            "@p1",
+        ),
+        (
+            SqlDialect::Oracle,
+            "oracle",
+            "CREATE TABLE users (id NUMBER NOT NULL, email VARCHAR2(255) NOT NULL);",
+            ":1",
+        ),
+    ] {
+        let catalog = Catalog::from_ddl_with_dialect(&[schema], &dialect)
+            .unwrap()
+            .with_engine(engine);
+        let source = format!(
+            "-- @name ByEmail\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = {placeholder};"
+        );
+        let query = parse_query_with_dialect(&source, &dialect).unwrap();
+        let analyzed = analyze(&catalog, &query).unwrap_or_else(|error| panic!("{engine}: {error}"));
+        assert_eq!(analyzed.optional_params, ["email"], "{engine}");
+        assert_eq!(
+            nullability_of(&analyzed),
+            [("email", true)],
+            "{engine}: the parameter is nullable"
+        );
+        assert_eq!(
+            rewrite_optional_params(&analyzed.sql, dialect, &analyzed.optional_params, &analyzed.params),
+            "SELECT id FROM users WHERE ($1 IS NULL OR email = $1);",
+            "{engine}"
+        );
+    }
+}
+
+/// An optional parameter accepts NULL, so `@nonnull` on the same parameter is a
+/// contradiction rather than a silent win for `@optional`.
+#[test]
+fn nonnull_and_optional_on_the_same_parameter_conflict() {
+    for (nonnull, optional) in [("email", "email"), ("$1", "email"), ("email", "$1"), ("$1", "$1")] {
+        let source = format!(
+            "-- @name Q\n-- @returns :many\n-- @nonnull {nonnull}\n-- @optional {optional}\nSELECT id FROM users WHERE email = $1;"
+        );
+        assert_invalid_annotation(
+            &source,
+            &format!("query \"Q\": @nonnull {nonnull} conflicts with @optional: an optional parameter accepts NULL"),
+        );
+    }
+    let query = optional_duplicates("-- @nonnull $1\n-- @optional $2", "email = $1 AND name = $2");
+    assert_eq!(nullability_of(&query), [("email", false), ("name", true)]);
 }
 
 /// Every annotation that names a parameter resolves the target the same way: a
@@ -390,6 +447,17 @@ fn json_rejects_a_type_that_is_not_a_type_name() {
         let source = format!(
             "-- @name Q\n-- @returns :exec\n-- @json $2 = {type_name}\nINSERT INTO events (id, payload) VALUES ($1, $2);"
         );
+        assert_invalid_annotation(&source, "the type must be a type name");
+    }
+}
+
+#[test]
+fn json_rejects_a_type_that_is_not_a_type_name_on_an_output_column() {
+    for type_name in ["Foo Bar", "Foo); drop(", "Foo<Bar>"] {
+        let source = format!(
+            "-- @name Q\n-- @returns :one\n-- @json payload = {type_name}\nSELECT payload FROM events WHERE id = $1;"
+        );
+        assert_invalid_annotation(&source, "@json payload = ");
         assert_invalid_annotation(&source, "the type must be a type name");
     }
 }
@@ -588,7 +656,9 @@ fn optional_rejects_a_placeholder_style_it_cannot_rewrite() {
     let error = analyze(&catalog, &query).expect_err(source);
     assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{source}: {error}");
     assert!(
-        error.to_string().contains("instead of `?`, `:N` or `@pN`"),
+        error
+            .to_string()
+            .contains("so number placeholders `$1`, `$2`, ... instead of `?`"),
         "{source}: {error}"
     );
 }

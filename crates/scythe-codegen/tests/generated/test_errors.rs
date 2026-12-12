@@ -1254,7 +1254,7 @@ fn test_optional_occurrence_not_covered() {
 #[test]
 fn test_optional_on_mysql() {
     // From: testing_data/errors/invalid_annotation/21_optional_on_mysql.json
-    // "@optional is rejected on MySQL: its rewrite needs numbered $N placeholders and MySQL queries use ?"
+    // "@optional is rejected on MySQL: its rewrite needs numbered $N placeholders, which MySQL does not have"
     let schema_sql = &["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, status VARCHAR(20) NOT NULL);"];
 
     let query_sql =
@@ -1277,12 +1277,7 @@ fn test_optional_on_mysql() {
                 "INVALID_ANNOTATION",
                 err_msg
             );
-            assert!(
-                err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders"),
-                "error should contain {:?}, got: {}",
-                "@optional is not supported on mysql: its rewrite needs numbered $N placeholders",
-                err_msg
-            );
+            assert!(err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have"), "error should contain {:?}, got: {}", "@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have", err_msg);
         } else {
             // Parse failed -- that counts as expected failure.
             let err = query_result.unwrap_err();
@@ -1293,12 +1288,7 @@ fn test_optional_on_mysql() {
                 "INVALID_ANNOTATION",
                 err_msg
             );
-            assert!(
-                err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders"),
-                "error should contain {:?}, got: {}",
-                "@optional is not supported on mysql: its rewrite needs numbered $N placeholders",
-                err_msg
-            );
+            assert!(err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have"), "error should contain {:?}, got: {}", "@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have", err_msg);
         }
     } else {
         // DDL processing failed -- that counts as expected failure.
@@ -1310,12 +1300,7 @@ fn test_optional_on_mysql() {
             "INVALID_ANNOTATION",
             err_msg
         );
-        assert!(
-            err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders"),
-            "error should contain {:?}, got: {}",
-            "@optional is not supported on mysql: its rewrite needs numbered $N placeholders",
-            err_msg
-        );
+        assert!(err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have"), "error should contain {:?}, got: {}", "@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have", err_msg);
     }
 }
 

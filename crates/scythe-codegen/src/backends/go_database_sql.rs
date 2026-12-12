@@ -4,6 +4,7 @@ use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::{composite_type_name, enum_type_name, enum_variant_name, fn_name, to_pascal_case};
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -85,6 +86,10 @@ impl CodegenBackend for GoDatabaseSqlBackend {
         &["mysql", "mariadb", "mssql", "sqlite", "duckdb"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        self.sql_dialect() == SqlDialect::MySQL
+    }
+
     fn file_header(&self) -> String {
         let header = go_file_header(
             "package queries",
@@ -139,7 +144,7 @@ impl CodegenBackend for GoDatabaseSqlBackend {
             &analyzed.params,
         );
         if self.engine == "mssql" {
-            sql = super::rewrite_pg_placeholders(&sql, |n| format!("@p{n}"));
+            sql = super::rewrite_placeholders(&sql, self.sql_dialect(), |n| format!("@p{n}"));
         }
         let sql = crate::sql_literal::escape_go_interpreted_string(&sql);
 
@@ -400,7 +405,7 @@ impl CodegenBackend for GoDatabaseSqlBackend {
             &analyzed.params,
         );
         if self.engine == "mssql" {
-            sql = super::rewrite_pg_placeholders(&sql, |n| format!("@p{n}"));
+            sql = super::rewrite_placeholders(&sql, self.sql_dialect(), |n| format!("@p{n}"));
         }
         let sql = crate::sql_literal::escape_go_interpreted_string(&sql);
 

@@ -4,6 +4,7 @@ use scythe_backend::naming::{
 };
 use std::fmt::Write;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -162,6 +163,10 @@ impl CodegenBackend for SqlxBackend {
 
     fn supported_engines(&self) -> &[&str] {
         &["postgresql", "mysql", "mariadb", "sqlite", "redshift"]
+    }
+
+    fn binds_each_placeholder_once(&self) -> bool {
+        self.sql_dialect() == SqlDialect::MySQL
     }
 
     fn file_header(&self) -> String {

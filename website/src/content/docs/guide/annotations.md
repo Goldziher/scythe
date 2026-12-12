@@ -84,10 +84,12 @@ Scythe rewrites `WHERE status = $1` into `WHERE ($1 IS NULL OR status = $1)`. At
 ### Engines
 
 `@optional` works on engines whose queries use numbered `$N` placeholders: PostgreSQL, CockroachDB,
-DuckDB, Redshift, SQLite, SQL Server (`@pN`) and Oracle (`:N`), the last two converted to `$N` before
-the rewrite. MySQL and MariaDB queries use `?`, and the engine reads `$1` as an identifier, so
-`@optional` on them is an `INVALID_ANNOTATION` error: `@optional is not supported on mysql: its rewrite
-needs numbered $N placeholders`.
+DuckDB, Redshift, SQLite, SQL Server and Oracle. SQL Server `@pN` and Oracle `:N` placeholders are
+converted to `$N` when the query is parsed, before the check and the rewrite, so a query written
+`WHERE email = @p1` or `WHERE email = :1` is rewritten like one written `WHERE email = $1`. MySQL and
+MariaDB do not have numbered placeholders (the engine reads `$1` as an identifier), so `@optional` on
+them is an `INVALID_ANNOTATION` error whichever placeholder style the query uses: `@optional is not
+supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have`.
 
 ### Supported placements
 
@@ -114,7 +116,8 @@ A predicate is rewritten only where it filters rows: in a `WHERE`, `ON` or `HAVI
 `WHEN` condition inside one of them, in a plain or a subquery `WHERE`. A predicate in a select list,
 `ORDER BY`, `GROUP BY`, `SET`, `VALUES`, `THEN`/`ELSE` branch or `LIMIT`, or under `NOT`, is not
 rewritten (`($1 IS NULL OR x)` would change what the expression returns or means), and is rejected
-as described below.
+as described below. A `CASE ... END` or an `IS DISTINCT FROM` that comes earlier in the same `WHERE`
+does not change that: `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wraps `b = $1`.
 
 Selecting parameters: `-- @optional status` selects every parameter named `status`, and
 `-- @optional $2` selects the second placeholder by position, which also works for a parameter that
@@ -133,7 +136,8 @@ Every occurrence of the parameter must be covered. An occurrence in none of thes
 expression (`a + $1 = b`), a predicate under `NOT` or in a select list, `ORDER BY` or `GROUP BY`, a `SET` assignment, a predicate followed by `AT TIME ZONE`,
 `COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, a pattern built by a function
 (`ILIKE concat('%', $1, '%')`; write `ILIKE '%' || $1 || '%'`), or a `?` placeholder
-(`@optional` rewrites `$N` placeholders, so on an engine that accepts them number them `$1`, `$2`, ...). A nullable parameter whose SQL
+(`@optional` rewrites `$N` placeholders, so on an engine that accepts them number them `$1`, `$2`, ...;
+SQL Server `@pN` and Oracle `:N` are accepted as they are). A nullable parameter whose SQL
 did not change would make NULL match nothing instead of skipping the filter, so scythe refuses to
 generate it. `LIMIT NULL` means "no limit" on PostgreSQL, CockroachDB and DuckDB. On every other
 engine (MySQL, SQLite, SQL Server, Oracle, Snowflake, Redshift) it is not confirmed to read
@@ -143,15 +147,20 @@ pass an explicit limit instead.
 ### Backends
 
 The rewrite writes the placeholder twice (`$1 IS NULL OR col = $1`). A backend that binds one value
-per declared parameter would pass too few values, so scythe refuses to generate an `@optional` query
-for it, with an `INVALID_ANNOTATION` error naming the backend. These backends bind each parameter once
-and do not support `@optional`: python-aiomysql, python-aiosqlite, python-duckdb, python-pyodbc,
-python-snowflake, typescript-snowflake, javascript-snowflake, go-gosnowflake, csharp-snowflake,
-typescript-mysql2, javascript-mysql2, ruby-mysql2, ruby-trilogy, elixir-myxql, and, on MySQL and
-MariaDB, rust-sqlx and go-database-sql, and java-r2dbc and kotlin-r2dbc on MySQL, MariaDB and SQLite.
-`@optional` works on the backends that bind a repeated numbered or named placeholder once
-(for example typescript-pg, go-pgx, rust-sqlx on PostgreSQL, csharp-sqlclient) and on those that bind
-every occurrence (java-jdbc, kotlin-jdbc, kotlin-exposed, php-amphp).
+per declared parameter would pass too few values, so code generation refuses an `@optional` query for
+it, with an `INVALID_ANNOTATION` error naming the backend and the engine. These backends bind each
+parameter once and do not support `@optional`: python-aiomysql, python-aiosqlite, python-duckdb,
+python-pyodbc, python-snowflake, typescript-snowflake, javascript-snowflake, go-gosnowflake,
+csharp-snowflake, typescript-mysql2, javascript-mysql2, ruby-mysql2, ruby-trilogy, elixir-myxql, and,
+on MySQL and MariaDB, rust-sqlx, go-database-sql and php-pdo, and java-r2dbc and kotlin-r2dbc on
+MySQL, MariaDB and SQLite. `@optional` works on the backends that bind a repeated numbered
+placeholder once (for example typescript-pg, go-pgx, rust-sqlx on PostgreSQL, csharp-sqlclient) and on
+those that bind every occurrence (java-jdbc, kotlin-jdbc, kotlin-exposed, php-amphp).
+
+On MySQL and MariaDB a query never reaches this check: analysis rejects `@optional` first, with the
+engine error above. The backend error is what an application calling the code generation library
+directly sees, and what a SQLite, DuckDB, SQL Server or Snowflake query sees on the backends listed
+for those engines.
 
 ### Multiple optional parameters
 
@@ -173,6 +182,9 @@ them `id_1`, `id_2`. `-- @optional id` applies to every parameter named `id`; `-
 that one only. `@nullable`, `@nonnull`, `@json`, `@nullable_elements` and `@optional` resolve a target
 the same way: `$N` is a position, a name is every parameter of that name, and a renamed name (`id_1`)
 is one.
+
+An optional parameter accepts NULL, so `@nonnull` on the same parameter (`-- @nonnull $1` with
+`-- @optional $1`, or the same name) is an `INVALID_ANNOTATION` error.
 
 ## @param
 
@@ -260,7 +272,9 @@ Useful when you know a column cannot be null due to application logic that the a
 nullability, so a placeholder that scythe types nullable (for example `col = $1 OR $1 IS NULL`)
 becomes a required, non-null argument. A bare name is an output column when the query has one of
 that name, and a parameter otherwise. A target that matches neither is an `INVALID_ANNOTATION`
-error. When a parameter has both `@nullable` and `@nonnull`, `@nonnull` wins.
+error. When a parameter has both `@nullable` and `@nonnull`, `@nonnull` wins. `@nonnull` with
+`@optional` on the same parameter is an `INVALID_ANNOTATION` error, because an optional parameter
+accepts NULL.
 
 ## @json
 
@@ -288,9 +302,12 @@ INSERT INTO events (id, payload) VALUES ($1, $2);
 ```
 
 A bare name is an output column when the query has one of that name, and a parameter otherwise;
-`$N` always names the parameter. The type must be a type name: identifiers joined by dots
-(`Payload`, `models.Payload`), matching `[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`. A
-`-- @json` without `= <Type>`, or with an empty side, is an `INVALID_ANNOTATION` error
+`$N` always names the parameter. The type must be a type name, whether the target is a column or a
+parameter: identifiers joined by dots (`Payload`, `models.Payload`), matching
+`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`. Anything else (`Foo Bar`, `Foo<Bar>`) is an
+`INVALID_ANNOTATION` error when the annotation is parsed, since the name is written into generated
+code as it stands. A
+`-- @json` without `= <Type>`, or with an empty side, is an `INVALID_ANNOTATION` error too
 (expected `@json <target> = <Type>`). An unknown `$N`, and a parameter that is not `json`/`jsonb`, are
 `INVALID_ANNOTATION` errors. A `jsonb` cast on the placeholder (`$2::jsonb`) is accepted;
 `-- @type $2 = json_typed<EventPayload>` is the equivalent spelling.

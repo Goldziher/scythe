@@ -96,6 +96,30 @@ pub(super) fn resolve_optional_positions(names: &[String], params: &[AnalyzedPar
     Ok(resolve_targets(params, names))
 }
 
+/// Reject `@nonnull` on a parameter that `@optional` also selects: an optional
+/// parameter accepts NULL by definition, so the two cannot both hold.
+pub(super) fn reject_nonnull_optional(
+    nonnull_targets: &[String],
+    columns: &[AnalyzedColumn],
+    params: &[AnalyzedParam],
+    optional_positions: &[i64],
+) -> Result<(), ScytheError> {
+    for target in nonnull_targets {
+        if names_output_column(columns, target) {
+            continue;
+        }
+        if resolve_target(params, target)
+            .iter()
+            .any(|position| optional_positions.contains(position))
+        {
+            return Err(ScytheError::invalid_annotation(format!(
+                "@nonnull {target} conflicts with @optional: an optional parameter accepts NULL"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Apply `@nullable <param>` / `@nullable $N` (the parameter accepts NULL with
 /// no change to the SQL) and `@nonnull <param>` / `@nonnull $N` (the parameter
 /// does not, whatever was inferred).
@@ -135,8 +159,9 @@ fn set_nullability(
 ///
 /// Mappings whose target is an output column are left to the column pass. A
 /// target that names no output column and no parameter (an unknown `$N` or a
-/// misspelt name), a parameter that is not `json`, and a type that is not a
-/// type name are errors, so a typo cannot silently do nothing.
+/// misspelt name) and a parameter that is not `json` are errors, so a typo
+/// cannot silently do nothing. The parser has already checked that every type
+/// is a type name.
 pub(super) fn apply_json_param_mappings(
     mappings: &[JsonMapping],
     columns: &[AnalyzedColumn],
@@ -148,7 +173,6 @@ pub(super) fn apply_json_param_mappings(
             continue;
         }
         let positions = require_target(params, target, "json", COLUMN_OR_PARAMETER)?;
-        validate_json_type_name(target, &mapping.rust_type)?;
         for param in params_at(params, &positions) {
             let current = param.neutral_type.as_str();
             if current != JSON_NEUTRAL_TYPE && !current.starts_with("json_typed<") {
@@ -161,26 +185,6 @@ pub(super) fn apply_json_param_mappings(
         }
     }
     Ok(())
-}
-
-/// A `@json` type is a name the backends resolve by name: identifiers joined
-/// by dots (`Payload`, `models.Payload`). Generics, whitespace and punctuation
-/// would be pasted into generated code as written.
-fn validate_json_type_name(target: &str, type_name: &str) -> Result<(), ScytheError> {
-    let is_identifier = |segment: &str| {
-        let mut chars = segment.chars();
-        chars
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
-    if type_name.split('.').all(is_identifier) {
-        return Ok(());
-    }
-    Err(ScytheError::invalid_annotation(format!(
-        "@json {target} = {type_name}: the type must be a type name (identifiers joined by dots, e.g. `Payload` \
-         or `models.Payload`)"
-    )))
 }
 
 /// Apply `-- @nullable_elements <param>[, <param>...]` to array parameters:
@@ -423,19 +427,6 @@ mod tests {
         let mut params = vec![param("id", 1, "json", false), param("id", 2, "int32", false)];
         let error = error_of(apply_json_param_mappings(&mappings, &[], &mut params));
         assert!(error.contains("only a json/jsonb parameter can be typed"), "{error}");
-    }
-
-    #[test]
-    fn json_accepts_identifiers_joined_by_dots_only() {
-        for valid in ["Payload", "payload", "_Payload", "Payload2", "models.Payload", "a.b.C"] {
-            assert!(validate_json_type_name("$1", valid).is_ok(), "{valid}");
-        }
-        for invalid in [
-            "", "Foo Bar", "Foo<", "Foo<Bar>", "Foo); x(", "2Foo", "Foo.", ".Foo", "Foo..Bar", "Foo-Bar", "Foo[]",
-        ] {
-            let error = validate_json_type_name("$1", invalid).expect_err(invalid).to_string();
-            assert!(error.contains("the type must be a type name"), "{invalid}: {error}");
-        }
     }
 
     #[test]

@@ -154,13 +154,14 @@ impl CodegenBackend for RubyTinyTdsBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::rewrite_pg_placeholders(
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::rewrite_placeholders(
             &super::clean_sql_with_optional_dialect(
                 &analyzed.sql,
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
             ),
+            self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
         let mut out = String::new();

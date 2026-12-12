@@ -1,0 +1,33 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "oracle"
+  },
+  "description": "@optional applies to an Oracle `:N` placeholder, which is converted to `$N` before the rewrite",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int64"
+        }
+      ],
+      "command": "many",
+      "name": "ByEmail",
+      "params": [
+        {
+          "name": "email",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_oracle_placeholder",
+  "query_sql": "-- @name ByEmail\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = :1;",
+  "schema_sql": ["CREATE TABLE users (id NUMBER NOT NULL, email VARCHAR2(255) NOT NULL);"],
+  "source": "original",
+  "tags": ["annotation", "optional", "oracle"]
+}

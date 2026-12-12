@@ -224,13 +224,14 @@ impl CodegenBackend for RustTiberiusBackend {
             let _ = writeln!(out, "#[deprecated(note = \"{}\")]", msg);
         }
 
-        let sql = crate::sql_literal::rust_raw_string_literal(&super::rewrite_pg_placeholders(
+        let sql = crate::sql_literal::rust_raw_string_literal(&super::rewrite_placeholders(
             &super::clean_sql_with_optional_dialect(
                 &analyzed.sql,
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
             ),
+            self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
 
@@ -490,13 +491,14 @@ impl CodegenBackend for RustTiberiusBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql = crate::sql_literal::rust_raw_string_literal(&super::rewrite_pg_placeholders(
+        let sql = crate::sql_literal::rust_raw_string_literal(&super::rewrite_placeholders(
             &super::clean_sql_with_optional_dialect(
                 &analyzed.sql,
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
             ),
+            self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
 

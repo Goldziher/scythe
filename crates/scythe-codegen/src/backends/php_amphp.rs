@@ -3,7 +3,6 @@ use scythe_backend::naming::{enum_type_name, enum_variant_name, fn_name};
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -42,10 +41,8 @@ const AMPHP_HANDLE_TYPE: &str = "\\Amp\\Sql\\SqlExecutor";
 pub struct PhpAmphpBackend {
     manifest: BackendManifest,
     namespace: String,
-    /// Canonical engine string, kept (like `java-jdbc`/`kotlin-jdbc`) so
-    /// `generate_query_fn`/`generate_grouped_query_fn` can resolve the
-    /// [`SqlDialect`] the SQL-text pipeline needs (board #148) -- `new` only had
-    /// this as a local before.
+    /// Canonical engine string, kept (like `java-jdbc`/`kotlin-jdbc`) for the
+    /// engine-specific placeholder and cast handling in the query functions.
     engine: String,
 }
 
@@ -316,7 +313,7 @@ impl CodegenBackend for PhpAmphpBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let dialect = SqlDialect::from_str(&self.engine).unwrap_or_default();
+        let dialect = self.sql_dialect();
         let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
             &analyzed.sql,
             dialect,
@@ -537,7 +534,7 @@ impl CodegenBackend for PhpAmphpBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let dialect = SqlDialect::from_str(&self.engine).unwrap_or_default();
+        let dialect = self.sql_dialect();
         let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
             &analyzed.sql,
             dialect,

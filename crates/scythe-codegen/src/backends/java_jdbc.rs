@@ -8,7 +8,6 @@ use scythe_backend::naming::{
 
 use scythe_backend::types::resolve_type;
 
-use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -19,16 +18,6 @@ use crate::backends::jvm_common::{self, box_primitive, is_java_primitive, java_a
 
 /// The Java collection type array parameters are declared with.
 const PARAM_LIST_TYPE: &str = "List";
-
-/// Resolve the display type for a Java param, boxing primitives when nullable.
-fn java_param_type(param: &ResolvedParam, manifest: &BackendManifest) -> String {
-    jvm_common::java_param_type(param, manifest, PARAM_LIST_TYPE)
-}
-
-/// Format a Java parameter with nullability annotation.
-fn java_annotated_param(param: &ResolvedParam, manifest: &BackendManifest) -> String {
-    jvm_common::java_annotated_param(param, manifest, PARAM_LIST_TYPE)
-}
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/java-jdbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/java-jdbc.mysql.toml");
@@ -669,7 +658,7 @@ impl CodegenBackend for JavaJdbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let dialect = SqlDialect::from_str(&self.engine).unwrap_or_default();
+        let dialect = self.sql_dialect();
         let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
             &analyzed.sql,
             dialect,
@@ -685,7 +674,7 @@ impl CodegenBackend for JavaJdbcBackend {
 
         let param_list = params
             .iter()
-            .map(|p| java_annotated_param(p, &self.manifest))
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
             .collect::<Vec<_>>()
             .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
@@ -842,7 +831,13 @@ impl CodegenBackend for JavaJdbcBackend {
                     let params_record_name = format!("{}BatchParams", to_pascal_case(&analyzed.name));
                     let record_fields = params
                         .iter()
-                        .map(|p| format!("{} {}", java_param_type(p, &self.manifest), p.field_name))
+                        .map(|p| {
+                            format!(
+                                "{} {}",
+                                jvm_common::java_param_type(p, &self.manifest, PARAM_LIST_TYPE),
+                                p.field_name
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _ = writeln!(out, "public record {}({}) {{}}", params_record_name, record_fields);
@@ -878,7 +873,7 @@ impl CodegenBackend for JavaJdbcBackend {
                         out,
                         "public static void {}(Connection conn, List<{}> items) throws SQLException {{",
                         batch_fn_name,
-                        java_param_type(param, &self.manifest)
+                        jvm_common::java_param_type(param, &self.manifest, PARAM_LIST_TYPE)
                     );
                     let _ = writeln!(out, "    conn.setAutoCommit(false);");
                     let _ = writeln!(out, "    try (var ps = conn.prepareStatement(\"{}\")) {{", sql);
@@ -1140,7 +1135,7 @@ impl CodegenBackend for JavaJdbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let dialect = SqlDialect::from_str(&self.engine).unwrap_or_default();
+        let dialect = self.sql_dialect();
         let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
             &analyzed.sql,
             dialect,
@@ -1156,7 +1151,7 @@ impl CodegenBackend for JavaJdbcBackend {
 
         let param_list = params
             .iter()
-            .map(|p| java_annotated_param(p, &self.manifest))
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
             .collect::<Vec<_>>()
             .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };

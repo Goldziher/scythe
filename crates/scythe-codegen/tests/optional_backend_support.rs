@@ -2,9 +2,9 @@
 //! a parameter's placeholder twice. A backend that binds each declared
 //! parameter once cannot pass that value twice, so it rejects the annotation
 //! instead of generating a call with too few values; a backend that binds every
-//! placeholder occurrence, or whose placeholders are numbered or named, works.
+//! placeholder occurrence, or whose placeholders are numbered, works.
 
-use scythe_codegen::{generate_with_backend, get_backend};
+use scythe_codegen::{CodegenBackend, generate_with_backend, get_backend};
 use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, analyze};
 use scythe_core::catalog::Catalog;
@@ -12,7 +12,8 @@ use scythe_core::errors::ErrorCode;
 use scythe_core::parser::{QueryCommand, parse_query_with_dialect};
 
 /// Every `(backend, engine)` that binds each declared parameter once while its
-/// placeholders are anonymous (`?`, `%s`) or, on MySQL, written as `$N`.
+/// placeholders are anonymous (`?`, `%s`), repeated by name (`:pN` on `php-pdo`
+/// with MySQL), or, on MySQL, written as `$N`.
 const SINGLE_BIND: &[(&str, &str)] = &[
     ("python-aiomysql", "mysql"),
     ("python-aiosqlite", "sqlite"),
@@ -36,17 +37,75 @@ const SINGLE_BIND: &[(&str, &str)] = &[
     ("java-r2dbc", "sqlite"),
     ("kotlin-r2dbc", "mysql"),
     ("kotlin-r2dbc", "sqlite"),
+    ("php-pdo", "mysql"),
+    ("php-pdo", "mariadb"),
 ];
 
-/// `(backend, engine)` pairs of the same backends where `$N` or a named
-/// placeholder is bound once, so `@optional` works.
-const NUMBERED_OR_NAMED: &[(&str, &str)] = &[
-    ("rust-sqlx", "postgresql"),
-    ("rust-sqlx", "sqlite"),
-    ("go-database-sql", "sqlite"),
-    ("java-r2dbc", "postgresql"),
-    ("kotlin-r2dbc", "postgresql"),
-    ("python-asyncpg", "postgresql"),
+/// A `(backend, engine)` whose placeholders are numbered, so `@optional` works,
+/// with the rewritten SQL its generated call carries and the text of its single
+/// bind of the one parameter the guard writes twice.
+struct NumberedBackend {
+    backend: &'static str,
+    engine: &'static str,
+    sql: &'static str,
+    bind: &'static str,
+}
+
+const NUMBERED: &[NumberedBackend] = &[
+    NumberedBackend {
+        backend: "rust-sqlx",
+        engine: "postgresql",
+        sql: "WHERE ($1 IS NULL OR status = $1)",
+        bind: "status = $1)\", status)",
+    },
+    NumberedBackend {
+        backend: "rust-sqlx",
+        engine: "sqlite",
+        sql: "WHERE ($1 IS NULL OR status = $1)",
+        bind: "status = $1)\", status)",
+    },
+    NumberedBackend {
+        backend: "go-database-sql",
+        engine: "sqlite",
+        sql: "WHERE ($1 IS NULL OR status = $1)",
+        bind: "status = $1)\", Status)",
+    },
+    NumberedBackend {
+        backend: "go-pgx",
+        engine: "postgresql",
+        sql: "WHERE ($1 IS NULL OR status = $1)",
+        bind: "status = $1)\", Status)",
+    },
+    NumberedBackend {
+        backend: "java-r2dbc",
+        engine: "postgresql",
+        sql: "WHERE ($1 IS NULL OR status = $1)",
+        bind: "bindNullable(stmt, ",
+    },
+    NumberedBackend {
+        backend: "kotlin-r2dbc",
+        engine: "postgresql",
+        sql: "WHERE (\\$1 IS NULL OR status = \\$1)",
+        bind: "bindNullable(stmt, ",
+    },
+    NumberedBackend {
+        backend: "python-asyncpg",
+        engine: "postgresql",
+        sql: "WHERE ($1 IS NULL OR status = $1)",
+        bind: "\"\"\",\n        status,\n    )",
+    },
+    NumberedBackend {
+        backend: "typescript-pg",
+        engine: "postgresql",
+        sql: "WHERE ($1::text IS NULL OR status = $1)",
+        bind: "[status]",
+    },
+    NumberedBackend {
+        backend: "csharp-sqlclient",
+        engine: "mssql",
+        sql: "WHERE (@p1 IS NULL OR status = @p1)",
+        bind: "Parameters.AddWithValue(",
+    },
 ];
 
 fn list_users(optional_params: &[&str]) -> AnalyzedQuery {
@@ -92,9 +151,15 @@ fn a_backend_that_binds_each_parameter_once_rejects_optional() {
             .unwrap_or_else(|| panic!("{backend_name} on {engine} must reject @optional"));
         assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{backend_name} on {engine}");
         let message = error.to_string();
+        let manifest_engine = scythe_codegen::get_backend(backend_name, engine)
+            .expect("known backend")
+            .manifest()
+            .backend
+            .engine
+            .clone();
         assert!(
             message.contains(&format!(
-                "query \"ListUsers\": @optional is not supported by backend '{backend_name}' on engine '{engine}': \
+                "query \"ListUsers\": @optional is not supported by backend '{backend_name}' on engine '{manifest_engine}': \
                  it binds each parameter once"
             )),
             "{backend_name} on {engine}: {message}"
@@ -112,12 +177,48 @@ fn the_same_backends_generate_a_query_without_optional() {
 }
 
 #[test]
-fn a_backend_with_numbered_or_named_placeholders_accepts_optional() {
+fn a_backend_with_numbered_placeholders_accepts_optional_and_binds_the_parameter_once() {
     let query = list_users(&["status"]);
-    for (backend_name, engine) in NUMBERED_OR_NAMED {
-        let query_fn = generate(&query, backend_name, engine)
-            .unwrap_or_else(|error| panic!("{backend_name} on {engine} must accept @optional: {error}"));
-        assert!(!query_fn.is_empty(), "{backend_name} on {engine}");
+    for NumberedBackend {
+        backend,
+        engine,
+        sql,
+        bind,
+    } in NUMBERED
+    {
+        let query_fn = generate(&query, backend, engine)
+            .unwrap_or_else(|error| panic!("{backend} on {engine} must accept @optional: {error}"));
+        assert!(query_fn.contains(sql), "{backend} on {engine}: {query_fn}");
+        assert_eq!(
+            query_fn.matches(bind).count(),
+            1,
+            "{backend} on {engine} binds the parameter once: {query_fn}"
+        );
+    }
+}
+
+/// The backend's own answer, which the guard in `generate_with_backend` reads.
+#[test]
+fn each_backend_states_whether_it_binds_each_placeholder_once() {
+    let binds_once = |backend_name: &str, engine: &str| -> bool {
+        let backend = get_backend(backend_name, engine)
+            .unwrap_or_else(|error| panic!("{backend_name} must support {engine}: {error}"));
+        CodegenBackend::binds_each_placeholder_once(&*backend)
+    };
+    for (backend_name, engine) in SINGLE_BIND {
+        assert!(binds_once(backend_name, engine), "{backend_name} on {engine}");
+    }
+    for NumberedBackend { backend, engine, .. } in NUMBERED {
+        assert!(!binds_once(backend, engine), "{backend} on {engine}");
+    }
+    for (backend_name, engine) in [
+        ("rust-sqlx", "postgresql"),
+        ("php-pdo", "postgresql"),
+        ("php-pdo", "sqlite"),
+        ("go-database-sql", "sqlite"),
+        ("java-jdbc", "mysql"),
+    ] {
+        assert!(!binds_once(backend_name, engine), "{backend_name} on {engine}");
     }
 }
 
@@ -172,6 +273,6 @@ fn optional_is_rejected_in_analysis_on_mysql() {
     assert_eq!(
         error.to_string(),
         "INVALID_ANNOTATION: query \"ListUsers\": @optional is not supported on mysql: its rewrite needs numbered $N \
-         placeholders, and this engine's queries use `?`"
+         placeholders, which this engine does not have"
     );
 }

@@ -3,11 +3,11 @@
   "config": {
     "engine": "mysql"
   },
-  "description": "@optional is rejected on MySQL: its rewrite needs numbered $N placeholders and MySQL queries use ?",
+  "description": "@optional is rejected on MySQL: its rewrite needs numbered $N placeholders, which MySQL does not have",
   "expected": {
     "error": {
       "code": "INVALID_ANNOTATION",
-      "message_contains": "@optional is not supported on mysql: its rewrite needs numbered $N placeholders"
+      "message_contains": "@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have"
     },
     "success": false
   },

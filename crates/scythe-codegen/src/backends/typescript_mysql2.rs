@@ -118,6 +118,10 @@ impl CodegenBackend for TypescriptMysql2Backend {
         &["mysql", "mariadb"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn file_header(&self) -> String {
         // ~keep See `TypescriptPgBackend::file_header`: `.js` output needs no
         // import at all in JSDoc mode -- the driver type goes straight into

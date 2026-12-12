@@ -1152,7 +1152,8 @@ fn test_json_agg_mysql_dialect_gate() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)
             .unwrap()
             .with_engine("mysql");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetOrdersJsonMysql", "query name");
@@ -1472,7 +1473,8 @@ fn test_json_agg_sqlite_dialect_gate() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::SQLite)
             .unwrap()
             .with_engine("sqlite");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::SQLite).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetOrdersJsonSqlite", "query name");

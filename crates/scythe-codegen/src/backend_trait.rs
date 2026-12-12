@@ -140,6 +140,20 @@ pub trait CodegenBackend: Send + Sync {
         SqlDialect::from_str(&self.manifest().backend.engine).unwrap_or_default()
     }
 
+    /// Whether the generated call binds each declared parameter once, though
+    /// the SQL writes the parameter's placeholder anonymously (`?`, `%s`) or as
+    /// `$N` on an engine without that placeholder (MySQL, MariaDB), or repeats
+    /// a named placeholder the driver cannot rebind.
+    ///
+    /// `@optional` writes a parameter's placeholder twice (`$1 IS NULL OR col =
+    /// $1`), so on such a backend the call would pass too few values and
+    /// generation rejects the query. Backends that bind every placeholder
+    /// occurrence, or whose placeholders are numbered or named, keep the
+    /// default. Answers for the engine the backend was built for.
+    fn binds_each_placeholder_once(&self) -> bool {
+        false
+    }
+
     /// The file extension for this backend's generated output, without a
     /// leading dot.
     ///

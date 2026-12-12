@@ -47,6 +47,10 @@ impl CodegenBackend for ElixirMyxqlBackend {
         &["mysql", "mariadb"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn query_class_header(&self) -> String {
         "defmodule Scythe.Queries do".to_string()
     }

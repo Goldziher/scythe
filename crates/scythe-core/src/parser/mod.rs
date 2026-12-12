@@ -255,15 +255,44 @@ fn validate_query_name(name: &str) -> Result<(), ScytheError> {
     Ok(())
 }
 
-/// Parse the value of `@json <target> = <Type>`; `None` when it has no `=` or
-/// either side is empty.
-fn parse_json_mapping(value: &str) -> Option<JsonMapping> {
-    let (column, rust_type) = value.split_once('=')?;
+/// Parse the value of `@json <target> = <Type>`.
+///
+/// Fails when the value has no `=`, when either side is empty, or when the type
+/// is not a type name (see [`validate_json_type_name`]). The type is checked
+/// here, once, so it is a name whatever the target is: a parameter or an
+/// output column.
+fn parse_json_mapping(value: &str) -> Result<JsonMapping, ScytheError> {
+    let shape_error = || ScytheError::invalid_annotation(format!("@json {value}: expected `@json <target> = <Type>`"));
+    let (column, rust_type) = value.split_once('=').ok_or_else(shape_error)?;
     let (column, rust_type) = (column.trim(), rust_type.trim());
-    (!column.is_empty() && !rust_type.is_empty()).then(|| JsonMapping {
+    if column.is_empty() || rust_type.is_empty() {
+        return Err(shape_error());
+    }
+    validate_json_type_name(column, rust_type)?;
+    Ok(JsonMapping {
         column: column.to_string(),
         rust_type: rust_type.to_string(),
     })
+}
+
+/// A `@json` type is a name the backends resolve by name: identifiers joined
+/// by dots (`Payload`, `models.Payload`). Generics, whitespace and punctuation
+/// would be pasted into generated code as written.
+fn validate_json_type_name(target: &str, type_name: &str) -> Result<(), ScytheError> {
+    let is_identifier = |segment: &str| {
+        let mut chars = segment.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if type_name.split('.').all(is_identifier) {
+        return Ok(());
+    }
+    Err(ScytheError::invalid_annotation(format!(
+        "@json {target} = {type_name}: the type must be a type name (identifiers joined by dots, e.g. `Payload` \
+         or `models.Payload`)"
+    )))
 }
 
 /// Parse a single annotated SQL query into a `Query` using the PostgreSQL dialect.
@@ -282,7 +311,7 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     let mut json_mappings = Vec::new();
     let mut deprecated: Option<String> = None;
     let mut optional_params = Vec::new();
-    let mut malformed_json: Vec<String> = Vec::new();
+    let mut json_errors: Vec<ScytheError> = Vec::new();
     let mut group_by: Option<String> = None;
     let mut custom: Vec<CustomAnnotation> = Vec::new();
 
@@ -374,8 +403,8 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
                     }
                 }
                 "json" => match parse_json_mapping(value) {
-                    Some(mapping) => json_mappings.push(mapping),
-                    None => malformed_json.push(value.to_string()),
+                    Ok(mapping) => json_mappings.push(mapping),
+                    Err(error) => json_errors.push(error),
                 },
                 "deprecated" => {
                     deprecated = Some(value.to_string());
@@ -409,11 +438,8 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     validate_query_name(&name)?;
     let command = command.ok_or_else(|| ScytheError::missing_annotation("returns"))?;
 
-    if let Some(value) = malformed_json.first() {
-        return Err(
-            ScytheError::invalid_annotation(format!("@json {value}: expected `@json <target> = <Type>`"))
-                .in_query(&name),
-        );
+    if let Some(error) = json_errors.into_iter().next() {
+        return Err(error.in_query(&name));
     }
 
     if command == QueryCommand::Grouped && group_by.is_none() {
@@ -1156,6 +1182,48 @@ SELECT id FROM users WHERE id = $1";
                     && error.to_string().contains("expected `@json <target> = <Type>`"),
                 "{value:?}: {error}"
             );
+        }
+    }
+
+    /// The type of `@json` is checked once, at parse time, whatever the target
+    /// is: an output column (`data`) or a parameter (`$1`).
+    #[test]
+    fn test_json_type_that_is_not_a_type_name_is_rejected_for_every_target() {
+        for target in ["data", "$1"] {
+            for invalid in [
+                "Foo Bar",
+                "Foo<",
+                "Foo<Bar>",
+                "Foo); drop(",
+                "2Foo",
+                "Foo.",
+                ".Foo",
+                "Foo..Bar",
+                "Foo-Bar",
+                "Foo[]",
+            ] {
+                let input = format!("-- @name Foo\n-- @returns :one\n-- @json {target} = {invalid}\nSELECT 1");
+                let error = parse(&input).expect_err(&input);
+                assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{input:?}: {error}");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "INVALID_ANNOTATION: query \"Foo\": @json {target} = {invalid}: the type must be a type \
+                         name (identifiers joined by dots, e.g. `Payload` or `models.Payload`)"
+                    ),
+                    "{input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_json_type_that_is_a_type_name_is_accepted() {
+        for valid in ["Payload", "payload", "_Payload", "Payload2", "models.Payload", "a.b.C"] {
+            let input = format!("-- @name Foo\n-- @returns :one\n-- @json data = {valid}\nSELECT 1");
+            let q = parse(&input).expect(valid);
+            assert_eq!(q.annotations.json_mappings.len(), 1, "{valid}");
+            assert_eq!(q.annotations.json_mappings[0].rust_type, valid);
         }
     }
 

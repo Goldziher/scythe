@@ -1,0 +1,33 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "mssql"
+  },
+  "description": "@optional applies to an MSSQL `@pN` placeholder, which is converted to `$N` before the rewrite",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "ByEmail",
+      "params": [
+        {
+          "name": "email",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_mssql_placeholder",
+  "query_sql": "-- @name ByEmail\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = @p1;",
+  "schema_sql": ["CREATE TABLE users (id INT NOT NULL, email NVARCHAR(255) NOT NULL);"],
+  "source": "original",
+  "tags": ["annotation", "optional", "mssql"]
+}

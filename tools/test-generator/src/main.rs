@@ -297,7 +297,7 @@ fn generate_query_test(fixture: &Fixture, file_path: &str) -> String {
     let _ = writeln!(out, "    let query_sql = {:?};\n", query_sql);
 
     out.push_str(&catalog_expr(fixture));
-    out.push_str("    let query = scythe_core::parser::parse_query(query_sql).unwrap();\n");
+    let _ = writeln!(out, "    let query = {}.unwrap();", fixture_build_calls(fixture).1);
     out.push_str("    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();\n\n");
 
     if let Some(ref catalog) = fixture.expected.catalog {
@@ -664,11 +664,11 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
     out
 }
 
-/// The fallible catalog build and query parse of an error test, honouring the
+/// The fallible catalog build and query parse of a fixture test, honouring the
 /// fixture's declared engine the way [`catalog_expr`] does. A fixture that
 /// declares no engine, or PostgreSQL, keeps the plain `from_ddl` and
 /// `parse_query` calls.
-fn error_test_calls(fixture: &Fixture) -> (String, String) {
+fn fixture_build_calls(fixture: &Fixture) -> (String, String) {
     let plain_catalog = "scythe_core::catalog::Catalog::from_ddl(schema_sql)".to_string();
     let plain_parse = "scythe_core::parser::parse_query(query_sql)".to_string();
     let Some(engine) = fixture.config.as_ref().and_then(|c| c.engine) else {
@@ -701,7 +701,7 @@ fn generate_error_test(fixture: &Fixture, file_path: &str) -> String {
     out.push_str(&format_schema_sql(&fixture.schema_sql));
 
     let has_query = fixture.query_sql.is_some();
-    let (catalog_call, parse_call) = error_test_calls(fixture);
+    let (catalog_call, parse_call) = fixture_build_calls(fixture);
 
     if has_query {
         let query_sql = fixture.query_sql.as_deref().unwrap_or("");

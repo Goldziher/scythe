@@ -71,6 +71,10 @@ impl CodegenBackend for RubyMysql2Backend {
         &["mysql", "mariadb"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn generate_rbs_file(&self, context: &RbsGenerationContext) -> Option<String> {
         Some(super::ruby_rbs::generate_rbs_content(
             context,

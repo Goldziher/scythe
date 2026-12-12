@@ -9,8 +9,8 @@ use crate::SqlDialect;
 
 /// A classified span of SQL text produced by [`tokenize_sql`].
 ///
-/// One lexer pass drives both comment-stripping (`clean_sql`,
-/// `clean_sql_oneline`) and placeholder-rewriting (`rewrite_pg_placeholders`)
+/// One lexer pass drives both comment-stripping (`clean_sql_dialect`,
+/// `clean_sql_oneline_dialect`) and placeholder-rewriting (`rewrite_placeholders`)
 /// -- see #186 and board #148, where two independent character scanners each got
 /// string/comment handling wrong in a different way. `Code` spans are the
 /// only spans either consumer may rewrite; every other span is opaque SQL
@@ -21,10 +21,12 @@ pub enum SqlSpanKind {
     /// Ordinary SQL: identifiers, keywords, operators, placeholders.
     Code,
     /// A `'...'` string literal, with `''` as the escape for an embedded quote.
-    /// A backslash also escapes the next character in a MySQL/MariaDB literal
-    /// and in a PostgreSQL `E'...'` literal.
+    /// A backslash also escapes the next character in a MySQL/MariaDB or
+    /// Snowflake literal and in a PostgreSQL `E'...'` literal.
     SingleQuoted,
     /// A `"..."` quoted identifier, with `""` as the escape for an embedded quote.
+    /// Under MySQL/MariaDB it is a string, and a backslash also escapes the
+    /// next character.
     DoubleQuoted,
     /// A PostgreSQL `$$...$$` or `$tag$...$tag$` dollar-quoted string.
     DollarQuoted,
@@ -100,63 +102,25 @@ pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)
 
         if c == '\'' {
             flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            let escapes = backslash_escapes(&chars, i, dialect);
-            i += 1;
-            while i < len {
-                if escapes && chars[i] == '\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if chars[i] == '\'' {
-                    if i + 1 < len && chars[i + 1] == '\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push((SqlSpanKind::SingleQuoted, chars[start..i].iter().collect()));
+            let end = quoted_end(&chars, i, backslash_escapes(&chars, i, dialect));
+            spans.push((SqlSpanKind::SingleQuoted, chars[i..end].iter().collect()));
+            i = end;
             continue;
         }
 
         if c == '"' {
             flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            i += 1;
-            while i < len {
-                if chars[i] == '"' {
-                    if i + 1 < len && chars[i + 1] == '"' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push((SqlSpanKind::DoubleQuoted, chars[start..i].iter().collect()));
+            let end = quoted_end(&chars, i, double_quote_backslash_escapes(dialect));
+            spans.push((SqlSpanKind::DoubleQuoted, chars[i..end].iter().collect()));
+            i = end;
             continue;
         }
 
         if c == '`' && dialect == SqlDialect::MySQL {
             flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            i += 1;
-            while i < len {
-                if chars[i] == '`' {
-                    if i + 1 < len && chars[i + 1] == '`' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push((SqlSpanKind::Backtick, chars[start..i].iter().collect()));
+            let end = quoted_end(&chars, i, false);
+            spans.push((SqlSpanKind::Backtick, chars[i..end].iter().collect()));
+            i = end;
             continue;
         }
 
@@ -221,12 +185,34 @@ pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)
     spans
 }
 
+/// The index just past the quoted run that opens at `chars[open]`: the next
+/// unescaped occurrence of the same quote character, or the end of the text
+/// when the run is unterminated. A doubled quote is an escaped quote, and a
+/// backslash also escapes the next character when `backslash` is set.
+fn quoted_end(chars: &[char], open: usize, backslash: bool) -> usize {
+    let quote = chars[open];
+    let len = chars.len();
+    let mut i = open + 1;
+    while i < len {
+        if backslash && chars[i] == '\\' {
+            i = (i + 2).min(len);
+        } else if chars[i] == quote && i + 1 < len && chars[i + 1] == quote {
+            i += 2;
+        } else if chars[i] == quote {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    len
+}
+
 /// Whether a backslash escapes the next character inside the string literal
-/// whose opening quote is `chars[quote]`: every MySQL/MariaDB literal, and a
-/// PostgreSQL escape-string literal (`E'...'`).
+/// whose opening quote is `chars[quote]`: every MySQL/MariaDB and Snowflake
+/// literal, and a PostgreSQL escape-string literal (`E'...'`).
 fn backslash_escapes(chars: &[char], quote: usize, dialect: SqlDialect) -> bool {
     match dialect {
-        SqlDialect::MySQL => true,
+        SqlDialect::MySQL | SqlDialect::Snowflake => true,
         SqlDialect::PostgreSQL => {
             quote > 0
                 && matches!(chars[quote - 1], 'e' | 'E')
@@ -234,6 +220,13 @@ fn backslash_escapes(chars: &[char], quote: usize, dialect: SqlDialect) -> bool 
         }
         _ => false,
     }
+}
+
+/// Whether a backslash escapes the next character inside a `"..."` run. Only
+/// MySQL/MariaDB: under their default `sql_mode` a double-quoted run is a
+/// string, not an identifier, so it takes the same escapes as a `'...'` one.
+fn double_quote_backslash_escapes(dialect: SqlDialect) -> bool {
+    dialect == SqlDialect::MySQL
 }
 
 fn flush_code_buf(code_buf: &mut String, spans: &mut Vec<(SqlSpanKind, String)>) {
@@ -324,6 +317,23 @@ mod tests {
         assert_eq!(opaque(r"a = 'x\' AND b", SqlDialect::PostgreSQL), r"....'x\'......");
         // An `e` that ends a longer word is not an escape-string prefix.
         assert_eq!(opaque(r"SELECT name'x\' ", SqlDialect::PostgreSQL), r"...........'x\'.");
+    }
+
+    #[test]
+    fn backslash_escapes_a_quote_in_a_double_quoted_mysql_string_only() {
+        let sql = r#"c = "a\"b -- c\"d" AND e = 1"#;
+        assert_eq!(opaque(sql, SqlDialect::MySQL), r#"...."a\"b -- c\"d".........."#);
+        // Elsewhere `"..."` is an identifier and a backslash is an ordinary character.
+        assert_eq!(opaque(sql, SqlDialect::PostgreSQL), r#"...."a\"..-- c\"d" AND e = 1"#);
+    }
+
+    #[test]
+    fn backslash_escapes_a_quote_inside_a_snowflake_literal() {
+        let sql = r"a = 'it\'s' AND b = 1";
+        assert_eq!(opaque(sql, SqlDialect::Snowflake), r"....'it\'s'..........");
+        for dialect in [SqlDialect::SQLite, SqlDialect::MsSql, SqlDialect::Oracle] {
+            assert_eq!(opaque(sql, dialect), r"....'it\'.' AND b = 1", "{dialect:?}");
+        }
     }
 
     #[test]

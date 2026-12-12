@@ -1,6 +1,6 @@
 //! Regression tests for GH #149: `java-jdbc`, `kotlin-jdbc`,
 //! `kotlin-exposed`, and `php-amphp` used to call
-//! `rewrite_pg_placeholders(sql, |_| "?")`, discarding the placeholder
+//! `rewrite_placeholders(sql, |_| "?")`, discarding the placeholder
 //! number `$N` and then binding in *declaration* order
 //! (`params.iter().enumerate()`) instead of the order placeholders actually
 //! appear in the SQL text. Three independent ways that mismatch showed up:

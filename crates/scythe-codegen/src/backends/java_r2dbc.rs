@@ -8,6 +8,7 @@ use scythe_backend::naming::{
 
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -18,16 +19,6 @@ use crate::backends::jvm_common::{self, box_primitive, java_array_element_type};
 
 /// The Java collection type array parameters are declared with.
 const PARAM_LIST_TYPE: &str = "java.util.List";
-
-/// Resolve the display type for a Java param, boxing primitives when nullable.
-fn java_param_type(param: &ResolvedParam, manifest: &BackendManifest) -> String {
-    jvm_common::java_param_type(param, manifest, PARAM_LIST_TYPE)
-}
-
-/// Format a Java parameter with nullability annotation.
-fn java_annotated_param(param: &ResolvedParam, manifest: &BackendManifest) -> String {
-    jvm_common::java_annotated_param(param, manifest, PARAM_LIST_TYPE)
-}
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/java-r2dbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/java-r2dbc.mysql.toml");
@@ -59,30 +50,14 @@ impl JavaR2dbcBackend {
     }
 }
 
-/// Convert PostgreSQL `$1, $2, ...` placeholders for R2DBC drivers.
+/// Convert `$1, $2, ...` placeholders for R2DBC drivers.
 /// PostgreSQL R2DBC uses `$1, $2, ...` natively (no conversion needed).
 /// MySQL/SQLite R2DBC drivers use `?` placeholders.
-fn pg_to_r2dbc_params(sql: &str, is_pg: bool) -> String {
-    if is_pg {
+fn pg_to_r2dbc_params(sql: &str, dialect: SqlDialect) -> String {
+    if dialect == SqlDialect::PostgreSQL {
         return sql.to_string();
     }
-    let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '$' {
-            if chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    chars.next();
-                }
-                result.push('?');
-            } else {
-                result.push(ch);
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
+    super::rewrite_placeholders(sql, dialect, |_| "?".to_string())
 }
 
 /// The class literal to hand `Row.get(name, Class<T>)` for a column.
@@ -473,6 +448,10 @@ impl CodegenBackend for JavaR2dbcBackend {
         &["postgresql", "mysql", "mariadb", "sqlite"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        matches!(self.sql_dialect(), SqlDialect::MySQL | SqlDialect::SQLite)
+    }
+
     /// The header ends by opening `public class Queries {`, matching
     /// `java-jdbc`.
     ///
@@ -566,12 +545,12 @@ impl CodegenBackend for JavaR2dbcBackend {
                 params,
                 self.is_pg,
             ),
-            self.is_pg,
+            self.sql_dialect(),
         ));
 
         let param_list = params
             .iter()
-            .map(|p| java_annotated_param(p, &self.manifest))
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
             .collect::<Vec<_>>()
             .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
@@ -712,7 +691,13 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let params_record_name = format!("{}BatchParams", to_pascal_case(&analyzed.name));
                     let record_fields = params
                         .iter()
-                        .map(|p| format!("{} {}", java_param_type(p, &self.manifest), p.field_name))
+                        .map(|p| {
+                            format!(
+                                "{} {}",
+                                jvm_common::java_param_type(p, &self.manifest, PARAM_LIST_TYPE),
+                                p.field_name
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _ = writeln!(out, "public record {}({}) {{}}", params_record_name, record_fields);
@@ -755,7 +740,7 @@ impl CodegenBackend for JavaR2dbcBackend {
                         out,
                         "public static Mono<Void> {}(ConnectionFactory cf, java.util.List<{}> items) {{",
                         batch_fn_name,
-                        java_param_type(param, &self.manifest)
+                        jvm_common::java_param_type(param, &self.manifest, PARAM_LIST_TYPE)
                     );
                     let _ = writeln!(out, "    return Mono.from(cf.create())");
                     let _ = writeln!(out, "        .flatMap(conn -> {{");
@@ -1037,12 +1022,12 @@ impl CodegenBackend for JavaR2dbcBackend {
                 params,
                 self.is_pg,
             ),
-            self.is_pg,
+            self.sql_dialect(),
         ));
 
         let param_list = params
             .iter()
-            .map(|p| java_annotated_param(p, &self.manifest))
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
             .collect::<Vec<_>>()
             .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
