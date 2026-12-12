@@ -1706,6 +1706,72 @@ fn test_optional_under_all_subquery() {
 }
 
 #[test]
+fn test_optional_under_is_not_null() {
+    // From: testing_data/errors/invalid_annotation/29_optional_under_is_not_null.json
+    // "@optional is rejected beside $N IS NOT NULL: it is not a guard, so a NULL argument would still match nothing"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name Since\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE $1::timestamptz IS NOT NULL AND created_at > $1::timestamptz;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("`$1` is inside an IS NOT NULL test"),
+                "error should contain {:?}, got: {}",
+                "`$1` is inside an IS NOT NULL test",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("`$1` is inside an IS NOT NULL test"),
+                "error should contain {:?}, got: {}",
+                "`$1` is inside an IS NOT NULL test",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("`$1` is inside an IS NOT NULL test"),
+            "error should contain {:?}, got: {}",
+            "`$1` is inside an IS NOT NULL test",
+            err_msg
+        );
+    }
+}
+
+#[test]
 fn test_optional_under_not() {
     // From: testing_data/errors/invalid_annotation/17_optional_under_not.json
     // "@optional is rejected on a predicate under NOT, where the rewrite would invert the filter for NULL"

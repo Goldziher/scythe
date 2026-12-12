@@ -172,7 +172,6 @@ fn optional_accepts_every_rewritable_placement() {
         "-- @param $1 cursor_at\n-- @param $2 cursor_id\n-- @optional cursor_at\n-- @optional cursor_id\n\
          SELECT id FROM users WHERE (created_at, id) < ($1::timestamptz, $2);",
         "-- @param $1 q\n-- @optional q\nSELECT id FROM users WHERE name ILIKE '%' || $1::text || '%';",
-        "-- @param $1 name\n-- @optional name\nSELECT id FROM users WHERE $1::text IS NOT NULL AND name = $1;",
         "-- @param $1 page_size\n-- @optional page_size\nSELECT id FROM users ORDER BY id LIMIT $1;",
         "-- @param $1 skipped\n-- @optional skipped\nSELECT id FROM users ORDER BY id OFFSET $1;",
     ];
@@ -197,10 +196,6 @@ fn optional_rejects_a_placement_the_rewrite_cannot_reach() {
         (
             "-- @param $1 first_id\n-- @optional first_id\nSELECT id FROM users WHERE id IN ($1, $2);",
             "'first_id'",
-        ),
-        (
-            "-- @param $1 label\n-- @optional label\nSELECT id FROM users WHERE lower(email) = lower($1::text);",
-            "'label'",
         ),
     ];
     for (annotated, parameter) in cases {
@@ -244,6 +239,58 @@ fn optional_rewrites_a_placement_that_only_adds_rows() {
     ];
     for (sql, expected) in cases {
         let query = analyzed(&format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"));
+        assert_eq!(
+            rewrite_optional_params(
+                &query.sql,
+                SqlDialect::PostgreSQL,
+                &query.optional_params,
+                &query.params
+            ),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+/// #369: a double negation, a scalar function around the placeholder and an
+/// `EXISTS` with a positive `LIMIT` read a NULL argument as "skip this filter",
+/// and the SQL is rewritten in place.
+#[test]
+fn optional_rewrites_double_negations_functions_and_limited_exists() {
+    let cases = [
+        (
+            "-- @optional $1",
+            "SELECT id FROM users WHERE NOT (id NOT IN (SELECT e.id FROM events e WHERE e.id = $1));",
+            "SELECT id FROM users WHERE NOT (id NOT IN (SELECT e.id FROM events e WHERE ($1 IS NULL OR e.id = $1)));",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT id FROM users WHERE NOT NOT id = $1;",
+            "SELECT id FROM users WHERE NOT NOT ($1 IS NULL OR id = $1);",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT id FROM users WHERE NOT (NOT (id = $1));",
+            "SELECT id FROM users WHERE NOT (NOT (($1 IS NULL OR id = $1)));",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = $1 LIMIT 1);",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1) LIMIT 1);",
+        ),
+        (
+            "-- @param $1 label\n-- @optional $1",
+            "SELECT id FROM users WHERE lower(email) = lower($1::text);",
+            "SELECT id FROM users WHERE ($1::text IS NULL OR lower(email) = lower($1::text));",
+        ),
+        (
+            "-- @param $1 day\n-- @optional $1",
+            "SELECT id FROM users WHERE created_at >= date_trunc('day', $1::timestamptz);",
+            "SELECT id FROM users WHERE ($1::timestamptz IS NULL OR created_at >= date_trunc('day', $1::timestamptz));",
+        ),
+    ];
+    for (annotations, sql, expected) in cases {
+        let query = analyzed(&format!("-- @name Q\n-- @returns :many\n{annotations}\n{sql}"));
         assert_eq!(
             rewrite_optional_params(
                 &query.sql,
@@ -302,7 +349,25 @@ fn optional_rejects_a_placement_where_a_null_argument_would_not_only_add_rows() 
         ("SELECT id FROM users WHERE NOT (id = $1);", "under a NOT"),
         (
             "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE e.id = $1 LIMIT 1);",
-            "inside a subquery with LIMIT, OFFSET or FETCH",
+            "inside a subquery with LIMIT, OFFSET or FETCH (only an EXISTS subquery with a positive integer LIMIT and \
+             no OFFSET is accepted)",
+        ),
+        (
+            "SELECT id FROM users WHERE id = $1 AND $1::int IS NOT NULL;",
+            "inside an IS NOT NULL test, which does not guard a NULL argument",
+        ),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE e.id = $1 GROUP BY e.id HAVING \
+             count(*) < 3);",
+            "inside a subquery with a HAVING condition",
+        ),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT max(e.id) FROM events e WHERE e.id = $1);",
+            "inside a subquery whose select list calls a function (it may aggregate)",
+        ),
+        (
+            "SELECT u.id FROM users u JOIN events e ON e.id = $1 RIGHT JOIN events f ON f.id = u.id;",
+            "inside an inner join's ON that a later RIGHT or FULL join follows",
         ),
     ];
     for (sql, kind) in cases {

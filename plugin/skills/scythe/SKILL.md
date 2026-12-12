@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:9e4f34db9c1c5acc6282cb39d8be26537c95ed0724558bfe632723c3dd7fb4f4
-Source-Hash: blake3:06729b7c8ab96be733cbb3417ab0d3a7cb954cc634408a7bed215416ae193cc8
+Content-Hash: blake3:7760ae1896da1b505f1f37144f4e4dcd0f04733b660c9f73cb8af13c90964f4b
+Source-Hash: blake3:161e6437cb92260bfd168c495b6da75451e23bdddafe5dbaa349a4abf4132ebf
 Schema-Version: v1
 -->
 
@@ -147,7 +147,9 @@ WHERE status = $1 AND name ILIKE $2;
 The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... ON` of the top-level
 query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
 `NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
-`CASE`, function argument, select list or `ORDER BY`, it is an `INVALID_ANNOTATION` error.
+`CASE`, a predicate inside a function argument, `$N IS NOT NULL`, select list or `ORDER BY`, it is an
+`INVALID_ANNOTATION` error. In an `UPDATE` or `DELETE`, a NULL argument skips the filter, so keep a
+required condition beside it or every row changes.
 
 ### @json typed mapping
 

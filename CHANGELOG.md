@@ -51,12 +51,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   positions where a NULL argument can only add rows (issue #369), replacing the earlier text
   heuristics. Accepted: a condition of the `WHERE` or `HAVING` of the top-level `SELECT` (or of the
   `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`), combined with `AND`, `OR` and parentheses;
-  the `ON` of an `INNER JOIN`; and the `WHERE` of a subquery reached through `EXISTS`, `IN` or
-  `ANY` only. Every other placement is rejected with `INVALID_ANNOTATION` naming it: under a `NOT`,
+  the `ON` of an `INNER JOIN` that no later `RIGHT` or `FULL` join follows; and the `WHERE` of a
+  subquery reached through `EXISTS`, `IN` or `ANY` only. A scalar function around the placeholder
+  (`lower(tag) = lower($1)`) is accepted, and so is `EXISTS (... LIMIT n)` for a positive integer
+  `n`. Every other placement is rejected with `INVALID_ANNOTATION` naming it: under a `NOT`,
   `NOT EXISTS`, `NOT IN`, `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
-  `UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a function argument, a select
-  list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES`, `RETURNING`, or a subquery with grouping, an
-  aggregate, a window function, `DISTINCT ON` or `LIMIT`. Derived tables, CTEs and set operands used
+  `UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a predicate inside a function
+  argument, `$1 IS NOT NULL` (only `$1 IS NULL` guards), a select list, `ORDER BY`, `GROUP BY`,
+  `SET`, `VALUES`, `RETURNING`, or a subquery with grouping, `HAVING`, a function call in its select
+  list, `DISTINCT ON` or a `LIMIT` other than that of `EXISTS`. Derived tables, CTEs and set operands used
   to be accepted and rewritten, and an `EXCEPT` right operand or a `LEFT JOIN ... ON t.k = $1 WHERE
   t.x IS NULL` anti-join was rewritten into a filter that inverts for NULL: the generated code
   returned wrong rows with no error. To skip a filter in a rejected placement, write the
@@ -169,9 +172,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (issue #375): their lexer reads `$1` as an identifier, so the query used to analyze with no
   parameter and generate a function without the argument. The error names the query and the
   position and says to use `?`. A backtick-quoted `` `$1` `` is still an identifier.
-- `@optional` under `NOT EXISTS`, `NOT IN`, `<op> ALL`, in a scalar subquery, an `EXCEPT` operand, an
-  outer join's `ON` and the other placements listed under **Changed** is rejected instead of
-  rewritten into a filter that silently inverts or changes a value for NULL (issue #369).
 - A placeholder inside the subquery of `x = ANY (SELECT ...)` or `x <> ALL (SELECT ...)` is bound
   like one under `IN (SELECT ...)`; it used to fail with `UNBOUND_PLACEHOLDER` (issue #369).
 - DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare

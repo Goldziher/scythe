@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:2c2ee4194d7af178182d8fba59d931893a86a671e38c6eb5ff3e390854757d01
-Source-Hash: blake3:06729b7c8ab96be733cbb3417ab0d3a7cb954cc634408a7bed215416ae193cc8
+Content-Hash: blake3:a31bfa834f1d20a7827d0afa55dfe865f756f6e8af597b61323da96a336c0434
+Source-Hash: blake3:161e6437cb92260bfd168c495b6da75451e23bdddafe5dbaa349a4abf4132ebf
 Schema-Version: v1
 -->
 
@@ -67,7 +67,7 @@ limit and the SQL is left as written. A cast written on the placeholder (`$N::ti
 inside the predicate. The right side may be a `||` concatenation containing the placeholder
 (`name ILIKE '%' || $1 || '%'`), and an operand may be quoted (`"a"`, `` `a` ``, `[a]`). A predicate already
 inside a hand-written `$N IS NULL OR ...` arm is left as written (`($1::text IS NULL OR email = $1::text)`
-needs no `@optional`); `$N IS NOT NULL` guards nothing, so the predicates beside it are still wrapped.
+needs no `@optional`); `$N IS NOT NULL` guards nothing and is rejected.
 Every occurrence of the parameter must be covered: one that is not in a supported placement (`BETWEEN`,
 `IN (...)`, an expression, a predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN` or `IN`, or a
 `?`, `:N` or `@pN` placeholder) is an `INVALID_ANNOTATION` error instead of a nullable type over unchanged
@@ -76,12 +76,16 @@ SQL. Write placeholders as `$1`, `$2`, ... for `@optional`.
 Allowed positions: the parameter must sit where skipping its predicate can only add rows. Accepted: a
 condition of the `WHERE` or `HAVING` of the top-level `SELECT` (or the `WHERE` of an `UPDATE`,
 `DELETE` or `INSERT ... SELECT`) combined with `AND`, `OR` and parentheses; the `ON` of an
-`INNER JOIN`; and the `WHERE` of a plain subquery (no grouping, aggregate, window function, `DISTINCT
-ON`, `LIMIT`) reached through `EXISTS`, `IN` or `= ANY` only. Rejected with `INVALID_ANNOTATION`: under a
+`INNER JOIN` (not before a later `RIGHT` or `FULL` join); and the `WHERE` of a plain subquery (no
+grouping, `HAVING`, function call in its select list, `DISTINCT ON`, `OFFSET`, and no `LIMIT` unless an
+`EXISTS` subquery has a positive integer one) reached through `EXISTS`, `IN` or `= ANY` only. A scalar
+function around the placeholder (`lower(tag) = lower($1)`) is accepted. Rejected with
+`INVALID_ANNOTATION`: `$1 IS NOT NULL` (not a guard), under a
 `NOT`, inside `NOT EXISTS`, `NOT IN` or `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
-`UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a function argument, a select
-list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES` or `RETURNING`. Write the `$1 IS NULL OR ...` guard by hand
-to skip a filter in a rejected placement.
+`UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a predicate inside a function
+argument, a select list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES` or `RETURNING`. Write the
+`$1 IS NULL OR ...` guard by hand to skip a filter in a rejected placement. In an `UPDATE` or `DELETE`,
+a NULL argument skips the filter, so keep a required condition beside it or every row changes.
 
 Parameter names are validated against the query -- typos cause errors.
 

@@ -15,19 +15,25 @@
 //!   of `NOT`s) of the `WHERE` or `HAVING` of the top-level `SELECT`, of the
 //!   source `SELECT` of an `INSERT`, or of the `WHERE` of a top-level `UPDATE` or
 //!   `DELETE`;
-//! - the `ON` of an `INNER JOIN` of that top-level `SELECT`;
+//! - the `ON` of an `INNER JOIN` of that top-level `SELECT`, when no later join of
+//!   the same `FROM` item is a `RIGHT` or `FULL` join;
 //! - the `WHERE` of a subquery reached from an accepted position only through
 //!   `EXISTS (...)`, `expr IN (...)` or `expr <op> ANY|SOME (...)`, provided the
-//!   subquery is a plain `SELECT` with no grouping, aggregate, window function,
-//!   `DISTINCT ON`, `LIMIT`, `OFFSET` or `FETCH`;
+//!   subquery is a plain `SELECT` with no grouping, `HAVING`, function call in its
+//!   select list (it may aggregate), `DISTINCT ON`, `OFFSET` or `FETCH`, and no
+//!   `LIMIT` unless it is an `EXISTS` subquery with a positive integer literal;
 //! - the operand of the top-level `LIMIT` or `OFFSET` (the engine decides
 //!   whether `NULL` means "no limit"; see `optional_rewrite`);
 //! - the arms of a hand-written `$N IS NULL OR ...` guard.
 //!
+//! A scalar function or cast around the placeholder, below the predicate
+//! (`lower(tag) = lower($1)`), is part of a value and is accepted.
+//!
 //! Everything else is rejected with the kind of placement named: a derived
 //! table, a CTE body, a set-operation operand, a scalar subquery, a `NOT`, a
-//! `NOT EXISTS`, `NOT IN` or `ALL` subquery, a `CASE`, a function argument, the
-//! select list, `ORDER BY`, an outer join's `ON` and so on.
+//! `NOT EXISTS`, `NOT IN` or `ALL` subquery, a `CASE`, a predicate inside a
+//! function argument, `$N IS NOT NULL` (only `$N IS NULL` guards), the select
+//! list, `ORDER BY`, an outer join's `ON` and so on.
 //!
 //! Which *shape* of predicate the rewrite can wrap (`col <op> $N`, `col = ANY($N)`
 //! and so on) is the business of `optional_rewrite`; this module only decides
@@ -36,11 +42,11 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Distinct, Expr, GroupByExpr, InTarget, JoinConstraint, JoinOperator, LimitClause, Query, Select,
-    SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, UnaryOperator, Visit, Visitor,
+    BinaryOperator, Distinct, Expr, GroupByExpr, InTarget, Join, JoinConstraint, JoinOperator, LimitClause, Query,
+    Select, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, UnaryOperator, Value, Visit, Visitor,
 };
 
-use super::helpers::{is_aggregate_function_name, object_name_to_string, parse_placeholder, value_is_placeholder};
+use super::helpers::{parse_placeholder, value_is_placeholder};
 use super::types::AnalyzedParam;
 use crate::errors::ScytheError;
 
@@ -50,7 +56,9 @@ const NOT_IN: &str = "inside a NOT IN subquery";
 const ALL_SUBQUERY: &str = "inside an ALL subquery";
 const SCALAR_SUBQUERY: &str = "inside a scalar subquery";
 const CASE: &str = "inside a CASE expression";
-const FUNCTION_ARGUMENT: &str = "inside a function argument";
+const FUNCTION_ARGUMENT: &str = "inside a function argument that holds a predicate";
+const NOT_NULL_TEST: &str = "inside an IS NOT NULL test, which does not guard a NULL argument";
+const UNARY_OPERATOR: &str = "inside a unary operator the rewrite cannot guard";
 const TRUTH_TEST: &str = "inside an IS [NOT] TRUE, FALSE or UNKNOWN test";
 const NESTED_BOOLEAN: &str = "inside a boolean expression nested in a larger expression";
 const UNSUPPORTED_EXPRESSION: &str = "inside an expression the rewrite cannot guard";
@@ -71,10 +79,12 @@ const TABLE_FUNCTION: &str = "inside a table function argument";
 const OUTER_JOIN_ON: &str = "inside an outer join's ON";
 const SUBQUERY_JOIN: &str = "inside a join condition within a subquery";
 const UNSUPPORTED_JOIN: &str = "inside a join condition the rewrite cannot guard";
-const SUBQUERY_HAVING: &str = "inside a HAVING condition within a subquery";
-const LIMITED_SUBQUERY: &str = "inside a subquery with LIMIT, OFFSET or FETCH";
+const INNER_JOIN_BEFORE_RIGHT_JOIN: &str = "inside an inner join's ON that a later RIGHT or FULL join follows";
+const SUBQUERY_HAVING: &str = "inside a subquery with a HAVING condition";
+const LIMITED_SUBQUERY: &str = "inside a subquery with LIMIT, OFFSET or FETCH (only an EXISTS subquery with a positive \
+                                integer LIMIT and no OFFSET is accepted)";
 const GROUPED_SUBQUERY: &str = "inside a grouped subquery";
-const AGGREGATE_SUBQUERY: &str = "inside an aggregate or window subquery";
+const FUNCTION_SUBQUERY: &str = "inside a subquery whose select list calls a function (it may aggregate)";
 const DISTINCT_ON_SUBQUERY: &str = "inside a DISTINCT ON subquery";
 const SET_ASSIGNMENT: &str = "inside a SET assignment";
 const RETURNING: &str = "inside RETURNING";
@@ -131,8 +141,16 @@ fn rejection(param: &AnalyzedParam, kind: &str) -> ScytheError {
 enum Level {
     /// The statement's own query: skipping a filter there is what the caller asked for.
     Top,
-    /// A subquery under `EXISTS`, `IN` or `ANY`, whose rows the outer filter reads.
+    /// A subquery under `IN` or `ANY`, whose rows the outer filter reads.
     Nested,
+    /// A subquery under `EXISTS`, which only the existence of a row matters to.
+    Exists,
+}
+
+impl Level {
+    fn is_subquery(self) -> bool {
+        self != Level::Top
+    }
 }
 
 /// Whether `expr` is the placeholder `$position`.
@@ -172,6 +190,8 @@ enum Role {
     Value,
     /// A predicate the rewrite wraps whole; at most one may enclose the placeholder.
     Predicate,
+    /// A function call: a value below a predicate, a predicate-as-value above one.
+    Call,
     /// Turns the predicate into a value or inverts it.
     Blocked(&'static str),
 }
@@ -179,11 +199,8 @@ enum Role {
 fn role(expr: &Expr) -> Role {
     match expr {
         Expr::BinaryOp { op, .. } => binary_role(op),
-        Expr::UnaryOp {
-            op: UnaryOperator::Not, ..
-        } => Role::Blocked(NOT),
-        Expr::UnaryOp { .. }
-        | Expr::Nested(_)
+        Expr::UnaryOp { op, .. } => unary_role(op),
+        Expr::Nested(_)
         | Expr::Cast { .. }
         | Expr::Tuple(_)
         | Expr::Array(_)
@@ -205,7 +222,6 @@ fn role(expr: &Expr) -> Role {
         | Expr::In { .. }
         | Expr::Between { .. }
         | Expr::IsNull(_)
-        | Expr::IsNotNull(_)
         | Expr::IsDistinctFrom(..)
         | Expr::IsNotDistinctFrom(..)
         | Expr::AnyOp { .. }
@@ -217,9 +233,18 @@ fn role(expr: &Expr) -> Role {
         | Expr::IsUnknown(_)
         | Expr::IsNotUnknown(_) => Role::Blocked(TRUTH_TEST),
         Expr::Case { .. } => Role::Blocked(CASE),
-        Expr::Function(_) => Role::Blocked(FUNCTION_ARGUMENT),
+        Expr::IsNotNull(_) => Role::Blocked(NOT_NULL_TEST),
+        Expr::Function(_) => Role::Call,
         Expr::Subquery(_) | Expr::Exists { .. } => Role::Blocked(SCALAR_SUBQUERY),
         _ => Role::Blocked(UNSUPPORTED_EXPRESSION),
+    }
+}
+
+fn unary_role(op: &UnaryOperator) -> Role {
+    match op {
+        UnaryOperator::Not => Role::Blocked(NOT),
+        UnaryOperator::Plus | UnaryOperator::Minus => Role::Value,
+        _ => Role::Blocked(UNARY_OPERATOR),
     }
 }
 
@@ -276,6 +301,8 @@ impl Leaf {
             match role {
                 Role::Value => {}
                 Role::Blocked(kind) => return Some(*kind),
+                Role::Call if predicates == 0 => return Some(FUNCTION_ARGUMENT),
+                Role::Call => {}
                 Role::Predicate => {
                     predicates += 1;
                     if predicates > 1 {
@@ -308,27 +335,23 @@ impl Visitor for Leaf {
     }
 }
 
-/// Finds an aggregate or window function call.
-struct AggregateFinder {
+/// Finds a function call: it may be an aggregate, a window or a custom
+/// aggregate, whatever its name or schema.
+struct CallFinder {
     found: bool,
 }
 
-impl Visitor for AggregateFinder {
+impl Visitor for CallFinder {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Function(function) = expr
-            && (function.over.is_some()
-                || is_aggregate_function_name(&object_name_to_string(&function.name).to_lowercase()))
-        {
-            self.found = true;
-        }
+        self.found |= matches!(expr, Expr::Function(_));
         ControlFlow::Continue(())
     }
 }
 
-fn has_aggregate(select: &Select) -> bool {
-    let mut finder = AggregateFinder { found: false };
+fn calls_function(select: &Select) -> bool {
+    let mut finder = CallFinder { found: false };
     let _ = select.projection.visit(&mut finder);
     finder.found
 }
@@ -398,8 +421,7 @@ impl Gate {
         self.forbid(&query.fetch, LIMIT_EXPRESSION)?;
         let limit = self.limit(query, level)?;
         let body = self.body(&query.body, level)?;
-        let limited = query.limit_clause.is_some() || query.fetch.is_some();
-        if level == Level::Nested && body > 0 && limited {
+        if level.is_subquery() && body > 0 && !keeps_rows(query, level) {
             return Err(LIMITED_SUBQUERY);
         }
         Ok(body + limit)
@@ -456,9 +478,9 @@ impl Gate {
         let mut accepted = self.from(&select.from, level)? + self.filter(select.selection.as_ref())?;
         accepted += match level {
             Level::Top => self.filter(select.having.as_ref())?,
-            Level::Nested => self.forbid(&select.having, SUBQUERY_HAVING).map(|()| 0)?,
+            Level::Nested | Level::Exists => self.forbid(&select.having, SUBQUERY_HAVING).map(|()| 0)?,
         };
-        if level == Level::Nested && accepted > 0 {
+        if level.is_subquery() && accepted > 0 {
             self.require_monotone_subquery(select)?;
         }
         Ok(accepted)
@@ -467,11 +489,14 @@ impl Gate {
     /// A subquery whose rows an outer filter reads must return more rows, never
     /// different ones, when its own filter is skipped.
     fn require_monotone_subquery(&self, select: &Select) -> Result<(), &'static str> {
+        if select.having.is_some() {
+            return Err(SUBQUERY_HAVING);
+        }
         if is_grouped(select) {
             return Err(GROUPED_SUBQUERY);
         }
-        if has_aggregate(select) {
-            return Err(AGGREGATE_SUBQUERY);
+        if calls_function(select) {
+            return Err(FUNCTION_SUBQUERY);
         }
         if matches!(select.distinct, Some(Distinct::On(_))) {
             return Err(DISTINCT_ON_SUBQUERY);
@@ -483,23 +508,19 @@ impl Gate {
         let mut accepted = 0;
         for table in tables {
             self.forbid(&table.relation, factor_kind(&table.relation))?;
-            for join in &table.joins {
+            for (index, join) in table.joins.iter().enumerate() {
                 self.forbid(&join.relation, factor_kind(&join.relation))?;
-                accepted += self.join(&join.join_operator, level)?;
+                accepted += self.join(&join.join_operator, &table.joins[index + 1..], level)?;
             }
         }
         Ok(accepted)
     }
 
-    fn join(&self, operator: &JoinOperator, level: Level) -> Placed {
+    /// `later` are the joins that follow this one in the same `FROM` item.
+    fn join(&self, operator: &JoinOperator, later: &[Join], level: Level) -> Placed {
         match operator {
-            JoinOperator::Join(JoinConstraint::On(condition)) | JoinOperator::Inner(JoinConstraint::On(condition))
-                if level == Level::Top =>
-            {
-                self.predicate(condition)
-            }
             JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
-                self.forbid(constraint, SUBQUERY_JOIN).map(|()| 0)
+                self.inner_join(constraint, later, level)
             }
             JoinOperator::Left(constraint)
             | JoinOperator::LeftOuter(constraint)
@@ -508,6 +529,21 @@ impl Gate {
             | JoinOperator::FullOuter(constraint) => self.forbid(constraint, OUTER_JOIN_ON).map(|()| 0),
             other => self.forbid(other, UNSUPPORTED_JOIN).map(|()| 0),
         }
+    }
+
+    /// An inner join's `ON` is monotone, unless a later `RIGHT` or `FULL` join
+    /// keeps the rows it would have dropped.
+    fn inner_join(&self, constraint: &JoinConstraint, later: &[Join], level: Level) -> Placed {
+        let JoinConstraint::On(condition) = constraint else {
+            return self.forbid(constraint, SUBQUERY_JOIN).map(|()| 0);
+        };
+        if level.is_subquery() {
+            return self.forbid(condition, SUBQUERY_JOIN).map(|()| 0);
+        }
+        if later.iter().any(|join| preserves_rows(&join.join_operator)) {
+            return self.forbid(condition, INNER_JOIN_BEFORE_RIGHT_JOIN).map(|()| 0);
+        }
+        self.predicate(condition)
     }
 
     fn filter(&self, condition: Option<&Expr>) -> Placed {
@@ -532,11 +568,26 @@ impl Gate {
                 op: UnaryOperator::Not,
                 expr,
             } => self.negation(expr),
+            Expr::Exists { .. }
+            | Expr::In {
+                target: InTarget::Subquery(_),
+                ..
+            }
+            | Expr::AnyOp { .. }
+            | Expr::AllOp { .. } => self.subquery_predicate(condition),
+            _ => self.leaf(condition),
+        }
+    }
+
+    /// `EXISTS`, `IN` and quantified comparisons over a subquery: positive
+    /// forms are entered, `NOT EXISTS`, `NOT IN` and `ALL` are rejected.
+    fn subquery_predicate(&self, condition: &Expr) -> Placed {
+        match condition {
             Expr::Exists { subquery, negated } => {
                 if *negated {
                     return self.forbid(subquery, NOT_EXISTS).map(|()| 0);
                 }
-                self.query(subquery, Level::Nested)
+                self.query(subquery, Level::Exists)
             }
             Expr::In {
                 expr,
@@ -547,10 +598,10 @@ impl Gate {
                 if *negated {
                     return self.forbid(condition, NOT_IN).map(|()| 0);
                 }
-                Ok(self.leaf(expr)? + self.query(subquery, Level::Nested)?)
+                Ok(self.operand(expr)? + self.query(subquery, Level::Nested)?)
             }
             Expr::AnyOp { left, right, .. } => match subquery_of(right) {
-                Some(subquery) => Ok(self.leaf(left)? + self.query(subquery, Level::Nested)?),
+                Some(subquery) => Ok(self.operand(left)? + self.query(subquery, Level::Nested)?),
                 None => self.leaf(condition),
             },
             Expr::AllOp { right, .. } if subquery_of(right).is_some() => {
@@ -572,13 +623,13 @@ impl Gate {
             Expr::Exists {
                 subquery,
                 negated: true,
-            } => self.query(subquery, Level::Nested),
+            } => self.query(subquery, Level::Exists),
             Expr::In {
                 expr,
                 target: InTarget::Subquery(subquery),
                 negated: true,
                 ..
-            } => Ok(self.leaf(expr)? + self.query(subquery, Level::Nested)?),
+            } => Ok(self.operand(expr)? + self.query(subquery, Level::Nested)?),
             other => self.forbid(other, NOT).map(|()| 0),
         }
     }
@@ -605,13 +656,22 @@ impl Gate {
 
     /// A predicate the rewrite wraps whole.
     fn leaf(&self, predicate: &Expr) -> Placed {
+        self.read(predicate, Vec::new())
+    }
+
+    /// The left side of `IN` or `ANY`: a value inside the predicate that holds it.
+    fn operand(&self, operand: &Expr) -> Placed {
+        self.read(operand, vec![Role::Predicate])
+    }
+
+    fn read(&self, expr: &Expr, ancestors: Vec<Role>) -> Placed {
         let mut leaf = Leaf {
             position: self.position,
-            ancestors: Vec::new(),
+            ancestors,
             count: 0,
             blocked: None,
         };
-        let _ = predicate.visit(&mut leaf);
+        let _ = expr.visit(&mut leaf);
         leaf.blocked.map_or(Ok(leaf.count), Err)
     }
 }
@@ -628,6 +688,43 @@ fn collect_disjuncts<'a>(condition: &'a Expr, arms: &mut Vec<&'a Expr>) {
         }
         other => arms.push(other),
     }
+}
+
+/// Whether skipping the filter of a join before this one could add rows only:
+/// not when this join keeps the rows the earlier one drops.
+fn preserves_rows(operator: &JoinOperator) -> bool {
+    matches!(
+        operator,
+        JoinOperator::Right(_)
+            | JoinOperator::RightOuter(_)
+            | JoinOperator::FullOuter(_)
+            | JoinOperator::RightSemi(_)
+            | JoinOperator::RightAnti(_)
+    )
+}
+
+/// Whether the rows of a subquery stay the rows the outer filter reads when its
+/// own filter is skipped: it has no `LIMIT`, `OFFSET` or `FETCH`, or it is an
+/// `EXISTS` subquery whose only limit is a positive integer literal.
+fn keeps_rows(query: &Query, level: Level) -> bool {
+    let unlimited = query.limit_clause.is_none() && query.fetch.is_none();
+    unlimited || (level == Level::Exists && has_only_a_positive_limit(query))
+}
+
+fn has_only_a_positive_limit(query: &Query) -> bool {
+    query.fetch.is_none()
+        && matches!(
+            &query.limit_clause,
+            Some(LimitClause::LimitOffset { limit: Some(limit), offset: None, limit_by })
+                if limit_by.is_empty() && is_positive_integer(limit)
+        )
+}
+
+fn is_positive_integer(expr: &Expr) -> bool {
+    let Expr::Value(value) = expr else {
+        return false;
+    };
+    matches!(&value.value, Value::Number(digits, _) if digits.parse::<u64>().is_ok_and(|n| n > 0))
 }
 
 fn factor_kind(factor: &TableFactor) -> &'static str {
@@ -683,6 +780,15 @@ mod tests {
             "SELECT id FROM posts WHERE (a, b) < ($1, 2)",
             "SELECT id FROM posts WHERE name ILIKE '%' || $1 || '%'",
             "SELECT id FROM posts WHERE NOT archived AND tag = $1",
+            "SELECT id FROM posts WHERE NOT NOT tag = $1",
+            "SELECT id FROM posts WHERE NOT (NOT (tag = $1))",
+            "SELECT id FROM posts WHERE lower(tag) = lower($1)",
+            "SELECT id FROM posts WHERE lower($1) = lower(tag)",
+            "SELECT id FROM posts WHERE ts >= date_trunc('day', $1)",
+            "SELECT id FROM posts WHERE views > -$1",
+            "SELECT 1 FROM a JOIN b ON b.k = $1 LEFT JOIN c ON c.k = a.k",
+            "SELECT 1 FROM a RIGHT JOIN b ON b.k = a.k JOIN c ON c.k = $1",
+            "SELECT 1 FROM a JOIN b ON b.k = $1, c RIGHT JOIN d ON d.k = c.k",
             "SELECT id FROM posts WHERE note = 'NOT EXISTS EXCEPT' AND tag = $1",
             "SELECT id FROM posts /* NOT EXISTS (SELECT 1) EXCEPT */ WHERE tag = $1 -- NOT IN",
             "UPDATE posts SET title = 'x' WHERE tag = $1",
@@ -698,6 +804,10 @@ mod tests {
         for sql in [
             "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1)",
             "SELECT id FROM posts p WHERE EXISTS ((SELECT 1 FROM post_tags t WHERE t.tag = $1))",
+            "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 LIMIT 1)",
+            "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 ORDER BY t.id LIMIT 5)",
+            "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id IN (SELECT x.id FROM x \
+             WHERE x.k = $1) LIMIT 1)",
             "SELECT id FROM posts p WHERE NOT NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1)",
             "SELECT id FROM posts p WHERE NOT (p.id NOT IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1))",
             "SELECT id FROM posts p WHERE p.id IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1)",
@@ -730,7 +840,6 @@ mod tests {
             "SELECT id FROM posts WHERE ($1::text IS NULL OR tag = $1::text)",
             "SELECT id FROM posts WHERE $1 IS NULL OR tag = lower($1)",
             "SELECT id FROM posts WHERE a = 1 AND ($1 IS NULL OR tag IN (SELECT t FROM u WHERE u.k = $1 LIMIT 1))",
-            "SELECT id FROM posts WHERE $1::text IS NOT NULL AND tag = $1",
         ] {
             assert_eq!(check(sql), Ok(()), "{sql}");
         }
@@ -857,7 +966,39 @@ mod tests {
                 "SELECT id FROM posts WHERE coalesce(tag = $1, false)",
                 FUNCTION_ARGUMENT,
             ),
-            ("SELECT id FROM posts WHERE lower(tag) = lower($1)", FUNCTION_ARGUMENT),
+            (
+                "SELECT id FROM posts WHERE coalesce(tag = $1, false) = true",
+                NESTED_BOOLEAN,
+            ),
+            ("SELECT id FROM posts WHERE lower(tag = $1)", FUNCTION_ARGUMENT),
+            ("SELECT id FROM posts WHERE $1 IS NOT NULL", NOT_NULL_TEST),
+            (
+                "SELECT id FROM posts WHERE $1::text IS NOT NULL AND tag = $1",
+                NOT_NULL_TEST,
+            ),
+            ("SELECT id FROM posts WHERE tag = $1 OR $1 IS NOT NULL", NOT_NULL_TEST),
+            ("SELECT id FROM posts WHERE views = ~$1", UNARY_OPERATOR),
+            ("SELECT id FROM posts WHERE views = @ $1", UNARY_OPERATOR),
+            (
+                "SELECT id FROM posts p WHERE (p.n = $1) IN (SELECT true FROM post_tags t)",
+                NESTED_BOOLEAN,
+            ),
+            (
+                "SELECT id FROM posts p WHERE (p.n = $1) = ANY (SELECT t.flag FROM post_tags t)",
+                NESTED_BOOLEAN,
+            ),
+            (
+                "SELECT 1 FROM a JOIN b ON b.k = $1 RIGHT JOIN c ON c.k = a.k",
+                INNER_JOIN_BEFORE_RIGHT_JOIN,
+            ),
+            (
+                "SELECT 1 FROM a INNER JOIN b ON b.k = $1 JOIN c ON c.k = a.k RIGHT OUTER JOIN d ON d.k = a.k",
+                INNER_JOIN_BEFORE_RIGHT_JOIN,
+            ),
+            (
+                "SELECT 1 FROM a JOIN b ON b.k = $1 FULL JOIN c ON c.k = a.k",
+                INNER_JOIN_BEFORE_RIGHT_JOIN,
+            ),
             (
                 "SELECT id FROM posts WHERE CASE WHEN tag = $1 THEN true ELSE false END",
                 CASE,
@@ -886,11 +1027,66 @@ mod tests {
             ),
             (
                 "SELECT id FROM posts p WHERE p.id IN (SELECT max(t.post_id) FROM post_tags t WHERE t.tag = $1)",
-                AGGREGATE_SUBQUERY,
+                FUNCTION_SUBQUERY,
             ),
             (
                 "SELECT id FROM posts p WHERE p.id IN (SELECT row_number() OVER () FROM post_tags t WHERE t.tag = $1)",
-                AGGREGATE_SUBQUERY,
+                FUNCTION_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE p.id IN (SELECT stddev(t.n) FROM post_tags t WHERE t.tag = $1)",
+                FUNCTION_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE p.n IN (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY t.n) FROM \
+                 post_tags t WHERE t.tag = $1)",
+                FUNCTION_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE p.n IN (SELECT pg_catalog.count(*) FROM post_tags t WHERE t.tag = $1)",
+                FUNCTION_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE p.n IN (SELECT count(*) FILTER (WHERE t.n > 1) FROM post_tags t WHERE \
+                 t.tag = $1)",
+                FUNCTION_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE p.n IN (SELECT my_schema.my_agg(t.n) FROM post_tags t WHERE t.tag = $1)",
+                FUNCTION_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 HAVING count(*) < 3)",
+                SUBQUERY_HAVING,
+            ),
+            (
+                "SELECT id FROM posts p WHERE p.id IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1 GROUP BY \
+                 t.post_id HAVING count(*) < 3)",
+                SUBQUERY_HAVING,
+            ),
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 LIMIT 0)",
+                LIMITED_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 LIMIT 1 OFFSET 1)",
+                LIMITED_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 OFFSET 1)",
+                LIMITED_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 FETCH FIRST 1 ROWS ONLY)",
+                LIMITED_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 LIMIT 1 + 1)",
+                LIMITED_SUBQUERY,
+            ),
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 LIMIT NULL)",
+                LIMITED_SUBQUERY,
             ),
             (
                 "SELECT id FROM posts p WHERE p.id IN (SELECT DISTINCT ON (t.post_id) t.post_id FROM post_tags t \
