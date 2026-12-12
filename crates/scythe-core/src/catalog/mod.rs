@@ -13,7 +13,10 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::sql_scan::{LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask};
+use crate::maintenance::classify_maintenance_statement;
+use crate::sql_scan::{
+    LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask, terminator_offsets,
+};
 
 use type_normalizer::{
     ident_to_lower, normalize_data_type, object_name_part_key, object_name_to_key, object_name_to_raw_name,
@@ -416,6 +419,7 @@ impl Catalog {
                 // owned sequence) is not understood by sqlparser.
             } else if (*dialect == SqlDialect::Oracle && upper.starts_with("CREATE SEQUENCE"))
                 || (matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::Oracle) && Self::is_create_trigger(&upper))
+                || (*dialect == SqlDialect::PostgreSQL && classify_maintenance_statement(no_comments).is_some())
             {
                 // ~keep Sequences contribute no columns or types to the catalog, and
                 // Oracle allows their START WITH / INCREMENT BY options in any
@@ -423,6 +427,11 @@ impl Catalog {
                 // Trigger definitions do not add catalog state and may contain
                 // dialect-specific bodies or argument literals that sqlparser
                 // cannot parse. They are dropped before parser handoff.
+                // REINDEX, CLUSTER, DO, CREATE PUBLICATION and VACUUM with an
+                // option list change no catalog state and sqlparser rejects them,
+                // so migrations that contain them skip them here rather than
+                // failing the schema load. Anything a skipped statement does (DDL
+                // inside a `DO` body, for example) is therefore not in the catalog.
             } else {
                 let rewritten = if *dialect == SqlDialect::PostgreSQL {
                     let statement = Self::rewrite_returns_table(raw_stmt);
@@ -729,14 +738,11 @@ impl Catalog {
     /// a string, quoted identifier, comment or (where `options` allow them)
     /// dollar-quoted body does not split.
     fn split_top_level_statements(sql: &str, options: LexOptions) -> Vec<&str> {
-        let outside = sql_outside_mask(sql, options);
         let mut statements = Vec::new();
         let mut start = 0;
-        for (index, byte) in sql.bytes().enumerate() {
-            if byte == b';' && outside[index] {
-                statements.push(&sql[start..=index]);
-                start = index + 1;
-            }
+        for offset in terminator_offsets(sql, options) {
+            statements.push(&sql[start..=offset]);
+            start = offset + 1;
         }
         if !sql[start..].trim().is_empty() {
             statements.push(&sql[start..]);
@@ -3702,8 +3708,28 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
     }
 
     #[test]
+    fn test_postgres_maintenance_statements_do_not_fail_schema_load() {
+        let statements = [
+            "REINDEX INDEX CONCURRENTLY users_pkey;",
+            "CLUSTER users USING users_pkey;",
+            "DO $$ BEGIN PERFORM 1; END $$;",
+            "CREATE PUBLICATION users_pub FOR ALL TABLES;",
+            "VACUUM (ANALYZE) users;",
+        ];
+        for statement in statements {
+            let schema = format!(
+                "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL);\n{statement}\nCREATE TABLE posts (id INT PRIMARY KEY);\n"
+            );
+            let catalog = Catalog::from_ddl(&[&schema]).unwrap_or_else(|e| panic!("{statement}: {e}"));
+            assert!(catalog.get_table("users").is_some(), "{statement}");
+            assert!(catalog.get_table("posts").is_some(), "{statement}");
+            assert_eq!(catalog.tables().count(), 2, "{statement}");
+        }
+    }
+
+    #[test]
     fn should_split_statements_by_the_lexical_rules_of_the_dialect() {
-        let cases: [(SqlDialect, &str, &[&str]); 6] = [
+        let cases: [(SqlDialect, &str, &[&str]); 18] = [
             (
                 SqlDialect::MySQL,
                 "SELECT 'it\\'s;'; SELECT 2;",
@@ -3720,6 +3746,17 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
                 &["SELECT 1 /* a /* b */ ;", " SELECT 2;"],
             ),
             (
+                SqlDialect::MySQL,
+                "SELECT 1 # it's;\n; SELECT 2;",
+                &["SELECT 1 # it's;\n;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT `a;'b` FROM t; SELECT 2;",
+                &["SELECT `a;'b` FROM t;", " SELECT 2;"],
+            ),
+            (SqlDialect::MySQL, "SELECT [a; SELECT 2;", &["SELECT [a;", " SELECT 2;"]),
+            (
                 SqlDialect::SQLite,
                 "SELECT 'a\\'; SELECT 2;",
                 &["SELECT 'a\\';", " SELECT 2;"],
@@ -3733,6 +3770,47 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
                 SqlDialect::SQLite,
                 "SELECT $a$; SELECT $a$;",
                 &["SELECT $a$;", " SELECT $a$;"],
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT `a;'b` FROM t; SELECT 2;",
+                &["SELECT `a;'b` FROM t;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT [a;'b] FROM t; SELECT 2;",
+                &["SELECT [a;'b] FROM t;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::MsSql,
+                "SELECT [o'brien;] FROM t; SELECT 2;",
+                &["SELECT [o'brien;] FROM t;", " SELECT 2;"],
+            ),
+            (SqlDialect::MsSql, "SELECT `a; SELECT 2;", &["SELECT `a;", " SELECT 2;"]),
+            (
+                SqlDialect::Snowflake,
+                "SELECT 'a\\';b'; SELECT 2;",
+                &["SELECT 'a\\';b';", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::Snowflake,
+                "SELECT 1 // it's;\n; SELECT 2;",
+                &["SELECT 1 // it's;\n;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::Snowflake,
+                "SELECT 1 # x; SELECT 2;",
+                &["SELECT 1 # x;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::Snowflake,
+                "SELECT $$a;$$; SELECT 2;",
+                &["SELECT $$a;$$;", " SELECT 2;"],
+            ),
+            (
+                SqlDialect::Oracle,
+                "SELECT [a; SELECT 2;",
+                &["SELECT [a;", " SELECT 2;"],
             ),
         ];
         for (dialect, sql, expected) in cases {
@@ -4779,5 +4857,20 @@ ALTER TABLE ONLY public.orders
         let lazy: Vec<Token> = code_token_iter(sql, LexOptions::POSTGRESQL).take(2).collect();
         assert_eq!(lazy, code_tokens(sql, LexOptions::POSTGRESQL)[..2]);
         assert_eq!(&sql[lazy[1].span.clone()], "SEQUENCE");
+    }
+
+    #[test]
+    fn test_maintenance_keywords_are_not_skipped_for_other_dialects() {
+        let error = Catalog::from_ddl_with_dialect(&["REINDEX INDEX i;"], &SqlDialect::MySQL)
+            .expect_err("only PostgreSQL schemas skip maintenance statements");
+        assert_eq!(error.code, crate::errors::ErrorCode::SyntaxError, "{error}");
+        assert!(error.message.contains("REINDEX"), "{error}");
+    }
+
+    #[test]
+    fn test_do_without_a_code_string_is_not_skipped() {
+        let error = Catalog::from_ddl(&["CREATE TABLE t (id INT);\nDO garbage;\n"])
+            .expect_err("a DO with no code string is not a maintenance statement");
+        assert_eq!(error.code, crate::errors::ErrorCode::SyntaxError, "{error}");
     }
 }

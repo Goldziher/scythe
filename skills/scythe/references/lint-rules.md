@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:7c770e8b191361ccb243b012fc2ad33bee1b58d8f1b250dd741318c6cf555534
-Source-Hash: blake3:c8c8fc59fa95a086a0bc2a7fe4bd1285bce8f25f9b0b523aac65a27d26254e8b
+Content-Hash: blake3:1c9e2868bc046b1403fca5041086d280bb452fb057396c5c984d31dd145f5129
+Source-Hash: blake3:d052497087e4f604bf07dac846f5b1b976ae28465df2b6ba4c50aff306e4fe85
 Schema-Version: v1
 -->
 
@@ -12,10 +12,16 @@ Scythe has 24 built-in lint rules and 35 audit rules (59 built-in), plus sqruff'
 The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 59. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
-`SC-PARSE01` (query fails to parse) and `SC-PARSE02` (query fails analysis) are also not counted in the
-59: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
-so they live in their own `parse_registry()` (category `parse`) instead of the default one. They are
-configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
+`SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
+did not examine a PostgreSQL maintenance statement) are also not counted in the 59: they are not produced
+through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
+instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
+`SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
+`check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
+suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` when a `DO` body must not go
+unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
+`check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
+`SC-PARSE02`.
 
 ## Scythe Rules
 

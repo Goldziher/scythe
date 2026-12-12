@@ -76,6 +76,9 @@ SELECT id, name, email FROM users WHERE id = $1;
 - Parameter placeholders use `$N` syntax (`$1`, `$2`, ...)
 - `RETURNING` clause support for `:one` and `:many` on INSERT/UPDATE/DELETE
 - `ON CONFLICT` (UPSERT) is fully supported
+- Row-locking clauses `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, with `OF table`, `NOWAIT` and `SKIP LOCKED`, are supported; the generated query keeps the clause as written
+- Schema files may contain `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option list; they are skipped and add nothing to the catalog. Anything such a statement does is not seen either: tables created by DDL inside a `DO` body are not in the catalog. A `DO` is recognised only when a dollar-quoted or `'` string follows it, directly or after `LANGUAGE <name>`
+- `scythe audit` does not audit the body of a `DO` block or any of those statements: it reports each as an `SC-PARSE04` warning. A strict pipeline should set `[lint.rules] "SC-PARSE04" = "error"` so the audit fails on them
 - `SERIAL` / `BIGSERIAL` columns are automatically marked NOT NULL
 
 ## Nested aggregates

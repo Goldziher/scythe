@@ -2,6 +2,7 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
+use crate::sql_scan::{LexOptions, code_mask, is_word_byte};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -482,13 +483,103 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     })
 }
 
+/// Rewrite PostgreSQL-only syntax that sqlparser cannot parse into an
+/// equivalent form it can, for the parser only. The caller keeps the original
+/// SQL for codegen + runtime, where Postgres validates it.
+fn preprocess_postgres_sql(sql: &str) -> String {
+    rewrite_postgres_row_locks(&strip_conflict_target_where(sql))
+}
+
+/// Make the PostgreSQL-only row-lock strengths `FOR NO KEY UPDATE` and
+/// `FOR KEY SHARE` readable by sqlparser, which accepts only `FOR UPDATE` and
+/// `FOR SHARE`: the leading `NO KEY` / `KEY` words are blanked out. The
+/// strengths differ only in which concurrent locks they block, which does not
+/// affect result columns or parameters. `OF table`, `NOWAIT` and `SKIP LOCKED`
+/// follow the strength and are left untouched.
+///
+/// Only code is rewritten: the text of string literals, quoted identifiers,
+/// comments and dollar-quoted bodies is never touched. Blanking keeps the
+/// text's byte length and line breaks, so a byte offset or line found in the
+/// result is also valid in `sql`. A column counts characters and a multibyte
+/// character in a blanked comment becomes several spaces, so resolve a
+/// line/column location against the result, not `sql`. For parsing only:
+/// callers keep the original SQL for codegen and runtime.
+pub fn rewrite_postgres_row_locks(sql: &str) -> String {
+    let mask = code_mask(sql, LexOptions::POSTGRESQL);
+    let mut result = String::with_capacity(sql.len());
+    let mut last = 0;
+    let mut search_from = 0;
+    while let Some(rel) = find_keyword(&mask[search_from..], "FOR") {
+        let after_for = search_from + rel + "FOR".len();
+        search_from = after_for;
+        let Some(strength) = row_lock_strength(&mask, after_for) else {
+            continue;
+        };
+        result.push_str(&sql[last..strength.blank.start]);
+        for c in sql[strength.blank.clone()].chars() {
+            if c.is_ascii_whitespace() {
+                result.push(c);
+            } else {
+                result.push_str(&" ".repeat(c.len_utf8()));
+            }
+        }
+        last = strength.blank.end;
+        search_from = strength.end;
+    }
+    result.push_str(&sql[last..]);
+    result
+}
+
+/// A row-lock strength found after `FOR`.
+struct RowLockStrength {
+    /// Range of the words sqlparser does not know (`NO KEY` / `KEY`), up to
+    /// the start of the final word.
+    blank: std::ops::Range<usize>,
+    /// Byte offset just past the final word (`UPDATE` / `SHARE`).
+    end: usize,
+}
+
+/// If the words after `FOR` (starting at `from`) spell `NO KEY UPDATE` or
+/// `KEY SHARE`, locate them.
+fn row_lock_strength(mask: &str, from: usize) -> Option<RowLockStrength> {
+    const STRENGTHS: &[&[&str]] = &[&["NO", "KEY", "UPDATE"], &["KEY", "SHARE"]];
+    STRENGTHS.iter().find_map(|words| {
+        let mut cursor = from;
+        let mut starts = Vec::with_capacity(words.len());
+        for word in *words {
+            let (start, end) = next_word(mask, cursor)?;
+            if &mask[start..end] != *word {
+                return None;
+            }
+            starts.push(start);
+            cursor = end;
+        }
+        Some(RowLockStrength {
+            blank: starts[0]..*starts.last()?,
+            end: cursor,
+        })
+    })
+}
+
+/// Byte range of the next identifier-like word in `mask` at or after `from`,
+/// skipping whitespace. `None` if something else comes first.
+fn next_word(mask: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = mask.as_bytes();
+    let start = from + bytes[from..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let len = bytes[start..]
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count();
+    (len > 0).then_some((start, start + len))
+}
+
 /// Strip the `WHERE …` predicate that PostgreSQL allows between
 /// `ON CONFLICT (cols)` and `DO …` (the index-inference form for partial
 /// unique indexes). sqlparser-rs through 0.61 does not parse this construct;
 /// we lift it out for the parser and let the caller keep the original SQL
 /// for codegen + runtime, where Postgres validates it.
-fn preprocess_postgres_sql(sql: &str) -> String {
-    let mask = mask_postgres_for_scan(sql);
+fn strip_conflict_target_where(sql: &str) -> String {
+    let mask = code_mask(sql, LexOptions::POSTGRESQL);
     let mask_bytes = mask.as_bytes();
     let bytes = sql.as_bytes();
     let mut search_from = 0;
@@ -542,79 +633,19 @@ fn preprocess_postgres_sql(sql: &str) -> String {
     result
 }
 
-/// Build an ASCII-uppercase, fixed-byte-offset mask of `sql` where `--` line
-/// comments, `/* … */` block comments, and `'…'` / `$$…$$` string literals are
-/// replaced with spaces. Multi-byte UTF-8 is collapsed to ASCII spaces of the
-/// same byte length so positions in the mask line up with the original `sql`.
-fn mask_postgres_for_scan(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = vec![b' '; bytes.len()];
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                out[i] = b' ';
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                i += 2;
-            }
-            continue;
-        }
-        if b == b'\'' {
-            out[i] = b' ';
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        out[i] = b' ';
-                        out[i + 1] = b' ';
-                        i += 2;
-                        continue;
-                    }
-                    out[i] = b' ';
-                    i += 1;
-                    break;
-                }
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        if b.is_ascii() {
-            out[i] = b.to_ascii_uppercase();
-        } else {
-            out[i] = b' ';
-        }
-        i += 1;
-    }
-    String::from_utf8(out).expect("mask is ASCII by construction")
-}
-
 /// Locate a whitespace-separated keyword in an uppercase haystack. Returns the
-/// byte offset of the keyword's start, or None if not found.
+/// byte offset of the keyword's start, or None if not found. A match must not
+/// touch an identifier byte (`A-Z`, `0-9`, `_`, `$`), so `x_for` and `for$1`
+/// do not contain `FOR`.
 fn find_keyword(haystack: &str, keyword: &str) -> Option<usize> {
     let bytes = haystack.as_bytes();
     let key = keyword.as_bytes();
     let mut i = 0;
     while i + key.len() <= bytes.len() {
         if &bytes[i..i + key.len()] == key {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let prev_ok = i == 0 || !is_word_byte(bytes[i - 1]);
             let next = i + key.len();
-            let next_ok = next >= bytes.len() || !bytes[next].is_ascii_alphanumeric();
+            let next_ok = next >= bytes.len() || !is_word_byte(bytes[next]);
             if prev_ok && next_ok {
                 return Some(i);
             }
@@ -1482,5 +1513,157 @@ SELECT id FROM users WHERE id = $1";
         let result = preprocess_mssql_sql(sql);
         assert!(result.contains("RETURNING id, name"), "got: {}", result);
         assert!(result.contains("VALUES ($1, $2)"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_parse_query_accepts_postgres_row_lock_strengths_and_keeps_original_sql() {
+        let cases = [
+            "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE",
+            "SELECT id FROM users WHERE id = $1 FOR KEY SHARE",
+            "SELECT id FROM users WHERE id = $1 for no key update",
+            "SELECT id FROM users WHERE id = $1 FOR\n  NO   KEY\tUPDATE",
+            "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE OF users NOWAIT",
+            "SELECT id FROM users WHERE id = $1 FOR KEY SHARE OF users SKIP LOCKED",
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            "SELECT id FROM users WHERE id = $1 FOR SHARE",
+        ];
+        for body in cases {
+            let input = format!("-- @name LockUser\n-- @returns :opt\n{body}");
+            let query = parse(&input).unwrap_or_else(|e| panic!("{body}: {e}"));
+            assert_eq!(query.sql, body, "generated SQL must keep the original clause");
+        }
+    }
+
+    #[test]
+    fn test_preprocess_postgres_rewrites_only_row_lock_strengths() {
+        let blank = |count: usize| " ".repeat(count);
+        let rewritten = [
+            (
+                "SELECT 1 FOR NO KEY UPDATE".to_string(),
+                format!("SELECT 1 FOR {}UPDATE", blank(7)),
+            ),
+            (
+                "SELECT 1 FOR KEY SHARE".to_string(),
+                format!("SELECT 1 FOR {}SHARE", blank(4)),
+            ),
+            (
+                "SELECT 1 FOR NO KEY UPDATE OF t NOWAIT".to_string(),
+                format!("SELECT 1 FOR {}UPDATE OF t NOWAIT", blank(7)),
+            ),
+            (
+                "SELECT 1 FROM (SELECT 1 FOR KEY SHARE) s FOR NO KEY UPDATE SKIP LOCKED".to_string(),
+                format!(
+                    "SELECT 1 FROM (SELECT 1 FOR {}SHARE) s FOR {}UPDATE SKIP LOCKED",
+                    blank(4),
+                    blank(7)
+                ),
+            ),
+            (
+                "SELECT x_for FROM t FOR KEY SHARE".to_string(),
+                format!("SELECT x_for FROM t FOR {}SHARE", blank(4)),
+            ),
+        ];
+        for (input, expected) in rewritten {
+            assert_eq!(preprocess_postgres_sql(&input), expected, "{input}");
+        }
+
+        let untouched = [
+            "SELECT 'FOR NO KEY UPDATE' FROM t",
+            "SELECT 1 -- FOR KEY SHARE\n",
+            r#"SELECT "for key share" FROM t"#,
+            "SELECT $$ FOR NO KEY UPDATE $$",
+            "SELECT $a$ FOR KEY SHARE $a$",
+            "SELECT 1 /* FOR KEY SHARE */",
+            "SELECT 1 /* a /* FOR KEY SHARE */ FOR NO KEY UPDATE */",
+            r"SELECT E'it\'s FOR KEY SHARE' FROM t",
+            "SELECT x_for, for$1 FROM t",
+            "SELECT x$for key share FROM t",
+            "SELECT 1 FOR UPDATE",
+            "SELECT 1 FOR NO",
+            "SELECT 1 FOR KEYS",
+        ];
+        for input in untouched {
+            assert_eq!(preprocess_postgres_sql(input), input);
+        }
+    }
+
+    #[test]
+    fn test_row_lock_rewrite_preserves_line_breaks() {
+        let sql = "SELECT 1 FOR NO\nKEY\nUPDATE";
+        assert_eq!(rewrite_postgres_row_locks(sql), "SELECT 1 FOR   \n   \nUPDATE");
+    }
+
+    #[test]
+    fn test_row_lock_strengths_are_postgres_only() {
+        let result = parse_query_with_dialect(
+            "-- @name Q\n-- @returns :opt\nSELECT id FROM users FOR NO KEY UPDATE",
+            &SqlDialect::MySQL,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError);
+        assert!(err.message.starts_with("syntax error:"), "{}", err.message);
+    }
+
+    #[test]
+    fn test_row_lock_rewrite_blanks_exactly_the_unknown_words() {
+        let spaces = |count: usize| " ".repeat(count);
+        let cases = [
+            (
+                "SELECT id FROM t FOR NO /*c*/ KEY UPDATE".to_string(),
+                format!("SELECT id FROM t FOR {}UPDATE", spaces(13)),
+            ),
+            (
+                "SELECT id FROM t FOR NO /* \u{e9} */ KEY UPDATE".to_string(),
+                format!("SELECT id FROM t FOR {}UPDATE", spaces(16)),
+            ),
+            (
+                "(SELECT id FROM t FOR NO KEY UPDATE) UNION (SELECT id FROM u FOR KEY SHARE)".to_string(),
+                format!(
+                    "(SELECT id FROM t FOR {}UPDATE) UNION (SELECT id FROM u FOR {}SHARE)",
+                    spaces(7),
+                    spaces(4)
+                ),
+            ),
+            (
+                "WITH l AS (SELECT id FROM t FOR KEY SHARE) SELECT id FROM l FOR NO KEY UPDATE OF l".to_string(),
+                format!(
+                    "WITH l AS (SELECT id FROM t FOR {}SHARE) SELECT id FROM l FOR {}UPDATE OF l",
+                    spaces(4),
+                    spaces(7)
+                ),
+            ),
+        ];
+        for (input, expected) in cases {
+            let rewritten = rewrite_postgres_row_locks(&input);
+            assert_eq!(rewritten, expected, "{input}");
+            assert_eq!(rewritten.len(), input.len(), "{input}");
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &rewritten)
+                .unwrap_or_else(|e| panic!("{input}: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_conflict_target_where_ignores_quoted_identifiers() {
+        let cases = [
+            (
+                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT ("where") WHERE a IS NOT NULL DO NOTHING"#,
+                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT ("where") DO NOTHING"#,
+            ),
+            (
+                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE a <> "do" DO NOTHING"#,
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
+            ),
+            (
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE a <> $$ DO $$ DO NOTHING",
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
+            ),
+            (
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE do$x IS NULL DO NOTHING",
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(strip_conflict_target_where(input), expected, "{input}");
+        }
     }
 }
