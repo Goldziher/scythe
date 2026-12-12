@@ -18,6 +18,7 @@ const POSTGRES_DDL: [&str; 2] = [
         ratio REAL NOT NULL,
         price NUMERIC(10, 2) NOT NULL,
         balance MONEY NOT NULL,
+        due DATE NOT NULL,
         flag BOOLEAN NOT NULL,
         owner UUID NOT NULL,
         state status NOT NULL,
@@ -366,4 +367,132 @@ fn mysql_and_sqlite_convert_literals_at_run_time_and_accept_any_literal() {
             analysis(dialect, ddl, sql).unwrap_or_else(|err| panic!("{dialect:?} {sql}: {err}"));
         }
     }
+}
+
+#[test]
+fn computed_operands_have_no_declared_type_and_accept_any_literal() {
+    assert_accepted(&[
+        "SELECT id FROM events WHERE balance * 2 = '$5.00';",
+        "SELECT id FROM events WHERE '$5.00' = balance * 2;",
+        "SELECT id FROM events WHERE max(balance) = '$5.00';",
+        "SELECT id FROM events WHERE COALESCE(balance, 0) = '$5.00';",
+        "SELECT id FROM events WHERE seq * INTERVAL '1 day' = '2 days';",
+        "SELECT id FROM events WHERE 1 + due = '2024-01-02';",
+        "SELECT id FROM events WHERE mod(id, 2) = 'abc';",
+        "SELECT id FROM events WHERE (SELECT max(balance) FROM events) = '$5.00';",
+        "SELECT id FROM events WHERE id + 1 IN ('abc', '2');",
+        "SELECT id FROM events WHERE id + 1 BETWEEN 'a' AND 'b';",
+        "WITH c AS (SELECT balance * 2 AS doubled FROM events) SELECT doubled FROM c WHERE doubled = '$5.00';",
+        "WITH c AS (SELECT id + 1 AS next FROM events) SELECT next FROM c WHERE next = 'abc';",
+        "SELECT next FROM (SELECT id + 1 AS next FROM events) s WHERE s.next = 'abc';",
+        "SELECT id FROM events WHERE CAST(label AS text) = 'abc';",
+    ]);
+}
+
+#[test]
+fn a_column_passed_through_a_cte_or_derived_table_keeps_its_declared_type() {
+    assert_accepted(&[
+        "WITH c AS (SELECT id FROM events) SELECT id FROM c WHERE id = '1';",
+        "SELECT id FROM (SELECT id FROM events) s WHERE s.id = '0x1F';",
+    ]);
+    assert_rejected(&[
+        (
+            "WITH c AS (SELECT id FROM events) SELECT id FROM c WHERE id = 'abc';",
+            "invalid input syntax for type bigint: \"abc\"",
+        ),
+        (
+            "SELECT id FROM (SELECT id FROM events) s WHERE s.id = 'abc';",
+            "invalid input syntax for type bigint: \"abc\"",
+        ),
+        (
+            "WITH c AS (SELECT * FROM events) SELECT id FROM c WHERE seq = '40000';",
+            "value \"40000\" is out of range for type smallint",
+        ),
+        (
+            "WITH c AS (SELECT state FROM events) SELECT state FROM c WHERE state = 'banned';",
+            "invalid input value for enum status: \"banned\"",
+        ),
+    ]);
+}
+
+#[test]
+fn an_explicit_cast_declares_the_type_a_literal_is_read_as() {
+    assert_accepted(&[
+        "SELECT id FROM events WHERE id::smallint = '7';",
+        "SELECT id FROM events WHERE CAST(label AS numeric) = '1_000.5';",
+    ]);
+    assert_rejected(&[
+        (
+            "SELECT id FROM events WHERE id::smallint = '40000';",
+            "value \"40000\" is out of range for type smallint",
+        ),
+        (
+            "SELECT id FROM events WHERE CAST(label AS bigint) = 'abc';",
+            "invalid input syntax for type bigint: \"abc\"",
+        ),
+        (
+            "SELECT id FROM events WHERE label::boolean = 'maybe';",
+            "invalid input syntax for type boolean: \"maybe\"",
+        ),
+        (
+            "SELECT id FROM events WHERE label::numeric(10, 2) = '+nan';",
+            "invalid input syntax for type numeric: \"+nan\"",
+        ),
+        (
+            "SELECT id FROM events WHERE label::status = 'banned';",
+            "invalid input value for enum status: \"banned\"",
+        ),
+    ]);
+}
+
+#[test]
+fn engines_that_share_the_postgres_dialect_accept_any_literal() {
+    let sql = "SELECT id FROM events WHERE id = 'abc' AND seq IN ('x') AND flag = 'maybe';";
+    for engine in ["duckdb", "redshift", "cockroachdb", "crdb"] {
+        let catalog = Catalog::from_ddl(&POSTGRES_DDL).unwrap().with_engine(engine);
+        let query = parse_query_with_dialect(
+            &format!("-- @name Q\n-- @returns :many\n{sql}"),
+            &SqlDialect::PostgreSQL,
+        )
+        .unwrap();
+        analyze(&catalog, &query).unwrap_or_else(|err| panic!("{engine}: {err}"));
+    }
+    for engine in ["postgresql", "postgres", "pg"] {
+        let catalog = Catalog::from_ddl(&POSTGRES_DDL).unwrap().with_engine(engine);
+        let query = parse_query_with_dialect(
+            &format!("-- @name Q\n-- @returns :many\n{sql}"),
+            &SqlDialect::PostgreSQL,
+        )
+        .unwrap();
+        let err = analyze(&catalog, &query).expect_err(engine);
+        assert_eq!(err.code, ErrorCode::TypeMismatch, "{engine}");
+    }
+}
+
+#[test]
+fn numeric_literals_follow_the_postgres_16_input_syntax() {
+    assert_accepted(&[
+        "SELECT id FROM events WHERE price = '1_000.000_5';",
+        "SELECT id FROM events WHERE price = '1e1_0';",
+        "SELECT id FROM events WHERE price = 'NaN';",
+        "SELECT id FROM events WHERE price = '-Infinity';",
+    ]);
+    assert_rejected(&[
+        (
+            "SELECT id FROM events WHERE price = '+nan';",
+            "invalid input syntax for type numeric: \"+nan\"",
+        ),
+        (
+            "SELECT id FROM events WHERE price = '-NaN';",
+            "invalid input syntax for type numeric: \"-NaN\"",
+        ),
+        (
+            "SELECT id FROM events WHERE price = '1__0.5';",
+            "invalid input syntax for type numeric: \"1__0.5\"",
+        ),
+        (
+            "SELECT id FROM events WHERE price = '1_.5';",
+            "invalid input syntax for type numeric: \"1_.5\"",
+        ),
+    ]);
 }

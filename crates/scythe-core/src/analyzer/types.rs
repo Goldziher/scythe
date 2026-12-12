@@ -380,6 +380,11 @@ pub(super) struct ScopeColumn {
     /// through scope construction so a quoted `SELECT *` column keeps its
     /// literal casing instead of being field-case-transformed (#296).
     pub(super) quoted: bool,
+    /// Whether `sql_type` is a type some relation declares for this column (a
+    /// catalog column, or a bare reference to one through a derived table or
+    /// CTE), as opposed to the neutral type of a computed or synthetic value.
+    /// An untyped quoted literal is validated only against a declared type.
+    pub(super) declared: bool,
 }
 
 impl ScopeColumn {
@@ -395,6 +400,7 @@ impl ScopeColumn {
             base_nullable,
             untyped_literal: false,
             quoted: false,
+            declared: false,
         }
     }
 
@@ -414,6 +420,7 @@ impl ScopeColumn {
             base_nullable,
             untyped_literal: false,
             quoted,
+            declared: true,
         }
     }
 
@@ -425,6 +432,12 @@ impl ScopeColumn {
     /// boundary. Used everywhere a derived table's or CTE's output columns
     /// are folded back into a `ScopeColumn` list; a real catalog column never
     /// goes through this constructor.
+    ///
+    /// The column stays declared when it is a bare reference to a declared
+    /// column: it has an owning relation, and its raw type differs from its
+    /// neutral type, which a computed or synthetic value's does not. A
+    /// pass-through column whose declared type is spelled like its neutral
+    /// type (`uuid`) is treated as computed and its literals go unchecked.
     pub(super) fn from_analyzed_column(col: &AnalyzedColumn) -> Self {
         Self {
             name: col.name.clone(),
@@ -433,6 +446,7 @@ impl ScopeColumn {
             base_nullable: col.nullable,
             untyped_literal: col.untyped_literal,
             quoted: col.quoted,
+            declared: col.source_relation.is_some() && col.sql_type != col.neutral_type,
         }
     }
 }
@@ -528,12 +542,20 @@ pub(super) struct TypeInfo {
     /// typed wrapper (`CAST`, a comparison, `COALESCE`, `widen_type_info`, ...)
     /// clears it the moment it builds a fresh `TypeInfo` around the value.
     pub(super) untyped_literal: bool,
+    /// The SQL type an untyped quoted literal compared with this value is read
+    /// as, when it is certain: the declared type of a catalog column (or of a
+    /// bare reference to one through a derived table or CTE), or the target of
+    /// an explicit cast. `None` for a computed value (arithmetic, an
+    /// aggregate, `COALESCE`, ...), whose neutral type is only an estimate: a
+    /// literal compared with it is never rejected.
+    pub(super) declared_type: Option<String>,
 }
 
 impl TypeInfo {
     pub(super) fn new(neutral_type: impl Into<String>, nullable: bool) -> Self {
         let neutral_type = neutral_type.into();
         Self {
+            declared_type: None,
             sql_type: None,
             neutral_type,
             nullable,
@@ -573,7 +595,20 @@ impl TypeInfo {
             nullable_before_join: base_nullable,
             source_relation: Some(source_table.to_string()),
             untyped_literal,
+            declared_type: None,
         }
+    }
+
+    /// This value with `declared_type` as the type an untyped literal is read as.
+    pub(super) fn with_declared_type(mut self, declared_type: impl Into<String>) -> Self {
+        self.declared_type = Some(declared_type.into());
+        self
+    }
+
+    /// This value with no declared type: it is now an estimate.
+    pub(super) fn computed(mut self) -> Self {
+        self.declared_type = None;
+        self
     }
 
     pub(super) fn unknown() -> Self {

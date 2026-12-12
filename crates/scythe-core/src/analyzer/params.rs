@@ -4,7 +4,6 @@ use std::ops::Range;
 use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
 use sqlparser::tokenizer::Span;
 
-use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::*;
@@ -109,9 +108,10 @@ impl<'a> Analyzer<'a> {
     /// Merge one binding of a placeholder into its `ParamInfo`. `literal` is
     /// the literal the binding's type came from, `None` for a typed binding
     /// (column, cast, insert target, ...). The first type wins, and a typed
-    /// binding clears the literal evidence of a type taken earlier from one. An
-    /// `unknown` type (the operand was a `NULL` or an expression of no known
-    /// type) is no type at all, so it never takes the place of a later one.
+    /// binding replaces a type taken earlier from a literal and clears its
+    /// evidence. An `unknown` type (the operand was a `NULL` or an expression of
+    /// no known type) is no type at all, so it never takes the place of a later
+    /// one.
     fn register_param_with_evidence(
         &mut self,
         position: i64,
@@ -143,8 +143,8 @@ impl<'a> Analyzer<'a> {
             if existing.neutral_type.is_none() {
                 existing.neutral_type = neutral_type;
                 existing.literal_evidence = literal;
-            } else if literal.is_none() {
-                existing.literal_evidence = None;
+            } else if literal.is_none() && existing.literal_evidence.take().is_some() {
+                existing.neutral_type = neutral_type;
             }
         }
         if existing.source_relation.is_none() && source_relation.is_some() {
@@ -212,27 +212,24 @@ impl<'a> Analyzer<'a> {
     /// '1' AND 'x'`). `literal` is ignored when it is anything else. Only
     /// PostgreSQL rejects this when the query is prepared; MySQL, SQLite and the
     /// other engines convert the operands at run time and never fail on it, so
-    /// they accept any literal. Types without a validator accept every literal
-    /// (see `literal_input`).
+    /// they accept any literal. A computed `target` has no declared type and
+    /// types without a validator accept every literal (see `literal_input`).
     pub(super) fn report_invalid_literal(&mut self, literal: &Expr, target: &TypeInfo) {
-        self.report_invalid_literal_for_type(literal, target.sql_type.as_deref(), &target.neutral_type);
+        if let Some(declared_type) = target.declared_type.as_deref() {
+            self.report_invalid_literal_for_type(literal, declared_type);
+        }
     }
 
     /// [`Self::report_invalid_literal`] for a target given by its declared SQL
-    /// type, when it has one, and its neutral type.
-    pub(super) fn report_invalid_literal_for_type(
-        &mut self,
-        literal: &Expr,
-        sql_type: Option<&str>,
-        neutral_type: &str,
-    ) {
-        if !self.report_operator_mismatch || self.catalog.dialect() != SqlDialect::PostgreSQL {
+    /// type.
+    pub(super) fn report_invalid_literal_for_type(&mut self, literal: &Expr, sql_type: &str) {
+        if !self.report_operator_mismatch || !is_real_postgresql(self.catalog) {
             return;
         }
         let Some(text) = untyped_string_literal(literal) else {
             return;
         };
-        if let Some(message) = input_error(self.catalog, sql_type, neutral_type, text) {
+        if let Some(message) = input_error(self.catalog, sql_type, text) {
             self.type_errors.push(message);
         }
     }

@@ -1209,3 +1209,33 @@ fn parameter_with_a_column_cast_or_annotation_is_not_weak() {
     let query = parse_query(annotated).unwrap();
     assert!(analyze(&catalog(), &query).unwrap().weak_params.is_empty());
 }
+
+#[test]
+fn a_typed_binding_replaces_the_type_a_literal_gave_a_parameter_in_either_order() {
+    let cases = [
+        ("SELECT id FROM users WHERE $1 = 'x' AND id = $1;", "int32"),
+        ("SELECT id FROM users WHERE id = $1 AND $1 = 'x';", "int32"),
+        ("SELECT id FROM users WHERE $1 > 0 AND email = $1;", "string"),
+        ("SELECT id FROM users WHERE email = $1 AND $1 > 0;", "string"),
+        ("SELECT id FROM users WHERE $1 < 1.5 AND id = $1;", "int32"),
+        ("SELECT id FROM users WHERE $1 = 'x' AND $1::bigint = id;", "int64"),
+        ("SELECT COALESCE($1, 0) AS total FROM users WHERE email = $1;", "string"),
+    ];
+    for (sql, expected) in cases {
+        let query = parse_query(&query_source(sql)).unwrap();
+        let analyzed = analyze(&catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let types: Vec<&str> = analyzed.params.iter().map(|p| p.neutral_type.as_str()).collect();
+        assert_eq!(types, [expected], "{sql}");
+        assert!(analyzed.weak_params.is_empty(), "{sql}: {:?}", analyzed.weak_params);
+    }
+}
+
+#[test]
+fn a_second_literal_does_not_replace_the_type_of_the_first() {
+    let query = parse_query(&query_source("SELECT id FROM users WHERE $1 > 0 AND $1 < 'x';")).unwrap();
+    let analyzed = analyze(&catalog(), &query).unwrap();
+    let types: Vec<&str> = analyzed.params.iter().map(|p| p.neutral_type.as_str()).collect();
+    assert_eq!(types, ["int32"]);
+    let literals: Vec<&str> = analyzed.weak_params.iter().map(|w| w.literal.as_str()).collect();
+    assert_eq!(literals, ["0"]);
+}

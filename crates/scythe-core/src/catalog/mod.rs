@@ -104,7 +104,11 @@ pub(crate) struct DomainDef {
     pub(crate) not_null: bool,
 }
 
+/// A table or view of the catalog. Build one with [`Table::new`]:
+/// `#[non_exhaustive]` rejects a struct literal from another crate, so a field
+/// added later is not a breaking change.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Table {
     pub columns: Vec<Column>,
     /// The table (or view) name exactly as the DDL spelled its final
@@ -140,13 +144,20 @@ pub struct Table {
     /// none; `true` for a base table and for a PostgreSQL materialized view,
     /// which is stored like one. Never part of `SELECT *`.
     pub has_implicit_columns: bool,
-    /// Whether the relation is a view. Only the fingerprint reads it, to
-    /// record an `has_implicit_columns` that differs from the default of
-    /// its kind without moving the fingerprint of a catalog that has none.
-    pub(crate) is_view: bool,
+    /// Whether the relation is a table, a view or a materialized view. The
+    /// fingerprint reads it to record an `has_implicit_columns` that differs
+    /// from the default of a base table without moving the fingerprint of a
+    /// catalog that has none.
+    pub kind: RelationKind,
 }
 
 impl Table {
+    /// A base table that has implicit columns, which is every table but a
+    /// SQLite `WITHOUT ROWID` one.
+    pub fn new(columns: Vec<Column>, raw_name: impl Into<String>) -> Self {
+        Self::base(columns, raw_name.into(), true)
+    }
+
     /// A base table; `has_implicit_columns` is `false` for a SQLite
     /// `WITHOUT ROWID` table.
     pub(crate) fn base(columns: Vec<Column>, raw_name: String, has_implicit_columns: bool) -> Self {
@@ -154,7 +165,7 @@ impl Table {
             columns,
             raw_name,
             has_implicit_columns,
-            is_view: false,
+            kind: RelationKind::Table,
         }
     }
 
@@ -165,7 +176,11 @@ impl Table {
             columns,
             raw_name,
             has_implicit_columns: materialized,
-            is_view: true,
+            kind: if materialized {
+                RelationKind::MaterializedView
+            } else {
+                RelationKind::View
+            },
         }
     }
 }

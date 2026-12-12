@@ -2449,7 +2449,7 @@ fn test_postgres_materialized_view_system_columns() {
         "CREATE MATERIALIZED VIEW doc_snapshot AS SELECT v FROM docs;",
     ];
 
-    let query_sql = "-- @name ListSnapshotRows\n-- @returns :many\nSELECT ctid, xmin FROM doc_snapshot;";
+    let query_sql = "-- @name ListSnapshotRows\n-- @returns :many\nSELECT ctid::text AS ctid, xmin::text::bigint AS xmin FROM doc_snapshot;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
@@ -2616,10 +2616,10 @@ fn test_postgres_materialized_view_system_columns() {
 #[test]
 fn test_postgres_system_columns() {
     // From: testing_data/select/implicit_columns/02_postgres_system_columns.json
-    // "PostgreSQL system columns resolve with their types"
+    // "A PostgreSQL system column cast to a type every driver reads resolves with the cast type"
     let schema_sql = &["CREATE TABLE docs (v INTEGER NOT NULL);"];
 
-    let query_sql = "-- @name ListSystemColumns\n-- @returns :many\nSELECT ctid, xmin FROM docs;";
+    let query_sql = "-- @name ListSystemColumns\n-- @returns :many\nSELECT ctid::text AS ctid, xmin::text::bigint AS xmin FROM docs;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();

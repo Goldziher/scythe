@@ -4,7 +4,7 @@ use crate::errors::ScytheError;
 
 use super::helpers::*;
 use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
-use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
+use super::type_conversion::datatype_to_neutral;
 use super::types::*;
 
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
@@ -646,16 +646,18 @@ impl<'a> Analyzer<'a> {
     /// `table_name` that the column's type cannot read (`VALUES ('abc')` into a
     /// `bigint`, `SET flag = 'maybe'`). See [`Self::report_invalid_literal`].
     fn report_invalid_column_literal(&mut self, table_name: &str, column: &str, value: &Expr) {
-        let Some(sql_type) = self
-            .catalog
-            .get_table(table_name)
-            .and_then(|table| table.columns.iter().find(|c| c.name == column))
+        let Some(table) = self.catalog.get_table(table_name) else {
+            return;
+        };
+        let Some(sql_type) = table
+            .columns
+            .iter()
+            .find(|c| c.name == column)
             .map(|c| c.sql_type.clone())
         else {
             return;
         };
-        let neutral_type = sql_type_to_neutral(&sql_type, self.catalog).into_owned();
-        self.report_invalid_literal_for_type(value, Some(&sql_type), &neutral_type);
+        self.report_invalid_literal_for_type(value, &sql_type);
     }
 
     /// The `(name, type, nullable)` of the column each insert position binds

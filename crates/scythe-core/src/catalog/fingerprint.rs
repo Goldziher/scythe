@@ -99,10 +99,9 @@ impl Catalog {
     /// that metadata is present.
     ///
     /// `Table::has_implicit_columns` is hashed only where it differs from the
-    /// default of the relation's kind (a base table has implicit columns, a
-    /// view has none), that is for a SQLite `WITHOUT ROWID` table and a
-    /// materialized view. The fingerprint of a catalog with neither is
-    /// unchanged.
+    /// default of a base table, which has implicit columns while a view has
+    /// none: for a SQLite `WITHOUT ROWID` table and a materialized view. The
+    /// fingerprint of a catalog with neither is unchanged.
     ///
     /// # What is excluded, deliberately
     ///
@@ -152,7 +151,7 @@ impl Catalog {
                     column.primary_key
                 ));
             }
-            if table.has_implicit_columns == table.is_view {
+            if table.has_implicit_columns != (table.kind == RelationKind::Table) {
                 lines.push(format!("implicit-columns\t{key}\t{}", table.has_implicit_columns));
             }
         }
@@ -488,7 +487,7 @@ fn escape_component(value: &str) -> String {
 mod tests {
     use crate::catalog::{
         CatalogBuilder, CatalogObjectName, ColumnDefinition, CompositeDefinition, CompositeFieldDefinition,
-        DomainDefinition, EnumDefinition, GeneratedColumnKind, RelationDefinition,
+        DomainDefinition, EnumDefinition, GeneratedColumnKind, RelationDefinition, RelationKind, Table,
     };
     use crate::dialect::SqlDialect;
 
@@ -584,6 +583,52 @@ mod tests {
             .expect("valid inspected view");
 
         assert_ne!(table.fingerprint(), view.fingerprint());
+    }
+
+    #[test]
+    fn test_inspected_materialized_view_differs_from_a_table_and_a_view() {
+        let build = |relation: fn(CatalogObjectName, Vec<ColumnDefinition>) -> RelationDefinition| {
+            CatalogBuilder::new(SqlDialect::PostgreSQL)
+                .relation(relation(
+                    CatalogObjectName::new("items"),
+                    vec![ColumnDefinition::new("id", "INTEGER", false)],
+                ))
+                .build()
+                .expect("valid inspected catalog")
+        };
+        let table = build(RelationDefinition::table);
+        let view = build(RelationDefinition::view);
+        let materialized = build(RelationDefinition::materialized_view);
+
+        assert_eq!(
+            materialized.relation_kind("items"),
+            Some(RelationKind::MaterializedView)
+        );
+        assert!(materialized.get_table("items").unwrap().has_implicit_columns);
+        assert_eq!(
+            materialized.get_table("items").unwrap().kind,
+            RelationKind::MaterializedView
+        );
+        assert_ne!(materialized.fingerprint(), table.fingerprint());
+        assert_ne!(materialized.fingerprint(), view.fingerprint());
+        assert_ne!(table.fingerprint(), view.fingerprint());
+        assert!(
+            materialized
+                .canonical_form()
+                .lines()
+                .any(|line| line == "implicit-columns\titems\ttrue")
+        );
+        assert!(!table.canonical_form().contains("implicit-columns"));
+        assert!(!view.canonical_form().contains("implicit-columns"));
+    }
+
+    #[test]
+    fn test_a_table_built_with_new_has_implicit_columns() {
+        let table = Table::new(Vec::new(), "items");
+
+        assert_eq!(table.raw_name, "items");
+        assert_eq!(table.kind, RelationKind::Table);
+        assert!(table.has_implicit_columns);
     }
 
     #[test]

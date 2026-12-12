@@ -35,7 +35,7 @@ fn lookup_scope_column(
         .filter(|source| qualifier.is_none_or(|qual| source.alias == qual || source.table_name == qual))
         .filter_map(|source| {
             let col = source_column(source, col_name, fold_implicit_case)?;
-            Some(TypeInfo::from_scope_column(
+            let type_info = TypeInfo::from_scope_column(
                 col.sql_type.clone(),
                 col.neutral_type.clone(),
                 col.base_nullable,
@@ -43,7 +43,12 @@ fn lookup_scope_column(
                 source.nullable_from_join,
                 &source.table_name,
                 col.untyped_literal,
-            ))
+            );
+            Some(if col.declared {
+                type_info.with_declared_type(col.sql_type.clone())
+            } else {
+                type_info
+            })
         });
     let first = matches.next()?;
     if qualifier.is_none() && matches.next().is_some() {
@@ -156,7 +161,7 @@ impl<'a> Analyzer<'a> {
                     ast::CastKind::TryCast | ast::CastKind::SafeCast => true,
                     ast::CastKind::Cast | ast::CastKind::DoubleColon => inner_ti.nullable,
                 };
-                TypeInfo::new(neutral, nullable)
+                TypeInfo::new(neutral, nullable).with_declared_type(data_type.to_string())
             }
 
             Expr::Function(func) => self.infer_function_type(func, scope),
@@ -718,7 +723,7 @@ impl<'a> Analyzer<'a> {
             "pi" | "random" => TypeInfo::new("float64", false),
             "power" | "sqrt" | "cbrt" | "log" | "ln" | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
             | "atan2" | "degrees" | "radians" => TypeInfo::new("float64", first_arg_nullable),
-            "mod" => first_arg_ti.unwrap_or_else(|| TypeInfo::new("int32", false)),
+            "mod" => first_arg_ti.map_or_else(|| TypeInfo::new("int32", false), TypeInfo::computed),
             "div" => TypeInfo::new("int64", first_arg_nullable),
             "greatest" | "least" => {
                 let args = self.get_function_args(func);

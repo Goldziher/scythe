@@ -4,10 +4,22 @@ use sqlparser::ast::{
     SetExpr, Statement, TableFactor, UnaryOperator, Value,
 };
 
-use crate::dialect::SqlDialect;
+use crate::catalog::Catalog;
+use crate::dialect::{SqlDialect, is_postgresql_engine};
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::types::{AnalyzedColumn, AnalyzedParam, Scope, TypeInfo};
+
+/// Whether the catalog describes PostgreSQL itself. The PostgreSQL dialect is
+/// shared by engines that lack its input functions and system columns
+/// (DuckDB, Redshift) or differ from them (CockroachDB), so the checks that
+/// reproduce PostgreSQL's behaviour gate on this rather than on the dialect.
+pub(super) fn is_real_postgresql(catalog: &Catalog) -> bool {
+    catalog.dialect() == SqlDialect::PostgreSQL
+        && catalog
+            .engine()
+            .is_none_or(|engine| is_postgresql_engine(engine) && !matches!(engine, "cockroachdb" | "crdb"))
+}
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------

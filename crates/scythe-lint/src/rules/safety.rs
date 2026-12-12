@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use sqlparser::ast::*;
 
-use super::cast_hint::cast_hint;
+use super::cast_hint::{cast_hint, written_placeholder};
 use crate::rule::LintRule;
 use crate::types::*;
 use scythe_core::parser::QueryCommand;
@@ -326,9 +326,11 @@ impl LintRule for ParamWithoutExplicitCast {
                 Some(Violation {
                     rule_id: Cow::Borrowed(self.id()),
                     message: format!(
-                        "query \"{}\": parameter ${} is typed {sql_type} only from the literal {} -- \
+                        "query \"{}\": parameter {} is typed {sql_type} only from the literal {} -- \
                          add an explicit cast, e.g. {hint}",
-                        ctx.analyzed.name, weak.position, weak.literal
+                        ctx.analyzed.name,
+                        written_placeholder(ctx.dialect, &weak.placeholder),
+                        weak.literal
                     ),
                     fix: None,
                 })
@@ -814,8 +816,11 @@ mod tests {
 
     /// The SC-S08 messages for `sql` analyzed under `dialect` against a one-table schema.
     fn weak_param_messages(dialect: scythe_core::dialect::SqlDialect, sql: &str) -> Vec<String> {
-        let cat = Catalog::from_ddl_with_dialect(&["CREATE TABLE users (id INTEGER NOT NULL, name TEXT);"], &dialect)
-            .unwrap();
+        let cat = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE users (id INTEGER NOT NULL, name VARCHAR(50));"],
+            &dialect,
+        )
+        .unwrap();
         let q = scythe_core::parser::parse_query_with_dialect(
             &format!("-- @name Weak\n-- @returns :many\n{sql}"),
             &dialect,
@@ -847,26 +852,62 @@ mod tests {
             (
                 SqlDialect::MySQL,
                 "SELECT id FROM users WHERE ? > 0;",
-                "query \"Weak\": parameter $1 is typed integer only from the literal 0 -- \
+                "query \"Weak\": parameter ? is typed integer only from the literal 0 -- \
                  add an explicit cast, e.g. CAST(? AS SIGNED)",
             ),
             (
                 SqlDialect::MySQL,
                 "SELECT id FROM users WHERE id = ? AND name = ? AND ? = 'x';",
-                "query \"Weak\": parameter $3 is typed text only from the literal 'x' -- \
+                "query \"Weak\": parameter ? is typed text only from the literal 'x' -- \
                  add an explicit cast, e.g. CAST(? AS CHAR)",
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT id FROM users WHERE ? < 1.25;",
+                "query \"Weak\": parameter ? is typed numeric only from the literal 1.25 -- \
+                 add an explicit cast, e.g. CAST(? AS DECIMAL(65, 30))",
             ),
             (
                 SqlDialect::SQLite,
                 "SELECT id FROM users WHERE ? = 'x';",
-                "query \"Weak\": parameter $1 is typed text only from the literal 'x' -- \
+                "query \"Weak\": parameter ? is typed text only from the literal 'x' -- \
                  add an explicit cast, e.g. CAST(? AS TEXT)",
             ),
             (
                 SqlDialect::SQLite,
                 "SELECT id FROM users WHERE ? > 0;",
-                "query \"Weak\": parameter $1 is typed integer only from the literal 0 -- \
+                "query \"Weak\": parameter ? is typed integer only from the literal 0 -- \
                  add an explicit cast, e.g. CAST(? AS INTEGER)",
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT id FROM users WHERE ? < 1.25;",
+                "query \"Weak\": parameter ? is typed numeric only from the literal 1.25 -- \
+                 add an explicit cast, e.g. CAST(? AS REAL)",
+            ),
+            (
+                SqlDialect::MsSql,
+                "SELECT id FROM users WHERE @p1 > 0;",
+                "query \"Weak\": parameter @p1 is typed integer only from the literal 0 -- \
+                 add an explicit cast, e.g. CAST(@p1 AS INT)",
+            ),
+            (
+                SqlDialect::MsSql,
+                "SELECT id FROM users WHERE @p1 < 1.25;",
+                "query \"Weak\": parameter @p1 is typed numeric only from the literal 1.25 -- \
+                 add an explicit cast, e.g. CAST(@p1 AS DECIMAL(38, 18))",
+            ),
+            (
+                SqlDialect::Oracle,
+                "SELECT id FROM users WHERE :1 > 0;",
+                "query \"Weak\": parameter :1 is typed integer only from the literal 0 -- \
+                 add an explicit cast, e.g. CAST(:1 AS NUMBER(10))",
+            ),
+            (
+                SqlDialect::Oracle,
+                "SELECT id FROM users WHERE :1 < 1.25;",
+                "query \"Weak\": parameter :1 is typed numeric only from the literal 1.25 -- \
+                 add an explicit cast, e.g. CAST(:1 AS NUMBER(38, 18))",
             ),
         ];
         for (dialect, sql, expected) in cases {

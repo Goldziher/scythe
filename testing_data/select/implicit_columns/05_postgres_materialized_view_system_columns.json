@@ -25,7 +25,7 @@
     "success": true
   },
   "name": "postgres_materialized_view_system_columns",
-  "query_sql": "-- @name ListSnapshotRows\n-- @returns :many\nSELECT ctid, xmin FROM doc_snapshot;",
+  "query_sql": "-- @name ListSnapshotRows\n-- @returns :many\nSELECT ctid::text AS ctid, xmin::text::bigint AS xmin FROM doc_snapshot;",
   "schema_sql": [
     "CREATE TABLE docs (v INTEGER NOT NULL);",
     "CREATE MATERIALIZED VIEW doc_snapshot AS SELECT v FROM docs;"

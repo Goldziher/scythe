@@ -31,8 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on a literal it is compared with (`$1 > 0`, `$1 > -1`, `COALESCE($1, 'x')`, `COALESCE($1, NULL, 0)`)
   and suggests the cast in the dialect's syntax, with the placeholder as the query writes it:
   `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, and the
-  equivalents on MSSQL, Oracle and Snowflake. `AnalyzedQuery::weak_params` and `WeakParam` (position,
-  literal and placeholder) expose the same classification (issue #345).
+  equivalents on MSSQL, Oracle and Snowflake. The message names the placeholder as written (`?`, `@p1`,
+  `:1`, `$1`), and a decimal is cast to the dialect's widest exact type, `DECIMAL(65, 30)` (MySQL) or
+  `DECIMAL(38, 18)`/`NUMBER(38, 18)` (MSSQL, Oracle, Snowflake), so the cast never rounds the value. A typed binding of the placeholder
+  elsewhere in the query (`$1 > 0 AND id = $1`) replaces the literal's type, whichever comes first.
+  `AnalyzedQuery::weak_params` and `WeakParam` (position, literal and placeholder) expose the same
+  classification (issue #345).
 - Implicit columns resolve with their types: SQLite `rowid`, `_rowid_` and `oid` on a table that is not
   `WITHOUT ROWID` (`int64`, never NULL, matched case-insensitively even when quoted), and the PostgreSQL
   system columns `ctid` (`string`), `xmin`, `xmax`, `cmin`, `cmax` and `tableoid` (`int64`) on tables and
@@ -41,7 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a declared column shadows an implicit one of the same name in its own source, and an unqualified name
   that two sources provide, declared or implicit, is an `AMBIGUOUS_COLUMN` error. A SQLite `WITHOUT ROWID`
   table and a PostgreSQL materialized view change the catalog fingerprint; no other catalog's moves.
-  An implicit column as an `INSERT` or `UPDATE` target is not supported yet (issue #372).
+  An implicit column as an `INSERT` or `UPDATE` target is not supported yet. Most PostgreSQL drivers do
+  not return `xid`, `cid`, `oid` or `tid` as an `int64` or a string, so generating code for such a column
+  fails with `UNRESOLVED_TYPE` and asks for a cast (`ctid::text`, `xmin::text::bigint`) unless the backend
+  decodes it: `python-asyncpg` decodes `oid`, `xid` and `cid`, `python-psycopg3` decodes `oid` and `tid`
+  (issue #372).
+- `catalog::RelationKind::MaterializedView` and `RelationDefinition::materialized_view` declare an
+  inspected PostgreSQL materialized view, which has the system columns; `catalog::Table` is
+  `#[non_exhaustive]` and built with `Table::new`.
 - `-- @nullable <name>` and `-- @nullable $N` mark a parameter nullable with no SQL rewrite. A bare name
   still means the output column when the query has one of that name; a name that matches neither a
   column nor a parameter is an `INVALID_ANNOTATION` error (issue #320).
@@ -178,9 +189,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (or `value "40000" is out of range for type smallint`). Validated by the column's SQL type: integers
   (PostgreSQL 16+ syntax: sign, `0x`/`0o`/`0b` prefixes, `_` between digits, range), `real` and `double
   precision` (including range), `numeric`, `boolean`, `uuid` (braces, no hyphens, uppercase) and enum
-  labels. Other types, such as `money`, accept any literal. A typed text operand (`id = label`,
-  `id = '1'::text`) is still an error. MySQL, SQLite and the other engines convert at run time and
-  accept any literal (issue #348).
+  labels. Other types, such as `money`, accept any literal. A literal is validated only against a
+  type that is certain, the declared type of a catalog column (also through a CTE or derived table that
+  selects it unchanged) or the target of an explicit cast: a computed operand (`price_money * 2`,
+  `max(price_money)`, `COALESCE(price_money, 0)`) accepts any literal. `numeric` accepts `_` between
+  digits of the integer part, fraction and exponent and only an unsigned `NaN`; a domain built on
+  itself has no validator. A typed text operand (`id = label`, `id = '1'::text`) is still an error.
+  MySQL, SQLite, DuckDB, Redshift, CockroachDB and the other engines accept any literal; only
+  PostgreSQL rejects one when the query is prepared (issue #348).
 - DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare
   `?` is neither typed nor bound and reaches the generated SQL unchanged. This is now documented on the
   DuckDB page.

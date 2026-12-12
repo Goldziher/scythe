@@ -7,10 +7,17 @@
 //! PostgreSQL 16 and later. Only the types listed on [`InputType`] are checked;
 //! any other type (`money`, `timestamp`, `json`, ...) has no validator here and
 //! accepts every literal, leaving the check to the database.
+//!
+//! A literal is read against a type that is certain: the declared type of a
+//! catalog column or the target of an explicit cast. The analyzer's neutral
+//! type of a computed value (`price * 2`, `max(price)`, `COALESCE(price, 0)`)
+//! is an estimate, so such an operand has no validator. Where PostgreSQL
+//! accepts a literal, it is never rejected here.
+
+use std::collections::HashSet;
 
 use crate::catalog::Catalog;
 
-use super::helpers::neutral_to_sql_label;
 use super::type_conversion::strip_precision;
 
 /// `printf`'s `isspace`, the whitespace PostgreSQL's input functions skip.
@@ -60,17 +67,16 @@ enum InputType<'c> {
     },
 }
 
-/// The message PostgreSQL gives for reading `text` as the type described by
-/// `sql_type` (the column's declared type, when it has one) and `neutral_type`,
-/// or `None` when it reads it or the type has no validator.
-pub(super) fn input_error(catalog: &Catalog, sql_type: Option<&str>, neutral_type: &str, text: &str) -> Option<String> {
-    let target = input_type(catalog, sql_type, neutral_type)?;
+/// The message PostgreSQL gives for reading `text` as the declared type
+/// `sql_type`, or `None` when it reads it or the type has no validator.
+pub(super) fn input_error(catalog: &Catalog, sql_type: &str, text: &str) -> Option<String> {
+    let target = input_type(catalog, sql_type)?;
     let fault = target.check(text).err()?;
     Some(target.message(fault, text))
 }
 
-fn input_type<'c>(catalog: &'c Catalog, sql_type: Option<&str>, neutral_type: &str) -> Option<InputType<'c>> {
-    let name = resolved_type_name(catalog, sql_type, neutral_type);
+fn input_type<'c>(catalog: &'c Catalog, sql_type: &str) -> Option<InputType<'c>> {
+    let name = resolved_type_name(catalog, sql_type)?;
     match name.as_str() {
         "smallint" | "int2" | "smallserial" | "serial2" => Some(InputType::Integer {
             label: "smallint",
@@ -97,21 +103,17 @@ fn input_type<'c>(catalog: &'c Catalog, sql_type: Option<&str>, neutral_type: &s
 }
 
 /// The lowercase base name of the type, a domain replaced by the type it is
-/// built on. A computed expression has no declared type (or one spelled like
-/// its neutral type): the neutral type stands in for it.
-fn resolved_type_name(catalog: &Catalog, sql_type: Option<&str>, neutral_type: &str) -> String {
-    let declared = sql_type.filter(|declared| *declared != neutral_type);
-    let mut name = match declared {
-        Some(declared) => strip_precision(&declared.trim().to_lowercase()),
-        None => neutral_type
-            .strip_prefix("enum::")
-            .unwrap_or_else(|| neutral_to_sql_label(neutral_type))
-            .to_string(),
-    };
+/// built on. `None` for a cycle of domains, which has no base type.
+fn resolved_type_name(catalog: &Catalog, sql_type: &str) -> Option<String> {
+    let mut name = strip_precision(&sql_type.trim().to_lowercase());
+    let mut visited = HashSet::new();
     while let Some(base) = catalog.get_domain_base_type(&name) {
+        if !visited.insert(name.clone()) {
+            return None;
+        }
         name = strip_precision(&base.trim().to_lowercase());
     }
-    name
+    Some(name)
 }
 
 impl InputType<'_> {
@@ -239,10 +241,34 @@ fn is_infinity_word(text: &str) -> bool {
 }
 
 /// `numeric` has no range here: a decimal or exponent number, `NaN`, an
-/// infinity, or any integer PostgreSQL 16 reads.
+/// infinity, or any integer PostgreSQL 16 reads. As for integers, a single `_`
+/// may separate two digits of the integer part, the fraction or the exponent.
+/// Only an unsigned `NaN` is read.
 fn check_numeric(text: &str) -> Result<(), Fault> {
-    let is_number = text.trim_matches(is_c_space).parse::<f64>().is_ok() || parse_integer(text).is_some();
+    if parse_integer(text).is_some() {
+        return Ok(());
+    }
+    let trimmed = text.trim_matches(is_c_space);
+    let signed_nan = trimmed.starts_with(['+', '-']) && trimmed[1..].eq_ignore_ascii_case("nan");
+    let is_number = !signed_nan && strip_digit_separators(trimmed).is_some_and(|plain| plain.parse::<f64>().is_ok());
     is_number.then_some(()).ok_or(Fault::Syntax)
+}
+
+/// `text` without its `_` separators, `None` when one has no digit on a side.
+fn strip_digit_separators(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let separated_by_digits = |index: usize| {
+        index > 0 && chars[index - 1].is_ascii_digit() && chars.get(index + 1).is_some_and(char::is_ascii_digit)
+    };
+    let mut plain = String::with_capacity(text.len());
+    for (index, &ch) in chars.iter().enumerate() {
+        match ch {
+            '_' if separated_by_digits(index) => {}
+            '_' => return None,
+            other => plain.push(other),
+        }
+    }
+    Some(plain)
 }
 
 fn check_boolean(text: &str) -> Result<(), Fault> {
@@ -276,6 +302,8 @@ fn check_uuid(text: &str) -> Result<(), Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{CatalogBuilder, CatalogObjectName, DomainDefinition};
+    use crate::dialect::SqlDialect;
 
     fn catalog() -> Catalog {
         Catalog::from_ddl(&[
@@ -287,8 +315,8 @@ mod tests {
         .unwrap()
     }
 
-    fn error(sql_type: Option<&str>, neutral: &str, text: &str) -> Option<String> {
-        input_error(&catalog(), sql_type, neutral, text)
+    fn error(sql_type: &str, text: &str) -> Option<String> {
+        input_error(&catalog(), sql_type, text)
     }
 
     #[test]
@@ -317,7 +345,7 @@ mod tests {
             "-9223372036854775808",
         ];
         for text in valid {
-            assert_eq!(error(Some("bigint"), "int64", text), None, "{text:?}");
+            assert_eq!(error("bigint", text), None, "{text:?}");
         }
         let invalid = [
             "", " ", "-", "+", "abc", "1.5", "1e3", "0x", "0xZZ", "0x_1", "0b2", "0o8", "0b", "1__0", "_1", "1_",
@@ -325,7 +353,7 @@ mod tests {
         ];
         for text in invalid {
             assert_eq!(
-                error(Some("bigint"), "int64", text),
+                error("bigint", text),
                 Some(format!("invalid input syntax for type bigint: \"{text}\"")),
                 "{text:?}"
             );
@@ -335,35 +363,30 @@ mod tests {
     #[test]
     fn integers_outside_the_range_of_their_width_are_out_of_range() {
         let cases = [
-            ("smallint", "int16", "32768", "smallint"),
-            ("smallint", "int16", "-32769", "smallint"),
-            ("int2", "int16", "40000", "smallint"),
-            ("integer", "int32", "2147483648", "integer"),
-            ("integer", "int32", "0xFFFFFFFF", "integer"),
-            ("bigint", "int64", "9223372036854775808", "bigint"),
-            ("bigint", "int64", "99999999999999999999", "bigint"),
-            (
-                "bigint",
-                "int64",
-                "99999999999999999999999999999999999999999999",
-                "bigint",
-            ),
-            ("bigint", "int64", "0x10000000000000000", "bigint"),
+            ("smallint", "32768", "smallint"),
+            ("smallint", "-32769", "smallint"),
+            ("int2", "40000", "smallint"),
+            ("integer", "2147483648", "integer"),
+            ("integer", "0xFFFFFFFF", "integer"),
+            ("bigint", "9223372036854775808", "bigint"),
+            ("bigint", "99999999999999999999", "bigint"),
+            ("bigint", "99999999999999999999999999999999999999999999", "bigint"),
+            ("bigint", "0x10000000000000000", "bigint"),
         ];
-        for (sql_type, neutral, text, label) in cases {
+        for (sql_type, text, label) in cases {
             assert_eq!(
-                error(Some(sql_type), neutral, text),
+                error(sql_type, text),
                 Some(format!("value \"{text}\" is out of range for type {label}")),
                 "{sql_type} {text}"
             );
         }
-        for (sql_type, neutral, text) in [
-            ("smallint", "int16", "32767"),
-            ("smallint", "int16", "-32768"),
-            ("integer", "int32", "-2147483648"),
-            ("integer", "int32", "0x7FFFFFFF"),
+        for (sql_type, text) in [
+            ("smallint", "32767"),
+            ("smallint", "-32768"),
+            ("integer", "-2147483648"),
+            ("integer", "0x7FFFFFFF"),
         ] {
-            assert_eq!(error(Some(sql_type), neutral, text), None, "{sql_type} {text}");
+            assert_eq!(error(sql_type, text), None, "{sql_type} {text}");
         }
     }
 
@@ -388,21 +411,17 @@ mod tests {
             "-INF",
             "3.4028234e38",
         ] {
-            assert_eq!(error(Some("real"), "float32", text), None, "real {text:?}");
-            assert_eq!(
-                error(Some("double precision"), "float64", text),
-                None,
-                "double {text:?}"
-            );
+            assert_eq!(error("real", text), None, "real {text:?}");
+            assert_eq!(error("double precision", text), None, "double {text:?}");
         }
         for text in ["", "fast", "1,5", "1e", "1.2.3", "0x10", "1_0", "--1"] {
             assert_eq!(
-                error(Some("real"), "float32", text),
+                error("real", text),
                 Some(format!("invalid input syntax for type real: \"{text}\"")),
                 "real {text:?}"
             );
             assert_eq!(
-                error(Some("double precision"), "float64", text),
+                error("double precision", text),
                 Some(format!("invalid input syntax for type double precision: \"{text}\"")),
                 "double {text:?}"
             );
@@ -412,20 +431,20 @@ mod tests {
     #[test]
     fn floats_beyond_their_range_are_out_of_range() {
         let cases = [
-            ("real", "float32", "1e50", "real"),
-            ("real", "float32", "-1e50", "real"),
-            ("float4", "float32", "3.5e38", "real"),
-            ("double precision", "float64", "1e400", "double precision"),
-            ("float8", "float64", "-1e400", "double precision"),
+            ("real", "1e50", "real"),
+            ("real", "-1e50", "real"),
+            ("float4", "3.5e38", "real"),
+            ("double precision", "1e400", "double precision"),
+            ("float8", "-1e400", "double precision"),
         ];
-        for (sql_type, neutral, text, label) in cases {
+        for (sql_type, text, label) in cases {
             assert_eq!(
-                error(Some(sql_type), neutral, text),
+                error(sql_type, text),
                 Some(format!("\"{text}\" is out of range for type {label}")),
                 "{sql_type} {text}"
             );
         }
-        assert_eq!(error(Some("double precision"), "float64", "1e50"), None);
+        assert_eq!(error("double precision", "1e50"), None);
     }
 
     #[test]
@@ -436,16 +455,42 @@ mod tests {
             ".5",
             "1e400",
             "NaN",
+            "nan",
+            " NaN ",
             "Infinity",
+            "-Infinity",
+            "+inf",
             "0x1F",
             "1_000",
             "99999999999999999999999999999999999999999999",
         ] {
-            assert_eq!(error(Some("numeric(10, 2)"), "decimal", text), None, "{text:?}");
+            assert_eq!(error("numeric(10, 2)", text), None, "{text:?}");
         }
-        for text in ["", "1,5", "abc", "1.2.3"] {
+    }
+
+    #[test]
+    fn numeric_accepts_a_single_underscore_between_digits_anywhere_in_the_number() {
+        for text in [
+            "1_000.5",
+            "1.000_5",
+            "1_0.0_1",
+            "1e1_0",
+            "1_0e-1_0",
+            "-1_000.000_001",
+            "+1_0.5E+1_0",
+        ] {
+            assert_eq!(error("numeric", text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn numeric_rejects_misplaced_underscores_and_signed_nan() {
+        for text in [
+            "", "1,5", "abc", "1.2.3", "1__0.5", "_1.5", "1_.5", "1._5", "1.5_", "1_e5", "1e_5", "1e5_", "in_f",
+            "+nan", "-NaN", "+NAN", "- 1",
+        ] {
             assert_eq!(
-                error(Some("numeric(10, 2)"), "decimal", text),
+                error("numeric", text),
                 Some(format!("invalid input syntax for type numeric: \"{text}\"")),
                 "{text:?}"
             );
@@ -457,11 +502,11 @@ mod tests {
         for text in [
             "t", "TRUE", " true ", "tr", "f", "False", "y", "YES", "n", "no", "on", "ON", "of", "off", "1", "0",
         ] {
-            assert_eq!(error(Some("boolean"), "bool", text), None, "{text:?}");
+            assert_eq!(error("boolean", text), None, "{text:?}");
         }
         for text in ["", "o", "maybe", "truee", "2", "yes please"] {
             assert_eq!(
-                error(Some("boolean"), "bool", text),
+                error("boolean", text),
                 Some(format!("invalid input syntax for type boolean: \"{text}\"")),
                 "{text:?}"
             );
@@ -479,7 +524,7 @@ mod tests {
             "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11",
             "a0eebc99-9c0b4ef8bb6d6bb9bd380a11",
         ] {
-            assert_eq!(error(Some("uuid"), "uuid", text), None, "{text}");
+            assert_eq!(error("uuid", text), None, "{text}");
         }
         for text in [
             "",
@@ -495,7 +540,7 @@ mod tests {
             " a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
         ] {
             assert_eq!(
-                error(Some("uuid"), "uuid", text),
+                error("uuid", text),
                 Some(format!("invalid input syntax for type uuid: \"{text}\"")),
                 "{text:?}"
             );
@@ -504,11 +549,11 @@ mod tests {
 
     #[test]
     fn enums_accept_exactly_their_labels() {
-        assert_eq!(error(Some("status"), "enum::status", "active"), None);
-        assert_eq!(error(None, "enum::status", "inactive"), None);
+        assert_eq!(error("status", "active"), None);
+        assert_eq!(error("STATUS", "inactive"), None);
         for text in ["Active", "active ", "banned", ""] {
             assert_eq!(
-                error(Some("status"), "enum::status", text),
+                error("status", text),
                 Some(format!("invalid input value for enum status: \"{text}\"")),
                 "{text:?}"
             );
@@ -517,58 +562,49 @@ mod tests {
 
     #[test]
     fn types_without_a_validator_accept_every_literal() {
-        for (sql_type, neutral) in [
-            ("money", "decimal"),
-            ("smallmoney", "decimal"),
-            ("cents", "decimal"),
-            ("text", "string"),
-            ("varchar(20)", "string"),
-            ("timestamptz", "datetime_tz"),
-            ("date", "date"),
-            ("jsonb", "json"),
-            ("integer[]", "array<int32>"),
-            ("bytea", "bytes"),
-            ("inet", "inet"),
-            ("tinyint", "int16"),
+        for sql_type in [
+            "money",
+            "smallmoney",
+            "cents",
+            "text",
+            "varchar(20)",
+            "timestamptz",
+            "date",
+            "jsonb",
+            "integer[]",
+            "bytea",
+            "inet",
+            "tinyint",
+            "interval",
+            "unknown",
         ] {
-            assert_eq!(error(Some(sql_type), neutral, "$5.00 not a value"), None, "{sql_type}");
+            assert_eq!(error(sql_type, "$5.00 not a value"), None, "{sql_type}");
         }
-        assert_eq!(error(None, "unknown", "abc"), None);
-        assert_eq!(error(None, "__unknown_column__x", "abc"), None);
     }
 
     #[test]
     fn domains_are_validated_as_the_type_they_are_built_on() {
-        assert_eq!(error(Some("positive_int"), "int32", "7"), None);
+        assert_eq!(error("positive_int", "7"), None);
         assert_eq!(
-            error(Some("positive_int"), "int32", "x"),
+            error("positive_int", "x"),
             Some("invalid input syntax for type integer: \"x\"".to_string())
         );
         assert_eq!(
-            error(Some("positive_small"), "int32", "x"),
+            error("positive_small", "x"),
             Some("invalid input syntax for type integer: \"x\"".to_string())
         );
     }
 
     #[test]
-    fn a_declared_type_spelled_like_the_neutral_type_is_a_computed_expression() {
-        assert_eq!(
-            error(Some("int64"), "int64", "x"),
-            Some("invalid input syntax for type bigint: \"x\"".to_string())
-        );
-        assert_eq!(error(Some("money"), "decimal", "x"), None);
-    }
-
-    #[test]
-    fn a_missing_declared_type_falls_back_to_the_neutral_type() {
-        assert_eq!(
-            error(None, "int16", "40000"),
-            Some("value \"40000\" is out of range for type smallint".to_string())
-        );
-        assert_eq!(
-            error(None, "bool", "maybe"),
-            Some("invalid input syntax for type boolean: \"maybe\"".to_string())
-        );
-        assert_eq!(error(None, "string", "anything"), None);
+    fn a_cycle_of_domains_has_no_validator() {
+        let catalog = CatalogBuilder::new(SqlDialect::PostgreSQL)
+            .domain(DomainDefinition::new(CatalogObjectName::new("first"), "second", false))
+            .domain(DomainDefinition::new(CatalogObjectName::new("second"), "first", false))
+            .domain(DomainDefinition::new(CatalogObjectName::new("itself"), "itself", false))
+            .build()
+            .unwrap();
+        for sql_type in ["first", "second", "itself"] {
+            assert_eq!(input_error(&catalog, sql_type, "x"), None, "{sql_type}");
+        }
     }
 }

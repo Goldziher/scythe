@@ -11,7 +11,6 @@ const MYSQL_CAST_TYPES: &[(&str, &str)] = &[
     ("bool", "SIGNED"),
     ("float32", "FLOAT"),
     ("float64", "DOUBLE"),
-    ("decimal", "DECIMAL"),
     ("string", "CHAR"),
     ("bytes", "BINARY"),
     ("date", "DATE"),
@@ -19,6 +18,7 @@ const MYSQL_CAST_TYPES: &[(&str, &str)] = &[
     ("datetime", "DATETIME"),
     ("datetime_tz", "DATETIME"),
     ("json", "JSON"),
+    ("decimal", "DECIMAL(65, 30)"),
 ];
 
 const SQLITE_CAST_TYPES: &[(&str, &str)] = &[
@@ -40,7 +40,6 @@ const MSSQL_CAST_TYPES: &[(&str, &str)] = &[
     ("bool", "BIT"),
     ("float32", "REAL"),
     ("float64", "FLOAT"),
-    ("decimal", "DECIMAL(38, 10)"),
     ("string", "NVARCHAR(MAX)"),
     ("bytes", "VARBINARY(MAX)"),
     ("date", "DATE"),
@@ -48,6 +47,7 @@ const MSSQL_CAST_TYPES: &[(&str, &str)] = &[
     ("datetime", "DATETIME2"),
     ("datetime_tz", "DATETIMEOFFSET"),
     ("uuid", "UNIQUEIDENTIFIER"),
+    ("decimal", "DECIMAL(38, 18)"),
 ];
 
 const ORACLE_CAST_TYPES: &[(&str, &str)] = &[
@@ -57,11 +57,11 @@ const ORACLE_CAST_TYPES: &[(&str, &str)] = &[
     ("bool", "NUMBER(1)"),
     ("float32", "BINARY_FLOAT"),
     ("float64", "BINARY_DOUBLE"),
-    ("decimal", "NUMBER(38, 10)"),
     ("string", "VARCHAR2(4000)"),
     ("date", "DATE"),
     ("datetime", "TIMESTAMP"),
     ("datetime_tz", "TIMESTAMP WITH TIME ZONE"),
+    ("decimal", "NUMBER(38, 18)"),
 ];
 
 const SNOWFLAKE_CAST_TYPES: &[(&str, &str)] = &[
@@ -71,7 +71,6 @@ const SNOWFLAKE_CAST_TYPES: &[(&str, &str)] = &[
     ("bool", "BOOLEAN"),
     ("float32", "FLOAT"),
     ("float64", "FLOAT"),
-    ("decimal", "NUMBER(38, 10)"),
     ("string", "VARCHAR"),
     ("bytes", "BINARY"),
     ("date", "DATE"),
@@ -79,6 +78,7 @@ const SNOWFLAKE_CAST_TYPES: &[(&str, &str)] = &[
     ("datetime", "TIMESTAMP_NTZ"),
     ("datetime_tz", "TIMESTAMP_TZ"),
     ("json", "VARIANT"),
+    ("decimal", "NUMBER(38, 18)"),
 ];
 
 /// The expression that casts `placeholder` to `neutral_type`: `$1::integer` for
@@ -86,7 +86,8 @@ const SNOWFLAKE_CAST_TYPES: &[(&str, &str)] = &[
 ///
 /// `placeholder` is the token the analyzer saw. Oracle's `:N` and MSSQL's `@pN`
 /// reach the analyzer as `$N`, so those two are written back the way the query
-/// spells them.
+/// spells them. A decimal is cast to the dialect's widest precision and
+/// scale, so the cast never rounds or truncates the bound value.
 pub(super) fn cast_hint(dialect: SqlDialect, placeholder: &str, neutral_type: &str) -> String {
     let written = written_placeholder(dialect, placeholder);
     let table = match dialect {
@@ -104,7 +105,8 @@ pub(super) fn cast_hint(dialect: SqlDialect, placeholder: &str, neutral_type: &s
     format!("CAST({written} AS {sql_type})")
 }
 
-fn written_placeholder(dialect: SqlDialect, placeholder: &str) -> String {
+/// The placeholder spelled the way the query of `dialect` writes it.
+pub(super) fn written_placeholder(dialect: SqlDialect, placeholder: &str) -> String {
     match (dialect, placeholder.strip_prefix('$')) {
         (SqlDialect::Oracle, Some(number)) => format!(":{number}"),
         (SqlDialect::MsSql, Some(number)) => format!("@p{number}"),
@@ -124,13 +126,13 @@ mod tests {
             cast_hint(SqlDialect::PostgreSQL, "$3", "float64"),
             "$3::double precision"
         );
+        assert_eq!(cast_hint(SqlDialect::PostgreSQL, "$4", "decimal"), "$4::numeric");
     }
 
     #[test]
     fn other_dialects_use_cast_with_their_own_type_names() {
         let cases = [
             (SqlDialect::MySQL, "?", "int64", "CAST(? AS SIGNED)"),
-            (SqlDialect::MySQL, "?", "decimal", "CAST(? AS DECIMAL)"),
             (SqlDialect::MySQL, "?", "string", "CAST(? AS CHAR)"),
             (SqlDialect::MySQL, "?", "bool", "CAST(? AS SIGNED)"),
             (SqlDialect::SQLite, "?", "int32", "CAST(? AS INTEGER)"),
@@ -139,7 +141,6 @@ mod tests {
             (SqlDialect::SQLite, "?", "string", "CAST(? AS TEXT)"),
             (SqlDialect::MsSql, "$1", "int32", "CAST(@p1 AS INT)"),
             (SqlDialect::MsSql, "$2", "string", "CAST(@p2 AS NVARCHAR(MAX))"),
-            (SqlDialect::MsSql, "$3", "decimal", "CAST(@p3 AS DECIMAL(38, 10))"),
             (SqlDialect::Oracle, "$1", "int64", "CAST(:1 AS NUMBER(19))"),
             (SqlDialect::Oracle, "$2", "string", "CAST(:2 AS VARCHAR2(4000))"),
             (SqlDialect::Snowflake, "?", "int32", "CAST(? AS INTEGER)"),
@@ -151,6 +152,20 @@ mod tests {
                 expected,
                 "{dialect:?} {neutral}"
             );
+        }
+    }
+
+    #[test]
+    fn a_decimal_is_cast_to_the_widest_precision_and_scale_of_the_dialect() {
+        let cases = [
+            (SqlDialect::MySQL, "?", "CAST(? AS DECIMAL(65, 30))"),
+            (SqlDialect::MsSql, "$2", "CAST(@p2 AS DECIMAL(38, 18))"),
+            (SqlDialect::Oracle, "$1", "CAST(:1 AS NUMBER(38, 18))"),
+            (SqlDialect::Snowflake, "?", "CAST(? AS NUMBER(38, 18))"),
+            (SqlDialect::SQLite, "?", "CAST(? AS REAL)"),
+        ];
+        for (dialect, placeholder, expected) in cases {
+            assert_eq!(cast_hint(dialect, placeholder, "decimal"), expected, "{dialect:?}");
         }
     }
 

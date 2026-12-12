@@ -2,8 +2,9 @@
 //! PostgreSQL system columns.
 
 use crate::catalog::Catalog;
-use crate::dialect::{SqlDialect, is_postgresql_engine};
+use crate::dialect::SqlDialect;
 
+use super::helpers::is_real_postgresql;
 use super::types::ScopeColumn;
 
 /// SQLite's aliases of the row id, an `INTEGER` that is never NULL.
@@ -40,16 +41,12 @@ pub(super) fn implicit_columns_of(catalog: &Catalog, table_name: &str) -> Vec<Sc
             .iter()
             .map(|name| ScopeColumn::from_catalog(*name, "integer", "int64", false, false))
             .collect(),
-        SqlDialect::PostgreSQL if catalog.engine().is_none_or(provides_system_columns) => POSTGRES_SYSTEM_COLUMNS
+        SqlDialect::PostgreSQL if is_real_postgresql(catalog) => POSTGRES_SYSTEM_COLUMNS
             .iter()
             .map(|(name, sql_type, neutral)| ScopeColumn::from_catalog(*name, *sql_type, *neutral, false, false))
             .collect(),
         _ => Vec::new(),
     }
-}
-
-fn provides_system_columns(engine: &str) -> bool {
-    is_postgresql_engine(engine) && engine != "cockroachdb" && engine != "crdb"
 }
 
 #[cfg(test)]
