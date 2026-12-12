@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
+  `UNKNOWN_TABLE` error unless `IF EXISTS` is given, as is dropping a view with `DROP TABLE` or a table
+  with `DROP VIEW`. Schema files that dropped a name they never created, which used to be ignored, now fail.
+  `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` of a missing object are still ignored.
+
+### Fixed
+
+- `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
+  schema files now remove the object from the catalog instead of being ignored, in statement order, so
+  `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).
+  `CASCADE` removes only the named objects: views over a dropped table stay in the catalog.
+  `DROP TYPE` removes one type across enums, composites and domains, and `DROP FUNCTION name(types)`
+  finds the overload with that signature in any schema. `SELECT ... INTO` (including over a set
+  operation, parenthesised or not) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is
+  applied, a renamed table keeps its schema, and `CREATE VIEW IF NOT EXISTS` leaves an existing relation
+  unchanged.
+- Qualified references through the alias of an `UPDATE`, `DELETE` or `INSERT ... AS` target
+  (`UPDATE users u ... WHERE u.email = $1`, `INSERT INTO users AS u ... ON CONFLICT ... DO UPDATE SET
+  name = u.name`), including `RETURNING`, the `FROM` / `USING` relations and the relations joined to an
+  `UPDATE` target (MySQL's `UPDATE users u JOIN posts p ...`), resolve (issue #309). `RETURNING c.*` over an
+  outer-joined source stays nullable, and on PostgreSQL a whole-row reference (`SET payload = s FROM users s`)
+  is accepted unless the name is also a column. Bare `?` placeholders in the join conditions of a MySQL
+  `UPDATE` target bind before `SET` and `WHERE`, and a qualified `SET` target (`SET p.title = ?`) takes its
+  placeholder's type from the relation it names.
+- `pg_dump --schema-only` output parses as a schema: `ALTER SEQUENCE` statements are accepted (PostgreSQL;
+  comments between the two words are fine, as they are before the identity options),
+  the `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` form marks the column `NOT NULL` with a default,
+  inline identity columns are `NOT NULL`, `ALTER COLUMN ... DROP IDENTITY` is accepted (with `IF EXISTS`
+  it keeps the ordinary default of a non-identity column), and `;` inside a `$_$` dollar-quoted body no
+  longer splits a statement. A `$` inside an identifier (`a$$tag$`, `c$1`) never opens a dollar quote
+  (issue #355).
+- Schema files that hold both directions of a migration contribute only the "up" part: everything after a
+  dbmate `-- migrate:down` or goose `-- +goose Down` line is ignored (a line of that form inside a block
+  comment, string or dollar-quoted body, whose tag may hold non-ASCII letters, is not a directive, and psql
+  client lines such as `\! echo don't` never hide one), so the `DROP` statements of a down section no longer
+  empty the catalog.
+- `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve a name the way the dialect does. On
+  PostgreSQL an unqualified name resolves through the catalog's `search_path` when one is set
+  (`CatalogBuilder::search_path`), otherwise to `public` and then to the schema that sorts first, and a name
+  qualified with the first schema of the `search_path` (`public` when none is set) also matches a relation
+  created without a schema. On every other dialect the name must match as written, for `ALTER TABLE`,
+  `RENAME TO` and every `DROP` alike, so `ALTER TABLE users` and `DROP TABLE users` no longer find
+  `app.users` there (queries still resolve an unqualified name to it). Renaming a relation onto another
+  existing relation of its schema, in either spelling, is an error (a table of another schema with that
+  name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
+  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name. A
+  `SET search_path` statement in a schema file is not applied.
+- `CREATE TABLE ... AS` on PostgreSQL and SQLite registers nullable columns, as `SELECT ... INTO` does,
+  instead of keeping the source's `NOT NULL` (issue #367). MySQL keeps `NOT NULL`.
+- `CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged whether it names it with or without the
+  default schema.
+- A whole-row reference in an `UPDATE` or `ON CONFLICT ... DO UPDATE` assignment names an aliased relation
+  by its alias only, and on PostgreSQL `excluded` is accepted as a whole row (`SET payload = excluded`).
+- `a$$tag$` and `c$1` in a query file are read as identifiers by the code generators' scanners too (including
+  `java-r2dbc` and `ruby-tiny-tds`): a `$` after an identifier character neither opens a dollar quote nor
+  starts a `$N` placeholder.
+- A qualified `SET` target names a relation of the statement by its alias or table name, with or without the
+  schema (`SET p.title`, `SET posts.title`, `SET db.posts.title`), and a qualifier that names none is an
+  `UNKNOWN_COLUMN` error. A quoted column in a `SET` target keeps its case (`SET "createdAt" = $1`), and a
+  tuple target (`SET (name, age) = ($1, $2)`) types each placeholder from its own column.
+- The relations joined to a MySQL `DELETE` target (`DELETE u FROM users u JOIN posts p ON ...`) are in scope
+  for its `WHERE` clause, and bare `?` placeholders in their `ON` conditions bind before it.
+- `ruby-tiny-tds` leaves a bracketed identifier (`[a?b]`, `[col $1]`) alone when it names placeholders `@pN`,
+  in grouped and ungrouped queries alike.
+- `Catalog::column_generated_kind` resolves the relation among the catalog's tables first, so a table with no
+  generated columns no longer lends its name to a same-named table of another schema.
+- A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
+  assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
+  instead of being ignored.
+
 ## [0.21.1] - 2026-12-02
 
 ### Fixed
