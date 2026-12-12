@@ -90,6 +90,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).
 - SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
   the constraint `NOT VALID` (issue #340).
+- SC-MIG21 unnamed-constraint (warn): a `UNIQUE`, `PRIMARY KEY`, `FOREIGN KEY`, `CHECK` or `EXCLUDE`
+  constraint written without `CONSTRAINT <name>` in `CREATE TABLE` (table constraint or inline in a
+  column), `ALTER TABLE ... ADD` or `ALTER TABLE ... ADD COLUMN`, whose generated name (`..._key`,
+  `_pkey`, `_fkey`, `_check`, `_excl`) can differ between environments (issue #334). `NOT NULL`,
+  `DEFAULT`, a constraint added `USING INDEX` and temporary tables are not reported. The matcher's
+  `kinds` list (`unique`, `primary_key`, `foreign_key`, `check`, `exclude`) narrows the kinds in a
+  custom rule.
+- SC-MIG23 data-change-mixed-with-ddl (warn): an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT` in the
+  transaction that still holds the lock of an `ALTER TABLE`, a non-concurrent `CREATE INDEX` or a
+  `DROP TABLE` on a table the file did not create (issue #336). Only the first data change after the DDL is
+  reported, and the message names the DDL statement. `ALTER TABLE` forms that take only `SHARE UPDATE
+  EXCLUSIVE` (`VALIDATE CONSTRAINT`, `ATTACH PARTITION`, `SET` / `RESET (storage parameter)`), tables the
+  file created, seed `INSERT ... VALUES` and autocommit statements are exempt.
+- SC-MIG24 set-not-null-on-existing-column (warn): `ALTER COLUMN ... SET NOT NULL`, which scans the table
+  under `ACCESS EXCLUSIVE` (issue #337). Not reported on a table the file created while it holds no
+  rows, nor after the file added and validated a `CHECK (col IS NOT NULL)` constraint (alone or joined by
+  `AND`), which PostgreSQL 12 and later use to skip the scan; a check that is still `NOT VALID`, was
+  dropped or rolled back, or is dropped by the same statement does not count. Fires under `scythe lint`
+  too, where the file is not known.
+- SC-MIG25 volatile-default-table-rewrite (error): `ALTER TABLE ... ADD COLUMN` with a `DEFAULT` that calls a
+  listed volatile function (`clock_timestamp()`, `random()`, `gen_random_uuid()`, `nextval(...)`, also
+  nested in a cast or operator), a stored generated column, an identity column or a `serial` column, each of
+  which rewrites the table (issue #338). Constant and stable defaults (`false`, `now()`,
+  `current_timestamp`) are catalog-only on PostgreSQL 11 and later and are not reported; a function the
+  rule does not list is not reported. The volatile functions are the rule's `functions` list.
+- `FileContext` also tracks the validated `CHECK (col IS NOT NULL)` constraints and the locks and bulk data
+  changes of a transaction (`FileContext::check_proves_not_null`, `FileContext::lock_held_before`, and
+  the `StatementScope` forms), and `scythe_lint::audit::file_context::bulk_data_change_target` names the
+  table an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT` changes.
 
 ### Changed
 
@@ -100,7 +129,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LintContext::new(...)` (and `with_file`) instead.
 - `scythe_lint::FileOptions` is `#[non_exhaustive]`: build it with `FileOptions::default()`,
   `with_migration_transaction` and `for_dialect` instead of a struct literal.
-- SC-MIG22, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
+- SC-MIG22, SC-MIG23, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
   `scythe lint`.
 - New public items: `scythe_core::maintenance` (`MaintenanceKind`,
   `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,

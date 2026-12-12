@@ -81,8 +81,8 @@ point `SCYTHE_PG_PARSER_DIR` at them.
 
 ## Rule catalog
 
-The shipped rules span four prefixes: `SC-SEC*` (12 rules), `SC-RLS*` (3 rules), `SC-MIG*` (22
-rules), and `SC-CHK01` (1 rule) — 38 rules total. Use `scythe audit --list-rules` to print the
+The shipped rules span four prefixes: `SC-SEC*` (12 rules), `SC-RLS*` (3 rules), `SC-MIG*` (26
+rules), and `SC-CHK01` (1 rule) — 42 rules total. Use `scythe audit --list-rules` to print the
 whole catalog with effective severities, which also holds the lint rules and the two parse rules
 audit emits (`SC-PARSE01` and `SC-PARSE04`), and `scythe audit --explain <RULE_ID>` for the
 description and CWE references of a specific rule.
@@ -118,7 +118,7 @@ All three are Postgres-only.
 
 ### Migration safety (`SC-MIG*`, category `migration`)
 
-The largest rule family scythe ships — 22 rules, all Postgres-only, all flagging DDL that is
+The largest rule family scythe ships — 26 rules, all Postgres-only, all flagging DDL that is
 irreversible, breaks a still-deployed application version, or takes a write-blocking lock.
 
 | ID | Name | Severity | What it catches |
@@ -142,21 +142,26 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 | SC-MIG17 | ban-drop-not-null | error | `ALTER COLUMN … DROP NOT NULL` — relaxes a contract deployed code may rely on |
 | SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers; not reported on a table created earlier in the same file while it holds no rows (not with `IF NOT EXISTS`, `CREATE TABLE … AS`, or after an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` into it) |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
+| SC-MIG21 | unnamed-constraint | warn | a `UNIQUE`, `PRIMARY KEY`, `FOREIGN KEY`, `CHECK` or `EXCLUDE` constraint without `CONSTRAINT <name>` in `CREATE TABLE`, `ALTER TABLE … ADD` or `ADD COLUMN`: PostgreSQL derives a `table_col_key` / `_pkey` / `_fkey` / `_check` / `_excl` name (truncated when long, numbered on a collision) that can differ between environments. `NOT NULL`, `DEFAULT`, a constraint added `USING INDEX` and a temporary table are not reported; the rule's `kinds` list narrows the kinds |
 | SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE SUBSCRIPTION` (unless it sets `create_slot = false` or `connect = false`) / `DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
+| SC-MIG23 | data-change-mixed-with-ddl | warn | an `UPDATE`, `DELETE`, `MERGE` or `INSERT … SELECT` in the transaction that still holds the lock of an `ALTER TABLE`, a non-concurrent `CREATE INDEX` or a `DROP TABLE` on an existing table — the lock lasts until `COMMIT`, so a slow backfill extends the outage and a failed one rolls the DDL back. Only the first data change after the DDL is reported; `ALTER TABLE` forms that take only `SHARE UPDATE EXCLUSIVE` (`VALIDATE CONSTRAINT`, `ATTACH PARTITION`, `SET` / `RESET (storage parameter)`), a table created in the file, a seed `INSERT … VALUES` and statements in autocommit are exempt |
+| SC-MIG24 | set-not-null-on-existing-column | warn | `ALTER COLUMN … SET NOT NULL` — scans the whole table under `ACCESS EXCLUSIVE`. Not reported on a table created earlier in the same file while it holds no rows, nor after the file added a `CHECK (col IS NOT NULL)` constraint (alone or joined by `AND`) and validated it (PostgreSQL 12+ then skips the scan); a check still `NOT VALID`, dropped, rolled back or dropped by the same statement does not count |
+| SC-MIG25 | volatile-default-table-rewrite | error | `ADD COLUMN` with a `DEFAULT` that calls a volatile function (`clock_timestamp()`, `random()`, `gen_random_uuid()`, `nextval(…)`, also nested), a stored generated column, an identity column or a `serial` column — rewrites the table and its indexes under `ACCESS EXCLUSIVE`. Constant and stable defaults (`false`, `now()`, `current_timestamp`) are catalog-only on PostgreSQL 11+ and not reported; a function the rule does not list is not reported either |
 | SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or typed literal, a default, an index predicate) — a literal bound to another column is not flagged. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value` |
 | SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
 
 SC-MIG03, SC-MIG05 and SC-MIG18 exempt an object the file itself creates (`CREATE TABLE` or, for SC-MIG03, `CREATE MATERIALIZED VIEW`): the object has no rows and no deployed readers or writers. SC-MIG18 holds the exemption only while the table cannot hold rows: an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` that targets the table after its `CREATE TABLE` in the file, or a table made by `CREATE TABLE … AS` or `SELECT … INTO`, makes a later `ADD COLUMN … NOT NULL` without a default reportable again (SC-MIG03 and SC-MIG05 keep the exemption). A renamed or moved table, and a renamed or moved materialized view, is exempt under its new name only. `CREATE ... IF NOT EXISTS` is never exempt, since it may match an object that already exists. SC-MIG08 is not exempt: `TRUNCATE ... CASCADE` clears the tables that reference the target, which may be old tables. Findings are reported in the order of the statements in the file.
 
-SC-MIG22, SC-MIG26 and SC-MIG27 read the [migration context](#migration-context). SC-MIG22 is the
+SC-MIG22, SC-MIG23, SC-MIG24, SC-MIG26 and SC-MIG27 read the [migration context](#migration-context). SC-MIG22 is the
 other half of SC-MIG03: when the runner wraps every file in a transaction, a file cannot satisfy both,
 so put the `CONCURRENTLY` statement in its own migration that opts out of the transaction. Statements
 the parser has no grammar for are checked by their leading keywords, so SC-MIG22 covers them too. A
 statement that fails to parse for another reason is reported by SC-PARSE01 and checked the same way
 against its own text.
 
-SC-MIG22, SC-MIG26 and SC-MIG27 fire only under `scythe audit`: `scythe lint` registers them but
-builds no per-file context, so they never report there.
+SC-MIG22, SC-MIG23, SC-MIG26 and SC-MIG27 fire only under `scythe audit`: `scythe lint` registers them but
+builds no per-file context, so they never report there. SC-MIG24 also fires under `scythe lint`, where it
+cannot see the checks and tables of the file and reports every `SET NOT NULL`.
 
 #### Migration context
 
@@ -166,7 +171,9 @@ Migration rules judge a statement by the file around it. For each audited file s
   (with savepoints), or the transaction the migration runner wraps the file in;
 - the `search_path` in effect (`SET`, `SET LOCAL`, `RESET`), which decides what an unqualified name
   refers to;
-- the tables, types, columns, `NOT VALID` constraints and enum values created earlier in the file.
+- the tables, types, columns, `NOT VALID` constraints and enum values created earlier in the file, the
+  validated `CHECK (col IS NOT NULL)` constraints, and the locks the transaction holds on tables the file
+  did not create.
 
 A file is one unit: nothing carries over from another file, so an index on a table created in an
 earlier migration is still reported by SC-MIG03. The catalog is the one exception: whether you audit
@@ -336,7 +343,7 @@ The `matcher` field references one of the in-tree matchers. Run `scythe audit --
 
 ### Available matchers
 
-All 31 matchers scythe registers, with the `matcher_args` each one reads:
+All 35 matchers scythe registers, with the `matcher_args` each one reads:
 
 | Matcher | Required `matcher_args` |
 |---------|-------------------------|
@@ -371,6 +378,10 @@ All 31 matchers scythe registers, with the `matcher_args` each one reads:
 | `transaction_incompatible_statement` | -- |
 | `enum_value_used_in_same_transaction` | -- |
 | `validate_constraint_same_transaction` | -- |
+| `unnamed_constraint` | `kinds = ["unique", "primary_key", "foreign_key", "check", "exclude"]` (any subset) |
+| `data_change_mixed_with_ddl` | -- |
+| `set_not_null_on_existing_column` | -- |
+| `volatile_default_table_rewrite` | `functions = ["clock_timestamp", "random", ...]` (the volatile functions) |
 
 ## CI integration
 

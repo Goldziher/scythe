@@ -15,6 +15,7 @@ pub mod column_type_disallowed;
 pub mod constraint_missing_not_valid;
 pub mod create_domain_with_constraint;
 pub mod create_index_concurrency;
+pub mod data_change_mixed_with_ddl;
 pub mod drop_statement;
 pub mod enum_value_used_in_same_transaction;
 pub mod function_name_in_set;
@@ -29,11 +30,14 @@ pub mod role_with_attribute;
 pub mod security_definer_no_search_path;
 pub mod select_star_over_pii_columns;
 pub mod session_mutation;
+pub mod set_not_null_on_existing_column;
 pub mod transaction_incompatible_statement;
 mod transaction_scope;
 pub mod truncate_cascade;
 pub mod unbounded_pattern;
+pub mod unnamed_constraint;
 pub mod validate_constraint_same_transaction;
+pub mod volatile_default_table_rewrite;
 pub mod weak_hash_over_sensitive_column;
 
 use super::registry::MatcherRegistry;
@@ -140,6 +144,19 @@ pub fn register_canonical(reg: &mut MatcherRegistry) {
     reg.register(
         "validate_constraint_same_transaction",
         validate_constraint_same_transaction::match_validate_constraint_same_transaction,
+    );
+    reg.register("unnamed_constraint", unnamed_constraint::match_unnamed_constraint);
+    reg.register(
+        "data_change_mixed_with_ddl",
+        data_change_mixed_with_ddl::match_data_change_mixed_with_ddl,
+    );
+    reg.register(
+        "set_not_null_on_existing_column",
+        set_not_null_on_existing_column::match_set_not_null_on_existing_column,
+    );
+    reg.register(
+        "volatile_default_table_rewrite",
+        volatile_default_table_rewrite::match_volatile_default_table_rewrite,
     );
 }
 
@@ -268,6 +285,24 @@ pub(crate) mod test_support {
         run_last_with_catalog(matcher, sql, &[], mode)
     }
 
+    /// [`run_last`] with the `matcher_args` of a rule that lists `strings` under
+    /// `key`.
+    pub(crate) fn run_last_listing(
+        matcher: MatcherFn,
+        sql: &str,
+        key: &str,
+        strings: &[&str],
+        mode: MigrationTransaction,
+    ) -> Vec<MatcherHit> {
+        let list: toml::value::Array = strings.iter().map(|s| toml::Value::String((*s).to_string())).collect();
+        let mut args = toml::Table::new();
+        args.insert(key.to_string(), toml::Value::Array(list));
+        let (statements, _) = parse_with_starts(sql);
+        let file = build_file(sql, mode);
+        let index = statements.len() - 1;
+        run_matcher(matcher, sql, &statements[index], &[], file.scope(index), &args)
+    }
+
     /// [`run_last`] with a catalog built from `schema`.
     pub(crate) fn run_last_with_catalog(
         matcher: MatcherFn,
@@ -278,7 +313,14 @@ pub(crate) mod test_support {
         let (statements, _) = parse_with_starts(sql);
         let file = build_file(sql, mode);
         let index = statements.len() - 1;
-        run_matcher(matcher, sql, &statements[index], schema, file.scope(index))
+        run_matcher(
+            matcher,
+            sql,
+            &statements[index],
+            schema,
+            file.scope(index),
+            &toml::Table::new(),
+        )
     }
 
     /// Run `matcher` on the last of `snippets`, which must parse, with the file
@@ -299,7 +341,7 @@ pub(crate) mod test_support {
         let file = file_of_snippets(&sql, &starts, &parsed, options);
         let index = parsed.len() - 1;
         let stmt = parsed[index].as_ref().expect("the last snippet parses");
-        run_matcher(matcher, &sql, stmt, schema, file.scope(index))
+        run_matcher(matcher, &sql, stmt, schema, file.scope(index), &toml::Table::new())
     }
 
     fn run_matcher(
@@ -308,12 +350,13 @@ pub(crate) mod test_support {
         stmt: &Statement,
         schema: &[&str],
         scope: StatementScope<'_>,
+        args: &toml::Table,
     ) -> Vec<MatcherHit> {
         let analyzed = AnalyzedQuery::default();
         let annotations = Annotations::default();
         let catalog = Catalog::from_ddl(schema).unwrap();
         let ctx =
             LintContext::new(sql, stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL).with_file(scope);
-        matcher(&ctx, &toml::Table::new())
+        matcher(&ctx, args)
     }
 }

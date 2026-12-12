@@ -132,6 +132,18 @@ const REQUIREMENTS: &[(&str, Requirement)] = &[
         },
     ),
     (
+        "unnamed_constraint",
+        Requirement::AnyKeyIntersects {
+            keys: &[("kinds", Shape::List)],
+            allowed: &["unique", "primary_key", "foreign_key", "check", "exclude"],
+            case_insensitive: true,
+        },
+    ),
+    (
+        "volatile_default_table_rewrite",
+        Requirement::AllNonEmptyLists(&["functions"]),
+    ),
+    (
         "role_with_attribute",
         Requirement::AnyKeyIntersects {
             keys: &[("attributes", Shape::List), ("attribute", Shape::Scalar)],
@@ -290,7 +302,7 @@ mod tests {
     /// declare a requirement or be a deliberate omission, and a requirement
     /// cannot be dropped without the deletion being visible.
     #[test]
-    fn matchers_with_declared_requirements_are_exactly_these_ten() {
+    fn matchers_with_declared_requirements_are_exactly_these_twelve() {
         let mut declared: Vec<&str> = REQUIREMENTS.iter().map(|(name, _)| *name).collect();
         declared.sort_unstable();
         assert_eq!(
@@ -305,6 +317,8 @@ mod tests {
                 "role_with_attribute",
                 "select_star_over_pii_columns",
                 "session_mutation",
+                "unnamed_constraint",
+                "volatile_default_table_rewrite",
                 "weak_hash_over_sensitive_column",
             ]
         );
@@ -449,6 +463,26 @@ attribute = "superuser"
 "#,
         );
         assert_eq!(validate_matcher_args("role_with_attribute", &args), Ok(()));
+    }
+
+    #[test]
+    fn unnamed_constraint_kinds_are_restricted_to_the_five_the_matcher_tests() {
+        assert_eq!(
+            validate_matcher_args("unnamed_constraint", &table(r#"kinds = ["Primary_Key"]"#)),
+            Ok(())
+        );
+        assert!(validate_matcher_args("unnamed_constraint", &table(r#"kinds = ["not_null"]"#)).is_err());
+        assert!(validate_matcher_args("unnamed_constraint", &toml::Table::new()).is_err());
+    }
+
+    #[test]
+    fn volatile_default_needs_a_function_list() {
+        assert_eq!(
+            validate_matcher_args("volatile_default_table_rewrite", &table(r#"functions = ["random"]"#)),
+            Ok(())
+        );
+        assert!(validate_matcher_args("volatile_default_table_rewrite", &table("functions = []")).is_err());
+        assert!(validate_matcher_args("volatile_default_table_rewrite", &toml::Table::new()).is_err());
     }
 
     #[test]

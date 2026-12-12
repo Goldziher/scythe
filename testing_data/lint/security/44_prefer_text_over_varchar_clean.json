@@ -4,7 +4,7 @@
   "category": "lint/security",
   "tags": ["lint", "migration", "prefer-text-over-varchar"],
   "schema_sql": [],
-  "query_sql": "-- @name CreateTagsTable\n-- @returns :exec\nCREATE TABLE tags (id bigint PRIMARY KEY, label text)",
+  "query_sql": "-- @name CreateTagsTable\n-- @returns :exec\nCREATE TABLE tags (id bigint CONSTRAINT tags_pk PRIMARY KEY, label text)",
   "expected": {
     "success": true,
     "lint": {

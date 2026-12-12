@@ -4,7 +4,7 @@
   "category": "lint/security",
   "tags": ["lint", "migration", "unsupported-reg-types"],
   "schema_sql": [],
-  "query_sql": "-- @name CreateMetaTable\n-- @returns :exec\nCREATE TABLE meta (id bigint PRIMARY KEY, rel regclass)",
+  "query_sql": "-- @name CreateMetaTable\n-- @returns :exec\nCREATE TABLE meta (id bigint CONSTRAINT meta_pk PRIMARY KEY, rel regclass)",
   "expected": {
     "success": true,
     "lint": {

@@ -14,7 +14,11 @@
 //!   decides what an unqualified name refers to ([`SearchPath`]);
 //! - the tables, columns, `NOT VALID` constraints and enum values that
 //!   earlier statements of the file created, found under the schema an
-//!   unqualified name resolves to.
+//!   unqualified name resolves to;
+//! - the validated `CHECK (col IS NOT NULL)` constraints the file added, which
+//!   let `SET NOT NULL` skip its scan, and the locks that DDL on tables the
+//!   file did not create holds in the transaction until its bulk data changes
+//!   run ([`FileContext::lock_held_before`]).
 //!
 //! A migration file with a dbmate (`-- migrate:up`, `-- migrate:down`), goose
 //! (`-- +goose Up`, `-- +goose Down`), sql-migrate (`-- +migrate Up`,
@@ -54,6 +58,7 @@ mod markers;
 mod names;
 mod settings;
 mod statement_text;
+mod transaction_events;
 
 use scythe_core::dialect::SqlDialect;
 use scythe_core::maintenance::MaintenanceKind;
@@ -62,6 +67,7 @@ use sqlparser::ast::{Ident, ObjectName};
 pub use facts::{AddedEnumValue, TableColumn};
 pub use markers::MigrationTransaction;
 pub use names::{ObjectKey, QualifiedName, SearchPath};
+pub use transaction_events::{bulk_data_change_kind, bulk_data_change_target};
 
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
@@ -324,6 +330,28 @@ impl FileContext {
         })
     }
 
+    /// Whether statement `index`, which sets `column` of `table` `NOT NULL`, can
+    /// skip its table scan: an earlier statement of the file added a `CHECK`
+    /// constraint that is false for a `NULL` in the column (an `IS NOT NULL` test,
+    /// alone or joined by `AND`) and validated it, and has not dropped it. A
+    /// constraint that the statement itself drops (`dropped`) does not count.
+    /// PostgreSQL 12 and later use such a constraint.
+    pub fn check_proves_not_null(&self, table: &ObjectName, column: &Ident, dropped: &[Ident], index: usize) -> bool {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(table), self.state(index)) else {
+            return false;
+        };
+        self.facts.proves_not_null(&state.at(index), &key, column, dropped)
+    }
+
+    /// The statement whose lock the transaction of statement `index` holds
+    /// since before it, with no bulk data change between them: an `ALTER
+    /// TABLE`, `CREATE INDEX` or `DROP TABLE` on a table the file did not
+    /// create. `None` outside a transaction.
+    pub fn lock_held_before(&self, index: usize) -> Option<&str> {
+        let state = self.state(index)?;
+        self.facts.held_lock(&state.at(index))
+    }
+
     /// Enum values added before statement `index` and not rolled back since.
     pub fn enum_values_before(&self, index: usize) -> impl Iterator<Item = &AddedEnumValue> {
         let section = self.state(index).map(|state| state.section);
@@ -418,6 +446,19 @@ impl<'a> StatementScope<'a> {
     /// no rows ([`FileContext::empty_table_created_before`]).
     pub fn empty_table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.empty_table_created_before(name, self.index)
+    }
+
+    /// Whether an earlier statement of the file validated a `CHECK` constraint
+    /// that makes this statement's `SET NOT NULL` of `column` skip its table
+    /// scan ([`FileContext::check_proves_not_null`]).
+    pub fn check_proves_not_null(&self, table: &ObjectName, column: &Ident, dropped: &[Ident]) -> bool {
+        self.file.check_proves_not_null(table, column, dropped, self.index)
+    }
+
+    /// The statement whose lock this statement's transaction holds
+    /// ([`FileContext::lock_held_before`]).
+    pub fn lock_held(&self) -> Option<&'a str> {
+        self.file.lock_held_before(self.index)
     }
 
     /// The statement PostgreSQL refuses to run inside a transaction block that

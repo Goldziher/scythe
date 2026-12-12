@@ -1571,7 +1571,7 @@ fn test_ban_drop_database_fires() {
 #[test]
 fn test_ban_drop_not_null_clean() {
     // From: testing_data/lint/security/56_ban_drop_not_null_clean.json
-    // "ALTER COLUMN SET NOT NULL is the inverse and should not trigger SC-MIG17"
+    // "ALTER COLUMN SET DEFAULT leaves the NOT NULL contract alone and should not trigger SC-MIG17"
     let schema_sql = &["CREATE TABLE users (id bigint PRIMARY KEY, email text)"];
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
@@ -1582,7 +1582,7 @@ fn test_ban_drop_not_null_clean() {
     _violations.extend(engine.check_catalog(&catalog));
 
     let query_sql =
-        "-- @name UpdateUsersRequireEmail\n-- @returns :exec\nALTER TABLE users ALTER COLUMN email SET NOT NULL";
+        "-- @name UpdateUsersDefaultEmail\n-- @returns :exec\nALTER TABLE users ALTER COLUMN email SET DEFAULT ''";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
     let ctx = scythe_lint::LintContext::new(
@@ -1857,7 +1857,7 @@ fn test_check_constraint_always_true_clean() {
 
     _violations.extend(engine.check_catalog(&catalog));
 
-    let query_sql = "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint PRIMARY KEY, balance numeric CHECK (balance >= 0))";
+    let query_sql = "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint CONSTRAINT accounts_pk PRIMARY KEY, balance numeric CONSTRAINT accounts_balance_nonneg CHECK (balance >= 0))";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
     let ctx = scythe_lint::LintContext::new(
@@ -2042,6 +2042,38 @@ fn test_dangerous_function_fires() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC01")),
         "expected violation SC-SEC01"
+    );
+}
+
+#[test]
+fn test_data_change_mixed_with_ddl_clean() {
+    // From: testing_data/lint/security/73_data_change_mixed_with_ddl_clean.json
+    // "A lone ALTER TABLE ADD COLUMN should not trigger SC-MIG23 (the rule needs the per-file context of scythe audit and never fires under scythe lint)"
+    let schema_sql = &["CREATE TABLE accounts (id bigint PRIMARY KEY)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateAccountsAddTier\n-- @returns :exec\nALTER TABLE accounts ADD COLUMN tier text";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
     );
 }
 
@@ -2593,8 +2625,7 @@ fn test_prefer_bigint_over_int_clean() {
 
     _violations.extend(engine.check_catalog(&catalog));
 
-    let query_sql =
-        "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint PRIMARY KEY, name text)";
+    let query_sql = "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint CONSTRAINT accounts_pk PRIMARY KEY, name text)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
     let ctx = scythe_lint::LintContext::new(
@@ -2730,8 +2761,7 @@ fn test_prefer_text_over_varchar_clean() {
 
     _violations.extend(engine.check_catalog(&catalog));
 
-    let query_sql =
-        "-- @name CreateTagsTable\n-- @returns :exec\nCREATE TABLE tags (id bigint PRIMARY KEY, label text)";
+    let query_sql = "-- @name CreateTagsTable\n-- @returns :exec\nCREATE TABLE tags (id bigint CONSTRAINT tags_pk PRIMARY KEY, label text)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
     let ctx = scythe_lint::LintContext::new(
@@ -2798,7 +2828,7 @@ fn test_prefer_timestamptz_clean() {
 
     _violations.extend(engine.check_catalog(&catalog));
 
-    let query_sql = "-- @name CreateSessionsTable\n-- @returns :exec\nCREATE TABLE sessions (id bigint PRIMARY KEY, started_at timestamptz)";
+    let query_sql = "-- @name CreateSessionsTable\n-- @returns :exec\nCREATE TABLE sessions (id bigint CONSTRAINT sessions_pk PRIMARY KEY, started_at timestamptz)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
     let ctx = scythe_lint::LintContext::new(
@@ -3257,6 +3287,74 @@ fn test_session_mutation_fires() {
 }
 
 #[test]
+fn test_set_not_null_on_existing_column_clean() {
+    // From: testing_data/lint/security/75_set_not_null_on_existing_column_clean.json
+    // "Adding the NOT VALID check that starts the safe sequence should not trigger SC-MIG24"
+    let schema_sql = &["CREATE TABLE accounts (id bigint PRIMARY KEY, email text)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateAccountsAddEmailPresentCheck\n-- @returns :exec\nALTER TABLE accounts ADD CONSTRAINT accounts_email_present CHECK (email IS NOT NULL) NOT VALID";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_set_not_null_on_existing_column_fires() {
+    // From: testing_data/lint/security/74_set_not_null_on_existing_column_fires.json
+    // "ALTER COLUMN SET NOT NULL on an existing column should trigger SC-MIG24"
+    let schema_sql = &["CREATE TABLE accounts (id bigint PRIMARY KEY, email text)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql =
+        "-- @name UpdateAccountsRequireEmail\n-- @returns :exec\nALTER TABLE accounts ALTER COLUMN email SET NOT NULL";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for set_not_null_on_existing_column_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG24")),
+        "expected violation SC-MIG24"
+    );
+}
+
+#[test]
 fn test_superuser_role_clean() {
     // From: testing_data/lint/security/14_superuser_role_clean.json
     // "CREATE ROLE without SUPERUSER should not trigger SC-SEC04"
@@ -3391,6 +3489,73 @@ fn test_unbounded_like_fires() {
 }
 
 #[test]
+fn test_unnamed_constraint_clean() {
+    // From: testing_data/lint/security/72_unnamed_constraint_clean.json
+    // "A named CHECK constraint added NOT VALID should not trigger SC-MIG21"
+    let schema_sql = &["CREATE TABLE accounts (id bigint PRIMARY KEY, balance bigint)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateAccountsAddBalanceCheck\n-- @returns :exec\nALTER TABLE accounts ADD CONSTRAINT accounts_balance_nonneg CHECK (balance >= 0) NOT VALID";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_unnamed_constraint_fires() {
+    // From: testing_data/lint/security/71_unnamed_constraint_fires.json
+    // "ALTER TABLE ADD UNIQUE without a constraint name should trigger SC-MIG21"
+    let schema_sql = &["CREATE TABLE accounts (id bigint PRIMARY KEY, email text)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateAccountsAddEmailUnique\n-- @returns :exec\nALTER TABLE accounts ADD UNIQUE (email)";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for unnamed_constraint_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG21")),
+        "expected violation SC-MIG21"
+    );
+}
+
+#[test]
 fn test_unsupported_reg_types_clean() {
     // From: testing_data/lint/security/62_unsupported_reg_types_clean.json
     // "Column declared as regclass (the exempt regtype) should not trigger SC-MIG19"
@@ -3403,8 +3568,7 @@ fn test_unsupported_reg_types_clean() {
 
     _violations.extend(engine.check_catalog(&catalog));
 
-    let query_sql =
-        "-- @name CreateMetaTable\n-- @returns :exec\nCREATE TABLE meta (id bigint PRIMARY KEY, rel regclass)";
+    let query_sql = "-- @name CreateMetaTable\n-- @returns :exec\nCREATE TABLE meta (id bigint CONSTRAINT meta_pk PRIMARY KEY, rel regclass)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
     let ctx = scythe_lint::LintContext::new(
@@ -3456,6 +3620,73 @@ fn test_unsupported_reg_types_fires() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG19")),
         "expected violation SC-MIG19"
+    );
+}
+
+#[test]
+fn test_volatile_default_table_rewrite_clean() {
+    // From: testing_data/lint/security/77_volatile_default_table_rewrite_clean.json
+    // "ADD COLUMN with a constant DEFAULT is catalog-only on PostgreSQL 11+ and should not trigger SC-MIG25"
+    let schema_sql = &["CREATE TABLE events (id bigint PRIMARY KEY)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateEventsAddSeen\n-- @returns :exec\nALTER TABLE events ADD COLUMN seen boolean NOT NULL DEFAULT false";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_volatile_default_table_rewrite_fires() {
+    // From: testing_data/lint/security/76_volatile_default_table_rewrite_fires.json
+    // "ADD COLUMN with a volatile DEFAULT should trigger SC-MIG25"
+    let schema_sql = &["CREATE TABLE events (id bigint PRIMARY KEY)"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateEventsAddRef\n-- @returns :exec\nALTER TABLE events ADD COLUMN external_id uuid DEFAULT gen_random_uuid()";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for volatile_default_table_rewrite_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG25")),
+        "expected violation SC-MIG25"
     );
 }
 

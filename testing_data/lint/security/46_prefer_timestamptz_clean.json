@@ -4,7 +4,7 @@
   "category": "lint/security",
   "tags": ["lint", "migration", "prefer-timestamptz"],
   "schema_sql": [],
-  "query_sql": "-- @name CreateSessionsTable\n-- @returns :exec\nCREATE TABLE sessions (id bigint PRIMARY KEY, started_at timestamptz)",
+  "query_sql": "-- @name CreateSessionsTable\n-- @returns :exec\nCREATE TABLE sessions (id bigint CONSTRAINT sessions_pk PRIMARY KEY, started_at timestamptz)",
   "expected": {
     "success": true,
     "lint": {

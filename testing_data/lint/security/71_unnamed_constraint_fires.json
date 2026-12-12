@@ -1,0 +1,20 @@
+{
+  "name": "unnamed_constraint_fires",
+  "description": "ALTER TABLE ADD UNIQUE without a constraint name should trigger SC-MIG21",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "unnamed-constraint"],
+  "schema_sql": ["CREATE TABLE accounts (id bigint PRIMARY KEY, email text)"],
+  "query_sql": "-- @name UpdateAccountsAddEmailUnique\n-- @returns :exec\nALTER TABLE accounts ADD UNIQUE (email)",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG21",
+          "message_contains": "has no name"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

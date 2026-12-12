@@ -3,13 +3,14 @@
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, AlterView, AlterViewOperation,
-    CopySource, CreateTable, CreateTableLikeKind, DataType, Ident, ObjectName, ObjectType, RenameTableNameKind,
-    Statement, TableConstraint, TableFactor, TableObject,
+    BinaryOperator, CheckConstraint, CopySource, CreateTable, CreateTableLikeKind, DataType, Expr, Ident, ObjectName,
+    ObjectType, RenameTableNameKind, Statement, TableConstraint, TableFactor, TableObject,
 };
 
 use super::TransactionState;
 use super::names::{ObjectKey, QualifiedName, SearchPath};
 use super::statement_text::{Step, UnparsedEffect};
+use super::transaction_events::{self, TransactionEvent};
 
 /// Where a statement runs: its place in the file and the search path it
 /// resolves unqualified names with.
@@ -38,7 +39,7 @@ pub(super) struct Lifetime {
 }
 
 impl Lifetime {
-    fn new(at: &At<'_>) -> Self {
+    pub(super) fn new(at: &At<'_>) -> Self {
         Self {
             section: at.section,
             created: at.index,
@@ -227,6 +228,21 @@ pub(super) struct NotValidConstraint {
     pub(super) life: Lifetime,
 }
 
+/// A `CHECK` constraint whose expression is false for a row where one of
+/// `columns` is `NULL`, which lets `SET NOT NULL` skip its table scan once the
+/// constraint is validated (PostgreSQL 12 and later).
+#[derive(Debug, Clone)]
+pub(super) struct NotNullCheck {
+    pub(super) table: QualifiedName,
+    /// The constraint's name, case-folded; `None` for an unnamed one.
+    name: Option<String>,
+    /// The case-folded names of the columns the check proves non-null.
+    columns: Vec<String>,
+    /// The constraint was added valid or has been validated since.
+    validated: bool,
+    pub(super) life: Lifetime,
+}
+
 /// A value added with `ALTER TYPE ... ADD VALUE`.
 #[derive(Debug, Clone)]
 pub struct AddedEnumValue {
@@ -247,7 +263,9 @@ pub(super) struct Facts {
     populated: Vec<PopulatedTable>,
     type_renames: Vec<TypeRename>,
     pub(super) not_valid_constraints: Vec<NotValidConstraint>,
+    not_null_checks: Vec<NotNullCheck>,
     pub(super) enum_values: Vec<AddedEnumValue>,
+    events: Vec<TransactionEvent>,
 }
 
 impl Facts {
@@ -260,7 +278,9 @@ impl Facts {
             populated: Vec::new(),
             type_renames: Vec::new(),
             not_valid_constraints: Vec::new(),
+            not_null_checks: Vec::new(),
             enum_values: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -269,6 +289,7 @@ impl Facts {
     /// known) is not recorded as an object; the table of that name is noted as
     /// being in a schema the audit cannot tell.
     fn record(&mut self, at: &At<'_>, stmt: &Statement) {
+        self.record_event(at, stmt);
         match stmt {
             Statement::CreateTable(create) if !create.if_not_exists => self.record_create_table(at, create),
             Statement::CreateView(view) if view.materialized && !view.if_not_exists => {
@@ -365,7 +386,9 @@ impl Facts {
             .chain(self.populated.iter_mut().map(|fact| &mut fact.life))
             .chain(self.type_renames.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_valid_constraints.iter_mut().map(|fact| &mut fact.life))
-            .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life));
+            .chain(self.not_null_checks.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.events.iter_mut().map(|fact| fact.life_mut()));
         for life in lifetimes {
             life.roll_back(since, at, section);
         }
@@ -417,6 +440,12 @@ impl Facts {
             )
             .chain(
                 self.not_valid_constraints
+                    .iter_mut()
+                    .filter(|fact| fact.table.name() == name)
+                    .map(|fact| &mut fact.life),
+            )
+            .chain(
+                self.not_null_checks
                     .iter_mut()
                     .filter(|fact| fact.table.name() == name)
                     .map(|fact| &mut fact.life),
@@ -563,6 +592,7 @@ impl Facts {
         remove_facts(&mut self.columns, at, table);
         remove_facts(&mut self.column_edits, at, table);
         remove_facts(&mut self.not_valid_constraints, at, table);
+        remove_facts(&mut self.not_null_checks, at, table);
         remove_facts(&mut self.populated, at, table);
     }
 
@@ -609,28 +639,131 @@ impl Facts {
                     self.rename_table(at, table, new_name.name());
                 }
             }
-            AlterTableOperation::AddConstraint {
-                constraint,
-                not_valid: true,
-            } => {
-                let name = match constraint {
-                    TableConstraint::ForeignKey(fk) => fk.name.as_ref(),
-                    TableConstraint::Check(check) => check.name.as_ref(),
-                    _ => None,
-                };
-                if let Some(name) = name
-                    && let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table)
-                {
-                    self.not_valid_constraints.push(NotValidConstraint {
-                        table,
-                        name: ObjectKey::from_ident(name).name().to_string(),
-                        transaction: at.transaction,
-                        life: Lifetime::new(at),
-                    });
-                }
+            AlterTableOperation::AddConstraint { constraint, not_valid } => {
+                self.record_added_constraint(at, table, constraint, *not_valid);
             }
+            AlterTableOperation::ValidateConstraint { name } => self.validate_not_null_check(at, table, name),
+            AlterTableOperation::DropConstraint { name, .. } => self.drop_not_null_check(at, table, name),
             _ => {}
         }
+    }
+
+    /// `ADD CONSTRAINT`: a `NOT VALID` foreign key or check is remembered by
+    /// name, and a check that proves columns non-null is remembered as one.
+    fn record_added_constraint(
+        &mut self,
+        at: &At<'_>,
+        table: &ObjectKey,
+        constraint: &TableConstraint,
+        not_valid: bool,
+    ) {
+        let name = match constraint {
+            TableConstraint::ForeignKey(fk) => fk.name.as_ref(),
+            TableConstraint::Check(check) => check.name.as_ref(),
+            _ => None,
+        };
+        let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table) else {
+            return;
+        };
+        if let TableConstraint::Check(check) = constraint {
+            self.push_not_null_check(at, table.clone(), check, not_valid);
+        }
+        if let Some(name) = name
+            && not_valid
+        {
+            self.not_valid_constraints.push(NotValidConstraint {
+                table,
+                name: ObjectKey::from_ident(name).name().to_string(),
+                transaction: at.transaction,
+                life: Lifetime::new(at),
+            });
+        }
+    }
+
+    fn push_not_null_check(&mut self, at: &At<'_>, table: QualifiedName, check: &CheckConstraint, not_valid: bool) {
+        let columns = not_null_columns(&check.expr);
+        if columns.is_empty() {
+            return;
+        }
+        self.not_null_checks.push(NotNullCheck {
+            table,
+            name: check
+                .name
+                .as_ref()
+                .map(|name| ObjectKey::from_ident(name).name().to_string()),
+            columns,
+            validated: !not_valid && check.enforced != Some(false),
+            life: Lifetime::new(at),
+        });
+    }
+
+    /// `VALIDATE CONSTRAINT name`: the check of that name is a validated one from
+    /// the next statement on.
+    fn validate_not_null_check(&mut self, at: &At<'_>, table: &ObjectKey, name: &Ident) {
+        let name = ObjectKey::from_ident(name);
+        let validated: Vec<NotNullCheck> = self
+            .not_null_checks
+            .iter()
+            .filter(|check| {
+                !check.validated
+                    && check.name.as_deref() == Some(name.name())
+                    && check.life.visible_at(at.index, at.section)
+                    && at.path.refers_to(table, &check.table)
+            })
+            .map(|check| NotNullCheck {
+                validated: true,
+                life: Lifetime::new(at),
+                ..check.clone()
+            })
+            .collect();
+        self.not_null_checks.extend(validated);
+    }
+
+    /// `DROP CONSTRAINT name`: the check of that name no longer proves anything.
+    fn drop_not_null_check(&mut self, at: &At<'_>, table: &ObjectKey, name: &Ident) {
+        let name = ObjectKey::from_ident(name);
+        for check in &mut self.not_null_checks {
+            if check.name.as_deref() == Some(name.name())
+                && check.life.visible_at(at.index, at.section)
+                && at.path.refers_to(table, &check.table)
+            {
+                check.life.remove(at.index);
+            }
+        }
+    }
+
+    /// Whether a validated check, that the same statement does not drop (the
+    /// names in `dropped`), proves `column` of `table` is never `NULL` at `at`.
+    pub(super) fn proves_not_null(&self, at: &At<'_>, table: &ObjectKey, column: &Ident, dropped: &[Ident]) -> bool {
+        let column = ObjectKey::from_ident(column);
+        let dropped: Vec<ObjectKey> = dropped.iter().map(ObjectKey::from_ident).collect();
+        self.not_null_checks.iter().any(|check| {
+            check.validated
+                && check.life.visible_at(at.index, at.section)
+                && at.path.refers_to(table, &check.table)
+                && check.columns.iter().any(|name| name == column.name())
+                && !dropped.iter().any(|name| check.name.as_deref() == Some(name.name()))
+        })
+    }
+
+    /// Record the lock a statement holds to the end of its transaction, or the
+    /// bulk data change it makes, unless it is on a table the file created.
+    fn record_event(&mut self, at: &At<'_>, stmt: &Statement) {
+        for shape in transaction_events::shapes(stmt) {
+            let created = ObjectKey::from_object_name(shape.table()).is_none_or(|key| self.creates_relation(at, &key));
+            if !created {
+                self.events.push(TransactionEvent::new(at, shape));
+            }
+        }
+    }
+
+    /// The statement whose lock the transaction of statement `at` has held since
+    /// before it, with no bulk data change in between.
+    pub(super) fn held_lock(&self, at: &At<'_>) -> Option<&str> {
+        self.events
+            .iter()
+            .filter(|event| event.is_visible_in(at))
+            .fold(None, |held, event| event.held_after(held))
     }
 
     /// `ALTER MATERIALIZED VIEW ... RENAME TO | SET SCHEMA`: the view is
@@ -964,6 +1097,7 @@ impl Facts {
         relocate_facts(&mut self.columns, at, table, &relocated);
         relocate_facts(&mut self.column_edits, at, table, &relocated);
         relocate_facts(&mut self.not_valid_constraints, at, table, &relocated);
+        relocate_facts(&mut self.not_null_checks, at, table, &relocated);
         relocate_facts(&mut self.populated, at, table, &relocated);
     }
 }
@@ -1042,6 +1176,7 @@ macro_rules! table_fact {
 table_fact!(DeclaredColumn);
 table_fact!(ColumnEdit);
 table_fact!(NotValidConstraint);
+table_fact!(NotNullCheck);
 table_fact!(PopulatedTable);
 
 /// The kinds of object a rename or a move of a table takes along: `ALTER TABLE`
@@ -1125,6 +1260,35 @@ fn table_name(factor: &TableFactor) -> Option<&ObjectName> {
     match factor {
         TableFactor::Table { name, .. } => Some(name),
         _ => None,
+    }
+}
+
+/// The columns `expr` is false for when they are `NULL`: those of an `IS NOT
+/// NULL` test, also under parentheses and as an operand of `AND`.
+fn not_null_columns(expr: &Expr) -> Vec<String> {
+    match expr {
+        Expr::Nested(inner) => not_null_columns(inner),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            let mut columns = not_null_columns(left);
+            columns.extend(not_null_columns(right));
+            columns
+        }
+        Expr::IsNotNull(inner) => match unparenthesized(inner) {
+            Expr::Identifier(column) => vec![ObjectKey::from_ident(column).name().to_string()],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn unparenthesized(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => unparenthesized(inner),
+        other => other,
     }
 }
 
