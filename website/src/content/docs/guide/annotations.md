@@ -201,6 +201,29 @@ value must be a neutral type: a scalar (`string`, `int64`, `float64`, `json`, ..
 `enum::<name>`, `composite::<name>`, or `json_typed<<type>>`. An unknown column or an invalid neutral
 type is an error. Use `@json` when you want a typed object from a JSON column.
 
+## @row
+
+Names the row type a query returns, so several queries can share one declaration.
+
+```sql
+-- @name GetUser
+-- @returns :one
+-- @row UserRow
+SELECT id, email FROM users WHERE id = $1;
+
+-- @name InsertUser
+-- @returns :one
+-- @row UserRow
+INSERT INTO users (id, email) VALUES ($1, $2) RETURNING id, email;
+```
+
+The TypeScript backends emit `UserRow` once and use it as the return type of both functions. The
+name is used verbatim and must be an identifier. `@row` needs `@returns :one`, `:opt` or `:many`
+(it is rejected on `:exec`, `:grouped` and the other commands) and may appear once per query. Two
+queries that declare the same name with different columns fail generation with an error naming
+both queries. Backends other than the TypeScript ones ignore `@row` and keep the per-query
+`<QueryName>Row` type.
+
 ## @deprecated
 
 Marks a query as deprecated. The generated code will include deprecation annotations in languages that support them.

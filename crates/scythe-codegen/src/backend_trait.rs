@@ -298,6 +298,34 @@ pub trait CodegenBackend: Send + Sync {
         self.generate_composite_def(composite)
     }
 
+    /// Generate declarations a query's generated code depends on that are not a type of its
+    /// own: a runtime helper function, for example.
+    ///
+    /// Each [`crate::NestedStructDef`] is keyed by `name`, and the file writer emits one
+    /// declaration per name however many queries return it, so every query that needs a
+    /// helper can simply carry it. Returns nothing by default; backends may override.
+    fn generate_support_defs(
+        &self,
+        analyzed: &AnalyzedQuery,
+        columns: &[ResolvedColumn],
+        params: &[ResolvedParam],
+    ) -> Result<Vec<crate::NestedStructDef>, ScytheError> {
+        let _ = (analyzed, columns, params);
+        Ok(Vec::new())
+    }
+
+    /// Whether the backend can write one module per query file
+    /// (`output_layout = "per_file"`).
+    ///
+    /// True for the TypeScript backends: the shared declarations move to a common module and
+    /// every other module imports what it uses with an ES module specifier. The
+    /// `javascript-*` JSDoc mode is excluded -- it has no `import type`, so a type shared
+    /// across modules would need a `@typedef` import per use -- and recognised by its `.js`
+    /// extension, the one thing [`Self::output_extension`] already decides.
+    fn supports_per_file_output(&self) -> bool {
+        self.manifest().backend.language == "typescript" && self.output_extension() == "ts"
+    }
+
     /// Generate a file-level header (imports, docstring, etc).
     /// Returns an empty string by default; backends may override.
     fn file_header(&self) -> String {

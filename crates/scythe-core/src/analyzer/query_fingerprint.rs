@@ -88,6 +88,8 @@ impl AnalyzedQuery {
     ///   `"exec"`, ...) -- already a stable, tested contract, since
     ///   `@returns :one` annotations parse through the exact inverse of
     ///   this `Display` impl.
+    /// - The row type name declared with `@row`, when there is one: it
+    ///   renames the generated row type every caller imports.
     /// - Each parameter's name and resolved (`neutral_type`) type, **in
     ///   positional order** -- positional order is semantic and is never
     ///   sorted. The name participates because backends emit it as the
@@ -162,6 +164,12 @@ where
             query.params.len(),
             query.columns.len()
         ));
+
+        // Emitted only when `@row` is declared, for the same reason as the nested-struct lines
+        // below: every query without one keeps its previous canonical form.
+        if let Some(row_name) = &query.row_name {
+            lines.push(format!("row\t{name}\t{}", escape_field(row_name)));
+        }
 
         for (idx, param) in query.params.iter().enumerate() {
             lines.push(param_line(&name, idx, param));
@@ -350,6 +358,25 @@ mod tests {
         assert_ne!(
             AnalyzedQuery::fingerprint_set([&a]),
             AnalyzedQuery::fingerprint_set([&b])
+        );
+    }
+
+    #[test]
+    fn test_row_name_participates_in_the_fingerprint() {
+        let plain = analyzed("-- @name GetUser\n-- @returns :one\nSELECT id FROM users WHERE id = $1;");
+        let named =
+            analyzed("-- @name GetUser\n-- @returns :one\n-- @row UserRow\nSELECT id FROM users WHERE id = $1;");
+        let renamed =
+            analyzed("-- @name GetUser\n-- @returns :one\n-- @row AccountRow\nSELECT id FROM users WHERE id = $1;");
+
+        assert_eq!(named.row_name.as_deref(), Some("UserRow"));
+        assert_ne!(
+            AnalyzedQuery::fingerprint_set([&plain]),
+            AnalyzedQuery::fingerprint_set([&named])
+        );
+        assert_ne!(
+            AnalyzedQuery::fingerprint_set([&named]),
+            AnalyzedQuery::fingerprint_set([&renamed])
         );
     }
 

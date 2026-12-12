@@ -47,6 +47,12 @@ pub struct AnalyzedQuery {
     /// computed over the serialized `AnalyzedQuery`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub nested_structs: Vec<NestedStructInfo>,
+    /// The row type name declared with `-- @row <TypeName>`, shared by every query that names it.
+    ///
+    /// `#[serde(default)]` so payloads serialized before this field existed keep
+    /// deserializing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub row_name: Option<String>,
 }
 
 impl AnalyzedQuery {

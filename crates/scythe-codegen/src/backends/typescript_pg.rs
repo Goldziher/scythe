@@ -7,6 +7,7 @@ use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::GroupedQueryFn;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
@@ -16,7 +17,8 @@ use crate::backends::typescript_common::{
     generate_ts_grouped_fold_body, generate_ts_interface_row_struct, generate_ts_json_composite_interface,
     generate_ts_many_row_remap, generate_ts_nested_interface, generate_ts_one_row_remap, generate_ts_union_row_struct,
     generate_zod_enum, generate_zod_grouped_structs, generate_zod_row_struct, generate_zod_union_row_struct,
-    js_fn_signature_line, parse_bool_option, ts_member_access, ts_property_key, ts_row_not_found_throw,
+    js_fn_signature_line, limit_offset_param_positions, parse_bool_option, ts_member_access, ts_property_key,
+    ts_row_not_found_throw, wrap_final_return_in_parse,
 };
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-pg.toml");
@@ -241,9 +243,10 @@ fn ts_composite_aware_row_access(columns: &[ResolvedColumn]) -> impl Fn(&str, &s
 ///
 /// node-postgres returns OID 20 as a **string** by default (it does not fit
 /// a JS `number` safely), so `String` is the only mapping that matches the
-/// driver out of the box. `Number` is the opt-out for callers who accept the
-/// precision loss; `Bigint` emits a `types.setTypeParser` helper that turns
-/// the driver's string into a real `bigint` (#293).
+/// driver out of the box. `Number` and `Bigint` change only the declared type;
+/// the value arrives converted only once the caller registers the parsers
+/// through the generated `registerScytheTypeParsers` helper (#293, #326), which
+/// is why both emit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum TsBigint {
     #[default]
@@ -272,6 +275,172 @@ impl TsBigint {
             Self::Bigint => "bigint",
         }
     }
+
+    /// The JS function that turns the driver's int8 text into this type, or `None` when the
+    /// driver's own string is already the declared type.
+    fn converter(self) -> Option<&'static str> {
+        match self {
+            Self::String => None,
+            Self::Number => Some("Number"),
+            Self::Bigint => Some("BigInt"),
+        }
+    }
+}
+
+/// Name `generate_support_defs` deduplicates the int8 parser helper under.
+const TYPE_PARSER_HELPER: &str = "registerScytheTypeParsers";
+
+/// `int8` and `int8[]` OIDs `registerScytheTypeParsers` installs a parser for.
+const INT8_OID: u32 = 20;
+const INT8_ARRAY_OID: u32 = 1016;
+
+/// How the `registerScytheTypeParsers` helper annotates its types: TypeScript syntax in a `.ts`
+/// module, JSDoc in a plain `.js` one. Everything else about the helper is shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperSyntax {
+    Ts,
+    Js,
+}
+
+impl HelperSyntax {
+    /// A parameter declaration: `name: type`, or just `name` where JSDoc carries the type.
+    fn param(self, name: &str, ty: &str) -> String {
+        match self {
+            Self::Ts => format!("{name}: {ty}"),
+            Self::Js => name.to_string(),
+        }
+    }
+
+    /// A function-body `const`/`let` declaration with its type, at `indent` tabs.
+    fn local(self, keyword: &str, name: &str, ty: &str, init: &str, indent: usize) -> Vec<String> {
+        let pad = "\t".repeat(indent);
+        match self {
+            Self::Ts => vec![format!("{pad}{keyword} {name}: {ty} = {init};")],
+            Self::Js => vec![
+                format!("{pad}/** @type {{{ty}}} */"),
+                format!("{pad}{keyword} {name} = {init};"),
+            ],
+        }
+    }
+
+    /// The declaration of the `ScytheTypeParsers` registry type.
+    fn registry_type(self) -> Vec<String> {
+        const SUMMARY: &str =
+            "The subset of `pg`'s `types` registry that `registerScytheTypeParsers` installs parsers on.";
+        const SIGNATURE: &str = "setTypeParser(oid: number, parseFn: (value: string) => unknown): void";
+        match self {
+            Self::Ts => vec![
+                format!("/** {SUMMARY} */"),
+                "export interface ScytheTypeParsers {".to_string(),
+                format!("\t{SIGNATURE};"),
+                "}".to_string(),
+            ],
+            Self::Js => vec![
+                "/**".to_string(),
+                format!(" * {SUMMARY}"),
+                format!(" * @typedef {{{{ {SIGNATURE} }}}} ScytheTypeParsers"),
+                " */".to_string(),
+            ],
+        }
+    }
+
+    /// The JSDoc tags of the exported function; TypeScript carries these in its signature.
+    fn doc_tags(self) -> &'static [&'static str] {
+        match self {
+            Self::Ts => &[],
+            Self::Js => &[
+                "@param {ScytheTypeParsers} parsers The registry to install the parsers on.",
+                "@returns {void}",
+            ],
+        }
+    }
+
+    fn signature(self) -> String {
+        let parsers = self.param("parsers", "ScytheTypeParsers");
+        let returns = match self {
+            Self::Ts => ": void",
+            Self::Js => "",
+        };
+        format!("export function {TYPE_PARSER_HELPER}({parsers}){returns} {{")
+    }
+}
+
+/// Matches one `{`, one `}` or one element of a PostgreSQL array literal. int8 elements are
+/// never quoted, so an element is whatever lies between braces and commas.
+const ARRAY_TOKEN_PATTERN: &str = "/[{}]|[^{},]+/g";
+
+/// The body of the `int8[]` parser: a stack walk over the tokens of `{1,NULL,{3}}`-style text,
+/// so arrays of any dimension, negative numbers and `NULL` elements come back as nested arrays.
+fn array_parser_lines(syntax: HelperSyntax, converter: &str) -> Vec<String> {
+    let mut lines = syntax.local("const", "stack", "unknown[][]", "[]", 2);
+    lines.extend(syntax.local("let", "result", "unknown[]", "[]", 2));
+    lines.push(format!(
+        "\t\tfor (const token of value.match({ARRAY_TOKEN_PATTERN}) ?? []) {{"
+    ));
+    lines.push("\t\t\tif (token === \"{\") {".to_string());
+    lines.extend(syntax.local("const", "list", "unknown[]", "[]", 4));
+    lines.extend([
+        "\t\t\t\tstack[stack.length - 1]?.push(list);".to_string(),
+        "\t\t\t\tstack.push(list);".to_string(),
+        "\t\t\t} else if (token === \"}\") {".to_string(),
+        "\t\t\t\tresult = stack.pop() ?? result;".to_string(),
+        "\t\t\t} else {".to_string(),
+        format!("\t\t\t\tstack[stack.length - 1]?.push(token === \"NULL\" ? null : {converter}(token));"),
+        "\t\t\t}".to_string(),
+        "\t\t}".to_string(),
+        "\t\treturn result;".to_string(),
+    ]);
+    lines
+}
+
+/// The `registerScytheTypeParsers` helper in `syntax`.
+///
+/// `ScytheTypeParsers` names the one method used instead of importing `pg`'s `types`: the
+/// `setTypeParser` overloads in `@types/pg` take a closed `TypeId` union that does not contain
+/// the `int8[]` OID, so `types.setTypeParser(1016, ...)` fails `tsc`. A method signature in a
+/// structural interface compares its parameters bivariantly, which accepts `pg`'s own `types`
+/// without a cast.
+///
+/// Nothing runs on import (#311): the parsers are installed only when the caller invokes the
+/// helper, on whichever registry it passes in.
+fn type_parser_helper(syntax: HelperSyntax, type_name: &str, converter: &str) -> String {
+    let value = syntax.param("value", "string");
+    let mut lines = syntax.registry_type();
+    lines.push(String::new());
+    lines.push(type_parser_helper_doc(type_name, syntax.doc_tags()));
+    lines.push(syntax.signature());
+    lines.push(format!(
+        "\tparsers.setTypeParser({INT8_OID}, ({value}) => {converter}(value));"
+    ));
+    lines.push(format!("\tparsers.setTypeParser({INT8_ARRAY_OID}, ({value}) => {{"));
+    lines.extend(array_parser_lines(syntax, converter));
+    lines.push("\t});".to_string());
+    lines.push("}".to_string());
+    lines.join("\n")
+}
+
+/// The doc comment of `registerScytheTypeParsers`, shared by both emit modes.
+///
+/// `type_name` is the JS type int8 values become (`bigint` or `number`); `tags` are extra
+/// JSDoc tag lines (`@param`, `@returns`) appended after the description.
+fn type_parser_helper_doc(type_name: &str, tags: &[&str]) -> String {
+    let mut lines = vec![
+        format!("Install the parsers that turn PostgreSQL `int8` and `int8[]` values into `{type_name}`."),
+        "node-postgres returns both as strings by default, so the `bigint` setting this module".to_string(),
+        "was generated with only holds once these parsers are registered.".to_string(),
+        String::new(),
+        "Call it once at startup, before the first query, with the registry to change:".to_string(),
+        "`import { types } from \"pg\"; registerScytheTypeParsers(types);`. `pg`'s own `types` is".to_string(),
+        "process-global, so that changes how every consumer of `pg` parses int8. Importing this".to_string(),
+        "module never registers anything.".to_string(),
+    ];
+    lines.extend(tags.iter().map(|tag| (*tag).to_string()));
+    let body = lines
+        .iter()
+        .map(|line| format!(" * {line}").trim_end().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("/**\n{body}\n */")
 }
 
 /// Transaction control a `:batch` helper applies to the client it is given.
@@ -342,6 +511,11 @@ pub struct TypescriptPgBackend {
     /// Transaction control a `:batch` helper applies (see
     /// [`TsBatchTransaction`]).
     batch_transaction: TsBatchTransaction,
+    /// Under `row_type = "zod"`, validate every returned row with its schema
+    /// (`Schema.parse(row)`) instead of trusting the driver's row type (#325).
+    /// Opt-in: the schemas describe the manifest's types, so a column whose
+    /// driver value differs from them would start to throw.
+    zod_parse: bool,
 }
 
 impl TypescriptPgBackend {
@@ -369,6 +543,7 @@ impl TypescriptPgBackend {
             js_mode: false,
             bigint: TsBigint::default(),
             batch_transaction: TsBatchTransaction::default(),
+            zod_parse: false,
         })
     }
 
@@ -414,6 +589,53 @@ impl TypescriptPgBackend {
             self.batch_transaction.doc_phrase()
         )
     }
+
+    /// Close a `:one`/`:opt`/`:many`/`:grouped` function body, first wrapping its final
+    /// `return` in the row schema's `.parse(...)` when `zod_parse` is on (#325). `many` selects
+    /// `z.array(Schema)` over `Schema`.
+    fn finish_row_fn(&self, out: &mut String, schema_base: &str, many: bool) -> Result<(), ScytheError> {
+        if self.zod_parse {
+            let schema = format!("{schema_base}Schema");
+            let parser = if many { format!("z.array({schema})") } else { schema };
+            let wrapped = wrap_final_return_in_parse(out, &parser)?;
+            *out = wrapped;
+        }
+        out.push('}');
+        Ok(())
+    }
+}
+
+/// Type the parameters that bound a row count (`LIMIT $N`, `OFFSET $N`, `FETCH FIRST $N ROWS`)
+/// as a plain `number`, whatever `bigint` is set to (#326).
+///
+/// The analyzer types those placeholders `int64`, which this backend maps to `string` by
+/// default. node-postgres sends a JS number as its text form, which PostgreSQL accepts for a
+/// `bigint` parameter, and a page size is the one value a caller always holds as a number.
+///
+/// Parameters are matched to the placeholders by position, never by name: `-- @param $2
+/// page_size` renames a parameter without changing what it binds. `params` is index-aligned
+/// with `analyzed.params`.
+fn retype_limit_offset_params(analyzed: &AnalyzedQuery, params: &[ResolvedParam]) -> Vec<ResolvedParam> {
+    let positions = limit_offset_param_positions(&analyzed.sql);
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            let binds_row_count = analyzed
+                .params
+                .get(index)
+                .is_some_and(|source| positions.contains(&source.position));
+            if !binds_row_count || param.neutral_type != "int64" {
+                return param.clone();
+            }
+            let full_type = if param.nullable { "number | null" } else { "number" };
+            ResolvedParam {
+                lang_type: "number".to_string(),
+                full_type: full_type.to_string(),
+                ..param.clone()
+            }
+        })
+        .collect()
 }
 
 impl CodegenBackend for TypescriptPgBackend {
@@ -467,46 +689,38 @@ impl CodegenBackend for TypescriptPgBackend {
         header
     }
 
-    fn file_header_for_results(&self, generated: &[crate::GeneratedCode]) -> String {
-        let mut header = self.file_header();
-        if self.bigint != TsBigint::Bigint {
-            return header;
+    /// The int8 parser helper (`bigint` set to `"bigint"` or `"number"`) is a support
+    /// declaration of the queries that return an int8 value, not part of the header: the file
+    /// writer emits it once per file, or once in the shared module of a per-file layout (#311,
+    /// #326). Parameters never need it -- a parser only converts what the driver returns.
+    fn generate_support_defs(
+        &self,
+        _analyzed: &AnalyzedQuery,
+        columns: &[ResolvedColumn],
+        _params: &[ResolvedParam],
+    ) -> Result<Vec<NestedStructDef>, ScytheError> {
+        // No runtime exists in structs-only output, so there is nothing to install a parser
+        // into.
+        let Some(converter) = self.bigint.converter().filter(|_| !self.structs_only) else {
+            return Ok(Vec::new());
+        };
+        if !columns
+            .iter()
+            .any(|column| crate::unwrap_containers(&column.neutral_type) == "int64")
+        {
+            return Ok(Vec::new());
         }
-        // No runtime exists in structs-only output, so there is nothing to
-        // install a parser into (and no driver import to build it from).
-        if self.structs_only {
-            return header;
-        }
-        let uses_bigint = generated.iter().any(|code| {
-            [
-                code.row_struct.as_deref(),
-                code.model_struct.as_deref(),
-                code.query_fn.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(code.nested_struct_defs.iter().map(|def| def.code.as_str()))
-            .any(|body| body.contains("bigint"))
-        });
-        if !uses_bigint {
-            return header;
-        }
-        header.push_str("import { types } from \"pg\";\n");
-        header
-            .push_str("types.setTypeParser(20, (value: string | null) => (value === null ? null : BigInt(value)));\n");
-        // ~keep node-postgres parses int8[] (`{1,2}`) through the same
-        // string-on-the-wire path as int8, including a literal `NULL` for a
-        // null element. The declared container type cannot express that null,
-        // but converting the values is still far better than handing back
-        // strings under a `bigint[]` type.
-        header.push_str(
-            "types.setTypeParser(1016, (value: string | null) => {\n\
-\tif (value === null) return null;\n\
-\tconst inner = value.slice(1, -1);\n\
-\treturn inner === \"\" ? [] : inner.split(\",\").map((item) => (item === \"NULL\" ? null : BigInt(item)));\n\
-});\n",
-        );
-        header
+        let type_name = self.bigint.manifest_type();
+        let syntax = if self.js_mode {
+            HelperSyntax::Js
+        } else {
+            HelperSyntax::Ts
+        };
+        let code = type_parser_helper(syntax, type_name, converter);
+        Ok(vec![NestedStructDef {
+            name: TYPE_PARSER_HELPER.to_string(),
+            code,
+        }])
     }
 
     fn generate_struct_decl(
@@ -537,6 +751,8 @@ impl CodegenBackend for TypescriptPgBackend {
         columns: &[ResolvedColumn],
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
+        let params = retype_limit_offset_params(analyzed, params);
+        let params = params.as_slice();
         if self.js_mode {
             return self.generate_query_fn_js(analyzed, struct_name, params);
         }
@@ -689,7 +905,7 @@ impl CodegenBackend for TypescriptPgBackend {
                         ));
                     }
                 }
-                let _ = write!(out, "}}");
+                self.finish_row_fn(&mut out, struct_name, false)?;
             }
             QueryCommand::Opt => {
                 let _ = writeln!(out, "/** Fetch a single {} or null. */", struct_name);
@@ -699,19 +915,25 @@ impl CodegenBackend for TypescriptPgBackend {
                     TsFieldCase::Snake => {
                         write_typed_query(&mut out, "\tconst { rows } = await ", struct_name, &sql, params);
                         let overrides = ts_composite_field_overrides(columns, "row");
-                        if overrides.is_empty() {
+                        if overrides.is_empty() && !self.zod_parse {
                             let _ = writeln!(out, "\treturn rows[0] ?? null;");
                         } else {
+                            // ~keep A schema parse needs the row bound to a name: `.parse(rows[0] ?? null)`
+                            // would hand the schema a null on a miss and throw instead of returning null.
                             let _ = writeln!(out, "\tconst row = rows[0];");
                             let _ = writeln!(out, "\tif (row === undefined) {{");
                             let _ = writeln!(out, "\t\treturn null;");
                             let _ = writeln!(out, "\t}}");
-                            let _ = writeln!(out, "\treturn {{");
-                            let _ = writeln!(out, "\t\t...row,");
-                            for (key, expr) in &overrides {
-                                let _ = writeln!(out, "\t\t{key}: {expr},");
+                            if overrides.is_empty() {
+                                let _ = writeln!(out, "\treturn row;");
+                            } else {
+                                let _ = writeln!(out, "\treturn {{");
+                                let _ = writeln!(out, "\t\t...row,");
+                                for (key, expr) in &overrides {
+                                    let _ = writeln!(out, "\t\t{key}: {expr},");
+                                }
+                                let _ = writeln!(out, "\t}};");
                             }
-                            let _ = writeln!(out, "\t}};");
                         }
                     }
                     TsFieldCase::Camel => {
@@ -732,7 +954,7 @@ impl CodegenBackend for TypescriptPgBackend {
                         ));
                     }
                 }
-                let _ = write!(out, "}}");
+                self.finish_row_fn(&mut out, struct_name, false)?;
             }
             QueryCommand::Many => {
                 let _ = writeln!(out, "/** Fetch all {} rows. */", struct_name);
@@ -768,7 +990,7 @@ impl CodegenBackend for TypescriptPgBackend {
                         ));
                     }
                 }
-                let _ = write!(out, "}}");
+                self.finish_row_fn(&mut out, struct_name, true)?;
             }
             QueryCommand::Batch => {
                 let batch_fn_name = format!("{}Batch", func_name);
@@ -903,7 +1125,8 @@ impl CodegenBackend for TypescriptPgBackend {
         let child_struct_name = request.child_struct_name;
         let parent_columns = request.parent_columns;
         let child_columns = request.child_columns;
-        let params = request.params;
+        let params = retype_limit_offset_params(request.analyzed, request.params);
+        let params = params.as_slice();
         let key_column = request.key_column;
 
         if self.structs_only {
@@ -963,7 +1186,7 @@ impl CodegenBackend for TypescriptPgBackend {
             ts_composite_aware_row_access(&all_columns),
         );
         out.push_str(&fold);
-        let _ = write!(out, "}}");
+        self.finish_row_fn(&mut out, parent_struct_name, true)?;
         Ok(out)
     }
 
@@ -1097,6 +1320,7 @@ impl CodegenBackend for TypescriptPgBackend {
                 "field_case",
                 "bigint",
                 "batch_transaction",
+                "zod_parse",
             ],
             options,
         )?;
@@ -1123,6 +1347,16 @@ impl CodegenBackend for TypescriptPgBackend {
         }
         if let Some(value) = options.get("batch_transaction") {
             self.batch_transaction = TsBatchTransaction::from_option(value)?;
+        }
+        if let Some(value) = options.get("zod_parse") {
+            self.zod_parse = parse_bool_option("zod_parse", value)?;
+        }
+        if self.zod_parse && self.row_type != TsRowType::Zod {
+            return Err(ScytheError::new(
+                ErrorCode::InvalidConfig,
+                "zod_parse = true needs row_type = \"zod\": there is no schema to parse rows with otherwise"
+                    .to_string(),
+            ));
         }
 
         // Plain `.js` has no `type`/`interface` alias syntax and no `as T`
@@ -1400,7 +1634,8 @@ impl TypescriptPgBackend {
         let child_struct_name = request.child_struct_name;
         let parent_columns = request.parent_columns;
         let child_columns = request.child_columns;
-        let params = request.params;
+        let params = retype_limit_offset_params(request.analyzed, request.params);
+        let params = params.as_slice();
         let key_column = request.key_column;
 
         if self.structs_only {
@@ -1492,7 +1727,7 @@ impl TypescriptPgBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::TypescriptPgBackend;
+    use super::{HelperSyntax, TypescriptPgBackend, type_parser_helper};
     use crate::backend_trait::CodegenBackend;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
@@ -2554,8 +2789,91 @@ mod tests {
         assert!(row.contains("value: number;"), "got:\n{row}");
     }
 
+    /// The exact helper emitted for `bigint = "bigint"` in a `.ts` module.
+    const TS_BIGINT_PARSER_HELPER: &str = r#"/** The subset of `pg`'s `types` registry that `registerScytheTypeParsers` installs parsers on. */
+export interface ScytheTypeParsers {
+	setTypeParser(oid: number, parseFn: (value: string) => unknown): void;
+}
+
+/**
+ * Install the parsers that turn PostgreSQL `int8` and `int8[]` values into `bigint`.
+ * node-postgres returns both as strings by default, so the `bigint` setting this module
+ * was generated with only holds once these parsers are registered.
+ *
+ * Call it once at startup, before the first query, with the registry to change:
+ * `import { types } from "pg"; registerScytheTypeParsers(types);`. `pg`'s own `types` is
+ * process-global, so that changes how every consumer of `pg` parses int8. Importing this
+ * module never registers anything.
+ */
+export function registerScytheTypeParsers(parsers: ScytheTypeParsers): void {
+	parsers.setTypeParser(20, (value: string) => BigInt(value));
+	parsers.setTypeParser(1016, (value: string) => {
+		const stack: unknown[][] = [];
+		let result: unknown[] = [];
+		for (const token of value.match(/[{}]|[^{},]+/g) ?? []) {
+			if (token === "{") {
+				const list: unknown[] = [];
+				stack[stack.length - 1]?.push(list);
+				stack.push(list);
+			} else if (token === "}") {
+				result = stack.pop() ?? result;
+			} else {
+				stack[stack.length - 1]?.push(token === "NULL" ? null : BigInt(token));
+			}
+		}
+		return result;
+	});
+}"#;
+
+    /// The exact helper emitted for `bigint = "bigint"` in a `.js` module.
+    const JS_BIGINT_PARSER_HELPER: &str = r#"/**
+ * The subset of `pg`'s `types` registry that `registerScytheTypeParsers` installs parsers on.
+ * @typedef {{ setTypeParser(oid: number, parseFn: (value: string) => unknown): void }} ScytheTypeParsers
+ */
+
+/**
+ * Install the parsers that turn PostgreSQL `int8` and `int8[]` values into `bigint`.
+ * node-postgres returns both as strings by default, so the `bigint` setting this module
+ * was generated with only holds once these parsers are registered.
+ *
+ * Call it once at startup, before the first query, with the registry to change:
+ * `import { types } from "pg"; registerScytheTypeParsers(types);`. `pg`'s own `types` is
+ * process-global, so that changes how every consumer of `pg` parses int8. Importing this
+ * module never registers anything.
+ * @param {ScytheTypeParsers} parsers The registry to install the parsers on.
+ * @returns {void}
+ */
+export function registerScytheTypeParsers(parsers) {
+	parsers.setTypeParser(20, (value) => BigInt(value));
+	parsers.setTypeParser(1016, (value) => {
+		/** @type {unknown[][]} */
+		const stack = [];
+		/** @type {unknown[]} */
+		let result = [];
+		for (const token of value.match(/[{}]|[^{},]+/g) ?? []) {
+			if (token === "{") {
+				/** @type {unknown[]} */
+				const list = [];
+				stack[stack.length - 1]?.push(list);
+				stack.push(list);
+			} else if (token === "}") {
+				result = stack.pop() ?? result;
+			} else {
+				stack[stack.length - 1]?.push(token === "NULL" ? null : BigInt(token));
+			}
+		}
+		return result;
+	});
+}"#;
+
+    fn support_def_names(code: &crate::GeneratedCode) -> Vec<&str> {
+        code.support_defs.iter().map(|def| def.name.as_str()).collect()
+    }
+
+    /// #311: the parsers are installed by an exported helper the caller invokes, never as a
+    /// side effect of importing the generated module.
     #[test]
-    fn test_bigint_option_bigint_emits_a_type_parser() {
+    fn test_bigint_option_bigint_emits_an_explicit_parser_helper() {
         let backend = backend_with(&[("bigint", "bigint")]);
         let result = crate::generate_with_backend(&probe_query("int64"), &backend).unwrap();
         assert!(
@@ -2563,13 +2881,310 @@ mod tests {
             "got:\n{:?}",
             result.row_struct
         );
+        assert_eq!(support_def_names(&result), ["registerScytheTypeParsers"]);
+
+        assert_eq!(result.support_defs[0].code, TS_BIGINT_PARSER_HELPER);
+    }
+
+    #[test]
+    fn test_bigint_option_bigint_no_longer_touches_the_file_header() {
+        let backend = backend_with(&[("bigint", "bigint")]);
+        let result = crate::generate_with_backend(&probe_query("int64"), &backend).unwrap();
         let header = backend.file_header_for_results(&[result]);
+        assert_eq!(header, backend.file_header());
+        assert!(!header.contains("setTypeParser"), "got:\n{header}");
+        assert!(!header.contains("import { types }"), "got:\n{header}");
+    }
+
+    /// #326: `bigint = "number"` only retyped the column before, so the declared `number` was
+    /// a string at runtime.
+    #[test]
+    fn test_bigint_option_number_emits_a_number_parser_helper() {
+        let backend = backend_with(&[("bigint", "number")]);
+        let result = crate::generate_with_backend(&probe_query("int64"), &backend).unwrap();
+        assert_eq!(support_def_names(&result), ["registerScytheTypeParsers"]);
+
+        let helper = &result.support_defs[0].code;
         assert!(
-            header.contains("import { types } from \"pg\";"),
-            "must import the runtime `types` export; got:\n{header}"
+            helper.contains("\tparsers.setTypeParser(20, (value: string) => Number(value));"),
+            "got:\n{helper}"
         );
-        assert!(header.contains("setTypeParser(20"), "got:\n{header}");
-        assert!(header.contains("setTypeParser(1016"), "got:\n{header}");
+        assert!(
+            helper.contains("token === \"NULL\" ? null : Number(token)"),
+            "got:\n{helper}"
+        );
+        assert!(helper.contains("into `number`"), "got:\n{helper}");
+    }
+
+    /// A value of the emitted `int8[]` parser's result: an element or a nested array.
+    #[derive(Debug, PartialEq)]
+    enum Parsed {
+        Null,
+        Number(i64),
+        List(Vec<Parsed>),
+    }
+
+    /// The tokens `ARRAY_TOKEN_PATTERN` (`/[{}]|[^{},]+/g`) matches in `text`.
+    fn array_tokens(text: &str) -> Vec<&str> {
+        let mut tokens = Vec::new();
+        let mut rest = text;
+        while let Some(first) = rest.chars().next() {
+            let len = match first {
+                '{' | '}' => 1,
+                ',' => {
+                    rest = &rest[1..];
+                    continue;
+                }
+                _ => rest.find(['{', '}', ',']).unwrap_or(rest.len()),
+            };
+            tokens.push(&rest[..len]);
+            rest = &rest[len..];
+        }
+        tokens
+    }
+
+    /// The emitted `int8[]` parser, step for step: the same tokens and stack walk, with a `NULL`
+    /// token becoming `null` and any other the number the converter would build.
+    fn model_int8_array_parser(text: &str) -> Parsed {
+        let mut stack: Vec<Vec<Parsed>> = Vec::new();
+        let mut result = Parsed::List(Vec::new());
+        for token in array_tokens(text) {
+            match token {
+                "{" => stack.push(Vec::new()),
+                "}" => {
+                    if let Some(list) = stack.pop() {
+                        match stack.last_mut() {
+                            Some(parent) => parent.push(Parsed::List(list)),
+                            None => result = Parsed::List(list),
+                        }
+                    }
+                }
+                element => {
+                    let value = if element == "NULL" {
+                        Parsed::Null
+                    } else {
+                        Parsed::Number(element.parse().unwrap())
+                    };
+                    stack.last_mut().expect("an element lies inside braces").push(value);
+                }
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn test_int8_array_parser_algorithm_handles_empty_null_nested_and_negative_arrays() {
+        use Parsed::{List, Null, Number};
+        let cases = [
+            ("{}", List(vec![])),
+            ("{NULL}", List(vec![Null])),
+            (
+                "{{1,2},{3,4}}",
+                List(vec![List(vec![Number(1), Number(2)]), List(vec![Number(3), Number(4)])]),
+            ),
+            ("{-1}", List(vec![Number(-1)])),
+            ("{1,NULL,-3}", List(vec![Number(1), Null, Number(-3)])),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(model_int8_array_parser(text), expected, "{text}");
+        }
+    }
+
+    /// The model above mirrors the emitted walk; this pins the emitted lines it mirrors.
+    #[test]
+    fn test_int8_array_parser_emits_the_walk_the_model_follows() {
+        let helper = type_parser_helper(HelperSyntax::Ts, "number", "Number");
+
+        for line in [
+            "value.match(/[{}]|[^{},]+/g) ?? []",
+            "stack[stack.length - 1]?.push(list);",
+            "result = stack.pop() ?? result;",
+            "token === \"NULL\" ? null : Number(token)",
+        ] {
+            assert!(helper.contains(line), "missing `{line}` in:\n{helper}");
+        }
+    }
+
+    #[test]
+    fn test_parser_helper_follows_the_int8_columns_of_the_query() {
+        let cases = [
+            ("string", "int64", false),
+            ("number", "int32", false),
+            ("bigint", "string", false),
+            ("number", "int64", true),
+            ("bigint", "array<int64>", true),
+            ("bigint", "nullable<int64>", true),
+            ("bigint", "array<nullable<int64>>", true),
+        ];
+        for (bigint, neutral, expects_helper) in cases {
+            let backend = backend_with(&[("bigint", bigint)]);
+            let result = crate::generate_with_backend(&probe_query(neutral), &backend).unwrap();
+            assert_eq!(
+                !result.support_defs.is_empty(),
+                expects_helper,
+                "bigint = {bigint}, column {neutral}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parser_helper_is_omitted_from_structs_only_output() {
+        let backend = backend_with(&[("bigint", "bigint"), ("structs_only", "true")]);
+        let result = crate::generate_with_backend(&probe_query("int64"), &backend).unwrap();
+        assert!(result.support_defs.is_empty());
+    }
+
+    #[test]
+    fn test_js_mode_parser_helper_is_plain_javascript_with_jsdoc_types() {
+        let mut backend = js_backend();
+        backend
+            .apply_options(&std::collections::HashMap::from([(
+                "bigint".to_string(),
+                "bigint".to_string(),
+            )]))
+            .unwrap();
+        let result = crate::generate_with_backend(&probe_query("int64"), &backend).unwrap();
+        assert_eq!(support_def_names(&result), ["registerScytheTypeParsers"]);
+
+        let helper = &result.support_defs[0].code;
+        assert_eq!(helper, JS_BIGINT_PARSER_HELPER);
+        let code_lines: Vec<&str> = helper
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| !(line.starts_with("/**") || line.starts_with('*')))
+            .collect();
+        for annotation in ["(value: ", ": unknown", ": void", ": ScytheTypeParsers", "interface "] {
+            assert!(
+                code_lines.iter().all(|line| !line.contains(annotation)),
+                "TypeScript annotation `{annotation}` outside a comment in a .js file; got:\n{code_lines:?}"
+            );
+        }
+    }
+
+    /// A `:many` query with three `int64` parameters, in positions 1 to 3, named `names`.
+    fn paged_query(sql: &str, names: [&str; 3]) -> AnalyzedQuery {
+        AnalyzedQuery::build(|q| {
+            q.name = "PageUsers".to_string();
+            q.command = QueryCommand::Many;
+            q.sql = sql.to_string();
+            q.columns = vec![AnalyzedColumn {
+                name: "id".to_string(),
+                neutral_type: "int32".to_string(),
+                nullable: false,
+                ..Default::default()
+            }];
+            q.params = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| AnalyzedParam {
+                    name: (*name).to_string(),
+                    neutral_type: "int64".to_string(),
+                    nullable: false,
+                    position: i64::try_from(index).unwrap() + 1,
+                    source_relation: None,
+                })
+                .collect();
+        })
+    }
+
+    fn limit_query() -> AnalyzedQuery {
+        paged_query(
+            "SELECT id FROM users WHERE id > $1 ORDER BY id LIMIT $2 OFFSET $3",
+            ["after_id", "limit_val", "offset_val"],
+        )
+    }
+
+    /// #326: a page size is always a JS number, whatever `bigint` is set to; an int8 value
+    /// compared in a `WHERE` keeps the configured type.
+    #[test]
+    fn test_limit_and_offset_params_are_numbers_under_every_bigint_setting() {
+        for (bigint, other_type) in [("string", "string"), ("number", "number"), ("bigint", "bigint")] {
+            let backend = backend_with(&[("bigint", bigint)]);
+            let result = crate::generate_with_backend(&limit_query(), &backend).unwrap();
+            let query_fn = result.query_fn.as_deref().unwrap();
+            assert!(
+                query_fn.contains(&format!("after_id: {other_type}")),
+                "bigint = {bigint}; got:\n{query_fn}"
+            );
+            assert!(
+                query_fn.contains("limit_val: number"),
+                "bigint = {bigint}; got:\n{query_fn}"
+            );
+            assert!(
+                query_fn.contains("offset_val: number"),
+                "bigint = {bigint}; got:\n{query_fn}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_limit_param_is_a_number_in_js_mode() {
+        let result = crate::generate_with_backend(&limit_query(), &js_backend()).unwrap();
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(query_fn.contains("@param {number} limit_val"), "got:\n{query_fn}");
+        assert!(query_fn.contains("@param {string} after_id"), "got:\n{query_fn}");
+    }
+
+    /// `-- @param $2 page_size` renames a parameter without changing what it binds.
+    #[test]
+    fn test_row_count_params_are_matched_by_position_not_name() {
+        let query = paged_query(
+            "SELECT id FROM users WHERE id > $1 LIMIT $2 OFFSET $3",
+            ["limit_val", "page_size", "skip"],
+        );
+        let query_fn = crate::generate_with_backend(&query, &TypescriptPgBackend::new("postgresql").unwrap())
+            .unwrap()
+            .query_fn
+            .unwrap();
+
+        assert!(query_fn.contains("limit_val: string"), "got:\n{query_fn}");
+        assert!(query_fn.contains("page_size: number"), "got:\n{query_fn}");
+        assert!(query_fn.contains("skip: number"), "got:\n{query_fn}");
+    }
+
+    #[test]
+    fn test_only_parameters_that_bind_a_row_count_become_numbers() {
+        let cases = [
+            (
+                "SELECT id FROM users WHERE id > $1 LIMIT ALL OFFSET $3",
+                [false, false, true],
+            ),
+            (
+                "SELECT id FROM users WHERE id > $1 -- LIMIT $2\nLIMIT $3",
+                [false, false, true],
+            ),
+            (
+                "SELECT id FROM users WHERE note = 'LIMIT $2' AND id > $1 LIMIT $3",
+                [false, false, true],
+            ),
+            (
+                "SELECT id FROM users WHERE id > $1 /* OFFSET $2 */ LIMIT $3",
+                [false, false, true],
+            ),
+            (
+                "SELECT id FROM users WHERE id > $1 OFFSET $2 ROWS FETCH FIRST $3 ROWS ONLY",
+                [false, true, true],
+            ),
+            (
+                "SELECT id FROM users WHERE id > $1 AND id < $2 AND id <> $3",
+                [false, false, false],
+            ),
+        ];
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        for (sql, are_numbers) in cases {
+            let query = paged_query(sql, ["first", "second", "third"]);
+            let query_fn = crate::generate_with_backend(&query, &backend)
+                .unwrap()
+                .query_fn
+                .unwrap();
+            for (name, is_number) in ["first", "second", "third"].into_iter().zip(are_numbers) {
+                let expected = format!("{name}: {}", if is_number { "number" } else { "string" });
+                assert!(
+                    query_fn.contains(&expected),
+                    "{sql}: expected `{expected}`; got:\n{query_fn}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2692,6 +3307,210 @@ mod tests {
         assert!(
             query_fn.contains("client: Pick<PoolClient, \"query\">"),
             "got:\n{query_fn}"
+        );
+    }
+
+    fn users_query(name: &str, command: QueryCommand) -> AnalyzedQuery {
+        AnalyzedQuery::build(|q| {
+            q.name = name.to_string();
+            q.command = command;
+            q.sql = "SELECT id, email FROM users".to_string();
+            q.columns = ["id", "email"]
+                .iter()
+                .zip(["int32", "string"])
+                .map(|(column, neutral)| AnalyzedColumn {
+                    name: (*column).to_string(),
+                    neutral_type: neutral.to_string(),
+                    nullable: false,
+                    ..Default::default()
+                })
+                .collect();
+        })
+    }
+
+    fn query_fn_for(backend: &TypescriptPgBackend, name: &str, command: QueryCommand) -> String {
+        crate::generate_with_backend(&users_query(name, command), backend)
+            .unwrap()
+            .query_fn
+            .unwrap()
+    }
+
+    /// #325: the generated schemas used to be documentation only.
+    #[test]
+    fn test_zod_parse_validates_every_row_command() {
+        let backend = backend_with(&[("row_type", "zod"), ("zod_parse", "true")]);
+
+        let one = query_fn_for(&backend, "GetUser", QueryCommand::One);
+        assert!(
+            one.ends_with("\tconst row = rows[0];\n\tif (row === undefined) {\n\t\tthrow new Error(\"no row found for query: GetUser\");\n\t}\n\treturn GetUserRowSchema.parse(row);\n}"),
+            "got:\n{one}"
+        );
+
+        let opt = query_fn_for(&backend, "FindUser", QueryCommand::Opt);
+        assert!(
+            opt.ends_with("\tconst row = rows[0];\n\tif (row === undefined) {\n\t\treturn null;\n\t}\n\treturn FindUserRowSchema.parse(row);\n}"),
+            "a miss must return null, not feed undefined to the schema; got:\n{opt}"
+        );
+
+        let many = query_fn_for(&backend, "ListUsers", QueryCommand::Many);
+        assert!(
+            many.ends_with("\treturn z.array(ListUsersRowSchema).parse(rows);\n}"),
+            "got:\n{many}"
+        );
+    }
+
+    #[test]
+    fn test_zod_row_type_without_zod_parse_keeps_returning_the_driver_rows() {
+        let backend = backend_with(&[("row_type", "zod")]);
+        for (name, command) in [
+            ("GetUser", QueryCommand::One),
+            ("FindUser", QueryCommand::Opt),
+            ("ListUsers", QueryCommand::Many),
+        ] {
+            let query_fn = query_fn_for(&backend, name, command);
+            assert!(!query_fn.contains(".parse("), "{name}; got:\n{query_fn}");
+        }
+    }
+
+    #[test]
+    fn test_zod_parse_wraps_the_camel_case_remap() {
+        let backend = backend_with(&[("row_type", "zod"), ("zod_parse", "true"), ("field_case", "camelCase")]);
+
+        let one = query_fn_for(&backend, "GetUser", QueryCommand::One);
+        assert!(one.contains("\treturn GetUserRowSchema.parse({\n"), "got:\n{one}");
+        assert!(one.ends_with("\t});\n}"), "got:\n{one}");
+
+        let many = query_fn_for(&backend, "ListUsers", QueryCommand::Many);
+        assert!(
+            many.contains("\treturn z.array(ListUsersRowSchema).parse(rows.map((row) => ({\n"),
+            "got:\n{many}"
+        );
+        assert!(many.ends_with("\t})));\n}"), "got:\n{many}");
+    }
+
+    #[test]
+    fn test_zod_parse_validates_grouped_rows() {
+        let backend = backend_with(&[("row_type", "zod"), ("zod_parse", "true")]);
+        let result = crate::generate_with_backend(&make_grouped_query(), &backend).unwrap();
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(
+            query_fn.ends_with("\treturn z.array(GetUsersWithOrdersRowSchema).parse(result);\n}"),
+            "got:\n{query_fn}"
+        );
+    }
+
+    #[test]
+    fn test_zod_parse_requires_the_zod_row_type() {
+        for options in [
+            vec![("zod_parse", "true")],
+            vec![("row_type", "interface"), ("zod_parse", "true")],
+        ] {
+            let mut backend = TypescriptPgBackend::new("postgresql").unwrap();
+            let options: std::collections::HashMap<String, String> = options
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            let err = backend
+                .apply_options(&options)
+                .expect_err("zod_parse without row_type = zod must be rejected");
+            assert_eq!(err.code, scythe_core::errors::ErrorCode::InvalidConfig);
+            assert!(err.message.contains("row_type"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_zod_parse_false_needs_no_zod_row_type() {
+        let backend = backend_with(&[("zod_parse", "false")]);
+        let query_fn = query_fn_for(&backend, "GetUser", QueryCommand::One);
+        assert!(!query_fn.contains(".parse("), "got:\n{query_fn}");
+    }
+
+    #[test]
+    fn test_zod_parse_rejects_a_non_boolean_value() {
+        let mut backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let err = backend
+            .apply_options(&std::collections::HashMap::from([
+                ("row_type".to_string(), "zod".to_string()),
+                ("zod_parse".to_string(), "sometimes".to_string()),
+            ]))
+            .expect_err("a non-boolean zod_parse must be rejected");
+        assert_eq!(err.code, scythe_core::errors::ErrorCode::InvalidConfig);
+        assert!(err.message.contains("zod_parse"), "{err}");
+    }
+
+    #[test]
+    fn test_js_mode_rejects_zod_parse() {
+        let mut backend = js_backend();
+        let err = backend
+            .apply_options(&std::collections::HashMap::from([(
+                "zod_parse".to_string(),
+                "true".to_string(),
+            )]))
+            .expect_err("javascript-pg has no zod schemas to parse with");
+        assert_eq!(err.code, scythe_core::errors::ErrorCode::InvalidConfig);
+    }
+
+    fn named_users_query(name: &str, row_name: &str) -> AnalyzedQuery {
+        let mut query = users_query(name, QueryCommand::One);
+        query.row_name = Some(row_name.to_string());
+        query
+    }
+
+    /// #324: queries naming one row type share a single declaration, and the functions use it.
+    #[test]
+    fn test_named_row_type_is_shared_and_used_by_the_query_fns() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let get = crate::generate_with_backend(&named_users_query("GetUser", "UserRow"), &backend).unwrap();
+        let insert = crate::generate_with_backend(&named_users_query("InsertUser", "UserRow"), &backend).unwrap();
+
+        let row = get.row_struct.as_deref().unwrap();
+        assert!(row.contains("export interface UserRow {"), "got:\n{row}");
+        assert_eq!(
+            get.row_struct, insert.row_struct,
+            "one declaration, rendered identically"
+        );
+        assert!(get.query_fn.as_deref().unwrap().contains("Promise<UserRow>"));
+        assert!(insert.query_fn.as_deref().unwrap().contains("Promise<UserRow>"));
+        assert!(!row.contains("GetUserRow"), "got:\n{row}");
+    }
+
+    #[test]
+    fn test_named_row_type_renders_a_zod_schema_under_the_shared_name() {
+        let backend = backend_with(&[("row_type", "zod"), ("zod_parse", "true")]);
+        let result = crate::generate_with_backend(&named_users_query("GetUser", "UserRow"), &backend).unwrap();
+        let row = result.row_struct.as_deref().unwrap();
+        assert!(row.contains("export const UserRowSchema = z.object({"), "got:\n{row}");
+        assert!(
+            row.contains("export type UserRow = z.infer<typeof UserRowSchema>;"),
+            "got:\n{row}"
+        );
+        assert!(
+            result
+                .query_fn
+                .as_deref()
+                .unwrap()
+                .contains("return UserRowSchema.parse(row);")
+        );
+    }
+
+    #[test]
+    fn test_named_row_type_applies_to_javascript_pg_too() {
+        let result = crate::generate_with_backend(&named_users_query("GetUser", "UserRow"), &js_backend()).unwrap();
+        assert!(
+            result
+                .row_struct
+                .as_deref()
+                .unwrap()
+                .contains("@typedef {object} UserRow"),
+            "got:\n{:?}",
+            result.row_struct
+        );
+        assert!(
+            result
+                .query_fn
+                .as_deref()
+                .unwrap()
+                .contains("@returns {Promise<UserRow>}")
         );
     }
 }

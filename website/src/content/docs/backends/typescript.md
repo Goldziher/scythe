@@ -322,7 +322,9 @@ export type GetUserOrdersRow = {
 | `outer_join_unions` | `true`, `false` | `false` | Discriminated unions for outer-join nullability instead of independent optionals |
 | `structs_only` | `true`, `false` | `false` | Emit only row types (interfaces/Zod schemas, enums, composites) -- no query functions, no driver import |
 | `field_case` | `snake_case`, `camelCase` | `snake_case` | Case convention for generated row/interface field names and function parameter names. Quoted SQL identifiers keep their literal casing either way |
-| `bigint` (`typescript-pg`) | `string`, `number`, `bigint` | `string` | Type node-postgres `int8` values. The driver returns a string by default; `number` accepts the precision loss, and `bigint` emits a `types.setTypeParser` helper |
+| `bigint` (`typescript-pg`) | `string`, `number`, `bigint` | `string` | Type node-postgres `int8` values. The driver returns a string by default; `number` and `bigint` emit an exported `registerScytheTypeParsers(types)` helper to call once at start-up (with `output_layout = "per_file"` it lives in `_common`) |
+| `zod_parse` (`typescript-pg`) | `true`, `false` | `false` | With `row_type = "zod"`, return `Schema.parse(row)` instead of casting the driver result |
+| `output_layout` | `single`, `per_file` | `single` | `per_file` writes one module per query file plus `_common.ts`. Not available in `javascript-*` modes |
 | `batch_transaction` (`typescript-pg`) | `savepoint`, `begin`, `none` | `savepoint` | What a `:batch` helper does with the client's transaction. `savepoint` joins the caller's transaction, `begin` opens its own, `none` leaves it entirely to the caller |
 
 `structs_only` is supported by every TypeScript backend, including `typescript-postgres`, `typescript-pg`, and `typescript-kysely`. Combined with `row_type = "zod"` it produces a types-only package with no driver dependency:
@@ -336,7 +338,7 @@ structs_only = "true"
 ```
 
 Every key besides those listed above is rejected -- an unrecognized option aborts generation with a
-"did you mean" suggestion rather than being silently ignored. `bigint` and `batch_transaction` are
+"did you mean" suggestion rather than being silently ignored. `bigint`, `zod_parse` and `batch_transaction` are
 accepted only by `typescript-pg` (and its `javascript-pg` JSDoc mode). See
 [`field_case`](/scythe/guide/configuration/#field_case) in the Configuration guide for the
 runtime-remap behavior it triggers and its collision-detection error.
