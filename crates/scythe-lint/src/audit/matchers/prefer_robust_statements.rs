@@ -10,8 +10,17 @@
 //!   and `DROP CONSTRAINT` without `IF EXISTS`.
 //!
 //! Emits one hit per statement, or per `ALTER TABLE` action. Bindings:
-//! `statement` (the statement as the message names it) and `clause` (`IF NOT
-//! EXISTS` or `IF EXISTS`).
+//! `statement` (the statement as the message names it), `clause` (`IF NOT
+//! EXISTS` or `IF EXISTS`) and `advice` (how to make the statement re-runnable).
+//! Two `CREATE INDEX` forms get other advice than the clause:
+//!
+//! - `CREATE INDEX CONCURRENTLY` that fails leaves an invalid index behind, and
+//!   `IF NOT EXISTS` would skip it on the retry (the name exists), keeping the
+//!   invalid index; the advice is to run `DROP INDEX CONCURRENTLY IF EXISTS`
+//!   first.
+//! - An unnamed `CREATE INDEX` cannot take `IF NOT EXISTS`: the grammar of
+//!   PostgreSQL requires a name there (`gram.y`, the `IF_P NOT EXISTS name`
+//!   alternative of `IndexStmt`), so the advice is to name the index.
 //!
 //! Only a statement that is not inside a transaction is judged. In a
 //! transaction (an explicit `BEGIN` ... `COMMIT`, or the one the migration
@@ -22,7 +31,7 @@
 //! and fails midway leaves the database half migrated; the retry then stops at
 //! the first statement that already took effect.
 
-use sqlparser::ast::{AlterTableOperation, ObjectName, SchemaName, Statement};
+use sqlparser::ast::{AlterTableOperation, CreateIndex, ObjectName, SchemaName, Statement};
 
 use crate::audit::file_context::TransactionState;
 use crate::audit::registry::MatcherHit;
@@ -37,47 +46,73 @@ pub fn match_prefer_robust_statements(ctx: &LintContext<'_>, _args: &toml::Table
     }
     fragile_parts(ctx.stmt)
         .into_iter()
-        .map(|(statement, clause)| {
-            let mut hit = MatcherHit::with_binding("statement", statement);
-            hit.bindings.insert("clause".to_string(), clause.to_string());
+        .map(|fragile| {
+            let mut hit = MatcherHit::with_binding("statement", fragile.statement);
+            hit.bindings.insert("clause".to_string(), fragile.clause.to_string());
+            hit.bindings.insert("advice".to_string(), fragile.advice);
             hit
         })
         .collect()
 }
 
-/// The statement, or each action of an `ALTER TABLE`, that has no guard, with
-/// the guard it lacks.
-fn fragile_parts(stmt: &Statement) -> Vec<(String, &'static str)> {
+/// A statement, or an `ALTER TABLE` action, that fails on a second run.
+struct Fragile {
+    statement: String,
+    /// The guard the statement lacks.
+    clause: &'static str,
+    advice: String,
+}
+
+impl Fragile {
+    /// A statement that the guard `clause` makes re-runnable.
+    fn guardable(statement: String, clause: &'static str) -> Self {
+        let advice = format!("add `{clause}` so the migration can be re-run");
+        Self {
+            statement,
+            clause,
+            advice,
+        }
+    }
+}
+
+/// The statement, or each action of an `ALTER TABLE`, that has no guard.
+fn fragile_parts(stmt: &Statement) -> Vec<Fragile> {
     match stmt {
         Statement::CreateTable(create) if !create.if_not_exists => {
-            vec![(format!("CREATE TABLE {}", create.name), IF_NOT_EXISTS)]
+            vec![Fragile::guardable(
+                format!("CREATE TABLE {}", create.name),
+                IF_NOT_EXISTS,
+            )]
         }
-        Statement::CreateIndex(create) if !create.if_not_exists => {
-            let name = create
-                .name
-                .as_ref()
-                .map_or_else(|| "an unnamed index".to_string(), ObjectName::to_string);
-            vec![(format!("CREATE INDEX {name}"), IF_NOT_EXISTS)]
-        }
+        Statement::CreateIndex(create) if !create.if_not_exists => vec![fragile_index(create)],
         Statement::CreateExtension(create) if !create.if_not_exists => {
-            vec![(format!("CREATE EXTENSION {}", create.name), IF_NOT_EXISTS)]
+            vec![Fragile::guardable(
+                format!("CREATE EXTENSION {}", create.name),
+                IF_NOT_EXISTS,
+            )]
         }
         Statement::CreateSchema {
             schema_name,
             if_not_exists: false,
             ..
-        } => vec![(format!("CREATE SCHEMA {}", schema_label(schema_name)), IF_NOT_EXISTS)],
+        } => vec![Fragile::guardable(
+            format!("CREATE SCHEMA {}", schema_label(schema_name)),
+            IF_NOT_EXISTS,
+        )],
         Statement::CreateSequence {
             name,
             if_not_exists: false,
             ..
-        } => vec![(format!("CREATE SEQUENCE {name}"), IF_NOT_EXISTS)],
+        } => vec![Fragile::guardable(format!("CREATE SEQUENCE {name}"), IF_NOT_EXISTS)],
         Statement::Drop {
             object_type,
             if_exists: false,
             names,
             ..
-        } => vec![(format!("DROP {object_type} {}", join_names(names)), IF_EXISTS)],
+        } => vec![Fragile::guardable(
+            format!("DROP {object_type} {}", join_names(names)),
+            IF_EXISTS,
+        )],
         Statement::AlterTable(alter) => alter
             .operations
             .iter()
@@ -87,13 +122,38 @@ fn fragile_parts(stmt: &Statement) -> Vec<(String, &'static str)> {
     }
 }
 
-fn fragile_operation(table: &ObjectName, operation: &AlterTableOperation) -> Option<(String, &'static str)> {
+/// The advice for a `CREATE INDEX` without `IF NOT EXISTS` depends on how the
+/// index is named and built.
+fn fragile_index(create: &CreateIndex) -> Fragile {
+    let Some(name) = &create.name else {
+        return Fragile {
+            statement: "CREATE INDEX an unnamed index".to_string(),
+            clause: IF_NOT_EXISTS,
+            advice:
+                "name the index (PostgreSQL accepts `IF NOT EXISTS` only on a named index), then add `IF NOT EXISTS`"
+                    .to_string(),
+        };
+    };
+    let statement = format!("CREATE INDEX {name}");
+    if !create.concurrently {
+        return Fragile::guardable(statement, IF_NOT_EXISTS);
+    }
+    Fragile {
+        statement,
+        clause: IF_NOT_EXISTS,
+        advice: format!(
+            "a failed CONCURRENTLY build leaves an invalid index that `IF NOT EXISTS` would keep, so run `DROP INDEX CONCURRENTLY IF EXISTS {name}` before it"
+        ),
+    }
+}
+
+fn fragile_operation(table: &ObjectName, operation: &AlterTableOperation) -> Option<Fragile> {
     match operation {
         AlterTableOperation::AddColumn {
             if_not_exists: false,
             column_def,
             ..
-        } => Some((
+        } => Some(Fragile::guardable(
             format!("ALTER TABLE {table} ADD COLUMN {}", column_def.name),
             IF_NOT_EXISTS,
         )),
@@ -101,7 +161,7 @@ fn fragile_operation(table: &ObjectName, operation: &AlterTableOperation) -> Opt
             if_exists: false,
             column_names,
             ..
-        } => Some((
+        } => Some(Fragile::guardable(
             format!(
                 "ALTER TABLE {table} DROP COLUMN {}",
                 column_names
@@ -114,7 +174,10 @@ fn fragile_operation(table: &ObjectName, operation: &AlterTableOperation) -> Opt
         )),
         AlterTableOperation::DropConstraint {
             if_exists: false, name, ..
-        } => Some((format!("ALTER TABLE {table} DROP CONSTRAINT {name}"), IF_EXISTS)),
+        } => Some(Fragile::guardable(
+            format!("ALTER TABLE {table} DROP CONSTRAINT {name}"),
+            IF_EXISTS,
+        )),
         _ => None,
     }
 }
@@ -145,6 +208,13 @@ mod tests {
 
     fn outside(sql: &str) -> Vec<(String, String)> {
         hits(sql, MigrationTransaction::Disabled)
+    }
+
+    fn advice(sql: &str) -> Vec<String> {
+        run_last(match_prefer_robust_statements, sql, MigrationTransaction::Disabled)
+            .into_iter()
+            .map(|hit| hit.bindings["advice"].clone())
+            .collect()
     }
 
     #[test]
@@ -186,6 +256,55 @@ mod tests {
         ];
         for (sql, statement, clause) in cases {
             assert_eq!(outside(sql), [(statement.to_string(), clause.to_string())], "{sql}");
+        }
+    }
+
+    #[test]
+    fn advises_the_guard_for_a_statement_that_a_guard_makes_re_runnable() {
+        let cases = [
+            (
+                "CREATE TABLE audit (id bigint);",
+                "add `IF NOT EXISTS` so the migration can be re-run",
+            ),
+            (
+                "CREATE INDEX audit_id_idx ON audit (id);",
+                "add `IF NOT EXISTS` so the migration can be re-run",
+            ),
+            ("DROP TABLE audit;", "add `IF EXISTS` so the migration can be re-run"),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(advice(sql), [expected], "{sql}");
+        }
+    }
+
+    #[test]
+    fn advises_dropping_the_invalid_index_first_for_create_index_concurrently() {
+        let expected = "a failed CONCURRENTLY build leaves an invalid index that `IF NOT EXISTS` would keep, \
+                        so run `DROP INDEX CONCURRENTLY IF EXISTS audit_id_idx` before it";
+        assert_eq!(
+            advice("CREATE INDEX CONCURRENTLY audit_id_idx ON audit (id);"),
+            [expected]
+        );
+        assert_eq!(
+            outside("CREATE INDEX CONCURRENTLY audit_id_idx ON audit (id);"),
+            [("CREATE INDEX audit_id_idx".to_string(), IF_NOT_EXISTS.to_string())]
+        );
+    }
+
+    #[test]
+    fn advises_naming_an_unnamed_index_because_if_not_exists_needs_a_name() {
+        let expected =
+            "name the index (PostgreSQL accepts `IF NOT EXISTS` only on a named index), then add `IF NOT EXISTS`";
+        for sql in [
+            "CREATE INDEX ON audit (id);",
+            "CREATE INDEX CONCURRENTLY ON audit (id);",
+        ] {
+            assert_eq!(advice(sql), [expected], "{sql}");
+            assert_eq!(
+                outside(sql),
+                [("CREATE INDEX an unnamed index".to_string(), IF_NOT_EXISTS.to_string())],
+                "{sql}"
+            );
         }
     }
 

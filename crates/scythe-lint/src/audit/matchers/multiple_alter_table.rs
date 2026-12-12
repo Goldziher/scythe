@@ -8,18 +8,32 @@
 //! the binding `table`.
 //!
 //! Statements are consecutive when no other statement (not even a `SET`
-//! or a `BEGIN`) sits between them in the same section of the file, name
-//! the table the same way (`accounts` and `public.accounts` are not matched),
-//! agree on `ONLY` and `IF EXISTS`, and only add, drop or alter columns or
-//! constraints: `RENAME`, `SET SCHEMA`, `ATTACH PARTITION`,
-//! `DETACH PARTITION` and `VALIDATE CONSTRAINT` cannot or should not be
-//! merged. Fires under `scythe audit` only, as it needs the neighbouring
-//! statements.
+//! or a `BEGIN`) sits between them in the same section of the file, name the
+//! same table, agree on `ONLY` and `IF EXISTS`, and only add or drop columns
+//! or constraints or alter columns: every other form (`RENAME`, `SET SCHEMA`,
+//! `ATTACH PARTITION`, `DETACH PARTITION`, `VALIDATE CONSTRAINT`, ...) is not
+//! counted. A table name is resolved through the search path in effect when it
+//! is known (`accounts` and `public.accounts` are the same table under the
+//! default path); while it is unknown (see `FileContext`) names are compared
+//! as written, so an unqualified name equals only the same unqualified name.
+//!
+//! A statement that PostgreSQL could not run together with the ones before it
+//! starts a new run, because it runs the actions of one statement by pass, not
+//! in the order written (see `alter_runs`): an `ALTER COLUMN ... TYPE`, `DROP
+//! DEFAULT`, `DROP NOT NULL` or `DROP COLUMN` of a column an earlier statement
+//! of the run adds, and a `DROP CONSTRAINT` after a `SET NOT NULL` (the
+//! `NOT VALID` check constraint recipe drops its constraint only after `SET
+//! NOT NULL` has used it to skip the scan).
+//!
+//! A table that the file created earlier and that holds no rows is not
+//! flagged: there is nothing to lock for long or to pass over.
+//!
+//! Fires under `scythe audit` only, as it needs the neighbouring statements.
 //!
 //! Migration-safety motivation: every `ALTER TABLE` takes its own lock and, for
 //! an action that rewrites the table or checks its rows, makes its own pass
-//! over it. One statement with a list of actions takes the lock once and
-//! rewrites or scans the table once.
+//! over it. One statement with a list of actions needs fewer lock acquisitions
+//! and table passes.
 
 use sqlparser::ast::Statement;
 
@@ -33,7 +47,7 @@ pub fn match_multiple_alter_table(ctx: &LintContext<'_>, _args: &toml::Table) ->
     let Statement::AlterTable(alter) = ctx.stmt else {
         return Vec::new();
     };
-    if ctx.file.alter_table_run() != FIRST_REPEAT {
+    if ctx.file.alter_table_run() != FIRST_REPEAT || ctx.file.empty_table_created_earlier(&alter.name) {
         return Vec::new();
     }
     vec![MatcherHit::with_binding("table", alter.name.to_string())]
@@ -85,11 +99,47 @@ mod tests {
             "ALTER TABLE accounts ADD COLUMN a int;",
             "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE orders ADD COLUMN b int;",
             "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE archive.accounts ADD COLUMN b int;",
-            "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE public.accounts ADD COLUMN b int;",
+            "ALTER TABLE archive.accounts ADD COLUMN a int;\nALTER TABLE accounts ADD COLUMN b int;",
         ];
         for sql in cases {
             assert!(tables(sql).is_empty(), "{sql}");
         }
+    }
+
+    #[test]
+    fn matches_a_qualified_name_with_the_unqualified_name_it_resolves_to() {
+        let fires = [
+            "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE public.accounts ADD COLUMN b int;",
+            "ALTER TABLE public.accounts ADD COLUMN a int;\nALTER TABLE accounts ADD COLUMN b int;",
+            "SET search_path = archive;\nALTER TABLE accounts ADD COLUMN a int;\n\
+             ALTER TABLE archive.accounts ADD COLUMN b int;",
+        ];
+        for sql in fires {
+            assert_eq!(tables(sql).len(), 1, "{sql}");
+        }
+        let other_schema = "SET search_path = archive;\nALTER TABLE accounts ADD COLUMN a int;\n\
+                            ALTER TABLE public.accounts ADD COLUMN b int;";
+        assert!(tables(other_schema).is_empty());
+    }
+
+    #[test]
+    fn compares_names_as_written_while_the_search_path_is_unknown() {
+        let hits = |second: &str| {
+            let snippets = [
+                "DO $$ BEGIN EXECUTE 'x'; END $$",
+                "ALTER TABLE accounts ADD COLUMN a int;",
+                second,
+            ];
+            run_last_with_unparsed(
+                match_multiple_alter_table,
+                &snippets,
+                &[],
+                MigrationTransaction::Disabled,
+            )
+            .len()
+        };
+        assert_eq!(hits("ALTER TABLE accounts ADD COLUMN b int;"), 1);
+        assert_eq!(hits("ALTER TABLE public.accounts ADD COLUMN b int;"), 0);
     }
 
     #[test]
@@ -131,6 +181,79 @@ mod tests {
         ];
         for sql in cases {
             assert!(tables(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn silent_for_an_action_postgresql_runs_before_the_column_it_needs_is_added() {
+        let cases = [
+            "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts ALTER COLUMN a TYPE bigint;",
+            "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts ALTER COLUMN a DROP DEFAULT;",
+            "ALTER TABLE accounts ADD COLUMN a int NOT NULL DEFAULT 0;\nALTER TABLE accounts ALTER COLUMN a DROP NOT NULL;",
+            "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts DROP COLUMN a;",
+            "ALTER TABLE accounts ADD COLUMN \"A\" int;\nALTER TABLE accounts ALTER COLUMN \"A\" TYPE bigint;",
+        ];
+        for sql in cases {
+            assert!(tables(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn silent_for_an_action_on_a_column_added_by_an_earlier_statement_of_a_longer_run() {
+        let sql = "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts ADD COLUMN b int;\n\
+                   ALTER TABLE accounts ALTER COLUMN a TYPE bigint;";
+        assert!(tables(sql).is_empty(), "the third statement starts a run of its own");
+    }
+
+    #[test]
+    fn fires_for_an_action_that_does_not_depend_on_a_column_added_earlier() {
+        let cases = [
+            "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts ALTER COLUMN b TYPE bigint;",
+            "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts ALTER COLUMN a SET DEFAULT 0;",
+            "ALTER TABLE accounts DROP COLUMN a;\nALTER TABLE accounts ADD COLUMN a int;",
+            "ALTER TABLE accounts ADD COLUMN \"A\" int;\nALTER TABLE accounts ALTER COLUMN a TYPE bigint;",
+            "ALTER TABLE accounts ALTER COLUMN a TYPE bigint;\nALTER TABLE accounts ADD COLUMN a int;",
+        ];
+        for sql in cases {
+            assert_eq!(tables(sql), ["accounts"], "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_statement_that_could_not_join_starts_a_new_run() {
+        let first_two = "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts ALTER COLUMN a TYPE bigint;";
+        let third = format!("{first_two}\nALTER TABLE accounts ALTER COLUMN a SET NOT NULL;");
+        assert!(tables(first_two).is_empty());
+        assert_eq!(tables(&third), ["accounts"]);
+    }
+
+    #[test]
+    fn silent_for_a_drop_constraint_after_a_set_not_null() {
+        let recipe = "ALTER TABLE accounts ALTER COLUMN a SET NOT NULL;\nALTER TABLE accounts DROP CONSTRAINT a_nn;";
+        let apart = "ALTER TABLE accounts ALTER COLUMN a SET NOT NULL;\nALTER TABLE accounts ADD COLUMN b int;\n\
+                     ALTER TABLE accounts DROP CONSTRAINT a_nn;";
+        let reversed = "ALTER TABLE accounts DROP CONSTRAINT a_nn;\nALTER TABLE accounts ALTER COLUMN a SET NOT NULL;";
+        assert!(tables(recipe).is_empty());
+        assert!(tables(apart).is_empty());
+        assert_eq!(tables(reversed), ["accounts"]);
+    }
+
+    #[test]
+    fn silent_for_a_table_created_earlier_in_the_file_that_holds_no_rows() {
+        let two = "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts ADD COLUMN b int;";
+        let cases = [
+            ("CREATE TABLE accounts (id bigint);\n", 0),
+            ("CREATE TABLE public.accounts (id bigint);\n", 0),
+            ("CREATE TABLE accounts AS SELECT 1 AS id;\n", 1),
+            (
+                "CREATE TABLE accounts (id bigint);\nINSERT INTO accounts VALUES (1);\n",
+                1,
+            ),
+            ("CREATE TABLE accounts (id bigint);\nDROP TABLE accounts;\n", 1),
+            ("", 1),
+        ];
+        for (before, hits) in cases {
+            assert_eq!(tables(&format!("{before}{two}")).len(), hits, "{before}");
         }
     }
 

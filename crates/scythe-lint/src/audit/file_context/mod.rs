@@ -229,20 +229,22 @@ impl FileContext {
             }
             let inert = sections.get(current).inert;
             let text = statement_text(sql, starts, index);
+            let search_path = machine.search_path();
+            let run = if inert {
+                alter_run.reset();
+                0
+            } else {
+                alter_run.advance(AlterTarget::of(view, &search_path))
+            };
             let state = StatementState {
                 transaction: machine.transaction(),
-                search_path: machine.search_path(),
+                search_path,
                 section: current,
                 inert,
                 incompatible_in_transaction: text
                     .filter(|_| postgres)
                     .and_then(statement_text::incompatible_in_transaction),
-                alter_run: if inert {
-                    alter_run.reset();
-                    0
-                } else {
-                    alter_run.advance(AlterTarget::of(view))
-                },
+                alter_run: run,
             };
             if !state.inert {
                 let step = Step::of(view, text, postgres);

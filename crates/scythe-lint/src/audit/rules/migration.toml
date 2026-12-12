@@ -272,7 +272,7 @@ category = "migration"
 severity = "error"
 dialects = ["postgres"]
 cwe = []
-description = "an enum value added by ALTER TYPE … ADD VALUE cannot be used until the adding transaction commits — a statement that binds it to the enum (an INSERT column, `SET col = 'v'`, a comparison, a cast, a default or an index predicate) in the same transaction fails with `unsafe use of new value`. Without a `[[sql]]` schema the columns of a table created in an earlier file are unknown, and the rule stays silent for it"
+description = "an enum value added by ALTER TYPE … ADD VALUE cannot be used until the adding transaction commits — a statement that binds it to the enum (an INSERT column, `SET col = 'v'`, a comparison, a cast, a default or an index predicate; the literal may be written 'v', E'v' or $$v$$) in the same transaction fails with `unsafe use of new value`. Without a `[[sql]]` schema the columns of a table created in an earlier file are unknown, and the rule stays silent for it"
 message = "enum value `{value}` of `{type}` is used in the transaction that adds it — PostgreSQL rejects it (`unsafe use of new value`) until that transaction commits: {scope}"
 matcher = "enum_value_used_in_same_transaction"
 
@@ -316,8 +316,8 @@ category = "migration"
 severity = "off"
 dialects = ["postgres"]
 cwe = []
-description = "CREATE TABLE/INDEX/EXTENSION/SCHEMA/SEQUENCE without IF NOT EXISTS, DROP without IF EXISTS, ADD COLUMN without IF NOT EXISTS, and DROP COLUMN or DROP CONSTRAINT without IF EXISTS fail when the statement runs a second time, so a migration that failed halfway cannot simply be retried. A statement inside a transaction (an explicit BEGIN … COMMIT, or a file the migration runner wraps in one) is not flagged: a failure there undoes the statements before it. Off by default"
-message = "{statement} has no `{clause}` — if the migration fails after this statement was applied, a retry stops here; add `{clause}` so the migration can be re-run"
+description = "CREATE TABLE/INDEX/EXTENSION/SCHEMA/SEQUENCE without IF NOT EXISTS, DROP without IF EXISTS, ADD COLUMN without IF NOT EXISTS, and DROP COLUMN or DROP CONSTRAINT without IF EXISTS fail when the statement runs a second time, so a migration that failed halfway cannot simply be retried. A statement inside a transaction (an explicit BEGIN … COMMIT, or a file the migration runner wraps in one) is not flagged: a failure there undoes the statements before it. CREATE INDEX CONCURRENTLY is advised to be preceded by DROP INDEX CONCURRENTLY IF EXISTS (a failed build leaves an invalid index that IF NOT EXISTS would keep), and an unnamed CREATE INDEX to be named (IF NOT EXISTS needs a name). Off by default"
+message = "{statement} has no `{clause}` — if the migration fails after this statement was applied, a retry stops here; {advice}"
 matcher = "prefer_robust_statements"
 
 [[rule]]
@@ -327,8 +327,8 @@ category = "migration"
 severity = "warn"
 dialects = ["postgres"]
 cwe = []
-description = "consecutive ALTER TABLE statements on the same table that could be one statement — every statement takes its own ACCESS EXCLUSIVE lock and an action that rewrites or scans the table makes its own pass, while one statement with a list of actions takes the lock once and passes over the table once. RENAME, SET SCHEMA, ATTACH/DETACH PARTITION and VALIDATE CONSTRAINT cannot or should not be merged and are not counted. Fires under `scythe audit` only"
-message = "consecutive ALTER TABLE statements on `{table}` — combine them into one `ALTER TABLE {table} <action>, <action>` to take the lock once and rewrite or scan the table once"
+description = "consecutive ALTER TABLE statements on the same table that could be one statement — every statement takes its own ACCESS EXCLUSIVE lock and an action that rewrites or scans the table makes its own pass, while one statement with a list of actions needs fewer lock acquisitions and table passes. Only actions that add or drop a column or constraint, or alter a column, are counted; RENAME, SET SCHEMA, ATTACH/DETACH PARTITION, VALIDATE CONSTRAINT and every other form break the run. A statement PostgreSQL could not run merged starts a new run, because it runs the actions of one statement by pass, not in the order written: ALTER COLUMN TYPE, DROP DEFAULT, DROP NOT NULL or DROP COLUMN of a column an earlier statement added, and DROP CONSTRAINT after SET NOT NULL. Table names are resolved through the search_path when it is known. A table created earlier in the file that holds no rows is not flagged. Fires under `scythe audit` only"
+message = "consecutive ALTER TABLE statements on `{table}` — combine them into one `ALTER TABLE {table} <action>, <action>` for fewer lock acquisitions and table passes"
 matcher = "multiple_alter_table"
 
 [[rule]]
@@ -349,10 +349,12 @@ category = "migration"
 severity = "warn"
 dialects = ["postgres"]
 cwe = []
-description = "column declared as json — json stores the input text and reparses it on every use, has no equality operator (no DISTINCT, GROUP BY or UNION) and cannot be indexed with GIN; jsonb is stored decomposed, is faster to process and supports indexing. Keep json only when the exact text, key order or duplicate keys must be preserved"
+description = "column declared or changed to json, or an array of json — json stores the input text and reparses it on every use, has no equality operator (no DISTINCT, GROUP BY or UNION) and cannot be indexed with GIN; jsonb is stored decomposed, is faster to process and supports indexing. Keep json only when the exact text, key order or duplicate keys must be preserved"
 message = "`{table}.{column}` uses `{actual_type}` — prefer `{suggested_type}`, which supports indexing and does not reparse the document on every use"
 matcher = "column_type_disallowed"
 
 [rule.matcher_args]
 disallowed = ["json"]
 suggested = "jsonb"
+include_array_elements = true
+include_type_changes = true

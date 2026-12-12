@@ -992,6 +992,19 @@ fn consecutive_alter_tables_on_one_table_are_flagged_by_mig36_at_the_second() {
 }
 
 #[test]
+fn mig36_resolves_names_skips_actions_postgresql_reorders_and_exempts_an_empty_new_table() {
+    let qualified = "ALTER TABLE accounts ADD COLUMN a INT;\nALTER TABLE public.accounts ADD COLUMN b INT;\n";
+    let reordered = "ALTER TABLE accounts ADD COLUMN a INT;\nALTER TABLE accounts ALTER COLUMN a TYPE BIGINT;\n";
+    let recipe = "ALTER TABLE accounts ALTER COLUMN a SET NOT NULL;\nALTER TABLE accounts DROP CONSTRAINT a_nn;\n";
+    let fresh = "CREATE TABLE accounts (id BIGINT);\nALTER TABLE accounts ADD COLUMN a INT;\n\
+                 ALTER TABLE accounts ADD COLUMN b INT;\n";
+    assert_eq!(lines_of(&audit_json(qualified, None), "SC-MIG36"), vec![2]);
+    assert!(lines_of(&audit_json(reordered, None), "SC-MIG36").is_empty());
+    assert!(lines_of(&audit_json(recipe, None), "SC-MIG36").is_empty());
+    assert!(lines_of(&audit_json(fresh, None), "SC-MIG36").is_empty());
+}
+
+#[test]
 fn exclusion_constraint_on_an_existing_table_is_flagged_by_mig37() {
     let existing = "ALTER TABLE bookings ADD CONSTRAINT bookings_range_excl EXCLUDE USING gist (during WITH &&);\n";
     let fresh = "CREATE TABLE bookings (during TSTZRANGE);\n\
@@ -1007,4 +1020,11 @@ fn json_columns_are_flagged_by_mig38_and_jsonb_is_not() {
     let sql = "CREATE TABLE audit (id BIGINT PRIMARY KEY, payload JSON, body JSONB);\n\
                ALTER TABLE audit ADD COLUMN extra JSON;\nALTER TABLE audit ADD COLUMN extra_b JSONB;\n";
     assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG38"), vec![1, 2]);
+}
+
+#[test]
+fn json_arrays_and_json_column_type_changes_are_flagged_by_mig38() {
+    let sql = "CREATE TABLE audit (id BIGINT PRIMARY KEY, payloads JSON[], bodies JSONB[]);\n\
+               ALTER TABLE audit ALTER COLUMN id TYPE BIGINT;\nALTER TABLE audit ALTER COLUMN payloads TYPE JSON;\n";
+    assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG38"), vec![1, 3]);
 }

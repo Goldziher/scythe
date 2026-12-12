@@ -1909,41 +1909,6 @@ fn test_ban_drop_table_fires() {
 }
 
 #[test]
-fn test_ban_truncate_cascade_clean() {
-    // From: testing_data/lint/security/38_ban_truncate_cascade_clean.json
-    // "TRUNCATE without CASCADE is reported by SC-MIG33, not SC-MIG08"
-    let schema_sql = &[];
-
-    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
-    let registry = scythe_lint::default_registry();
-    let engine = scythe_lint::LintEngine::new(registry);
-    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
-
-    _violations.extend(engine.check_catalog(&catalog));
-
-    let query_sql = "-- @name DeleteAllUsers\n-- @returns :exec\nTRUNCATE TABLE users";
-    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
-    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext::new(
-        &query.sql,
-        &query.stmt,
-        &analyzed,
-        &catalog,
-        &query.annotations,
-        scythe_core::dialect::SqlDialect::PostgreSQL,
-    );
-    _violations.extend(engine.check_query(&ctx));
-    assert!(
-        !_violations.is_empty(),
-        "expected lint violations for ban_truncate_cascade_clean"
-    );
-    assert!(
-        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG33")),
-        "expected violation SC-MIG33"
-    );
-}
-
-#[test]
 fn test_ban_truncate_cascade_fires() {
     // From: testing_data/lint/security/37_ban_truncate_cascade_fires.json
     // "TRUNCATE … CASCADE should trigger SC-MIG08"
@@ -2648,6 +2613,41 @@ fn test_literal_password_fires() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC05")),
         "expected violation SC-SEC05"
+    );
+}
+
+#[test]
+fn test_plain_truncate_fires_ban_truncate() {
+    // From: testing_data/lint/security/38_plain_truncate_fires_ban_truncate.json
+    // "TRUNCATE without CASCADE fires SC-MIG33 and not SC-MIG08; the fixture asserts only that SC-MIG33 is among the violations, because expected violations are matched as a subset"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name DeleteAllUsers\n-- @returns :exec\nTRUNCATE TABLE users";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for plain_truncate_fires_ban_truncate"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG33")),
+        "expected violation SC-MIG33"
     );
 }
 

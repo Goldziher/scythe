@@ -93,7 +93,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SC-MIG26 also reports an enum value used through `INSERT ... SELECT` (the literals of the projection,
   of either arm of a `UNION`, of a parenthesised query and of a `SELECT * FROM (VALUES ...)` are mapped to
   the target columns by position; the items after a `*` are not) and through
-  `ALTER COLUMN ... SET DEFAULT 'v'` on an enum column (issue #368).
+  `ALTER COLUMN ... SET DEFAULT 'v'` on an enum column (issue #368). The target columns of an
+  `INSERT`, the assignments of an `UPDATE` or `ON CONFLICT DO UPDATE` and the column of `SET DEFAULT` are
+  columns of the table written to, never of a table the statement only reads. A literal written `E'v'` or
+  `$$v$$` is read like `'v'`. A literal in a `UNION` arm is still reported, although PostgreSQL may raise
+  an error other than `unsafe use of new value` for such a statement.
 - Six more migration-safety rules (issue #342), all PostgreSQL-only:
   - SC-MIG33 ban-truncate (warn): `TRUNCATE` without `CASCADE`, which SC-MIG08 keeps reporting; a table
     created earlier in the file that holds no rows is exempt.
@@ -102,12 +106,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - SC-MIG35 prefer-robust-stmts (off by default; enable with `[lint.rules] "SC-MIG35" = "warn"`):
     `CREATE TABLE`/`INDEX`/`EXTENSION`/`SCHEMA`/`SEQUENCE` without `IF NOT EXISTS`, `DROP` without `IF EXISTS`,
     `ADD COLUMN` without `IF NOT EXISTS`, `DROP COLUMN` and `DROP CONSTRAINT` without `IF EXISTS`. A statement
-    inside a transaction is not reported, since a failure there undoes the statements before it.
+    inside a transaction is not reported, since a failure there undoes the statements before it. For
+    `CREATE INDEX CONCURRENTLY` the advice is to run `DROP INDEX CONCURRENTLY IF EXISTS` first (a failed
+    build leaves an invalid index that `IF NOT EXISTS` would keep), and for an unnamed `CREATE INDEX` to name
+    it (`IF NOT EXISTS` needs an index name).
   - SC-MIG36 multiple-alter-table (warn): consecutive `ALTER TABLE` statements on the same table that could
-    be one statement; fires under `scythe audit` only.
+    be one statement (fewer lock acquisitions and table passes); fires under `scythe audit` only. Only
+    actions that add or drop a column or constraint, or alter a column, are counted. A statement PostgreSQL
+    could not run merged, because it runs the actions of one statement by pass rather than in the order
+    written, starts a new run: `ALTER COLUMN ... TYPE`, `DROP DEFAULT`, `DROP NOT NULL` or `DROP COLUMN` of a
+    column an earlier statement added, and `DROP CONSTRAINT` after `SET NOT NULL`. Table names are resolved
+    through the `search_path` when it is known (`accounts` and `public.accounts` match under the default
+    path) and compared as written when it is not. A table created earlier in the file that holds no rows is
+    exempt.
   - SC-MIG37 add-exclusion-constraint (error): `ALTER TABLE ... ADD CONSTRAINT ... EXCLUDE`; a table created
     earlier in the file that holds no rows is exempt.
-  - SC-MIG38 add-json-column (warn): a `json` column, in `CREATE TABLE` and `ADD COLUMN`.
+  - SC-MIG38 add-json-column (warn): a `json` column, in `CREATE TABLE` and `ADD COLUMN`, a `json[]`
+    column, and `ALTER COLUMN ... TYPE json`. The `column_type_disallowed` matcher takes the optional
+    `include_array_elements` and `include_type_changes` arguments for the last two; the other rules that use
+    it are unchanged.
 
 ### Changed
 

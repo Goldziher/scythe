@@ -11,7 +11,7 @@
 //! section.
 //!
 //! A statement uses the value `'v'` of `t` only where the literal `'v'` is
-//! bound to the type `t`:
+//! bound to the type `t`. The literal is written `'v'`, `E'v'` or `$$v$$`:
 //!
 //! - an explicit cast or typed literal: `'v'::t`, `CAST('v' AS t)` or `t 'v'`;
 //! - a column of type `t` in an `INSERT` column position (`INSERT INTO d (m)
@@ -25,7 +25,10 @@
 //! `SELECT` (`INSERT INTO d (m) SELECT 'v'`), from either arm of a set
 //! operation (`UNION`) and from a parenthesised query. The position of an item
 //! of a projection is its position in the target columns, so the items after a
-//! `*` are not read; a `SELECT * FROM (VALUES ...)` reads the `VALUES`.
+//! `*` are not read; a `SELECT * FROM (VALUES ...)` reads the `VALUES`. The
+//! target columns of an `INSERT`, the assignments of an `UPDATE` or `ON
+//! CONFLICT DO UPDATE` and `ALTER COLUMN ... SET DEFAULT` are columns of the
+//! table written to, never of a table the statement only reads.
 //!
 //! A column has type `t` when the file declared it so earlier, or the catalog
 //! says so and the file has not dropped it or given it another type. A table
@@ -59,8 +62,8 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption,
-    Expr, Ident, InTarget, Insert, ObjectName, OnConflictAction, OnInsert, Select, SelectItem, SetExpr, Statement,
-    TableFactor, TableObject, TableWithJoins, Value, Visit, Visitor,
+    DollarQuotedString, Expr, Ident, InTarget, Insert, ObjectName, OnConflictAction, OnInsert, Select, SelectItem,
+    SetExpr, Statement, TableFactor, TableObject, TableWithJoins, Value, Visit, Visitor,
 };
 
 use super::transaction_scope::{Remedy, scope_message};
@@ -120,8 +123,12 @@ impl ColumnRef {
 enum Binding {
     /// An explicit type: a cast or a typed literal.
     Type(ObjectKey),
-    /// A column of one of the statement's tables.
+    /// A column of one of the statement's tables, found by how it is written.
     Column(ColumnRef),
+    /// A column of the table the statement writes to (the target of an
+    /// `INSERT`, an `UPDATE` assignment or an `ALTER TABLE`), whatever other
+    /// relations the statement reads.
+    TargetColumn { table: ObjectName, name: String },
 }
 
 /// A string literal and what it is bound to.
@@ -153,13 +160,18 @@ impl Usage {
         match ctx.stmt {
             Statement::Insert(insert) => {
                 self.bind_insert(ctx, insert);
-                if let Some(OnInsert::OnConflict(conflict)) = &insert.on
+                if let TableObject::TableName(table) = &insert.table
+                    && let Some(OnInsert::OnConflict(conflict)) = &insert.on
                     && let OnConflictAction::DoUpdate(update) = &conflict.action
                 {
-                    self.bind_assignments(&update.assignments);
+                    self.bind_assignments(table, &update.assignments);
                 }
             }
-            Statement::Update(update) => self.bind_assignments(&update.assignments),
+            Statement::Update(update) => {
+                if let TableFactor::Table { name, .. } = &update.table.relation {
+                    self.bind_assignments(name, &update.assignments);
+                }
+            }
             Statement::CreateTable(create) => create.columns.iter().for_each(|column| self.bind_default(column)),
             Statement::AlterTable(alter) => {
                 for operation in &alter.operations {
@@ -168,7 +180,7 @@ impl Usage {
                         AlterTableOperation::AlterColumn {
                             column_name,
                             op: AlterColumnOperation::SetDefault { value },
-                        } => self.bind_set_default(column_name, value),
+                        } => self.bind_set_default(&alter.name, column_name, value),
                         _ => {}
                     }
                 }
@@ -197,23 +209,23 @@ impl Usage {
                 .map(|key| key.name().to_string())
                 .collect()
         };
-        self.bind_rows(&source.body, &columns);
+        self.bind_rows(&source.body, table, &columns);
     }
 
     /// Bind the literals of the rows `body` produces to the target `columns`
-    /// by position.
-    fn bind_rows(&mut self, body: &SetExpr, columns: &[String]) {
+    /// of `table` by position.
+    fn bind_rows(&mut self, body: &SetExpr, table: &ObjectName, columns: &[String]) {
         match body {
             SetExpr::Values(values) => {
                 for row in &values.rows {
-                    self.bind_row(row.content.iter(), columns);
+                    self.bind_row(row.content.iter(), table, columns);
                 }
             }
-            SetExpr::Select(select) => self.bind_projection(select, columns),
-            SetExpr::Query(query) => self.bind_rows(&query.body, columns),
+            SetExpr::Select(select) => self.bind_projection(select, table, columns),
+            SetExpr::Query(query) => self.bind_rows(&query.body, table, columns),
             SetExpr::SetOperation { left, right, .. } => {
-                self.bind_rows(left, columns);
-                self.bind_rows(right, columns);
+                self.bind_rows(left, table, columns);
+                self.bind_rows(right, table, columns);
             }
             _ => {}
         }
@@ -221,33 +233,33 @@ impl Usage {
 
     /// The projection of a `SELECT` is a row; a lone `*` over one derived table
     /// passes that table's rows through unchanged.
-    fn bind_projection(&mut self, select: &Select, columns: &[String]) {
+    fn bind_projection(&mut self, select: &Select, table: &ObjectName, columns: &[String]) {
         if let [SelectItem::Wildcard(_)] = select.projection.as_slice()
             && let [TableWithJoins { relation, joins }] = select.from.as_slice()
             && joins.is_empty()
             && let TableFactor::Derived { subquery, .. } = relation
         {
-            self.bind_rows(&subquery.body, columns);
+            self.bind_rows(&subquery.body, table, columns);
             return;
         }
-        self.bind_row(select.projection.iter().map_while(projected_expr), columns);
+        self.bind_row(select.projection.iter().map_while(projected_expr), table, columns);
     }
 
-    fn bind_row<'a>(&mut self, row: impl Iterator<Item = &'a Expr>, columns: &[String]) {
+    fn bind_row<'a>(&mut self, row: impl Iterator<Item = &'a Expr>, table: &ObjectName, columns: &[String]) {
         for (position, expr) in row.enumerate() {
             if let (Some(literal), Some(column)) = (string_literal(expr), columns.get(position)) {
-                self.bind_column(literal, ColumnRef::unqualified(column.clone()));
+                self.bind_target_column(literal, table, column);
             }
         }
     }
 
-    fn bind_assignments(&mut self, assignments: &[Assignment]) {
+    fn bind_assignments(&mut self, table: &ObjectName, assignments: &[Assignment]) {
         for assignment in assignments {
             if let AssignmentTarget::ColumnName(column) = &assignment.target
                 && let (Some(key), Some(literal)) =
                     (ObjectKey::from_object_name(column), string_literal(&assignment.value))
             {
-                self.bind_column(literal, ColumnRef::unqualified(key.name().to_string()));
+                self.bind_target_column(literal, table, key.name());
             }
         }
     }
@@ -269,13 +281,22 @@ impl Usage {
         }
     }
 
-    /// `ALTER COLUMN column SET DEFAULT 'v'`: the column is one of the table
-    /// the statement alters.
-    fn bind_set_default(&mut self, column: &Ident, default: &Expr) {
+    /// `ALTER COLUMN column SET DEFAULT 'v'`: the column is one of `table`, the
+    /// table the statement alters.
+    fn bind_set_default(&mut self, table: &ObjectName, column: &Ident, default: &Expr) {
         if let Some(literal) = string_literal(default) {
-            let name = ObjectKey::from_ident(column).name().to_string();
-            self.bind_column(literal, ColumnRef::unqualified(name));
+            self.bind_target_column(literal, table, ObjectKey::from_ident(column).name());
         }
+    }
+
+    fn bind_target_column(&mut self, literal: &str, table: &ObjectName, name: &str) {
+        self.bound.push(Bound {
+            literal: literal.to_string(),
+            binding: Binding::TargetColumn {
+                table: table.clone(),
+                name: name.to_string(),
+            },
+        });
     }
 
     fn bind_column(&mut self, literal: &str, column: ColumnRef) {
@@ -304,6 +325,7 @@ impl Usage {
                     .relations_named(column.qualifier.as_ref())
                     .into_iter()
                     .any(|relation| has_column_of_type(ctx, relation, &column.name, added)),
+                Binding::TargetColumn { table, name } => has_column_of_type(ctx, table, name, added),
             })
     }
 
@@ -392,12 +414,20 @@ fn projected_expr(item: &SelectItem) -> Option<&Expr> {
     }
 }
 
+/// The text of a string constant written as `'x'`, `E'x'` or `$$x$$` (the
+/// tokenizer has decoded the escapes of the second).
+fn literal_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::SingleQuotedString(text)
+        | Value::EscapedStringLiteral(text)
+        | Value::DollarQuotedString(DollarQuotedString { value: text, .. }) => Some(text),
+        _ => None,
+    }
+}
+
 fn string_literal(expr: &Expr) -> Option<&str> {
     match expr {
-        Expr::Value(value) => match &value.value {
-            Value::SingleQuotedString(text) => Some(text),
-            _ => None,
-        },
+        Expr::Value(value) => literal_text(&value.value),
         _ => None,
     }
 }
@@ -451,11 +481,12 @@ impl Visitor for Usage {
                 }
             }
             Expr::TypedString(typed) => {
-                if let (Value::SingleQuotedString(literal), Some(written)) =
-                    (&typed.value.value, ObjectKey::from_data_type(&typed.data_type))
-                {
+                if let (Some(literal), Some(written)) = (
+                    literal_text(&typed.value.value),
+                    ObjectKey::from_data_type(&typed.data_type),
+                ) {
                     self.bound.push(Bound {
-                        literal: literal.clone(),
+                        literal: literal.to_string(),
                         binding: Binding::Type(written),
                     });
                 }
@@ -686,6 +717,63 @@ mod tests {
             "INSERT INTO diary (id, m) SELECT *, 'ok' FROM other;",
             "INSERT INTO diary (m) SELECT * FROM (VALUES ('sad')) AS v;",
             "INSERT INTO diary (m) SELECT * FROM (VALUES ('ok')) AS v, other;",
+        ];
+        for statement in cases {
+            let sql = format!("{DIARY}{ADD_OK}{statement}");
+            assert!(used(&sql).is_empty(), "{statement}");
+        }
+    }
+
+    #[test]
+    fn a_target_column_is_a_column_of_the_table_written_to_not_of_a_table_read() {
+        let tables = "CREATE TABLE feed (id BIGINT, note mood);\n";
+        let cases = [
+            "INSERT INTO diary (note) SELECT 'ok' FROM feed;",
+            "INSERT INTO diary (note) SELECT 'ok' FROM feed f JOIN feed g ON g.id = f.id;",
+            "UPDATE diary SET note = 'ok' FROM feed WHERE feed.id = diary.id;",
+            "INSERT INTO diary (id) SELECT 1 FROM feed ON CONFLICT (id) DO UPDATE SET note = 'ok';",
+        ];
+        for statement in cases {
+            let sql = format!("{tables}{DIARY}{ADD_OK}{statement}");
+            assert!(used(&sql).is_empty(), "{statement}");
+        }
+        let written = format!("{tables}{DIARY}{ADD_OK}INSERT INTO feed (note) SELECT 'ok' FROM diary;");
+        assert_eq!(used(&written), [("mood".to_string(), "ok".to_string())]);
+        let updated =
+            format!("{tables}{DIARY}{ADD_OK}UPDATE feed SET note = 'ok' FROM diary WHERE diary.id = feed.id;");
+        assert_eq!(used(&updated), [("mood".to_string(), "ok".to_string())]);
+    }
+
+    #[test]
+    fn fires_when_the_literal_is_written_as_an_escape_or_dollar_quoted_string() {
+        let cases = [
+            "SELECT E'ok'::mood;",
+            "SELECT $$ok$$::mood;",
+            "SELECT CAST($$ok$$ AS mood);",
+            "SELECT mood E'ok';",
+            "INSERT INTO diary (m) VALUES (E'ok');",
+            "INSERT INTO diary (m) VALUES ($$ok$$);",
+            "INSERT INTO diary (m) SELECT $$ok$$;",
+            "UPDATE diary SET m = E'ok';",
+            "SELECT id FROM diary WHERE m = $$ok$$;",
+            "SELECT id FROM diary WHERE m IN (E'sad', E'ok');",
+            "ALTER TABLE diary ALTER COLUMN m SET DEFAULT E'ok';",
+            "ALTER TABLE diary ADD COLUMN n mood DEFAULT $$ok$$;",
+        ];
+        for statement in cases {
+            let sql = format!("{DIARY}{ADD_OK}{statement}");
+            assert_eq!(used(&sql), [("mood".to_string(), "ok".to_string())], "{statement}");
+        }
+    }
+
+    #[test]
+    fn silent_for_an_escape_or_dollar_quoted_string_of_another_value_or_column() {
+        let cases = [
+            "SELECT E'sad'::mood;",
+            "SELECT $$sad$$::mood;",
+            "INSERT INTO diary (note) VALUES (E'ok');",
+            "INSERT INTO diary (note) VALUES ($$ok$$);",
+            "SELECT id FROM diary WHERE note = $$ok$$;",
         ];
         for statement in cases {
             let sql = format!("{DIARY}{ADD_OK}{statement}");
