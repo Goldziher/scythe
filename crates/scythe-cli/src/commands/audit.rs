@@ -7,11 +7,11 @@
 //! - User-supplied rules via `[[audit.rule]]` in `scythe.toml` and optional
 //!   `extra_rules = [...]` TOML files.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod cluster_scope;
 
@@ -371,10 +371,7 @@ fn audit_file_options(
         })?,
         None => MigrationTransaction::default(),
     };
-    Ok(FileOptions {
-        migration_transaction,
-        ..FileOptions::default()
-    })
+    Ok(FileOptions::default().with_migration_transaction(migration_transaction))
 }
 
 /// Every rule of `registries`, active or not.
@@ -564,22 +561,11 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
 
     #[derive(Deserialize)]
     struct ScytheConfig {
-        sql: Vec<SqlConfig>,
+        sql: Vec<SqlBlock>,
         #[serde(default)]
         lint: Option<scythe_lint::types::LintConfig>,
         #[serde(default)]
         audit: AuditConfig,
-    }
-
-    #[derive(Deserialize)]
-    struct SqlConfig {
-        name: String,
-        schema: Vec<String>,
-        queries: Vec<String>,
-        #[serde(default)]
-        engine: String,
-        #[serde(default)]
-        schema_source: SchemaSource,
     }
 
     if !Path::new(config_path).exists() {
@@ -594,9 +580,11 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         toml::from_str(&config_str).map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
     let file_options = audit_file_options(config.audit.migration_transaction.as_ref(), config_path)?;
 
-    for sql_config in &config.sql {
-        validate_schema_source("audit", &sql_config.name, &sql_config.engine, sql_config.schema_source)?;
-    }
+    let schemas = config
+        .sql
+        .iter()
+        .map(ConfiguredSchema::new)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut registry = default_registry();
     if let Some(ref lint_config) = config.lint {
@@ -640,36 +628,22 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
 
     let mut findings = Vec::new();
 
-    for sql_config in &config.sql {
+    for schema in &schemas {
+        let sql_config = schema.block;
         // Per `[[sql]]` block, because the dialect gate is per block: the
         // same registry can yield a different executable rule set for a
         // postgres block and a mysql block in one config.
-        let engine_label = engine_or_default(&sql_config.engine);
-        // `parse_engine_dialect`, not `SqlDialect::from_str(..).unwrap_or(PostgreSQL)`:
-        // a typo'd engine (`mysql8`) used to be silently audited as
-        // PostgreSQL -- wrong catalog parsing and a wrong dialect-gated rule
-        // set, with `scythe audit` reporting success regardless (#165, item
-        // 3). `--dialect` already rejects this same mistake via
-        // `validate_audit_dialect`; the config's `engine` field did not.
-        let sql_dialect = parse_engine_dialect(engine_label).map_err(|e| format!("[{}] {}", sql_config.name, e))?;
-        let (rules, no_rules_finding) = prepare_audit_rules(&rules, sql_dialect, engine_label);
+        let sql_dialect = schema.dialect;
+        let (rules, no_rules_finding) = prepare_audit_rules(&rules, sql_dialect, schema.engine());
         if let Some(finding) = no_rules_finding {
             findings.push(finding);
         }
 
-        let schema_files = resolve_globs(&sql_config.schema, base_dir, &format!("[{}] schema", sql_config.name))?;
-        let LoadedCatalog {
+        let LoadedSchema {
+            files: schema_files,
+            contents: schema_contents,
             catalog,
-            schema_contents,
-            ..
-        } = load_catalog(CatalogLoadRequest {
-            command: "audit",
-            config_name: &sql_config.name,
-            engine: engine_label,
-            dialect: sql_dialect,
-            schema_files: &schema_files,
-            source: sql_config.schema_source,
-        })?;
+        } = schema.load(base_dir)?;
 
         let run = AuditRun {
             dialect: &sql_dialect,
@@ -735,15 +709,27 @@ pub(crate) fn audit_explicit_files(
     // The catalog comes from the config's `[[sql]]` schema, as in config mode: a
     // table an earlier migration created is then known to the rules that read
     // its columns. Without a config there is no schema, and the catalog is empty.
-    let schemas = read_configured_schemas(config.as_ref(), config_path)?;
+    // The block of each file is chosen first, and only the chosen blocks are
+    // validated and loaded: a broken block no audited file belongs to is not
+    // this run's concern.
+    let base_dir = config_dir(config_path);
+    let blocks = read_sql_blocks(config.as_ref(), config_path)?;
+    let selector = SchemaSelector::new(&blocks, base_dir);
     let selected: Vec<Option<usize>> = files
         .iter()
-        .map(|path| schema_for(&schemas, path, sql_dialect))
+        .map(|path| selector.select(&canonical_path(path), sql_dialect))
         .collect();
     let mut catalogs = BTreeMap::new();
-    for &index in selected.iter().flatten() {
+    for (path, index) in files.iter().zip(&selected) {
+        let Some(index) = *index else {
+            continue;
+        };
+        let schema = ConfiguredSchema::new(&blocks[index])?;
+        if schema.dialect != sql_dialect {
+            eprintln!("{}", dialect_mismatch_warning(path, &schema, engine));
+        }
         if let Entry::Vacant(slot) = catalogs.entry(index) {
-            slot.insert(schemas[index].load_catalog()?);
+            slot.insert(schema.load(base_dir)?.catalog);
         }
     }
 
@@ -774,79 +760,162 @@ fn engine_or_default(engine: &str) -> &str {
     if engine.is_empty() { "postgres" } else { engine }
 }
 
-/// The schema of one `[[sql]]` block of the config, as explicit-file mode reads
-/// it to build a catalog.
+/// A `[[sql]]` block of the config, as config mode and explicit-file mode read
+/// it.
 #[derive(serde::Deserialize)]
-struct SchemaBlock {
+struct SqlBlock {
     name: String,
     schema: Vec<String>,
+    queries: Vec<String>,
     #[serde(default)]
     engine: String,
     #[serde(default)]
     schema_source: SchemaSource,
 }
 
-/// A `[[sql]]` block with its dialect and its schema files resolved.
-struct ConfiguredSchema {
-    block: SchemaBlock,
-    dialect: SqlDialect,
-    files: Vec<String>,
-}
+impl SqlBlock {
+    /// The files the block's schema globs match, resolved against `base_dir`.
+    fn schema_files(&self, base_dir: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        resolve_globs(&self.schema, base_dir, &format!("[{}] schema", self.name))
+    }
 
-impl ConfiguredSchema {
-    /// The catalog of the block's schema, loaded as config mode loads it.
-    fn load_catalog(&self) -> Result<Catalog, Box<dyn std::error::Error>> {
-        Ok(load_catalog(CatalogLoadRequest {
-            command: "audit",
-            config_name: &self.block.name,
-            engine: engine_or_default(&self.block.engine),
-            dialect: self.dialect,
-            schema_files: &self.files,
-            source: self.block.schema_source,
-        })?
-        .catalog)
+    /// The dialect of the block's engine.
+    fn dialect(&self) -> Result<SqlDialect, String> {
+        parse_engine_dialect(engine_or_default(&self.engine)).map_err(|e| format!("[{}] {}", self.name, e))
+    }
+
+    /// The schema files in canonical form, so that an input is compared with
+    /// them once however each is spelled. A block whose globs fail has none.
+    fn canonical_schema_files(&self, base_dir: &Path) -> HashSet<PathBuf> {
+        self.schema_files(base_dir)
+            .map(|files| files.iter().map(|file| canonical_path(file)).collect())
+            .unwrap_or_default()
     }
 }
 
-/// The `[[sql]]` blocks of `config`, each with its dialect and schema files
-/// resolved against the directory of the config. None without a config or a
-/// `[[sql]]` table.
-fn read_configured_schemas(
+/// A `[[sql]]` block whose engine and schema source are valid, with its dialect.
+struct ConfiguredSchema<'a> {
+    block: &'a SqlBlock,
+    dialect: SqlDialect,
+}
+
+/// The schema of a block: the files its globs matched, their text and the
+/// catalog built from them.
+struct LoadedSchema {
+    files: Vec<String>,
+    contents: Vec<String>,
+    catalog: Catalog,
+}
+
+impl<'a> ConfiguredSchema<'a> {
+    fn new(block: &'a SqlBlock) -> Result<Self, Box<dyn std::error::Error>> {
+        validate_schema_source(
+            "audit",
+            &block.name,
+            engine_or_default(&block.engine),
+            block.schema_source,
+        )?;
+        // `parse_engine_dialect`, not `SqlDialect::from_str(..).unwrap_or(PostgreSQL)`:
+        // a typo'd engine (`mysql8`) used to be silently audited as
+        // PostgreSQL -- wrong catalog parsing and a wrong dialect-gated rule
+        // set, with `scythe audit` reporting success regardless (#165, item
+        // 3). `--dialect` already rejects this same mistake via
+        // `validate_audit_dialect`; the config's `engine` field did not.
+        Ok(Self {
+            block,
+            dialect: block.dialect()?,
+        })
+    }
+
+    fn engine(&self) -> &'a str {
+        engine_or_default(&self.block.engine)
+    }
+
+    /// Resolve the block's schema globs and load its catalog, parsing the
+    /// schema or, for `schema_source = "execute"`, executing it.
+    fn load(&self, base_dir: &Path) -> Result<LoadedSchema, Box<dyn std::error::Error>> {
+        let files = self.block.schema_files(base_dir)?;
+        let LoadedCatalog {
+            catalog,
+            schema_contents,
+        } = load_catalog(CatalogLoadRequest {
+            command: "audit",
+            config_name: &self.block.name,
+            engine: self.engine(),
+            dialect: self.dialect,
+            schema_files: &files,
+            source: self.block.schema_source,
+        })?;
+        Ok(LoadedSchema {
+            files,
+            contents: schema_contents,
+            catalog,
+        })
+    }
+}
+
+/// The `[[sql]]` blocks of `config`. None without a config or a `[[sql]]`
+/// table.
+fn read_sql_blocks(
     config: Option<&toml::Value>,
     config_path: &str,
-) -> Result<Vec<ConfiguredSchema>, Box<dyn std::error::Error>> {
+) -> Result<Vec<SqlBlock>, Box<dyn std::error::Error>> {
     let Some(blocks) = config.and_then(|parsed| parsed.get("sql")) else {
         return Ok(Vec::new());
     };
-    let blocks: Vec<SchemaBlock> = blocks
+    blocks
         .clone()
         .try_into()
-        .map_err(|e| format!("invalid [[sql]] in '{config_path}': {e}"))?;
-    let base_dir = config_dir(config_path);
-    blocks
-        .into_iter()
-        .map(|block| -> Result<ConfiguredSchema, Box<dyn std::error::Error>> {
-            let engine = engine_or_default(&block.engine);
-            validate_schema_source("audit", &block.name, engine, block.schema_source)?;
-            let dialect = parse_engine_dialect(engine).map_err(|e| format!("[{}] {}", block.name, e))?;
-            let files = resolve_globs(&block.schema, base_dir, &format!("[{}] schema", block.name))?;
-            Ok(ConfiguredSchema { block, dialect, files })
-        })
-        .collect()
+        .map_err(|e| format!("invalid [[sql]] in '{config_path}': {e}").into())
 }
 
-/// The position in `schemas` of the block whose schema globs contain `path`;
-/// else of the first block of `dialect`; none when there is no such block.
-fn schema_for(schemas: &[ConfiguredSchema], path: &str, dialect: SqlDialect) -> Option<usize> {
-    schemas
-        .iter()
-        .position(|schema| schema.files.iter().any(|file| is_same_file(file, path)))
-        .or_else(|| schemas.iter().position(|schema| schema.dialect == dialect))
+/// Chooses the `[[sql]]` block whose schema an audited file is read against.
+struct SchemaSelector<'a> {
+    blocks: &'a [SqlBlock],
+    schema_files: Vec<HashSet<PathBuf>>,
 }
 
-/// Whether `a` and `b` name the same file, however each is spelled.
-fn is_same_file(a: &str, b: &str) -> bool {
-    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+impl<'a> SchemaSelector<'a> {
+    fn new(blocks: &'a [SqlBlock], base_dir: &Path) -> Self {
+        Self {
+            blocks,
+            schema_files: blocks
+                .iter()
+                .map(|block| block.canonical_schema_files(base_dir))
+                .collect(),
+        }
+    }
+
+    /// The position of the block whose schema globs contain `input` (a
+    /// canonical path); else of the first block of `dialect`; none when there
+    /// is no such block. A block with a broken glob or engine contains and
+    /// matches nothing.
+    fn select(&self, input: &Path, dialect: SqlDialect) -> Option<usize> {
+        self.schema_files
+            .iter()
+            .position(|files| files.contains(input))
+            .or_else(|| {
+                self.blocks
+                    .iter()
+                    .position(|block| block.dialect().is_ok_and(|block_dialect| block_dialect == dialect))
+            })
+    }
+}
+
+/// `path` made absolute and symlink-free, so that two spellings of one file
+/// are equal; the path as given when it does not exist.
+fn canonical_path(path: &str) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+}
+
+/// The warning for the file `path`, which a `[[sql]]` block of another dialect
+/// than the one the run audits as (`engine`) holds.
+fn dialect_mismatch_warning(path: &str, schema: &ConfiguredSchema<'_>, engine: &str) -> String {
+    format!(
+        "warning: '{path}' is in the schema of [[sql]] block '{}' (engine {}) but is audited as {engine} (--dialect)",
+        schema.block.name,
+        schema.engine(),
+    )
 }
 
 /// One statement [`parse_statements_lenient`] could not parse: its index among
@@ -1456,6 +1525,48 @@ mod tests {
                 file_options: FileOptions::default(),
             },
         )
+    }
+
+    fn sql_blocks(toml_text: &str) -> Vec<SqlBlock> {
+        let value: toml::Value = toml::from_str(toml_text).unwrap();
+        read_sql_blocks(Some(&value), "scythe.toml").unwrap()
+    }
+
+    #[test]
+    fn a_schema_block_is_chosen_by_the_canonical_path_of_a_file_it_holds_before_its_dialect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.sql"), "CREATE TABLE a (id INT);\n").unwrap();
+        std::fs::write(dir.path().join("b.sql"), "CREATE TABLE b (id INT);\n").unwrap();
+        let blocks = sql_blocks(
+            "[[sql]]\nname = \"broken\"\nengine = \"postgresql\"\nschema = [\"gone/*.sql\"]\nqueries = []\n\
+             [[sql]]\nname = \"typo\"\nengine = \"mysql8\"\nschema = [\"a.sql\"]\nqueries = []\n\
+             [[sql]]\nname = \"other\"\nengine = \"mysql\"\nschema = [\"a.sql\"]\nqueries = []\n\
+             [[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"b.sql\"]\nqueries = []\n",
+        );
+        let selector = SchemaSelector::new(&blocks, dir.path());
+        let spelled = |name: &str| canonical_path(&format!("{}/./{name}", dir.path().display()));
+        assert_eq!(selector.select(&spelled("a.sql"), SqlDialect::PostgreSQL), Some(1));
+        assert_eq!(selector.select(&spelled("b.sql"), SqlDialect::PostgreSQL), Some(3));
+        assert_eq!(selector.select(&spelled("c.sql"), SqlDialect::MySQL), Some(2));
+        assert_eq!(selector.select(&spelled("c.sql"), SqlDialect::PostgreSQL), Some(0));
+        assert_eq!(selector.select(&spelled("c.sql"), SqlDialect::SQLite), None);
+    }
+
+    #[test]
+    fn a_block_without_an_engine_audits_as_postgres() {
+        let blocks = sql_blocks("[[sql]]\nname = \"main\"\nschema = []\nqueries = []\n");
+        let schema = ConfiguredSchema::new(&blocks[0]).unwrap();
+        assert_eq!((schema.engine(), schema.dialect), ("postgres", SqlDialect::PostgreSQL));
+    }
+
+    #[test]
+    fn the_dialect_warning_names_the_block_and_both_engines() {
+        let blocks = sql_blocks("[[sql]]\nname = \"legacy\"\nengine = \"mysql\"\nschema = []\nqueries = []\n");
+        let schema = ConfiguredSchema::new(&blocks[0]).unwrap();
+        assert_eq!(
+            dialect_mismatch_warning("m.sql", &schema, "postgres"),
+            "warning: 'm.sql' is in the schema of [[sql]] block 'legacy' (engine mysql) but is audited as postgres (--dialect)"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Scythe has 24 built-in lint rules and 38 audit rules (62 built-in), plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 62. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 62. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
@@ -108,8 +108,14 @@ Compares the committed DDL against a live database catalog. Runs only from
 | `SC-DRF05` | error | Column's DDL type does not match the type the live database reports |
 | `SC-DRF06` | error | Column's DDL nullability does not match the live database |
 | `SC-DRF07` | error | Enum type's DDL value set does not match the live database |
+| `SC-DRF08` | error | Composite declared in the DDL does not exist in the live database |
+| `SC-DRF09` | warn | Composite exists in the live database but is not declared in the DDL |
+| `SC-DRF10` | error | Composite field declared in the DDL does not exist in the live database |
+| `SC-DRF11` | error | Composite field exists in the live database but is not declared in the DDL |
+| `SC-DRF12` | error | Composite field's DDL type does not match the live database |
+| `SC-DRF13` | error | Composite field's DDL nullability does not match the live database |
 
-`SC-DRF02` is the one warning: every migrated database carries a `schema_migrations` or extension
+`SC-DRF02` and `SC-DRF09` are the warnings: every migrated database carries a `schema_migrations` or extension
 bookkeeping table the committed DDL never declares.
 
 ## sqruff Rule Categories

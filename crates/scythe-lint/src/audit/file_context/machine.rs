@@ -80,7 +80,7 @@ impl Machine {
     /// A statement the parser rejected cannot be a transaction-control
     /// statement (those parse), so only the search path is marked uncertain,
     /// when its [`Step`] says it may have changed it: a `DO` block that names
-    /// `search_path`, `set_config` or `EXECUTE` (`REINDEX`, `CLUSTER`, `VACUUM`
+    /// `search_path`, `set_config`, `EXECUTE` or `RESET` (`REINDEX`, `CLUSTER`, `VACUUM`
     /// and `CREATE PUBLICATION` cannot change it), a `CALL` or `EXECUTE` and a
     /// `set_config` call that can reach `search_path`. The uncertainty is part
     /// of the transactional state: a rollback undoes it with the statement.

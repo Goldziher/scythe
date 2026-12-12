@@ -408,31 +408,44 @@ fn dbmate_transaction_false_section_with_several_statements_is_flagged_whatever_
     assert!(lines_of(&audit_json(alone, Some(none)), "SC-MIG22").is_empty());
 }
 
-/// Run `scythe audit` on the migration files `files` (name, SQL), in this
-/// order, with `config` as `scythe.toml`, and return the JSON findings.
-fn audit_files_json(files: &[(&str, &str)], config: &str) -> Vec<serde_json::Value> {
+/// Write the migration files `files` (name, SQL) and `config` as `scythe.toml`
+/// into a fresh directory, run `scythe audit` on the files named `audited`
+/// (all of `files` when empty) with `args`, and return the process output.
+fn audit_files_with(files: &[(&str, &str)], audited: &[&str], config: &str, args: &[&str]) -> std::process::Output {
     let dir = TempDir::new().unwrap();
     let config_path = dir.path().join("scythe.toml");
     std::fs::write(&config_path, config).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_scythe"));
-    command.args([
-        "audit",
-        "--config",
-        config_path.to_str().unwrap(),
-        "--format",
-        "json",
-        "--exit-zero",
-    ]);
+    command
+        .args(["audit", "--config", config_path.to_str().unwrap()])
+        .args(args);
     for (name, sql) in files {
         let path = dir.path().join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, sql).unwrap();
-        command.arg(path);
+        if audited.is_empty() || audited.contains(name) {
+            command.arg(path);
+        }
     }
-    let output = command.output().expect("run scythe audit");
+    command.output().expect("run scythe audit")
+}
+
+/// The JSON findings of `output`.
+fn json_findings(output: &std::process::Output) -> Vec<serde_json::Value> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     parsed.as_array().expect("array").clone()
+}
+
+/// Run `scythe audit` on the migration files `files` (name, SQL), in this
+/// order, with `config` as `scythe.toml`, and return the JSON findings.
+fn audit_files_json(files: &[(&str, &str)], config: &str) -> Vec<serde_json::Value> {
+    json_findings(&audit_files_with(
+        files,
+        &[],
+        config,
+        &["--format", "json", "--exit-zero"],
+    ))
 }
 
 /// The lines of the findings of `rule_id` in the file named `file`.
@@ -530,6 +543,100 @@ fn an_invalid_sql_table_is_rejected_in_explicit_mode() {
     assert!(stderr.contains("invalid [[sql]]"), "{stderr}");
 }
 
+/// The block that holds the diary schema and the audited migration.
+fn diary_block() -> String {
+    sql_block("main", "postgresql", "\"schema/diary.sql\", \"migrations/002_ok.sql\"")
+}
+
+/// `block` with `schema_source = "execute"`.
+fn with_execute_source(block: &str) -> String {
+    format!("{}\nschema_source = \"execute\"\n\n", block.trim_end())
+}
+
+const DIARY_FILES: [(&str, &str); 2] = [
+    ("schema/diary.sql", MOOD_SCHEMA),
+    ("migrations/002_ok.sql", ADD_AND_USE),
+];
+
+#[test]
+fn a_broken_block_no_audited_file_belongs_to_does_not_fail_an_explicit_audit() {
+    let broken_blocks = [
+        sql_block("missing", "postgresql", "\"nowhere/*.sql\""),
+        sql_block("typo", "mysql8", "\"schema/diary.sql\""),
+        with_execute_source(&sql_block("executed", "postgresql", "\"x.sql\"")),
+    ];
+    for broken in broken_blocks {
+        let config = format!("{broken}{}", diary_block());
+        let output = audit_files_with(
+            &DIARY_FILES,
+            &["migrations/002_ok.sql"],
+            &config,
+            &["--format", "json", "--exit-zero"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{broken}{stderr}");
+        let findings = json_findings(&output);
+        assert_eq!(lines_in(&findings, "SC-MIG26", "002_ok.sql"), vec![3], "{broken}");
+    }
+}
+
+#[test]
+fn the_block_chosen_for_an_explicit_file_must_load() {
+    let config = sql_block("missing", "postgresql", "\"nowhere/*.sql\"");
+    let output = audit_files_with(&DIARY_FILES, &["migrations/002_ok.sql"], &config, &["--exit-zero"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("[missing] schema pattern 'nowhere/*.sql' matched no files"),
+        "{stderr}"
+    );
+
+    let executed = with_execute_source(&sql_block("executed", "postgresql", "\"migrations/002_ok.sql\""));
+    let output = audit_files_with(&DIARY_FILES, &["migrations/002_ok.sql"], &executed, &["--exit-zero"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("schema_source=execute is unsupported for engine `postgresql`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_file_in_a_block_of_another_dialect_than_the_audit_is_reported() {
+    let files = [("migrations/001_t.sql", "CREATE TABLE t (id INT);\n")];
+    let mismatched = sql_block("legacy", "mysql", "\"migrations/001_t.sql\"");
+    let output = audit_files_with(&files, &[], &mismatched, &["--format", "json", "--exit-zero"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("[[sql]] block 'legacy' (engine mysql) but is audited as postgres"),
+        "{stderr}"
+    );
+
+    let matching = sql_block("main", "postgresql", "\"migrations/001_t.sql\"");
+    let output = audit_files_with(&files, &[], &matching, &["--format", "json", "--exit-zero"]);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("warning:"));
+
+    let output = audit_files_with(&files, &[], &mismatched, &["--dialect", "mysql", "--exit-zero"]);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("warning:"));
+}
+
+#[test]
+fn a_block_without_an_engine_is_validated_as_postgres_in_both_modes() {
+    let block = "[[sql]]\nname = \"main\"\nschema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\
+                 schema_source = \"execute\"\n";
+    let output = run_config_mode("SELECT 1;\n", block);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("unsupported for engine `postgres`"), "{stderr}");
+
+    let files = [("schema.sql", "CREATE TABLE t (id INT);\n")];
+    let output = audit_files_with(&files, &[], block, &["--exit-zero"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("unsupported for engine `postgres`"), "{stderr}");
+}
+
 const MARKER_PAIRS: [(&str, &str); 2] = [
     ("-- +migrate Up", "-- +migrate Down"),
     ("-- Up Migration", "-- Down Migration"),
@@ -551,12 +658,40 @@ fn sql_migrate_and_node_pg_migrate_files_are_wrapped_in_a_transaction() {
 #[test]
 fn sql_migrate_notransaction_opts_out_of_the_runner_transaction() {
     let index = "CREATE INDEX CONCURRENTLY orders_status_idx ON orders (status);\n";
-    for sql in [
-        format!("-- +migrate Up notransaction\n{index}"),
-        format!("-- +migrate notransaction\n-- +migrate Up\n{index}"),
-    ] {
-        assert!(lines_of(&audit_json(&sql, None), "SC-MIG22").is_empty(), "{sql}");
+    let sql = format!("-- +migrate Up notransaction\n{index}");
+    assert!(lines_of(&audit_json(&sql, None), "SC-MIG22").is_empty(), "{sql}");
+}
+
+#[test]
+fn a_bare_sql_migrate_notransaction_line_and_a_lowercase_marker_are_not_runner_markers() {
+    let index = "CREATE INDEX CONCURRENTLY orders_status_idx ON orders (status);\n";
+    let bare = format!("-- +migrate notransaction\n-- +migrate Up\n{index}");
+    assert_eq!(lines_of(&audit_json(&bare, None), "SC-MIG22"), vec![3], "{bare}");
+    let lowercase = format!("-- +migrate up\n{index}");
+    assert!(
+        lines_of(&audit_json(&lowercase, None), "SC-MIG22").is_empty(),
+        "{lowercase}"
+    );
+}
+
+#[test]
+fn a_comment_that_only_starts_like_a_node_pg_migrate_marker_does_not_open_a_section() {
+    let create = "CREATE TABLE posts (id BIGINT);\n";
+    let index = "CREATE INDEX posts_id_idx ON posts (id);\n";
+    for marker in ["-- migrate:up", "-- +goose Up"] {
+        let sql = format!("{marker}\n{create}-- Up migration for posts\n{index}");
+        assert!(lines_of(&audit_json(&sql, None), "SC-MIG03").is_empty(), "{sql}");
     }
+    let alone = format!("{create}-- Up Migration for posts\n{index}");
+    assert!(lines_of(&audit_json(&alone, None), "SC-MIG03").is_empty(), "{alone}");
+}
+
+#[test]
+fn a_sql_migrate_statement_marker_inside_the_up_section_leaves_the_down_section_apart() {
+    let sql = "-- +migrate Up\n-- +migrate StatementBegin\nCREATE TABLE posts (id BIGINT);\n\
+               -- +migrate StatementEnd\nCREATE INDEX posts_id_idx ON posts (id);\n-- +migrate Down\n\
+               CREATE INDEX posts_down_idx ON posts (id);\n";
+    assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG03"), vec![7]);
 }
 
 #[test]
@@ -603,9 +738,26 @@ fn a_do_block_that_may_change_the_search_path_takes_the_new_table_exemption_from
         "DO $$ BEGIN SET search_path = archive; END $$;",
         "DO $$ BEGIN PERFORM set_config('search_path', 'archive', false); END $$;",
         "DO $$ BEGIN EXECUTE 'SET search_path = archive'; END $$;",
+        "DO $$ BEGIN RESET search_path; END $$;",
+        "DO $$ BEGIN RESET ALL; END $$;",
     ] {
         let sql = format!("{block}\n{table}");
         assert_eq!(lines_of(&audit_json(&sql, None), "SC-MIG03"), vec![3], "{sql}");
+    }
+}
+
+#[test]
+fn a_do_block_that_only_looks_like_it_changes_the_search_path_keeps_the_new_table_exemption() {
+    let table = "CREATE TABLE posts (id BIGINT);\nCREATE INDEX posts_id_idx ON posts (id);\n";
+    for block in [
+        "DO $$ BEGIN UPDATE jobs SET executed_at = now(); END $$;",
+        "DO $$ BEGIN -- EXECUTE 'x'\n NULL; END $$;",
+        "DO $$ BEGIN /* RESET ALL */ NULL; END $$;",
+        "DO $$ BEGIN GRANT EXECUTE ON FUNCTION f() TO app; END $$;",
+        "DO $$ BEGIN REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC; END $$;",
+    ] {
+        let sql = format!("{block}\n{table}");
+        assert!(lines_of(&audit_json(&sql, None), "SC-MIG03").is_empty(), "{sql}");
     }
 }
 
@@ -651,6 +803,82 @@ fn a_table_created_in_the_same_file_is_exempt_from_mig05_and_mig18_but_not_from_
     let findings = audit_json(&may_exist, None);
     assert_eq!(lines_of(&findings, "SC-MIG18"), vec![2]);
     assert_eq!(lines_of(&findings, "SC-MIG05"), vec![3]);
+}
+
+#[test]
+fn a_created_table_loses_the_mig18_exemption_once_it_may_hold_rows_but_keeps_the_mig05_one() {
+    let create = "CREATE TABLE orders (id BIGINT, total BIGINT);\n";
+    let add_column = "ALTER TABLE orders ADD COLUMN note text NOT NULL;\n";
+    let add_check = "ALTER TABLE orders ADD CONSTRAINT orders_total CHECK (total >= 0);\n";
+    let exempt = [
+        format!("{create}{add_column}"),
+        format!("{create}INSERT INTO accounts (id) VALUES (1);\n{add_column}"),
+        format!("{create}DELETE FROM orders;\n{add_column}"),
+    ];
+    for sql in exempt {
+        assert!(lines_of(&audit_json(&sql, None), "SC-MIG18").is_empty(), "{sql}");
+    }
+    let filled = [
+        format!("{create}INSERT INTO orders (id) VALUES (1);\n"),
+        format!("{create}COPY orders (id) FROM '/tmp/orders.csv';\n"),
+        format!("{create}UPDATE orders SET total = 0;\n"),
+        format!(
+            "{create}MERGE INTO orders USING staging ON orders.id = staging.id \
+             WHEN NOT MATCHED THEN INSERT (id) VALUES (staging.id);\n"
+        ),
+    ];
+    for filled_table in filled {
+        let sql = format!("{filled_table}{add_column}{add_check}");
+        let findings = audit_json(&sql, None);
+        assert_eq!(lines_of(&findings, "SC-MIG18"), vec![3], "{sql}");
+        assert!(lines_of(&findings, "SC-MIG05").is_empty(), "{sql}");
+    }
+    let from_a_query = [
+        "CREATE TABLE orders AS SELECT 1 AS id, 2 AS total;\n",
+        "SELECT 1 AS id, 2 AS total INTO orders;\n",
+    ];
+    for created in from_a_query {
+        let sql = format!("{created}{add_column}");
+        assert_eq!(lines_of(&audit_json(&sql, None), "SC-MIG18"), vec![2], "{sql}");
+    }
+}
+
+#[test]
+fn a_renamed_created_table_is_exempt_from_mig05_and_mig18_only_under_its_new_name() {
+    let create = "CREATE TABLE orders (id BIGINT, total BIGINT);\nALTER TABLE orders RENAME TO purchases;\n";
+    let old_name = format!(
+        "{create}ALTER TABLE orders ADD COLUMN note text NOT NULL;\n\
+         ALTER TABLE orders ADD CONSTRAINT orders_total CHECK (total >= 0);\n"
+    );
+    let findings = audit_json(&old_name, None);
+    assert_eq!(lines_of(&findings, "SC-MIG18"), vec![3]);
+    assert_eq!(lines_of(&findings, "SC-MIG05"), vec![4]);
+    let new_name = format!(
+        "{create}ALTER TABLE purchases ADD COLUMN note text NOT NULL;\n\
+         ALTER TABLE purchases ADD CONSTRAINT orders_total CHECK (total >= 0);\n"
+    );
+    let findings = audit_json(&new_name, None);
+    assert!(lines_of(&findings, "SC-MIG18").is_empty(), "{findings:?}");
+    assert!(lines_of(&findings, "SC-MIG05").is_empty(), "{findings:?}");
+}
+
+#[test]
+fn a_moved_created_table_is_exempt_from_mig05_and_mig18_only_under_its_new_schema() {
+    let create = "CREATE TABLE orders (id BIGINT, total BIGINT);\nALTER TABLE orders SET SCHEMA archive;\n";
+    let old_schema = format!(
+        "{create}ALTER TABLE orders ADD COLUMN note text NOT NULL;\n\
+         ALTER TABLE orders ADD CONSTRAINT orders_total CHECK (total >= 0);\n"
+    );
+    let findings = audit_json(&old_schema, None);
+    assert_eq!(lines_of(&findings, "SC-MIG18"), vec![3]);
+    assert_eq!(lines_of(&findings, "SC-MIG05"), vec![4]);
+    let new_schema = format!(
+        "{create}ALTER TABLE archive.orders ADD COLUMN note text NOT NULL;\n\
+         ALTER TABLE archive.orders ADD CONSTRAINT orders_total CHECK (total >= 0);\n"
+    );
+    let findings = audit_json(&new_schema, None);
+    assert!(lines_of(&findings, "SC-MIG18").is_empty(), "{findings:?}");
+    assert!(lines_of(&findings, "SC-MIG05").is_empty(), "{findings:?}");
 }
 
 #[test]

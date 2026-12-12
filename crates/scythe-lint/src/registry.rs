@@ -256,10 +256,10 @@ pub fn audit_parse_registry() -> RuleRegistry {
 ///
 /// Deliberately separate from [`default_registry`]. Drift rules can only fire
 /// when `scythe check` is given `--database-url`; folding them into the
-/// default registry would list seven rules in `scythe lint` and
+/// default registry would list thirteen rules in `scythe lint` and
 /// `scythe audit --list-rules` that those commands can never report, and would
 /// silently restate scythe's documented built-in rule count as if drift
-/// checking were seven more static lint rules.
+/// checking were thirteen more static lint rules.
 ///
 /// Being a plain [`RuleRegistry`] is what keeps drift severities configurable:
 /// callers apply the same `[lint]` `LintConfig` to it that they apply to

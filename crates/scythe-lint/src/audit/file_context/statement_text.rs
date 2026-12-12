@@ -50,12 +50,12 @@ impl<'a> Step<'a> {
 pub(super) enum UnparsedEffect {
     /// Nothing the audit tracks: DDL, `COMMENT`, `GRANT`, a query or a
     /// data-changing statement (which can only change the search path through
-    /// a `set_config` call the text shows), a `DO` block that names neither
-    /// `search_path`, `set_config` nor `EXECUTE`, and the like.
+    /// a `set_config` call the text shows), a `DO` block that names none of
+    /// `search_path`, `set_config`, `EXECUTE` and `RESET`, and the like.
     Neutral,
     /// It may have changed the search path: it sets a parameter or runs code
     /// the audit cannot read (`SET`, `RESET`, `DISCARD`, `CALL`, `EXECUTE`, a
-    /// `DO` block that names `search_path`, `set_config` or `EXECUTE`), or its
+    /// `DO` block that names `search_path`, `set_config`, `EXECUTE` or `RESET`), or its
     /// text calls `set_config`.
     SearchPathMayChange,
     /// `ALTER TABLE table SET SCHEMA schema`, read exactly.
@@ -74,14 +74,17 @@ pub(super) enum UnparsedEffect {
 /// same way: `SET`, `RESET` and `DISCARD ALL` are followed exactly, `CALL`,
 /// `EXECUTE` and a `set_config` call that can reach `search_path` make the
 /// search path unknown. A `DO` block does only when its body says it may
-/// ([`DO_BODY_MARKERS`]).
+/// ([`body_may_change_search_path`]).
 const RUNS_CODE: [&str; 5] = ["SET", "RESET", "DISCARD", "CALL", "EXECUTE"];
 
-/// What a `DO` block body (the quoted token of its text, in any case) names when
-/// the block can change the search path: the setting, the function that sets
-/// it, or dynamic SQL, which can run either. A function the block calls that
-/// changes the path is not followed.
-const DO_BODY_MARKERS: [&str; 3] = ["search_path", "set_config", "execute"];
+/// What a `DO` block body names, as words of its code (comments and strings are
+/// not code), when the block can change the search path: the setting, the
+/// function that sets it, dynamic SQL, which can run either, or `RESET`. A
+/// function the block calls that changes the path is not followed.
+const DO_BODY_IDENTIFIERS: [&str; 2] = ["search_path", "set_config"];
+
+/// The keywords of a `DO` block body that make it change the search path.
+const DO_BODY_KEYWORDS: [&str; 2] = ["EXECUTE", "RESET"];
 
 /// The words that are part of the syntax of `ALTER ... SET SCHEMA`, not names.
 const SET_SCHEMA_SYNTAX: [&str; 5] = ["IF", "EXISTS", "ONLY", "SET", "SCHEMA"];
@@ -109,26 +112,54 @@ fn may_change_search_path(words: &[&str]) -> bool {
     match words.iter().find(|word| **word != "(") {
         Some(&"DO") => do_body_may_change_search_path(words),
         Some(first) if RUNS_CODE.contains(first) => true,
-        _ => words.iter().any(|word| names_set_config(word)),
+        _ => words.iter().any(|word| names_identifier(word, "set_config")),
     }
 }
 
-/// Whether the `DO` statement `words` names, in its code (a string or a
-/// dollar-quoted body, in any case), something that can change the search path.
+/// Whether the `DO` statement `words` has a body (a string or a dollar-quoted
+/// one) whose code can change the search path.
 fn do_body_may_change_search_path(words: &[&str]) -> bool {
-    words.iter().any(|word| {
-        let word = word.to_ascii_lowercase();
-        DO_BODY_MARKERS.iter().any(|marker| word.contains(marker))
-    })
+    words
+        .iter()
+        .filter_map(|word| quoted_text(word))
+        .any(|body| body_may_change_search_path(&body))
 }
 
-/// Whether the code token `word` is the identifier `set_config`: a bare word
-/// (the tokens upper-case those) or a quoted one, whatever its case, as the
+/// The text inside a string or dollar-quoted token, as written.
+fn quoted_text(token: &str) -> Option<String> {
+    if let Some(string) = token.strip_prefix('\'') {
+        return Some(string.strip_suffix('\'').unwrap_or(string).replace("''", "'"));
+    }
+    let delimiter_end = token.strip_prefix('$')?.find('$')? + 2;
+    let (delimiter, rest) = token.split_at(delimiter_end);
+    Some(rest.strip_suffix(delimiter).unwrap_or(rest).to_string())
+}
+
+/// Whether the code of a `DO` block body names `search_path` or `set_config`,
+/// runs dynamic SQL (`EXECUTE`) or `RESET`s a setting. The `EXECUTE` of a `GRANT`
+/// or `REVOKE` is a privilege, not a statement.
+fn body_may_change_search_path(body: &str) -> bool {
+    let mut privilege_statement = false;
+    for token in code_tokens_as_text_iter(body) {
+        match token.as_str() {
+            ";" => privilege_statement = false,
+            "GRANT" | "REVOKE" => privilege_statement = true,
+            "EXECUTE" if privilege_statement => {}
+            keyword if DO_BODY_KEYWORDS.contains(&keyword) => return true,
+            _ if DO_BODY_IDENTIFIERS.iter().any(|name| names_identifier(&token, name)) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the code token `word` is the identifier `name` (lower case): a bare
+/// word (the tokens upper-case those) or a quoted one, whatever its case, as the
 /// parsed form of a statement is read.
-fn names_set_config(word: &str) -> bool {
+fn names_identifier(word: &str, name: &str) -> bool {
     match word.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
-        Some(quoted) => quoted.replace("\"\"", "\"").eq_ignore_ascii_case("set_config"),
-        None => word == "SET_CONFIG",
+        Some(quoted) => quoted.replace("\"\"", "\"").eq_ignore_ascii_case(name),
+        None => word.eq_ignore_ascii_case(name),
     }
 }
 
@@ -511,6 +542,10 @@ mod tests {
             "DO $$ BEGIN PERFORM SET_CONFIG('x', 'y', false); END $$",
             "DO $$ BEGIN EXECUTE format('SET search_path = %I', 'archive'); END $$",
             "DO $$ BEGIN execute 'select 1'; END $$",
+            "DO $$ BEGIN RESET ALL; END $$",
+            "DO $$ BEGIN reset search_path; END $$",
+            "DO $$ BEGIN GRANT EXECUTE ON FUNCTION f() TO app; EXECUTE 'x'; END $$",
+            "DO $$ BEGIN PERFORM \"set_config\"('x', 'y', false); END $$",
             "DO LANGUAGE plpgsql $body$ BEGIN EXECUTE 'x'; END $body$",
             "DO 'BEGIN EXECUTE ''x''; END'",
             "DO $$ BEGIN EXECUTE 'x'; END $$ LANGUAGE plpgsql",
@@ -529,6 +564,15 @@ mod tests {
             "do $$ begin perform f(); end $$",
             "DO 'BEGIN NULL; END'",
             "-- set_config\nDO /* search_path */ $$ BEGIN NULL; END $$",
+            "DO $$ BEGIN UPDATE jobs SET executed_at = now(); END $$",
+            "DO $$ BEGIN PERFORM f(executed_at, reset_count, my_set_config) FROM jobs; END $$",
+            "DO $$ BEGIN -- EXECUTE 'x'\n NULL; END $$",
+            "DO $$ BEGIN /* set_config and search_path */ NULL; END $$",
+            "DO $$ BEGIN PERFORM current_setting('search_path'); END $$",
+            "DO $$ BEGIN GRANT EXECUTE ON FUNCTION f() TO app; END $$",
+            "DO $$ BEGIN REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC; END $$",
+            "DO $$ BEGIN GRANT SELECT ON t TO app; REVOKE ALL ON t FROM PUBLIC; END $$",
+            "DO 'BEGIN GRANT EXECUTE ON FUNCTION f() TO app; END'",
         ];
         for text in inert {
             assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::Neutral, "{text}");

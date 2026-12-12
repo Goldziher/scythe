@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:da9a8451bb79c778ca427aa5027f9f1f7337c2e354a158f181541b46c308174d
-Source-Hash: blake3:765403d904394802ec666c62407bf08aeb99a72cdcf5e252a5c75c0dad4a729a
+Content-Hash: blake3:9b8c66040398a133e31001dfb76e58384e2ed9c4179c188c3bab96dc55265b46
+Source-Hash: blake3:a1b08c713b1f2e69814b538601700950f82ab63e526a97053d88dac58d2303e8
 Schema-Version: v1
 -->
 
@@ -9,7 +9,7 @@ Schema-Version: v1
 
 Scythe has 24 built-in lint rules and 38 audit rules (62 built-in), plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 62. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 62. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
@@ -115,8 +115,14 @@ Compares the committed DDL against a live database catalog. Runs only from
 | `SC-DRF05` | error | Column's DDL type does not match the type the live database reports |
 | `SC-DRF06` | error | Column's DDL nullability does not match the live database |
 | `SC-DRF07` | error | Enum type's DDL value set does not match the live database |
+| `SC-DRF08` | error | Composite declared in the DDL does not exist in the live database |
+| `SC-DRF09` | warn | Composite exists in the live database but is not declared in the DDL |
+| `SC-DRF10` | error | Composite field declared in the DDL does not exist in the live database |
+| `SC-DRF11` | error | Composite field exists in the live database but is not declared in the DDL |
+| `SC-DRF12` | error | Composite field's DDL type does not match the live database |
+| `SC-DRF13` | error | Composite field's DDL nullability does not match the live database |
 
-`SC-DRF02` is the one warning: every migrated database carries a `schema_migrations` or extension
+`SC-DRF02` and `SC-DRF09` are the warnings: every migrated database carries a `schema_migrations` or extension
 bookkeeping table the committed DDL never declares.
 
 ## sqruff Rule Categories

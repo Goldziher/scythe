@@ -314,4 +314,34 @@ mod tests {
             assert_eq!(hits.len(), 1, "{block}");
         }
     }
+
+    #[test]
+    fn a_renamed_or_moved_materialized_view_is_exempt_only_under_its_new_name() {
+        const CREATE_VIEW: &str = "CREATE MATERIALIZED VIEW stats AS SELECT 1 AS id;";
+        let relocations = [
+            ("ALTER MATERIALIZED VIEW stats RENAME TO totals;", "totals"),
+            ("ALTER TABLE stats RENAME TO totals;", "totals"),
+            ("ALTER MATERIALIZED VIEW stats SET SCHEMA archive;", "archive.stats"),
+            ("ALTER TABLE stats SET SCHEMA archive;", "archive.stats"),
+        ];
+        for (relocation, new_name) in relocations {
+            let index_on_old = [CREATE_VIEW, relocation, "CREATE INDEX ON stats (id);"];
+            let hits = run_last_with_unparsed(
+                match_create_index_concurrency,
+                &index_on_old,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{index_on_old:?}");
+            let on_new = format!("CREATE INDEX ON {new_name} (id);");
+            let index_on_new = [CREATE_VIEW, relocation, on_new.as_str()];
+            let hits = run_last_with_unparsed(
+                match_create_index_concurrency,
+                &index_on_new,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert!(hits.is_empty(), "{index_on_new:?}");
+        }
+    }
 }

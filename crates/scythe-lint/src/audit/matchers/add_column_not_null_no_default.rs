@@ -13,11 +13,13 @@
 //! `NOT NULL` column without a default also breaks any deployed application
 //! version that inserts into the table without supplying the new column.
 //!
-//! A column added to a table created earlier in the same file is exempt: the
-//! table holds no rows to rewrite and no deployed application version inserts
-//! into it. A table the file dropped or rolled back, a table of the down
-//! section, `CREATE TABLE IF NOT EXISTS` (the table may exist already, with
-//! rows) and a table created in an earlier file of the run are not exempt.
+//! A column added to a table created earlier in the same file is exempt while
+//! the table holds no rows to rewrite and no deployed application version
+//! inserts into it. A table the file dropped or rolled back, a table of the
+//! down section, `CREATE TABLE IF NOT EXISTS` (the table may exist already,
+//! with rows), a table created in an earlier file of the run, a table created
+//! by `CREATE TABLE ... AS` and a table an `INSERT`, `COPY ... FROM`, `UPDATE`
+//! or `MERGE` of the file targeted since it was created are not exempt.
 
 use sqlparser::ast::{AlterTableOperation, ColumnOption, Statement};
 
@@ -28,7 +30,7 @@ pub fn match_add_column_not_null_no_default(ctx: &LintContext<'_>, _args: &toml:
     let Statement::AlterTable(alter) = ctx.stmt else {
         return Vec::new();
     };
-    if ctx.file.table_created_earlier(&alter.name) {
+    if ctx.file.empty_table_created_earlier(&alter.name) {
         return Vec::new();
     }
     let table = alter.name.to_string();
@@ -173,7 +175,7 @@ mod tests {
     }
 
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::run_last;
+    use crate::audit::matchers::test_support::{run_last, run_last_with_unparsed};
 
     const ADD_COLUMN: &str = "ALTER TABLE users ADD COLUMN email text NOT NULL;";
     const CREATE_USERS: &str = "CREATE TABLE users (id BIGINT);";
@@ -221,5 +223,123 @@ mod tests {
             run_last(match_add_column_not_null_no_default, &sql, MigrationTransaction::Auto).len(),
             1
         );
+    }
+
+    #[test]
+    fn still_fires_once_something_put_rows_into_the_created_table() {
+        let fillers = [
+            "INSERT INTO users (id) VALUES (1);",
+            "INSERT INTO public.users SELECT id FROM accounts;",
+            "COPY users (id) FROM '/tmp/users.csv';",
+            "UPDATE users SET id = id + 1;",
+            "MERGE INTO users USING staging ON users.id = staging.id WHEN NOT MATCHED THEN INSERT (id) VALUES (staging.id);",
+        ];
+        for filler in fillers {
+            let hits = run_last_with_unparsed(
+                match_add_column_not_null_no_default,
+                &[CREATE_USERS, filler, ADD_COLUMN],
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{filler}");
+            assert_eq!(
+                hits[0].bindings.get("column").map(|s| s.as_str()),
+                Some("email"),
+                "{filler}"
+            );
+        }
+    }
+
+    #[test]
+    fn still_fires_for_a_table_created_from_a_query() {
+        let created = [
+            "CREATE TABLE users AS SELECT 1 AS id;",
+            "CREATE TABLE users AS SELECT id FROM accounts;",
+        ];
+        for create in created {
+            let hits = run_last_with_unparsed(
+                match_add_column_not_null_no_default,
+                &[create, ADD_COLUMN],
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{create}");
+        }
+    }
+
+    #[test]
+    fn stays_exempt_while_the_created_table_holds_no_rows() {
+        let preambles: [&[&str]; 5] = [
+            &[CREATE_USERS],
+            &[CREATE_USERS, "INSERT INTO accounts (id) VALUES (1);"],
+            &[CREATE_USERS, "DELETE FROM users;"],
+            &[
+                CREATE_USERS,
+                "INSERT INTO users (id) VALUES (1);",
+                "DROP TABLE users;",
+                CREATE_USERS,
+            ],
+            &[
+                "BEGIN;",
+                CREATE_USERS,
+                "SAVEPOINT s;",
+                "INSERT INTO users (id) VALUES (1);",
+                "ROLLBACK TO s;",
+            ],
+        ];
+        for preamble in preambles {
+            let mut snippets = preamble.to_vec();
+            snippets.push(ADD_COLUMN);
+            let hits = run_last_with_unparsed(
+                match_add_column_not_null_no_default,
+                &snippets,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert!(hits.is_empty(), "{snippets:?}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_or_moved_table_is_exempt_only_under_its_new_name() {
+        let relocations = [
+            ("ALTER TABLE users RENAME TO members;", "members"),
+            ("ALTER TABLE users SET SCHEMA archive;", "archive.users"),
+        ];
+        for (relocation, new_name) in relocations {
+            let on_old_name = [CREATE_USERS, relocation, ADD_COLUMN];
+            let hits = run_last_with_unparsed(
+                match_add_column_not_null_no_default,
+                &on_old_name,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{on_old_name:?}");
+            let add_to_new = format!("ALTER TABLE {new_name} ADD COLUMN email text NOT NULL;");
+            let on_new_name = [CREATE_USERS, relocation, add_to_new.as_str()];
+            let hits = run_last_with_unparsed(
+                match_add_column_not_null_no_default,
+                &on_new_name,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert!(hits.is_empty(), "{on_new_name:?}");
+        }
+    }
+
+    #[test]
+    fn rows_put_into_a_table_follow_it_through_a_rename() {
+        let hits = run_last_with_unparsed(
+            match_add_column_not_null_no_default,
+            &[
+                CREATE_USERS,
+                "INSERT INTO users (id) VALUES (1);",
+                "ALTER TABLE users RENAME TO members;",
+                "ALTER TABLE members ADD COLUMN email text NOT NULL;",
+            ],
+            &[],
+            MigrationTransaction::Disabled,
+        );
+        assert_eq!(hits.len(), 1);
     }
 }

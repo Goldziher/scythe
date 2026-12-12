@@ -173,7 +173,7 @@ mod tests {
     }
 
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::run_last;
+    use crate::audit::matchers::test_support::{run_last, run_last_with_unparsed};
 
     const FOREIGN_KEY: &str =
         "ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users(id);";
@@ -223,5 +223,43 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_renamed_or_moved_table_is_exempt_only_under_its_new_name() {
+        let relocations = [
+            ("ALTER TABLE orders RENAME TO purchases;", "purchases"),
+            ("ALTER TABLE orders SET SCHEMA archive;", "archive.orders"),
+        ];
+        for (relocation, new_name) in relocations {
+            let on_old_name = [CREATE_ORDERS, relocation, CHECK];
+            let hits = run_last_with_unparsed(
+                match_constraint_missing_not_valid,
+                &on_old_name,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{on_old_name:?}");
+            let on_new = format!("ALTER TABLE {new_name} ADD CONSTRAINT orders_total CHECK (total >= 0);");
+            let on_new_name = [CREATE_ORDERS, relocation, on_new.as_str()];
+            let hits = run_last_with_unparsed(
+                match_constraint_missing_not_valid,
+                &on_new_name,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert!(hits.is_empty(), "{on_new_name:?}");
+        }
+    }
+
+    #[test]
+    fn rows_put_into_the_created_table_do_not_end_the_exemption() {
+        let hits = run_last_with_unparsed(
+            match_constraint_missing_not_valid,
+            &[CREATE_ORDERS, "INSERT INTO orders (id) VALUES (1);", CHECK],
+            &[],
+            MigrationTransaction::Disabled,
+        );
+        assert!(hits.is_empty());
     }
 }

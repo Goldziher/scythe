@@ -2,8 +2,9 @@
 //! created, and the statement spans a rollback undoes.
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, CreateTable, CreateTableLikeKind,
-    DataType, Ident, ObjectName, ObjectType, RenameTableNameKind, Statement, TableConstraint,
+    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, AlterView, AlterViewOperation,
+    CopySource, CreateTable, CreateTableLikeKind, DataType, Ident, ObjectName, ObjectType, RenameTableNameKind,
+    Statement, TableConstraint, TableFactor, TableObject,
 };
 
 use super::TransactionState;
@@ -208,6 +209,15 @@ struct TypeRename {
     life: Lifetime,
 }
 
+/// A table the file created that may hold rows from the next statement on: it
+/// was filled by `CREATE TABLE ... AS`, or an `INSERT`, `COPY ... FROM`,
+/// `UPDATE` or `MERGE` targeted it.
+#[derive(Debug, Clone)]
+struct PopulatedTable {
+    table: QualifiedName,
+    life: Lifetime,
+}
+
 /// A constraint added with `ADD CONSTRAINT ... NOT VALID`.
 #[derive(Debug, Clone)]
 pub(super) struct NotValidConstraint {
@@ -234,6 +244,7 @@ pub(super) struct Facts {
     columns: Vec<DeclaredColumn>,
     column_edits: Vec<ColumnEdit>,
     unplaced: Vec<UnplacedTable>,
+    populated: Vec<PopulatedTable>,
     type_renames: Vec<TypeRename>,
     pub(super) not_valid_constraints: Vec<NotValidConstraint>,
     pub(super) enum_values: Vec<AddedEnumValue>,
@@ -246,6 +257,7 @@ impl Facts {
             columns: Vec::new(),
             column_edits: Vec::new(),
             unplaced: Vec::new(),
+            populated: Vec::new(),
             type_renames: Vec::new(),
             not_valid_constraints: Vec::new(),
             enum_values: Vec::new(),
@@ -278,7 +290,12 @@ impl Facts {
                 }
             }
             Statement::AlterType(alter) => self.record_alter_type(at, alter),
-            _ => {}
+            Statement::AlterView(alter) if alter.materialized => self.record_alter_materialized_view(at, alter),
+            _ => {
+                if let Some(table) = populated_table(stmt).and_then(ObjectKey::from_object_name) {
+                    self.note_populated(at, &table);
+                }
+            }
         }
     }
 
@@ -310,7 +327,29 @@ impl Facts {
                 self.declare_column(at, &table, &column.name, &column.data_type);
             }
         }
+        if create.query.is_some() {
+            self.push_populated(at, table.clone());
+        }
         self.create(at, ObjectKind::Table, table, source);
+    }
+
+    /// Remember that statement `at` may have put rows into the table `key`
+    /// refers to, when the file created it.
+    fn note_populated(&mut self, at: &At<'_>, key: &ObjectKey) {
+        let created = self
+            .live_objects(at, ObjectKind::Table)
+            .find(|object| at.path.refers_to(key, &object.name))
+            .map(|object| object.name.clone());
+        if let Some(table) = created {
+            self.push_populated(at, table);
+        }
+    }
+
+    fn push_populated(&mut self, at: &At<'_>, table: QualifiedName) {
+        self.populated.push(PopulatedTable {
+            table,
+            life: Lifetime::new(at),
+        });
     }
 
     /// Undo the facts the statements from `since` on recorded in `section`,
@@ -323,6 +362,7 @@ impl Facts {
             .chain(self.columns.iter_mut().map(|fact| &mut fact.life))
             .chain(self.column_edits.iter_mut().map(|fact| &mut fact.life))
             .chain(self.unplaced.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.populated.iter_mut().map(|fact| &mut fact.life))
             .chain(self.type_renames.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_valid_constraints.iter_mut().map(|fact| &mut fact.life))
             .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life));
@@ -377,6 +417,12 @@ impl Facts {
             )
             .chain(
                 self.not_valid_constraints
+                    .iter_mut()
+                    .filter(|fact| fact.table.name() == name)
+                    .map(|fact| &mut fact.life),
+            )
+            .chain(
+                self.populated
                     .iter_mut()
                     .filter(|fact| fact.table.name() == name)
                     .map(|fact| &mut fact.life),
@@ -449,6 +495,19 @@ impl Facts {
         self.objects.iter_mut().filter(move |object| object.is_live(at, kind))
     }
 
+    /// Whether the file created a table that `key` refers to, which still
+    /// holds at `at` and which nothing since has put rows into.
+    pub(super) fn creates_empty_table(&self, at: &At<'_>, key: &ObjectKey) -> bool {
+        let created = self
+            .live_objects(at, ObjectKind::Table)
+            .any(|object| at.path.refers_to(key, &object.name));
+        let populated = self
+            .populated
+            .iter()
+            .any(|fact| fact.life.visible_at(at.index, at.section) && at.path.refers_to(key, &fact.table));
+        created && !populated
+    }
+
     /// Whether the file created a table or a materialized view that `key`
     /// refers to, which still holds at `at`.
     pub(super) fn creates_relation(&self, at: &At<'_>, key: &ObjectKey) -> bool {
@@ -504,6 +563,7 @@ impl Facts {
         remove_facts(&mut self.columns, at, table);
         remove_facts(&mut self.column_edits, at, table);
         remove_facts(&mut self.not_valid_constraints, at, table);
+        remove_facts(&mut self.populated, at, table);
     }
 
     fn record_alter_table(&mut self, at: &At<'_>, table: &ObjectKey, operation: &AlterTableOperation) {
@@ -567,6 +627,27 @@ impl Facts {
                         transaction: at.transaction,
                         life: Lifetime::new(at),
                     });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `ALTER MATERIALIZED VIEW ... RENAME TO | SET SCHEMA`: the view is
+    /// relocated as a table is.
+    fn record_alter_materialized_view(&mut self, at: &At<'_>, alter: &AlterView) {
+        let Some(view) = ObjectKey::from_object_name(&alter.name) else {
+            return;
+        };
+        match &alter.operation {
+            AlterViewOperation::RenameTo { new_name } => {
+                if let Some(new_name) = ObjectKey::from_object_name(new_name) {
+                    self.rename_table(at, &view, new_name.name());
+                }
+            }
+            AlterViewOperation::SetSchema { schema_name } => {
+                if let Some(schema) = ObjectKey::from_object_name(schema_name) {
+                    self.move_table_to_schema(at, &view, schema.name());
                 }
             }
             _ => {}
@@ -873,15 +954,17 @@ impl Facts {
         });
     }
 
-    /// Give what the file knew of `table` (the table, its columns, the changes
-    /// to its columns and its `NOT VALID` constraints) the name `relocated`
-    /// computes from the old one, from the next statement on.
+    /// Give what the file knew of `table` (the table or materialized view, its
+    /// columns, the changes to its columns, its `NOT VALID` constraints and the
+    /// rows put into it) the name `relocated` computes from the old one, from
+    /// the next statement on.
     fn relocate_table(&mut self, at: &At<'_>, table: &ObjectKey, relocated: impl Fn(&QualifiedName) -> QualifiedName) {
         let followed = relocate_facts(&mut self.objects, at, table, &relocated);
         self.follow_partition_parent(at, table.name(), &followed);
         relocate_facts(&mut self.columns, at, table, &relocated);
         relocate_facts(&mut self.column_edits, at, table, &relocated);
         relocate_facts(&mut self.not_valid_constraints, at, table, &relocated);
+        relocate_facts(&mut self.populated, at, table, &relocated);
     }
 }
 
@@ -898,9 +981,10 @@ trait TableFact: Clone {
     /// The same fact about `table`, holding from `life`.
     fn moved(&self, table: QualifiedName, life: Lifetime) -> Self;
 
-    /// Whether the fact is about a table: an object of another kind is not.
-    fn is_about_a_table(&self) -> bool {
-        true
+    /// The kind of object the fact records, for a fact that is one; `None` for
+    /// a fact about the table's columns, constraints or rows.
+    fn object_kind(&self) -> Option<ObjectKind> {
+        None
     }
 }
 
@@ -925,8 +1009,8 @@ impl TableFact for CreatedObject {
         }
     }
 
-    fn is_about_a_table(&self) -> bool {
-        self.kind == ObjectKind::Table
+    fn object_kind(&self) -> Option<ObjectKind> {
+        Some(self.kind)
     }
 }
 
@@ -946,11 +1030,10 @@ macro_rules! table_fact {
             }
 
             fn moved(&self, table: QualifiedName, life: Lifetime) -> Self {
-                Self {
-                    table,
-                    life,
-                    ..self.clone()
-                }
+                let mut moved = self.clone();
+                moved.table = table;
+                moved.life = life;
+                moved
             }
         }
     };
@@ -959,6 +1042,11 @@ macro_rules! table_fact {
 table_fact!(DeclaredColumn);
 table_fact!(ColumnEdit);
 table_fact!(NotValidConstraint);
+table_fact!(PopulatedTable);
+
+/// The kinds of object a rename or a move of a table takes along: `ALTER TABLE`
+/// and `ALTER MATERIALIZED VIEW` relocate both.
+const RELOCATED_KINDS: [ObjectKind; 2] = [ObjectKind::Table, ObjectKind::MaterializedView];
 
 /// The facts of `facts` about `table` that hold at `at`.
 fn live_facts<'a, F: TableFact>(
@@ -967,7 +1055,7 @@ fn live_facts<'a, F: TableFact>(
     table: &'a ObjectKey,
 ) -> impl Iterator<Item = &'a mut F> {
     facts.iter_mut().filter(move |fact| {
-        fact.is_about_a_table()
+        fact.object_kind().is_none_or(|kind| RELOCATED_KINDS.contains(&kind))
             && fact.life().visible_at(at.index, at.section)
             && at.path.refers_to(table, fact.table())
     })
@@ -1012,6 +1100,32 @@ impl CreatedObject {
 /// lists no schema to put it in.
 fn is_unplaceable(at: &At<'_>, table: &ObjectKey) -> bool {
     table.schema().is_none() && !at.path.resolves_unqualified()
+}
+
+/// The table a statement that puts rows into one targets: `INSERT`, `UPDATE`,
+/// `MERGE` and `COPY ... FROM`.
+fn populated_table(stmt: &Statement) -> Option<&ObjectName> {
+    match stmt {
+        Statement::Insert(insert) => match &insert.table {
+            TableObject::TableName(name) => Some(name),
+            _ => None,
+        },
+        Statement::Update(update) => table_name(&update.table.relation),
+        Statement::Merge(merge) => table_name(&merge.table),
+        Statement::Copy {
+            source: CopySource::Table { table_name, .. },
+            to: false,
+            ..
+        } => Some(table_name),
+        _ => None,
+    }
+}
+
+fn table_name(factor: &TableFactor) -> Option<&ObjectName> {
+    match factor {
+        TableFactor::Table { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 /// Where the columns of the table `create` creates come from.

@@ -27,8 +27,8 @@
 //!
 //! State tracking is conservative. A statement the parser rejected whose text
 //! sets a parameter or runs code (`SET`, `RESET`, `DISCARD`, `CALL`, `EXECUTE`,
-//! or a `set_config` call), a `DO` block whose body names `search_path`,
-//! `set_config` or `EXECUTE`, a `CALL`, an `EXECUTE` and a `set_config` call
+//! or a `set_config` call), a `DO` block whose code names `search_path`,
+//! `set_config`, `EXECUTE` or `RESET`, a `CALL`, an `EXECUTE` and a `set_config` call
 //! that can reach `search_path` leave the transaction state untouched and make
 //! the search path unknown: no unqualified name then resolves to something the
 //! file created, so a rule does not exempt it. Other statements, queries,
@@ -121,8 +121,8 @@ pub enum StatementView<'a> {
     Parsed(&'a sqlparser::ast::Statement),
     /// A recognised maintenance statement the parser has no grammar for
     /// (`REINDEX`, `CLUSTER`, `DO`, `VACUUM (...)`): it changes no tracked
-    /// state, and only a `DO` block whose body names `search_path`,
-    /// `set_config` or `EXECUTE` may change the search path.
+    /// state, and only a `DO` block whose code names `search_path`,
+    /// `set_config`, `EXECUTE` or `RESET` may change the search path.
     Maintenance(MaintenanceKind),
     /// A statement the parser rejected.
     Unknown,
@@ -130,7 +130,9 @@ pub enum StatementView<'a> {
 
 /// Options that decide how the file's transaction state is derived
 /// (`[audit]` in `scythe.toml`) and what is read from the statements' text.
+/// Build one with [`FileOptions::default`] and the `with_` and `for_` methods.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct FileOptions {
     pub migration_transaction: MigrationTransaction,
     /// The dialect of the file. Only PostgreSQL's statements are read from
@@ -141,6 +143,15 @@ pub struct FileOptions {
 }
 
 impl FileOptions {
+    /// These options with the migration runner's transaction handling set to
+    /// `migration_transaction`.
+    pub fn with_migration_transaction(self, migration_transaction: MigrationTransaction) -> Self {
+        Self {
+            migration_transaction,
+            ..self
+        }
+    }
+
     /// These options for a file of `dialect`.
     pub fn for_dialect(self, dialect: SqlDialect) -> Self {
         Self { dialect, ..self }
@@ -252,6 +263,18 @@ impl FileContext {
             return false;
         };
         self.facts.creates_relation(&state.at(index), &key)
+    }
+
+    /// Whether a table named `name` was created before statement `index` by
+    /// `CREATE TABLE` (without `IF NOT EXISTS`), is not dropped, renamed away or
+    /// rolled back since, and holds no rows: nothing was inserted into, copied
+    /// into, updated or merged into it, and it was not created by `CREATE TABLE
+    /// ... AS`.
+    pub fn empty_table_created_before(&self, name: &ObjectName, index: usize) -> bool {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+            return false;
+        };
+        self.facts.creates_empty_table(&state.at(index), &key)
     }
 
     /// The columns of `table` at statement `index`, in table order. A table the
@@ -389,6 +412,12 @@ impl<'a> StatementScope<'a> {
     /// the file ([`FileContext::table_created_before`]).
     pub fn table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.table_created_before(name, self.index)
+    }
+
+    /// Whether a table named `name` was created earlier in the file and holds
+    /// no rows ([`FileContext::empty_table_created_before`]).
+    pub fn empty_table_created_earlier(&self, name: &ObjectName) -> bool {
+        self.file.empty_table_created_before(name, self.index)
     }
 
     /// The statement PostgreSQL refuses to run inside a transaction block that
