@@ -407,7 +407,10 @@ WHERE status = $1 AND
 generated function takes `status` and `tenant`.
 
 - A fragment is `-- @fragment name(@a, @b)` up to `-- @end`. The body holds SQL, comments and
-  `-- @include` lines. The parameter list is optional for a fragment without parameters.
+  `-- @include` lines. The parameter list is optional for a fragment without parameters. A `-- @word`
+  comment is a plain comment, except the keywords scythe reads in a query (`@name`, `@returns`,
+  `@param`, `@nullable`, `@nonnull`, `@json`, `@deprecated`, `@group_by`, `@optional`, `@type`,
+  `@nullable_elements`), which are rejected inside a fragment.
 - `-- @include name` goes on its own line, inside the query. A `-- @fragment`, `-- @end` or
   `-- @include` line inside a block comment or a multi-line string literal is text, not an annotation.
 - Fragments are visible to every query file of the `[[sql]]` block when they sit in a query file, and
@@ -426,6 +429,9 @@ generated function takes `status` and `tenant`.
 - `scythe check` reports an unknown fragment or a bad `-- @include` as an `SC-PARSE01` finding and keeps
   checking the remaining queries. An error in a fragment definition (a duplicate name, a cycle, an
   unclosed fragment, an unused parameter) stops the run with the file and line of the definition.
+- `scythe audit` expands fragments before running the security rules, so each query is examined as it
+  runs, and audits a `-- @variants` query as its first combination. Findings carry the lines of the
+  file as written. An unknown fragment or a bad `-- @include` stops the audit with the file and line.
 - `scythe fmt` formats a query file as plain SQL, including the fragment definitions in it, and does not
   read the files under `fragments`.
 - Style linting with sqruff reads the query file as written, so a file with `-- @include` lines can
@@ -451,8 +457,9 @@ SELECT id, email FROM users ORDER BY {{order}} {{dir}} LIMIT $1;
   marker. Markers inside string literals, quoted identifiers and comments are left alone, in analysis,
   in `check --database-url` and in generated code alike.
 - Every combination is analyzed. All combinations must return the same columns and take the same
-  parameters (names, types, nullability and positions), otherwise the query fails and names the
-  combination that differs.
+  parameters (types, nullability and positions), otherwise the query fails and names the
+  combination that differs. Parameter names may differ, as with `{{col}} = $1`; the first
+  combination's names are used.
 - At most 32 combinations (the product of the option counts). `@variants` cannot be combined with
   `:batch`, `:grouped` or `@optional`.
 - A variant becomes a function argument, so its name must differ, after case conversion, from the

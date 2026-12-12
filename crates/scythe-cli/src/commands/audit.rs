@@ -12,10 +12,12 @@ use std::io::Write;
 use std::path::Path;
 
 mod cluster_scope;
+mod query_text;
 
 use scythe_core::analyzer::AnalyzedQuery;
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
+use scythe_core::fragments::{FragmentLibrary, SourceFile};
 use scythe_core::parser::Annotations;
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::{
@@ -24,9 +26,10 @@ use scythe_lint::{
     register_user_rules,
 };
 
+use self::query_text::expand_for_audit;
 use super::shared::{
-    CatalogLoadRequest, LoadedCatalog, ParseSeverities, SchemaSource, config_dir, load_catalog, resolve_globs,
-    validate_schema_source,
+    CatalogLoadRequest, LoadedCatalog, ParseSeverities, QueryFileText, SchemaSource, config_dir, load_catalog,
+    load_query_sources, resolve_globs, validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -519,6 +522,8 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         schema: Vec<String>,
         queries: Vec<String>,
         #[serde(default)]
+        fragments: Vec<String>,
+        #[serde(default)]
         engine: String,
         #[serde(default)]
         schema_source: SchemaSource,
@@ -614,31 +619,26 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             source: sql_config.schema_source,
         })?;
 
+        let run = AuditRun {
+            dialect: sql_dialect,
+            catalog: &catalog,
+            rules: &rules,
+            ignore_suppressions,
+            parse_severity,
+        };
         for (path, content) in schema_files.iter().zip(schema_contents.iter()) {
-            findings.extend(run_security_rules_over_sql(
-                path,
-                content,
-                &sql_dialect,
-                &catalog,
-                &rules,
-                ignore_suppressions,
-                parse_severity,
-            ));
+            findings.extend(run_security_rules_over_sql(path, content, &run, &|line| line));
         }
 
         let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-        for query_file in &query_files {
-            let content = std::fs::read_to_string(query_file)
-                .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
-            findings.extend(run_security_rules_over_sql(
-                query_file,
-                &content,
-                &sql_dialect,
-                &catalog,
-                &rules,
-                ignore_suppressions,
-                parse_severity,
-            ));
+        let fragment_files = resolve_globs(
+            &sql_config.fragments,
+            base_dir,
+            &format!("[{}] fragments", sql_config.name),
+        )?;
+        let sources = load_query_sources(&query_files, &fragment_files, sql_dialect)?;
+        for file in &sources.files {
+            findings.extend(audit_query_file(&sources.library, file, &run)?);
         }
 
         eprintln!(
@@ -685,19 +685,60 @@ pub(crate) fn audit_explicit_files(
     if let Some(finding) = no_rules_finding {
         findings.push(finding);
     }
-    for path in files {
-        let content = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
-        findings.extend(run_security_rules_over_sql(
-            path,
-            &content,
-            &sql_dialect,
-            &catalog,
-            &rules,
-            ignore_suppressions,
-            parse_severity,
-        ));
+    let contents = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sources: Vec<SourceFile<'_>> = files
+        .iter()
+        .zip(&contents)
+        .map(|(path, text)| SourceFile {
+            path: path.as_str(),
+            text: text.as_str(),
+        })
+        .collect();
+    let (library, stripped) = FragmentLibrary::collect(&sources, sql_dialect)?;
+    let run = AuditRun {
+        dialect: sql_dialect,
+        catalog: &catalog,
+        rules: &rules,
+        ignore_suppressions,
+        parse_severity,
+    };
+    for (path, content) in files.iter().zip(stripped) {
+        let file = QueryFileText {
+            path: path.clone(),
+            content,
+        };
+        findings.extend(audit_query_file(&library, &file, &run)?);
     }
     Ok(findings)
+}
+
+/// What one audit run checks every file with.
+pub(crate) struct AuditRun<'a> {
+    dialect: SqlDialect,
+    catalog: &'a Catalog,
+    rules: &'a [(&'a dyn LintRule, Severity)],
+    ignore_suppressions: bool,
+    parse_severity: Severity,
+}
+
+/// Audit one query file after fragment and variant expansion (see
+/// [`expand_for_audit`]); findings carry the lines of the file as written.
+///
+/// A bad `-- @include` is an error, as it is for `generate` and `check`: the
+/// block cannot be examined, and reporting a clean audit over it would hide
+/// that.
+fn audit_query_file(
+    library: &FragmentLibrary,
+    file: &QueryFileText,
+    run: &AuditRun<'_>,
+) -> Result<Vec<Finding>, Box<dyn std::error::Error>> {
+    let audited = expand_for_audit(library, file, run.dialect)?;
+    Ok(run_security_rules_over_sql(&file.path, &audited.text, run, &|line| {
+        audited.original_line(line)
+    }))
 }
 
 /// One statement [`parse_statements_lenient`] could not parse: its
@@ -819,15 +860,26 @@ fn parse_statements_lenient(
 /// parser's own token positions. This avoids re-splitting on `;` (which is
 /// quote-unsafe) and gives accurate 1-based line numbers even for multi-line
 /// statements.
+///
+/// # Expanded text
+///
+/// `original_line` maps a 1-based line of `sql` to the line it stands for in
+/// the file `path`, for text that was expanded before auditing; findings and
+/// parse warnings report the mapped line.
 pub(crate) fn run_security_rules_over_sql(
     path: &str,
     sql: &str,
-    dialect: &SqlDialect,
-    catalog: &Catalog,
-    rules: &[(&dyn scythe_lint::LintRule, Severity)],
-    ignore_suppressions: bool,
-    parse_severity: Severity,
+    run: &AuditRun<'_>,
+    original_line: &dyn Fn(usize) -> usize,
 ) -> Vec<Finding> {
+    let AuditRun {
+        dialect,
+        catalog,
+        rules,
+        ignore_suppressions,
+        parse_severity,
+    } = run;
+    let (ignore_suppressions, parse_severity) = (*ignore_suppressions, *parse_severity);
     let mut findings = Vec::new();
 
     let suppressions = SuppressionSet::parse(sql);
@@ -836,9 +888,10 @@ pub(crate) fn run_security_rules_over_sql(
     let (statements, failures) = parse_statements_lenient(parser_dialect.as_ref(), sql);
 
     for failure in &failures {
+        let line = original_line(failure.line);
         eprintln!(
             "warning: failed to parse a statement in '{}' at line {}: {}",
-            path, failure.line, failure.message
+            path, line, failure.message
         );
         findings.push(Finding {
             file: path.to_string(),
@@ -852,11 +905,8 @@ pub(crate) fn run_security_rules_over_sql(
                     .to_string(),
             ),
             severity: parse_severity,
-            message: format!(
-                "failed to parse statement at line {}: {}",
-                failure.line, failure.message
-            ),
-            line: Some(failure.line),
+            message: format!("failed to parse statement at line {}: {}", line, failure.message),
+            line: Some(line),
             column: None,
             cwe: Vec::new(),
             source: Some("audit".to_string()),
@@ -867,7 +917,7 @@ pub(crate) fn run_security_rules_over_sql(
     let empty_analyzed = AnalyzedQuery::default();
 
     for (idx, (stmt, stmt_line)) in statements.iter().enumerate() {
-        let stmt_line = *stmt_line;
+        let stmt_line = original_line(*stmt_line);
 
         let ctx = LintContext {
             sql,
@@ -878,7 +928,7 @@ pub(crate) fn run_security_rules_over_sql(
             dialect: *dialect,
         };
 
-        for (rule, severity) in rules {
+        for (rule, severity) in *rules {
             for violation in rule.check_query(&ctx) {
                 // `SuppressionSet` is keyed by 0-based statement index, not
                 // by source line (scythe-lint #140: two statements sharing

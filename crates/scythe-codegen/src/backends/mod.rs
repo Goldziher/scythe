@@ -339,6 +339,11 @@ pub(crate) fn reject_unsupported_variants(
 /// Reject a set of queries written into one output file when two of their
 /// variants would generate a module-level function of the same name, naming
 /// both queries. Backends that do not render variants have nothing to check.
+///
+/// Call it once per output file with exactly the queries that file holds:
+/// queries written to different files may reuse a name. The check compares the
+/// selector names of the TypeScript backends, the only ones that render
+/// variants.
 pub fn reject_variant_selector_conflicts(
     analyzed_queries: &[AnalyzedQuery],
     backend: &dyn CodegenBackend,

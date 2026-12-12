@@ -11,6 +11,7 @@
 
 use crate::SqlDialect;
 use crate::errors::ScytheError;
+use crate::fragments::live_annotations;
 use crate::parser::CustomAnnotation;
 use crate::sql_scan::{SqlSpanKind, is_identifier, is_identifier_char, tokenize_sql};
 
@@ -148,6 +149,17 @@ pub fn validate_markers(sql: &str, dialect: SqlDialect, specs: &[VariantSpec]) -
         )));
     }
     Ok(())
+}
+
+/// Whether the query block `block` (annotations plus SQL) uses variants: it has
+/// a live `-- @variants` declaration or a live `{{name}}` marker. Text inside a
+/// string, identifier or block comment does not count.
+pub fn uses_variants(block: &str, dialect: SqlDialect) -> bool {
+    !live_markers(block, dialect).is_empty()
+        || live_annotations(block, dialect)
+            .iter()
+            .flatten()
+            .any(|(keyword, _)| keyword == "variants")
 }
 
 /// The number of combinations `specs` produce, saturating instead of overflowing.
@@ -290,6 +302,25 @@ mod tests {
         VariantSpec {
             name: name.to_string(),
             options: options.iter().map(|option| (*option).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn uses_variants_counts_live_declarations_and_markers_only() {
+        let cases = [
+            ("-- @name A\n-- @variants o = a | b\nSELECT {{o}};", true),
+            ("-- @name A\n--  @VARIANTS o = a | b\nSELECT 1;", true),
+            ("-- @name A\nSELECT {{o}};", true),
+            ("-- @name A\n-- @returns :one\nSELECT 1;", false),
+            ("-- @name A\n-- @variantsx o\nSELECT 1;", false),
+            ("-- @name A\nSELECT '{{o}}' AS text;", false),
+            ("-- @name A\nSELECT 1; -- {{o}}", false),
+            ("-- @name A\nSELECT 1 /* {{o}} */;", false),
+            ("-- @name A\nSELECT 1 /*\n-- @variants o = a | b\n*/;", false),
+            ("-- @name A\nSELECT '\n-- @variants o = a | b\n' AS text;", false),
+        ];
+        for (block, expected) in cases {
+            assert_eq!(uses_variants(block, SqlDialect::PostgreSQL), expected, "{block:?}");
         }
     }
 

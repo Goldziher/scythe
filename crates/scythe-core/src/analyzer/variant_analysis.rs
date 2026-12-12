@@ -45,13 +45,10 @@ fn analyze_combination(
     template: &VariantTemplate,
     choice: &[usize],
 ) -> Result<AnalyzedQuery, ScytheError> {
-    let describe = || variants::describe(&template.specs, choice);
     let with_combination =
-        |error: ScytheError| ScytheError::new(error.code, format!("variant ({}): {}", describe(), error.message));
+        |error: ScytheError| in_combination(error, &query.name, &variants::describe(&template.specs, choice));
     let raw_sql = variants::expand(&template.raw_sql, template.dialect, &template.specs, choice);
-    let (sql, stmt) = parse_sql_statement(&raw_sql, &template.dialect)
-        .map_err(with_combination)
-        .map_err(|error| error.in_query(&query.name))?;
+    let (sql, stmt) = parse_sql_statement(&raw_sql, &template.dialect).map_err(with_combination)?;
     let combination = Query {
         name: query.name.clone(),
         command: query.command.clone(),
@@ -61,6 +58,14 @@ fn analyze_combination(
         variants: None,
     };
     analyze_single(catalog, &combination).map_err(with_combination)
+}
+
+/// `error` as `query "name": variant (choice): message`, whether or not the
+/// analyzer already named the query.
+fn in_combination(error: ScytheError, query_name: &str, choice: &str) -> ScytheError {
+    let prefix = format!("query \"{query_name}\": ");
+    let message = error.message.strip_prefix(&prefix).unwrap_or(&error.message);
+    ScytheError::new(error.code, format!("{prefix}variant ({choice}): {message}"))
 }
 
 /// The first way `other` differs from `first` in what generated code exposes,
@@ -73,18 +78,11 @@ fn shape_difference(first: &AnalyzedQuery, other: &AnalyzedQuery) -> Option<Stri
             .map(|column| (column.name.clone(), column.neutral_type.clone(), column.nullable))
             .collect()
     };
-    let params = |query: &AnalyzedQuery| -> Vec<(String, String, bool, i64)> {
+    let params = |query: &AnalyzedQuery| -> Vec<(String, bool, i64)> {
         query
             .params
             .iter()
-            .map(|param| {
-                (
-                    param.name.clone(),
-                    param.neutral_type.clone(),
-                    param.nullable,
-                    param.position,
-                )
-            })
+            .map(|param| (param.neutral_type.clone(), param.nullable, param.position))
             .collect()
     };
     if columns(first) != columns(other) {
@@ -123,15 +121,16 @@ fn render_params(query: &AnalyzedQuery) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::in_combination;
     use crate::analyzer::analyze;
     use crate::catalog::Catalog;
-    use crate::errors::ErrorCode;
+    use crate::errors::{ErrorCode, ScytheError};
     use crate::parser::parse_query;
     use crate::variants::VariantSpec;
 
     fn catalog() -> Catalog {
         Catalog::from_ddl(&[
-            "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL);",
+            "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, handle TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL);",
             "CREATE TABLE archived_users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL);",
             "CREATE TABLE posts (id SERIAL PRIMARY KEY, title TEXT NOT NULL);",
         ])
@@ -193,7 +192,36 @@ mod tests {
         );
         let error = analyze(&catalog(), &query.unwrap()).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnknownColumn);
-        assert!(error.message.contains("variant (col = nickname):"), "{}", error.message);
+        assert_eq!(
+            error.message,
+            "query \"Pick\": variant (col = nickname): column \"nickname\" does not exist"
+        );
+    }
+
+    #[test]
+    fn in_combination_names_the_query_once() {
+        let cases = [
+            ("column \"x\" does not exist", "column \"x\" does not exist"),
+            ("query \"Pick\": bad", "bad"),
+        ];
+        for (message, rest) in cases {
+            let error = in_combination(ScytheError::syntax(message), "Pick", "col = a");
+            assert_eq!(error.message, format!("query \"Pick\": variant (col = a): {rest}"));
+            assert_eq!(error.code, ErrorCode::SyntaxError);
+        }
+    }
+
+    #[test]
+    fn parameter_names_may_differ_between_combinations_and_the_first_wins() {
+        let query = parse_query(
+            "-- @name Pick\n-- @returns :many\n-- @variants col = email | handle\n\
+             SELECT id FROM users WHERE {{col}} = $1;",
+        )
+        .unwrap();
+        let analyzed = analyze(&catalog(), &query).unwrap();
+        assert_eq!(analyzed.params.len(), 1);
+        assert_eq!(analyzed.params[0].name, "email");
+        assert_eq!(analyzed.params[0].neutral_type, "string");
     }
 
     #[test]

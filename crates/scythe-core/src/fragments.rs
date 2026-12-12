@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 
 use crate::SqlDialect;
 use crate::errors::ScytheError;
+use crate::parser::{is_known_annotation_keyword, read_annotation};
 use crate::sql_scan::{SqlSpanKind, is_identifier, is_identifier_char, tokenize_sql};
 
 /// The engines whose queries take `$N` placeholders, and so the only ones a
@@ -38,16 +39,20 @@ pub const NUMBERED_PLACEHOLDER_ENGINES: [&str; 4] = ["postgresql", "cockroachdb"
 /// One file's path (for messages) and text.
 #[derive(Debug, Clone, Copy)]
 pub struct SourceFile<'a> {
+    /// The file's path, as it appears in error messages.
     pub path: &'a str,
+    /// The file's full text.
     pub text: &'a str,
 }
 
 /// One query block (annotations plus SQL) and where it starts in its file.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockSource<'a> {
+    /// The path of the file the block comes from, as it appears in error messages.
     pub path: &'a str,
     /// 1-based line of the block's first line in `path`.
     pub line: usize,
+    /// The block's text: its annotations followed by its SQL.
     pub text: &'a str,
 }
 
@@ -97,11 +102,6 @@ impl FragmentLibrary {
         }
         let fragments = resolve_all(&definitions)?;
         Ok((Self { fragments }, stripped))
-    }
-
-    /// Whether no fragment is defined.
-    pub fn is_empty(&self) -> bool {
-        self.fragments.is_empty()
     }
 
     /// Expand every `-- @include` line of `block`. A block without one is
@@ -205,9 +205,9 @@ struct Numbering {
 
 impl Numbering {
     fn new(block_text: &str, dialect: SqlDialect) -> Self {
-        let bound: Vec<(String, i64)> = block_text
-            .lines()
-            .filter_map(annotation)
+        let bound: Vec<(String, i64)> = live_annotations(block_text, dialect)
+            .into_iter()
+            .flatten()
             .filter(|(keyword, _)| keyword == "param")
             .filter_map(|(_, value)| positional_param(value))
             .collect();
@@ -301,7 +301,8 @@ fn start_definition(
 }
 
 /// Handle a line inside the open `definition`: `-- @end` closes and records it,
-/// an include or SQL line extends its body, any other annotation is an error.
+/// an include or SQL line extends its body, a query annotation (any keyword the
+/// query parser reads) is an error, and any other `-- @word` line is a plain comment.
 /// Returns the definition when it is still open.
 fn read_body_line(
     path: &str,
@@ -335,7 +336,7 @@ fn read_body_line(
                 definition.name, definition.line
             ),
         )),
-        other => Err(at(
+        other if is_known_annotation_keyword(other) => Err(at(
             path,
             line_no,
             format!(
@@ -344,6 +345,10 @@ fn read_body_line(
                 definition.name, definition.line
             ),
         )),
+        _ => {
+            definition.body.push(BodyLine::Sql(line.to_string()));
+            Ok(Some(definition))
+        }
     }
 }
 
@@ -571,12 +576,12 @@ fn at(path: &str, line: usize, message: String) -> ScytheError {
 }
 
 /// A `-- @keyword value` line as `(lowercased keyword, trimmed value)`.
-type Annotation<'a> = (String, &'a str);
+pub(crate) type Annotation<'a> = (String, &'a str);
 
 /// The annotation of every line of `text`, `None` for a line that is not one
 /// or whose `--` the lexer does not read as a comment start: a line inside a
 /// block comment or a multi-line string only looks like an annotation.
-fn live_annotations(text: &str, dialect: SqlDialect) -> Vec<Option<Annotation<'_>>> {
+pub(crate) fn live_annotations(text: &str, dialect: SqlDialect) -> Vec<Option<Annotation<'_>>> {
     let mut span_starts: Vec<(usize, SqlSpanKind)> = Vec::new();
     let mut offset = 0;
     for (kind, span) in tokenize_sql(text, dialect) {
@@ -594,21 +599,12 @@ fn live_annotations(text: &str, dialect: SqlDialect) -> Vec<Option<Annotation<'_
                 .map(|index| span_starts[index]);
             match covering {
                 Some((start, SqlSpanKind::LineComment)) if start == first_char => {
-                    annotation(raw.trim_end_matches(['\r', '\n']))
+                    read_annotation(raw.trim_end_matches(['\r', '\n']))
                 }
                 _ => None,
             }
         })
         .collect()
-}
-
-fn annotation(line: &str) -> Option<Annotation<'_>> {
-    let body = line.trim().strip_prefix("--")?.trim_start().strip_prefix('@')?;
-    let (keyword, value) = match body.find(char::is_whitespace) {
-        Some(position) => (&body[..position], body[position..].trim()),
-        None => (body, ""),
-    };
-    Some((keyword.to_ascii_lowercase(), value))
 }
 
 /// The live-SQL spans of `sql`.
@@ -724,8 +720,12 @@ mod tests {
     fn collect_blanks_definitions_and_keeps_line_numbers() {
         let text = "-- @name A\nSELECT 1;\n-- @fragment f\nx = 1\n-- @end\n-- @name B\nSELECT 2;";
         let (library, stripped) = FragmentLibrary::collect(&[file("a.sql", text)], PG).unwrap();
-        assert!(!library.is_empty());
         assert_eq!(stripped, ["-- @name A\nSELECT 1;\n\n\n\n-- @name B\nSELECT 2;"]);
+        let block = "-- @name Q\n-- @returns :one\n-- @include f\n";
+        assert_eq!(
+            expand(&library, block, PG).unwrap(),
+            "-- @name Q\n-- @returns :one\nx = 1"
+        );
         assert_eq!(stripped[0].lines().count(), text.lines().count());
     }
 
@@ -760,6 +760,42 @@ mod tests {
         let expanded = expand(&library, block, PG).unwrap();
         assert!(expanded.contains("tenant_id = $1 AND deleted_at IS NULL"), "{expanded}");
         assert_eq!(expanded.matches("-- @param").count(), 1, "{expanded}");
+    }
+
+    #[test]
+    fn a_param_line_inside_a_block_comment_binds_nothing() {
+        let library = library(VISIBLE_TO);
+        let block =
+            "-- @name Q\n-- @returns :many\nSELECT 1 /*\n-- @param $5 tenant\n*/ WHERE\n-- @include visible_to\n;";
+        assert_eq!(
+            expand(&library, block, PG).unwrap(),
+            "-- @name Q\n-- @param $1 tenant\n-- @returns :many\nSELECT 1 /*\n-- @param $5 tenant\n*/ WHERE\ntenant_id = $1 AND deleted_at IS NULL\n;"
+        );
+    }
+
+    #[test]
+    fn an_unknown_annotation_word_inside_a_fragment_is_a_plain_comment() {
+        let library = library("-- @fragment f\n-- @todo tidy this\nx = 1\n-- @end");
+        let block = "-- @name Q\n-- @returns :one\n-- @include f\n";
+        assert_eq!(
+            expand(&library, block, PG).unwrap(),
+            "-- @name Q\n-- @returns :one\n-- @todo tidy this\nx = 1"
+        );
+    }
+
+    #[test]
+    fn a_known_query_annotation_inside_a_fragment_is_rejected() {
+        for keyword in ["returns :one", "param $1 id", "optional id", "type id = int32"] {
+            let text = format!("-- @fragment f\n-- @{keyword}\nx = 1\n-- @end");
+            let word = keyword.split(' ').next().unwrap();
+            assert_eq!(
+                collect_error(&[file("f.sql", &text)]),
+                format!(
+                    "f.sql:2: annotation `@{word}` is not allowed inside fragment \"f\" (opened at line 1); a \
+                     fragment holds SQL, comments and `-- @include` lines, and ends at `-- @end`"
+                )
+            );
+        }
     }
 
     #[test]
@@ -909,9 +945,12 @@ mod tests {
 
     #[test]
     fn a_numbered_placeholder_in_a_string_or_comment_is_fine() {
-        let (library, _) =
-            FragmentLibrary::collect(&[file("f.sql", "-- @fragment f\nx = '$1' -- $2\n-- @end")], PG).unwrap();
-        assert!(!library.is_empty());
+        let library = library("-- @fragment f\nx = '$1' -- $2\n-- @end");
+        let block = "-- @name Q\n-- @returns :one\n-- @include f\n";
+        assert_eq!(
+            expand(&library, block, PG).unwrap(),
+            "-- @name Q\n-- @returns :one\nx = '$1' -- $2"
+        );
     }
 
     #[test]
@@ -1054,7 +1093,12 @@ mod tests {
         ];
         for text in cases {
             let (library, stripped) = FragmentLibrary::collect(&[file("f.sql", text)], PG).unwrap();
-            assert!(library.is_empty(), "{text}");
+            let include = "-- @name Q\n-- @returns :one\n-- @include f\n";
+            assert_eq!(
+                expand(&library, include, PG).unwrap_err().message,
+                "q.sql:12: unknown fragment \"f\" (no fragments are defined)",
+                "{text}"
+            );
             assert_eq!(stripped, [text], "{text}");
         }
     }
@@ -1063,7 +1107,11 @@ mod tests {
     fn a_mysql_backtick_name_can_span_lines_where_postgresql_sees_a_comment() {
         let text = "-- @name A\n-- @returns :one\nSELECT `a\n-- @end\n` FROM t;";
         let (library, stripped) = FragmentLibrary::collect(&[file("f.sql", text)], SqlDialect::MySQL).unwrap();
-        assert!(library.is_empty());
+        let include = "-- @name Q\n-- @returns :one\n-- @include a\n";
+        assert_eq!(
+            expand(&library, include, SqlDialect::MySQL).unwrap_err().message,
+            "q.sql:12: unknown fragment \"a\" (no fragments are defined)"
+        );
         assert_eq!(stripped, [text]);
         assert_eq!(
             FragmentLibrary::collect(&[file("f.sql", text)], PG)

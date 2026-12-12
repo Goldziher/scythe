@@ -28,6 +28,16 @@ Exit codes:
 | 1 | Configuration error (bad `scythe.toml`, missing files, malformed rule file) |
 | 2 | One or more error-severity findings — distinct from `scythe lint` so CI can tell them apart |
 
+## Fragments and variants
+
+Query files that use [`-- @fragment` / `-- @include`](/guide/annotations/#fragment-and-include) are audited
+after expansion, so the rules see the SQL each query runs: a fragment's SQL is examined once per query
+that includes it, and the `fragments` files of a `[[sql]]` block are read. A query that declares
+`-- @variants` is audited as its first combination. A finding reports the line of the statement in the
+file as written. With explicit files (`scythe audit queries.sql fragments.sql`), fragments defined in any
+of the files are visible to all of them. An unknown fragment or a bad `-- @include` stops the audit with the
+file and line, because the query cannot be examined.
+
 ## Cluster-scope gate
 
 `scythe audit --cluster-scope <file>...` is a fail-closed gate for planned PostgreSQL schema

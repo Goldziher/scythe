@@ -142,6 +142,24 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "nullable_elements",
 ];
 
+/// Whether `keyword` (lowercased, without the `@`) is one of the annotation keywords the
+/// parser recognises natively, as opposed to a custom annotation.
+pub fn is_known_annotation_keyword(keyword: &str) -> bool {
+    KNOWN_ANNOTATION_KEYWORDS.contains(&keyword)
+}
+
+/// Read a `-- @keyword value` comment line as `(lowercased keyword, trimmed value)`, or `None`
+/// for any other line. The one reader of the annotation line shape: the query parser, fragment
+/// expansion and the CLI all use it.
+pub fn read_annotation(line: &str) -> Option<(String, &str)> {
+    let body = line.trim().strip_prefix("--")?.trim_start().strip_prefix('@')?;
+    let (keyword, value) = match body.find(char::is_whitespace) {
+        Some(position) => (&body[..position], body[position..].trim()),
+        None => (body, ""),
+    };
+    Some((keyword.to_ascii_lowercase(), value))
+}
+
 /// Maximum Levenshtein edit distance at which an unrecognised annotation name is flagged as a
 /// likely typo of a known keyword. Matches the threshold `scythe-codegen::backend_options` and
 /// `scythe-backend::manifest` already use for "did you mean" suggestions on unknown option/type
@@ -392,22 +410,8 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
 
     for (line_idx, line) in query_sql.lines().enumerate() {
         let line_no = line_idx + 1;
-        let trimmed = line.trim();
-
-        let annotation_body = if let Some(rest) = trimmed.strip_prefix("--") {
-            let rest = rest.trim_start();
-            rest.strip_prefix('@')
-        } else {
-            None
-        };
-
-        if let Some(body) = annotation_body {
-            let (keyword, value) = match body.find(|c: char| c.is_whitespace()) {
-                Some(pos) => (&body[..pos], body[pos..].trim()),
-                None => (body, ""),
-            };
-
-            match keyword.to_ascii_lowercase().as_str() {
+        if let Some((keyword, value)) = read_annotation(line) {
+            match keyword.as_str() {
                 "name" => {
                     name = Some(value.to_string());
                 }
@@ -1017,6 +1021,32 @@ mod tests {
 
     fn parse(sql: &str) -> Result<Query, ScytheError> {
         parse_query(sql)
+    }
+
+    #[test]
+    fn read_annotation_splits_keyword_and_value() {
+        let cases = [
+            ("-- @name GetUsers", Some(("name", "GetUsers"))),
+            ("   --   @Returns   :many  ", Some(("returns", ":many"))),
+            ("-- @end", Some(("end", ""))),
+            ("-- @param $1 id: the id", Some(("param", "$1 id: the id"))),
+            ("-- plain comment", None),
+            ("SELECT 1 -- @name X", None),
+        ];
+        for (line, expected) in cases {
+            let expected = expected.map(|(keyword, value)| (keyword.to_string(), value));
+            assert_eq!(read_annotation(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn known_annotation_keywords_exclude_custom_ones() {
+        for keyword in ["name", "returns", "param", "optional", "type", "nullable_elements"] {
+            assert!(is_known_annotation_keyword(keyword), "{keyword}");
+        }
+        for keyword in ["http", "variants", "fragment", "include", "end", "Name"] {
+            assert!(!is_known_annotation_keyword(keyword), "{keyword}");
+        }
     }
 
     #[test]

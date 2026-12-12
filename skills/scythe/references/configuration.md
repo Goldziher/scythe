@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:2eecc63a98b6fa9d80b48e062fb9eb98e715dac0c8eea2b3fa41f27bdaba3c88
-Source-Hash: blake3:a8cd85a0953334e2e52bd8fd591d3f04cc6e4463e57536b6db666a59f70bed45
+Content-Hash: blake3:7dfff092e79e6dba12c62b6e941277385e363dea7453f97ba1255d7715f647e2
+Source-Hash: blake3:ca38250649ca00afb079985d43e35ef49dea37d07370d31523bf5b5a2305fc6d
 Schema-Version: v1
 -->
 
@@ -66,6 +66,7 @@ style = "off"
 | `engine` | string | yes | Database dialect. |
 | `schema` | string[] | yes | Glob patterns for schema DDL files. |
 | `queries` | string[] | yes | Glob patterns for annotated query files. |
+| `fragments` | string[] | no | Glob patterns for files that define `-- @fragment`s. Their fragments are visible to every query file of the block. A file listed only here may hold nothing but fragment definitions. |
 | `output` | string | no | **Legacy.** Default output directory for the legacy `[sql.gen.<lang>]` table form only -- ignored by `[[sql.gen]]` array entries, which each need their own `output` key. |
 | `gen` | array | no | Code generation backend configurations. |
 | `type_overrides` | array | no | Type mapping overrides. |

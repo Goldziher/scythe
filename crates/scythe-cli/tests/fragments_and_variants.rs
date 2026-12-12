@@ -576,10 +576,154 @@ fn fmt_leaves_a_query_file_with_fragment_definitions_usable() {
     let formatted = scythe("fmt", &config);
 
     assert!(formatted.status.success(), "{}", output_text(&formatted));
-    let text = std::fs::read_to_string(dir.path().join("queries.sql")).unwrap();
-    assert!(text.contains("-- @fragment visible_to(@tenant)"), "{text}");
-    assert!(text.contains("-- @end"), "{text}");
-    assert!(text.contains("-- @include visible_to"), "{text}");
+    let queries_path = dir.path().join("queries.sql");
+    let text = std::fs::read_to_string(&queries_path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    for marker in ["-- @fragment visible_to(@tenant)", "-- @end", "-- @include visible_to"] {
+        assert_eq!(
+            lines.iter().filter(|line| **line == marker).count(),
+            1,
+            "{marker}:\n{text}"
+        );
+    }
+    let fragment_start = lines
+        .iter()
+        .position(|line| *line == "-- @fragment visible_to(@tenant)")
+        .unwrap();
+    let fragment_end = lines.iter().position(|line| *line == "-- @end").unwrap();
+    assert!(
+        fragment_start < fragment_end
+            && lines[fragment_start + 1..fragment_end]
+                .iter()
+                .any(|line| line.contains("@tenant")),
+        "the fragment body stays between its markers:\n{text}"
+    );
+
+    let again = scythe("fmt", &config);
+    assert!(again.status.success(), "{}", output_text(&again));
+    assert_eq!(
+        std::fs::read_to_string(&queries_path).unwrap(),
+        text,
+        "formatting is idempotent"
+    );
     let checked = scythe("check", &config);
     assert!(checked.status.success(), "{}", output_text(&checked));
+}
+
+const MATCHING: &str = "\
+-- @fragment matching(@tenant)\n\
+title LIKE '%admin%' AND tenant_id = @tenant\n\
+-- @end\n";
+
+const AUDITED_QUERIES: &str = "\
+-- @name ListPosts\n\
+-- @returns :many\n\
+-- @variants dir = asc | desc\n\
+SELECT id, title FROM posts\n\
+WHERE\n\
+-- @include matching\n\
+ORDER BY created_at {{dir}};\n\
+\n\
+-- @name FindUsers\n\
+-- @returns :many\n\
+SELECT id FROM users WHERE name LIKE '%bob%';\n";
+
+/// The schema of the audit tests: `bigint` keys, so the schema itself passes
+/// the migration rules and only the query findings remain.
+const AUDITED_SCHEMA: &str = "\
+CREATE TABLE users (id BIGINT NOT NULL PRIMARY KEY, email TEXT NOT NULL, name TEXT);\n\
+CREATE TABLE posts (\n  id BIGINT NOT NULL PRIMARY KEY,\n  tenant_id BIGINT NOT NULL,\n  title TEXT NOT NULL,\n  \
+deleted_at TIMESTAMPTZ,\n  created_at TIMESTAMPTZ NOT NULL\n);\n";
+
+/// A project for the audit tests, with [`AUDITED_SCHEMA`] as its schema.
+fn audited_project(dir: &Path, files: &[(&str, &str)]) -> PathBuf {
+    let config = project(dir, "typescript-pg", &["queries.sql"], &["fragments.sql"], files);
+    std::fs::write(dir.join("schema.sql"), AUDITED_SCHEMA).unwrap();
+    config
+}
+
+const UNBOUNDED_LIKE: &str =
+    "LIKE pattern \"%{}%\" is wildcarded on both sides \u{2014} use a trigram index or full-text search";
+
+/// `(rule id, line, message)` of every finding in the JSON report on stdout.
+fn audit_findings(output: &Output) -> Vec<(String, u64, String)> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    report
+        .as_array()
+        .expect("a JSON array")
+        .iter()
+        .map(|finding| {
+            (
+                finding["rule_id"].as_str().unwrap().to_string(),
+                finding["line"].as_u64().unwrap(),
+                finding["message"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn expected_audit_findings() -> Vec<(String, u64, String)> {
+    vec![
+        ("SC-SEC09".to_string(), 4, UNBOUNDED_LIKE.replace("{}", "admin")),
+        ("SC-SEC09".to_string(), 11, UNBOUNDED_LIKE.replace("{}", "bob")),
+    ]
+}
+
+#[test]
+fn audit_expands_fragments_and_variants_and_reports_original_lines() {
+    let dir = TempDir::new().unwrap();
+    let config = audited_project(
+        dir.path(),
+        &[("fragments.sql", MATCHING), ("queries.sql", AUDITED_QUERIES)],
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args(["audit", "--config", config.to_str().unwrap(), "--format", "json"])
+        .output()
+        .expect("run scythe audit");
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(audit_findings(&output), expected_audit_findings());
+}
+
+#[test]
+fn audit_of_explicit_files_expands_fragments_defined_in_another_file() {
+    let dir = TempDir::new().unwrap();
+    let config = audited_project(
+        dir.path(),
+        &[("fragments.sql", MATCHING), ("queries.sql", AUDITED_QUERIES)],
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args([
+            "audit",
+            dir.path().join("fragments.sql").to_str().unwrap(),
+            dir.path().join("queries.sql").to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run scythe audit");
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(audit_findings(&output), expected_audit_findings());
+}
+
+#[test]
+fn audit_fails_on_an_unknown_fragment_naming_the_file_and_line() {
+    let dir = TempDir::new().unwrap();
+    let queries = AUDITED_QUERIES.replace("@include matching", "@include matchin");
+    let config = audited_project(dir.path(), &[("fragments.sql", MATCHING), ("queries.sql", &queries)]);
+
+    let output = scythe("audit", &config);
+
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("queries.sql:6: unknown fragment \"matchin\" (defined fragments: matching)"),
+        "{text}"
+    );
 }

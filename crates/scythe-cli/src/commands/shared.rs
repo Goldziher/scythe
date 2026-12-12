@@ -6,6 +6,7 @@ use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::errors::ScytheError;
 use scythe_core::fragments::{BlockSource, FragmentLibrary, SourceFile};
+use scythe_core::variants::uses_variants;
 use serde::Deserialize;
 
 const EXECUTABLE_SCHEMA_ENGINES: &[&str] = &["sqlite", "sqlite3", "duckdb"];
@@ -185,19 +186,20 @@ pub struct LocatedBlock {
     pub path: String,
     pub line: usize,
     pub text: String,
+    /// The dialect the block's text is lexed in.
+    pub dialect: SqlDialect,
 }
 
 impl LocatedBlock {
     /// The line of the block's first line when the block uses `-- @variants`
-    /// (a declaration or a `{{name}}` marker), `None` otherwise.
+    /// (a live declaration or a live `{{name}}` marker), `None` otherwise.
     ///
     /// Variant errors (a marker without a declaration, an option that is not
     /// plain SQL, combinations that disagree) concern the query as a whole, so
     /// they are reported at its start; every other error keeps the message it
     /// always had.
     pub fn variants_line(&self) -> Option<usize> {
-        let uses_variants = self.text.contains("{{") || self.text.lines().any(declares_variants);
-        uses_variants.then_some(self.line)
+        uses_variants(&self.text, self.dialect).then_some(self.line)
     }
 
     /// `path:line` for a block that uses `-- @variants`, `path` for any other.
@@ -215,14 +217,6 @@ impl LocatedBlock {
             None => error,
         }
     }
-}
-
-fn declares_variants(line: &str) -> bool {
-    line.trim_start()
-        .strip_prefix("--")
-        .and_then(|rest| rest.trim_start().strip_prefix('@'))
-        .and_then(|body| body.split_whitespace().next())
-        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("variants"))
 }
 
 /// Read the `queries` files and the `fragments` files of one `[[sql]]` block
@@ -322,6 +316,7 @@ pub fn expand_blocks_lenient(library: &FragmentLibrary, file: &QueryFileText, di
                 path: file.path.clone(),
                 line,
                 text,
+                dialect,
             }),
             Err(error) => expanded.errors.push(error),
         }
@@ -1076,6 +1071,7 @@ mod tests {
             path: "q.sql".to_string(),
             line: 7,
             text: text.to_string(),
+            dialect: SqlDialect::PostgreSQL,
         }
     }
 
@@ -1087,6 +1083,8 @@ mod tests {
             ("-- @name A\nSELECT {{o}};", Some(7)),
             ("-- @name A\n-- @returns :one\nSELECT 1;", None),
             ("-- @name A\n-- @variantsx o\nSELECT 1;", None),
+            ("-- @name A\nSELECT '{{o}}' AS text;", None),
+            ("-- @name A\nSELECT 1 /*\n-- @variants o = a | b\n*/;", None),
         ];
         for (text, expected) in cases {
             let block = located(text);
@@ -1118,6 +1116,7 @@ mod tests {
                 path: "q.sql".to_string(),
                 line: 5,
                 text: "-- @name B\n-- @returns :one\nSELECT 1;".to_string(),
+                dialect: SqlDialect::PostgreSQL,
             }]
         );
         assert_eq!(expanded.errors.len(), 1);
@@ -1146,7 +1145,15 @@ mod tests {
         )
         .expect("a file in both lists defines its fragments once");
 
-        assert!(!sources.library.is_empty());
+        let block = BlockSource {
+            path: "q.sql",
+            line: 1,
+            text: "-- @name B\n-- @returns :one\n-- @include live",
+        };
+        assert_eq!(
+            sources.library.expand_block(&block, SqlDialect::PostgreSQL).unwrap(),
+            "-- @name B\n-- @returns :one\ndeleted_at IS NULL"
+        );
         assert_eq!(sources.files.len(), 1);
         assert_eq!(
             sources.files[0].content,

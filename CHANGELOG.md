@@ -17,14 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `queries` and `fragments` is read once, and a file only under `fragments` may not declare a query.
   Errors in a definition (unknown or duplicate fragments, cycles, unused parameters) stop the run with
   the file and line; an unknown fragment or bad `-- @include` in a query is an `SC-PARSE01` finding in
-  `scythe check` and `scythe lint`, which keep checking the rest (issue #327). `Query` and
-  `AnalyzedQuery` gain the public field `variants` (see below), and `FragmentLibrary::collect` takes the
-  dialect.
+  `scythe check` and `scythe lint`, which keep checking the rest. A `-- @fragment` body may hold
+  `-- @word` comments; only the keywords the query parser reads (`@name`, `@returns`, `@param`, ...) are
+  rejected inside one. `scythe audit` expands fragments and examines each query as written, with a
+  `-- @variants` query audited as its first combination, and reports lines of the file as written; a
+  bad `-- @include` stops the audit with the file and line, and a `fragments` key under `[[sql]]` is
+  honoured (issue #327).
 - `-- @variants name = a | b` with `{{name}}` markers selects an `ORDER BY` column, direction, lock mode
   or table name from an allowlist at run time. All combinations (at most 32) are analyzed and must
-  return the same columns and parameters; only a marker in live SQL is replaced, never one in a string
-  literal, quoted identifier or comment, identically in analysis, `check --database-url` and generated
-  code. The `typescript-pg`, `typescript-mysql2`, `typescript-better-sqlite3`, `typescript-node-sqlite`,
+  return the same columns, parameter types, nullability and positions (parameter names may differ
+  between combinations; the first combination's names are used); only a marker in live SQL is
+  replaced, never one in a string literal, quoted identifier or comment, identically in analysis,
+  `check --database-url` and generated code. The `typescript-pg`, `typescript-mysql2`, `typescript-better-sqlite3`, `typescript-node-sqlite`,
   `typescript-wasm-sqlite`, `typescript-duckdb` and `typescript-snowflake` backends (and their
   JavaScript forms) generate one function with a union-typed argument that picks the SQL with a
   function over the allowed keys and throws `Error("scythe: invalid <variant> value")` on any other
