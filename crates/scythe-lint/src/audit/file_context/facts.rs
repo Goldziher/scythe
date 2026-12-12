@@ -8,6 +8,7 @@ use sqlparser::ast::{
 
 use super::TransactionState;
 use super::names::{ObjectKey, QualifiedName, SearchPath};
+use super::statement_text::{Step, UnparsedEffect};
 
 /// Where a statement runs: its place in the file and the search path it
 /// resolves unqualified names with.
@@ -81,6 +82,9 @@ pub(super) enum ObjectKind {
     Table,
     /// `CREATE TYPE`.
     Type,
+    /// `CREATE MATERIALIZED VIEW` (without `IF NOT EXISTS`): the file's own
+    /// relation, which nothing deployed reads yet, like a new table.
+    MaterializedView,
 }
 
 /// A table a `CREATE TABLE ... LIKE` or `PARTITION OF` takes its columns from,
@@ -252,9 +256,14 @@ impl Facts {
     /// search path cannot resolve (an unqualified one when the path is not
     /// known) is not recorded as an object; the table of that name is noted as
     /// being in a schema the audit cannot tell.
-    pub(super) fn record(&mut self, at: &At<'_>, stmt: &Statement) {
+    fn record(&mut self, at: &At<'_>, stmt: &Statement) {
         match stmt {
             Statement::CreateTable(create) if !create.if_not_exists => self.record_create_table(at, create),
+            Statement::CreateView(view) if view.materialized && !view.if_not_exists => {
+                if let Some(name) = ObjectKey::from_object_name(&view.name).and_then(|key| at.path.resolve(&key)) {
+                    self.create(at, ObjectKind::MaterializedView, name, ColumnSource::Unknown);
+                }
+            }
             Statement::CreateType { name, .. } => {
                 if let Some(name) = ObjectKey::from_object_name(name).and_then(|key| at.path.resolve(&key)) {
                     self.create(at, ObjectKind::Type, name, ColumnSource::Listed);
@@ -270,6 +279,20 @@ impl Facts {
             }
             Statement::AlterType(alter) => self.record_alter_type(at, alter),
             _ => {}
+        }
+    }
+
+    /// Record what `step` changes: what the parsed statement creates, changes
+    /// or drops, or the tables and types a statement the parser rejected moved.
+    pub(super) fn record_step(&mut self, at: &At<'_>, step: &Step<'_>) {
+        match step {
+            Step::Parsed(stmt) => self.record(at, stmt),
+            Step::Unparsed(UnparsedEffect::MovesTable { table, schema }) => {
+                self.move_table_to_schema(at, table, schema)
+            }
+            Step::Unparsed(UnparsedEffect::MovesType { name, schema }) => self.move_type_to_schema(at, name, schema),
+            Step::Unparsed(UnparsedEffect::MovesUnknown { names }) => self.forget_names(at, names),
+            Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
         }
     }
 
@@ -406,15 +429,35 @@ impl Facts {
         {
             return Some(original);
         }
-        self.objects
-            .iter()
-            .find(|object| {
-                object.kind == kind
-                    && object.life.visible_at(at.index, at.section)
-                    && at.path.refers_to(key, &object.name)
-            })
+        self.live_objects(at, kind)
+            .find(|object| at.path.refers_to(key, &object.name))
             .map(|object| object.name.clone())
             .or_else(|| at.path.resolve(key))
+    }
+
+    /// The objects of `kind` that hold at `at`.
+    fn live_objects<'a>(&'a self, at: &'a At<'_>, kind: ObjectKind) -> impl Iterator<Item = &'a CreatedObject> {
+        self.objects.iter().filter(move |object| object.is_live(at, kind))
+    }
+
+    /// [`Self::live_objects`], to change them.
+    fn live_objects_mut<'a>(
+        &'a mut self,
+        at: &'a At<'_>,
+        kind: ObjectKind,
+    ) -> impl Iterator<Item = &'a mut CreatedObject> {
+        self.objects.iter_mut().filter(move |object| object.is_live(at, kind))
+    }
+
+    /// Whether the file created a table or a materialized view that `key`
+    /// refers to, which still holds at `at`.
+    pub(super) fn creates_relation(&self, at: &At<'_>, key: &ObjectKey) -> bool {
+        [ObjectKind::Table, ObjectKind::MaterializedView]
+            .into_iter()
+            .any(|kind| {
+                self.live_objects(at, kind)
+                    .any(|object| at.path.refers_to(key, &object.name))
+            })
     }
 
     /// The name the type `key` has when no `ALTER TYPE ... RENAME TO` is taken
@@ -440,14 +483,12 @@ impl Facts {
         let kind = match object_type {
             ObjectType::Table => ObjectKind::Table,
             ObjectType::Type => ObjectKind::Type,
+            ObjectType::MaterializedView => ObjectKind::MaterializedView,
             _ => return,
         };
         for key in names.iter().filter_map(ObjectKey::from_object_name) {
-            for object in &mut self.objects {
-                if object.kind == kind
-                    && object.life.visible_at(at.index, at.section)
-                    && at.path.refers_to(&key, &object.name)
-                {
+            for object in self.live_objects_mut(at, kind) {
+                if at.path.refers_to(&key, &object.name) {
                     object.life.remove(at.index);
                 }
             }
@@ -460,21 +501,9 @@ impl Facts {
     /// A dropped table takes its columns, the changes made to its columns and
     /// its constraints with it.
     fn remove_table_members(&mut self, at: &At<'_>, table: &ObjectKey) {
-        for column in &mut self.columns {
-            if column.life.visible_at(at.index, at.section) && at.path.refers_to(table, &column.table) {
-                column.life.remove(at.index);
-            }
-        }
-        for edit in &mut self.column_edits {
-            if edit.life.visible_at(at.index, at.section) && at.path.refers_to(table, &edit.table) {
-                edit.life.remove(at.index);
-            }
-        }
-        for constraint in &mut self.not_valid_constraints {
-            if constraint.life.visible_at(at.index, at.section) && at.path.refers_to(table, &constraint.table) {
-                constraint.life.remove(at.index);
-            }
-        }
+        remove_facts(&mut self.columns, at, table);
+        remove_facts(&mut self.column_edits, at, table);
+        remove_facts(&mut self.not_valid_constraints, at, table);
     }
 
     fn record_alter_table(&mut self, at: &At<'_>, table: &ObjectKey, operation: &AlterTableOperation) {
@@ -643,11 +672,10 @@ impl Facts {
         if table.schema().is_none() && self.is_ambiguous(at, table.name()) {
             return None;
         }
-        let creation = self.objects.iter().rev().find(|object| {
-            object.kind == ObjectKind::Table
-                && object.life.visible_at(at.index, at.section)
-                && at.path.refers_to(table, &object.name)
-        });
+        let creation = self
+            .live_objects(at, ObjectKind::Table)
+            .filter(|object| at.path.refers_to(table, &object.name))
+            .last();
         let mut columns = match creation {
             None => self.edited(at, table, catalog(table, at.path), 0),
             Some(object) => self.created_columns(at, object, catalog, deriving)?,
@@ -777,10 +805,7 @@ impl Facts {
     /// the column source it returns, from the next statement on.
     fn rewrite_column_sources(&mut self, at: &At<'_>, rewrite: impl Fn(&CreatedObject) -> Option<ColumnSource>) {
         let mut rewritten = Vec::new();
-        for object in &mut self.objects {
-            if object.kind != ObjectKind::Table || !object.life.visible_at(at.index, at.section) {
-                continue;
-            }
+        for object in self.live_objects_mut(at, ObjectKind::Table) {
             if let Some(columns) = rewrite(object) {
                 object.life.remove(at.index);
                 rewritten.push(CreatedObject {
@@ -852,64 +877,134 @@ impl Facts {
     /// to its columns and its `NOT VALID` constraints) the name `relocated`
     /// computes from the old one, from the next statement on.
     fn relocate_table(&mut self, at: &At<'_>, table: &ObjectKey, relocated: impl Fn(&QualifiedName) -> QualifiedName) {
-        let mut objects = Vec::new();
-        let mut followed = Vec::new();
-        for object in &mut self.objects {
-            if object.kind == ObjectKind::Table
-                && object.life.visible_at(at.index, at.section)
-                && at.path.refers_to(table, &object.name)
-            {
-                object.life.remove(at.index);
-                let name = relocated(&object.name);
-                followed.push((object.name.clone(), name.clone()));
-                objects.push(CreatedObject {
-                    name,
-                    life: Lifetime::new(at),
-                    ..object.clone()
-                });
-            }
-        }
-        self.objects.extend(objects);
+        let followed = relocate_facts(&mut self.objects, at, table, &relocated);
         self.follow_partition_parent(at, table.name(), &followed);
+        relocate_facts(&mut self.columns, at, table, &relocated);
+        relocate_facts(&mut self.column_edits, at, table, &relocated);
+        relocate_facts(&mut self.not_valid_constraints, at, table, &relocated);
+    }
+}
 
-        let mut columns = Vec::new();
-        for column in &mut self.columns {
-            if column.life.visible_at(at.index, at.section) && at.path.refers_to(table, &column.table) {
-                column.life.remove(at.index);
-                columns.push(DeclaredColumn {
-                    table: relocated(&column.table),
-                    life: Lifetime::new(at),
-                    ..column.clone()
-                });
+/// A fact about a table the file knows by name, which a drop, a rename and a
+/// move of the table take along.
+trait TableFact: Clone {
+    /// The table the fact is about.
+    fn table(&self) -> &QualifiedName;
+
+    fn life(&self) -> &Lifetime;
+
+    fn life_mut(&mut self) -> &mut Lifetime;
+
+    /// The same fact about `table`, holding from `life`.
+    fn moved(&self, table: QualifiedName, life: Lifetime) -> Self;
+
+    /// Whether the fact is about a table: an object of another kind is not.
+    fn is_about_a_table(&self) -> bool {
+        true
+    }
+}
+
+impl TableFact for CreatedObject {
+    fn table(&self) -> &QualifiedName {
+        &self.name
+    }
+
+    fn life(&self) -> &Lifetime {
+        &self.life
+    }
+
+    fn life_mut(&mut self) -> &mut Lifetime {
+        &mut self.life
+    }
+
+    fn moved(&self, table: QualifiedName, life: Lifetime) -> Self {
+        Self {
+            name: table,
+            life,
+            ..self.clone()
+        }
+    }
+
+    fn is_about_a_table(&self) -> bool {
+        self.kind == ObjectKind::Table
+    }
+}
+
+macro_rules! table_fact {
+    ($fact:ty) => {
+        impl TableFact for $fact {
+            fn table(&self) -> &QualifiedName {
+                &self.table
+            }
+
+            fn life(&self) -> &Lifetime {
+                &self.life
+            }
+
+            fn life_mut(&mut self) -> &mut Lifetime {
+                &mut self.life
+            }
+
+            fn moved(&self, table: QualifiedName, life: Lifetime) -> Self {
+                Self {
+                    table,
+                    life,
+                    ..self.clone()
+                }
             }
         }
-        self.columns.extend(columns);
+    };
+}
 
-        let mut edits = Vec::new();
-        for edit in &mut self.column_edits {
-            if edit.life.visible_at(at.index, at.section) && at.path.refers_to(table, &edit.table) {
-                edit.life.remove(at.index);
-                edits.push(ColumnEdit {
-                    table: relocated(&edit.table),
-                    life: Lifetime::new(at),
-                    ..edit.clone()
-                });
-            }
-        }
-        self.column_edits.extend(edits);
+table_fact!(DeclaredColumn);
+table_fact!(ColumnEdit);
+table_fact!(NotValidConstraint);
 
-        let mut constraints = Vec::new();
-        for constraint in &mut self.not_valid_constraints {
-            if constraint.life.visible_at(at.index, at.section) && at.path.refers_to(table, &constraint.table) {
-                constraint.life.remove(at.index);
-                constraints.push(NotValidConstraint {
-                    table: relocated(&constraint.table),
-                    life: Lifetime::new(at),
-                    ..constraint.clone()
-                });
-            }
-        }
-        self.not_valid_constraints.extend(constraints);
+/// The facts of `facts` about `table` that hold at `at`.
+fn live_facts<'a, F: TableFact>(
+    facts: &'a mut [F],
+    at: &'a At<'_>,
+    table: &'a ObjectKey,
+) -> impl Iterator<Item = &'a mut F> {
+    facts.iter_mut().filter(move |fact| {
+        fact.is_about_a_table()
+            && fact.life().visible_at(at.index, at.section)
+            && at.path.refers_to(table, fact.table())
+    })
+}
+
+/// Take the facts about `table` back from the next statement on.
+fn remove_facts<F: TableFact>(facts: &mut [F], at: &At<'_>, table: &ObjectKey) {
+    for fact in live_facts(facts, at, table) {
+        fact.life_mut().remove(at.index);
+    }
+}
+
+/// Replace the facts about `table` with the same facts about the table named as
+/// `relocated` says, from the next statement on. Returns the old and the new
+/// name of each table that was relocated.
+fn relocate_facts<F: TableFact>(
+    facts: &mut Vec<F>,
+    at: &At<'_>,
+    table: &ObjectKey,
+    relocated: &impl Fn(&QualifiedName) -> QualifiedName,
+) -> Vec<(QualifiedName, QualifiedName)> {
+    let mut moved = Vec::new();
+    let mut names = Vec::new();
+    for fact in live_facts(facts, at, table) {
+        fact.life_mut().remove(at.index);
+        let name = relocated(fact.table());
+        names.push((fact.table().clone(), name.clone()));
+        moved.push(fact.moved(name, Lifetime::new(at)));
+    }
+    facts.extend(moved);
+    names
+}
+
+impl CreatedObject {
+    /// Whether the object is a `kind` that holds at `at`.
+    fn is_live(&self, at: &At<'_>, kind: ObjectKind) -> bool {
+        self.kind == kind && self.life.visible_at(at.index, at.section)
     }
 }
 

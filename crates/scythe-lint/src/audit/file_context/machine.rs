@@ -2,8 +2,6 @@
 
 use std::ops::ControlFlow;
 
-use scythe_core::maintenance::MaintenanceKind;
-
 use sqlparser::ast::{
     CastKind, ContextModifier, DataType, DiscardObject, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, ObjectName, Query, Reset, ResetStatement, Select, SelectFlavor, SelectItem, Set, SetExpr, Statement,
@@ -12,8 +10,8 @@ use sqlparser::ast::{
 
 use super::names::{ObjectKey, SearchPath};
 use super::settings::{Assignment, SEARCH_PATH, SessionSettings, assignment, setting_name};
-use super::statement_text::{UnparsedEffect, effect_of};
-use super::{StatementView, TransactionId, TransactionOrigin, TransactionState};
+use super::statement_text::{Step, UnparsedEffect};
+use super::{TransactionId, TransactionOrigin, TransactionState};
 
 struct Savepoint {
     name: String,
@@ -81,19 +79,16 @@ impl Machine {
     ///
     /// A statement the parser rejected cannot be a transaction-control
     /// statement (those parse), so only the search path is marked uncertain,
-    /// when its source `text` says it may have changed it. So is it by a `DO` block
-    /// (it can run `set_config`; `REINDEX`, `CLUSTER`, `VACUUM` and `CREATE
-    /// PUBLICATION` cannot change it), by a `CALL` or `EXECUTE` and by a
+    /// when its [`Step`] says it may have changed it: a `DO` block that names
+    /// `search_path`, `set_config` or `EXECUTE` (`REINDEX`, `CLUSTER`, `VACUUM`
+    /// and `CREATE PUBLICATION` cannot change it), a `CALL` or `EXECUTE` and a
     /// `set_config` call that can reach `search_path`. The uncertainty is part
     /// of the transactional state: a rollback undoes it with the statement.
-    pub(super) fn apply(&mut self, index: usize, view: &StatementView<'_>, text: Option<&str>) -> Option<usize> {
-        match view {
-            StatementView::Parsed(stmt) => return self.apply_statement(index, stmt),
-            StatementView::Maintenance(MaintenanceKind::Do) => self.settings.mark_search_path_uncertain(),
-            StatementView::Unknown if effect_of(view, text) == UnparsedEffect::SearchPathMayChange => {
-                self.settings.mark_search_path_uncertain();
-            }
-            StatementView::Unknown | StatementView::Maintenance(_) => {}
+    pub(super) fn apply(&mut self, index: usize, step: &Step<'_>) -> Option<usize> {
+        match step {
+            Step::Parsed(stmt) => return self.apply_statement(index, stmt),
+            Step::Unparsed(UnparsedEffect::SearchPathMayChange) => self.settings.mark_search_path_uncertain(),
+            Step::Unparsed(_) => {}
         }
         None
     }
@@ -490,9 +485,17 @@ fn boolean_literal(expr: &Expr) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::file_context::StatementView;
     use crate::audit::matchers::test_support::parse_with_starts;
+    use scythe_core::maintenance::MaintenanceKind;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
+
+    /// Apply `view`, whose source text is `text`, to `machine` as the audit of a
+    /// PostgreSQL file does.
+    fn apply_text(machine: &mut Machine, index: usize, view: &StatementView<'_>, text: Option<&str>) -> Option<usize> {
+        machine.apply(index, &Step::of(view, text, true))
+    }
 
     /// The search path after the statement `sql`, which the parser must read,
     /// ran as the parsed statement, and after its text ran as one the parser
@@ -500,9 +503,9 @@ mod tests {
     fn parsed_and_rejected_paths(sql: &str) -> (SearchPath, SearchPath) {
         let (statements, _) = parse_with_starts(sql);
         let mut parsed = Machine::new();
-        parsed.apply(0, &StatementView::Parsed(&statements[0]), None);
+        apply_text(&mut parsed, 0, &StatementView::Parsed(&statements[0]), None);
         let mut rejected = Machine::new();
-        rejected.apply(0, &StatementView::Unknown, Some(sql));
+        apply_text(&mut rejected, 0, &StatementView::Unknown, Some(sql));
         (parsed.search_path(), rejected.search_path())
     }
 
@@ -526,7 +529,7 @@ mod tests {
     fn search_path_after(sql: &str) -> SearchPath {
         let statement = parse_one(sql);
         let mut machine = Machine::new();
-        machine.apply(0, &StatementView::Parsed(&statement), None);
+        apply_text(&mut machine, 0, &StatementView::Parsed(&statement), None);
         machine.search_path()
     }
 
@@ -545,7 +548,7 @@ mod tests {
             .enumerate()
             .map(|(index, view)| {
                 let path = machine.search_path();
-                machine.apply(index, view, None);
+                apply_text(&mut machine, index, view, None);
                 path
             })
             .collect()
@@ -569,7 +572,7 @@ mod tests {
             .enumerate()
             .map(|(index, stmt)| {
                 let timeout = machine.settings.effective("lock_timeout").map(str::to_string);
-                machine.apply(index, &StatementView::Parsed(stmt), None);
+                apply_text(&mut machine, index, &StatementView::Parsed(stmt), None);
                 timeout
             })
             .collect()
@@ -658,7 +661,7 @@ mod tests {
         let (statements, _) = parse_with_starts("SET app.tenant = 'a'; SET other.tenant = 'b'; RESET other.tenant;");
         let mut machine = Machine::new();
         for (index, stmt) in statements.iter().enumerate() {
-            machine.apply(index, &StatementView::Parsed(stmt), None);
+            apply_text(&mut machine, index, &StatementView::Parsed(stmt), None);
         }
         assert_eq!(machine.settings.effective("app.tenant"), Some("a"));
         assert_eq!(machine.settings.effective("other.tenant"), None);
@@ -678,9 +681,9 @@ mod tests {
         let (statements, _) = parse_with_starts("SELECT 1; SELECT 2;");
         for view in [StatementView::Unknown, do_block()] {
             let mut machine = Machine::new();
-            machine.apply(0, &StatementView::Parsed(&statements[0]), None);
+            apply_text(&mut machine, 0, &StatementView::Parsed(&statements[0]), None);
             assert_eq!(machine.search_path(), SearchPath::default());
-            machine.apply(1, &view, None);
+            apply_text(&mut machine, 1, &view, None);
             assert_eq!(machine.search_path(), SearchPath::unknown());
         }
     }
@@ -710,15 +713,44 @@ mod tests {
         ];
         for (text, expected) in cases {
             let mut machine = Machine::new();
-            machine.apply(0, &StatementView::Unknown, text);
+            apply_text(&mut machine, 0, &StatementView::Unknown, text);
             assert_eq!(machine.search_path(), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_do_block_marks_the_search_path_unknown_only_when_its_body_says_it_may_change() {
+        let cases = [
+            ("DO $$ BEGIN PERFORM 1; END $$", SearchPath::default()),
+            (
+                "DO $$ BEGIN CREATE TYPE mood AS ENUM ('ok'); EXCEPTION WHEN duplicate_object THEN NULL; END $$",
+                SearchPath::default(),
+            ),
+            ("DO $$ BEGIN SET search_path = archive; END $$", SearchPath::unknown()),
+            (
+                "DO $$ BEGIN PERFORM set_config('app.x', 'y', false); END $$",
+                SearchPath::unknown(),
+            ),
+            ("DO $$ BEGIN EXECUTE 'SELECT 1'; END $$", SearchPath::unknown()),
+        ];
+        for (text, expected) in cases {
+            for view in [do_block(), StatementView::Unknown] {
+                let mut machine = Machine::new();
+                apply_text(&mut machine, 0, &view, Some(text));
+                assert_eq!(machine.search_path(), expected, "{view:?} {text}");
+            }
         }
     }
 
     #[test]
     fn an_unparsed_alter_table_set_schema_that_is_read_leaves_the_search_path_known() {
         let mut machine = Machine::new();
-        machine.apply(0, &StatementView::Unknown, Some("ALTER TABLE posts SET SCHEMA archive"));
+        apply_text(
+            &mut machine,
+            0,
+            &StatementView::Unknown,
+            Some("ALTER TABLE posts SET SCHEMA archive"),
+        );
         assert_eq!(machine.search_path(), SearchPath::default());
     }
 
@@ -924,7 +956,7 @@ mod tests {
         for (sql, setting, expected) in cases {
             let statement = parse_one(sql);
             let mut machine = Machine::new();
-            machine.apply(0, &StatementView::Parsed(&statement), None);
+            apply_text(&mut machine, 0, &StatementView::Parsed(&statement), None);
             assert_eq!(machine.settings.effective(setting), expected, "{sql}");
         }
         assert_eq!(
@@ -1026,7 +1058,7 @@ mod tests {
     fn an_escape_string_names_the_setting_it_decodes_to() {
         let statement = parse_one("SELECT set_config(E'lock\\x5ftimeout', '5s', false);");
         let mut machine = Machine::new();
-        machine.apply(0, &StatementView::Parsed(&statement), None);
+        apply_text(&mut machine, 0, &StatementView::Parsed(&statement), None);
         assert_eq!(machine.settings.effective("lock_timeout"), Some("5s"));
         assert_eq!(machine.settings.effective("lock\\x5ftimeout"), None);
     }

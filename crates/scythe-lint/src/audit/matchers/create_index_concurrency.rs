@@ -17,7 +17,9 @@
 //! migration, and a table created in an earlier file of the same run are not
 //! exempt. The table is matched through the schema an unqualified name
 //! resolves to, so an index on `posts` is not exempt because `archive.posts`
-//! was created.
+//! was created. A materialized view created earlier in the file is exempt for
+//! the same reason; `CREATE TABLE IF NOT EXISTS` and `CREATE MATERIALIZED VIEW
+//! IF NOT EXISTS` are not, since the relation may exist already, with rows.
 
 use sqlparser::ast::Statement;
 
@@ -92,15 +94,7 @@ mod tests {
         catalog: &'a Catalog,
         annotations: &'a Annotations,
     ) -> LintContext<'a> {
-        LintContext {
-            sql,
-            stmt,
-            analyzed,
-            catalog,
-            annotations,
-            dialect: SqlDialect::PostgreSQL,
-            file: crate::audit::StatementScope::none(),
-        }
+        LintContext::new(sql, stmt, analyzed, catalog, annotations, SqlDialect::PostgreSQL)
     }
 
     #[test]
@@ -261,6 +255,63 @@ mod tests {
                 MigrationTransaction::Disabled,
             );
             assert_eq!(hits.len(), 1, "{call}");
+        }
+    }
+
+    #[test]
+    fn exempts_an_index_on_a_materialized_view_created_earlier_in_the_file() {
+        let sql = "CREATE MATERIALIZED VIEW stats AS SELECT 1 AS n;\nCREATE UNIQUE INDEX stats_n_idx ON stats (n);";
+        assert!(run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).is_empty());
+    }
+
+    #[test]
+    fn still_fires_for_a_materialized_view_that_may_hold_readers() {
+        let preambles = [
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS stats AS SELECT 1 AS n;",
+            "CREATE MATERIALIZED VIEW archive.stats AS SELECT 1 AS n;",
+            "CREATE MATERIALIZED VIEW stats AS SELECT 1 AS n;\nDROP MATERIALIZED VIEW stats;",
+            "BEGIN;\nSAVEPOINT s;\nCREATE MATERIALIZED VIEW stats AS SELECT 1 AS n;\nROLLBACK TO s;",
+            "-- migrate:up\nCREATE MATERIALIZED VIEW stats AS SELECT 1 AS n;\n-- migrate:down",
+        ];
+        for preamble in preambles {
+            let sql = format!("{preamble}\nCREATE INDEX stats_n_idx ON stats (n);");
+            assert_eq!(
+                run_last(match_create_index_concurrency, &sql, MigrationTransaction::Disabled).len(),
+                1,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_idempotent_enum_do_block_does_not_take_the_exemption_from_a_table_created_after_it() {
+        let block = "DO $$ BEGIN CREATE TYPE mood AS ENUM ('ok'); EXCEPTION WHEN duplicate_object THEN NULL; END $$";
+        let snippets = [block, "CREATE TABLE posts (id BIGINT)", "CREATE INDEX i ON posts (id)"];
+        let hits = run_last_with_unparsed(
+            match_create_index_concurrency,
+            &snippets,
+            &[],
+            MigrationTransaction::Disabled,
+        );
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn a_do_block_that_may_change_the_search_path_takes_the_exemption_from_a_table_created_after_it() {
+        let blocks = [
+            "DO $$ BEGIN SET search_path = archive; END $$",
+            "DO $$ BEGIN PERFORM set_config('search_path', 'archive', false); END $$",
+            "DO $$ BEGIN EXECUTE 'SET search_path = archive'; END $$",
+        ];
+        for block in blocks {
+            let snippets = [block, "CREATE TABLE posts (id BIGINT)", "CREATE INDEX i ON posts (id)"];
+            let hits = run_last_with_unparsed(
+                match_create_index_concurrency,
+                &snippets,
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{block}");
         }
     }
 }

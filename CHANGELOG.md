@@ -25,9 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effective `search_path` (quoted schemas keep their case, `SET search_path = ''` is an empty path),
   `ALTER TABLE ... RENAME TO`, `DROP TABLE`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` and
   `ALTER TYPE ... RENAME TO` update the tracked objects, and `SET LOCAL` is kept apart from `SET`.
-  A `DO` block, a `CALL`, an `EXECUTE` and a `set_config(...)` call that can reach `search_path` make the
-  `search_path` unknown, and so does a statement the parser could not read whose text starts with `SET`,
-  `RESET`, `DISCARD`, `DO`, `CALL` or `EXECUTE` or calls `set_config` (also as a quoted name); queries, data-changing statements,
+  A `CALL`, an `EXECUTE`, a `DO` block whose body names `search_path`, `set_config` or `EXECUTE`, and a
+  `set_config(...)` call that can reach `search_path` make the `search_path` unknown (a function a `DO` block
+  calls is not followed), and so does a statement the parser could not read whose text starts with `SET`,
+  `RESET`, `DISCARD`, `CALL` or `EXECUTE` or calls `set_config` (also as a quoted name); queries, data-changing statements,
   `EXPLAIN`, `ALTER ROLE` / `DATABASE ... SET`, `REINDEX`, `CLUSTER`, `VACUUM`, `CREATE PUBLICATION` and
   other DDL do not, parsed or not: no unqualified name then resolves to something the file created, so
   SC-MIG03 does not exempt it. A session `SET search_path`, `RESET` or `DISCARD ALL` makes it known
@@ -40,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its new name); one it cannot read exactly makes the file forget the objects it mentions (their
   columns, changes, type renames and added values), without touching the `search_path`. A statement before the first dbmate
   or goose marker is not reported as unparseable or unanalysed either, since the runner never runs it.
+- `scythe audit` with files named on the command line builds the catalog from the config's `[[sql]]`
+  schema globs, as config mode does, so SC-MIG26 sees a table created in an earlier file. Without a
+  config the catalog is empty and the table's columns are unknown. sql-migrate (`-- +migrate Up` /
+  `Down`, `notransaction`, `StatementBegin` / `StatementEnd`) and node-pg-migrate (`-- Up Migration` /
+  `-- Down Migration`) markers open sections like dbmate and goose. SC-MIG03 also exempts an index on a
+  materialized view created earlier in the file, and SC-MIG05 and SC-MIG18 exempt a table created earlier
+  in the file; `CREATE ... IF NOT EXISTS` is never exempt and SC-MIG08 is not exempt. SC-MIG22 reports
+  `CREATE SUBSCRIPTION` only without `create_slot = false` / `connect = false`. Findings come in statement
+  order. Statement text is read only for PostgreSQL files.
 - `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the
   text of a statement the parser could not read, with the same file context as parsed statements.
   `scythe_core::code_tokens_as_text` returns the code tokens of a SQL text. `LintContext::new` and

@@ -1,10 +1,11 @@
 //! How the tool that runs a migration file wraps it in a transaction.
 //!
-//! dbmate (`-- migrate:up`, `-- migrate:down`) and goose (`-- +goose Up`,
-//! `-- +goose Down`) split a file into an up and a down section and run one of
-//! them. Each section is its own transaction (and its own session), so a
-//! marker starts a new [`Section`]; nothing a section does is visible to the
-//! other.
+//! dbmate (`-- migrate:up`, `-- migrate:down`), goose (`-- +goose Up`,
+//! `-- +goose Down`), sql-migrate (`-- +migrate Up`, `-- +migrate Down`) and
+//! node-pg-migrate (`-- Up Migration`, `-- Down Migration`) split a file into
+//! an up and a down section and run one of them. Each section is its own
+//! transaction (and its own session), so a marker starts a new [`Section`];
+//! nothing a section does is visible to the other.
 
 use serde::Deserialize;
 
@@ -14,15 +15,18 @@ use super::TransactionOrigin;
 /// (`[audit] migration_transaction`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub enum MigrationTransaction {
-    /// Infer it from the file: a dbmate (`-- migrate:up`) or goose
-    /// (`-- +goose Up`) file runs in a transaction unless it opts out with
-    /// `transaction:false` (dbmate, per section) or `NO TRANSACTION` (goose,
-    /// the whole file); any other file does not.
+    /// Infer it from the file: a dbmate (`-- migrate:up`), goose
+    /// (`-- +goose Up`), sql-migrate (`-- +migrate Up`) or node-pg-migrate
+    /// (`-- Up Migration`) file runs in a transaction unless it opts out with
+    /// `transaction:false` (dbmate, per section), `notransaction` (sql-migrate,
+    /// on the `Up` or `Down` marker, or on a line of its own for the whole
+    /// file) or `NO TRANSACTION` (goose, the whole file); any other file does
+    /// not.
     #[default]
     #[serde(rename = "auto")]
     Auto,
-    /// The runner wraps every file, unless the file opts out with a dbmate or
-    /// goose marker.
+    /// The runner wraps every file, unless the file opts out with a dbmate,
+    /// goose or sql-migrate marker.
     #[serde(rename = "per-file")]
     PerFile,
     /// Only explicit `BEGIN` / `COMMIT` open a transaction.
@@ -39,7 +43,7 @@ pub(super) struct Section {
     /// The transaction the runner opens around the section's statements.
     pub(super) wrap: Option<TransactionOrigin>,
     /// The runner never runs the section's statements: the text before the
-    /// first marker of a dbmate or goose file.
+    /// first marker of a file that has one.
     pub(super) inert: bool,
 }
 
@@ -157,29 +161,45 @@ impl Markers {
     fn read_comment(&mut self, comment: &str, start: usize) {
         let words: Vec<&str> = comment.split_whitespace().collect();
         match words.as_slice() {
-            ["+goose", "no", "transaction", ..] => {
+            ["+goose", "no", "transaction", ..] | ["+migrate", "notransaction", ..] => {
                 self.runner_file = true;
                 self.file_opts_out = true;
             }
-            ["+goose", direction, ..] if matches!(*direction, "up" | "down") => {
-                self.runner_file = true;
-                self.sections.push(SectionMarker {
-                    start,
-                    opts_out: false,
-                    sent_as_one_string: false,
-                });
+            ["+goose", direction, ..] if is_direction(direction) => self.open_section(start, false, false),
+            ["+migrate", direction, options @ ..] if is_direction(direction) => {
+                self.open_section(start, options.contains(&"notransaction"), false);
             }
             [first, rest @ ..] if matches!(*first, "migrate:up" | "migrate:down") => {
-                self.runner_file = true;
-                self.sections.push(SectionMarker {
-                    start,
-                    opts_out: rest.contains(&"transaction:false"),
-                    sent_as_one_string: true,
-                });
+                self.open_section(start, rest.contains(&"transaction:false"), true);
             }
+            _ if is_node_pg_migrate_marker(comment) => self.open_section(start, false, false),
             _ => {}
         }
     }
+
+    fn open_section(&mut self, start: usize, opts_out: bool, sent_as_one_string: bool) {
+        self.runner_file = true;
+        self.sections.push(SectionMarker {
+            start,
+            opts_out,
+            sent_as_one_string,
+        });
+    }
+}
+
+/// Whether `word` names a direction of a goose or sql-migrate marker (the
+/// comment is lower-cased).
+fn is_direction(word: &str) -> bool {
+    matches!(word, "up" | "down")
+}
+
+/// node-pg-migrate's marker, read the way it reads it: `Up Migration` or `Down
+/// Migration` after the comment's dashes and spaces, in any case.
+fn is_node_pg_migrate_marker(comment: &str) -> bool {
+    let mut words = comment
+        .trim_start_matches(|c: char| c == '-' || c.is_whitespace())
+        .split_whitespace();
+    matches!((words.next(), words.next()), (Some("up" | "down"), Some("migration")))
 }
 
 #[cfg(test)]
@@ -223,6 +243,30 @@ mod tests {
                 None,
             ),
             (MigrationTransaction::Disabled, "-- migrate:up\nSELECT 1;", None),
+            (MigrationTransaction::Auto, "-- +migrate Up\nSELECT 1;", runner),
+            (MigrationTransaction::Auto, "-- +migrate Down\nSELECT 1;", runner),
+            (
+                MigrationTransaction::Auto,
+                "-- +migrate Up notransaction\nSELECT 1;",
+                None,
+            ),
+            (
+                MigrationTransaction::Auto,
+                "-- +migrate notransaction\n-- +migrate Up\nSELECT 1;",
+                None,
+            ),
+            (
+                MigrationTransaction::PerFile,
+                "-- +migrate notransaction\nSELECT 1;",
+                None,
+            ),
+            (MigrationTransaction::Disabled, "-- +migrate Up\nSELECT 1;", None),
+            (MigrationTransaction::Auto, "-- Up Migration\nSELECT 1;", runner),
+            (MigrationTransaction::Auto, "-- Down Migration\nSELECT 1;", runner),
+            (MigrationTransaction::Auto, "--- up   MIGRATION\nSELECT 1;", runner),
+            (MigrationTransaction::Disabled, "-- Up Migration\nSELECT 1;", None),
+            (MigrationTransaction::Auto, "-- Up to date\nSELECT 1;", None),
+            (MigrationTransaction::Auto, "-- Migration notes\nSELECT 1;", None),
         ];
         for (mode, sql, expected) in cases {
             let last = wraps(mode, sql).pop().unwrap();
@@ -242,6 +286,57 @@ mod tests {
             wraps(MigrationTransaction::Auto, goose),
             [None, Some(TransactionOrigin::Runner), Some(TransactionOrigin::Runner)]
         );
+    }
+
+    #[test]
+    fn sql_migrate_and_node_pg_migrate_sections_are_each_their_own_transaction() {
+        let runner = Some(TransactionOrigin::Runner);
+        let sql_migrate = "-- +migrate Up\nSELECT 1;\n-- +migrate Down\nSELECT 2;\n";
+        assert_eq!(wraps(MigrationTransaction::Auto, sql_migrate), [None, runner, runner]);
+        let node = "-- Up Migration\nSELECT 1;\n-- Down Migration\nSELECT 2;\n";
+        assert_eq!(wraps(MigrationTransaction::Auto, node), [None, runner, runner]);
+        let mixed = "-- +migrate Up notransaction\nSELECT 1;\n-- +migrate Down\nSELECT 2;\n";
+        assert_eq!(wraps(MigrationTransaction::Auto, mixed), [None, None, runner]);
+    }
+
+    #[test]
+    fn sql_migrate_statement_markers_do_not_open_a_section() {
+        let sql = "-- +migrate Up\n-- +migrate StatementBegin\nSELECT 1;\n-- +migrate StatementEnd\n";
+        assert_eq!(
+            wraps(MigrationTransaction::Auto, sql),
+            [None, Some(TransactionOrigin::Runner)]
+        );
+    }
+
+    #[test]
+    fn sql_migrate_notransaction_statements_are_not_sent_as_one_string() {
+        let sql = "-- +migrate Up notransaction\nSELECT 1;\nSELECT 2;\n";
+        for mode in [
+            MigrationTransaction::Auto,
+            MigrationTransaction::PerFile,
+            MigrationTransaction::Disabled,
+        ] {
+            assert_eq!(wraps(mode, sql).pop().unwrap(), None, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn crlf_marker_lines_are_read_like_lf_ones() {
+        let runner = Some(TransactionOrigin::Runner);
+        let cases = [
+            ("-- migrate:up\r\nSELECT 1;\r\n", runner),
+            ("-- migrate:up transaction:false\r\nSELECT 1;\r\n", None),
+            ("-- +goose Up\r\nSELECT 1;\r\n", runner),
+            ("-- +goose NO TRANSACTION\r\n-- +goose Up\r\nSELECT 1;\r\n", None),
+            ("-- +migrate Up\r\nSELECT 1;\r\n", runner),
+            ("-- +migrate Up notransaction\r\nSELECT 1;\r\n", None),
+            ("-- Up Migration\r\nSELECT 1;\r\n", runner),
+        ];
+        for (sql, expected) in cases {
+            let wrapped = wraps(MigrationTransaction::Auto, sql);
+            assert_eq!(wrapped.len(), 2, "{sql:?}");
+            assert_eq!(wrapped[1], expected, "{sql:?}");
+        }
     }
 
     #[test]
@@ -281,6 +376,16 @@ mod tests {
             ),
             [(true, None), (false, None)]
         );
+        for sql in [
+            "SELECT 1;\n-- +migrate Up\nSELECT 2;",
+            "SELECT 1;\n-- Up Migration\nSELECT 2;",
+        ] {
+            assert_eq!(
+                inert(MigrationTransaction::Auto, sql),
+                [(true, None), (false, runner)],
+                "{sql:?}"
+            );
+        }
     }
 
     #[test]

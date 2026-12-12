@@ -7,6 +7,8 @@
 //! - User-supplied rules via `[[audit.rule]]` in `scythe.toml` and optional
 //!   `extra_rules = [...]` TOML files.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -369,7 +371,10 @@ fn audit_file_options(
         })?,
         None => MigrationTransaction::default(),
     };
-    Ok(FileOptions { migration_transaction })
+    Ok(FileOptions {
+        migration_transaction,
+        ..FileOptions::default()
+    })
 }
 
 /// Every rule of `registries`, active or not.
@@ -639,11 +644,7 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         // Per `[[sql]]` block, because the dialect gate is per block: the
         // same registry can yield a different executable rule set for a
         // postgres block and a mysql block in one config.
-        let engine_label = if sql_config.engine.is_empty() {
-            "postgres"
-        } else {
-            sql_config.engine.as_str()
-        };
+        let engine_label = engine_or_default(&sql_config.engine);
         // `parse_engine_dialect`, not `SqlDialect::from_str(..).unwrap_or(PostgreSQL)`:
         // a typo'd engine (`mysql8`) used to be silently audited as
         // PostgreSQL -- wrong catalog parsing and a wrong dialect-gated rule
@@ -670,37 +671,23 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             source: sql_config.schema_source,
         })?;
 
+        let run = AuditRun {
+            dialect: &sql_dialect,
+            catalog: &catalog,
+            rules: &rules,
+            ignore_suppressions,
+            parse_severities,
+            file_options,
+        };
         for (path, content) in schema_files.iter().zip(schema_contents.iter()) {
-            findings.extend(run_security_rules_over_sql(
-                path,
-                content,
-                &AuditRun {
-                    dialect: &sql_dialect,
-                    catalog: &catalog,
-                    rules: &rules,
-                    ignore_suppressions,
-                    parse_severities,
-                    file_options,
-                },
-            ));
+            findings.extend(run_security_rules_over_sql(path, content, &run));
         }
 
         let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
         for query_file in &query_files {
             let content = std::fs::read_to_string(query_file)
                 .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
-            findings.extend(run_security_rules_over_sql(
-                query_file,
-                &content,
-                &AuditRun {
-                    dialect: &sql_dialect,
-                    catalog: &catalog,
-                    rules: &rules,
-                    ignore_suppressions,
-                    parse_severities,
-                    file_options,
-                },
-            ));
+            findings.extend(run_security_rules_over_sql(query_file, &content, &run));
         }
 
         eprintln!(
@@ -729,7 +716,7 @@ pub(crate) fn audit_explicit_files(
     // of a silent PostgreSQL fallback.
     let sql_dialect = parse_engine_dialect(engine).map_err(|e| format!("audit: {e}"))?;
 
-    let catalog = Catalog::from_ddl_with_dialect(&[], &sql_dialect)
+    let empty_catalog = Catalog::from_ddl_with_dialect(&[], &sql_dialect)
         .unwrap_or_else(|_| Catalog::from_ddl_with_dialect(&[], &SqlDialect::PostgreSQL).expect("empty catalog"));
 
     // Loads `scythe.toml`'s `[lint]`/`[audit]` sections when `config_path`
@@ -745,26 +732,121 @@ pub(crate) fn audit_explicit_files(
     let parse_severities = ParseSeverities::from_registry(&load_parse_registry(config.as_ref()));
     let file_options = read_file_options(config.as_ref(), config_path)?;
 
+    // The catalog comes from the config's `[[sql]]` schema, as in config mode: a
+    // table an earlier migration created is then known to the rules that read
+    // its columns. Without a config there is no schema, and the catalog is empty.
+    let schemas = read_configured_schemas(config.as_ref(), config_path)?;
+    let selected: Vec<Option<usize>> = files
+        .iter()
+        .map(|path| schema_for(&schemas, path, sql_dialect))
+        .collect();
+    let mut catalogs = BTreeMap::new();
+    for &index in selected.iter().flatten() {
+        if let Entry::Vacant(slot) = catalogs.entry(index) {
+            slot.insert(schemas[index].load_catalog()?);
+        }
+    }
+
     let mut findings = Vec::new();
     if let Some(finding) = no_rules_finding {
         findings.push(finding);
     }
-    for path in files {
+    let run = AuditRun {
+        dialect: &sql_dialect,
+        catalog: &empty_catalog,
+        rules: &rules,
+        ignore_suppressions,
+        parse_severities,
+        file_options,
+    };
+    for (path, selection) in files.iter().zip(&selected) {
         let content = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
-        findings.extend(run_security_rules_over_sql(
-            path,
-            &content,
-            &AuditRun {
-                dialect: &sql_dialect,
-                catalog: &catalog,
-                rules: &rules,
-                ignore_suppressions,
-                parse_severities,
-                file_options,
-            },
-        ));
+        let catalog = selection
+            .and_then(|index| catalogs.get(&index))
+            .unwrap_or(&empty_catalog);
+        findings.extend(run_security_rules_over_sql(path, &content, &run.with_catalog(catalog)));
     }
     Ok(findings)
+}
+
+/// The engine a `[[sql]]` block audits as: PostgreSQL unless it names one.
+fn engine_or_default(engine: &str) -> &str {
+    if engine.is_empty() { "postgres" } else { engine }
+}
+
+/// The schema of one `[[sql]]` block of the config, as explicit-file mode reads
+/// it to build a catalog.
+#[derive(serde::Deserialize)]
+struct SchemaBlock {
+    name: String,
+    schema: Vec<String>,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    schema_source: SchemaSource,
+}
+
+/// A `[[sql]]` block with its dialect and its schema files resolved.
+struct ConfiguredSchema {
+    block: SchemaBlock,
+    dialect: SqlDialect,
+    files: Vec<String>,
+}
+
+impl ConfiguredSchema {
+    /// The catalog of the block's schema, loaded as config mode loads it.
+    fn load_catalog(&self) -> Result<Catalog, Box<dyn std::error::Error>> {
+        Ok(load_catalog(CatalogLoadRequest {
+            command: "audit",
+            config_name: &self.block.name,
+            engine: engine_or_default(&self.block.engine),
+            dialect: self.dialect,
+            schema_files: &self.files,
+            source: self.block.schema_source,
+        })?
+        .catalog)
+    }
+}
+
+/// The `[[sql]]` blocks of `config`, each with its dialect and schema files
+/// resolved against the directory of the config. None without a config or a
+/// `[[sql]]` table.
+fn read_configured_schemas(
+    config: Option<&toml::Value>,
+    config_path: &str,
+) -> Result<Vec<ConfiguredSchema>, Box<dyn std::error::Error>> {
+    let Some(blocks) = config.and_then(|parsed| parsed.get("sql")) else {
+        return Ok(Vec::new());
+    };
+    let blocks: Vec<SchemaBlock> = blocks
+        .clone()
+        .try_into()
+        .map_err(|e| format!("invalid [[sql]] in '{config_path}': {e}"))?;
+    let base_dir = config_dir(config_path);
+    blocks
+        .into_iter()
+        .map(|block| -> Result<ConfiguredSchema, Box<dyn std::error::Error>> {
+            let engine = engine_or_default(&block.engine);
+            validate_schema_source("audit", &block.name, engine, block.schema_source)?;
+            let dialect = parse_engine_dialect(engine).map_err(|e| format!("[{}] {}", block.name, e))?;
+            let files = resolve_globs(&block.schema, base_dir, &format!("[{}] schema", block.name))?;
+            Ok(ConfiguredSchema { block, dialect, files })
+        })
+        .collect()
+}
+
+/// The position in `schemas` of the block whose schema globs contain `path`;
+/// else of the first block of `dialect`; none when there is no such block.
+fn schema_for(schemas: &[ConfiguredSchema], path: &str, dialect: SqlDialect) -> Option<usize> {
+    schemas
+        .iter()
+        .position(|schema| schema.files.iter().any(|file| is_same_file(file, path)))
+        .or_else(|| schemas.iter().position(|schema| schema.dialect == dialect))
+}
+
+/// Whether `a` and `b` name the same file, however each is spelled.
+fn is_same_file(a: &str, b: &str) -> bool {
+    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// One statement [`parse_statements_lenient`] could not parse: its index among
@@ -1079,6 +1161,13 @@ pub(crate) struct AuditRun<'a> {
     pub(crate) file_options: FileOptions,
 }
 
+impl<'a> AuditRun<'a> {
+    /// The same run audited against `catalog`.
+    fn with_catalog(self, catalog: &'a Catalog) -> Self {
+        Self { catalog, ..self }
+    }
+}
+
 /// Parse `sql` statement-by-statement and run every security rule over each.
 ///
 /// # Recovery
@@ -1129,7 +1218,7 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
         parse_severities,
         file_options,
     } = *run;
-    let mut findings = Vec::new();
+    let mut findings = OrderedFindings::default();
 
     let LenientParse {
         statements,
@@ -1137,37 +1226,20 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
         starts,
     } = parse_statements_lenient(dialect, sql);
     let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
-    let file = build_file_context(sql, file_options, &starts, &statements);
+    let file = build_file_context(sql, file_options.for_dialect(*dialect), &starts, &statements);
 
     // The migration runner never runs the statements before the first marker of
-    // a dbmate or goose file, so nothing there is reported, an unparseable
+    // a file that has one, so nothing there is reported, an unparseable
     // statement included.
     for failure in failures.iter().filter(|failure| !file.scope(failure.index).is_inert()) {
         eprintln!(
             "warning: failed to parse a statement in '{}' at line {}: {}",
             path, failure.line, failure.message
         );
-        findings.push(Finding {
-            file: path.to_string(),
-            query_name: None,
-            rule_id: "SC-PARSE01".to_string(),
-            rule_name: Some("unparseable statement".to_string()),
-            rule_description: Some(
-                "A statement could not be parsed and was skipped, so no security rule could examine it. \
-                 This is reported as an error rather than only a stderr warning so a parser gap cannot \
-                 silently disable auditing for part of a file."
-                    .to_string(),
-            ),
-            severity: parse_severities.unparseable,
-            message: format!(
-                "failed to parse statement at line {}: {}",
-                failure.line, failure.message
-            ),
-            line: Some(failure.line),
-            column: None,
-            cwe: Vec::new(),
-            source: Some("audit".to_string()),
-        });
+        findings.push(
+            failure.index,
+            parse_failure_finding(path, failure, parse_severities.unparseable),
+        );
     }
 
     let empty_annotations = Annotations::default();
@@ -1182,7 +1254,7 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
     // A statement the parser rejected has no parsed form for a rule to read,
     // but its source text is still checked (see `LintRule::check_unparsed_statement`).
     for failure in &failures {
-        findings.extend(audited.unparsed_findings(failure.index, failure.line));
+        findings.extend(failure.index, audited.unparsed_findings(failure.index, failure.line));
     }
 
     for statement in &statements {
@@ -1196,15 +1268,18 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
                     && !file.scope(idx).is_inert()
                     && !is_suppressed(&suppressions, UNANALYSED_RULE_ID, idx, ignore_suppressions)
                 {
-                    findings.push(unanalysed_finding(
-                        path,
-                        *kind,
-                        stmt_line,
-                        parse_error.as_deref(),
-                        parse_severities.unanalysed,
-                    ));
+                    findings.push(
+                        idx,
+                        unanalysed_finding(
+                            path,
+                            *kind,
+                            stmt_line,
+                            parse_error.as_deref(),
+                            parse_severities.unanalysed,
+                        ),
+                    );
                 }
-                findings.extend(audited.unparsed_findings(idx, stmt_line));
+                findings.extend(idx, audited.unparsed_findings(idx, stmt_line));
                 continue;
             }
         };
@@ -1223,12 +1298,60 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
                 if is_suppressed(&suppressions, &violation.rule_id, idx, ignore_suppressions) {
                     continue;
                 }
-                findings.push(rule_finding(path, *rule, *severity, violation, stmt_line));
+                findings.push(idx, rule_finding(path, *rule, *severity, violation, stmt_line));
             }
         }
     }
 
-    findings
+    findings.in_statement_order()
+}
+
+/// The findings of one file with the index of the statement each is about, so
+/// that they can be reported in the order of the file however the audit
+/// produced them.
+#[derive(Default)]
+struct OrderedFindings(Vec<(usize, Finding)>);
+
+impl OrderedFindings {
+    fn push(&mut self, statement: usize, finding: Finding) {
+        self.0.push((statement, finding));
+    }
+
+    fn extend(&mut self, statement: usize, findings: Vec<Finding>) {
+        self.0.extend(findings.into_iter().map(|finding| (statement, finding)));
+    }
+
+    /// The findings by statement; those of one statement keep the order they
+    /// were pushed in.
+    fn in_statement_order(mut self) -> Vec<Finding> {
+        self.0.sort_by_key(|(statement, _)| *statement);
+        self.0.into_iter().map(|(_, finding)| finding).collect()
+    }
+}
+
+/// The `SC-PARSE01` finding for a statement the parser rejected.
+fn parse_failure_finding(path: &str, failure: &StatementParseFailure, severity: Severity) -> Finding {
+    Finding {
+        file: path.to_string(),
+        query_name: None,
+        rule_id: "SC-PARSE01".to_string(),
+        rule_name: Some("unparseable statement".to_string()),
+        rule_description: Some(
+            "A statement could not be parsed and was skipped, so no security rule could examine it. \
+             This is reported as an error rather than only a stderr warning so a parser gap cannot \
+             silently disable auditing for part of a file."
+                .to_string(),
+        ),
+        severity,
+        message: format!(
+            "failed to parse statement at line {}: {}",
+            failure.line, failure.message
+        ),
+        line: Some(failure.line),
+        column: None,
+        cwe: Vec::new(),
+        source: Some("audit".to_string()),
+    }
 }
 
 /// One audited file: what the rules that read a statement's source text need.
@@ -1412,12 +1535,57 @@ mod tests {
         let after = audit(&format!("{marker}{preamble}"), SqlDialect::PostgreSQL);
         assert_eq!(
             rule_ids(&after),
-            ["SC-PARSE01", "SC-PARSE01", "SC-PARSE04"],
+            ["SC-PARSE01", "SC-PARSE04", "SC-PARSE01"],
             "{after:?}"
         );
 
         let without_markers = audit(preamble, SqlDialect::PostgreSQL);
         assert_eq!(rule_ids(&without_markers).len(), 3, "{without_markers:?}");
+    }
+
+    #[test]
+    fn another_dialect_finds_the_sections_of_a_runner_marked_file_too() {
+        let preamble = "CREATE garbage FOO;\n";
+        let marker = "-- migrate:up\nSELECT 1;\n";
+        for dialect in [SqlDialect::MySQL, SqlDialect::SQLite] {
+            let before = audit(&format!("{preamble}{marker}"), dialect);
+            assert!(before.is_empty(), "{dialect:?}: {before:?}");
+            let after = audit(&format!("{marker}{preamble}"), dialect);
+            assert_eq!(rule_ids(&after), ["SC-PARSE01"], "{dialect:?}: {after:?}");
+        }
+    }
+
+    #[test]
+    fn a_tokenizer_failure_at_the_start_of_a_file_is_one_parse_failure() {
+        for sql in ["'unterminated", "SELECT 'unterminated;\nGRANT ALL ON a TO bob;\n"] {
+            let findings = audit_with_default_rules(sql, SqlDialect::PostgreSQL);
+            assert_eq!(rule_ids(&findings), ["SC-PARSE01"], "{sql}: {findings:?}");
+            assert_eq!(findings[0].line, Some(1), "{sql}");
+        }
+    }
+
+    #[test]
+    fn findings_are_reported_in_the_order_of_the_statements() {
+        let sql =
+            "CREATE garbage FOO;\nGRANT ALL ON a TO bob;\nREINDEX INDEX i;\nGRANT ALL ON b TO bob;\nDO garbage;\n";
+        let findings = audit_with_default_rules(sql, SqlDialect::PostgreSQL);
+        let reported: Vec<(&str, Option<usize>)> = findings
+            .iter()
+            .map(|finding| (finding.rule_id.as_str(), finding.line))
+            .filter(|(rule_id, _)| matches!(*rule_id, "SC-PARSE01" | "SC-PARSE04" | "SC-SEC02"))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                ("SC-PARSE01", Some(1)),
+                ("SC-SEC02", Some(2)),
+                ("SC-PARSE04", Some(3)),
+                ("SC-SEC02", Some(4)),
+                ("SC-PARSE01", Some(5)),
+            ]
+        );
+        let lines: Vec<Option<usize>> = findings.iter().map(|finding| finding.line).collect();
+        assert!(lines.is_sorted(), "{lines:?}");
     }
 
     #[test]
@@ -1616,6 +1784,22 @@ mod tests {
     }
 
     #[test]
+    fn a_multibyte_comment_before_a_statement_on_the_same_line_does_not_shift_its_start() {
+        let sql = "/* \u{e9}\u{e9} */ SELECT 1; /* \u{e9} */ REINDEX INDEX i;";
+        let parsed = parse_statements_lenient(&SqlDialect::PostgreSQL, sql);
+        assert_eq!(
+            parsed.starts,
+            [sql.find("SELECT").unwrap(), sql.find("REINDEX").unwrap()]
+        );
+        assert!(parsed.failures.is_empty());
+
+        let in_a_transaction =
+            "BEGIN;\n/* \u{e9}\u{e9} */ CREATE TABLESPACE fast LOCATION '/ssd'; /* \u{e9} */ VACUUM t;\nCOMMIT;";
+        let findings = audit_with_rule(in_a_transaction, "SC-MIG22", false);
+        assert_eq!(rule_ids(&findings), ["SC-MIG22", "SC-MIG22"], "{findings:?}");
+    }
+
+    #[test]
     fn line_index_maps_line_and_column_to_utf8_offsets() {
         use sqlparser::tokenizer::Location;
 
@@ -1663,6 +1847,26 @@ mod tests {
                 .unwrap()
                 .starts_with("SC-PARSE04 — unanalysed-statement\n")
         );
+    }
+
+    /// The findings of every audit rule that applies to `dialect` for `sql`.
+    fn audit_with_default_rules(sql: &str, dialect: SqlDialect) -> Vec<Finding> {
+        let registry = default_registry();
+        let active = registry.active_rules();
+        let (rules, _) = prepare_audit_rules(&active, dialect, "postgres");
+        let catalog = Catalog::from_ddl(&[]).unwrap();
+        run_security_rules_over_sql(
+            "m.sql",
+            sql,
+            &AuditRun {
+                dialect: &dialect,
+                catalog: &catalog,
+                rules: &rules,
+                ignore_suppressions: false,
+                parse_severities: parse_severities_with(None),
+                file_options: FileOptions::default(),
+            },
+        )
     }
 
     /// The findings of the audit rule `rule_id` for `sql`.

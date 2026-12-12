@@ -12,6 +12,14 @@
 //! EXCLUSIVE` lock, blocking writes for the duration of the scan. The safe
 //! pattern is `ADD CONSTRAINT … NOT VALID;` followed by a non-blocking
 //! `VALIDATE CONSTRAINT` in a second migration.
+//!
+//! A constraint on a table created earlier in the same file is exempt: the table
+//! holds no rows, so the validation scans nothing and holds its lock for no
+//! time, and no deployed code writes to it yet. The lock a foreign key takes on
+//! the referenced table is the same with and without `NOT VALID`. A table the
+//! file dropped or rolled back, a table of the down section, `CREATE TABLE IF
+//! NOT EXISTS` (the table may exist already, with rows) and a table created in
+//! an earlier file of the run are not exempt.
 
 use sqlparser::ast::{AlterTableOperation, Statement, TableConstraint};
 
@@ -22,6 +30,9 @@ pub fn match_constraint_missing_not_valid(ctx: &LintContext<'_>, _args: &toml::T
     let Statement::AlterTable(alter) = ctx.stmt else {
         return Vec::new();
     };
+    if ctx.file.table_created_earlier(&alter.name) {
+        return Vec::new();
+    }
     let table = alter.name.to_string();
     alter
         .operations
@@ -99,15 +110,7 @@ mod tests {
         catalog: &'a Catalog,
         annotations: &'a Annotations,
     ) -> LintContext<'a> {
-        LintContext {
-            sql,
-            stmt,
-            analyzed,
-            catalog,
-            annotations,
-            dialect: SqlDialect::PostgreSQL,
-            file: crate::audit::StatementScope::none(),
-        }
+        LintContext::new(sql, stmt, analyzed, catalog, annotations, SqlDialect::PostgreSQL)
     }
 
     #[test]
@@ -167,5 +170,58 @@ mod tests {
         let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
         let hits = match_constraint_missing_not_valid(&ctx, &toml::Table::new());
         assert!(hits.is_empty());
+    }
+
+    use crate::audit::file_context::MigrationTransaction;
+    use crate::audit::matchers::test_support::run_last;
+
+    const FOREIGN_KEY: &str =
+        "ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users(id);";
+    const CHECK: &str = "ALTER TABLE orders ADD CONSTRAINT orders_total CHECK (total >= 0);";
+    const CREATE_ORDERS: &str = "CREATE TABLE orders (id BIGINT, user_id BIGINT, total BIGINT);";
+
+    #[test]
+    fn exempts_a_constraint_on_a_table_created_earlier_in_the_file() {
+        for constraint in [FOREIGN_KEY, CHECK] {
+            let sql = format!("{CREATE_ORDERS}\n{constraint}");
+            let hits = run_last(match_constraint_missing_not_valid, &sql, MigrationTransaction::Disabled);
+            assert!(hits.is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn still_fires_when_the_table_may_hold_rows() {
+        let preambles = [
+            // created in an earlier file of the run
+            "SELECT 1;",
+            // may exist already
+            "CREATE TABLE IF NOT EXISTS orders (id BIGINT, user_id BIGINT, total BIGINT);",
+            "CREATE TABLE archive.orders (id BIGINT, user_id BIGINT, total BIGINT);",
+            "CREATE TABLE orders (id BIGINT, user_id BIGINT, total BIGINT);\nDROP TABLE orders;",
+            "BEGIN;\nSAVEPOINT s;\nCREATE TABLE orders (id BIGINT, user_id BIGINT, total BIGINT);\nROLLBACK TO s;",
+        ];
+        for preamble in preambles {
+            for constraint in [FOREIGN_KEY, CHECK] {
+                let sql = format!("{preamble}\n{constraint}");
+                let hits = run_last(match_constraint_missing_not_valid, &sql, MigrationTransaction::Disabled);
+                assert_eq!(hits.len(), 1, "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn still_fires_in_the_down_section_for_a_table_created_in_the_up_section() {
+        let sql = format!("-- migrate:up\n{CREATE_ORDERS}\n-- migrate:down\n{CHECK}");
+        let hits = run_last(match_constraint_missing_not_valid, &sql, MigrationTransaction::Auto);
+        assert_eq!(hits.len(), 1, "{sql}");
+        let same_section = format!("-- migrate:up\n{CREATE_ORDERS}\n{CHECK}");
+        assert!(
+            run_last(
+                match_constraint_missing_not_valid,
+                &same_section,
+                MigrationTransaction::Auto
+            )
+            .is_empty()
+        );
     }
 }

@@ -116,15 +116,7 @@ mod tests {
         catalog: &'a Catalog,
         annotations: &'a Annotations,
     ) -> LintContext<'a> {
-        LintContext {
-            sql,
-            stmt,
-            analyzed,
-            catalog,
-            annotations,
-            dialect: SqlDialect::PostgreSQL,
-            file: crate::audit::StatementScope::none(),
-        }
+        LintContext::new(sql, stmt, analyzed, catalog, annotations, SqlDialect::PostgreSQL)
     }
 
     fn args_kinds(kinds: &[&str]) -> toml::Table {

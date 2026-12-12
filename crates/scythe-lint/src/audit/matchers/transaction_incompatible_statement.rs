@@ -12,7 +12,9 @@
 //! - `CLUSTER` without a table
 //! - `CREATE DATABASE` and `DROP DATABASE`
 //! - `CREATE TABLESPACE` and `DROP TABLESPACE`
-//! - `CREATE SUBSCRIPTION` and `DROP SUBSCRIPTION`
+//! - `CREATE SUBSCRIPTION` (unless its options say `create_slot = false` or
+//!   `connect = false`, so that it creates no replication slot) and `DROP
+//!   SUBSCRIPTION`
 //! - `ALTER SYSTEM`
 //! - `ALTER DATABASE ... SET TABLESPACE`
 //!
@@ -140,6 +142,10 @@ mod tests {
                 "CREATE SUBSCRIPTION s CONNECTION 'host=db' PUBLICATION p",
                 "CREATE SUBSCRIPTION",
             ),
+            (
+                "CREATE SUBSCRIPTION s CONNECTION 'host=db' PUBLICATION p WITH (copy_data = false)",
+                "CREATE SUBSCRIPTION",
+            ),
             ("DROP SUBSCRIPTION s", "DROP SUBSCRIPTION"),
             ("VACUUM (ANALYZE) orders", "VACUUM"),
         ];
@@ -163,6 +169,8 @@ mod tests {
             "CLUSTER orders USING orders_pkey;",
             "DO $$ BEGIN PERFORM 1; END $$;",
             "CREATE PUBLICATION p FOR ALL TABLES;",
+            "CREATE SUBSCRIPTION s CONNECTION 'host=db' PUBLICATION p WITH (create_slot = false);",
+            "CREATE SUBSCRIPTION s CONNECTION 'host=db' PUBLICATION p WITH (connect = false);",
         ];
         for statement in cases {
             let hits = unparsed_found(&["BEGIN;", statement], MigrationTransaction::Disabled);

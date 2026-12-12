@@ -7,4 +7,4 @@ pub mod parser;
 mod sql_scan;
 
 pub use dialect::SqlDialect;
-pub use sql_scan::{code_byte_mask, code_tokens_as_text};
+pub use sql_scan::{code_byte_mask, code_tokens_as_text, code_tokens_as_text_iter};

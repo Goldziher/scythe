@@ -783,7 +783,7 @@ mod tests {
                 &[
                     "BEGIN",
                     "ALTER TYPE mood ADD VALUE 'ok'",
-                    "DO $$ BEGIN END $$",
+                    "DO $$ BEGIN EXECUTE 'x'; END $$",
                     "ALTER TABLE diary DROP COLUMN note",
                     statement,
                 ],

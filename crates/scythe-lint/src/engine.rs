@@ -331,15 +331,14 @@ mod tests {
         catalog: &'a Catalog,
         annotations: &'a Annotations,
     ) -> LintContext<'a> {
-        LintContext {
+        LintContext::new(
             sql,
             stmt,
             analyzed,
             catalog,
             annotations,
-            dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-            file: crate::audit::StatementScope::none(),
-        }
+            scythe_core::dialect::SqlDialect::PostgreSQL,
+        )
     }
 
     #[test]

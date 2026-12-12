@@ -199,6 +199,7 @@ pub(crate) mod test_support {
             sql,
             FileOptions {
                 migration_transaction: mode,
+                ..FileOptions::default()
             },
             &starts,
             &views,
@@ -232,29 +233,33 @@ pub(crate) mod test_support {
     /// The file context of `snippets`, one statement each, joined by newlines.
     /// A snippet the parser rejects is a statement the audit could not parse.
     pub(crate) fn build_file_with_unparsed(snippets: &[&str], mode: MigrationTransaction) -> FileContext {
+        build_file_with_unparsed_as(
+            snippets,
+            FileOptions {
+                migration_transaction: mode,
+                ..FileOptions::default()
+            },
+        )
+    }
+
+    /// [`build_file_with_unparsed`] with all of the file's `options`.
+    pub(crate) fn build_file_with_unparsed_as(snippets: &[&str], options: FileOptions) -> FileContext {
         let (sql, starts) = join_snippets(snippets);
         let parsed = parse_snippets(snippets);
-        file_of_snippets(&sql, &starts, &parsed, mode)
+        file_of_snippets(&sql, &starts, &parsed, options)
     }
 
     fn file_of_snippets(
         sql: &str,
         starts: &[usize],
         parsed: &[Option<Statement>],
-        mode: MigrationTransaction,
+        options: FileOptions,
     ) -> FileContext {
         let views: Vec<StatementView<'_>> = parsed
             .iter()
             .map(|statement| statement.as_ref().map_or(StatementView::Unknown, StatementView::Parsed))
             .collect();
-        FileContext::build(
-            sql,
-            FileOptions {
-                migration_transaction: mode,
-            },
-            starts,
-            &views,
-        )
+        FileContext::build(sql, options, starts, &views)
     }
 
     /// Run `matcher` on the last statement of `sql`, with the file context of
@@ -287,7 +292,11 @@ pub(crate) mod test_support {
     ) -> Vec<MatcherHit> {
         let (sql, starts) = join_snippets(snippets);
         let parsed = parse_snippets(snippets);
-        let file = file_of_snippets(&sql, &starts, &parsed, mode);
+        let options = FileOptions {
+            migration_transaction: mode,
+            ..FileOptions::default()
+        };
+        let file = file_of_snippets(&sql, &starts, &parsed, options);
         let index = parsed.len() - 1;
         let stmt = parsed[index].as_ref().expect("the last snippet parses");
         run_matcher(matcher, &sql, stmt, schema, file.scope(index))

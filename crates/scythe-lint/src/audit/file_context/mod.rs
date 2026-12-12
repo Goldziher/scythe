@@ -16,29 +16,37 @@
 //!   earlier statements of the file created, found under the schema an
 //!   unqualified name resolves to.
 //!
-//! A migration file with a dbmate (`-- migrate:up`, `-- migrate:down`) or goose
-//! (`-- +goose Up`, `-- +goose Down`) marker is split into sections. Each
-//! section is its own transaction and session, and what one section creates is
-//! not visible to another. The statements before the first marker are never
-//! run by the migration runner: they have no transaction, create nothing and
-//! are not checked ([`StatementScope::is_inert`]).
+//! A migration file with a dbmate (`-- migrate:up`, `-- migrate:down`), goose
+//! (`-- +goose Up`, `-- +goose Down`), sql-migrate (`-- +migrate Up`,
+//! `-- +migrate Down`) or node-pg-migrate (`-- Up Migration`,
+//! `-- Down Migration`) marker is split into sections. Each section is its own
+//! transaction and session, and what one section creates is not visible to
+//! another. The statements before the first marker are never run by the
+//! migration runner: they have no transaction, create nothing and are not
+//! checked ([`StatementScope::is_inert`]).
 //!
 //! State tracking is conservative. A statement the parser rejected whose text
-//! sets a parameter or runs code (`SET`, `RESET`, `DISCARD`, `DO`, `CALL`,
-//! `EXECUTE`, or a `set_config` call), a statement it has no grammar for (a
-//! `DO` block), a `CALL`, an `EXECUTE` and a `set_config` call that can reach
-//! `search_path` leave the transaction state untouched and make the search path
-//! unknown: no unqualified name then resolves to something the file created,
-//! so a rule does not exempt it. Other statements, queries and data-changing
-//! statements included, leave it known. The search path is known again after
-//! a session `SET search_path` or `RESET`, and a rollback takes back what it
-//! undoes, the uncertainty included. A `set_config` call whose arguments are
-//! all literals is read as the `SET` it stands for, an unparsed `ALTER TABLE
-//! ... SET SCHEMA` moves the table it names, and one it cannot read exactly
-//! (several objects, or an `ALTER TYPE`) makes the file forget every object
-//! named in it. A scope without a file context (the `scythe lint` path)
-//! reports [`TransactionState::Unknown`] and no created objects, so rules that
-//! depend on it stay silent there.
+//! sets a parameter or runs code (`SET`, `RESET`, `DISCARD`, `CALL`, `EXECUTE`,
+//! or a `set_config` call), a `DO` block whose body names `search_path`,
+//! `set_config` or `EXECUTE`, a `CALL`, an `EXECUTE` and a `set_config` call
+//! that can reach `search_path` leave the transaction state untouched and make
+//! the search path unknown: no unqualified name then resolves to something the
+//! file created, so a rule does not exempt it. Other statements, queries,
+//! data-changing statements and `DO` blocks that name none of those included,
+//! leave it known (a function a `DO` block calls that changes the path is not
+//! followed). The search path is known again after a session `SET search_path`
+//! or `RESET`, and a rollback takes back what it undoes, the uncertainty
+//! included. A `set_config` call whose arguments are all literals is read as
+//! the `SET` it stands for, an unparsed `ALTER TABLE ... SET SCHEMA` moves the
+//! table it names, and one it cannot read exactly (several objects, or an
+//! `ALTER TYPE`) makes the file forget every object named in it. A scope
+//! without a file context (the `scythe lint` path) reports
+//! [`TransactionState::Unknown`] and no created objects, so rules that depend
+//! on it stay silent there.
+//!
+//! The text of a statement is read only for PostgreSQL ([`FileOptions::dialect`]),
+//! and the question whether a statement cannot run in a transaction block is
+//! answered from its first two tokens unless it can be such a statement.
 
 mod facts;
 mod machine;
@@ -47,6 +55,7 @@ mod names;
 mod settings;
 mod statement_text;
 
+use scythe_core::dialect::SqlDialect;
 use scythe_core::maintenance::MaintenanceKind;
 use sqlparser::ast::{Ident, ObjectName};
 
@@ -56,7 +65,7 @@ pub use names::{ObjectKey, QualifiedName, SearchPath};
 
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
-use statement_text::{UnparsedEffect, effect_of};
+use statement_text::Step;
 
 /// Identifies one transaction within a file; two statements share a
 /// transaction when their ids are equal.
@@ -112,17 +121,30 @@ pub enum StatementView<'a> {
     Parsed(&'a sqlparser::ast::Statement),
     /// A recognised maintenance statement the parser has no grammar for
     /// (`REINDEX`, `CLUSTER`, `DO`, `VACUUM (...)`): it changes no tracked
-    /// state, and only a `DO` block may change the search path.
+    /// state, and only a `DO` block whose body names `search_path`,
+    /// `set_config` or `EXECUTE` may change the search path.
     Maintenance(MaintenanceKind),
     /// A statement the parser rejected.
     Unknown,
 }
 
 /// Options that decide how the file's transaction state is derived
-/// (`[audit]` in `scythe.toml`).
+/// (`[audit]` in `scythe.toml`) and what is read from the statements' text.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FileOptions {
     pub migration_transaction: MigrationTransaction,
+    /// The dialect of the file. Only PostgreSQL's statements are read from
+    /// their text (the transaction-incompatible ones and the effect of one the
+    /// parser rejected); the sections a runner marker opens are found in any
+    /// dialect.
+    pub dialect: SqlDialect,
+}
+
+impl FileOptions {
+    /// These options for a file of `dialect`.
+    pub fn for_dialect(self, dialect: SqlDialect) -> Self {
+        Self { dialect, ..self }
+    }
 }
 
 /// The state at one statement.
@@ -175,6 +197,7 @@ impl FileContext {
     /// section that the runner runs and has no text.
     pub fn build(sql: &str, options: FileOptions, starts: &[usize], statements: &[StatementView<'_>]) -> Self {
         let sections = options.migration_transaction.sections(sql, starts);
+        let postgres = options.dialect == SqlDialect::PostgreSQL;
         let mut machine = Machine::new();
         let mut facts = Facts::new();
         let mut states = Vec::with_capacity(statements.len());
@@ -191,21 +214,14 @@ impl FileContext {
                 search_path: machine.search_path(),
                 section: current,
                 inert: sections.get(current).inert,
-                incompatible_in_transaction: text.and_then(statement_text::incompatible_in_transaction),
+                incompatible_in_transaction: text
+                    .filter(|_| postgres)
+                    .and_then(statement_text::incompatible_in_transaction),
             };
             if !state.inert {
-                match (view, effect_of(view, text)) {
-                    (StatementView::Parsed(stmt), _) => facts.record(&state.at(index), stmt),
-                    (_, UnparsedEffect::MovesTable { table, schema }) => {
-                        facts.move_table_to_schema(&state.at(index), &table, &schema);
-                    }
-                    (_, UnparsedEffect::MovesType { name, schema }) => {
-                        facts.move_type_to_schema(&state.at(index), &name, &schema);
-                    }
-                    (_, UnparsedEffect::MovesUnknown { names }) => facts.forget_names(&state.at(index), &names),
-                    _ => {}
-                }
-                if let Some(since) = machine.apply(index, view, text) {
+                let step = Step::of(view, text, postgres);
+                facts.record_step(&state.at(index), &step);
+                if let Some(since) = machine.apply(index, &step) {
                     facts.roll_back(since, index, current);
                 }
             }
@@ -227,17 +243,15 @@ impl FileContext {
         StatementScope { file: self, index }
     }
 
-    /// Whether a table named `name` was created before statement `index` and
+    /// Whether a table or a materialized view named `name` was created before
+    /// statement `index` (by `CREATE TABLE` or `CREATE MATERIALIZED VIEW`
+    /// without `IF NOT EXISTS`, which may name one that already holds rows) and
     /// not dropped, renamed or rolled back since.
     pub fn table_created_before(&self, name: &ObjectName, index: usize) -> bool {
         let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
             return false;
         };
-        self.facts.objects.iter().any(|object| {
-            object.kind == ObjectKind::Table
-                && object.life.visible_at(index, state.section)
-                && state.search_path.refers_to(&key, &object.name)
-        })
+        self.facts.creates_relation(&state.at(index), &key)
     }
 
     /// The columns of `table` at statement `index`, in table order. A table the
@@ -371,7 +385,8 @@ impl<'a> StatementScope<'a> {
         self.state().is_some_and(|state| state.inert)
     }
 
-    /// Whether a table named `name` was created earlier in the file.
+    /// Whether a table or materialized view named `name` was created earlier in
+    /// the file ([`FileContext::table_created_before`]).
     pub fn table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.table_created_before(name, self.index)
     }
@@ -388,7 +403,9 @@ impl<'a> StatementScope<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::matchers::test_support::{build_file, build_file_with_unparsed, parse_with_starts};
+    use crate::audit::matchers::test_support::{
+        build_file, build_file_with_unparsed, build_file_with_unparsed_as, parse_with_starts,
+    };
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
@@ -973,6 +990,89 @@ mod tests {
     }
 
     #[test]
+    fn a_do_block_makes_unqualified_names_unresolvable_only_when_its_text_says_it_may_change_the_search_path() {
+        let creates = ["CREATE TABLE posts (id BIGINT);", "CREATE INDEX i ON posts (id);"];
+        let inert = [
+            "DO $$ BEGIN CREATE TYPE mood AS ENUM ('ok'); EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+            "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$;",
+        ];
+        let reaching = [
+            "DO $$ BEGIN SET search_path = archive; END $$;",
+            "DO $$ BEGIN PERFORM set_config('search_path', 'archive', false); END $$;",
+            "DO $$ BEGIN EXECUTE 'SET search_path = archive'; END $$;",
+        ];
+        for block in inert {
+            assert_unparsed(block);
+            let file = build_file_with_unparsed(&[block, creates[0], creates[1]], PLAIN);
+            assert_eq!(created(&file, 2, &["posts", "public.posts"]), [true, true], "{block}");
+        }
+        for block in reaching {
+            assert_unparsed(block);
+            let file = build_file_with_unparsed(&[block, creates[0], creates[1]], PLAIN);
+            assert_eq!(created(&file, 2, &["posts", "public.posts"]), [false, false], "{block}");
+        }
+    }
+
+    #[test]
+    fn a_materialized_view_created_in_the_file_is_a_new_relation_until_dropped() {
+        let file = build_file(
+            "CREATE MATERIALIZED VIEW stats AS SELECT 1 AS n; CREATE INDEX i ON stats (n); DROP MATERIALIZED VIEW stats; SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(created(&file, 0, &["stats"]), [false]);
+        assert_eq!(
+            created(&file, 1, &["stats", "public.stats", "archive.stats"]),
+            [true, true, false]
+        );
+        assert_eq!(created(&file, 3, &["stats"]), [false]);
+    }
+
+    #[test]
+    fn a_materialized_view_that_may_already_exist_or_is_rolled_back_is_not_a_new_relation() {
+        let existing = build_file(
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS stats AS SELECT 1 AS n; SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(created(&existing, 1, &["stats"]), [false]);
+        let rolled_back = build_file(
+            "BEGIN; SAVEPOINT s; CREATE MATERIALIZED VIEW stats AS SELECT 1 AS n; ROLLBACK TO s; SELECT 1; COMMIT;",
+            PLAIN,
+        );
+        assert_eq!(created(&rolled_back, 3, &["stats"]), [true]);
+        assert_eq!(created(&rolled_back, 4, &["stats"]), [false]);
+    }
+
+    #[test]
+    fn a_materialized_view_is_not_a_table_with_columns() {
+        let file = build_file("CREATE MATERIALIZED VIEW stats AS SELECT 1 AS n; SELECT 1;", PLAIN);
+        let catalog = catalog_with("stats", vec![catalog_column("n", None)]);
+        assert_eq!(
+            names_of(file.columns_at(&name("stats"), 1, &catalog)),
+            Some(vec!["n".to_string()])
+        );
+    }
+
+    #[test]
+    fn another_dialect_reads_no_statement_text_but_still_finds_the_sections() {
+        let snippets = [
+            "-- migrate:up\nCREATE TABLE posts (id BIGINT);",
+            "SET search_path = archive garbage;",
+            "CREATE INDEX i ON posts (id);",
+            "VACUUM t;",
+        ];
+        assert_unparsed(snippets[1]);
+        let options = FileOptions::default();
+        let postgres = build_file_with_unparsed_as(&snippets, options);
+        assert_eq!(created(&postgres, 2, &["posts"]), [false]);
+        assert_eq!(postgres.scope(3).incompatible_in_transaction(), Some("VACUUM"));
+
+        let mysql = build_file_with_unparsed_as(&snippets, options.for_dialect(SqlDialect::MySQL));
+        assert_eq!(created(&mysql, 2, &["posts"]), [true]);
+        assert_eq!(mysql.scope(3).incompatible_in_transaction(), None);
+        assert!(inside(&mysql, 2), "the runner's transaction is found in any dialect");
+    }
+
+    #[test]
     fn what_a_file_creates_under_an_unknown_search_path_is_found_by_its_qualified_name_only() {
         let file = build_with_views(
             "SELECT 1; CREATE TABLE posts (id BIGINT); CREATE TABLE public.users (id BIGINT); SELECT 2;",
@@ -1088,6 +1188,8 @@ mod tests {
             "UPDATE posts SET id = f() WHERE",
             "WITH c AS (SELECT 1",
             "EXPLAIN SELECT 1 +",
+            "DO $$ BEGIN END $$",
+            "DO garbage",
         ];
         for middle in cases {
             assert_unparsed(middle);
@@ -1100,7 +1202,7 @@ mod tests {
     fn an_unparsed_statement_that_sets_a_parameter_or_runs_code_makes_the_search_path_unknown() {
         let cases = [
             "SET SCHEMA 'archive'",
-            "DO garbage",
+            "DO $$ BEGIN EXECUTE 'x'; END $$",
             "DISCARD garbage",
             "RESET",
             "EXECUTE garbage +",
@@ -1543,7 +1645,7 @@ mod tests {
     fn an_unqualified_alter_type_set_schema_under_an_unknown_search_path_forgets_the_values_added_to_the_type() {
         let file = build_file_with_unparsed(
             &[
-                "DO $$ BEGIN END $$",
+                "DO $$ BEGIN EXECUTE 'x'; END $$",
                 "ALTER TYPE public.mood ADD VALUE 'ok'",
                 "ALTER TYPE mood SET SCHEMA archive",
                 "SELECT 1",
@@ -1587,7 +1689,7 @@ mod tests {
         let moved = build_file_with_unparsed(
             &[
                 "CREATE TABLE posts (id BIGINT)",
-                "DO $$ BEGIN END $$",
+                "DO $$ BEGIN EXECUTE 'x'; END $$",
                 "ALTER TABLE posts SET SCHEMA archive",
                 "SELECT 1",
             ],

@@ -125,9 +125,9 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 |----|------|----------|-----------------|
 | SC-MIG01 | ban-drop-table | error | `DROP TABLE` — irreversible |
 | SC-MIG02 | ban-drop-column | error | `ALTER TABLE … DROP COLUMN` — breaks deployed readers |
-| SC-MIG03 | require-concurrent-index-creation | error | `CREATE INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` for the build; an index on a table created earlier in the same file is exempt |
+| SC-MIG03 | require-concurrent-index-creation | error | `CREATE INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` for the build; an index on a table or materialized view created earlier in the same file is exempt (not with `IF NOT EXISTS`, which may match an existing object) |
 | SC-MIG04 | renaming-column | error | `ALTER TABLE … RENAME COLUMN` — breaks deployed readers |
-| SC-MIG05 | constraint-missing-not-valid | error | `ADD CONSTRAINT` without `NOT VALID` — validates every row under `ACCESS EXCLUSIVE` |
+| SC-MIG05 | constraint-missing-not-valid | error | `ADD CONSTRAINT` without `NOT VALID` — validates every row under `ACCESS EXCLUSIVE`; not reported on a table created earlier in the same file (no rows to validate; not with `IF NOT EXISTS`) |
 | SC-MIG06 | ban-drop-database-or-schema | error | `DROP DATABASE`/`DROP SCHEMA` — destroys every contained object |
 | SC-MIG07 | renaming-table | error | `ALTER TABLE … RENAME TO` — breaks deployed readers |
 | SC-MIG08 | ban-truncate-cascade | error | `TRUNCATE … CASCADE` — clears every referencing table invisibly |
@@ -140,11 +140,13 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 | SC-MIG15 | adding-primary-key-constraint | error | `ADD CONSTRAINT … PRIMARY KEY (…)` — builds the index inline under `ACCESS EXCLUSIVE` |
 | SC-MIG16 | ban-create-domain-with-constraint | error | `CREATE DOMAIN` with a `CHECK` — validates every row of every using table under `ACCESS EXCLUSIVE` |
 | SC-MIG17 | ban-drop-not-null | error | `ALTER COLUMN … DROP NOT NULL` — relaxes a contract deployed code may rely on |
-| SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers |
+| SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers; not reported on a table created earlier in the same file (not with `IF NOT EXISTS`) |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
-| SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE`/`DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
+| SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE SUBSCRIPTION` (unless it sets `create_slot = false` or `connect = false`) / `DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
 | SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or typed literal, a default, an index predicate) — a literal bound to another column is not flagged. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value` |
 | SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
+
+SC-MIG03, SC-MIG05 and SC-MIG18 exempt an object the file itself creates (`CREATE TABLE` or, for SC-MIG03, `CREATE MATERIALIZED VIEW`): the object has no rows and no deployed readers or writers. `CREATE ... IF NOT EXISTS` is never exempt, since it may match an object that already exists. SC-MIG08 is not exempt: `TRUNCATE ... CASCADE` clears the tables that reference the target, which may be old tables. Findings are reported in the order of the statements in the file.
 
 SC-MIG22, SC-MIG26 and SC-MIG27 read the [migration context](#migration-context). SC-MIG22 is the
 other half of SC-MIG03: when the runner wraps every file in a transaction, a file cannot satisfy both,
@@ -167,13 +169,20 @@ Migration rules judge a statement by the file around it. For each audited file s
 - the tables, types, columns, `NOT VALID` constraints and enum values created earlier in the file.
 
 A file is one unit: nothing carries over from another file, so an index on a table created in an
-earlier migration is still reported by SC-MIG03. A statement the parser could not read does not change
+earlier migration is still reported by SC-MIG03. The catalog is the one exception: whether you audit
+the configured files or name files on the command line, the columns of a table the file did not create
+come from the `[[sql]]` schema of the config (see *Columns*). A statement the parser could not read does not change
 the transaction state, but it may have changed the `search_path` (see *Unknown `search_path`* below).
 
-- **Sections.** Each `-- migrate:up` / `-- migrate:down` (dbmate) and `-- +goose Up` / `-- +goose Down`
-  (goose) section is its own transaction with its own session: a value added in `up` is not used by
+- **Sections.** Each `-- migrate:up` / `-- migrate:down` (dbmate), `-- +goose Up` / `-- +goose Down`
+  (goose), `-- +migrate Up` / `-- +migrate Down` (sql-migrate) and `-- Up Migration` /
+  `-- Down Migration` (node-pg-migrate) section is its own transaction with its own session: a value added in `up` is not used by
   `down`, and a `NOT VALID` constraint added in `up` and validated in `down` is fine. dbmate's
-  `transaction:false` applies to one section; goose's `-- +goose NO TRANSACTION` applies to the file.
+  `transaction:false` applies to one section; goose's `-- +goose NO TRANSACTION` and sql-migrate's `-- +migrate notransaction` line apply to the file;
+  sql-migrate also accepts `notransaction` as an option on one `Up` / `Down` marker, which then applies to
+  that section. sql-migrate's `StatementBegin` / `StatementEnd` markers group statements and do not open
+  a section. Marker lines are read the same with CRLF line endings. Marker sections are found whatever
+  the SQL dialect, but only PostgreSQL files get the statement-text analysis described below.
 - **dbmate `transaction:false`.** dbmate sends such a section to the server as one multi-statement
   string, which PostgreSQL runs as an implicit transaction. A `CONCURRENTLY` statement that shares
   the section with other statements is therefore flagged by SC-MIG22; keep it alone in its section.
@@ -184,7 +193,7 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   the transaction ends (`SET LOCAL … TO DEFAULT` too: the `SET` value is back after it); `SET` lasts
   for the session and survives `COMMIT`. `RESET ALL` and `DISCARD ALL` return the settings to their
   defaults.
-- **Before the first marker.** In a dbmate or goose file the migration runner never runs the
+- **Before the first marker.** In a file with runner markers the migration runner never runs the
   statements before the first marker, so no rule checks them, they create nothing, and a statement
   there that the parser cannot read is not reported as SC-PARSE01 or SC-PARSE04 either.
 - **Names.** An unqualified name resolves through the effective `search_path` (default `public`), so
@@ -193,8 +202,11 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   resolves no unqualified name. `ALTER TABLE … RENAME TO` moves the created table, `DROP TABLE`,
   `DROP COLUMN` and `ALTER COLUMN … TYPE` update the table or the column, and `ALTER TYPE … RENAME TO`
   renames the type. Names are folded to lower case unless quoted.
-- **Unknown `search_path`.** A `DO` block, a `CALL`, an `EXECUTE`, and a `set_config(...)` call that can
-  reach `search_path` may have changed it. A `set_config` call can reach it unless its setting is a
+- **Unknown `search_path`.** A `CALL`, an `EXECUTE`, a `DO` block whose body names `search_path`,
+  `set_config` or `EXECUTE` (in any letter case), and a `set_config(...)` call that can
+  reach `search_path` may have changed it. Any other `DO` block (an idempotent `CREATE TYPE` guard, say)
+  leaves the path known. The residual is a `DO` block that calls a user function which changes the path
+  inside its body: that is not followed, as for any other call. A `set_config` call can reach it unless its setting is a
   string literal other than `search_path` (also as `SELECT * FROM set_config(...)`). A call whose
   arguments are all literals is followed like the `SET` it stands for instead, whichever setting it
   names: `false` is a session `SET`, `true` a `SET LOCAL`. That holds for a call that is the whole
@@ -203,7 +215,7 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   unreadable, and an argument is a literal only as `'x'`, `E'x'` (escapes decoded) or one of these
   under a cast to `text`, `varchar` or `character varying` without a length (the flag also under a cast to
   `boolean`). A statement the parser could not read has the same effect when its text starts with
-  `SET`, `RESET`, `DISCARD`, `DO`, `CALL` or `EXECUTE`, or calls `set_config` (also quoted, whatever the
+  `SET`, `RESET`, `DISCARD`, `CALL` or `EXECUTE`, or is a `DO` block of the kind above, or calls `set_config` (also quoted, whatever the
   case: `"set_config"(...)`, `pg_catalog."Set_Config"(...)`). Queries and data-changing
   statements, `EXPLAIN`, `ALTER ROLE` / `DATABASE … SET`, unparsed DDL such as `CREATE`, other `ALTER`,
   `COMMENT`, `GRANT`, `REVOKE` and `DROP`, and `REINDEX`, `CLUSTER`, `VACUUM` and `CREATE PUBLICATION`
@@ -225,7 +237,12 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   skips them. Neither changes the `search_path`. The same goes for a table or type moved or renamed under
   an unqualified name while the `search_path` is unknown.
 - **Columns.** SC-MIG26 reads a table's columns from the file when it created the table with a column
-  list (`()` lists none), and from the catalog otherwise. A table created with `(LIKE source)` has the
+  list (`()` lists none), and from the catalog otherwise. With a config, the catalog is built from the
+  `[[sql]]` schema globs, in config mode and when files are named on the command line alike (for named
+  files, from the block whose schema globs contain the file, else the first block of the same dialect).
+  Without a config or a schema the catalog is empty and the table's columns are unknown, so SC-MIG26
+  cannot tell whether a literal is bound to the enum and stays silent for a table created in an earlier
+  file. A configured schema glob that matches no file is an error. A table created with `(LIKE source)` has the
   columns `source` had then, also after the table or `source` is renamed or moved, and one created with
   `PARTITION OF parent` has the columns `parent` has, following `parent` through a rename or move the
   file makes (if `parent` is not a table the file created, a rename or move of it leaves the partition's
@@ -245,7 +262,7 @@ migration_transaction = "auto"   # "auto" (default) | "per-file" | "none"
 
 | Value | Meaning |
 |-------|---------|
-| `auto` | Infer it per file: a dbmate (`-- migrate:up`) or goose (`-- +goose Up`) file runs in a transaction unless it opts out with `transaction:false` or `-- +goose NO TRANSACTION`; other files do not |
+| `auto` | Infer it per file: a dbmate (`-- migrate:up`), goose (`-- +goose Up`), sql-migrate (`-- +migrate Up`) or node-pg-migrate (`-- Up Migration`) file runs in a transaction unless it opts out with `transaction:false`, `-- +goose NO TRANSACTION` or `-- +migrate notransaction`; other files do not |
 | `per-file` | The runner wraps every file in a transaction, unless the file opts out with one of those markers |
 | `none` | Only an explicit `BEGIN` opens a transaction, whatever the markers say. The one exception is a dbmate `transaction:false` section with several statements: dbmate sends it as one multi-statement string whatever the config, so SC-MIG22 still reports a `CONCURRENTLY` statement that shares it |
 

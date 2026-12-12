@@ -12,6 +12,12 @@
 //! making the safe pattern `ADD COLUMN … NOT NULL DEFAULT <expr>;`. Adding a
 //! `NOT NULL` column without a default also breaks any deployed application
 //! version that inserts into the table without supplying the new column.
+//!
+//! A column added to a table created earlier in the same file is exempt: the
+//! table holds no rows to rewrite and no deployed application version inserts
+//! into it. A table the file dropped or rolled back, a table of the down
+//! section, `CREATE TABLE IF NOT EXISTS` (the table may exist already, with
+//! rows) and a table created in an earlier file of the run are not exempt.
 
 use sqlparser::ast::{AlterTableOperation, ColumnOption, Statement};
 
@@ -22,6 +28,9 @@ pub fn match_add_column_not_null_no_default(ctx: &LintContext<'_>, _args: &toml:
     let Statement::AlterTable(alter) = ctx.stmt else {
         return Vec::new();
     };
+    if ctx.file.table_created_earlier(&alter.name) {
+        return Vec::new();
+    }
     let table = alter.name.to_string();
     alter
         .operations
@@ -103,15 +112,7 @@ mod tests {
         catalog: &'a Catalog,
         annotations: &'a Annotations,
     ) -> LintContext<'a> {
-        LintContext {
-            sql,
-            stmt,
-            analyzed,
-            catalog,
-            annotations,
-            dialect: SqlDialect::PostgreSQL,
-            file: crate::audit::StatementScope::none(),
-        }
+        LintContext::new(sql, stmt, analyzed, catalog, annotations, SqlDialect::PostgreSQL)
     }
 
     #[test]
@@ -169,5 +170,56 @@ mod tests {
         let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
         let hits = match_add_column_not_null_no_default(&ctx, &toml::Table::new());
         assert!(hits.is_empty());
+    }
+
+    use crate::audit::file_context::MigrationTransaction;
+    use crate::audit::matchers::test_support::run_last;
+
+    const ADD_COLUMN: &str = "ALTER TABLE users ADD COLUMN email text NOT NULL;";
+    const CREATE_USERS: &str = "CREATE TABLE users (id BIGINT);";
+
+    #[test]
+    fn exempts_a_column_added_to_a_table_created_earlier_in_the_file() {
+        let sql = format!("{CREATE_USERS}\n{ADD_COLUMN}");
+        assert!(
+            run_last(
+                match_add_column_not_null_no_default,
+                &sql,
+                MigrationTransaction::Disabled
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn still_fires_when_the_table_may_hold_rows() {
+        let preambles = [
+            // created in an earlier file of the run
+            "SELECT 1;",
+            // may exist already
+            "CREATE TABLE IF NOT EXISTS users (id BIGINT);",
+            "CREATE TABLE archive.users (id BIGINT);",
+            "CREATE TABLE users (id BIGINT);\nDROP TABLE users;",
+            "BEGIN;\nSAVEPOINT s;\nCREATE TABLE users (id BIGINT);\nROLLBACK TO s;",
+        ];
+        for preamble in preambles {
+            let sql = format!("{preamble}\n{ADD_COLUMN}");
+            let hits = run_last(
+                match_add_column_not_null_no_default,
+                &sql,
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{sql}");
+            assert_eq!(hits[0].bindings.get("column").map(|s| s.as_str()), Some("email"));
+        }
+    }
+
+    #[test]
+    fn still_fires_in_the_down_section_for_a_table_created_in_the_up_section() {
+        let sql = format!("-- migrate:up\n{CREATE_USERS}\n-- migrate:down\n{ADD_COLUMN}");
+        assert_eq!(
+            run_last(match_add_column_not_null_no_default, &sql, MigrationTransaction::Auto).len(),
+            1
+        );
     }
 }

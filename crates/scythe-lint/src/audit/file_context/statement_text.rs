@@ -7,26 +7,56 @@
 //!   SYSTEM`, `CREATE SUBSCRIPTION`) or reads one differently (`DROP INDEX
 //!   CONCURRENTLY`), and a statement the parser rejects still has text.
 //! - What a statement the parser rejected may do to the state the audit tracks
-//!   ([`effect_of`]).
+//!   ([`Step::of`]).
 //!
 //! Matching the code tokens of the statement ignores case, whitespace,
-//! comments, and anything inside a string or a dollar-quoted body.
+//! comments, and anything inside a string or a dollar-quoted body. Every
+//! statement is asked whether it cannot run in a transaction block, so that
+//! question reads the first two tokens of the text and goes on only for a
+//! statement that can be one.
 
-use scythe_core::code_tokens_as_text;
+use scythe_core::maintenance::MaintenanceKind;
+use scythe_core::{code_tokens_as_text, code_tokens_as_text_iter};
 
 use super::StatementView;
 use super::names::ObjectKey;
+
+/// A statement as the forward pass reads it: the parsed statement, or what the
+/// text of one the parser did not read may do to the state the audit tracks.
+#[derive(Debug, Clone)]
+pub(super) enum Step<'a> {
+    Parsed(&'a sqlparser::ast::Statement),
+    Unparsed(UnparsedEffect),
+}
+
+impl<'a> Step<'a> {
+    /// The step for the statement `view`, whose source text is `text`. The text
+    /// of a statement the parser did not read is classified once, here, and
+    /// only for PostgreSQL, whose statements the classification knows; another
+    /// dialect's unread statement changes nothing the audit tracks.
+    pub(super) fn of(view: &StatementView<'a>, text: Option<&str>, postgres: bool) -> Self {
+        match view {
+            StatementView::Parsed(stmt) => Self::Parsed(stmt),
+            StatementView::Maintenance(MaintenanceKind::Do) | StatementView::Unknown if postgres => {
+                Self::Unparsed(unparsed_effect(text))
+            }
+            StatementView::Maintenance(_) | StatementView::Unknown => Self::Unparsed(UnparsedEffect::Neutral),
+        }
+    }
+}
 
 /// What a statement the parser rejected may do to the state the audit tracks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UnparsedEffect {
     /// Nothing the audit tracks: DDL, `COMMENT`, `GRANT`, a query or a
     /// data-changing statement (which can only change the search path through
-    /// a `set_config` call the text shows) and the like.
+    /// a `set_config` call the text shows), a `DO` block that names neither
+    /// `search_path`, `set_config` nor `EXECUTE`, and the like.
     Neutral,
     /// It may have changed the search path: it sets a parameter or runs code
-    /// the audit cannot read (`SET`, `RESET`, `DISCARD`, `DO`, `CALL`,
-    /// `EXECUTE`), or its text calls `set_config`.
+    /// the audit cannot read (`SET`, `RESET`, `DISCARD`, `CALL`, `EXECUTE`, a
+    /// `DO` block that names `search_path`, `set_config` or `EXECUTE`), or its
+    /// text calls `set_config`.
     SearchPathMayChange,
     /// `ALTER TABLE table SET SCHEMA schema`, read exactly.
     MovesTable { table: ObjectKey, schema: String },
@@ -42,22 +72,19 @@ pub(super) enum UnparsedEffect {
 /// The leading keywords of a statement that sets a session parameter or runs
 /// code the audit cannot read. A statement the parser read is classified the
 /// same way: `SET`, `RESET` and `DISCARD ALL` are followed exactly, `CALL`,
-/// `EXECUTE`, a `DO` block and a `set_config` call that can reach
-/// `search_path` make the search path unknown.
-const RUNS_CODE: [&str; 6] = ["SET", "RESET", "DISCARD", "DO", "CALL", "EXECUTE"];
+/// `EXECUTE` and a `set_config` call that can reach `search_path` make the
+/// search path unknown. A `DO` block does only when its body says it may
+/// ([`DO_BODY_MARKERS`]).
+const RUNS_CODE: [&str; 5] = ["SET", "RESET", "DISCARD", "CALL", "EXECUTE"];
+
+/// What a `DO` block body (the quoted token of its text, in any case) names when
+/// the block can change the search path: the setting, the function that sets
+/// it, or dynamic SQL, which can run either. A function the block calls that
+/// changes the path is not followed.
+const DO_BODY_MARKERS: [&str; 3] = ["search_path", "set_config", "execute"];
 
 /// The words that are part of the syntax of `ALTER ... SET SCHEMA`, not names.
 const SET_SCHEMA_SYNTAX: [&str; 5] = ["IF", "EXISTS", "ONLY", "SET", "SCHEMA"];
-
-/// What the statement `view`, whose source text is `text`, may do to the
-/// state the audit tracks beyond what a parsed statement says for itself. Only
-/// a statement the parser rejected has such an effect.
-pub(super) fn effect_of(view: &StatementView<'_>, text: Option<&str>) -> UnparsedEffect {
-    match view {
-        StatementView::Unknown => unparsed_effect(text),
-        StatementView::Parsed(_) | StatementView::Maintenance(_) => UnparsedEffect::Neutral,
-    }
-}
 
 /// The effect of the statement the parser rejected whose source text is
 /// `text`. A statement without text may have done anything.
@@ -79,8 +106,20 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
 }
 
 fn may_change_search_path(words: &[&str]) -> bool {
-    let first = words.iter().find(|word| **word != "(");
-    first.is_some_and(|first| RUNS_CODE.contains(first)) || words.iter().any(|word| names_set_config(word))
+    match words.iter().find(|word| **word != "(") {
+        Some(&"DO") => do_body_may_change_search_path(words),
+        Some(first) if RUNS_CODE.contains(first) => true,
+        _ => words.iter().any(|word| names_set_config(word)),
+    }
+}
+
+/// Whether the `DO` statement `words` names, in its code (a string or a
+/// dollar-quoted body, in any case), something that can change the search path.
+fn do_body_may_change_search_path(words: &[&str]) -> bool {
+    words.iter().any(|word| {
+        let word = word.to_ascii_lowercase();
+        DO_BODY_MARKERS.iter().any(|marker| word.contains(marker))
+    })
 }
 
 /// Whether the code token `word` is the identifier `set_config`: a bare word
@@ -166,11 +205,45 @@ fn is_name(word: &str) -> bool {
     word.starts_with('"') || word.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
+/// The code tokens of the statement `text` up to its terminator, upper-cased,
+/// one at a time.
+fn statement_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    code_tokens_as_text_iter(text).take_while(|token| token != ";")
+}
+
+/// The statements that may be one PostgreSQL refuses to run inside a
+/// transaction block, by their first keyword and the second keywords that can
+/// make them one (`None`: any). Every other statement is left after two tokens.
+const MAY_NOT_RUN_IN_TRANSACTION: [(&str, Option<&[&str]>); 6] = [
+    (
+        "CREATE",
+        Some(&["INDEX", "UNIQUE", "DATABASE", "TABLESPACE", "SUBSCRIPTION"]),
+    ),
+    ("DROP", Some(&["INDEX", "DATABASE", "TABLESPACE", "SUBSCRIPTION"])),
+    ("ALTER", Some(&["TABLE", "SYSTEM", "DATABASE"])),
+    ("VACUUM", None),
+    ("REINDEX", None),
+    ("CLUSTER", None),
+];
+
+/// Whether a statement that starts with the keywords `first` and `second` may
+/// be one of [`MAY_NOT_RUN_IN_TRANSACTION`].
+fn may_not_run_in_transaction(first: &str, second: Option<&str>) -> bool {
+    MAY_NOT_RUN_IN_TRANSACTION.iter().any(|(keyword, seconds)| {
+        *keyword == first && seconds.is_none_or(|seconds| second.is_some_and(|word| seconds.contains(&word)))
+    })
+}
+
 /// The label of the transaction-incompatible statement `text` is, if it is one.
 pub(super) fn incompatible_in_transaction(text: &str) -> Option<&'static str> {
-    let tokens = code_tokens_as_text(text);
-    let end = tokens.iter().position(|token| token == ";").unwrap_or(tokens.len());
-    let words: Vec<&str> = tokens[..end].iter().map(String::as_str).collect();
+    let mut rest = statement_words(text);
+    let first = rest.next()?;
+    let second = rest.next();
+    if !may_not_run_in_transaction(&first, second.as_deref()) {
+        return None;
+    }
+    let tokens: Vec<String> = std::iter::once(first).chain(second).chain(rest).collect();
+    let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["CREATE", "INDEX" | "UNIQUE", ..] if creates_index_concurrently(&words) => Some("CREATE INDEX CONCURRENTLY"),
         ["DROP", "INDEX", "CONCURRENTLY", ..] => Some("DROP INDEX CONCURRENTLY"),
@@ -182,7 +255,7 @@ pub(super) fn incompatible_in_transaction(text: &str) -> Option<&'static str> {
         ["DROP", "DATABASE", ..] => Some("DROP DATABASE"),
         ["CREATE", "TABLESPACE", ..] => Some("CREATE TABLESPACE"),
         ["DROP", "TABLESPACE", ..] => Some("DROP TABLESPACE"),
-        ["CREATE", "SUBSCRIPTION", ..] => Some("CREATE SUBSCRIPTION"),
+        ["CREATE", "SUBSCRIPTION", ..] if creates_replication_slot(&words) => Some("CREATE SUBSCRIPTION"),
         ["DROP", "SUBSCRIPTION", ..] => Some("DROP SUBSCRIPTION"),
         ["ALTER", "SYSTEM", ..] => Some("ALTER SYSTEM"),
         ["ALTER", "DATABASE", _, "SET", "TABLESPACE", ..] => Some("ALTER DATABASE ... SET TABLESPACE"),
@@ -190,6 +263,20 @@ pub(super) fn incompatible_in_transaction(text: &str) -> Option<&'static str> {
         ["CLUSTER", rest @ ..] => cluster_without_table(rest).then_some("CLUSTER without a table"),
         _ => None,
     }
+}
+
+/// A `CREATE SUBSCRIPTION` creates the replication slot on the publisher, which
+/// cannot run in a transaction block, unless its `WITH` options say `create_slot
+/// = false` or `connect = false` (which connects to nothing and creates no
+/// slot).
+fn creates_replication_slot(words: &[&str]) -> bool {
+    let Some(with) = words.windows(2).position(|pair| pair == ["WITH", "("]) else {
+        return true;
+    };
+    let (options, _) = split_options(&words[with + 1..]);
+    !["CREATE_SLOT", "CONNECT"]
+        .iter()
+        .any(|name| option_set_to_false(options, name))
 }
 
 /// `CREATE [UNIQUE] INDEX CONCURRENTLY`.
@@ -240,6 +327,15 @@ fn option_enabled(options: &[&str], name: &str) -> bool {
     })
 }
 
+/// Whether the option `name` is in `options` as `name = value` with a value that
+/// is a spelling of false, written bare or as a string (`connect = 'off'`).
+fn option_set_to_false(options: &[&str], name: &str) -> bool {
+    options.split(|word| *word == ",").any(|option| match option {
+        [word, "=", value] => *word == name && is_false(&value.trim_matches('\'').to_ascii_uppercase()),
+        _ => false,
+    })
+}
+
 /// Whether `value` is a spelling of false PostgreSQL accepts for a boolean
 /// option (`false`, `off`, `no`, `0`, or an unambiguous prefix of them).
 fn is_false(value: &str) -> bool {
@@ -286,6 +382,18 @@ mod tests {
                 "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p",
                 "CREATE SUBSCRIPTION",
             ),
+            (
+                "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p WITH (create_slot = true)",
+                "CREATE SUBSCRIPTION",
+            ),
+            (
+                "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p, q WITH (copy_data = false, slot_name = 's')",
+                "CREATE SUBSCRIPTION",
+            ),
+            (
+                "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p WITH (connect = true)",
+                "CREATE SUBSCRIPTION",
+            ),
             ("DROP SUBSCRIPTION s", "DROP SUBSCRIPTION"),
             ("ALTER SYSTEM SET work_mem = '64MB'", "ALTER SYSTEM"),
             ("REINDEX INDEX CONCURRENTLY i", "REINDEX ... CONCURRENTLY"),
@@ -323,7 +431,6 @@ mod tests {
             "set schema 'archive'",
             "RESET ALL",
             "DISCARD ALL",
-            "DO $$ BEGIN END $$",
             "CALL switch_tenant(1)",
             "( CALL switch_tenant(1) )",
             "EXECUTE plan(1)",
@@ -396,21 +503,84 @@ mod tests {
     }
 
     #[test]
-    fn effect_of_reads_the_text_of_a_rejected_statement_only() {
-        use scythe_core::maintenance::MaintenanceKind;
+    fn a_do_block_may_change_the_search_path_only_when_its_body_says_so() {
+        let may_change = [
+            "DO $$ BEGIN SET search_path = archive; END $$",
+            "DO $$ BEGIN SET LOCAL SEARCH_PATH TO archive; END $$",
+            "DO $$ BEGIN PERFORM set_config('search_path', 'archive', false); END $$",
+            "DO $$ BEGIN PERFORM SET_CONFIG('x', 'y', false); END $$",
+            "DO $$ BEGIN EXECUTE format('SET search_path = %I', 'archive'); END $$",
+            "DO $$ BEGIN execute 'select 1'; END $$",
+            "DO LANGUAGE plpgsql $body$ BEGIN EXECUTE 'x'; END $body$",
+            "DO 'BEGIN EXECUTE ''x''; END'",
+            "DO $$ BEGIN EXECUTE 'x'; END $$ LANGUAGE plpgsql",
+        ];
+        for text in may_change {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::SearchPathMayChange,
+                "{text}"
+            );
+        }
+        let inert = [
+            "DO $$ BEGIN END $$",
+            "DO $$ BEGIN CREATE TYPE mood AS ENUM ('ok'); EXCEPTION WHEN duplicate_object THEN NULL; END $$",
+            "DO LANGUAGE plpgsql $body$ BEGIN PERFORM 1; END $body$",
+            "do $$ begin perform f(); end $$",
+            "DO 'BEGIN NULL; END'",
+            "-- set_config\nDO /* search_path */ $$ BEGIN NULL; END $$",
+        ];
+        for text in inert {
+            assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::Neutral, "{text}");
+        }
+        assert_eq!(unparsed_effect(None), UnparsedEffect::SearchPathMayChange);
+    }
 
-        let unknown = StatementView::Unknown;
+    #[test]
+    fn a_step_reads_the_text_of_a_statement_the_parser_did_not_read_only() {
+        let statement = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, "SELECT 1")
+            .unwrap()
+            .remove(0);
+        let effect = |view: StatementView<'_>, text: Option<&str>, postgres: bool| match Step::of(&view, text, postgres)
+        {
+            Step::Unparsed(effect) => effect,
+            Step::Parsed(_) => panic!("{view:?} is parsed"),
+        };
+        let set = Some("SET search_path = archive");
         assert_eq!(
-            effect_of(&unknown, Some("SET search_path = archive")),
+            effect(StatementView::Unknown, set, true),
             UnparsedEffect::SearchPathMayChange
         );
-        assert_eq!(effect_of(&unknown, Some("DROP TABLE t")), UnparsedEffect::Neutral);
-        assert_eq!(effect_of(&unknown, None), UnparsedEffect::SearchPathMayChange);
-        let maintenance = StatementView::Maintenance(MaintenanceKind::Do);
         assert_eq!(
-            effect_of(&maintenance, Some("SET search_path = archive")),
+            effect(StatementView::Unknown, Some("DROP TABLE t"), true),
             UnparsedEffect::Neutral
         );
+        assert_eq!(
+            effect(StatementView::Unknown, None, true),
+            UnparsedEffect::SearchPathMayChange
+        );
+        assert_eq!(effect(StatementView::Unknown, set, false), UnparsedEffect::Neutral);
+        assert_eq!(effect(StatementView::Unknown, None, false), UnparsedEffect::Neutral);
+        let do_block = StatementView::Maintenance(MaintenanceKind::Do);
+        assert_eq!(
+            effect(do_block, Some("DO $$ BEGIN EXECUTE 'x'; END $$"), true),
+            UnparsedEffect::SearchPathMayChange
+        );
+        assert_eq!(
+            effect(do_block, Some("DO $$ BEGIN NULL; END $$"), true),
+            UnparsedEffect::Neutral
+        );
+        assert_eq!(effect(do_block, None, true), UnparsedEffect::SearchPathMayChange);
+        assert_eq!(
+            effect(do_block, Some("DO $$ BEGIN EXECUTE 'x'; END $$"), false),
+            UnparsedEffect::Neutral
+        );
+        let maintenance = StatementView::Maintenance(MaintenanceKind::Reindex);
+        assert_eq!(effect(maintenance, set, true), UnparsedEffect::Neutral);
+        assert!(matches!(
+            Step::of(&StatementView::Parsed(&statement), set, true),
+            Step::Parsed(_)
+        ));
     }
 
     #[test]
@@ -500,6 +670,11 @@ mod tests {
             "REINDEX (CONCURRENTLY off) INDEX i",
             "REINDEX (VERBOSE, CONCURRENTLY 0) TABLE t",
             "REINDEX (CONCURRENTLY no) TABLE t",
+            "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p WITH (create_slot = false)",
+            "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p WITH (connect = false)",
+            "create subscription s connection 'x' publication p with (connect = 'off')",
+            "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p WITH (copy_data = true, create_slot = 0)",
+            "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p WITH (slot_name = 's', connect = FALSE, enabled = false)",
             "ALTER DATABASE reports SET search_path = archive",
             "ALTER DATABASE reports RENAME TO archive",
             "ALTER TABLE t SET TABLESPACE fast",

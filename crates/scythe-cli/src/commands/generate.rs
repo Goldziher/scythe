@@ -2065,15 +2065,14 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             query_names.push(analyzed.name.clone());
             query_file_by_name.insert(analyzed.name.clone(), query_file.clone());
 
-            let ctx = LintContext {
-                sql: &parsed.sql,
-                stmt: &parsed.stmt,
-                analyzed: &analyzed,
-                catalog: &catalog,
-                annotations: &parsed.annotations,
+            let ctx = LintContext::new(
+                &parsed.sql,
+                &parsed.stmt,
+                &analyzed,
+                &catalog,
+                &parsed.annotations,
                 dialect,
-                file: scythe_lint::StatementScope::none(),
-            };
+            );
             let violations = engine.check_query(&ctx);
             for (v, sev) in violations {
                 all_violations.push(QueryViolation {

@@ -441,14 +441,15 @@ fn lint_files(
         // matching `lint_from_config`.
         let contexts: Vec<LintContext<'_>> = prepared
             .iter()
-            .map(|p| LintContext {
-                sql: &p.query.sql,
-                stmt: &p.query.stmt,
-                analyzed: &p.analyzed,
-                catalog: &ctx.catalog,
-                annotations: &p.query.annotations,
-                dialect: ctx.sql_dialect,
-                file: scythe_lint::StatementScope::none(),
+            .map(|p| {
+                LintContext::new(
+                    &p.query.sql,
+                    &p.query.stmt,
+                    &p.analyzed,
+                    &ctx.catalog,
+                    &p.query.annotations,
+                    ctx.sql_dialect,
+                )
             })
             .collect();
         let report = ctx.engine.build_report(contexts.into_iter(), &ctx.catalog);
@@ -862,14 +863,15 @@ fn lint_from_config(
         // query name that `scythe check` fails on.
         let contexts: Vec<LintContext<'_>> = prepared
             .iter()
-            .map(|p| LintContext {
-                sql: &p.query.sql,
-                stmt: &p.query.stmt,
-                analyzed: &p.analyzed,
-                catalog: &catalog,
-                annotations: &p.query.annotations,
-                dialect: sql_dialect,
-                file: scythe_lint::StatementScope::none(),
+            .map(|p| {
+                LintContext::new(
+                    &p.query.sql,
+                    &p.query.stmt,
+                    &p.analyzed,
+                    &catalog,
+                    &p.query.annotations,
+                    sql_dialect,
+                )
             })
             .collect();
         let report = engine.build_report(contexts.into_iter(), &catalog);
