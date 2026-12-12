@@ -1098,6 +1098,26 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         assert_eq!(result.params.len(), 2);
     }
 
+    /// `excluded` as a whole row is PostgreSQL syntax: SQLite only has
+    /// `excluded.<column>`, so the bare name is an unknown column there.
+    #[test]
+    fn test_sqlite_on_conflict_set_rejects_excluded_as_a_whole_row() {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE users (id INTEGER PRIMARY KEY, bio TEXT);"],
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let query = crate::parser::parse_query_with_dialect(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, bio) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET bio = excluded;",
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("excluded"), "{error}");
+    }
+
     /// MySQL's multi-table `UPDATE users u JOIN posts p ON ...`: the joined
     /// relation is in scope for the `SET` values and the `WHERE` clause.
     #[test]

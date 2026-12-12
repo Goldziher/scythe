@@ -1,5 +1,6 @@
 use sqlparser::ast::{self, Expr, SelectItem, SetExpr, Statement};
 
+use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 
 use super::helpers::*;
@@ -641,8 +642,8 @@ impl<'a> Analyzer<'a> {
     /// Reject an assignment whose value is a column reference that does not
     /// resolve (`SET name = u.nope`). Only plain column references are
     /// checked; `excluded.<column>` of an `ON CONFLICT` resolves in `excluded`,
-    /// and a bare relation name (`SET payload = s FROM users s`, or `excluded`
-    /// itself) is that relation's whole-row value.
+    /// and a bare relation name (`SET payload = s FROM users s`, or on
+    /// PostgreSQL `excluded` itself) is that relation's whole-row value.
     fn reject_unknown_assignment_columns(
         &mut self,
         assignments: &[ast::Assignment],
@@ -658,6 +659,7 @@ impl<'a> Analyzer<'a> {
                 }
                 Expr::Identifier(ident)
                     if excluded.is_some()
+                        && self.catalog.dialect() == SqlDialect::PostgreSQL
                         && ident.quote_style.is_none()
                         && ident.value.eq_ignore_ascii_case(EXCLUDED_ALIAS) =>
                 {

@@ -270,12 +270,16 @@ impl Catalog {
         self.engine.as_deref()
     }
 
+    fn scope(&self) -> Scope<'_> {
+        Scope::new(self.search_path.as_deref(), self.dialect)
+    }
+
     pub fn get_table(&self, name: &str) -> Option<&Table> {
-        lookup_qualified(&self.tables, name, self.search_path.as_deref())
+        lookup_qualified(&self.tables, name, self.scope())
     }
 
     pub fn get_enum(&self, name: &str) -> Option<&EnumType> {
-        lookup_qualified(&self.enums, name, self.search_path.as_deref())
+        lookup_qualified(&self.enums, name, self.scope())
     }
 
     /// Iterate over all table names in the catalog.
@@ -306,15 +310,15 @@ impl Catalog {
 
     /// Look up a domain's resolved base type by name.
     pub fn get_domain_base_type(&self, name: &str) -> Option<&str> {
-        lookup_qualified(&self.domains, name, self.search_path.as_deref()).map(|d| d.base_type.as_str())
+        lookup_qualified(&self.domains, name, self.scope()).map(|d| d.base_type.as_str())
     }
 
     pub fn get_composite(&self, name: &str) -> Option<&CompositeType> {
-        lookup_qualified(&self.composites, name, self.search_path.as_deref())
+        lookup_qualified(&self.composites, name, self.scope())
     }
 
     pub fn get_functions(&self, name: &str) -> Option<&[Function]> {
-        lookup_qualified(&self.functions, name, self.search_path.as_deref()).map(Vec::as_slice)
+        lookup_qualified(&self.functions, name, self.scope()).map(Vec::as_slice)
     }
 
     pub fn functions_iter(&self) -> impl Iterator<Item = (&String, &[Function])> {
@@ -325,46 +329,46 @@ impl Catalog {
 
     /// Return the preserved qualified spelling of an inspected relation name.
     pub fn relation_name(&self, name: &str) -> Option<&CatalogObjectName> {
-        lookup_qualified(&self.relation_names, name, self.search_path.as_deref())
+        lookup_qualified(&self.relation_names, name, self.scope())
     }
 
     /// Return whether an inspected relation is a table or view.
     pub fn relation_kind(&self, name: &str) -> Option<RelationKind> {
-        lookup_qualified(&self.relation_kinds, name, self.search_path.as_deref()).copied()
+        lookup_qualified(&self.relation_kinds, name, self.scope()).copied()
     }
 
     /// Return the database-reported SQL type before catalog normalization.
     pub fn column_raw_sql_type(&self, relation: &str, column: &str) -> Option<&str> {
-        lookup_qualified(&self.raw_column_types, relation, self.search_path.as_deref())?
+        lookup_qualified(&self.raw_column_types, relation, self.scope())?
             .get(&column.to_lowercase())
             .map(String::as_str)
     }
 
     /// Return how an inspected generated column is persisted by the engine.
     pub fn column_generated_kind(&self, relation: &str, column: &str) -> Option<GeneratedColumnKind> {
-        lookup_qualified(&self.generated_column_kinds, relation, self.search_path.as_deref())?
+        lookup_qualified(&self.generated_column_kinds, relation, self.scope())?
             .get(&column.to_lowercase())
             .copied()
     }
 
     /// Return the preserved qualified spelling of an inspected enum name.
     pub fn enum_name(&self, name: &str) -> Option<&CatalogObjectName> {
-        lookup_qualified(&self.enum_names, name, self.search_path.as_deref())
+        lookup_qualified(&self.enum_names, name, self.scope())
     }
 
     /// Return the preserved qualified spelling of an inspected composite name.
     pub fn composite_name(&self, name: &str) -> Option<&CatalogObjectName> {
-        lookup_qualified(&self.composite_names, name, self.search_path.as_deref())
+        lookup_qualified(&self.composite_names, name, self.scope())
     }
 
     /// Return the preserved qualified spelling of an inspected domain name.
     pub fn domain_name(&self, name: &str) -> Option<&CatalogObjectName> {
-        lookup_qualified(&self.domain_names, name, self.search_path.as_deref())
+        lookup_qualified(&self.domain_names, name, self.scope())
     }
 
     /// Return an inspected domain's database-reported base type.
     pub fn domain_raw_base_type(&self, name: &str) -> Option<&str> {
-        lookup_qualified(&self.raw_domain_types, name, self.search_path.as_deref()).map(String::as_str)
+        lookup_qualified(&self.raw_domain_types, name, self.scope()).map(String::as_str)
     }
 }
 
@@ -959,17 +963,21 @@ impl Catalog {
     }
 
     /// Whether a table or view already holds the name a `CREATE` of `key`
-    /// would give it. An unqualified name is created in the default schema
-    /// (`public`, or the first schema of the search path), so a relation of
-    /// another schema does not hold it.
+    /// would give it. In PostgreSQL an unqualified name is created in the
+    /// default schema (`public`, or the first schema of the search path), so a
+    /// relation of another schema does not hold it. Other dialects register
+    /// names as written, so only the exact key holds it.
     fn has_relation_created_as(&self, key: &str) -> bool {
-        let search_path = self.search_path.as_deref();
+        if self.dialect != SqlDialect::PostgreSQL {
+            return self.tables.contains_key(key);
+        }
+        let scope = self.scope();
         let key = if key.contains('.') {
             key.to_string()
         } else {
-            format!("{}.{key}", default_schema(search_path))
+            format!("{}.{key}", default_schema(scope.search_path))
         };
-        resolve_key(&self.tables, &key, search_path).is_some()
+        resolve_key(&self.tables, &key, scope).is_some()
     }
 
     /// Apply `DROP TABLE|VIEW|MATERIALIZED VIEW|TYPE`. Other object kinds
@@ -1011,7 +1019,7 @@ impl Catalog {
         label: &str,
         if_exists: bool,
     ) -> Result<(), ScytheError> {
-        let Some(resolved) = resolve_key(&self.tables, key, self.search_path.as_deref()) else {
+        let Some(resolved) = resolve_key(&self.tables, key, self.scope()) else {
             return if if_exists {
                 Ok(())
             } else {
@@ -1041,7 +1049,7 @@ impl Catalog {
             .chain(self.domains.keys())
             .map(|type_key| (type_key.clone(), ()))
             .collect();
-        let Some(resolved) = resolve_key(&type_keys, key, self.search_path.as_deref()) else {
+        let Some(resolved) = resolve_key(&type_keys, key, self.scope()) else {
             return;
         };
         self.enums.remove(&resolved);
@@ -1052,7 +1060,7 @@ impl Catalog {
     }
 
     fn process_drop_domain(&mut self, key: &str) {
-        if let Some(resolved) = resolve_key(&self.domains, key, self.search_path.as_deref()) {
+        if let Some(resolved) = resolve_key(&self.domains, key, self.scope()) {
             self.remove_domain(&resolved);
         }
     }
@@ -1070,7 +1078,7 @@ impl Catalog {
         for descriptor in descriptors {
             let key = object_name_to_key(&descriptor.name);
             let Some(arguments) = descriptor.args else {
-                if let Some(resolved) = resolve_key(&self.functions, &key, self.search_path.as_deref()) {
+                if let Some(resolved) = resolve_key(&self.functions, &key, self.scope()) {
                     self.functions.remove(&resolved);
                 }
                 continue;
@@ -1082,9 +1090,7 @@ impl Catalog {
                 .collect();
             let has_signature =
                 |overloads: &Vec<Function>| overloads.iter().any(|function| input_signature(function) == signature);
-            let Some(resolved) =
-                resolve_key_matching(&self.functions, &key, self.search_path.as_deref(), has_signature)
-            else {
+            let Some(resolved) = resolve_key_matching(&self.functions, &key, self.scope(), has_signature) else {
                 continue;
             };
             if let Some(overloads) = self.functions.get_mut(&resolved) {
@@ -1206,7 +1212,9 @@ impl Catalog {
                 // issue #183.
                 Some(query) => {
                     let columns = self.resolve_select_columns(*query)?;
-                    if matches!(dialect, SqlDialect::PostgreSQL) {
+                    // PostgreSQL and SQLite create a CTAS table without any
+                    // constraints; MySQL keeps the query's `NOT NULL`.
+                    if matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::SQLite) {
                         all_nullable(columns)
                     } else {
                         columns
@@ -1356,7 +1364,7 @@ impl Catalog {
         // registered is a no-op in PostgreSQL -- it must not silently
         // replace the existing definition, which is exactly the idiom used
         // in idempotent migration files. See issue #183.
-        if ct.if_not_exists && self.tables.contains_key(&table_name) {
+        if ct.if_not_exists && self.has_relation_created_as(&table_name) {
             return Ok(());
         }
 
@@ -1376,7 +1384,11 @@ impl Catalog {
         for op in operations {
             match op {
                 AlterTableOperation::AddColumn { column_def, .. } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
+                    let Some(table) = get_table_mut(
+                        &mut self.tables,
+                        &table_key,
+                        Scope::new(self.search_path.as_deref(), self.dialect),
+                    ) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     let col_name = ident_to_lower(&column_def.name);
@@ -1422,7 +1434,11 @@ impl Catalog {
                     });
                 }
                 AlterTableOperation::DropColumn { column_names, .. } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
+                    let Some(table) = get_table_mut(
+                        &mut self.tables,
+                        &table_key,
+                        Scope::new(self.search_path.as_deref(), self.dialect),
+                    ) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     for column_name in &column_names {
@@ -1434,7 +1450,11 @@ impl Catalog {
                     old_column_name,
                     new_column_name,
                 } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
+                    let Some(table) = get_table_mut(
+                        &mut self.tables,
+                        &table_key,
+                        Scope::new(self.search_path.as_deref(), self.dialect),
+                    ) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     let old_name = ident_to_lower(&old_column_name);
@@ -1449,7 +1469,11 @@ impl Catalog {
                     self.rename_relation(&table_key, new_name, false, dialect)?;
                 }
                 AlterTableOperation::AlterColumn { column_name, op } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
+                    let Some(table) = get_table_mut(
+                        &mut self.tables,
+                        &table_key,
+                        Scope::new(self.search_path.as_deref(), self.dialect),
+                    ) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     let col_lower = ident_to_lower(&column_name);
@@ -1480,7 +1504,11 @@ impl Catalog {
                     }
                 }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
-                    let Some(table) = get_table_mut(&mut self.tables, &table_key, self.search_path.as_deref()) else {
+                    let Some(table) = get_table_mut(
+                        &mut self.tables,
+                        &table_key,
+                        Scope::new(self.search_path.as_deref(), self.dialect),
+                    ) else {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     if let TableConstraint::PrimaryKey(pk_constraint) = &constraint {
@@ -1534,8 +1562,9 @@ impl Catalog {
     /// PostgreSQL's `RENAME TO` takes a bare name and keeps the relation in
     /// its schema, so the new key is the resolved source's schema and the new
     /// bare name; other dialects register `new_name` as written. A `new_name`
-    /// that is already a table or view is a syntax error naming both, as in
-    /// PostgreSQL.
+    /// that is already another table or view (resolved like any other name) is
+    /// a syntax error naming both, as in PostgreSQL; renaming a relation to
+    /// itself, or to its own name in another case, only updates `raw_name`.
     fn rename_relation(
         &mut self,
         source: &str,
@@ -1543,7 +1572,7 @@ impl Catalog {
         if_exists: bool,
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
-        let Some(old_key) = resolve_key(&self.tables, source, self.search_path.as_deref()) else {
+        let Some(old_key) = resolve_key(&self.tables, source, self.scope()) else {
             return if if_exists {
                 Ok(())
             } else {
@@ -1557,7 +1586,9 @@ impl Catalog {
             (SqlDialect::PostgreSQL, None) => bare_name(&object_name_to_key(new_name)).to_string(),
             _ => object_name_to_key(new_name),
         };
-        if self.tables.contains_key(&new_key) {
+        let target_exists =
+            resolve_key(&self.tables, &new_key, self.scope()).is_some_and(|existing| existing != old_key);
+        if target_exists {
             return Err(ScytheError::syntax(format!(
                 "cannot rename \"{old_key}\": relation \"{new_key}\" already exists"
             )));
@@ -1657,7 +1688,7 @@ fn sqlite_strict(ct: &sqlparser::ast::CreateTable) -> bool {
 /// domain is named by the key it is registered under, so `d` and `public.d`
 /// are the same type and a domain stays distinct from its base type.
 fn function_sql_type(data_type: &DataType, domains: &AHashMap<String, DomainDef>, dialect: SqlDialect) -> String {
-    let domain_key = |name: &ObjectName| resolve_key(domains, &object_name_to_key(name), None);
+    let domain_key = |name: &ObjectName| resolve_key(domains, &object_name_to_key(name), Scope::new(None, dialect));
     match data_type {
         DataType::Custom(name, _) => {
             domain_key(name).unwrap_or_else(|| normalize_data_type(data_type, domains, dialect).0)
@@ -1682,12 +1713,8 @@ fn function_sql_type(data_type: &DataType, domains: &AHashMap<String, DomainDef>
     }
 }
 
-fn get_table_mut<'a>(
-    tables: &'a mut AHashMap<String, Table>,
-    key: &str,
-    search_path: Option<&[String]>,
-) -> Option<&'a mut Table> {
-    let resolved = resolve_key(tables, key, search_path)?;
+fn get_table_mut<'a>(tables: &'a mut AHashMap<String, Table>, key: &str, scope: Scope<'_>) -> Option<&'a mut Table> {
+    let resolved = resolve_key(tables, key, scope)?;
     tables.get_mut(&resolved)
 }
 
@@ -1703,9 +1730,9 @@ fn relation_drop_target(object_type: &ObjectType) -> Option<(Option<ViewKind>, &
     }
 }
 
-/// `columns` with every column nullable: a PostgreSQL table created from a
-/// query (`CREATE TABLE ... AS`, `SELECT ... INTO`) carries no constraints,
-/// whatever the source's nullability.
+/// `columns` with every column nullable: a PostgreSQL or SQLite table created
+/// from a query (`CREATE TABLE ... AS`, `SELECT ... INTO`) carries no
+/// constraints, whatever the source's nullability.
 fn all_nullable(mut columns: Vec<Column>) -> Vec<Column> {
     for column in &mut columns {
         column.nullable = true;
@@ -1778,8 +1805,8 @@ fn identity_default(generated_as: Option<&GeneratedAs>) -> String {
 /// `super::lookup_qualified`) `type_normalizer::normalize_data_type`'s own
 /// domain lookup -- keeping every domain-name resolution on one path is
 /// exactly what #184 (item 3) required.
-fn lookup_qualified<'a, T>(map: &'a AHashMap<String, T>, name: &str, search_path: Option<&[String]>) -> Option<&'a T> {
-    map.get(&resolve_key(map, name, search_path)?)
+fn lookup_qualified<'a, T>(map: &'a AHashMap<String, T>, name: &str, scope: Scope<'_>) -> Option<&'a T> {
+    map.get(&resolve_key(map, name, scope)?)
 }
 
 /// The key under which `name` is registered in `map`, by the resolution rules
@@ -1787,8 +1814,8 @@ fn lookup_qualified<'a, T>(map: &'a AHashMap<String, T>, name: &str, search_path
 /// implementation of. DDL statements that name an existing object (`ALTER`,
 /// `DROP`) resolve through it too, so they always act on the object a query
 /// would see under that name.
-fn resolve_key<T>(map: &AHashMap<String, T>, name: &str, search_path: Option<&[String]>) -> Option<String> {
-    resolve_key_matching(map, name, search_path, |_| true)
+fn resolve_key<T>(map: &AHashMap<String, T>, name: &str, scope: Scope<'_>) -> Option<String> {
+    resolve_key_matching(map, name, scope, |_| true)
 }
 
 /// [`resolve_key`] restricted to entries `accept` approves: the same
@@ -1797,7 +1824,7 @@ fn resolve_key<T>(map: &AHashMap<String, T>, name: &str, search_path: Option<&[S
 fn resolve_key_matching<T>(
     map: &AHashMap<String, T>,
     name: &str,
-    search_path: Option<&[String]>,
+    scope: Scope<'_>,
     accept: impl Fn(&T) -> bool,
 ) -> Option<String> {
     let lower = name.to_lowercase();
@@ -1805,19 +1832,20 @@ fn resolve_key_matching<T>(
     if accepted(&lower) {
         return Some(lower);
     }
+    let postgres = scope.dialect == SqlDialect::PostgreSQL;
     if let Some((schema, bare)) = lower.split_once('.') {
         let bare = bare.to_string();
-        let bare_registration = !bare.contains('.') && is_default_schema(schema, search_path);
+        let bare_registration = postgres && !bare.contains('.') && is_default_schema(schema, scope.search_path);
         return (bare_registration && accepted(&bare)).then_some(bare);
     }
-    if let Some(search_path) = search_path {
+    if let Some(search_path) = scope.search_path {
         return search_path
             .iter()
             .map(|schema| format!("{schema}.{lower}"))
             .find(|key| accepted(key));
     }
     let public = format!("{DEFAULT_SCHEMA}.{lower}");
-    if accepted(&public) {
+    if postgres && accepted(&public) {
         return Some(public);
     }
     let suffix = format!(".{lower}");
@@ -1838,11 +1866,27 @@ fn default_schema(search_path: Option<&[String]>) -> &str {
         .map_or(DEFAULT_SCHEMA, String::as_str)
 }
 
-/// Whether `schema` is where a bare-registered relation lives: `public`, or
-/// the default schema of an explicit search path. Any other qualifier names a
-/// different schema, so it never matches a bare registration (#185).
+/// Whether `schema` is where a bare-registered relation lives: the default
+/// schema, which is the first schema of an explicit search path, else
+/// `public`. Any other qualifier names a different schema, so it never matches
+/// a bare registration (#185).
 fn is_default_schema(schema: &str, search_path: Option<&[String]>) -> bool {
-    schema == DEFAULT_SCHEMA || schema == default_schema(search_path)
+    schema == default_schema(search_path)
+}
+
+/// What name resolution depends on besides the name itself: the configured
+/// search path and the dialect. Only PostgreSQL has schemas that qualify a
+/// bare registration; every other dialect matches names as written.
+#[derive(Debug, Clone, Copy)]
+struct Scope<'a> {
+    search_path: Option<&'a [String]>,
+    dialect: SqlDialect,
+}
+
+impl<'a> Scope<'a> {
+    fn new(search_path: Option<&'a [String]>, dialect: SqlDialect) -> Self {
+        Self { search_path, dialect }
+    }
 }
 
 /// Whether a `PRIMARY KEY` on this column/constraint implies `NOT NULL`.
@@ -2892,6 +2936,53 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
                 .map(|c| (c.name.as_str(), c.nullable))
                 .collect();
             assert_eq!(columns, [("id", true), ("name", true)], "{ddl}");
+        }
+    }
+
+    #[test]
+    fn should_make_create_table_as_columns_nullable_only_where_the_engine_drops_constraints() {
+        let cases = [
+            (SqlDialect::SQLite, true),
+            (SqlDialect::PostgreSQL, true),
+            (SqlDialect::MySQL, false),
+        ];
+        for (dialect, nullable) in cases {
+            let catalog = Catalog::from_ddl_with_dialect(
+                &[
+                    "CREATE TABLE base (id INTEGER NOT NULL, name TEXT NOT NULL);",
+                    "CREATE TABLE derived AS SELECT id, name FROM base;",
+                ],
+                &dialect,
+            )
+            .unwrap_or_else(|e| panic!("{dialect:?}: {e}"));
+            let columns: Vec<(&str, bool)> = catalog
+                .get_table("derived")
+                .unwrap_or_else(|| panic!("{dialect:?}: derived must be registered"))
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.nullable))
+                .collect();
+            assert_eq!(columns, [("id", nullable), ("name", nullable)], "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn should_keep_the_existing_table_when_create_table_if_not_exists_names_it_in_another_form() {
+        let cases = [
+            "CREATE TABLE t (a INT); CREATE TABLE IF NOT EXISTS public.t (b INT);",
+            "CREATE TABLE public.t (a INT); CREATE TABLE IF NOT EXISTS t (b INT);",
+        ];
+        for ddl in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert_eq!(catalog.tables().count(), 1, "{ddl}");
+            let columns: Vec<&str> = catalog
+                .get_table("t")
+                .unwrap_or_else(|| panic!("{ddl}: t must resolve"))
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            assert_eq!(columns, ["a"], "{ddl}");
         }
     }
 
@@ -3972,6 +4063,67 @@ ALTER TABLE ONLY public.orders
     }
 
     #[test]
+    fn should_update_raw_name_when_a_table_is_renamed_to_its_own_name_in_another_case() {
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE users (id INT); ALTER TABLE users RENAME TO \"Users\";"]).unwrap();
+        assert_eq!(catalog.tables().count(), 1);
+        assert_eq!(catalog.get_table("users").unwrap().raw_name, "Users");
+    }
+
+    #[test]
+    fn should_reject_renaming_onto_a_relation_registered_in_the_other_form() {
+        let cases = [
+            (
+                "CREATE TABLE public.t (id INT); CREATE TABLE people (id INT); ALTER TABLE public.t RENAME TO people;",
+                "\"public.t\"",
+                "\"public.people\"",
+            ),
+            (
+                "CREATE TABLE t (id INT); CREATE TABLE public.people (id INT); ALTER TABLE public.t RENAME TO people;",
+                "\"t\"",
+                "\"people\"",
+            ),
+        ];
+        for (ddl, old, new) in cases {
+            let error = Catalog::from_ddl(&[ddl]).unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("cannot rename {old}: relation {new} already exists"),
+                "{ddl}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_not_drop_a_bare_table_through_public_when_the_search_path_leads_elsewhere() {
+        let mut catalog = Catalog::from_ddl(&["CREATE TABLE t (id INT);"]).unwrap();
+        catalog.search_path = Some(vec!["app".to_string(), "public".to_string()]);
+        let qualified = ObjectName::from(vec![
+            sqlparser::ast::Ident::new("public"),
+            sqlparser::ast::Ident::new("t"),
+        ]);
+        let error = catalog
+            .process_drop(&ObjectType::Table, false, &[qualified])
+            .unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownTable);
+        assert_eq!(error.message, "table \"public.t\" does not exist");
+        assert_eq!(catalog.tables().count(), 1);
+    }
+
+    #[test]
+    fn should_match_names_as_written_outside_postgresql() {
+        let ddl = "CREATE TABLE x (id INT);";
+        let catalog = Catalog::from_ddl_with_dialect(&[ddl], &SqlDialect::MySQL).unwrap();
+        assert!(catalog.get_table("x").is_some());
+        assert!(catalog.get_table("public.x").is_none());
+
+        let error =
+            Catalog::from_ddl_with_dialect(&[&format!("{ddl} DROP TABLE public.x;")], &SqlDialect::MySQL).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownTable);
+        assert_eq!(error.message, "table \"public.x\" does not exist");
+    }
+
+    #[test]
     fn should_reject_dropping_a_relation_as_the_wrong_kind() {
         let schema = "CREATE TABLE t (id INT);
              CREATE VIEW v AS SELECT id FROM t;
@@ -4203,10 +4355,23 @@ ALTER TABLE ONLY public.orders
             let tables: Vec<usize> = catalog.tables_iter().map(|(_, table)| table.columns.len()).collect();
             assert_eq!(tables, [2], "{ddl}");
         }
+        // A relation of another schema does not hold the name: the view is
+        // created in `public` beside it, each keeping its own columns.
         let catalog =
             Catalog::from_ddl(&["CREATE TABLE a.v (id INT); CREATE VIEW IF NOT EXISTS v AS SELECT 1 AS other;"])
                 .unwrap();
+        let column_names = |key: &str| -> Vec<String> {
+            catalog
+                .get_table(key)
+                .unwrap()
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect()
+        };
         assert_eq!(catalog.tables().count(), 2);
+        assert_eq!(column_names("a.v"), ["id"]);
+        assert_eq!(column_names("v"), ["other"]);
     }
 
     #[test]

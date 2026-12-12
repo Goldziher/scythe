@@ -42,15 +42,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   catalog.
 - `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve an unqualified name through the catalog's
   `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to `public` and then to the
-  schema that sorts first. A `public.`-qualified name (or one qualified with the first schema of the
-  `search_path`) also matches a relation created without a schema. Renaming a relation onto an existing
-  name is an error. A `SET search_path` statement in a schema file is not applied.
-- `CREATE TABLE ... AS` on PostgreSQL registers nullable columns, as `SELECT ... INTO` does, instead of
-  keeping the source's `NOT NULL` (issue #367).
+  schema that sorts first. On PostgreSQL, a name qualified with the first schema of the `search_path`
+  (`public` when none is set) also matches a relation created without a schema; other dialects match names
+  as written. Renaming a relation onto another existing relation, in either spelling, is an error, while
+  renaming one to its own name in another case (`RENAME TO "Users"`) only updates its spelling. A
+  `SET search_path` statement in a schema file is not applied.
+- `CREATE TABLE ... AS` on PostgreSQL and SQLite registers nullable columns, as `SELECT ... INTO` does,
+  instead of keeping the source's `NOT NULL` (issue #367). MySQL keeps `NOT NULL`.
+- `CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged whether it names it with or without the
+  default schema.
 - A whole-row reference in an `UPDATE` or `ON CONFLICT ... DO UPDATE` assignment names an aliased relation
-  by its alias only, and `excluded` is accepted as a whole row (`SET payload = excluded`).
-- `a$$tag$` and `c$1` in a query file are read as identifiers by the code generators' scanners too: a `$`
-  after an identifier character neither opens a dollar quote nor starts a `$N` placeholder.
+  by its alias only, and on PostgreSQL `excluded` is accepted as a whole row (`SET payload = excluded`).
+- `a$$tag$` and `c$1` in a query file are read as identifiers by the code generators' scanners too (including
+  `java-r2dbc` and `ruby-tiny-tds`): a `$` after an identifier character neither opens a dollar quote nor
+  starts a `$N` placeholder.
 - A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
   assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
   instead of being ignored.

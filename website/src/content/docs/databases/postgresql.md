@@ -121,7 +121,9 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   its schema, and a view stays a view.
 - An unqualified `DROP TYPE` removes one type: enums, composite types and domains share a namespace, and
   the name resolves to a single one of them. `DROP FUNCTION name(types)` removes the overload with that
-  signature from the first schema that has one; a qualified name only looks in its own schema.
+  signature from the first schema that has one; a qualified name only looks in its own schema, except that the
+  default schema (`public`, or the first schema of the catalog's `search_path`) also matches a function created
+  without a schema.
 - Dropping a table or view that is not in the catalog is an `UNKNOWN_TABLE` error unless `IF EXISTS` is
   given, and so is dropping a view with `DROP TABLE` (or a table with `DROP VIEW`): a drop of the wrong
   relation kind reports the same `UNKNOWN_TABLE` code, as there is no separate code for it. Missing types,
@@ -129,8 +131,10 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   types, procedures).
 - A table created with `CREATE TABLE ... AS` (with or without `WITH NO DATA`), `SELECT ... INTO` (also over a
   `UNION`, `INTERSECT` or `EXCEPT`), `(LIKE ...)` or `PARTITION OF` is in the catalog. The columns of a
-  `CREATE TABLE ... AS` or `SELECT ... INTO` table are nullable, as PostgreSQL copies no constraints.
-  `CREATE ... VIEW IF NOT EXISTS` leaves an existing relation of that name unchanged.
+  `CREATE TABLE ... AS` or `SELECT ... INTO` table are nullable, as PostgreSQL copies no constraints (SQLite's
+  `CREATE TABLE ... AS` behaves the same; MySQL keeps `NOT NULL`). `CREATE TABLE IF NOT EXISTS` and
+  `CREATE ... VIEW IF NOT EXISTS` leave an existing relation of that name unchanged, with or without the
+  default schema in the name.
 - Views carry no link to their source tables, so `CASCADE` removes only the objects named: a view over a
   dropped table stays in the catalog, and dropping a table never fails because a view depends on it.
 - `ALTER TABLE`, `RENAME TO` and `DROP` resolve a name the way queries do. An unqualified name resolves

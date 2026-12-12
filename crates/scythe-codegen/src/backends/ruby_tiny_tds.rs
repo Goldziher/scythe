@@ -326,10 +326,9 @@ impl CodegenBackend for RubyTinyTdsBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional(
-            &analyzed.sql,
-            &analyzed.optional_params,
-            &analyzed.params,
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::rewrite_pg_placeholders(
+            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            |n| format!("@p{n}"),
         ));
 
         let param_list = params
@@ -339,31 +338,12 @@ impl CodegenBackend for RubyTinyTdsBackend {
             .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
-        let sql_with_placeholders = {
-            let mut s = sql.clone();
-            let mut n = 1u32;
-            while let Some(pos) = s.find('$') {
-                let end = s[pos + 1..]
-                    .find(|c: char| !c.is_ascii_digit())
-                    .map_or(s.len(), |i| pos + 1 + i);
-                s.replace_range(pos..end, &format!("@p{n}"));
-                n += 1;
-            }
-            s
-        };
-
-        let final_sql = if params.is_empty() {
-            sql_with_placeholders.clone()
-        } else {
-            sql_with_placeholders
-        };
-
         let mut out = String::new();
         let _ = writeln!(out, "  def self.{}(client{}{})", func_name, sep, param_list);
         if params.is_empty() {
-            let _ = writeln!(out, "    results = client.execute(\"{}\")", final_sql);
+            let _ = writeln!(out, "    results = client.execute(\"{}\")", sql);
         } else {
-            let _ = writeln!(out, "    sql = \"{}\"", final_sql);
+            let _ = writeln!(out, "    sql = \"{}\"", sql);
             let params_hash = params
                 .iter()
                 .enumerate()
@@ -441,7 +421,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scythe_core::analyzer::{AnalyzedColumn, AnalyzedQuery, GroupByConfig};
+    use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
     fn make_grouped_query() -> AnalyzedQuery {
@@ -554,6 +534,38 @@ mod tests {
         assert!(
             query_fn.contains("GetUsersWithOrdersRow.new(**e)"),
             "must fold into parent; got:\n{query_fn}"
+        );
+    }
+
+    #[test]
+    fn test_grouped_ruby_tiny_tds_query_fn_rewrites_only_placeholders() {
+        let backend = RubyTinyTdsBackend::new("mssql").unwrap();
+        let mut query = make_grouped_query();
+        query.sql = "SELECT u.id, u.name, u.email, o.id AS order_id, o.total, o.created_at AS order_date, u.c$1 AS tagged\nFROM users u\nJOIN orders o ON o.user_id = u.id WHERE u.id = $2 AND o.id = $1".to_string();
+        query.params = vec![
+            AnalyzedParam {
+                name: "order_id".to_string(),
+                neutral_type: "int32".to_string(),
+                position: 1,
+                ..Default::default()
+            },
+            AnalyzedParam {
+                name: "user_id".to_string(),
+                neutral_type: "int32".to_string(),
+                position: 2,
+                ..Default::default()
+            },
+        ];
+        let result = crate::generate_with_backend(&query, &backend).unwrap();
+
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(
+            query_fn.contains("u.c$1 AS tagged"),
+            "a `$1` after an identifier character is not a placeholder; got:\n{query_fn}"
+        );
+        assert!(
+            query_fn.contains("WHERE u.id = @p2 AND o.id = @p1"),
+            "placeholders keep their own numbers; got:\n{query_fn}"
         );
     }
 }
