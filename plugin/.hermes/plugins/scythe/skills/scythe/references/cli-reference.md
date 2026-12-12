@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:45cc910319ce103c482d3ccc41f6109e397ddf53587025abc51dd7a768b1e259
-Source-Hash: blake3:8df2e51618cc33913e63fa620be50ae5ddbeed7d4071eafa283379abde8c2283
+Content-Hash: blake3:d58b48b6234d5a9d76b291817132e7627f03c21c82bb9331f0c3e433bd98c951
+Source-Hash: blake3:e87d02144ec87184d193bd4e754426c848b074c24f9c76be0d8683ab5947a003
 Schema-Version: v1
 -->
 
@@ -133,7 +133,21 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude
 | `--check` | false | Report unformatted files; exit 1 |
 | `--diff` | false | Show unified diff of changes |
 | `--dialect` | none | SQL dialect for formatting rules. No default is declared; sqruff resolves it |
-| `--exclude` | none | Repeatable glob, relative to the config directory, of config-resolved files to skip; adds to `[fmt] exclude`. Applies to `fmt` only; files named on the command line are never excluded |
+| `--exclude` | none | Repeatable glob, relative to the config directory, of files to skip; adds to `[fmt] exclude`. Applies to `fmt` only, and to files named on the command line as well as config-resolved ones |
+
+### Output formats
+
+`check`, `lint`, `audit` and `inspect` accept `--format human|sarif|json|github|junit|gitlab|gcc`
+(`compact` is an alias of `gcc`).
+
+- `github`, `junit`, `gitlab` and `gcc` print paths relative to the working directory, so run `scythe`
+  from the repository root in CI for annotations to land on the right file.
+- A finding without a line is reported at line 1 (column 1); a finding without a file (every `inspect`
+  finding) is attributed to `<unknown>`, and `github` emits it as a run-level annotation.
+- `junit` maps errors to `<failure>` and warnings to `<skipped message="warning: ...">`; a run with no
+  findings emits one passing `scythe` test case.
+- GitHub displays at most 10 error and 10 warning annotations per step (50 per job); the rest stay in
+  the step log.
 
 ### migrate
 

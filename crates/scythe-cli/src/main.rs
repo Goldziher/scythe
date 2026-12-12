@@ -94,9 +94,9 @@ enum Commands {
         /// SQL dialect (e.g. ansi, postgres, mysql, bigquery)
         #[arg(long)]
         dialect: Option<String>,
-        /// Glob of config-resolved files to leave unformatted, relative to
-        /// the config's directory (repeatable; adds to `[fmt] exclude`).
-        /// Files named on the command line are never excluded.
+        /// Glob of files to leave unformatted, relative to the config's
+        /// directory (repeatable; adds to `[fmt] exclude`). Applies to files
+        /// named on the command line as well as config-resolved ones.
         #[arg(long, value_name = "GLOB")]
         exclude: Vec<String>,
         /// SQL files to format (if empty, uses config)

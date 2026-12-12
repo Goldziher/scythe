@@ -1875,8 +1875,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
 
     let config_path = opts.config_path.as_str();
 
-    let format = Format::parse(&opts.format)
-        .ok_or_else(|| format!("unknown --format '{}' (expected {})", opts.format, Format::EXPECTED))?;
+    let format = Format::parse_arg(&opts.format)?;
 
     let config_str =
         std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{}': {}", config_path, e))?;

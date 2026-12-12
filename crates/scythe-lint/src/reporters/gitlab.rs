@@ -18,7 +18,7 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
-use super::{Finding, Level};
+use super::{Finding, Level, WorkingDir};
 
 #[derive(Serialize)]
 struct Issue<'a> {
@@ -40,7 +40,9 @@ struct Lines {
     begin: usize,
 }
 
+/// Write the findings as a GitLab Code Quality JSON array.
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
+    let cwd = WorkingDir::current();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let issues: Vec<Issue<'_>> = findings
         .iter()
@@ -49,13 +51,14 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
                 Level::Error => "major",
                 Level::Warning => "minor",
             };
+            let path = f.path(&cwd);
             Some(Issue {
                 description: &f.message,
                 check_name: &f.rule_id,
-                fingerprint: fingerprint(f, &mut seen),
+                fingerprint: fingerprint(f, &path, &mut seen),
                 severity,
                 location: Location {
-                    path: f.path(),
+                    path,
                     lines: Lines {
                         begin: f.line_or_default(),
                     },
@@ -69,14 +72,8 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
     out.write_all(b"\n")
 }
 
-fn fingerprint(f: &Finding, seen: &mut HashMap<String, usize>) -> String {
-    let key = [
-        f.path().as_str(),
-        &f.rule_id,
-        f.query_name.as_deref().unwrap_or(""),
-        &f.message,
-    ]
-    .join("\u{0}");
+fn fingerprint(f: &Finding, path: &str, seen: &mut HashMap<String, usize>) -> String {
+    let key = [path, &f.rule_id, f.query_name.as_deref().unwrap_or(""), &f.message].join("\u{0}");
     let occurrence = seen.entry(key.clone()).and_modify(|n| *n += 1).or_insert(0);
     format!("{:032x}", fnv1a_128(&format!("{key}\u{0}{occurrence}")))
 }

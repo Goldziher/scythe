@@ -12,12 +12,14 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
-use super::{Finding, Level};
+use super::{Finding, Level, WorkingDir};
 
+/// Write the findings as a JUnit XML report, one test suite per file.
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
+    let cwd = WorkingDir::current();
     let mut suites: BTreeMap<String, Vec<(&Finding, Level)>> = BTreeMap::new();
     for (f, level) in findings.iter().filter_map(|f| Some((f, f.level()?))) {
-        suites.entry(f.path()).or_default().push((f, level));
+        suites.entry(f.path(&cwd)).or_default().push((f, level));
     }
 
     writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
@@ -30,18 +32,18 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
 
     writeln!(
         out,
-        r#"<testsuites name="scythe" tests="{total}" failures="{failures}" skipped="{skipped}">"#
+        r#"<testsuites name="scythe" tests="{total}" failures="{failures}" errors="0" skipped="{skipped}">"#
     )?;
     for (file, suite) in &suites {
         let (failures, skipped) = counts(suite.iter().map(|(_, level)| *level));
         writeln!(
             out,
-            r#"  <testsuite name="{}" tests="{}" failures="{failures}" skipped="{skipped}">"#,
+            r#"  <testsuite name="{}" tests="{}" failures="{failures}" errors="0" skipped="{skipped}">"#,
             attr(file),
             suite.len()
         )?;
         for (f, level) in suite {
-            write_case(f, *level, out)?;
+            write_case(file, f, *level, out)?;
         }
         writeln!(out, "  </testsuite>")?;
     }
@@ -49,7 +51,10 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
 }
 
 fn write_clean_run(out: &mut dyn Write) -> io::Result<()> {
-    writeln!(out, r#"<testsuites name="scythe" tests="1" failures="0" skipped="0">"#)?;
+    writeln!(
+        out,
+        r#"<testsuites name="scythe" tests="1" failures="0" errors="0" skipped="0">"#
+    )?;
     writeln!(
         out,
         r#"  <testsuite name="scythe" tests="1" failures="0" errors="0" skipped="0">"#
@@ -74,12 +79,12 @@ fn case_name(f: &Finding) -> String {
     }
 }
 
-fn write_case(f: &Finding, level: Level, out: &mut dyn Write) -> io::Result<()> {
+fn write_case(file: &str, f: &Finding, level: Level, out: &mut dyn Write) -> io::Result<()> {
     writeln!(
         out,
         r#"    <testcase name="{}" classname="{}">"#,
         attr(&case_name(f)),
-        attr(&f.path())
+        attr(file)
     )?;
     match level {
         Level::Error => writeln!(
@@ -146,7 +151,7 @@ mod tests {
         assert_eq!(
             render(&[]),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <testsuites name=\"scythe\" tests=\"1\" failures=\"0\" skipped=\"0\">\n\
+             <testsuites name=\"scythe\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\">\n\
              \x20 <testsuite name=\"scythe\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\">\n\
              \x20   <testcase classname=\"scythe\" name=\"scythe\"/>\n\
              \x20 </testsuite>\n\
@@ -179,13 +184,13 @@ mod tests {
         assert_eq!(
             render(&[error, warning, second_error]),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <testsuites name=\"scythe\" tests=\"3\" failures=\"2\" skipped=\"1\">\n\
-             \x20 <testsuite name=\"a.sql\" tests=\"1\" failures=\"0\" skipped=\"1\">\n\
+             <testsuites name=\"scythe\" tests=\"3\" failures=\"2\" errors=\"0\" skipped=\"1\">\n\
+             \x20 <testsuite name=\"a.sql\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"1\">\n\
              \x20   <testcase name=\"SC-S03 1:1\" classname=\"a.sql\">\n\
              \x20     <skipped message=\"warning: SELECT *\"/>\n\
              \x20   </testcase>\n\
              \x20 </testsuite>\n\
-             \x20 <testsuite name=\"b.sql\" tests=\"2\" failures=\"2\" skipped=\"0\">\n\
+             \x20 <testsuite name=\"b.sql\" tests=\"2\" failures=\"2\" errors=\"0\" skipped=\"0\">\n\
              \x20   <testcase name=\"SC-S01 12:3\" classname=\"b.sql\">\n\
              \x20     <failure message=\"UPDATE without WHERE\" type=\"SC-S01\">UPDATE without WHERE</failure>\n\
              \x20   </testcase>\n\
@@ -208,8 +213,8 @@ mod tests {
         assert_eq!(
             render(&[f]),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <testsuites name=\"scythe\" tests=\"1\" failures=\"1\" skipped=\"0\">\n\
-             \x20 <testsuite name=\"a&amp;b&lt;c&gt;.sql\" tests=\"1\" failures=\"1\" skipped=\"0\">\n\
+             <testsuites name=\"scythe\" tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">\n\
+             \x20 <testsuite name=\"a&amp;b&lt;c&gt;.sql\" tests=\"1\" failures=\"1\" errors=\"0\" skipped=\"0\">\n\
              \x20   <testcase name=\"SC-X01 1:1\" classname=\"a&amp;b&lt;c&gt;.sql\">\n\
              \x20     <failure message=\"say &quot;hi&quot; &amp; &lt;b&gt;&apos;x&apos;&#10;next\" type=\"SC-X01\">say \"hi\" &amp; &lt;b&gt;'x'\nnext</failure>\n\
              \x20   </testcase>\n\

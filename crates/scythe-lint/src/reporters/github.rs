@@ -18,9 +18,11 @@
 
 use std::io::{self, Write};
 
-use super::Finding;
+use super::{Finding, WorkingDir};
 
+/// Write one `::error` / `::warning` workflow command per finding.
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
+    let cwd = WorkingDir::current();
     for f in findings {
         let Some(level) = f.level() else {
             continue;
@@ -29,17 +31,17 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
             out,
             "::{} {}::{}",
             level.label(),
-            properties(f),
+            properties(f, &cwd),
             escape_data(&f.message)
         )?;
     }
     Ok(())
 }
 
-fn properties(f: &Finding) -> String {
+fn properties(f: &Finding, cwd: &WorkingDir) -> String {
     let mut props = Vec::new();
     if !f.file.is_empty() {
-        props.push(format!("file={}", escape_property(&f.path())));
+        props.push(format!("file={}", escape_property(&f.path(cwd))));
         props.push(format!("line={}", f.line_or_default()));
         if let Some(column) = f.column {
             props.push(format!("col={column}"));

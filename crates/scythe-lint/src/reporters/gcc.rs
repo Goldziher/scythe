@@ -6,9 +6,11 @@
 
 use std::io::{self, Write};
 
-use super::Finding;
+use super::{Finding, WorkingDir};
 
+/// Write one `file:line:col: severity: message [RULE]` line per finding.
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
+    let cwd = WorkingDir::current();
     for f in findings {
         let Some(level) = f.level() else {
             continue;
@@ -16,7 +18,7 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
         writeln!(
             out,
             "{}:{}:{}: {}: {} [{}]",
-            f.path(),
+            f.path(&cwd),
             f.line_or_default(),
             f.column_or_default(),
             level.label(),

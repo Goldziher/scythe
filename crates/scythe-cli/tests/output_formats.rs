@@ -1,12 +1,14 @@
 //! End-to-end checks of the `github`, `junit`, `gitlab` and `gcc` output
 //! formats for `scythe lint` and `scythe audit` (issue #351).
 //!
-//! Each case runs the same fixture once with `--format json` and once per
-//! format under test, then derives the exact expected output of that format
-//! from the JSON findings. Paths are reported relative to the working
-//! directory, so every run starts inside the fixture directory.
+//! The fixtures yield one error and one warning per command, so the error and
+//! warning mappings (GitHub `::error`/`::warning`, GitLab `major`/`minor`,
+//! JUnit `failure`/`skipped`) are all exercised, and every expectation is the
+//! literal text the command must print. Paths are reported relative to the
+//! working directory, so every run starts inside the fixture directory.
 
 use std::fs;
+use std::path::Path;
 use std::process::Output;
 
 use assert_cmd::Command;
@@ -15,279 +17,243 @@ use tempfile::TempDir;
 
 const ACCEPTED_FORMATS: &str = "human|sarif|json|github|junit|gitlab|gcc";
 
-const LINT_SCHEMA: &str = "CREATE TABLE users (id bigint PRIMARY KEY, email text NOT NULL);\n";
-const LINT_QUERIES: &str = "-- @name ListUsers\n-- @returns :many\nSELECT * FROM users;\n";
-const AUDIT_SQL: &str = "SELECT pg_read_file('/etc/passwd');\n";
+/// Exit code of a run that reported at least one error-severity finding.
+const EXIT_FINDINGS: i32 = 2;
+
+const SCHEMA: &str = "CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL);\n";
+
+/// `SC-S03` (warning) on the first query, `SC-S02` (error) on the second.
+const LINT_QUERIES: &str = "-- @name ListUsers\n-- @returns :many\nSELECT * FROM users;\n\n\
+                            -- @name DeleteAllUsers\n-- @returns :exec\nDELETE FROM users;\n";
+
+/// `SC-SEC01` (error) on line 1, `SC-SEC09` (warning) on line 2.
+const AUDIT_SQL: &str = "SELECT pg_read_file('/etc/passwd');\nSELECT id FROM users WHERE name LIKE '%bob%';\n";
+
+/// Only `SC-S02` and `SC-S03` stay active, sqruff is off.
+const LINT_CONFIG: &str = "[scythe]\nversion = \"1\"\n\n\
+    [lint.sqruff]\nenabled = false\n\n\
+    [lint.categories]\nnaming = \"off\"\nsafety = \"off\"\nstyle = \"off\"\nperformance = \"off\"\n\
+    antipattern = \"off\"\ncodegen = \"off\"\nsecurity = \"off\"\nmigration = \"off\"\n\n\
+    [lint.rules]\n\"SC-S02\" = \"error\"\n\"SC-S03\" = \"warn\"\n\n\
+    [[sql]]\nname = \"test\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n";
+
+/// Only the security rules stay active.
+const AUDIT_CONFIG: &str = "[scythe]\nversion = \"1\"\n\n\
+    [lint.categories]\nantipattern = \"off\"\nmigration = \"off\"\n\n\
+    [[sql]]\nname = \"test\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n";
+
+const LINT_GITHUB: &str = "\
+::warning file=queries.sql,line=1,title=SC-S03::avoid SELECT * — list columns explicitly
+::error file=queries.sql,line=1,title=SC-S02::DELETE statement has no WHERE clause — all rows will be affected
+";
+
+const AUDIT_GITHUB: &str = "\
+::error file=q.sql,line=1,title=SC-SEC01::call to dangerous function `pg_read_file` — restrict via DB-side privileges or remove
+::warning file=q.sql,line=2,title=SC-SEC09::LIKE pattern \"%25bob%25\" is wildcarded on both sides — use a trigram index or full-text search
+";
+
+const LINT_GCC: &str = "\
+queries.sql:1:1: warning: avoid SELECT * — list columns explicitly [SC-S03]
+queries.sql:1:1: error: DELETE statement has no WHERE clause — all rows will be affected [SC-S02]
+";
+
+const AUDIT_GCC: &str = "\
+q.sql:1:1: error: call to dangerous function `pg_read_file` — restrict via DB-side privileges or remove [SC-SEC01]
+q.sql:2:1: warning: LIKE pattern \"%bob%\" is wildcarded on both sides — use a trigram index or full-text search [SC-SEC09]
+";
+
+const LINT_JUNIT: &str = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<testsuites name=\"scythe\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"1\">
+  <testsuite name=\"queries.sql\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"1\">
+    <testcase name=\"SC-S03 ListUsers 1:1\" classname=\"queries.sql\">
+      <skipped message=\"warning: avoid SELECT * — list columns explicitly\"/>
+    </testcase>
+    <testcase name=\"SC-S02 DeleteAllUsers 1:1\" classname=\"queries.sql\">
+      <failure message=\"DELETE statement has no WHERE clause — all rows will be affected\" type=\"SC-S02\">DELETE statement has no WHERE clause — all rows will be affected</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+";
+
+const AUDIT_JUNIT: &str = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<testsuites name=\"scythe\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"1\">
+  <testsuite name=\"q.sql\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"1\">
+    <testcase name=\"SC-SEC01 1:1\" classname=\"q.sql\">
+      <failure message=\"call to dangerous function `pg_read_file` — restrict via DB-side privileges or remove\" type=\"SC-SEC01\">call to dangerous function `pg_read_file` — restrict via DB-side privileges or remove</failure>
+    </testcase>
+    <testcase name=\"SC-SEC09 2:1\" classname=\"q.sql\">
+      <skipped message=\"warning: LIKE pattern &quot;%bob%&quot; is wildcarded on both sides — use a trigram index or full-text search\"/>
+    </testcase>
+  </testsuite>
+</testsuites>
+";
 
 fn project() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
-    fs::write(dir.path().join("schema.sql"), LINT_SCHEMA).expect("write schema.sql");
-    fs::write(dir.path().join("queries.sql"), LINT_QUERIES).expect("write queries.sql");
-    fs::write(dir.path().join("q.sql"), AUDIT_SQL).expect("write q.sql");
-    fs::write(
-        dir.path().join("scythe.toml"),
-        "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"test\"\nengine = \"postgresql\"\n\
-         schema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n",
-    )
-    .expect("write scythe.toml");
+    for (name, content) in [
+        ("schema.sql", SCHEMA),
+        ("queries.sql", LINT_QUERIES),
+        ("q.sql", AUDIT_SQL),
+        ("lint.toml", LINT_CONFIG),
+        ("audit.toml", AUDIT_CONFIG),
+    ] {
+        fs::write(dir.path().join(name), content).unwrap_or_else(|e| panic!("write {name}: {e}"));
+    }
     dir
 }
 
-fn scythe(dir: &TempDir, command: &str, format: &str) -> Output {
+/// Runs `scythe <command> --format <format>` from `dir`, with the config and
+/// the audited file given as the supplied paths.
+fn scythe(dir: &Path, command: &str, format: &str, config: &Path, audited: &Path) -> Output {
     let mut cmd = Command::cargo_bin("scythe").expect("scythe binary must exist");
-    cmd.current_dir(dir.path())
+    cmd.current_dir(dir)
         .env_remove("DATABASE_URL")
         .env_remove("SCYTHE_DATABASE_URL")
-        .args([command, "--config", "scythe.toml", "--format", format]);
+        .args([command, "--config"])
+        .arg(config)
+        .args(["--format", format]);
     if command == "audit" {
-        cmd.arg("q.sql");
+        cmd.arg(audited);
     }
     cmd.output().expect("run scythe")
+}
+
+fn run(dir: &TempDir, command: &str, format: &str) -> Output {
+    let config = if command == "audit" { "audit.toml" } else { "lint.toml" };
+    scythe(dir.path(), command, format, Path::new(config), Path::new("q.sql"))
 }
 
 fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).expect("utf-8 stdout")
 }
 
-fn findings(dir: &TempDir, command: &str) -> (Vec<Value>, Option<i32>) {
-    let output = scythe(dir, command, "json");
-    let parsed: Value = serde_json::from_str(&stdout(&output)).expect("json findings");
-    (parsed.as_array().expect("array").clone(), output.status.code())
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }
-
-fn field<'a>(finding: &'a Value, key: &str) -> &'a str {
-    finding[key].as_str().unwrap_or_else(|| panic!("{key} in {finding}"))
-}
-
-fn position(finding: &Value, key: &str) -> u64 {
-    finding[key].as_u64().unwrap_or(1)
-}
-
-fn escape_data(value: &str) -> String {
-    value.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
-}
-
-fn escape_property(value: &str) -> String {
-    escape_data(value).replace(':', "%3A").replace(',', "%2C")
-}
-
-fn xml_text(value: &str) -> String {
-    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-fn xml_attr(value: &str) -> String {
-    xml_text(value)
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-        .replace('\n', "&#10;")
-        .replace('\r', "&#13;")
-        .replace('\t', "&#9;")
-}
-
-fn expected_github(findings: &[Value]) -> String {
-    findings
-        .iter()
-        .map(|f| {
-            let column = f["column"].as_u64().map(|c| format!(",col={c}")).unwrap_or_default();
-            format!(
-                "::{} file={},line={}{column},title={}::{}\n",
-                field(f, "severity"),
-                escape_property(field(f, "file")),
-                position(f, "line"),
-                escape_property(field(f, "rule_id")),
-                escape_data(field(f, "message")),
-            )
-        })
-        .collect()
-}
-
-fn expected_gcc(findings: &[Value]) -> String {
-    findings
-        .iter()
-        .map(|f| {
-            let message = field(f, "message")
-                .split(['\r', '\n'])
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(
-                "{}:{}:{}: {}: {message} [{}]\n",
-                field(f, "file"),
-                position(f, "line"),
-                position(f, "column"),
-                field(f, "severity"),
-                field(f, "rule_id"),
-            )
-        })
-        .collect()
-}
-
-fn expected_gitlab(findings: &[Value]) -> Vec<Value> {
-    findings
-        .iter()
-        .map(|f| {
-            json!({
-                "description": field(f, "message"),
-                "check_name": field(f, "rule_id"),
-                "severity": if field(f, "severity") == "error" { "major" } else { "minor" },
-                "location": {"path": field(f, "file"), "lines": {"begin": position(f, "line")}},
-            })
-        })
-        .collect()
-}
-
-fn junit_case(f: &Value) -> String {
-    let query = f["query_name"].as_str().map(|q| format!(" {q}")).unwrap_or_default();
-    let name = format!(
-        "{}{query} {}:{}",
-        field(f, "rule_id"),
-        position(f, "line"),
-        position(f, "column")
-    );
-    let outcome = if field(f, "severity") == "error" {
-        format!(
-            "      <failure message=\"{}\" type=\"{}\">{}</failure>\n",
-            xml_attr(field(f, "message")),
-            xml_attr(field(f, "rule_id")),
-            xml_text(field(f, "message"))
-        )
-    } else {
-        format!(
-            "      <skipped message=\"{}\"/>\n",
-            xml_attr(&format!("warning: {}", field(f, "message")))
-        )
-    };
-    format!(
-        "    <testcase name=\"{}\" classname=\"{}\">\n{outcome}    </testcase>\n",
-        xml_attr(&name),
-        xml_attr(field(f, "file"))
-    )
-}
-
-fn expected_junit(findings: &[Value]) -> String {
-    let count = |severity: &str, cases: &[&Value]| cases.iter().filter(|f| field(f, "severity") == severity).count();
-    let mut files: Vec<&str> = findings.iter().map(|f| field(f, "file")).collect();
-    files.sort_unstable();
-    files.dedup();
-    let all: Vec<&Value> = findings.iter().collect();
-    let mut out = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"scythe\" tests=\"{}\" failures=\"{}\" skipped=\"{}\">\n",
-        all.len(),
-        count("error", &all),
-        count("warning", &all)
-    );
-    for file in files {
-        let cases: Vec<&Value> = all.iter().copied().filter(|f| field(f, "file") == file).collect();
-        out.push_str(&format!(
-            "  <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" skipped=\"{}\">\n",
-            xml_attr(file),
-            cases.len(),
-            count("error", &cases),
-            count("warning", &cases)
-        ));
-        cases.iter().for_each(|f| out.push_str(&junit_case(f)));
-        out.push_str("  </testsuite>\n");
-    }
-    out.push_str("</testsuites>\n");
-    out
-}
-
-const COMMANDS: [&str; 2] = ["lint", "audit"];
 
 #[test]
-fn the_fixture_reports_the_expected_rule_in_the_expected_file() {
+fn text_formats_print_the_literal_expected_output() {
+    let cases = [
+        ("lint", "github", LINT_GITHUB),
+        ("audit", "github", AUDIT_GITHUB),
+        ("lint", "gcc", LINT_GCC),
+        ("audit", "gcc", AUDIT_GCC),
+        ("lint", "compact", LINT_GCC),
+        ("lint", "junit", LINT_JUNIT),
+        ("audit", "junit", AUDIT_JUNIT),
+    ];
+    for (command, format, expected) in cases {
+        let dir = project();
+        let output = run(&dir, command, format);
+        assert_eq!(stdout(&output), expected, "{command} --format {format}");
+        assert_eq!(output.status.code(), Some(EXIT_FINDINGS), "{command} --format {format}");
+    }
+}
+
+fn gitlab_issue(description: &str, check_name: &str, severity: &str, path: &str, line: u64) -> Value {
+    json!({
+        "description": description,
+        "check_name": check_name,
+        "fingerprint": null,
+        "severity": severity,
+        "location": {"path": path, "lines": {"begin": line}},
+    })
+}
+
+/// The parsed report with every fingerprint taken out, and the fingerprints.
+fn split_fingerprints(output: &Output) -> (Value, Vec<String>) {
+    let mut issues: Vec<Value> = serde_json::from_str(&stdout(output)).expect("gitlab json");
+    let prints = issues
+        .iter_mut()
+        .map(|issue| issue["fingerprint"].take().as_str().expect("fingerprint").to_string())
+        .collect();
+    (Value::Array(issues), prints)
+}
+
+#[test]
+fn gitlab_format_maps_error_to_major_and_warning_to_minor_with_stable_unique_fingerprints() {
+    let cases = [
+        (
+            "lint",
+            json!([
+                gitlab_issue(
+                    "avoid SELECT * — list columns explicitly",
+                    "SC-S03",
+                    "minor",
+                    "queries.sql",
+                    1
+                ),
+                gitlab_issue(
+                    "DELETE statement has no WHERE clause — all rows will be affected",
+                    "SC-S02",
+                    "major",
+                    "queries.sql",
+                    1
+                ),
+            ]),
+        ),
+        (
+            "audit",
+            json!([
+                gitlab_issue(
+                    "call to dangerous function `pg_read_file` — restrict via DB-side privileges or remove",
+                    "SC-SEC01",
+                    "major",
+                    "q.sql",
+                    1
+                ),
+                gitlab_issue(
+                    "LIKE pattern \"%bob%\" is wildcarded on both sides — use a trigram index or full-text search",
+                    "SC-SEC09",
+                    "minor",
+                    "q.sql",
+                    2
+                ),
+            ]),
+        ),
+    ];
+    for (command, expected) in cases {
+        let dir = project();
+        let output = run(&dir, command, "gitlab");
+        let (issues, prints) = split_fingerprints(&output);
+        assert_eq!(issues, expected, "{command}");
+        assert_eq!(output.status.code(), Some(EXIT_FINDINGS), "{command}");
+
+        assert_eq!(prints.len(), 2, "{command}");
+        assert_ne!(prints[0], prints[1], "{command}");
+        for print in &prints {
+            assert_eq!(print.len(), 32, "{command}: {print}");
+            assert!(print.chars().all(|c| c.is_ascii_hexdigit()), "{command}: {print}");
+        }
+
+        let (_, again) = split_fingerprints(&run(&dir, command, "gitlab"));
+        assert_eq!(again, prints, "{command}: fingerprints must be stable across runs");
+    }
+}
+
+#[test]
+fn absolute_paths_under_the_working_directory_are_printed_relative() {
     let dir = project();
-    for (command, rule, file) in [("lint", "SC-SEC07", "queries.sql"), ("audit", "SC-SEC01", "q.sql")] {
-        let (all, _) = findings(&dir, command);
-        assert!(
-            all.iter().any(|f| field(f, "rule_id") == rule),
-            "{rule} missing from {all:?}"
-        );
-        assert!(all.iter().all(|f| field(f, "file") == file), "{command}: {all:?}");
-    }
-}
+    let config = dir.path().join("lint.toml");
+    let output = scythe(dir.path(), "lint", "gcc", &config, Path::new("q.sql"));
+    assert_eq!(stdout(&output), LINT_GCC);
+    assert_eq!(output.status.code(), Some(EXIT_FINDINGS));
 
-#[test]
-fn github_format_is_one_workflow_command_per_finding() {
-    for command in COMMANDS {
-        let dir = project();
-        let (all, code) = findings(&dir, command);
-        let output = scythe(&dir, command, "github");
-        assert_eq!(stdout(&output), expected_github(&all));
-        assert_eq!(output.status.code(), code);
-    }
-}
-
-#[test]
-fn gcc_format_is_one_line_per_finding() {
-    for command in COMMANDS {
-        let dir = project();
-        let (all, code) = findings(&dir, command);
-        let output = scythe(&dir, command, "gcc");
-        assert_eq!(stdout(&output), expected_gcc(&all));
-        assert_eq!(output.status.code(), code);
-    }
-}
-
-#[test]
-fn junit_format_groups_cases_by_file() {
-    for command in COMMANDS {
-        let dir = project();
-        let (all, code) = findings(&dir, command);
-        let output = scythe(&dir, command, "junit");
-        assert_eq!(stdout(&output), expected_junit(&all));
-        assert_eq!(output.status.code(), code);
-    }
-}
-
-#[test]
-fn gitlab_format_has_stable_unique_fingerprints() {
-    for command in COMMANDS {
-        let dir = project();
-        let (all, code) = findings(&dir, command);
-        let output = scythe(&dir, command, "gitlab");
-        let mut issues: Vec<Value> = serde_json::from_str(&stdout(&output)).expect("gitlab json");
-        let prints: Vec<String> = issues
-            .iter_mut()
-            .map(|issue| issue["fingerprint"].take().as_str().expect("fingerprint").to_string())
-            .collect();
-        assert_eq!(issues.len(), all.len());
-        assert!(
-            prints
-                .iter()
-                .all(|p| p.len() == 32 && p.chars().all(|c| c.is_ascii_hexdigit()))
-        );
-        assert_eq!(
-            prints.iter().collect::<std::collections::BTreeSet<_>>().len(),
-            prints.len()
-        );
-        let expected: Vec<Value> = expected_gitlab(&all)
-            .into_iter()
-            .map(|mut issue| {
-                issue["fingerprint"] = Value::Null;
-                issue
-            })
-            .collect();
-        assert_eq!(issues, expected);
-        assert_eq!(output.status.code(), code);
-
-        let again = scythe(&dir, command, "gitlab");
-        let reprints: Vec<String> = serde_json::from_str::<Vec<Value>>(&stdout(&again))
-            .expect("gitlab json")
-            .iter()
-            .map(|issue| field(issue, "fingerprint").to_string())
-            .collect();
-        assert_eq!(reprints, prints);
-    }
+    let config = dir.path().join("audit.toml");
+    let audited = dir.path().join("q.sql");
+    let output = scythe(dir.path(), "audit", "github", &config, &audited);
+    assert_eq!(stdout(&output), AUDIT_GITHUB);
+    assert_eq!(output.status.code(), Some(EXIT_FINDINGS));
 }
 
 #[test]
 fn invalid_format_lists_the_accepted_formats() {
-    for command in COMMANDS {
+    for command in ["lint", "audit"] {
         let dir = project();
-        let output = scythe(&dir, command, "xml");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let output = run(&dir, command, "xml");
+        let stderr = stderr(&output);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(
             stderr.contains(&format!("unknown --format 'xml' (expected {ACCEPTED_FORMATS})")),

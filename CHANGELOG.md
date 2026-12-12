@@ -11,18 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `--format github|junit|gitlab|gcc` for `lint`, `check`, `audit` and `inspect`
   (alias `compact` for `gcc`). `github` emits GitHub Actions workflow commands
-  for inline pull-request annotations, `junit` JUnit XML, `gitlab` GitLab Code
-  Quality JSON with stable fingerprints, and `gcc` `file:line:col: severity:
-  message [RULE]`. Findings without a line are reported at line 1, and paths are
-  reported relative to the working directory, so run `scythe` from the repository
-  root in CI. A clean `junit` run emits one passing `scythe` test case, and
-  `gitlab` fingerprints ignore the finding's position so they survive edits that
-  move it (issue #351).
+  for inline pull-request annotations (GitHub displays at most 10 error and 10
+  warning annotations per step), `junit` JUnit XML with `errors="0"` on every
+  suite, `gitlab` GitLab Code Quality JSON with stable fingerprints, and `gcc`
+  `file:line:col: severity: message [RULE]`. Findings without a line are
+  reported at line 1, and paths are reported relative to the working directory
+  (including through symlinked prefixes such as `/tmp` and `/private/tmp`), so
+  run `scythe` from the repository root in CI. A clean `junit` run emits one
+  passing `scythe` test case, and `gitlab` fingerprints ignore the finding's
+  position so they survive edits that move it (issue #351).
 - `scythe fmt` accepts `[fmt] exclude = [...]` in `scythe.toml` and a
-  repeatable `--exclude <glob>` flag to leave config-resolved files, such as
-  applied migrations under `schema`, unformatted. Paths and patterns are
-  normalised lexically before matching, unknown keys under `[fmt]` are an error,
-  and `[fmt] exclude` applies to `scythe fmt` only, not `scythe lint` (issue #316).
+  repeatable `--exclude <glob>` flag to leave files, such as applied migrations
+  under `schema`, unformatted. Excludes apply to files named on the command
+  line as well as config-resolved ones, so a pre-commit hook that passes
+  filenames honours them. Paths and patterns are made absolute and normalised
+  lexically before matching, unknown keys under `[fmt]` are an error in both
+  modes, and `[fmt] exclude` applies to `scythe fmt` only, not `scythe lint`
+  (issue #316).
 
 ## [0.21.1] - 2026-12-02
 

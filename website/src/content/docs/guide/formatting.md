@@ -53,9 +53,11 @@ Patterns are globs resolved relative to the config file's directory, like `schem
 `*` does not cross `/`; `**` matches nested directories. Paths and patterns are normalised lexically
 before matching (`./` and `.` segments are dropped, `x/..` is resolved), so `./migrations/*.sql`
 and `../shared/**` behave as written. A misspelled key such as `excludes` under `[fmt]` is an error.
-`[fmt] exclude` applies to `scythe fmt` only; `scythe lint` and `scythe audit` still read every file. Exclusion applies to files resolved from the
-config; a file named explicitly on the command line is always formatted. An invalid pattern is an
-operational error (exit 1).
+`[fmt] exclude` applies to `scythe fmt` only; `scythe lint` and `scythe audit` still read every file.
+Exclusion applies to files named on the command line as well as to files resolved from the config, so
+a pre-commit hook that passes every staged filename honours it: each file is made absolute against the
+working directory before matching. An invalid pattern, or an unknown key under `[fmt]`, is an
+operational error (exit 1) in both modes.
 
 `scythe fmt` always runs sqruff's default rule set and ignores `[lint.sqruff]` entirely -- a rule
 turned `"off"` there for `scythe lint` still runs (and can still rewrite files) under `scythe fmt`.

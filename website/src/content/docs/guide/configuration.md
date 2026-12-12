@@ -610,7 +610,7 @@ exclude = ["migrations/**"]
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `exclude` | array of strings | no | Globs, relative to the config file's directory, of `schema`/`queries` files `scythe fmt` leaves untouched (e.g. applied migrations). Combined with `--exclude`. Files named on the command line are never excluded. |
+| `exclude` | array of strings | no | Globs, relative to the config file's directory, of `schema`/`queries` files `scythe fmt` leaves untouched (e.g. applied migrations). Combined with `--exclude`. Also applies to files named on the command line, so a pre-commit hook honours it. |
 
 Unknown keys under `[fmt]` are rejected. `[fmt] exclude` applies to `scythe fmt` only. See [Formatting](/scythe/guide/formatting/#excluding-files).
 

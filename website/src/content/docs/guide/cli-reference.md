@@ -254,7 +254,7 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude
 | `--check` | false | Report files needing formatting; exit 1 if any |
 | `--diff` | false | Show unified diff of changes |
 | `--dialect` | (none) | SQL dialect for formatting rules. If omitted, scythe falls back to the first `[[sql]].engine` in the config (mapped to its sqruff dialect), then to `ansi` if no config resolves one |
-| `--exclude <GLOB>` | (none) | Leave config-resolved files matching the glob untouched; repeatable, adds to `[fmt] exclude`. Resolved relative to the config file's directory. Files named on the command line are never excluded |
+| `--exclude <GLOB>` | (none) | Leave files matching the glob untouched; repeatable, adds to `[fmt] exclude`. Resolved relative to the config file's directory. Applies to files named on the command line as well as config-resolved ones |
 | `files...` | (from config) | SQL files to format directly |
 
 ### Output formats
@@ -273,7 +273,8 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude
 
 `github`, `junit`, `gitlab` and `gcc` report file paths relative to the working directory: an absolute
 path beneath it is shortened and a leading `./` is dropped. CI annotations only land on the right file
-when the paths match the repository, so run `scythe` from the repository root.
+when the paths match the repository, so run `scythe` from the repository root. GitHub displays at most
+10 error and 10 warning annotations per step (50 per job); further findings stay in the step log only.
 
 Findings that carry no line (some lint and audit findings) are reported at line 1, column 1 of their
 file. Findings that carry no file (every `inspect` finding) are attributed to `<unknown>`; `github`

@@ -126,7 +126,21 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude
 | `--check` | false | Report unformatted files; exit 1 |
 | `--diff` | false | Show unified diff of changes |
 | `--dialect` | none | SQL dialect for formatting rules. No default is declared; sqruff resolves it |
-| `--exclude` | none | Repeatable glob, relative to the config directory, of config-resolved files to skip; adds to `[fmt] exclude`. Applies to `fmt` only; files named on the command line are never excluded |
+| `--exclude` | none | Repeatable glob, relative to the config directory, of files to skip; adds to `[fmt] exclude`. Applies to `fmt` only, and to files named on the command line as well as config-resolved ones |
+
+### Output formats
+
+`check`, `lint`, `audit` and `inspect` accept `--format human|sarif|json|github|junit|gitlab|gcc`
+(`compact` is an alias of `gcc`).
+
+- `github`, `junit`, `gitlab` and `gcc` print paths relative to the working directory, so run `scythe`
+  from the repository root in CI for annotations to land on the right file.
+- A finding without a line is reported at line 1 (column 1); a finding without a file (every `inspect`
+  finding) is attributed to `<unknown>`, and `github` emits it as a run-level annotation.
+- `junit` maps errors to `<failure>` and warnings to `<skipped message="warning: ...">`; a run with no
+  findings emits one passing `scythe` test case.
+- GitHub displays at most 10 error and 10 warning annotations per step (50 per job); the rest stay in
+  the step log.
 
 ### migrate
 

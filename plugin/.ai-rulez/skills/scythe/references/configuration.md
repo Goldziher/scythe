@@ -62,6 +62,18 @@ style = "off"
 | `gen` | array | no | Code generation backend configurations. |
 | `type_overrides` | array | no | Type mapping overrides. |
 
+### `[fmt]`
+
+```toml
+[fmt]
+exclude = ["migrations/**"]
+```
+
+`exclude` is an array of globs, relative to the config file's directory, of files `scythe fmt` leaves
+untouched (e.g. applied migrations). It is combined with `--exclude`, applies to files named on the
+command line as well as config-resolved ones, and affects `scythe fmt` only. Unknown keys under
+`[fmt]` are an error.
+
 ### `[[sql.gen]]`
 
 | Field | Type | Required | Description |

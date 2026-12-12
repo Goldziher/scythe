@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:b591f46abbd36a86a871d64c6a8a83897d1b8f9bac6a683672434d75399ed794
-Source-Hash: blake3:8df2e51618cc33913e63fa620be50ae5ddbeed7d4071eafa283379abde8c2283
+Content-Hash: blake3:c88b91a3995bb55069d6fa63eed07f3d03ffa8dd4df6ae756fbfe32c4968f3a6
+Source-Hash: blake3:e87d02144ec87184d193bd4e754426c848b074c24f9c76be0d8683ab5947a003
 Schema-Version: v1
 -->
 
@@ -68,6 +68,18 @@ style = "off"
 | `output` | string | no | **Legacy.** Default output directory for the legacy `[sql.gen.<lang>]` table form only -- ignored by `[[sql.gen]]` array entries, which each need their own `output` key. |
 | `gen` | array | no | Code generation backend configurations. |
 | `type_overrides` | array | no | Type mapping overrides. |
+
+### `[fmt]`
+
+```toml
+[fmt]
+exclude = ["migrations/**"]
+```
+
+`exclude` is an array of globs, relative to the config file's directory, of files `scythe fmt` leaves
+untouched (e.g. applied migrations). It is combined with `--exclude`, applies to files named on the
+command line as well as config-resolved ones, and affects `scythe fmt` only. Unknown keys under
+`[fmt]` are an error.
 
 ### `[[sql.gen]]`
 

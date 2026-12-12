@@ -108,16 +108,111 @@ fn fmt_exclude_flag_adds_to_config_exclude() {
 }
 
 #[test]
-fn fmt_exclude_never_applies_to_explicit_files() {
+fn fmt_config_exclude_skips_matching_explicit_files() {
     let dir = TempDir::new().unwrap();
     let config = write_project(dir.path(), "[fmt]\nexclude = [\"migrations/**\"]\n");
     let migration = dir.path().join("migrations/0001_init.sql");
 
     let output = run_fmt_check(&config, &[migration.to_str().unwrap()]);
+    let diag = diagnostics(&output);
+
+    assert!(!stderr(&output).contains("needs formatting"), "{diag}");
+    assert!(stderr(&output).contains("No SQL files found to format."), "{diag}");
+    assert_eq!(output.status.code(), Some(0), "{diag}");
+}
+
+#[test]
+fn fmt_config_exclude_skips_relative_explicit_files_from_the_project_root() {
+    let dir = TempDir::new().unwrap();
+    write_project(dir.path(), "[fmt]\nexclude = [\"migrations/**\"]\n");
+
+    let output = scythe_bin()
+        .current_dir(dir.path())
+        .args(["fmt", "--check", "--config", "scythe.toml"])
+        .args(["./migrations/0001_init.sql", "queries/users.sql"])
+        .output()
+        .expect("run scythe fmt --check");
     let err = stderr(&output);
     let diag = diagnostics(&output);
 
-    assert!(err.contains("0001_init.sql needs formatting"), "{diag}");
+    assert!(!err.contains("0001_init.sql"), "{diag}");
+    assert!(err.contains("queries/users.sql needs formatting"), "{diag}");
+    assert_eq!(output.status.code(), Some(2), "{diag}");
+}
+
+#[test]
+fn fmt_exclude_flag_skips_matching_explicit_files() {
+    let dir = TempDir::new().unwrap();
+    let config = write_project(dir.path(), "");
+    let migration = dir.path().join("migrations/0001_init.sql");
+    let query = dir.path().join("queries/users.sql");
+
+    let output = run_fmt_check(
+        &config,
+        &[
+            "--exclude",
+            "migrations/*.sql",
+            migration.to_str().unwrap(),
+            query.to_str().unwrap(),
+        ],
+    );
+    let err = stderr(&output);
+    let diag = diagnostics(&output);
+
+    assert!(!err.contains("0001_init.sql"), "{diag}");
+    assert!(err.contains("users.sql needs formatting"), "{diag}");
+    assert_eq!(output.status.code(), Some(2), "{diag}");
+}
+
+#[test]
+fn fmt_exclude_leaves_a_non_matching_explicit_file_formatted() {
+    let dir = TempDir::new().unwrap();
+    let config = write_project(dir.path(), "[fmt]\nexclude = [\"migrations/**\"]\n");
+    let query = dir.path().join("queries/users.sql");
+
+    let output = scythe_bin()
+        .args(["fmt", "--config", &config, query.to_str().unwrap()])
+        .output()
+        .expect("run scythe fmt");
+    let diag = diagnostics(&output);
+
+    assert!(stderr(&output).contains("users.sql"), "{diag}");
+    assert_ne!(std::fs::read_to_string(&query).unwrap(), UNFORMATTED_SQL, "{diag}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("migrations/0001_init.sql")).unwrap(),
+        UNFORMATTED_SQL
+    );
+    assert_eq!(output.status.code(), Some(0), "{diag}");
+}
+
+#[test]
+fn fmt_excluded_explicit_file_is_not_rewritten() {
+    let dir = TempDir::new().unwrap();
+    let config = write_project(dir.path(), "[fmt]\nexclude = [\"migrations/**\"]\n");
+    let migration = dir.path().join("migrations/0001_init.sql");
+
+    let output = scythe_bin()
+        .args(["fmt", "--config", &config, migration.to_str().unwrap()])
+        .output()
+        .expect("run scythe fmt");
+    let diag = diagnostics(&output);
+
+    assert_eq!(std::fs::read_to_string(&migration).unwrap(), UNFORMATTED_SQL, "{diag}");
+    assert!(!stderr(&output).contains("formatted "), "{diag}");
+    assert_eq!(output.status.code(), Some(0), "{diag}");
+}
+
+#[test]
+fn fmt_unknown_fmt_key_is_an_error_in_explicit_file_mode() {
+    let dir = TempDir::new().unwrap();
+    let config = write_project(dir.path(), "[fmt]\nexcludes = [\"migrations/**\"]\n");
+    let query = dir.path().join("queries/users.sql");
+
+    let output = run_fmt_check(&config, &[query.to_str().unwrap()]);
+    let diag = diagnostics(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{diag}");
+    assert!(stderr(&output).contains("unknown field `excludes`"), "{diag}");
 }
 
 #[test]
