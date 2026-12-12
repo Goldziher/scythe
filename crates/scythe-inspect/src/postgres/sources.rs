@@ -226,7 +226,7 @@ impl SharedRows {
     fn remember(&mut self, name: &str, loaded: &Result<Vec<String>, InspectError>) {
         let cached = match loaded {
             Ok(rows) => Ok(rows.clone()),
-            Err(error) => Err(LoadFailure(crate::error::error_chain(error))),
+            Err(error) => Err(LoadFailure(error.to_string())),
         };
         self.loaded.insert(name.to_string(), cached);
     }
@@ -407,6 +407,29 @@ mod tests {
 
     fn parsed(document: &str) -> serde_json::Value {
         serde_json::from_str(document).unwrap_or_else(|e| panic!("{document} is not JSON: {e}"))
+    }
+
+    /// A failed load is cached as the error's own rendering, which already
+    /// walks the driver's source chain; walking it again would repeat the
+    /// server message in every later check's detail.
+    #[test]
+    fn a_cached_load_failure_reports_the_server_message_once() {
+        let mut rows = SharedRows::default();
+        let failure = InspectError::Query {
+            engine: "postgres",
+            check_id: "SC-INS17".to_string(),
+            source: crate::error::test_support::opaque("ERROR: permission denied for table pg_policy"),
+        };
+        rows.remember(POLICIES, &Err(failure));
+
+        let Some(Err(error)) = rows.remembered(POLICIES, "SC-INS18") else {
+            panic!("a failed load is remembered");
+        };
+        assert_eq!(
+            error.to_string(),
+            "check SC-INS18: row source `policies` could not be loaded: \
+             postgres catalog query SC-INS17 failed: db error: ERROR: permission denied for table pg_policy"
+        );
     }
 
     #[test]

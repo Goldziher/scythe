@@ -50,6 +50,7 @@ pub fn error_chain(error: &dyn std::error::Error) -> String {
 /// Errors that arise while connecting to a database, running catalog queries,
 /// or interpreting a connection URL.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum InspectError {
     /// Reading or executing one configured schema file failed.
     #[error(
@@ -295,10 +296,9 @@ pub enum InspectError {
     },
 }
 
+/// Driver-error doubles shared by the unit tests of this crate.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+pub(crate) mod test_support {
     /// A driver error whose own `Display` says nothing, with the useful text
     /// one level down — the exact shape `tokio_postgres::Error` has.
     #[derive(Debug)]
@@ -329,11 +329,17 @@ mod tests {
 
     impl std::error::Error for ServerMessage {}
 
-    fn opaque(message: &'static str) -> Box<dyn std::error::Error + Send + Sync> {
+    pub(crate) fn opaque(message: &'static str) -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(OpaqueDriverError {
             cause: ServerMessage(message),
         })
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::opaque;
+    use super::*;
 
     /// The whole point of the variant: a connection failure must say *why*.
     /// Before this, a wrong password, a missing database and a missing role all

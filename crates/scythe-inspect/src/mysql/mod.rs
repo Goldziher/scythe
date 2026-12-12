@@ -286,7 +286,7 @@ async fn fetch_tables(
 /// lacks, a bug in the check's own SQL), and degrading to a warning keeps the
 /// remaining checks useful instead of losing the whole run to one bad query.
 fn check_failure_finding(spec: &CheckSpec, error: &InspectError) -> Finding {
-    let detail = crate::error::error_chain(error);
+    let detail = error.to_string();
 
     Finding {
         file: String::new(),
@@ -451,6 +451,31 @@ mod tests {
         let mut source = MySqlCatalogSource::new();
         let error = source.fetch_schema(&[]).await.unwrap_err();
         assert!(matches!(error, InspectError::NotConnected { engine: "mysql" }));
+    }
+
+    /// The finding's detail is the error's own rendering: `Query` already walks
+    /// the driver's source chain, so walking it again would print the server
+    /// message twice.
+    #[test]
+    fn failed_check_warning_reports_the_server_message_once() {
+        let registry = CheckRegistry::canonical();
+        let spec = registry.for_engine("mysql").next().expect("at least one check");
+        let error = InspectError::Query {
+            engine: "mysql",
+            check_id: spec.id.clone(),
+            source: crate::error::test_support::opaque("ERROR 1142: SELECT command denied"),
+        };
+
+        let finding = check_failure_finding(spec, &error);
+
+        assert_eq!(
+            finding.message,
+            format!(
+                "check `{id}` could not be executed: mysql catalog query {id} failed: \
+                 db error: ERROR 1142: SELECT command denied",
+                id = spec.id
+            )
+        );
     }
 
     #[test]

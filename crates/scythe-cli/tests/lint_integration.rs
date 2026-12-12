@@ -250,7 +250,9 @@ fn lint_with_configured_inspect_url_reports_failed_connection_and_does_not_fail(
 }
 
 /// An `[inspect]` section that does not parse must be visible on stderr: lint
-/// carries on without the live inspect pass, and says why.
+/// carries on without the live inspect pass, and says why. The pass is skipped
+/// entirely, so even an explicit `--database-url` (here unreachable) is never
+/// connected to.
 #[test]
 fn lint_reports_an_unparseable_inspect_section() {
     let dir = TempDir::new().expect("tempdir");
@@ -261,7 +263,13 @@ fn lint_reports_an_unparseable_inspect_section() {
 
     let output = Command::cargo_bin("scythe")
         .expect("scythe binary")
-        .args(["lint", "--config", &config_path])
+        .args([
+            "lint",
+            "--config",
+            &config_path,
+            "--database-url",
+            "postgres://does-not-exist.invalid:1/x",
+        ])
         .env_remove("DATABASE_URL")
         .env_remove("SCYTHE_DATABASE_URL")
         .output()
@@ -271,6 +279,14 @@ fn lint_reports_an_unparseable_inspect_section() {
     assert!(
         stderr.contains("could not parse [inspect] config") && stderr.contains("unused_index_min_size_byte"),
         "a malformed [inspect] section must be reported on stderr; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("could not connect"),
+        "a malformed [inspect] section must skip the live inspect pass, not connect; stderr: {stderr}"
+    );
+    assert!(
+        output.status.code() != Some(2),
+        "the skipped inspect pass must not fail lint; stderr: {stderr}"
     );
 }
 

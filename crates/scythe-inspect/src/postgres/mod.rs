@@ -44,7 +44,7 @@ pub use settings::InspectSettings;
 /// The finding keeps the failing check's `rule_id` so existing suppression
 /// rules continue to address it by ID.
 fn check_failure_finding(spec: &CheckSpec, error: &InspectError) -> Finding {
-    let detail = crate::error::error_chain(error);
+    let detail = error.to_string();
 
     Finding {
         file: String::new(),
@@ -352,6 +352,31 @@ mod tests {
             finding.message.contains("could not be executed"),
             "message should explain the check did not run: {}",
             finding.message
+        );
+    }
+
+    /// The finding's detail is the error's own rendering: `Query` already walks
+    /// the driver's source chain, so walking it again would print the server
+    /// message twice.
+    #[test]
+    fn failed_check_warning_reports_the_server_message_once() {
+        let registry = CheckRegistry::canonical();
+        let spec = registry.for_engine("postgres").next().expect("at least one check");
+        let error = InspectError::Query {
+            engine: "postgres",
+            check_id: spec.id.clone(),
+            source: crate::error::test_support::opaque("ERROR: permission denied for table pg_constraint"),
+        };
+
+        let finding = check_failure_finding(spec, &error);
+
+        assert_eq!(
+            finding.message,
+            format!(
+                "check `{id}` could not be executed: postgres catalog query {id} failed: \
+                 db error: ERROR: permission denied for table pg_constraint",
+                id = spec.id
+            )
         );
     }
 

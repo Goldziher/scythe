@@ -134,7 +134,8 @@ foreign key unless another valid index covers it too: dropping the last cover wo
 on the referenced table into a sequential scan. An index covers a foreign key by the rule SC-INS01 uses:
 it is valid, not partial, a btree or hash index, and the foreign-key columns are its first key columns, in
 any order (an index on `(b, a)` covers a foreign key on `(a, b)`); a column that is only in the `INCLUDE`
-list does not count, and neither does a partial index or one of another access method (GiST, GIN, BRIN). Another
+list does not count, and neither does a partial index or one of another access method (GiST, GIN, BRIN: only btree and hash
+indexes are recognised, so a `btree_gist` or `btree_gin` equality index is not). Another
 index counts as the cover only if SC-INS15 does not report it itself, so when several unscanned indexes
 cover the same foreign key none of them is reported; SC-INS03 and SC-INS16 name the redundant ones. An
 index can also be reported by both SC-INS15 and SC-INS16 (a prefix of another index that is itself
@@ -322,7 +323,7 @@ Every table above rejects a key it does not define (`[inspect]`, `[inspect.plpgs
 `[[inspect.check]]` and the check files in `extra_rules`): the error names the key, so a misspelt
 threshold or list does not silently leave the default in force. `scythe inspect` exits 1 with that error
 before it connects or lists anything. `scythe lint`, whose live inspection is optional, prints it as a
-warning on standard error and runs without the `[inspect]` settings.
+warning on standard error and skips the live inspection for that run, without connecting to the database.
 
 `scythe inspect --explain <CHECK_ID>` prints a check's full rationale
 without connecting to a database, for both canonical `SC-INS*` and

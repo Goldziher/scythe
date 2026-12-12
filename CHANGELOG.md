@@ -53,8 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `table_bloat_min_size_bytes` and `table_bloat_min_dead_percent`), `SC-INS26`
   (sensitive columns exposed, with `sensitive_column_patterns`) and `SC-INS27`
   (`reg*` columns that block `pg_upgrade`) (issue #353). `SC-INS22`, `SC-INS23`
-  and `SC-INS26` count `SELECT` that `anon` or `authenticated` hold through role
-  membership or ownership (`has_table_privilege`), not only direct grants;
+  and `SC-INS26` count `SELECT` that `anon` or `authenticated` hold through a
+  role they inherit, or as owner (`has_table_privilege`), not only direct grants;
   column-level grants are not considered. `SC-INS26` matches the sensitive
   names as whole `_`-delimited words (`user_email` matches `email`,
   `emailaddress` does not, and camelCase names are not split). A partitioned
@@ -82,7 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not partial, is a btree or hash index, and the foreign-key columns are its
   first key columns, in any order: an index on `(b, a)` covers `(a, b)`, a
   column held only in `INCLUDE` does not, and neither does an invalid index, a
-  partial index or a BRIN, GiST or GIN index. `SC-INS15` applies the same rule
+  partial index or a BRIN, GiST or GIN index. Only btree and hash indexes are
+  recognised: a `btree_gist` or `btree_gin` index that supports equality
+  lookups does not count. `SC-INS15` applies the same rule
   to the index it might report and to the indexes that could stand in as the
   cover (issue #349).
 - `SC-INS10` names the schema the table is in instead of `public`, and reports a
@@ -90,7 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scythe inspect` exits 1 with the error when `[inspect]` in `scythe.toml` does
   not parse (an unknown key, an out-of-range value), instead of printing a
   warning and running with the defaults; `scythe lint` prints the same error as
-  a warning on standard error instead of dropping it silently.
+  a warning on standard error and skips the live inspection, without
+  connecting, instead of dropping the error and inspecting with the defaults.
 - Every message and remediation of the PostgreSQL checks that shows SQL quotes
   the objects in it (`"Order Items"`, `"open write"`, `"uuid-ossp"`), through
   `qualified_*` / `quoted_*` result columns. `SC-INS08` shows the identity
@@ -108,8 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they do not define, naming it, and an ID in `[inspect.severity_overrides]`
   that matches no check is an error naming it, instead of both being ignored
   (issue #349).
-- Library API: `CheckRegistry::apply_severity_overrides` returns a `Result`, and
-  `DbDriver` gains the provided method `skipped_checks`.
+- Library API: `CheckRegistry::apply_severity_overrides` returns a `Result`,
+  `DbDriver` gains the provided method `skipped_checks`, and `InspectError` is
+  `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
 - `SC-INS15` says the index has not been scanned "since at least" the start of
   statistics, and `SC-INS24` says the installed version differs from the
   default version, instead of implying an order (issue #349, issue #353).
@@ -127,6 +131,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pg_stat_statements` creates, extension tables, functions and sequences were
   reported by `SC-INS07` and by the other checks that read user-owned objects
   (issue #347).
+- A check that could not run, or a row source that failed to load, reports the
+  server's message once in its `could not be executed` or `could not be loaded`
+  warning; it was repeated.
 
 ## [0.21.1] - 2026-12-02
 
