@@ -5,15 +5,26 @@
 //! runner binds them to `$1`, `$2`, … so thresholds and schema lists reach the
 //! query as parameters and are never spliced into SQL text.
 
+use std::sync::OnceLock;
+
 use scythe_lint::audit::canonical_specs;
 use tokio_postgres::types::ToSql;
 
+use super::sources::PLPGSQL_CHECK_EXTENSION;
 use crate::config::{InspectConfig, PlpgsqlCheckConfig};
 use crate::error::InspectError;
 use crate::spec::CheckSpec;
 
-/// The extension `SC-INS20` / `SC-INS21` call into.
-const PLPGSQL_CHECK_EXTENSION: &str = "plpgsql_check";
+/// Every setting a check can list in `params`.
+const PARAM_NAMES: [&str; 7] = [
+    "api_schemas",
+    "unused_index_min_size_bytes",
+    "unused_index_min_stats_age_days",
+    "table_bloat_min_size_bytes",
+    "table_bloat_min_dead_percent",
+    "sensitive_column_patterns",
+    "unsupported_reg_types",
+];
 
 /// Smallest index, in bytes, `SC-INS15` reports as unused (1 MiB).
 pub const DEFAULT_UNUSED_INDEX_MIN_SIZE_BYTES: u64 = 1024 * 1024;
@@ -24,21 +35,6 @@ pub const DEFAULT_UNUSED_INDEX_MIN_STATS_AGE_DAYS: u32 = 7;
 pub const DEFAULT_TABLE_BLOAT_MIN_SIZE_BYTES: u64 = 10 * 1024 * 1024;
 /// Dead-tuple share, in percent, from which `SC-INS25` reports a table.
 pub const DEFAULT_TABLE_BLOAT_MIN_DEAD_PERCENT: u32 = 20;
-
-/// Every parameter name a check may list in `params`.
-pub const KNOWN_PARAMS: &[&str] = &[
-    "api_schemas",
-    "unused_index_min_size_bytes",
-    "unused_index_min_stats_age_days",
-    "table_bloat_min_size_bytes",
-    "table_bloat_min_dead_percent",
-    "sensitive_column_patterns",
-    "unsupported_reg_types",
-    "plpgsql_check_schemas",
-    "plpgsql_check_exclude_functions",
-    "plpgsql_check_extra_warnings",
-    "plpgsql_check_performance_warnings",
-];
 
 /// Settings the PostgreSQL checks read, with every default applied.
 #[derive(Debug, Clone)]
@@ -62,25 +58,42 @@ pub struct InspectSettings {
     pub plpgsql_check: PlpgsqlCheckConfig,
 }
 
-impl Default for InspectSettings {
-    fn default() -> Self {
-        Self {
+impl InspectSettings {
+    /// The default settings.
+    ///
+    /// # Errors
+    ///
+    /// [`InspectError::CanonicalMatcherList`] if an embedded audit rule the
+    /// default lists are shared with does not declare its list. The embedded
+    /// rules are fixed at build time and a test covers them, so this is a
+    /// defect in the build, never in the user's input.
+    pub fn try_default() -> Result<Self, InspectError> {
+        let lists = default_lists()?;
+        Ok(Self {
             api_schemas: Vec::new(),
             unused_index_min_size_bytes: DEFAULT_UNUSED_INDEX_MIN_SIZE_BYTES,
             unused_index_min_stats_age_days: DEFAULT_UNUSED_INDEX_MIN_STATS_AGE_DAYS,
             table_bloat_min_size_bytes: DEFAULT_TABLE_BLOAT_MIN_SIZE_BYTES,
             table_bloat_min_dead_percent: DEFAULT_TABLE_BLOAT_MIN_DEAD_PERCENT,
-            sensitive_column_patterns: canonical_matcher_list("SC-SEC07", "column_patterns"),
-            unsupported_reg_types: canonical_matcher_list("SC-MIG19", "disallowed"),
+            sensitive_column_patterns: lists.sensitive_column_patterns.clone(),
+            unsupported_reg_types: lists.unsupported_reg_types.clone(),
             plpgsql_check: PlpgsqlCheckConfig::default(),
-        }
+        })
     }
 }
 
-impl From<&InspectConfig> for InspectSettings {
-    fn from(config: &InspectConfig) -> Self {
-        let defaults = Self::default();
-        Self {
+impl TryFrom<&InspectConfig> for InspectSettings {
+    type Error = InspectError;
+
+    /// The settings `config` asks for, every key it leaves unset taking its
+    /// default.
+    ///
+    /// # Errors
+    ///
+    /// See [`InspectSettings::try_default`].
+    fn try_from(config: &InspectConfig) -> Result<Self, Self::Error> {
+        let defaults = Self::try_default()?;
+        Ok(Self {
             api_schemas: config.api_schemas.clone(),
             unused_index_min_size_bytes: config
                 .unused_index_min_size_bytes
@@ -101,7 +114,7 @@ impl From<&InspectConfig> for InspectSettings {
             },
             unsupported_reg_types: defaults.unsupported_reg_types,
             plpgsql_check: config.plpgsql_check.clone(),
-        }
+        })
     }
 }
 
@@ -112,8 +125,6 @@ pub enum SqlParam {
     Int(i64),
     /// Bound as `text[]`; cast the placeholder (`$1::text[]`).
     Text(Vec<String>),
-    /// Bound as `boolean`; cast the placeholder (`$1::boolean`).
-    Flag(bool),
 }
 
 impl SqlParam {
@@ -122,7 +133,6 @@ impl SqlParam {
         match self {
             Self::Int(value) => value,
             Self::Text(values) => values,
-            Self::Flag(value) => value,
         }
     }
 }
@@ -146,8 +156,7 @@ impl InspectSettings {
         spec.requires_extension.as_deref() != Some(PLPGSQL_CHECK_EXTENSION) || self.plpgsql_check.enabled
     }
 
-    /// Resolve the parameter `name`, or `None` when it is not one of
-    /// [`KNOWN_PARAMS`].
+    /// Resolve the parameter `name`, or `None` when no setting has that name.
     pub fn param(&self, name: &str) -> Option<SqlParam> {
         Some(match name {
             "api_schemas" => SqlParam::Text(self.effective_api_schemas()),
@@ -157,10 +166,6 @@ impl InspectSettings {
             "table_bloat_min_dead_percent" => SqlParam::Int(i64::from(self.table_bloat_min_dead_percent)),
             "sensitive_column_patterns" => SqlParam::Text(self.sensitive_column_patterns.clone()),
             "unsupported_reg_types" => SqlParam::Text(self.unsupported_reg_types.clone()),
-            "plpgsql_check_schemas" => SqlParam::Text(self.plpgsql_check.schemas.clone()),
-            "plpgsql_check_exclude_functions" => SqlParam::Text(self.plpgsql_check.exclude_functions.clone()),
-            "plpgsql_check_extra_warnings" => SqlParam::Flag(self.plpgsql_check.extra_warnings),
-            "plpgsql_check_performance_warnings" => SqlParam::Flag(self.plpgsql_check.performance_warnings),
             _ => return None,
         })
     }
@@ -169,8 +174,8 @@ impl InspectSettings {
     ///
     /// # Errors
     ///
-    /// [`InspectError::UnknownCheckParameter`] for a name outside
-    /// [`KNOWN_PARAMS`].
+    /// [`InspectError::UnknownCheckParameter`] for a name [`InspectSettings::param`]
+    /// does not resolve.
     pub fn bind(&self, check_id: &str, names: &[String]) -> Result<Vec<SqlParam>, InspectError> {
         names
             .iter()
@@ -188,26 +193,67 @@ fn saturating_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// Whether `name` is a setting a check can list in `params`.
+pub fn is_known_param(name: &str) -> bool {
+    PARAM_NAMES.contains(&name)
+}
+
+/// The lists the default settings share with the static audit rules.
+struct DefaultLists {
+    sensitive_column_patterns: Vec<String>,
+    unsupported_reg_types: Vec<String>,
+}
+
+/// The `(rule, key)` of the list that was missing, when loading failed.
+type MissingList = (&'static str, &'static str);
+
+/// The shared lists, read from the embedded audit rules once per process.
+fn default_lists() -> Result<&'static DefaultLists, InspectError> {
+    static LISTS: OnceLock<Result<DefaultLists, MissingList>> = OnceLock::new();
+    LISTS
+        .get_or_init(load_default_lists)
+        .as_ref()
+        .map_err(|(rule_id, key)| InspectError::CanonicalMatcherList {
+            rule_id: (*rule_id).to_string(),
+            key: (*key).to_string(),
+        })
+}
+
+fn load_default_lists() -> Result<DefaultLists, MissingList> {
+    let column_patterns = ("SC-SEC07", "column_patterns");
+    let disallowed = ("SC-MIG19", "disallowed");
+    Ok(DefaultLists {
+        sensitive_column_patterns: canonical_matcher_list(column_patterns.0, column_patterns.1)
+            .ok_or(column_patterns)?,
+        unsupported_reg_types: canonical_matcher_list(disallowed.0, disallowed.1).ok_or(disallowed)?,
+    })
+}
+
 /// A string list from a canonical audit rule's `matcher_args`, so a live check
-/// and its static twin share one list instead of two copies.
-fn canonical_matcher_list(rule_id: &str, key: &str) -> Vec<String> {
-    canonical_specs()
-        .into_iter()
-        .find(|spec| spec.id == rule_id)
-        .and_then(|spec| spec.matcher_args.get(key).and_then(toml::Value::as_array).cloned())
-        .unwrap_or_else(|| panic!("canonical audit rule {rule_id} must declare matcher_args.{key}"))
-        .iter()
-        .filter_map(|value| value.as_str().map(str::to_string))
-        .collect()
+/// and its static twin share one list instead of two copies. `None` when the
+/// rule or the list is absent.
+fn canonical_matcher_list(rule_id: &str, key: &str) -> Option<Vec<String>> {
+    let spec = canonical_specs().into_iter().find(|spec| spec.id == rule_id)?;
+    let values = spec.matcher_args.get(key)?.as_array()?;
+    Some(
+        values
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn defaults() -> InspectSettings {
+        InspectSettings::try_default().expect("the embedded audit rules declare both lists")
+    }
+
     #[test]
     fn defaults_share_the_static_rules_lists() {
-        let settings = InspectSettings::default();
+        let settings = defaults();
         assert!(settings.sensitive_column_patterns.contains(&"password".to_string()));
         assert!(settings.sensitive_column_patterns.contains(&"api_key".to_string()));
         assert!(settings.unsupported_reg_types.contains(&"regproc".to_string()));
@@ -216,7 +262,7 @@ mod tests {
 
     #[test]
     fn effective_api_schemas_falls_back_to_public() {
-        let mut settings = InspectSettings::default();
+        let mut settings = defaults();
         assert_eq!(settings.effective_api_schemas(), vec!["public".to_string()]);
         settings.api_schemas = vec!["api".to_string(), "public".to_string()];
         assert_eq!(
@@ -226,16 +272,53 @@ mod tests {
     }
 
     #[test]
-    fn every_known_param_resolves() {
-        let settings = InspectSettings::default();
-        for name in KNOWN_PARAMS {
-            assert!(settings.param(name).is_some(), "{name} must resolve");
+    fn every_param_a_canonical_check_lists_resolves() {
+        let registry = crate::registry::CheckRegistry::canonical();
+        let settings = defaults();
+        let mut listed = 0;
+        for spec in registry.for_engine("postgres") {
+            for name in &spec.params {
+                listed += 1;
+                assert!(settings.param(name).is_some(), "{}: {name} must resolve", spec.id);
+                assert!(is_known_param(name), "{}: {name} must be known", spec.id);
+            }
+        }
+        assert!(listed > 0, "the canonical checks bind at least one parameter");
+        assert!(!is_known_param("no_such_setting"));
+    }
+
+    #[test]
+    fn every_known_param_name_resolves_and_nothing_else_does() {
+        let settings = defaults();
+        for name in PARAM_NAMES {
+            assert!(settings.param(name).is_some(), "{name} is listed but does not resolve");
+            assert!(is_known_param(name));
+        }
+        for name in [
+            "no_such_setting",
+            "plpgsql_check_schemas",
+            "plpgsql_check_extra_warnings",
+        ] {
+            assert!(settings.param(name).is_none(), "{name} must not resolve");
+            assert!(!is_known_param(name));
         }
     }
 
     #[test]
+    fn try_default_loads_the_lists_the_static_rules_share() {
+        let settings = InspectSettings::try_default().expect("the embedded audit rules declare both lists");
+        assert!(settings.unsupported_reg_types.contains(&"regproc".to_string()));
+        assert_eq!(
+            canonical_matcher_list("SC-MIG19", "disallowed"),
+            Some(settings.unsupported_reg_types)
+        );
+        assert_eq!(canonical_matcher_list("SC-MIG19", "no_such_key"), None);
+        assert_eq!(canonical_matcher_list("SC-NO-SUCH-RULE", "disallowed"), None);
+    }
+
+    #[test]
     fn bind_resolves_in_order_and_rejects_an_unknown_name() {
-        let settings = InspectSettings::default();
+        let settings = defaults();
 
         let bound = settings
             .bind(
@@ -270,7 +353,7 @@ mod tests {
             api_schemas: vec!["api".to_string()],
             ..InspectConfig::default()
         };
-        let settings = InspectSettings::from(&config);
+        let settings = InspectSettings::try_from(&config).expect("defaults load");
         assert_eq!(settings.unused_index_min_size_bytes, 0);
         assert_eq!(settings.table_bloat_min_dead_percent, 50);
         assert_eq!(settings.api_schemas, vec!["api".to_string()]);
@@ -285,7 +368,7 @@ mod tests {
     fn oversized_byte_thresholds_saturate_instead_of_wrapping() {
         let settings = InspectSettings {
             unused_index_min_size_bytes: u64::MAX,
-            ..InspectSettings::default()
+            ..defaults()
         };
         assert_eq!(
             settings.param("unused_index_min_size_bytes"),

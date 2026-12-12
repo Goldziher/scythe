@@ -999,7 +999,13 @@ fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_overrid
         }
     };
 
-    let mut driver = build_driver_with_config(engine, registry, &inspect_config);
+    let mut driver = match build_driver_with_config(engine, registry, &inspect_config) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("scythe lint: warning: failed to configure the inspect driver: {e}");
+            return Vec::new();
+        }
+    };
 
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(r) => r,

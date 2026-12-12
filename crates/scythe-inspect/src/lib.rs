@@ -53,7 +53,7 @@ pub mod unsupported;
 pub mod verify;
 
 pub use config::{InspectConfig, PlpgsqlCheckConfig, SuppressionRule, parse_inspect_section};
-pub use driver::{CheckCatalogEntry, DbDriver};
+pub use driver::{CheckCatalogEntry, DbDriver, SkippedCheck, skipped_notes};
 pub use duckdb::execute_duckdb_schema_files;
 pub use error::{InspectError, SchemaExecutionErrorCategory};
 pub use mysql::{MySqlCatalogSource, MySqlDriver};

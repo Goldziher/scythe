@@ -53,10 +53,10 @@ Scythe ships 27 PostgreSQL checks across three categories (`performance`, `secur
 | SC-INS11 | unlogged-table-in-prod | reliability | warn | `UNLOGGED` table — all data is discarded on crash or unclean shutdown. |
 | SC-INS12 | partition-without-default | reliability | warn | Partitioned table has no `DEFAULT` partition — out-of-range inserts fail at runtime. |
 | SC-INS13 | sequence-overflow-risk | reliability | warn | Sequence has consumed over 70% of its range — approaching overflow. |
-| SC-INS14 | invalid-index | reliability | error | Index left invalid or not ready by a failed `CREATE INDEX CONCURRENTLY` — costs writes, serves no reads. |
-| SC-INS15 | unused-index | performance | warn | Index with no recorded scan over a long enough statistics window, excluding unique, primary-key, exclusion and constraint-backing indexes. |
-| SC-INS16 | redundant-prefix-index | performance | warn | Index whose key columns are a leading prefix of another index on the same table (same access method, operator classes, collations, sort options, predicate and expressions). |
-| SC-INS17 | rls-policy-always-true | security | error | Permissive policy with an always-true `USING` / `WITH CHECK` clause on a write command. Live twin of `SC-RLS02`. |
+| SC-INS14 | invalid-index | reliability | error | Index left invalid or not ready by a failed `CREATE INDEX CONCURRENTLY` — costs writes, serves no reads. An index a build is still creating is skipped. |
+| SC-INS15 | unused-index | performance | warn | Index with no recorded scan over a long enough statistics window, excluding unique, primary-key, exclusion and constraint-backing indexes and the last index covering a foreign key. |
+| SC-INS16 | redundant-prefix-index | performance | warn | Btree index whose key columns are a leading prefix of another index on the same table (same operator classes, collations, sort options, predicate and expressions; its `INCLUDE` columns held by the longer index). |
+| SC-INS17 | rls-policy-always-true | security | error | Permissive policy with an always-true `USING` / `WITH CHECK` clause on a write command. Live twin of `SC-RLS02`. A warning when no PUBLIC, `anon` or `authenticated` role can reach the policy. |
 | SC-INS18 | rls-policy-references-user-metadata | security | error | Policy that reads `user_metadata`, an end-user-editable JWT claim. Live twin of `SC-RLS01`. |
 | SC-INS19 | rls-policy-uncached-auth-function | performance | warn | Policy that calls `auth.uid()`, `auth.jwt()`, `auth.role()`, `auth.email()` or `current_setting()` without `(select …)`. Live twin of `SC-RLS03`. |
 | SC-INS20 | plpgsql-function-error | reliability | error | Error found in a PL/pgSQL function body by `plpgsql_check`. Skipped when the extension is not installed. |
@@ -68,8 +68,34 @@ Scythe ships 27 PostgreSQL checks across three categories (`performance`, `secur
 | SC-INS26 | sensitive-columns-exposed | security | error | Table in an API-exposed schema with credential or PII-looking columns, RLS disabled and `SELECT` granted to `anon`, `authenticated` or `PUBLIC`. |
 | SC-INS27 | unsupported-reg-types-live | reliability | error | Live column of a `reg*` type other than `regclass` — blocks `pg_upgrade`. Live twin of `SC-MIG19`. |
 
-SC-INS01–03 are clean-room reimplementations of the equivalent supabase/splinter lints (0001, 0006,
-0009). See `ATTRIBUTIONS.md`.
+Many of these checks follow detection ideas from the lint catalog of the splinter project; each is a
+clean-room reimplementation, and none copies its source. See `ATTRIBUTIONS.md`.
+
+Where a message or a remediation shows SQL, the objects in it are quoted the way PostgreSQL needs
+(`"Order Items"`, `"open write"`, `"uuid-ossp"`), so the statement can be pasted and run as it stands.
+
+### Read-only session
+
+`scythe inspect` guarantees that it writes nothing. It runs every check inside its own
+`BEGIN READ ONLY` transaction, rolled back when the check ends, and also sets
+`default_transaction_read_only = on` for the session. No startup parameter is sent, so connection
+poolers that reject unknown startup parameters still work. The server refuses any statement that
+would write, in a built-in or a user-defined check, and a check cannot switch the mode back: a
+transaction's read-only mode cannot be raised once it has run a query.
+
+That is all it guarantees. A function with an effect outside the transaction (for example
+`pg_terminate_backend()`, `pg_cancel_backend()` or `pg_advisory_lock()`) is not blocked, so review a
+user-defined check before running it.
+
+### Skipped checks
+
+A check that needs an extension the inspected database lacks (SC-INS20 and SC-INS21 need
+`plpgsql_check`) is skipped without a finding or a warning, and `scythe inspect` prints one note per
+reason on standard error, for example ``scythe-inspect: note: SC-INS20, SC-INS21 skipped: the
+`plpgsql_check` extension is not installed in the inspected database``. A clean report from a run that
+skipped a check did not look at what the check covers. The note is on standard error because the
+`--format json` and `--format sarif` documents carry findings only; adding a skipped-checks entry to
+them would change their shape for every consumer.
 
 ### Extension-owned objects
 
@@ -81,8 +107,17 @@ SC-INS09 and SC-INS24, which are about the extensions themselves, look at them.
 ### Index health (SC-INS14–16)
 
 SC-INS14 and SC-INS16 are catalog-only. SC-INS14 skips indexes on a partitioned parent, which stay
-invalid by design until every partition has an attached index; an index still being built by a
-concurrent `CREATE INDEX` also shows up until the build ends.
+invalid by design until every partition has an attached index, and any index with a row in
+`pg_stat_progress_create_index`: a concurrent build is invalid until it ends, so only an index no
+build is working on is reported. A role without `pg_read_all_stats` (and not a superuser) cannot see
+the progress of builds that other roles run, so it cannot exclude those; its findings then end with a
+note saying so. Check that no build is still running before dropping the index.
+
+SC-INS16 compares btree indexes only. The shorter index must have the same operator classes,
+collations and sort options on the shared key columns and the same partial-index predicate, and every
+`INCLUDE` column of it must be a key or `INCLUDE` column of the longer one. Expressions are compared
+as a whole list: `(lower(a))` is reported against `(lower(a), b)` but not against
+`(lower(a), upper(b))`. Indexes on a partitioned parent are skipped.
 
 SC-INS15 reads `pg_stat_user_indexes.idx_scan` and has three caveats:
 
@@ -94,7 +129,15 @@ SC-INS15 reads `pg_stat_user_indexes.idx_scan` and has three caveats:
 - Only indexes of at least `unused_index_min_size_bytes` are reported.
 
 Unique, primary-key, exclusion, replica-identity and constraint-backing indexes are never reported,
-because they enforce something even when no query scans them.
+because they enforce something even when no query scans them. Neither is an index that covers a
+foreign key unless another valid index covers it too: dropping the last cover would turn every delete
+on the referenced table into a sequential scan. An index covers a foreign key by the rule SC-INS01 uses:
+it is valid and the foreign-key columns are its first key columns, in any order (an index on `(b, a)`
+covers a foreign key on `(a, b)`); a column that is only in the `INCLUDE` list does not count. Another
+index counts as the cover only if SC-INS15 does not report it itself, so when several unscanned indexes
+cover the same foreign key none of them is reported; SC-INS03 and SC-INS16 name the redundant ones. An
+index can also be reported by both SC-INS15 and SC-INS16 (a prefix of another index that is itself
+unused): drop one, then run the check again before dropping the other.
 
 ### RLS policy contents (SC-INS17–19)
 
@@ -102,10 +145,14 @@ The policies are read from the catalog and judged with the same predicates `scyt
 `CREATE POLICY` statements (`SC-RLS01`–`SC-RLS03`), so a policy created outside your committed DDL —
 by an ORM, a dashboard or a hand-run script — is checked too. SC-INS17 looks at permissive policies on
 write commands only: a `SELECT` policy with `USING (true)` is a common, deliberate pattern, and
-`USING (false)` or `USING (NULL)` denies every row. SC-INS19 recognises a helper by its
+`USING (false)` or `USING (NULL)` denies every row. A literal compared with itself is a tautology
+whatever its casts (`'a'::text = 'a'::text`). SC-INS17 is an error when the policy applies to PUBLIC or to a
+role whose privileges `anon` or `authenticated` inherits (`pg_has_role(..., 'USAGE')`: a member that does
+not inherit, a `NOINHERIT` role or a grant with `INHERIT FALSE`, does not count), and a warning when only
+other roles can reach it (or when neither API role exists, for a policy that is not for PUBLIC). SC-INS19 recognises a helper by its
 schema-qualified name; PostgreSQL deparses a name unqualified when its schema is on the `search_path`,
 so a helper reached that way is not recognised. A policy whose expression cannot be parsed is reported
-as a warning naming it, not skipped.
+as one warning naming it, whichever checks read it, and is not skipped.
 
 ### plpgsql_check (SC-INS20–21)
 
@@ -113,15 +160,25 @@ When the `plpgsql_check` extension is installed in the inspected database, `scyt
 every PL/pgSQL function and trigger function outside system schemas, and reports its diagnostics:
 `error` level as SC-INS20, every other level (`warning`, `performance`, `extra`, `security`) as
 SC-INS21. Security-level findings are prefixed with `security:`. When the extension is absent, both
-checks are skipped without a finding or a warning; scythe never installs it. The extension's functions
-must be on the connection's `search_path`. Configure it under `[inspect.plpgsql_check]` (below).
+checks are skipped (see Skipped checks above); scythe never installs it. The extension is called
+through the schema it is installed in, wherever that is on the `search_path`, and runs under the
+inspecting role: what that role cannot read, the extension cannot analyse, so run the inspection with a
+role that can read the functions' tables. Configure it under `[inspect.plpgsql_check]` (below).
+
+The extension is called once per function, shared by both checks. A function it fails on is reported by
+SC-INS21 at level `not checked`, with the reason, and does not hide the diagnostics of any other function.
+A trigger function used by several triggers is checked once, against one of its tables, and its findings
+name that table.
 
 ### API-exposed schemas (SC-INS22, 23, 26)
 
 SC-INS22, SC-INS23 and SC-INS26 apply to the schemas listed in `api_schemas` (default `public`), and
-treat a table as readable when `anon`, `authenticated` or `PUBLIC` holds `SELECT` on it. SC-INS26 looks
-for column names containing any of `sensitive_column_patterns`; the default list is the one `SC-SEC07`
-uses.
+treat a table as readable when `PUBLIC` holds `SELECT` on it, or when `anon` or `authenticated` does,
+directly, through a role it inherits, or as the owner (`has_table_privilege`). Column-level grants are
+not considered. SC-INS26 looks for column names that hold any of `sensitive_column_patterns` as a whole
+word, where words are separated by `_` (`user_email` matches `email`; `emailaddress` does not, and
+camelCase names such as `userEmail` are not split into words); the default list is the one `SC-SEC07`
+uses. A partitioned table is reported once, as the parent, not once per partition.
 
 ### Table bloat (SC-INS25)
 
@@ -232,10 +289,10 @@ WHERE c.relkind = 'r' AND n.nspname = 'app'
   without RLS), SC-INS22, SC-INS23 and SC-INS26. Defaults to `["public"]` when empty.
 - `unused_index_min_size_bytes` — smallest index SC-INS15 reports. Default 1 MiB.
 - `unused_index_min_stats_age_days` — days of statistics SC-INS15 needs before it trusts a zero scan
-  count. Default 7.
+  count. Default 7; at most 36500. Values outside a range are rejected when `scythe.toml` loads.
 - `table_bloat_min_size_bytes` — smallest table SC-INS25 reports. Default 10 MiB.
 - `table_bloat_min_dead_percent` — dead-tuple share, in percent, from which SC-INS25 reports a table.
-  Default 20.
+  Default 20; at most 100.
 - `sensitive_column_patterns` — column-name fragments SC-INS26 treats as sensitive. Empty uses the list
   `SC-SEC07` ships with.
 - `[inspect.plpgsql_check]` — how SC-INS20 and SC-INS21 run `plpgsql_check`: `enabled` (default `true`;
@@ -246,14 +303,21 @@ WHERE c.relkind = 'r' AND n.nspname = 'app'
   `scythe.toml`.
 - `[inspect.severity_overrides]` — per-check severity override keyed by
   check ID. Value is `"warn"`, `"error"`, or `"off"`; `"off"` removes the
-  check from the active set.
+  check from the active set. An ID that matches no check (built-in, `[[inspect.check]]` or
+  `extra_rules`) is an error naming it, so a misspelt ID cannot leave a check at its default.
 - `[[inspect.suppression]]` — suppresses matching findings. A finding is
   suppressed when every `Some` field matches: `rule` (required), `schema`
   (matches a row binding whose name contains `"schema"`), `object` (matches
   a row binding whose name contains `"name"`).
 - `[[inspect.check]]` — inline user-defined checks. IDs must be prefixed
   `USER-INS-`; every `{binding}` placeholder in `message` must exist as a
-  column in the check's `sql`. Both are validated when `scythe.toml` loads.
+  column in the check's `sql`; `params`, `analyzer`, `source` and `requires_extension`, when used, must
+  name a setting, analyzer, row source and extension that exist. All are validated when `scythe.toml`
+  loads.
+
+Every table above rejects a key it does not define (`[inspect]`, `[inspect.plpgsql_check]`,
+`[[inspect.check]]` and the check files in `extra_rules`): the error names the key, so a misspelt
+threshold or list does not silently leave the default in force.
 
 `scythe inspect --explain <CHECK_ID>` prints a check's full rationale
 without connecting to a database, for both canonical `SC-INS*` and
@@ -351,6 +415,6 @@ inspect` does ("does my live database have an operational problem?").
 | **3** | shipped | MySQL/MariaDB driver + initial check pack | PG + MySQL/MariaDB | SC-INS-MY01..04 |
 | **4** | shipped | Index health, live RLS policy contents, `plpgsql_check`, remaining generic checks (unused index and table bloat read `pg_stat_user_*`) | PG | SC-INS14..27 |
 
-All phases are implemented; phase 2 landed as `scythe check --database-url` rather than as an
-`inspect` check (see the note above). Phase 3 shipped with 4 checks, not the 6 originally scoped.
-Slow-query analysis via `pg_stat_statements` is not implemented.
+Every phase above has shipped; phase 2 landed as `scythe check --database-url` rather than as an
+`inspect` check (see the note above), and phase 3 shipped with 4 checks, not the 6 originally scoped.
+What is not implemented is slow-query analysis via `pg_stat_statements`, which no phase covers.

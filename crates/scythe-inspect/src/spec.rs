@@ -65,7 +65,12 @@ pub struct CheckFile {
 }
 
 /// Metadata for a single live-DB catalog check, as stored in TOML.
+///
+/// A key the struct does not name is an error, not ignored: a misspelt
+/// `requires_extension` or `object_binding` would otherwise change nothing and
+/// say nothing.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckSpec {
     /// Unique identifier, e.g. `"SC-INS01"` or `"USER-INS-001"`.
     pub id: String,
@@ -130,10 +135,18 @@ pub struct CheckSpec {
 
     /// Settings bound, in order, to the SQL's `$1`, `$2`, … placeholders.
     ///
-    /// Names come from `postgres::settings::KNOWN_PARAMS`. Thresholds and
+    /// Names are the settings [`InspectSettings::param`](crate::postgres::InspectSettings::param) resolves. Thresholds and
     /// schema lists reach the query as bind parameters, never as spliced text.
     #[serde(default)]
     pub params: Vec<String>,
+
+    /// Name of a shared row source (`postgres::sources`) the SQL reads.
+    ///
+    /// The source runs once per inspection however many checks name it. Its rows
+    /// reach the SQL as one more `text[]` bind parameter of JSON documents, bound
+    /// after every entry of `params` (read it with `unnest($n::text[])`).
+    #[serde(default)]
+    pub source: Option<String>,
 
     /// An extension the check's SQL calls into.
     ///
@@ -193,6 +206,20 @@ pub enum SpecValidationError {
          `[[inspect.suppression]] object = \"…\"` has a column to compare against"
     )]
     MissingObjectBinding { check_id: String },
+    /// `params` names a setting the PostgreSQL driver cannot bind.
+    #[error("check {check_id:?}: unknown parameter {parameter:?} — it is not one of the settings a check can bind")]
+    UnknownParameter { check_id: String, parameter: String },
+    /// `analyzer` names a row analyzer the PostgreSQL driver does not have.
+    #[error("check {check_id:?}: unknown analyzer {analyzer:?}")]
+    UnknownAnalyzer { check_id: String, analyzer: String },
+    /// `source` names a shared row source the PostgreSQL driver does not have.
+    #[error("check {check_id:?}: unknown row source {row_source:?}")]
+    UnknownSource { check_id: String, row_source: String },
+    /// `requires_extension` is not a plausible extension name.
+    #[error(
+        "check {check_id:?}: requires_extension {extension:?} is not an extension name (letters, digits, `_` and `-`)"
+    )]
+    InvalidExtensionName { check_id: String, extension: String },
 }
 
 impl CheckSpec {
@@ -207,6 +234,71 @@ impl CheckSpec {
         }
         Ok(())
     }
+
+    /// Validate a user-supplied check in full: its ID, the placeholders and
+    /// bindings its SQL must satisfy, and the names it hands to the runner.
+    pub fn validate_user_definition(&self) -> Result<(), SpecValidationError> {
+        self.validate_user_check()?;
+        validate_message_bindings(self)?;
+        validate_suppression_bindings(self, false)?;
+        validate_runtime_references(self)
+    }
+}
+
+/// Whether `name` is plausible as an extension name: non-empty, and only
+/// letters, digits, `_` and `-`.
+fn is_extension_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Validate that the parameters, analyzer, row source and extension a
+/// PostgreSQL check names exist.
+///
+/// Checked when the registry loads, because the failure it prevents surfaces
+/// only when a database is inspected: the check degrades to a "could not be
+/// executed" warning on every run. Checks that do not target PostgreSQL are
+/// skipped; these keys are features of that driver alone.
+pub fn validate_runtime_references(spec: &CheckSpec) -> Result<(), SpecValidationError> {
+    if !spec.engines.iter().any(|engine| engine == "postgres") {
+        return Ok(());
+    }
+    let check_id = || spec.id.clone();
+
+    if let Some(parameter) = spec
+        .params
+        .iter()
+        .find(|name| !crate::postgres::settings::is_known_param(name))
+    {
+        return Err(SpecValidationError::UnknownParameter {
+            check_id: check_id(),
+            parameter: parameter.clone(),
+        });
+    }
+    if let Some(analyzer) = spec.analyzer.as_deref()
+        && crate::postgres::analyzers::lookup(analyzer).is_none()
+    {
+        return Err(SpecValidationError::UnknownAnalyzer {
+            check_id: check_id(),
+            analyzer: analyzer.to_string(),
+        });
+    }
+    if let Some(source) = spec.source.as_deref()
+        && !crate::postgres::sources::is_known(source)
+    {
+        return Err(SpecValidationError::UnknownSource {
+            check_id: check_id(),
+            row_source: source.to_string(),
+        });
+    }
+    if let Some(extension) = spec.requires_extension.as_deref()
+        && !is_extension_name(extension)
+    {
+        return Err(SpecValidationError::InvalidExtensionName {
+            check_id: check_id(),
+            extension: extension.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Extract all `{var}` placeholder names from a message template string.
@@ -406,6 +498,14 @@ pub enum ConfigError {
         check_id: String,
         reason: String,
     },
+    #[error("invalid [inspect] setting `{key}` in '{path}': {reason}")]
+    InvalidSetting {
+        path: String,
+        key: &'static str,
+        reason: String,
+    },
+    #[error("[inspect.severity_overrides] names no such check: {}", .check_ids.join(", "))]
+    UnknownSeverityOverride { check_ids: Vec<String> },
 }
 
 /// Parse a TOML check file from an in-memory string.
@@ -461,6 +561,7 @@ mod tests {
             params: Vec::new(),
             requires_extension: None,
             analyzer: None,
+            source: None,
         }
     }
 
@@ -631,6 +732,30 @@ mod tests {
     }
 
     #[test]
+    fn a_check_file_key_that_is_not_a_field_is_an_error_naming_it() {
+        let content = r#"
+schema_version = 1
+
+[[check]]
+id          = "USER-INS-001"
+name        = "typo"
+category    = "schema"
+severity    = "warn"
+engines     = ["postgres"]
+description = "test"
+requires_extensions = "plpgsql_check"
+message     = "m"
+sql         = "SELECT 1 AS x"
+"#;
+        let error = parse_check_file(content, "typo.toml").unwrap_err();
+        assert!(matches!(error, ConfigError::Toml { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("unknown field `requires_extensions`"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn validate_user_check_requires_prefix() {
         let spec = make_spec("BAD-001", "msg", "SELECT 1 AS x");
         let err = spec.validate_user_check().unwrap_err();
@@ -649,5 +774,65 @@ mod tests {
     fn validate_user_check_accepts_valid_user_id() {
         let spec = make_spec("USER-INS-001", "msg {x}", "SELECT 1 AS x");
         assert!(spec.validate_user_check().is_ok());
+    }
+
+    #[test]
+    fn validate_runtime_references_names_the_unknown_reference() {
+        let cases = [
+            (
+                "parameter",
+                "check \"USER-INS-001\": unknown parameter \"no_such_setting\" — it is not one of the settings a check can bind",
+            ),
+            ("analyzer", "check \"USER-INS-001\": unknown analyzer \"no_such_name\""),
+            ("source", "check \"USER-INS-001\": unknown row source \"no_such_name\""),
+            (
+                "extension",
+                "check \"USER-INS-001\": requires_extension \"bad name; DROP\" is not an extension name (letters, digits, `_` and `-`)",
+            ),
+        ];
+        for (kind, expected) in cases {
+            let mut spec = make_spec("USER-INS-001", "msg {x}", "SELECT 1 AS x");
+            match kind {
+                "parameter" => spec.params = vec!["api_schemas".to_string(), "no_such_setting".to_string()],
+                "analyzer" => spec.analyzer = Some("no_such_name".to_string()),
+                "source" => spec.source = Some("no_such_name".to_string()),
+                _ => spec.requires_extension = Some("bad name; DROP".to_string()),
+            }
+            let error = validate_runtime_references(&spec).expect_err(kind);
+            assert_eq!(error.to_string(), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn validate_runtime_references_accepts_known_names_and_skips_other_engines() {
+        let mut spec = make_spec("USER-INS-001", "msg {x}", "SELECT 1 AS x");
+        spec.params = vec!["api_schemas".to_string()];
+        spec.analyzer = Some("rls_always_true".to_string());
+        spec.source = Some("policies".to_string());
+        spec.requires_extension = Some("plpgsql_check".to_string());
+        assert!(validate_runtime_references(&spec).is_ok());
+
+        let mut mysql = make_spec("USER-INS-002", "msg {x}", "SELECT 1 AS x");
+        mysql.engines = vec!["mysql".to_string()];
+        mysql.params = vec!["no_such_setting".to_string()];
+        assert!(validate_runtime_references(&mysql).is_ok());
+    }
+
+    #[test]
+    fn validate_user_definition_runs_every_validation() {
+        let mut spec = make_spec("USER-INS-001", "msg {x}", "SELECT 1 AS x");
+        assert!(spec.validate_user_definition().is_ok());
+
+        spec.params = vec!["no_such_setting".to_string()];
+        assert!(matches!(
+            spec.validate_user_definition(),
+            Err(SpecValidationError::UnknownParameter { .. })
+        ));
+
+        let bad_id = make_spec("SC-INS01", "msg {x}", "SELECT 1 AS x");
+        assert!(matches!(
+            bad_id.validate_user_definition(),
+            Err(SpecValidationError::MissingUserPrefix(_))
+        ));
     }
 }

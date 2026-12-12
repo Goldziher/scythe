@@ -226,21 +226,31 @@ pub enum InspectError {
         analyzer: String,
     },
 
-    /// A row-level security policy's expression could not be analysed.
-    ///
-    /// The policy is neither reported as clean nor dropped from the run: it
-    /// becomes a warning that names it, so an expression the parser does not
-    /// understand is visible instead of silently passing.
-    #[error("check {check_id}: could not analyse policy `{policy}` on `{table}`: {detail}")]
-    PolicyExpression {
-        /// ID of the check that analysed the policy.
+    /// A check names a shared row source this driver does not implement.
+    #[error("check {check_id}: unknown row source `{row_source}`")]
+    UnknownRowSource {
+        /// ID of the check that named the source.
         check_id: String,
-        /// Policy name.
-        policy: String,
-        /// Schema-qualified table the policy belongs to.
-        table: String,
-        /// Why the expression could not be analysed.
-        detail: String,
+        /// The source name as the check wrote it.
+        row_source: String,
+    },
+
+    /// A result row carried a `finding_severity` value that is not a severity.
+    #[error("check {check_id}: `finding_severity` is `{value}`, expected `warn` or `error`")]
+    InvalidRowSeverity {
+        /// ID of the check whose row carried the value.
+        check_id: String,
+        /// The value as the row carried it.
+        value: String,
+    },
+
+    /// A canonical audit rule the default settings read has no such list.
+    #[error("the embedded audit rule {rule_id} declares no `matcher_args.{key}` list")]
+    CanonicalMatcherList {
+        /// The audit rule the list is shared with.
+        rule_id: String,
+        /// The `matcher_args` key that was absent.
+        key: String,
     },
 
     /// Two objects in the committed DDL reduce to the same schema-drift
@@ -388,22 +398,17 @@ mod tests {
     }
 
     #[test]
-    fn should_name_the_policy_and_table_when_a_policy_cannot_be_analysed() {
-        let error = InspectError::PolicyExpression {
+    fn should_name_the_check_and_value_when_a_row_severity_is_invalid() {
+        let error = InspectError::InvalidRowSeverity {
             check_id: "SC-INS17".to_string(),
-            policy: "open_write".to_string(),
-            table: "app.notes".to_string(),
-            detail: "sql parser error: Expected: an expression".to_string(),
+            value: "loud".to_string(),
         };
         assert_eq!(
             error.to_string(),
-            "check SC-INS17: could not analyse policy `open_write` on `app.notes`: \
-             sql parser error: Expected: an expression"
+            "check SC-INS17: `finding_severity` is `loud`, expected `warn` or `error`"
         );
     }
 
-    /// The variant is shared across drivers — a MySQL check's error must name
-    /// `mysql`, not carry over PostgreSQL's label.
     #[test]
     fn should_name_the_engine_that_reported_an_unrenderable_type() {
         let error = InspectError::UnrenderableBinding {

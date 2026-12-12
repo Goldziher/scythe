@@ -49,9 +49,15 @@ use serde::Deserialize;
 
 use scythe_lint::types::Severity;
 
-use crate::spec::{
-    CheckSpec, ConfigError, load_checks_from_file, validate_message_bindings, validate_suppression_bindings,
-};
+use crate::spec::{CheckSpec, ConfigError, SpecValidationError, load_checks_from_file};
+
+/// Largest `table_bloat_min_dead_percent`: a share of dead tuples cannot exceed
+/// 100%.
+pub const MAX_TABLE_BLOAT_DEAD_PERCENT: u32 = 100;
+
+/// Longest `unused_index_min_stats_age_days` (100 years). A larger window is
+/// never satisfiable and would overflow the `interval` the query builds from it.
+pub const MAX_UNUSED_INDEX_STATS_AGE_DAYS: u32 = 36_500;
 
 /// A single suppression rule from `[[inspect.suppression]]`.
 ///
@@ -83,7 +89,7 @@ pub struct SuppressionRule {
 /// The extension is never installed by scythe; with it absent both checks are
 /// skipped whatever this says.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PlpgsqlCheckConfig {
     /// `false` turns both checks off even when the extension is installed.
     pub enabled: bool,
@@ -114,8 +120,11 @@ impl Default for PlpgsqlCheckConfig {
 /// Deserialized representation of the `[inspect]` section in `scythe.toml`.
 ///
 /// All fields default to `None` / empty collections so that a minimal
-/// `[inspect]` block (`[inspect]` with no keys) is accepted without error.
+/// `[inspect]` block (`[inspect]` with no keys) is accepted without error. A key
+/// that is not a field is an error: a misspelt threshold or list would
+/// otherwise leave the default in force without a word.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InspectConfig {
     /// Optional database URL — lower precedence than CLI positional arg and
     /// the `DATABASE_URL` / `SCYTHE_DATABASE_URL` environment variables.
@@ -175,10 +184,43 @@ pub struct InspectConfig {
     pub suppression: Vec<SuppressionRule>,
 
     /// Inline user-defined checks.  Each entry must have an ID prefixed with
-    /// `USER-INS-` and must pass both `validate_user_check` and
-    /// `validate_message_bindings`.
+    /// `USER-INS-` and must pass [`CheckSpec::validate_user_definition`].
     #[serde(default, rename = "check")]
     pub check: Vec<CheckSpec>,
+}
+
+fn invalid_check(path: &str, spec: &CheckSpec, error: &SpecValidationError) -> ConfigError {
+    ConfigError::InvalidCheck {
+        path: path.to_string(),
+        check_id: spec.id.clone(),
+        reason: error.to_string(),
+    }
+}
+
+/// Reject threshold settings outside the range their check can honour.
+fn validate_ranges(config: &InspectConfig, config_path: &Path) -> Result<(), ConfigError> {
+    let invalid = |key: &'static str, reason: String| ConfigError::InvalidSetting {
+        path: config_path.display().to_string(),
+        key,
+        reason,
+    };
+    if let Some(percent) = config.table_bloat_min_dead_percent
+        && percent > MAX_TABLE_BLOAT_DEAD_PERCENT
+    {
+        return Err(invalid(
+            "table_bloat_min_dead_percent",
+            format!("{percent} is not a percentage; use 0 to {MAX_TABLE_BLOAT_DEAD_PERCENT}"),
+        ));
+    }
+    if let Some(days) = config.unused_index_min_stats_age_days
+        && days > MAX_UNUSED_INDEX_STATS_AGE_DAYS
+    {
+        return Err(invalid(
+            "unused_index_min_stats_age_days",
+            format!("{days} days is not a usable window; use at most {MAX_UNUSED_INDEX_STATS_AGE_DAYS}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Read `scythe.toml` at `config_path`, extract the `[inspect]` block (if
@@ -191,9 +233,13 @@ pub struct InspectConfig {
 /// - `Ok(Some(config))` on success.
 /// - `Err(ConfigError)` if the TOML is malformed or validation fails.
 ///
-/// User-defined `[[inspect.check]]` blocks must:
-/// 1. Pass `CheckSpec::validate_user_check` (ID must start with `USER-INS-`).
-/// 2. Pass `validate_message_bindings` (all `{var}` placeholders present in SQL).
+/// `table_bloat_min_dead_percent` must be 0 to 100 and
+/// `unused_index_min_stats_age_days` at most [`MAX_UNUSED_INDEX_STATS_AGE_DAYS`].
+///
+/// User-defined `[[inspect.check]]` blocks must pass
+/// [`CheckSpec::validate_user_definition`]: an ID that starts with `USER-INS-`,
+/// every `{var}` placeholder present in the SQL, and only known parameters,
+/// analyzers, row sources and extension names.
 ///
 /// Checks loaded from `extra_rules` files go through the same validation.
 pub fn parse_inspect_section(config_path: &Path) -> Result<Option<InspectConfig>, ConfigError> {
@@ -227,22 +273,11 @@ pub fn parse_inspect_section(config_path: &Path) -> Result<Option<InspectConfig>
 
     let config_dir = config_path.parent().unwrap_or(Path::new("."));
 
+    validate_ranges(&config, config_path)?;
+
     for spec in &config.check {
-        spec.validate_user_check().map_err(|e| ConfigError::InvalidCheck {
-            path: config_path.display().to_string(),
-            check_id: spec.id.clone(),
-            reason: e.to_string(),
-        })?;
-        validate_message_bindings(spec).map_err(|e| ConfigError::InvalidCheck {
-            path: config_path.display().to_string(),
-            check_id: spec.id.clone(),
-            reason: e.to_string(),
-        })?;
-        validate_suppression_bindings(spec, false).map_err(|e| ConfigError::InvalidCheck {
-            path: config_path.display().to_string(),
-            check_id: spec.id.clone(),
-            reason: e.to_string(),
-        })?;
+        spec.validate_user_definition()
+            .map_err(|e| invalid_check(&config_path.display().to_string(), spec, &e))?;
     }
 
     let mut resolved_extra_rules: Vec<String> = Vec::new();
@@ -252,21 +287,8 @@ pub fn parse_inspect_section(config_path: &Path) -> Result<Option<InspectConfig>
 
         let specs = load_checks_from_file(&abs_path)?;
         for spec in &specs {
-            spec.validate_user_check().map_err(|e| ConfigError::InvalidCheck {
-                path: abs_str.clone(),
-                check_id: spec.id.clone(),
-                reason: e.to_string(),
-            })?;
-            validate_message_bindings(spec).map_err(|e| ConfigError::InvalidCheck {
-                path: abs_str.clone(),
-                check_id: spec.id.clone(),
-                reason: e.to_string(),
-            })?;
-            validate_suppression_bindings(spec, false).map_err(|e| ConfigError::InvalidCheck {
-                path: abs_str.clone(),
-                check_id: spec.id.clone(),
-                reason: e.to_string(),
-            })?;
+            spec.validate_user_definition()
+                .map_err(|e| invalid_check(&abs_str, spec, &e))?;
         }
 
         resolved_extra_rules.push(abs_str);
@@ -410,6 +432,32 @@ performance_warnings = true
         assert!(cfg.plpgsql_check.performance_warnings);
     }
 
+    /// Each table that deserializes into a struct rejects a key it does not
+    /// name, and the error names that key.
+    #[test]
+    fn rejects_an_unknown_key_naming_it() {
+        let cases = [
+            ("[inspect]\napi_schemass = [\"api\"]\n", "api_schemass"),
+            ("[inspect.plpgsql_check]\nextra_warning = false\n", "extra_warning"),
+            (
+                "[inspect]\n[[inspect.check]]\nid = \"USER-INS-001\"\nname = \"n\"\ncategory = \"schema\"\n\
+                 severty = \"warn\"\nseverity = \"warn\"\nengines = [\"postgres\"]\ndescription = \"d\"\n\
+                 message = \"m\"\nsql = \"SELECT 1 AS x\"\n",
+                "severty",
+            ),
+        ];
+        for (toml, key) in cases {
+            let (path, _f) = write_toml(toml);
+            let error = parse_inspect_section(&path).expect_err(key);
+            assert!(matches!(error, ConfigError::Toml { .. }), "{key}: {error:?}");
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("unknown field `{key}`")),
+                "the error must name `{key}`: {text}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_a_negative_threshold() {
         let (path, _f) = write_toml("[inspect]\nunused_index_min_size_bytes = -1\n");
@@ -500,6 +548,75 @@ sql         = "SELECT 1 AS bar"
             ConfigError::InvalidCheck { check_id, reason, .. } => {
                 assert_eq!(check_id, "USER-INS-002");
                 assert!(reason.contains("foo"), "reason: {reason}");
+            }
+            other => panic!("expected InvalidCheck, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accepts_the_boundary_values_of_the_threshold_ranges() {
+        let (path, _f) =
+            write_toml("[inspect]\ntable_bloat_min_dead_percent = 100\nunused_index_min_stats_age_days = 36500\n");
+        let cfg = parse_inspect_section(&path)
+            .expect("boundary values are valid")
+            .expect("has inspect block");
+        assert_eq!(cfg.table_bloat_min_dead_percent, Some(100));
+        assert_eq!(cfg.unused_index_min_stats_age_days, Some(36_500));
+    }
+
+    #[test]
+    fn rejects_a_threshold_outside_its_range_naming_the_key() {
+        let cases = [
+            (
+                "table_bloat_min_dead_percent = 101",
+                "table_bloat_min_dead_percent",
+                "101 is not a percentage; use 0 to 100",
+            ),
+            (
+                "unused_index_min_stats_age_days = 36501",
+                "unused_index_min_stats_age_days",
+                "36501 days is not a usable window; use at most 36500",
+            ),
+        ];
+        for (line, key, reason) in cases {
+            let (path, _f) = write_toml(&format!("[inspect]\n{line}\n"));
+            let error = parse_inspect_section(&path).expect_err(line);
+            match error {
+                ConfigError::InvalidSetting {
+                    key: found,
+                    reason: found_reason,
+                    ..
+                } => {
+                    assert_eq!(found, key);
+                    assert_eq!(found_reason, reason);
+                }
+                other => panic!("expected InvalidSetting for {line}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_an_inline_check_that_names_an_unknown_parameter() {
+        let toml = r#"
+[inspect]
+
+[[inspect.check]]
+id          = "USER-INS-001"
+name        = "typo"
+category    = "schema"
+severity    = "warn"
+engines     = ["postgres"]
+description = "test"
+params      = ["api_schemass"]
+message     = "table {table_name}"
+sql         = "SELECT c.relname AS table_name FROM pg_class c WHERE c.relname = ANY ($1::text[])"
+"#;
+        let (path, _f) = write_toml(toml);
+        let error = parse_inspect_section(&path).expect_err("unknown parameter");
+        match error {
+            ConfigError::InvalidCheck { check_id, reason, .. } => {
+                assert_eq!(check_id, "USER-INS-001");
+                assert!(reason.contains("unknown parameter \"api_schemass\""), "{reason}");
             }
             other => panic!("expected InvalidCheck, got {other:?}"),
         }

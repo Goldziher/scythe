@@ -17,7 +17,7 @@ use std::path::Path;
 
 use scythe_inspect::{
     CheckRegistry, DbDriver, InspectConfig, InspectError, InspectSettings, MySqlDriver, PostgresDriver,
-    SuppressionEngine, UnsupportedDriver, parse_inspect_section,
+    SuppressionEngine, UnsupportedDriver, parse_inspect_section, skipped_notes,
 };
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::{Severity, emit_findings};
@@ -83,7 +83,7 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
     let config_db_url = inspect_config.as_ref().and_then(|c| c.database_url.as_deref());
     let url = resolve_url(opts.database_url.as_deref(), config_db_url)?;
 
-    let mut driver = build_driver_with_config(&engine, registry, &inspect_config);
+    let mut driver = build_driver_with_config(&engine, registry, &inspect_config)?;
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 
@@ -91,6 +91,14 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
         driver.connect(&url).await?;
         driver.run_all().await
     })?;
+
+    // A skipped check found nothing because it did not look. The reporters carry
+    // only findings (a `skipped` list in JSON or a note-level SARIF result would
+    // change their shape for every consumer), so the note goes to stderr, which
+    // never carries the report.
+    for note in skipped_notes(driver.skipped_checks()) {
+        eprintln!("scythe-inspect: note: {note}");
+    }
 
     let mut findings = findings;
     if let Some(floor) = severity_floor {
@@ -136,7 +144,7 @@ pub(crate) fn build_registry(
         }
 
         if !cfg.severity_overrides.is_empty() {
-            registry.apply_severity_overrides(&cfg.severity_overrides);
+            registry.apply_severity_overrides(&cfg.severity_overrides)?;
         }
     }
 
@@ -147,12 +155,17 @@ pub(crate) fn build_registry(
 /// Build and configure the right driver for `engine`, wiring in the
 /// suppression engine and the check settings (`api_schemas`, thresholds,
 /// `[inspect.plpgsql_check]`) from config.
+///
+/// # Errors
+///
+/// [`InspectError::CanonicalMatcherList`] if the default settings cannot be
+/// loaded (a defect of the build, not of the config).
 pub(crate) fn build_driver_with_config(
     engine: &str,
     registry: CheckRegistry,
     inspect_config: &Option<InspectConfig>,
-) -> Box<dyn DbDriver> {
-    match engine {
+) -> Result<Box<dyn DbDriver>, InspectError> {
+    Ok(match engine {
         "postgres" | "postgresql" => {
             let mut driver = PostgresDriver::with_registry(registry);
 
@@ -160,7 +173,7 @@ pub(crate) fn build_driver_with_config(
                 if !cfg.suppression.is_empty() {
                     driver.set_suppression(SuppressionEngine::new(cfg.suppression.clone()));
                 }
-                driver.set_settings(InspectSettings::from(cfg));
+                driver.set_settings(InspectSettings::try_from(cfg)?);
             }
 
             Box::new(driver)
@@ -189,7 +202,7 @@ pub(crate) fn build_driver_with_config(
         // unsupported-engine notice. `UnsupportedDriver` carries the engine
         // that was actually requested.
         other => Box::new(UnsupportedDriver::new(other)),
-    }
+    })
 }
 
 /// Resolve engine from explicit `--dialect`, else from URL scheme, else
@@ -580,11 +593,11 @@ mod tests {
     #[test]
     fn build_driver_with_config_dispatches_by_engine() {
         let registry = CheckRegistry::canonical();
-        let pg = build_driver_with_config("postgres", registry, &None);
+        let pg = build_driver_with_config("postgres", registry, &None).expect("driver builds");
         assert_eq!(pg.engine(), "postgres");
 
         let registry2 = CheckRegistry::canonical();
-        let pg2 = build_driver_with_config("postgresql", registry2, &None);
+        let pg2 = build_driver_with_config("postgresql", registry2, &None).expect("driver builds");
         assert_eq!(pg2.engine(), "postgres");
 
         // ~keep `engine()` alone cannot tell a real driver from
@@ -593,7 +606,7 @@ mod tests {
         // all. A non-empty catalog is what actually distinguishes them:
         // `UnsupportedDriver::checks` returns `&[]` by definition.
         let registry3 = CheckRegistry::canonical();
-        let my = build_driver_with_config("mysql", registry3, &None);
+        let my = build_driver_with_config("mysql", registry3, &None).expect("driver builds");
         assert_eq!(my.engine(), "mysql");
         assert!(
             !my.checks().is_empty(),
@@ -602,7 +615,7 @@ mod tests {
         );
 
         let registry4 = CheckRegistry::canonical();
-        let maria = build_driver_with_config("mariadb", registry4, &None);
+        let maria = build_driver_with_config("mariadb", registry4, &None).expect("driver builds");
         assert_eq!(maria.engine(), "mysql");
         assert!(
             !maria.checks().is_empty(),
@@ -612,7 +625,7 @@ mod tests {
         // The other direction: an engine with no driver must still land on
         // `UnsupportedDriver`, or the check above proves nothing.
         let registry5 = CheckRegistry::canonical();
-        let sqlite = build_driver_with_config("sqlite", registry5, &None);
+        let sqlite = build_driver_with_config("sqlite", registry5, &None).expect("driver builds");
         assert_eq!(sqlite.engine(), "sqlite");
         assert!(
             sqlite.checks().is_empty(),

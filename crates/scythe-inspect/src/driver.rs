@@ -23,6 +23,37 @@ pub struct CheckCatalogEntry {
     pub description: String,
 }
 
+/// A check [`DbDriver::run_all`] did not run, and why.
+///
+/// Reported separately from findings: a skipped check found nothing because it
+/// did not look, which a clean report must not be mistaken for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedCheck {
+    /// ID of the check that was skipped.
+    pub check_id: String,
+    /// Why, as the end of a sentence about the inspected database, e.g.
+    /// `the `plpgsql_check` extension is not installed`.
+    pub reason: String,
+}
+
+/// One informational line per distinct reason in `skipped`, in first-seen order,
+/// naming the checks it applies to.
+///
+/// Empty when nothing was skipped.
+pub fn skipped_notes(skipped: &[SkippedCheck]) -> Vec<String> {
+    let mut reasons: Vec<(&str, Vec<&str>)> = Vec::new();
+    for check in skipped {
+        match reasons.iter_mut().find(|(reason, _)| *reason == check.reason) {
+            Some((_, ids)) => ids.push(&check.check_id),
+            None => reasons.push((&check.reason, vec![&check.check_id])),
+        }
+    }
+    reasons
+        .into_iter()
+        .map(|(reason, ids)| format!("{} skipped: {reason}", ids.join(", ")))
+        .collect()
+}
+
 /// Engine-agnostic interface for live-database inspection.
 ///
 /// Construction is infallible — drivers do not connect at `new()`. Call
@@ -63,4 +94,54 @@ pub trait DbDriver: Send + Sync {
     /// in particular) is an exclusively-owned stream, not a value queries can
     /// share through a shared reference the way `tokio_postgres::Client` can.
     async fn run_all(&mut self) -> Result<Vec<Finding>, InspectError>;
+
+    /// The checks the last [`run_all`](Self::run_all) skipped because the
+    /// inspected database lacks something they need. Empty before `run_all`,
+    /// and for drivers that never skip a check.
+    fn skipped_checks(&self) -> &[SkippedCheck] {
+        &[]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skipped(check_id: &str, reason: &str) -> SkippedCheck {
+        SkippedCheck {
+            check_id: check_id.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+
+    #[test]
+    fn nothing_skipped_is_no_note() {
+        assert!(skipped_notes(&[]).is_empty());
+    }
+
+    #[test]
+    fn checks_skipped_for_one_reason_share_one_note() {
+        let reason = "the `plpgsql_check` extension is not installed";
+        let notes = skipped_notes(&[skipped("SC-INS20", reason), skipped("SC-INS21", reason)]);
+        assert_eq!(
+            notes,
+            vec!["SC-INS20, SC-INS21 skipped: the `plpgsql_check` extension is not installed".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_distinct_reason_gets_its_own_note_in_first_seen_order() {
+        let notes = skipped_notes(&[
+            skipped("SC-INS20", "extension a is not installed"),
+            skipped("USER-INS-1", "extension b is not installed"),
+            skipped("SC-INS21", "extension a is not installed"),
+        ]);
+        assert_eq!(
+            notes,
+            vec![
+                "SC-INS20, SC-INS21 skipped: extension a is not installed".to_string(),
+                "USER-INS-1 skipped: extension b is not installed".to_string(),
+            ]
+        );
+    }
 }

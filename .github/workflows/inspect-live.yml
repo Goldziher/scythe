@@ -105,6 +105,68 @@ jobs:
           SCYTHE_TEST_MYSQL_DATABASE_URL: mysql://root:scythe@127.0.0.1:3306/
         run: cargo test -p scythe-inspect --features live-tests -- --test-threads=1
 
+  # The alpine images `live-pg` uses cannot install `plpgsql_check`, so its
+  # SC-INS20/SC-INS21 tests skip there. This job runs them for real: a Debian
+  # `postgres` image already carries the PGDG apt repository, so the extension
+  # installs from it into the running server. `--no-upgrade` leaves the package
+  # alone if the image already carries it, instead of replacing it. SCYTHE_REQUIRE_PLPGSQL_CHECK turns
+  # a missing extension into a failure instead of a skip, so this job cannot
+  # pass without having exercised the extension. Only pg_live.rs runs: the other
+  # live suites gain nothing from a second server.
+  live-pg-plpgsql-check:
+    name: live-pg-plpgsql-check-${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres:
+          - 16
+          - 17
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          cache-on-failure: true
+
+      - name: Start PostgreSQL ${{ matrix.postgres }} with plpgsql_check
+        run: |
+          docker run -d --name scythe-pg \
+            -e POSTGRES_USER=scythe \
+            -e POSTGRES_PASSWORD=scythe \
+            -e POSTGRES_DB=scythe_inspect_test \
+            -p 5432:5432 \
+            postgres:${{ matrix.postgres }}
+          docker exec scythe-pg apt-get update
+          docker exec scythe-pg apt-get install -y --no-install-recommends --no-upgrade \
+            postgresql-${{ matrix.postgres }}-plpgsql-check
+          for _ in $(seq 1 60); do
+            if docker exec scythe-pg pg_isready -h 127.0.0.1 -U scythe -d scythe_inspect_test; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL did not become ready" >&2
+          docker logs scythe-pg >&2
+          exit 1
+
+      - name: Run scythe-inspect live tests with plpgsql_check required
+        env:
+          SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_inspect_test
+          SCYTHE_REQUIRE_PLPGSQL_CHECK: "1"
+        run: cargo test -p scythe-inspect --features live-tests --test pg_live -- --test-threads=1
+
+      - name: Dump PostgreSQL logs
+        if: failure()
+        run: docker logs scythe-pg
+
   # Separate job from `live-pg` above: this exercises `scythe-cli`'s own
   # wiring of the `[inspect]` feature (config parsing, `DATABASE_URL`
   # fallback, mixed-engine block skipping in `scythe check`), not

@@ -14,24 +14,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recorded scan over a long enough statistics window, with
   `unused_index_min_size_bytes` and `unused_index_min_stats_age_days` under
   `[inspect]`) and `SC-INS16` (index that is a leading prefix of another)
-  (issue #349).
+  (issue #349). `SC-INS14` skips an index a build is still creating (a row in
+  `pg_stat_progress_create_index`); `SC-INS15` skips the only valid index
+  covering a foreign key's referencing columns; `SC-INS16` compares btree
+  indexes only, requires the shorter index's `INCLUDE` columns to be held by the
+  longer one, and skips partitioned parent indexes. `SC-INS15` skips an index
+  that covers a foreign key unless another index it does not itself report
+  covers it too, so it never advises dropping the last cover. A role without
+  `pg_read_all_stats` cannot see other roles' builds, so `SC-INS14` findings
+  from such a role end with a note saying so.
 - `scythe inspect` checks the contents of live row-level security policies
   with the predicates `scythe audit` uses: `SC-INS17` (always-true policy on a
   write command), `SC-INS18` (reads `user_metadata`) and `SC-INS19` (uncached
   `auth.*()` / `current_setting()` call). The predicates now live in
   `scythe_lint::audit::policy_expr`, shared by the static `SC-RLS01`..`SC-RLS03`
-  rules (issue #350).
+  rules (issue #350). The policies are read once for all three checks. A literal
+  compared with itself is a tautology whatever its casts (`'a'::text =
+  'a'::text`), in `SC-RLS02` too. `SC-INS17` reports a policy that no PUBLIC,
+  `anon` or `authenticated` role can reach (directly or through membership) at
+  warning level instead of error. A policy whose expression cannot be parsed
+  yields one warning, not one per check.
 - `scythe inspect` runs `plpgsql_check` over PL/pgSQL functions when the
   extension is installed: `SC-INS20` for errors, `SC-INS21` for every other
   level. They are skipped silently when the extension is absent; scythe never
   installs it. Configure with `[inspect.plpgsql_check]` (`enabled`, `schemas`,
   `exclude_functions`, `extra_warnings`, `performance_warnings`) (issue #352).
+  The extension runs once per function for both checks, and a function it fails
+  on is reported as not checked instead of dropping the other functions'
+  diagnostics. CI runs these tests against Debian PostgreSQL 16 and 17 with the
+  extension installed (`SCYTHE_REQUIRE_PLPGSQL_CHECK=1` makes a missing
+  extension a failure). A function used by several triggers is checked once and
+  its findings name the table. The extension is called through the schema it is
+  installed in and runs under the inspecting role.
 - `scythe inspect` checks `SC-INS22` (materialized view in an API-exposed
   schema), `SC-INS23` (foreign table in an API-exposed schema), `SC-INS24`
   (outdated extension), `SC-INS25` (table bloat estimate, with
   `table_bloat_min_size_bytes` and `table_bloat_min_dead_percent`), `SC-INS26`
   (sensitive columns exposed, with `sensitive_column_patterns`) and `SC-INS27`
-  (`reg*` columns that block `pg_upgrade`) (issue #353).
+  (`reg*` columns that block `pg_upgrade`) (issue #353). `SC-INS22`, `SC-INS23`
+  and `SC-INS26` count `SELECT` that `anon` or `authenticated` hold through role
+  membership or ownership (`has_table_privilege`), not only direct grants;
+  column-level grants are not considered. `SC-INS26` matches the sensitive
+  names as whole `_`-delimited words (`user_email` matches `email`,
+  `emailaddress` does not, and camelCase names are not split). A partitioned
+  table is reported once, as the parent.
+- `scythe inspect` rejects `table_bloat_min_dead_percent` above 100 and
+  `unused_index_min_stats_age_days` above 36500 when it reads `scythe.toml`
+  (issue #349, issue #353).
+- A check skipped because its extension is not installed prints one note on
+  standard error (``SC-INS20, SC-INS21 skipped: the `plpgsql_check` extension is
+  not installed in the inspected database``). `DbDriver::skipped_checks` returns
+  them for library users; the JSON and SARIF documents are unchanged (issue
+  #352).
+- User checks (`[[inspect.check]]` and `extra_rules`) are validated for unknown
+  `params`, `analyzer`, `source` and `requires_extension` names when the
+  registry loads, not when a database is inspected (issue #350, issue #352).
+
+### Changed
+
+- `scythe inspect` runs every check in its own `BEGIN READ ONLY` transaction
+  (and sets `default_transaction_read_only = on` for the session), so no check, built-in or
+  user-defined, can write to the inspected database. Functions with effects
+  outside the transaction, such as `pg_terminate_backend()`, are not blocked
+  (issue #352).
+- `SC-INS01` counts an index as covering a foreign key only when it is valid and
+  the foreign-key columns are its first key columns, in any order: an index on
+  `(b, a)` covers `(a, b)`, a column held only in `INCLUDE` does not, and an
+  invalid index does not (issue #349).
+- Every message and remediation of the PostgreSQL checks that shows SQL quotes
+  the objects in it (`"Order Items"`, `"open write"`, `"uuid-ossp"`), through
+  `qualified_*` / `quoted_*` result columns. `SC-INS08` shows the identity
+  arguments of the function, which `ALTER FUNCTION` accepts (issue #347).
+- `SC-INS07` treats `security_invoker` as on for `true`, `on`, `1`, `yes` and `t`
+  in any case, as PostgreSQL's boolean reloption parser does (issue #347).
+- `SC-RLS02` and `SC-INS17` treat a literal compared with itself as a tautology
+  whatever its casts (`'a'::text = 'a'::text`), and `SC-RLS03` / `SC-INS19`
+  find an uncached `auth.*()` or `current_setting()` call inside `ANY` / `ALL`,
+  `LIKE` / `ILIKE`, `CASE` and array constructors as well (issue #350).
+- `SC-INS17` judges a policy's roles by `pg_has_role(..., 'USAGE')`: a role
+  `anon` or `authenticated` is a member of without inheriting its privileges no
+  longer makes the policy reachable (issue #350).
+- `[inspect]`, `[inspect.plpgsql_check]` and every check definition reject a key
+  they do not define, naming it, and an ID in `[inspect.severity_overrides]`
+  that matches no check is an error naming it, instead of both being ignored
+  (issue #349).
+- Library API: `InspectSettings` no longer implements `Default` (use
+  `InspectSettings::try_default()`), `InspectSettings::from(&InspectConfig)` is
+  `TryFrom`, `CheckRegistry::apply_severity_overrides` returns a `Result`, and
+  `DbDriver` gains the provided method `skipped_checks`.
+- `SC-INS15` says the index has not been scanned "since at least" the start of
+  statistics, and `SC-INS24` says the installed version differs from the
+  default version, instead of implying an order (issue #349, issue #353).
+
+### Removed
+
+- `PostgresDriver::set_api_schemas`: nothing used it. Pass the schemas through
+  `PostgresDriver::set_settings` with an `InspectSettings` whose `api_schemas`
+  is set (issue #353).
 
 ### Fixed
 

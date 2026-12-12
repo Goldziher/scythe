@@ -33,28 +33,30 @@ pub fn parse_policy_expr(text: &str) -> Result<Expr, ParserError> {
     Ok(expr)
 }
 
-fn unwrap_nested(expr: &Expr) -> &Expr {
+/// Strip enclosing parentheses and casts: PostgreSQL deparses a literal with its
+/// type, so `'a' = 'a'` is stored as `('a'::text = 'a'::text)`.
+fn unwrap_wrappers(expr: &Expr) -> &Expr {
     match expr {
-        Expr::Nested(inner) => unwrap_nested(inner),
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => unwrap_wrappers(inner),
         other => other,
     }
 }
 
 /// Whether `expr` is a tautology: `true`, or `<literal> = <same literal>`, with
-/// any number of enclosing parentheses.
+/// any number of enclosing parentheses and casts.
 ///
 /// `NULL` is deliberately **not** a tautology. An RLS clause admits a row only
 /// on TRUE, so `NULL` rejects every row: it is a deny-all policy, the opposite
 /// of always-permissive (#139). A CHECK *constraint*, which is satisfied on
 /// TRUE or NULL, has its own helper for that reason.
 pub fn is_tautology(expr: &Expr) -> bool {
-    match unwrap_nested(expr) {
+    match unwrap_wrappers(expr) {
         Expr::Value(v) => matches!(v.value, Value::Boolean(true)),
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
             right,
-        } => match (unwrap_nested(left), unwrap_nested(right)) {
+        } => match (unwrap_wrappers(left), unwrap_wrappers(right)) {
             (Expr::Value(l), Expr::Value(r)) => match (&l.value, &r.value) {
                 (Value::Number(a, _), Value::Number(b, _)) => a == b,
                 (Value::Boolean(a), Value::Boolean(b)) => a == b,
@@ -67,8 +69,8 @@ pub fn is_tautology(expr: &Expr) -> bool {
     }
 }
 
-/// Whether policy expression `text` mentions `user_metadata`, Supabase's
-/// end-user-editable JWT claim bag.
+/// Whether policy expression `text` mentions `user_metadata`, the
+/// end-user-editable JWT claim.
 ///
 /// A substring test on the text, case-insensitively, so it needs no parse and
 /// catches `auth.jwt() -> 'user_metadata'` and
@@ -143,6 +145,38 @@ pub fn calls_uncached_auth_function(expr: &Expr) -> bool {
             target: InTarget::List(list),
             ..
         } => calls_uncached_auth_function(expr) || list.iter().any(calls_uncached_auth_function),
+        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+            calls_uncached_auth_function(left) || calls_uncached_auth_function(right)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        }
+        | Expr::ILike {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            calls_uncached_auth_function(expr)
+                || calls_uncached_auth_function(pattern)
+                || escape_char.as_deref().is_some_and(calls_uncached_auth_function)
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand.as_deref().is_some_and(calls_uncached_auth_function)
+                || conditions.iter().any(|when| {
+                    calls_uncached_auth_function(&when.condition) || calls_uncached_auth_function(&when.result)
+                })
+                || else_result.as_deref().is_some_and(calls_uncached_auth_function)
+        }
+        Expr::Array(array) => array.elem.iter().any(calls_uncached_auth_function),
         _ => false,
     }
 }
@@ -182,6 +216,10 @@ mod tests {
             ("true", true),
             ("(true)", true),
             ("(1 = 1)", true),
+            ("('a'::text = 'a'::text)", true),
+            ("(('a'::text) = ('a'::text))", true),
+            ("((1)::bigint = (1)::bigint)", true),
+            ("('a'::text = 'b'::text)", false),
             ("false", false),
             ("NULL", false),
             ("(owner = 1)", false),
@@ -224,6 +262,46 @@ mod tests {
             ("(owner = ( SELECT auth.uid() AS uid))", false),
             ("(owner = ( SELECT (auth.uid())::text AS uid))", false),
             ("(owner = 42)", false),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(calls_uncached_auth_function(&parse(text)), expected, "{text}");
+        }
+    }
+
+    /// The call is found wherever the expression nests it, not only under the
+    /// operators the first version walked.
+    #[test]
+    fn uncached_auth_call_is_found_inside_every_expression_form() {
+        let cases = [
+            ("(owner = ANY (ARRAY[auth.uid()]))", true),
+            ("(auth.uid() = ANY (ARRAY[owner]))", true),
+            ("(auth.uid() <> ALL (ARRAY[owner]))", true),
+            ("(owner = ALL (ARRAY[auth.uid()]))", true),
+            ("(owner = ANY (ARRAY[( SELECT auth.uid() AS uid)]))", false),
+            ("(name LIKE auth.email())", true),
+            ("(auth.email() LIKE name)", true),
+            ("(name ILIKE auth.email())", true),
+            ("(name LIKE ( SELECT auth.email() AS email))", false),
+            ("(name LIKE 'a%')", false),
+            ("CASE WHEN (auth.uid() IS NULL) THEN false ELSE true END", true),
+            (
+                "CASE WHEN (owner IS NULL) THEN auth.uid() IS NOT NULL ELSE true END",
+                true,
+            ),
+            (
+                "CASE WHEN (owner IS NULL) THEN false ELSE (auth.role() = 'admin'::text) END",
+                true,
+            ),
+            ("CASE auth.uid() WHEN owner THEN true ELSE false END", true),
+            (
+                "CASE WHEN (( SELECT auth.uid() AS uid) IS NULL) THEN false ELSE true END",
+                false,
+            ),
+            ("CASE WHEN (owner IS NULL) THEN false ELSE true END", false),
+            ("(owner IN (auth.uid(), 1))", true),
+            ("(auth.uid() IN (owner, 1))", true),
+            ("(owner IN (1, 2))", false),
+            ("(owner = ANY (ARRAY[1, 2]))", false),
         ];
         for (text, expected) in cases {
             assert_eq!(calls_uncached_auth_function(&parse(text)), expected, "{text}");

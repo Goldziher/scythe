@@ -22,9 +22,6 @@ pub type Verdict = Result<Option<&'static str>, ParserError>;
 /// An analyzer: judges one result row, given its bindings.
 pub type Analyzer = fn(&HashMap<String, String>) -> Verdict;
 
-/// Every analyzer name a check may list in `analyzer`.
-pub const KNOWN_ANALYZERS: &[&str] = &["rls_always_true", "rls_user_metadata", "rls_uncached_auth_function"];
-
 /// Look up the analyzer registered under `name`.
 pub fn lookup(name: &str) -> Option<Analyzer> {
     match name {
@@ -37,14 +34,26 @@ pub fn lookup(name: &str) -> Option<Analyzer> {
 
 /// The first of `USING` / `WITH CHECK` whose expression text satisfies
 /// `predicate`. An absent or empty expression is skipped.
+///
+/// Both clauses are judged. One that cannot be parsed does not hide a finding in
+/// the other; it is an error only when no clause is a finding, because then the
+/// row is not known to be clean.
 fn first_clause(bindings: &HashMap<String, String>, predicate: impl Fn(&str) -> Result<bool, ParserError>) -> Verdict {
+    let mut unparsed = None;
     for (column, label) in POLICY_CLAUSES {
         let text = bindings.get(column).map(String::as_str).unwrap_or_default();
-        if !text.is_empty() && predicate(text)? {
-            return Ok(Some(label));
+        if text.is_empty() {
+            continue;
+        }
+        match predicate(text) {
+            Ok(true) => return Ok(Some(label)),
+            Ok(false) => {}
+            Err(error) => {
+                unparsed.get_or_insert(error);
+            }
         }
     }
-    Ok(None)
+    unparsed.map_or(Ok(None), Err)
 }
 
 fn rls_always_true(bindings: &HashMap<String, String>) -> Verdict {
@@ -73,8 +82,17 @@ mod tests {
     }
 
     #[test]
-    fn every_known_analyzer_is_registered() {
-        for name in KNOWN_ANALYZERS {
+    fn every_analyzer_a_canonical_check_names_is_registered() {
+        let registry = crate::registry::CheckRegistry::canonical();
+        let named: Vec<&str> = registry
+            .for_engine("postgres")
+            .filter_map(|spec| spec.analyzer.as_deref())
+            .collect();
+        assert_eq!(
+            named,
+            vec!["rls_always_true", "rls_user_metadata", "rls_uncached_auth_function"]
+        );
+        for name in named {
             assert!(lookup(name).is_some(), "{name} must be registered");
         }
         assert!(lookup("no_such_analyzer").is_none());
@@ -86,6 +104,8 @@ mod tests {
         assert_eq!(analyze(&row("true", "")).unwrap(), Some("USING"));
         assert_eq!(analyze(&row("", "(1 = 1)")).unwrap(), Some("WITH CHECK"));
         assert_eq!(analyze(&row("(owner = 1)", "true")).unwrap(), Some("WITH CHECK"));
+        assert_eq!(analyze(&row("('a'::text = 'a'::text)", "")).unwrap(), Some("USING"));
+        assert_eq!(analyze(&row("", "('a'::text = 'b'::text)")).unwrap(), None);
     }
 
     #[test]
@@ -140,5 +160,30 @@ mod tests {
     fn an_unparseable_expression_is_an_error_not_a_pass() {
         let analyze = lookup("rls_always_true").unwrap();
         assert!(analyze(&row("((( broken", "")).is_err());
+        assert!(analyze(&row("", "((( broken")).is_err());
+        assert!(analyze(&row("((( broken", "(owner = 1)")).is_err());
+    }
+
+    /// A finding in one clause is reported even when the other clause does not
+    /// parse, whichever order they come in.
+    #[test]
+    fn a_finding_wins_over_an_unparseable_other_clause() {
+        let cases = [
+            ("rls_always_true", "(1 = 1)"),
+            ("rls_uncached_auth_function", "(owner = auth.uid())"),
+        ];
+        for (analyzer, finding) in cases {
+            let analyze = lookup(analyzer).unwrap();
+            assert_eq!(
+                analyze(&row("((( broken", finding)).unwrap(),
+                Some("WITH CHECK"),
+                "{analyzer}"
+            );
+            assert_eq!(
+                analyze(&row(finding, "((( broken")).unwrap(),
+                Some("USING"),
+                "{analyzer}"
+            );
+        }
     }
 }
