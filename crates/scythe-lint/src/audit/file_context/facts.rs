@@ -2,8 +2,8 @@
 //! created, and the statement spans a rollback undoes.
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, CreateTable, DataType, Ident, ObjectName,
-    ObjectType, RenameTableNameKind, Statement, TableConstraint,
+    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, CreateTable, CreateTableLikeKind,
+    DataType, Ident, ObjectName, ObjectType, RenameTableNameKind, Statement, TableConstraint,
 };
 
 use super::TransactionState;
@@ -83,6 +83,31 @@ pub(super) enum ObjectKind {
     Type,
 }
 
+/// A table a `CREATE TABLE ... LIKE` or `PARTITION OF` takes its columns from,
+/// named as the statement wrote it.
+#[derive(Debug, Clone)]
+struct SourceTable {
+    table: ObjectKey,
+    /// The search path the statement resolved `table` with.
+    path: SearchPath,
+}
+
+/// Where the columns of a table the file created come from.
+#[derive(Debug, Clone)]
+enum ColumnSource {
+    /// The statement listed every column (`()` lists none), and `ALTER TABLE
+    /// ... ADD COLUMN` adds the rest. Also the source of a type, which has no
+    /// columns.
+    Listed,
+    /// `(LIKE source)`: the columns `source` had when the table was created.
+    Like(SourceTable),
+    /// `PARTITION OF parent`: the columns `parent` has.
+    PartitionOf(SourceTable),
+    /// `AS query`, `INHERITS`, `CLONE`, or a form the audit does not read:
+    /// the columns cannot be told.
+    Unknown,
+}
+
 /// An object created by a statement of the file.
 #[derive(Debug, Clone)]
 pub(super) struct CreatedObject {
@@ -90,10 +115,7 @@ pub(super) struct CreatedObject {
     pub(super) name: QualifiedName,
     pub(super) transaction: TransactionState,
     pub(super) life: Lifetime,
-    /// Whether the statement listed every column of the table. A table made
-    /// with `LIKE`, `AS`, `INHERITS` or `PARTITION OF`, or with no column list,
-    /// has columns the file does not spell out. Always `true` for a type.
-    columns_known: bool,
+    columns: ColumnSource,
 }
 
 /// A column of a table, as the file leaves it.
@@ -157,6 +179,17 @@ struct ColumnEdit {
     life: Lifetime,
 }
 
+/// A table the file created, changed, renamed or moved under a name the search
+/// path cannot place (an unqualified name while the path lists no schema), or
+/// that an `ALTER ... SET SCHEMA` the audit cannot read may have moved: the
+/// schema the table is in is not known, so neither are its columns.
+#[derive(Debug, Clone)]
+struct UnplacedTable {
+    /// The table's bare name.
+    name: String,
+    life: Lifetime,
+}
+
 /// `ALTER TYPE ... RENAME TO`.
 #[derive(Debug, Clone)]
 struct TypeRename {
@@ -190,6 +223,7 @@ pub(super) struct Facts {
     pub(super) objects: Vec<CreatedObject>,
     columns: Vec<DeclaredColumn>,
     column_edits: Vec<ColumnEdit>,
+    unplaced: Vec<UnplacedTable>,
     type_renames: Vec<TypeRename>,
     pub(super) not_valid_constraints: Vec<NotValidConstraint>,
     pub(super) enum_values: Vec<AddedEnumValue>,
@@ -201,6 +235,7 @@ impl Facts {
             objects: Vec::new(),
             columns: Vec::new(),
             column_edits: Vec::new(),
+            unplaced: Vec::new(),
             type_renames: Vec::new(),
             not_valid_constraints: Vec::new(),
             enum_values: Vec::new(),
@@ -209,25 +244,14 @@ impl Facts {
 
     /// Record what statement `stmt` creates, changes or drops. A name the
     /// search path cannot resolve (an unqualified one when the path is not
-    /// known) is not recorded.
+    /// known) is not recorded as an object; the table of that name is noted as
+    /// being in a schema the audit cannot tell.
     pub(super) fn record(&mut self, at: &At<'_>, stmt: &Statement) {
         match stmt {
-            Statement::CreateTable(create) if !create.if_not_exists => {
-                let Some(table) = ObjectKey::from_object_name(&create.name).and_then(|key| at.path.resolve(&key))
-                else {
-                    return;
-                };
-                let columns_known = lists_every_column(create);
-                if columns_known {
-                    for column in &create.columns {
-                        self.declare_column(at, &table, &column.name, &column.data_type);
-                    }
-                }
-                self.create(at, ObjectKind::Table, table, columns_known);
-            }
+            Statement::CreateTable(create) if !create.if_not_exists => self.record_create_table(at, create),
             Statement::CreateType { name, .. } => {
                 if let Some(name) = ObjectKey::from_object_name(name).and_then(|key| at.path.resolve(&key)) {
-                    self.create(at, ObjectKind::Type, name, true);
+                    self.create(at, ObjectKind::Type, name, ColumnSource::Listed);
                 }
             }
             Statement::Drop { object_type, names, .. } => self.drop_objects(at, object_type, names),
@@ -243,6 +267,23 @@ impl Facts {
         }
     }
 
+    fn record_create_table(&mut self, at: &At<'_>, create: &CreateTable) {
+        let Some(key) = ObjectKey::from_object_name(&create.name) else {
+            return;
+        };
+        let Some(table) = at.path.resolve(&key) else {
+            self.note_unplaced(at, key.name());
+            return;
+        };
+        let source = column_source(at, create);
+        if matches!(source, ColumnSource::Listed) {
+            for column in &create.columns {
+                self.declare_column(at, &table, &column.name, &column.data_type);
+            }
+        }
+        self.create(at, ObjectKind::Table, table, source);
+    }
+
     /// Undo the facts the statements from `since` on recorded in `section`,
     /// at the rollback statement `at`.
     pub(super) fn roll_back(&mut self, since: usize, at: usize, section: usize) {
@@ -252,6 +293,7 @@ impl Facts {
             .map(|fact| &mut fact.life)
             .chain(self.columns.iter_mut().map(|fact| &mut fact.life))
             .chain(self.column_edits.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.unplaced.iter_mut().map(|fact| &mut fact.life))
             .chain(self.type_renames.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_valid_constraints.iter_mut().map(|fact| &mut fact.life))
             .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life));
@@ -260,14 +302,67 @@ impl Facts {
         }
     }
 
-    fn create(&mut self, at: &At<'_>, kind: ObjectKind, name: QualifiedName, columns_known: bool) {
+    fn create(&mut self, at: &At<'_>, kind: ObjectKind, name: QualifiedName, columns: ColumnSource) {
         self.objects.push(CreatedObject {
             kind,
             name,
             transaction: at.transaction,
             life: Lifetime::new(at),
-            columns_known,
+            columns,
         });
+    }
+
+    /// Remember that statement `at` created, changed or moved a table named
+    /// `name` without the audit being able to tell which schema it is in.
+    fn note_unplaced(&mut self, at: &At<'_>, name: &str) {
+        self.unplaced.push(UnplacedTable {
+            name: name.to_string(),
+            life: Lifetime::new(at),
+        });
+    }
+
+    /// An `ALTER ... SET SCHEMA` the audit cannot read may have moved the
+    /// tables and types named `names` to any schema: what the file knew of them
+    /// is no longer trusted.
+    pub(super) fn forget_names(&mut self, at: &At<'_>, names: &[String]) {
+        for name in names {
+            self.forget_name(at, name);
+        }
+    }
+
+    /// Take back what the file knew of the objects named `name` (in any
+    /// schema) from the next statement on, and remember that the table of that
+    /// name may be anywhere.
+    fn forget_name(&mut self, at: &At<'_>, name: &str) {
+        let lifetimes = self
+            .objects
+            .iter_mut()
+            .filter(|fact| fact.name.name() == name)
+            .map(|fact| &mut fact.life)
+            .chain(
+                self.columns
+                    .iter_mut()
+                    .filter(|fact| fact.table.name() == name)
+                    .map(|fact| &mut fact.life),
+            )
+            .chain(
+                self.not_valid_constraints
+                    .iter_mut()
+                    .filter(|fact| fact.table.name() == name)
+                    .map(|fact| &mut fact.life),
+            )
+            .chain(
+                self.enum_values
+                    .iter_mut()
+                    .filter(|fact| fact.enum_type.name() == name)
+                    .map(|fact| &mut fact.life),
+            );
+        for life in lifetimes {
+            if life.visible_at(at.index, at.section) {
+                life.remove(at.index);
+            }
+        }
+        self.note_unplaced(at, name);
     }
 
     fn declare_column(&mut self, at: &At<'_>, table: &QualifiedName, name: &Ident, data_type: &DataType) {
@@ -359,8 +454,9 @@ impl Facts {
     fn record_alter_table(&mut self, at: &At<'_>, table: &ObjectKey, operation: &AlterTableOperation) {
         match operation {
             AlterTableOperation::AddColumn { column_def, .. } => {
-                if let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table) {
-                    self.declare_column(at, &table, &column_def.name, &column_def.data_type);
+                match self.existing_or_resolved(at, ObjectKind::Table, table) {
+                    Some(table) => self.declare_column(at, &table, &column_def.name, &column_def.data_type),
+                    None => self.note_unplaced(at, table.name()),
                 }
             }
             AlterTableOperation::DropColumn { column_names, .. } => {
@@ -467,13 +563,14 @@ impl Facts {
             }
         }
         self.columns.extend(changed);
-        if let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table) {
-            self.column_edits.push(ColumnEdit {
+        match self.existing_or_resolved(at, ObjectKind::Table, table) {
+            Some(table) => self.column_edits.push(ColumnEdit {
                 table,
                 column: name.name().to_string(),
                 change,
                 life: Lifetime::new(at),
-            });
+            }),
+            None => self.note_unplaced(at, table.name()),
         }
     }
 
@@ -481,21 +578,36 @@ impl Facts {
     /// they cannot be told.
     ///
     /// A table the file created with a full column list has the columns the
-    /// file declared. Another table, and one the file created without listing
-    /// its columns (`LIKE`, `AS`, `INHERITS`, `PARTITION OF`, no list), has the
-    /// `catalog` columns, with the file's drops, renames and type changes
-    /// applied, followed by the columns the file added. The columns are unknown
-    /// for an unqualified `table` when the search path resolves none (the file
-    /// may have altered a table of another schema than the one the catalog
-    /// lists), and for a table created without a column list that the catalog
-    /// does not know.
+    /// file declared. A table created with `LIKE source` has the columns
+    /// `source` had then, one created with `PARTITION OF parent` the columns
+    /// `parent` has, each with the file's later drops, renames and type changes
+    /// applied and followed by the columns the file added. Another table has
+    /// the columns `catalog` gives for it (the catalog is asked for the table
+    /// and the search path to resolve it with), with the same changes. The
+    /// columns are unknown for a table created with `AS`, `INHERITS` or
+    /// `CLONE`, and for an unqualified `table` the file may have created,
+    /// changed or moved in a schema the audit could not tell (the search path
+    /// was unknown, or an unreadable `SET SCHEMA` ran).
     pub(super) fn columns_at(
         &self,
         at: &At<'_>,
         table: &ObjectKey,
-        catalog: Vec<TableColumn>,
+        catalog: &dyn Fn(&ObjectKey, &SearchPath) -> Vec<TableColumn>,
     ) -> Option<Vec<TableColumn>> {
-        if table.schema().is_none() && !at.path.resolves_unqualified() {
+        self.columns_of(at, table, catalog, &mut Vec::new())
+    }
+
+    /// [`Self::columns_at`], with the tables whose columns are being derived in
+    /// `deriving`, so that a table that takes its columns from itself, through
+    /// others, has none that can be told.
+    fn columns_of(
+        &self,
+        at: &At<'_>,
+        table: &ObjectKey,
+        catalog: &dyn Fn(&ObjectKey, &SearchPath) -> Vec<TableColumn>,
+        deriving: &mut Vec<QualifiedName>,
+    ) -> Option<Vec<TableColumn>> {
+        if table.schema().is_none() && self.is_ambiguous(at, table.name()) {
             return None;
         }
         let creation = self.objects.iter().rev().find(|object| {
@@ -504,9 +616,8 @@ impl Facts {
                 && at.path.refers_to(table, &object.name)
         });
         let mut columns = match creation {
-            Some(object) if object.columns_known => Vec::new(),
-            Some(_) if catalog.is_empty() => return None,
-            _ => self.edited(at, table, catalog),
+            None => self.edited(at, table, catalog(table, at.path)),
+            Some(object) => self.created_columns(at, object, catalog, deriving)?,
         };
         let mut declared: Vec<&DeclaredColumn> = self
             .columns
@@ -518,6 +629,67 @@ impl Facts {
         declared.sort_by_key(|declared| declared.ordinal);
         columns.extend(declared.into_iter().map(|declared| declared.column.clone()));
         Some(columns)
+    }
+
+    /// The columns of the table `object`, which the file created, before the
+    /// columns the file added: none for a table with a column list, else the
+    /// ones it takes from its source with the file's changes to the table
+    /// applied.
+    fn created_columns(
+        &self,
+        at: &At<'_>,
+        object: &CreatedObject,
+        catalog: &dyn Fn(&ObjectKey, &SearchPath) -> Vec<TableColumn>,
+        deriving: &mut Vec<QualifiedName>,
+    ) -> Option<Vec<TableColumn>> {
+        let (source, index) = match &object.columns {
+            ColumnSource::Listed => return Some(Vec::new()),
+            ColumnSource::Unknown => return None,
+            ColumnSource::Like(source) => (source, object.life.created),
+            ColumnSource::PartitionOf(source) => (source, at.index),
+        };
+        if deriving.contains(&object.name) {
+            return None;
+        }
+        deriving.push(object.name.clone());
+        let at_source = At {
+            index,
+            path: &source.path,
+            ..*at
+        };
+        let taken = self.columns_of(&at_source, &source.table, catalog, deriving);
+        deriving.pop();
+        Some(self.edited(at, &object.name.key(), taken?))
+    }
+
+    /// Whether `name`, written without a schema at `at`, may be a table the
+    /// audit cannot place. A path that resolves unqualified names puts a name
+    /// the file created or changed in one schema, unless an unreadable
+    /// statement may have moved it; a path that resolves none (unknown)
+    /// leaves every table the file created, changed or moved under that name,
+    /// in any schema, ambiguous.
+    fn is_ambiguous(&self, at: &At<'_>, name: &str) -> bool {
+        let visible = |life: &Lifetime| life.visible_at(at.index, at.section);
+        let unplaced = self
+            .unplaced
+            .iter()
+            .any(|fact| fact.name == name && visible(&fact.life));
+        if at.path.resolves_unqualified() {
+            return unplaced;
+        }
+        unplaced
+            || self
+                .objects
+                .iter()
+                .any(|object| object.kind == ObjectKind::Table && object.name.name() == name && visible(&object.life))
+            || self
+                .columns
+                .iter()
+                .any(|column| column.table.name() == name && visible(&column.life))
+            || self
+                .column_edits
+                .iter()
+                .any(|edit| edit.table.name() == name && visible(&edit.life))
     }
 
     /// `columns` of `table` with the file's changes to them applied.
@@ -554,17 +726,24 @@ impl Facts {
     /// under the new name from the next statement on.
     fn rename_table(&mut self, at: &At<'_>, table: &ObjectKey, new_name: &str) {
         self.relocate_table(at, table, |name| name.renamed(new_name));
+        if is_unplaceable(at, table) {
+            self.forget_name(at, table.name());
+            self.note_unplaced(at, new_name);
+        }
     }
 
     /// `ALTER TABLE ... SET SCHEMA`: what the file knew of the table is known
     /// in the new schema from the next statement on.
     pub(super) fn move_table_to_schema(&mut self, at: &At<'_>, table: &ObjectKey, schema: &str) {
         self.relocate_table(at, table, |name| name.in_schema(schema));
+        if is_unplaceable(at, table) {
+            self.forget_name(at, table.name());
+        }
     }
 
-    /// Give what the file knew of `table` (the table, its columns and its
-    /// `NOT VALID` constraints) the name `relocated` computes from the old one,
-    /// from the next statement on.
+    /// Give what the file knew of `table` (the table, its columns, the changes
+    /// to its columns and its `NOT VALID` constraints) the name `relocated`
+    /// computes from the old one, from the next statement on.
     fn relocate_table(&mut self, at: &At<'_>, table: &ObjectKey, relocated: impl Fn(&QualifiedName) -> QualifiedName) {
         let mut objects = Vec::new();
         for object in &mut self.objects {
@@ -595,6 +774,19 @@ impl Facts {
         }
         self.columns.extend(columns);
 
+        let mut edits = Vec::new();
+        for edit in &mut self.column_edits {
+            if edit.life.visible_at(at.index, at.section) && at.path.refers_to(table, &edit.table) {
+                edit.life.remove(at.index);
+                edits.push(ColumnEdit {
+                    table: relocated(&edit.table),
+                    life: Lifetime::new(at),
+                    ..edit.clone()
+                });
+            }
+        }
+        self.column_edits.extend(edits);
+
         let mut constraints = Vec::new();
         for constraint in &mut self.not_valid_constraints {
             if constraint.life.visible_at(at.index, at.section) && at.path.refers_to(table, &constraint.table) {
@@ -610,14 +802,33 @@ impl Facts {
     }
 }
 
-/// Whether `create` lists every column of the table it creates.
-fn lists_every_column(create: &CreateTable) -> bool {
-    !create.columns.is_empty()
-        && create.like.is_none()
-        && create.query.is_none()
-        && create.clone.is_none()
-        && create.inherits.is_none()
-        && create.partition_of.is_none()
+/// Whether `table`, as written at `at`, is unqualified while the search path
+/// lists no schema to put it in.
+fn is_unplaceable(at: &At<'_>, table: &ObjectKey) -> bool {
+    table.schema().is_none() && !at.path.resolves_unqualified()
+}
+
+/// Where the columns of the table `create` creates come from.
+fn column_source(at: &At<'_>, create: &CreateTable) -> ColumnSource {
+    if create.query.is_some() || create.clone.is_some() || create.inherits.is_some() {
+        return ColumnSource::Unknown;
+    }
+    let source = |name: &ObjectName| {
+        ObjectKey::from_object_name(name).map(|table| SourceTable {
+            table,
+            path: at.path.clone(),
+        })
+    };
+    match (&create.like, &create.partition_of) {
+        (None, None) => ColumnSource::Listed,
+        (Some(CreateTableLikeKind::Parenthesized(like) | CreateTableLikeKind::Plain(like)), None)
+            if create.columns.is_empty() =>
+        {
+            source(&like.name).map_or(ColumnSource::Unknown, ColumnSource::Like)
+        }
+        (None, Some(parent)) => source(parent).map_or(ColumnSource::Unknown, ColumnSource::PartitionOf),
+        _ => ColumnSource::Unknown,
+    }
 }
 
 impl ColumnEdit {

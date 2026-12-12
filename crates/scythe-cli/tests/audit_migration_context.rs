@@ -170,6 +170,26 @@ fn bare_add_value_is_not_flagged_by_mig26() {
 }
 
 #[test]
+fn enum_value_used_in_a_table_created_with_an_empty_column_list_is_flagged_by_mig26() {
+    let sql = "CREATE TABLE diary ();\nALTER TABLE diary ADD COLUMN m mood;\nBEGIN;\n\
+               ALTER TYPE mood ADD VALUE 'ok';\nUPDATE diary SET m = 'ok';\nCOMMIT;\n";
+    assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG26"), vec![5]);
+}
+
+#[test]
+fn a_query_the_parser_cannot_read_does_not_hide_the_table_a_file_created_from_mig03() {
+    let sql = "CREATE TABLE posts (id BIGINT);\nSELECT 1 +;\nCREATE INDEX posts_id_idx ON posts (id);\n";
+    assert!(lines_of(&audit_json(sql, None), "SC-MIG03").is_empty());
+}
+
+#[test]
+fn an_unreadable_set_schema_does_not_leave_the_table_it_may_have_moved_exempt_from_mig03() {
+    let sql = "CREATE TABLE a (id BIGINT);\nALTER TABLE a SET SCHEMA x, b SET SCHEMA y;\nSET search_path = public;\n\
+               CREATE INDEX a_id_idx ON a (id);\n";
+    assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG03"), vec![4]);
+}
+
+#[test]
 fn validate_in_the_transaction_that_adds_the_constraint_is_flagged_by_mig27() {
     let sql = "BEGIN;\n\
                ALTER TABLE orders ADD CONSTRAINT orders_account_fk FOREIGN KEY (account_id) REFERENCES accounts (id) NOT VALID;\n\

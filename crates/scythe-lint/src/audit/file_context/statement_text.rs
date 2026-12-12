@@ -7,46 +7,66 @@
 //!   SYSTEM`, `CREATE SUBSCRIPTION`) or reads one differently (`DROP INDEX
 //!   CONCURRENTLY`), and a statement the parser rejects still has text.
 //! - What a statement the parser rejected may do to the state the audit tracks
-//!   ([`unparsed_effect`]).
+//!   ([`effect_of`]).
 //!
 //! Matching the code tokens of the statement ignores case, whitespace,
 //! comments, and anything inside a string or a dollar-quoted body.
 
 use scythe_core::code_tokens_as_text;
 
+use super::StatementView;
 use super::names::ObjectKey;
 
 /// What a statement the parser rejected may do to the state the audit tracks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UnparsedEffect {
-    /// Nothing the audit tracks: DDL, `COMMENT`, `GRANT` and the like cannot
-    /// change the search path.
+    /// Nothing the audit tracks: DDL, `COMMENT`, `GRANT`, a query or a
+    /// data-changing statement (which can only change the search path through
+    /// a `set_config` call the text shows) and the like.
     Neutral,
     /// It may have changed the search path: it sets a parameter or runs code
-    /// (a query, a `DO` block, a `CALL`, a data-changing statement, which can
-    /// call a function that does), or it moves an object to another schema.
+    /// the audit cannot read (`SET`, `RESET`, `DISCARD`, `DO`, `CALL`,
+    /// `EXECUTE`), or its text calls `set_config`.
     SearchPathMayChange,
     /// `ALTER TABLE table SET SCHEMA schema`, read exactly.
     MovesTable { table: ObjectKey, schema: String },
+    /// An `ALTER TABLE` or `ALTER TYPE ... SET SCHEMA` that cannot be read
+    /// exactly (several objects, an unusual form). It may have moved any of
+    /// `names`, the bare names the statement mentions, to a schema the audit
+    /// does not know. The search path is untouched.
+    MovesUnknown { names: Vec<String> },
 }
 
 /// The leading keywords of a statement that sets a session parameter or runs
-/// code the audit cannot read.
-const RUNS_CODE: [&str; 15] = [
-    "SET", "RESET", "DISCARD", "SELECT", "WITH", "VALUES", "DO", "CALL", "EXECUTE", "INSERT", "UPDATE", "DELETE",
-    "MERGE", "EXPLAIN", "COPY",
-];
+/// code the audit cannot read. A statement the parser read is classified the
+/// same way: `SET`, `RESET` and `DISCARD ALL` are followed exactly, `CALL`,
+/// `EXECUTE`, a `DO` block and a `set_config` call that can reach
+/// `search_path` make the search path unknown.
+const RUNS_CODE: [&str; 6] = ["SET", "RESET", "DISCARD", "DO", "CALL", "EXECUTE"];
+
+/// The words that are part of the syntax of `ALTER ... SET SCHEMA`, not names.
+const SET_SCHEMA_SYNTAX: [&str; 5] = ["IF", "EXISTS", "ONLY", "SET", "SCHEMA"];
+
+/// What the statement `view`, whose source text is `text`, may do to the
+/// state the audit tracks beyond what a parsed statement says for itself. Only
+/// a statement the parser rejected has such an effect.
+pub(super) fn effect_of(view: &StatementView<'_>, text: Option<&str>) -> UnparsedEffect {
+    match view {
+        StatementView::Unknown => unparsed_effect(text),
+        StatementView::Parsed(_) | StatementView::Maintenance(_) => UnparsedEffect::Neutral,
+    }
+}
 
 /// The effect of the statement the parser rejected whose source text is
 /// `text`. A statement without text may have done anything.
-pub(super) fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
+fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
     let Some(text) = text else {
         return UnparsedEffect::SearchPathMayChange;
     };
     let tokens = code_tokens_as_text(text);
     let end = tokens.iter().position(|token| token == ";").unwrap_or(tokens.len());
     let words: Vec<&str> = tokens[..end].iter().map(String::as_str).collect();
-    if let Some(moved) = moves_table(&words) {
+    if let Some(moved) = moves_object(&words) {
         return moved;
     }
     if may_change_search_path(&words) {
@@ -57,14 +77,32 @@ pub(super) fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
 }
 
 fn may_change_search_path(words: &[&str]) -> bool {
-    match words {
-        [first, ..] if RUNS_CODE.contains(first) => true,
-        ["ALTER", "ROLE" | "USER" | "DATABASE", ..] if words.iter().any(|word| matches!(*word, "SET" | "RESET")) => {
-            true
-        }
-        ["ALTER", ..] if words.windows(2).any(|pair| pair == ["SET", "SCHEMA"]) => true,
-        _ => words.contains(&"SET_CONFIG"),
+    let first = words.iter().find(|word| **word != "(");
+    first.is_some_and(|first| RUNS_CODE.contains(first)) || words.contains(&"SET_CONFIG")
+}
+
+/// `ALTER TABLE | TYPE ... SET SCHEMA ...`: the table it moves when the
+/// statement can be read exactly, else every name it mentions.
+fn moves_object(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["ALTER", "TABLE" | "TYPE", rest @ ..] = words else {
+        return None;
+    };
+    if !words.windows(2).any(|pair| pair == ["SET", "SCHEMA"]) {
+        return None;
     }
+    Some(moves_table(words).unwrap_or_else(|| UnparsedEffect::MovesUnknown {
+        names: mentioned_names(rest),
+    }))
+}
+
+/// The case-folded bare names among `words`, in order.
+fn mentioned_names(words: &[&str]) -> Vec<String> {
+    words
+        .iter()
+        .filter(|word| is_name(word) && !SET_SCHEMA_SYNTAX.contains(word))
+        .filter_map(|word| ObjectKey::from_text(word))
+        .map(|key| key.name().to_string())
+        .collect()
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema`.
@@ -260,24 +298,15 @@ mod tests {
             "set schema 'archive'",
             "RESET ALL",
             "DISCARD ALL",
-            "SELECT set_config('search_path', name, false) FROM names",
-            "WITH c AS (SELECT 1) SELECT * FROM c",
-            "VALUES (1)",
             "DO $$ BEGIN END $$",
             "CALL switch_tenant(1)",
+            "( CALL switch_tenant(1) )",
             "EXECUTE plan(1)",
-            "INSERT INTO t SELECT f()",
-            "UPDATE t SET c = f()",
-            "DELETE FROM t WHERE f()",
+            "SELECT set_config('search_path', name, false) FROM names",
+            "(SELECT set_config('search_path', name, false) FROM names)",
+            "INSERT INTO t SELECT set_config('search_path', name, false) FROM names",
+            "WITH c AS (SELECT set_config('search_path', 'x', true)) SELECT * FROM c",
             "CREATE TABLE t AS SELECT pg_catalog.set_config('search_path', name, false) FROM names",
-            "ALTER ROLE app SET search_path = archive",
-            "ALTER ROLE app RESET search_path",
-            "ALTER DATABASE reports SET search_path = archive",
-            "ALTER FUNCTION f() SET SCHEMA archive",
-            "ALTER TYPE mood SET SCHEMA archive",
-            "ALTER TABLE ONLY * SET SCHEMA archive",
-            "ALTER TABLE a SET SCHEMA archive, b SET SCHEMA archive",
-            "/* c */ -- n\n select 1",
         ];
         for text in cases {
             assert_eq!(
@@ -295,21 +324,79 @@ mod tests {
             "CREATE TABLE t (id int)",
             "CREATE INDEX i ON t (c)",
             "CREATE FUNCTION f() RETURNS void AS $$ SELECT set_config('search_path', 'x', false) $$ LANGUAGE sql",
+            "CREATE TABLESPACE fast LOCATION '/ssd'",
+            "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p",
             "ALTER TABLE t ADD COLUMN c int",
             "ALTER TABLE t SET (fillfactor = 70)",
             "ALTER ROLE app WITH LOGIN",
+            "ALTER ROLE app SET search_path = archive",
+            "ALTER ROLE app RESET search_path",
+            "ALTER DATABASE reports SET search_path = archive",
             "ALTER DATABASE reports RENAME TO archive",
+            "ALTER SYSTEM SET work_mem = '64MB'",
+            "ALTER FUNCTION f() SET SCHEMA archive",
+            "ALTER SEQUENCE s SET SCHEMA archive",
+            "ALTER VIEW v SET SCHEMA archive",
             "COMMENT ON TABLE t IS 'SELECT 1'",
             "GRANT SELECT ON t TO app",
             "REVOKE ALL ON t FROM app",
             "DROP TABLE t",
             "TRUNCATE t",
+            "SELECT f()",
+            "(SELECT f())",
+            "SELECT 1 +",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "VALUES (1)",
+            "INSERT INTO t SELECT f()",
+            "UPDATE t SET c = f()",
+            "DELETE FROM t WHERE f()",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "EXPLAIN SELECT f()",
+            "COPY t FROM STDIN",
             "\"SELECT\" 1",
             "",
             "-- SELECT 1",
+            "/* c */ -- n\n select 1",
         ];
         for text in cases {
             assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::Neutral, "{text}");
+        }
+    }
+
+    #[test]
+    fn effect_of_reads_the_text_of_a_rejected_statement_only() {
+        use scythe_core::maintenance::MaintenanceKind;
+
+        let unknown = StatementView::Unknown;
+        assert_eq!(
+            effect_of(&unknown, Some("SET search_path = archive")),
+            UnparsedEffect::SearchPathMayChange
+        );
+        assert_eq!(effect_of(&unknown, Some("DROP TABLE t")), UnparsedEffect::Neutral);
+        assert_eq!(effect_of(&unknown, None), UnparsedEffect::SearchPathMayChange);
+        let maintenance = StatementView::Maintenance(MaintenanceKind::Do);
+        assert_eq!(
+            effect_of(&maintenance, Some("SET search_path = archive")),
+            UnparsedEffect::Neutral
+        );
+    }
+
+    #[test]
+    fn an_alter_table_or_type_set_schema_that_cannot_be_read_exactly_may_move_every_name_it_mentions() {
+        let cases = [
+            ("ALTER TABLE a SET SCHEMA x, b SET SCHEMA y", vec!["a", "x", "b", "y"]),
+            ("ALTER TYPE mood SET SCHEMA archive", vec!["mood", "archive"]),
+            ("alter type if exists \"Mood\" set schema \"Old\"", vec!["Mood", "Old"]),
+            ("ALTER TABLE ONLY * SET SCHEMA archive", vec!["archive"]),
+        ];
+        for (text, names) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::MovesUnknown {
+                    names: names.into_iter().map(str::to_string).collect()
+                },
+                "{text}"
+            );
         }
     }
 

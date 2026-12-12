@@ -25,17 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effective `search_path` (quoted schemas keep their case, `SET search_path = ''` is an empty path),
   `ALTER TABLE ... RENAME TO`, `DROP TABLE`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` and
   `ALTER TYPE ... RENAME TO` update the tracked objects, and `SET LOCAL` is kept apart from `SET`.
-  A statement the parser could not read whose text sets a parameter or runs code (`SET`, `RESET`,
-  `DISCARD`, `SELECT`, `WITH`, `DO`, `CALL`, `EXECUTE`, a data-changing statement, `ALTER ROLE` /
-  `DATABASE ... SET`, an `ALTER ... SET SCHEMA` it cannot read), a `DO` block, a `CALL` and a
-  `set_config(...)` call that can reach `search_path` make the `search_path` unknown (`REINDEX`,
-  `CLUSTER`, `VACUUM`, `CREATE PUBLICATION` and unparsed DDL do not): no unqualified name then resolves
-  to something the file created, so SC-MIG03 does not exempt it. A session `SET search_path`, `RESET` or
-  `DISCARD ALL` makes it known again, and a rollback undoes the uncertainty of the span it rolls back.
-  `SELECT set_config('search_path', 'x', false)` with literal arguments is read as the `SET` it stands
-  for, and an unparsed `ALTER TABLE ... SET SCHEMA` moves the table it names. A statement before the
-  first dbmate or goose marker is not reported as unparseable or unanalysed either, since the runner
-  never runs it.
+  A `DO` block, a `CALL`, an `EXECUTE` and a `set_config(...)` call that can reach `search_path` make the
+  `search_path` unknown, and so does a statement the parser could not read whose text starts with `SET`,
+  `RESET`, `DISCARD`, `DO`, `CALL` or `EXECUTE` or calls `set_config`; queries, data-changing statements,
+  `EXPLAIN`, `ALTER ROLE` / `DATABASE ... SET`, `REINDEX`, `CLUSTER`, `VACUUM`, `CREATE PUBLICATION` and
+  other DDL do not, parsed or not: no unqualified name then resolves to something the file created, so
+  SC-MIG03 does not exempt it. A session `SET search_path`, `RESET` or `DISCARD ALL` makes it known
+  again, and a rollback undoes the uncertainty of the span it rolls back. A `set_config(...)` call that is
+  the whole statement (an alias is fine; `FROM`, `WHERE`, `LIMIT`, `OFFSET`, `FETCH`, `ORDER BY`,
+  `DISTINCT`, `GROUP BY`, `HAVING`, `INTO` and locking clauses are not) and whose arguments are literals
+  (`'x'`, `E'x'` or either under a cast to `text`, `varchar` or `character varying` without a length) is
+  read as the `SET` it stands for, whichever setting it names. An unparsed `ALTER TABLE ... SET SCHEMA`
+  moves the table it names; one it cannot read exactly and an `ALTER TYPE ... SET SCHEMA` make the file
+  forget the objects they mention, without touching the `search_path`. A statement before the first dbmate
+  or goose marker is not reported as unparseable or unanalysed either, since the runner never runs it.
 - `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the
   text of a statement the parser could not read, with the same file context as parsed statements.
   `scythe_core::code_tokens_as_text` returns the code tokens of a SQL text. `LintContext::new` and
@@ -54,9 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written with a qualifier (`d.m`, `diary.m`) is matched against the relation the qualifier names, column
   names are compared exactly after case folding, the columns of a table that is not created in the file
   come from the catalog with the file's `DROP COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE`
-  applied (also for a table the file creates with `LIKE`, `AS`, `INHERITS`, `PARTITION OF` or no column
-  list), and a column follows an `ALTER TYPE ... RENAME TO` of its type. A table whose columns cannot be
-  told (an unqualified name while the `search_path` is unknown) is skipped.
+  applied, also after an `ALTER TABLE ... RENAME TO` or `SET SCHEMA`. A table the file creates with a
+  column list (`()` lists none) has only the columns it lists, one created with `(LIKE source)` has the
+  columns `source` had then, and one created with `PARTITION OF parent` has the columns `parent` has; a
+  table created with `AS` or `INHERITS` has columns that cannot be told. A column follows an
+  `ALTER TYPE ... RENAME TO` of its type. A table whose columns cannot be told is skipped: an unqualified
+  name the file created, changed or moved in a schema scythe could not tell (the `search_path` was
+  unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).
 - SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
   the constraint `NOT VALID` (issue #340).
 

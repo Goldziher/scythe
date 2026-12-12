@@ -21,19 +21,26 @@
 //!   column declared with type `t`.
 //!
 //! A column has type `t` when the file declared it so earlier, or the catalog
-//! says so and the file has not dropped it or given it another type; a table
-//! the file created with a column list has only the columns the file declared,
-//! and any other has the catalog's columns, with the file's `DROP COLUMN`,
-//! `RENAME COLUMN` and `ALTER COLUMN ... TYPE` applied, followed by the ones the
-//! file added. Column names are compared exactly after folding (a quoted `"M"`
-//! is not `m`). The column's type is matched by name through the search path,
-//! with quoting respected, so `mood[]` and `"Mood"` are not `mood`, and follows
-//! an `ALTER TYPE ... RENAME TO`. A column written with a qualifier (`d.m`,
-//! `diary.m`) is a column of the relation the qualifier names. A literal that
-//! merely appears in a statement that touches such a table (`INSERT INTO diary
-//! (note) VALUES ('v')`) is not a use. While the search path is unknown (see
-//! `FileContext`) the columns of an unqualified table cannot be told, so such a
-//! table is skipped and the rule stays silent for it.
+//! says so and the file has not dropped it or given it another type. A table
+//! the file created with a column list (`()` lists none) has only the columns
+//! the file declared; one created with `(LIKE source)` has the columns
+//! `source` had then, and one created with `PARTITION OF parent` the columns
+//! `parent` has; any other table has the catalog's columns. The file's `DROP
+//! COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE` are applied to them,
+//! followed by the ones the file added. A table created with `AS` or
+//! `INHERITS` has columns that cannot be told. Column names are compared
+//! exactly after folding (a quoted `"M"` is not `m`). The column's type is
+//! matched by name through the search path, with quoting respected, so
+//! `mood[]` and `"Mood"` are not `mood`, and follows an `ALTER TYPE ...
+//! RENAME TO`. A column written with a qualifier (`d.m`, `diary.m`) is a
+//! column of the relation the qualifier names. A literal that merely appears
+//! in a statement that touches such a table (`INSERT INTO diary (note) VALUES
+//! ('v')`) is not a use. The columns of an unqualified table cannot be told
+//! when the file created, changed or moved a table of that name in a schema it
+//! could not tell (the search path was unknown, or an `ALTER ... SET SCHEMA`
+//! it cannot read ran), so the rule stays silent for it. While the search
+//! path is unknown (see `FileContext`) a table the file did not touch has the
+//! catalog's columns.
 //!
 //! A value added to an enum type created in the same transaction is usable at
 //! once, so it is not matched. Emits a hit per value with bindings `type`,
@@ -41,14 +48,13 @@
 
 use std::ops::ControlFlow;
 
-use scythe_core::catalog::Table;
 use sqlparser::ast::{
     AlterTableOperation, Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption, Expr, InTarget, Insert,
     ObjectName, OnConflictAction, OnInsert, SetExpr, Statement, TableFactor, TableObject, Value, Visit, Visitor,
 };
 
 use super::transaction_scope::{Remedy, scope_message};
-use crate::audit::file_context::{AddedEnumValue, ObjectKey, TableColumn};
+use crate::audit::file_context::{AddedEnumValue, ObjectKey, SearchPath, TableColumn};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
@@ -279,24 +285,26 @@ fn is_named_by(relation: &ObjectName, qualifier: &ObjectKey) -> bool {
 /// changes applied, or only the file's for a table the file created. `None`
 /// when they cannot be told (see `FileContext::columns_at`).
 fn table_columns(ctx: &LintContext<'_>, table: &ObjectName) -> Option<Vec<TableColumn>> {
-    let catalog = catalog_table(ctx, table).map_or_else(Vec::new, |table| {
-        table
-            .columns
-            .iter()
-            .map(|column| TableColumn {
-                name: column.name.clone(),
-                custom_type: ObjectKey::from_text(&column.sql_type),
-            })
-            .collect()
-    });
-    ctx.file.file().columns_at(table, ctx.file.index(), catalog)
+    let catalog = |table: &ObjectKey, path: &SearchPath| catalog_columns(ctx, table, path);
+    ctx.file.file().columns_at(table, ctx.file.index(), &catalog)
 }
 
-/// The catalog's table for `table`, looked up under the names the search path
-/// at the statement resolves it to.
-fn catalog_table<'a>(ctx: &LintContext<'a>, table: &ObjectName) -> Option<&'a Table> {
-    let names = ctx.file.file().catalog_names(table, ctx.file.index());
-    names.iter().find_map(|name| ctx.catalog.get_table(name))
+/// The columns the catalog lists for `table`, looked up under the names the
+/// search path `path` resolves it to; none when the catalog lacks the table.
+fn catalog_columns(ctx: &LintContext<'_>, table: &ObjectKey, path: &SearchPath) -> Vec<TableColumn> {
+    path.catalog_names(table)
+        .iter()
+        .find_map(|name| ctx.catalog.get_table(name))
+        .map_or_else(Vec::new, |table| {
+            table
+                .columns
+                .iter()
+                .map(|column| TableColumn {
+                    name: column.name.clone(),
+                    custom_type: ObjectKey::from_text(&column.sql_type),
+                })
+                .collect()
+        })
 }
 
 /// Whether `relation` has a column `column` of the enum type of `added`. Column
@@ -803,5 +811,57 @@ mod tests {
             hits[0].bindings["scope"],
             scope_message(TransactionOrigin::MultiStatement, &REMEDY)
         );
+    }
+
+    const DIARY_SCHEMA: [&str; 1] = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, m mood);"];
+
+    fn hits_with_schema(sql: &str, schema: &[&str]) -> usize {
+        run_last_with_catalog(
+            match_enum_value_used_in_same_transaction,
+            sql,
+            schema,
+            MigrationTransaction::Disabled,
+        )
+        .len()
+    }
+
+    #[test]
+    fn a_partition_has_the_columns_of_its_parent() {
+        let sql = "CREATE TABLE diary_2024 PARTITION OF diary FOR VALUES FROM (1) TO (2);\nBEGIN;\n\
+                   ALTER TYPE mood ADD VALUE 'ok';\nINSERT INTO diary_2024 VALUES (1, 'ok');";
+        assert_eq!(hits_with_schema(sql, &DIARY_SCHEMA), 1);
+        let other_value = sql.replace("(1, 'ok')", "(1, 'sad')");
+        assert_eq!(hits_with_schema(&other_value, &DIARY_SCHEMA), 0);
+    }
+
+    #[test]
+    fn a_table_created_with_like_has_the_columns_of_its_source() {
+        let sql = "CREATE TABLE diary_copy (LIKE diary);\nBEGIN;\nALTER TYPE mood ADD VALUE 'ok';\n\
+                   UPDATE diary_copy SET m = 'ok';";
+        assert_eq!(hits_with_schema(sql, &DIARY_SCHEMA), 1);
+    }
+
+    #[test]
+    fn a_table_created_with_as_or_inherits_has_columns_that_cannot_be_told() {
+        for create in [
+            "CREATE TABLE diary AS SELECT 1 AS id, 'sad'::mood AS m",
+            "CREATE TABLE diary () INHERITS (base)",
+        ] {
+            let sql =
+                format!("{create};\nBEGIN;\nALTER TYPE mood ADD VALUE 'ok';\nINSERT INTO diary VALUES (1, 'ok');");
+            assert_eq!(hits_with_schema(&sql, &DIARY_SCHEMA), 0, "{create}");
+        }
+    }
+
+    #[test]
+    fn a_table_created_with_an_empty_column_list_has_only_the_columns_the_file_adds() {
+        let sql = "CREATE TABLE diary ();\nALTER TABLE diary ADD COLUMN m mood;\nBEGIN;\n\
+                   ALTER TYPE mood ADD VALUE 'ok';\nUPDATE diary SET m = 'ok';";
+        assert_eq!(used(sql), [("mood".to_string(), "ok".to_string())]);
+
+        let positional = "CREATE TABLE diary ();\nALTER TABLE diary ADD COLUMN m mood;\nBEGIN;\n\
+                          ALTER TYPE mood ADD VALUE 'ok';\nINSERT INTO diary VALUES ('ok');";
+        let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, note TEXT);"];
+        assert_eq!(hits_with_schema(positional, &schema), 1);
     }
 }

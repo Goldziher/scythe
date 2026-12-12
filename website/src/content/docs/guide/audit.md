@@ -186,30 +186,44 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   defaults.
 - **Before the first marker.** In a dbmate or goose file the migration runner never runs the
   statements before the first marker, so no rule checks them, they create nothing, and a statement
-  there that the parser cannot read is not reported as SC-PARSE01 or SC-PARSE04 either. A statement
-  without a known position counts as part of the first section the runner runs.
+  there that the parser cannot read is not reported as SC-PARSE01 or SC-PARSE04 either.
 - **Names.** An unqualified name resolves through the effective `search_path` (default `public`), so
   `CREATE TABLE archive.posts` does not make `CREATE INDEX ON posts` safe. Quoted schemas keep their
   case (`SET search_path = "Tenant", public`), and `SET search_path = ''` is an empty path that
   resolves no unqualified name. `ALTER TABLE … RENAME TO` moves the created table, `DROP TABLE`,
   `DROP COLUMN` and `ALTER COLUMN … TYPE` update the table or the column, and `ALTER TYPE … RENAME TO`
   renames the type. Names are folded to lower case unless quoted.
-- **Unknown `search_path`.** A `DO` block, a `CALL`, a `set_config(...)` call whose setting is not a
-  string literal other than `search_path` (also as `SELECT * FROM set_config(...)`, and unless it is a
-  plain `SELECT set_config('search_path', 'schema', false)` with literal arguments, which is followed
-  like the `SET` it stands for: `false` is a session `SET`, `true` a `SET LOCAL`), and a statement the
-  parser could not read whose text sets a parameter or runs code (`SET`, `RESET`, `DISCARD`, `SELECT`,
-  `WITH`, `VALUES`, `DO`, `CALL`, `EXECUTE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `EXPLAIN`, `COPY`,
-  `ALTER ROLE` / `USER` / `DATABASE … SET`, `ALTER … SET SCHEMA`) may have changed the `search_path`.
-  Unparsed DDL such as `CREATE`, other `ALTER`, `COMMENT`, `GRANT`, `REVOKE` and `DROP`, and `REINDEX`,
-  `CLUSTER`, `VACUUM` and `CREATE PUBLICATION`, cannot, and leave it known. An unparsed `ALTER TABLE …
-  SET SCHEMA` that scythe can read moves the table it names and leaves the `search_path` known. Until
-  a session `SET search_path`, `RESET` or `DISCARD ALL` (or a rollback of the span the statement ran in)
-  no unqualified name resolves to something the file created, so SC-MIG03 does not exempt an index on
-  an unqualified table, and the rules that match types and columns by an unqualified name stay silent
-  (SC-MIG26 skips an unqualified table whose columns it cannot tell). Schema-qualified names still
-  resolve. `SET LOCAL search_path` does not end the uncertainty, which comes back with the session
-  value when the transaction ends.
+- **Unknown `search_path`.** A `DO` block, a `CALL`, an `EXECUTE`, and a `set_config(...)` call that can
+  reach `search_path` may have changed it. A `set_config` call can reach it unless its setting is a
+  string literal other than `search_path` (also as `SELECT * FROM set_config(...)`). A call whose
+  arguments are all literals is followed like the `SET` it stands for instead, whichever setting it
+  names: `false` is a session `SET`, `true` a `SET LOCAL`. That holds for a call that is the whole
+  statement (`SELECT set_config(...)`, optionally with an alias): a `FROM`, `WHERE`, `LIMIT`, `OFFSET`,
+  `FETCH`, `ORDER BY`, `DISTINCT`, `GROUP BY`, `HAVING`, `INTO` or locking clause makes the call
+  unreadable, and an argument is a literal only as `'x'`, `E'x'` (escapes decoded) or one of these
+  under a cast to `text`, `varchar` or `character varying` without a length (the flag also under a cast to
+  `boolean`). A statement the parser could not read has the same effect when its text starts with
+  `SET`, `RESET`, `DISCARD`, `DO`, `CALL` or `EXECUTE`, or calls `set_config`. Queries and data-changing
+  statements, `EXPLAIN`, `ALTER ROLE` / `DATABASE … SET`, unparsed DDL such as `CREATE`, other `ALTER`,
+  `COMMENT`, `GRANT`, `REVOKE` and `DROP`, and `REINDEX`, `CLUSTER`, `VACUUM` and `CREATE PUBLICATION`
+  cannot, and leave it known, whether the parser read them or not. Until a session `SET search_path`,
+  `RESET` or `DISCARD ALL` (or a rollback of the span the statement ran in) no unqualified name resolves
+  to something the file created, so SC-MIG03 does not exempt an index on an unqualified table, and the
+  rules that match types and columns by an unqualified name stay silent for a table the file created,
+  changed or moved (SC-MIG26 skips an unqualified table whose columns it cannot tell, and uses the
+  catalog's columns for a table the file did not touch). Schema-qualified names still resolve.
+  `SET LOCAL search_path` does not end the uncertainty, which is still there after the transaction ends.
+- **Moving objects.** An unparsed `ALTER TABLE … SET SCHEMA` that scythe can read moves the table it
+  names. One it cannot read (several objects in one statement) and an `ALTER TYPE … SET SCHEMA` may have
+  moved any object they mention, so the file forgets everything it knew of those names: SC-MIG03 does not
+  exempt an index on them and SC-MIG26 skips them. Neither changes the `search_path`. The same goes for a
+  table moved or renamed under an unqualified name while the `search_path` is unknown.
+- **Columns.** SC-MIG26 reads a table's columns from the file when it created the table with a column
+  list (`()` lists none), and from the catalog otherwise. A table created with `(LIKE source)` has the
+  columns `source` had then, and one created with `PARTITION OF parent` has the columns `parent` has;
+  the file's `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN … TYPE` and `ADD COLUMN` apply on top, also
+  after an `ALTER TABLE … RENAME TO` or `SET SCHEMA`. The columns of a table created with `AS` or
+  `INHERITS` cannot be told.
 
 Whether the runner wraps files in a transaction is set with `migration_transaction`:
 

@@ -5,8 +5,8 @@ use std::ops::ControlFlow;
 use scythe_core::maintenance::MaintenanceKind;
 
 use sqlparser::ast::{
-    ContextModifier, DiscardObject, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Reset,
-    ResetStatement, SelectItem, Set, SetExpr, Statement, TableFactor, Value, Visit, Visitor,
+    CastKind, ContextModifier, DataType, DiscardObject, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    ObjectName, Query, Reset, ResetStatement, SelectItem, Set, SetExpr, Statement, TableFactor, Value, Visit, Visitor,
 };
 
 use super::names::{ObjectKey, SearchPath};
@@ -80,24 +80,21 @@ impl Machine {
     ///
     /// A statement the parser rejected cannot be a transaction-control
     /// statement (those parse), so only the search path is marked uncertain,
-    /// when its `unparsed` effect says it may have changed it. So is it by a
-    /// `DO` block (it can run `set_config`; `REINDEX`, `CLUSTER`, `VACUUM` and
-    /// `CREATE PUBLICATION` cannot change it), by a `CALL` and by a
+    /// when its `effect` says it may have changed it. So is it by a `DO` block
+    /// (it can run `set_config`; `REINDEX`, `CLUSTER`, `VACUUM` and `CREATE
+    /// PUBLICATION` cannot change it), by a `CALL` or `EXECUTE` and by a
     /// `set_config` call that can reach `search_path`. The uncertainty is part
     /// of the transactional state: a rollback undoes it with the statement.
-    pub(super) fn apply(&mut self, index: usize, view: &StatementView<'_>, unparsed: &UnparsedEffect) -> Option<usize> {
+    pub(super) fn apply(&mut self, index: usize, view: &StatementView<'_>, effect: &UnparsedEffect) -> Option<usize> {
         match view {
-            StatementView::Parsed(stmt) => self.apply_statement(index, stmt),
-            StatementView::Unknown if *unparsed == UnparsedEffect::SearchPathMayChange => {
+            StatementView::Parsed(stmt) => return self.apply_statement(index, stmt),
+            StatementView::Maintenance(MaintenanceKind::Do) => self.settings.mark_search_path_uncertain(),
+            StatementView::Unknown if matches!(effect, UnparsedEffect::SearchPathMayChange) => {
                 self.settings.mark_search_path_uncertain();
-                None
             }
-            StatementView::Maintenance(MaintenanceKind::Do) => {
-                self.settings.mark_search_path_uncertain();
-                None
-            }
-            StatementView::Unknown | StatementView::Maintenance(_) => None,
+            StatementView::Unknown | StatementView::Maintenance(_) => {}
         }
+        None
     }
 
     fn apply_statement(&mut self, index: usize, stmt: &Statement) -> Option<usize> {
@@ -105,7 +102,7 @@ impl Machine {
             self.assign(&call.name, call.local, Assignment::Value(call.value));
             return None;
         }
-        if matches!(stmt, Statement::Call(_)) || may_change_search_path(stmt) {
+        if matches!(stmt, Statement::Call(_) | Statement::Execute { .. }) || may_change_search_path(stmt) {
             self.settings.mark_search_path_uncertain();
         }
         match stmt {
@@ -254,7 +251,8 @@ struct LiteralSetConfig {
 }
 
 /// The [`LiteralSetConfig`] that `stmt` is, when the statement is nothing but
-/// that call: no `FROM`, `WHERE` or `WITH` that could keep it from running.
+/// that call: no clause that could keep it from running or run it other than
+/// once.
 fn literal_set_config(stmt: &Statement) -> Option<LiteralSetConfig> {
     let Statement::Query(query) = stmt else {
         return None;
@@ -262,12 +260,12 @@ fn literal_set_config(stmt: &Statement) -> Option<LiteralSetConfig> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
-    if query.with.is_some() || !select.from.is_empty() || select.selection.is_some() {
-        return None;
-    }
     let [item] = select.projection.as_slice() else {
         return None;
     };
+    if !is_bare_select(query, item) {
+        return None;
+    }
     let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
         return None;
     };
@@ -288,6 +286,15 @@ fn literal_set_config(stmt: &Statement) -> Option<LiteralSetConfig> {
         value: literal_text(unnamed(value)?)?.to_string(),
         local: boolean_literal(unnamed(local)?)?,
     })
+}
+
+/// Whether `query` is `SELECT item` and nothing else: no `WITH`, `FROM`,
+/// `WHERE`, `DISTINCT`, `GROUP BY`, `HAVING`, `INTO`, `ORDER BY`, `LIMIT`,
+/// `OFFSET`, `FETCH` or locking clause. The query prints every clause it has,
+/// so it is compared with the text of the bare query, ignoring whitespace.
+fn is_bare_select(query: &Query, item: &SelectItem) -> bool {
+    let squeezed = |text: String| text.split_whitespace().collect::<String>();
+    squeezed(query.to_string()) == squeezed(format!("SELECT {item}"))
 }
 
 /// Whether `stmt` calls `set_config(...)` anywhere, in an expression or as a
@@ -356,27 +363,56 @@ fn unnamed(arg: &FunctionArg) -> Option<&Expr> {
     }
 }
 
-/// The text of a string literal, written as `'x'` or `E'x'`, with or without a
-/// cast (`'x'::text`) or parentheses around it.
-fn literal_text(expr: &Expr) -> Option<&str> {
+/// `expr` without the parentheses around it and the casts to a type `allowed`
+/// accepts: `('x'::text)` is `'x'`. A cast to another type is kept, so the
+/// result is no literal.
+fn unwrap_casts(expr: &Expr, allowed: fn(&DataType) -> bool) -> &Expr {
     match expr {
+        Expr::Nested(inner) => unwrap_casts(inner, allowed),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: inner,
+            data_type,
+            format: None,
+        } if allowed(data_type) => unwrap_casts(inner, allowed),
+        _ => expr,
+    }
+}
+
+/// `text`, `varchar` and `character varying` without a length: the types a
+/// string literal keeps its value under.
+fn is_text_type(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Text | DataType::Varchar(None) | DataType::CharVarying(None) | DataType::CharacterVarying(None)
+    )
+}
+
+fn is_boolean_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Boolean | DataType::Bool)
+}
+
+/// The text of a string literal, written as `'x'` or `E'x'` (the tokenizer
+/// has decoded the escapes of the latter), with or without a cast to a text
+/// type (`'x'::text`) or parentheses around it.
+fn literal_text(expr: &Expr) -> Option<&str> {
+    match unwrap_casts(expr, is_text_type) {
         Expr::Value(value) => match &value.value {
             Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => Some(text),
             _ => None,
         },
-        Expr::Cast { expr, .. } | Expr::Nested(expr) => literal_text(expr),
         _ => None,
     }
 }
 
-/// A `true` or `false` literal, with or without a cast or parentheses.
+/// A `true` or `false` literal, with or without a cast to a boolean type or
+/// parentheses.
 fn boolean_literal(expr: &Expr) -> Option<bool> {
-    match expr {
+    match unwrap_casts(expr, is_boolean_type) {
         Expr::Value(value) => match &value.value {
             Value::Boolean(flag) => Some(*flag),
             _ => None,
         },
-        Expr::Cast { expr, .. } | Expr::Nested(expr) => boolean_literal(expr),
         _ => None,
     }
 }
@@ -384,16 +420,13 @@ fn boolean_literal(expr: &Expr) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::file_context::statement_text::unparsed_effect;
+    use crate::audit::file_context::statement_text::effect_of;
     use crate::audit::matchers::test_support::parse_with_starts;
 
-    /// The effect the context builder derives for `view`: what a statement the
-    /// parser rejected is read as when it has no source text.
-    fn effect_of(view: &StatementView<'_>) -> UnparsedEffect {
-        match view {
-            StatementView::Unknown => unparsed_effect(None),
-            StatementView::Parsed(_) | StatementView::Maintenance(_) => UnparsedEffect::Neutral,
-        }
+    /// The effect of the statement the parser rejected whose source text is
+    /// `text`.
+    fn rejected(text: &str) -> UnparsedEffect {
+        effect_of(&StatementView::Unknown, Some(text))
     }
 
     /// The search path in effect before each statement of `sql`, with the
@@ -411,7 +444,7 @@ mod tests {
             .enumerate()
             .map(|(index, view)| {
                 let path = machine.search_path();
-                machine.apply(index, view, &effect_of(view));
+                machine.apply(index, view, &effect_of(view, None));
                 path
             })
             .collect()
@@ -546,7 +579,7 @@ mod tests {
             let mut machine = Machine::new();
             machine.apply(0, &StatementView::Parsed(&statements[0]), &UnparsedEffect::Neutral);
             assert_eq!(machine.search_path(), SearchPath::default());
-            machine.apply(1, &view, &effect_of(&view));
+            machine.apply(1, &view, &effect_of(&view, None));
             assert_eq!(machine.search_path(), SearchPath::unknown());
         }
     }
@@ -554,17 +587,28 @@ mod tests {
     #[test]
     fn a_statement_the_parser_rejected_marks_the_search_path_unknown_only_when_its_text_says_it_may_change() {
         let cases = [
-            (unparsed_effect(Some("CREATE TABLE t (id int)")), SearchPath::default()),
+            (rejected("CREATE TABLE t (id int)"), SearchPath::default()),
+            (rejected("COMMENT ON TABLE t IS 'x'"), SearchPath::default()),
+            (rejected("SELECT f()"), SearchPath::default()),
+            (rejected("INSERT INTO t SELECT f()"), SearchPath::default()),
+            (rejected("EXPLAIN SELECT 1"), SearchPath::default()),
             (
-                unparsed_effect(Some("COMMENT ON TABLE t IS 'x'")),
+                rejected("ALTER ROLE app SET search_path = archive"),
                 SearchPath::default(),
             ),
+            (rejected("ALTER SEQUENCE s SET SCHEMA archive"), SearchPath::default()),
             (
-                unparsed_effect(Some("SET search_path = archive")),
+                rejected("ALTER TABLE a SET SCHEMA x, b SET SCHEMA y"),
+                SearchPath::default(),
+            ),
+            (rejected("SET search_path = archive"), SearchPath::unknown()),
+            (rejected("CALL switch_tenant(1)"), SearchPath::unknown()),
+            (rejected("EXECUTE plan(1)"), SearchPath::unknown()),
+            (
+                rejected("SELECT set_config('search_path', name, false) FROM names"),
                 SearchPath::unknown(),
             ),
-            (unparsed_effect(Some("SELECT f()")), SearchPath::unknown()),
-            (unparsed_effect(None), SearchPath::unknown()),
+            (effect_of(&StatementView::Unknown, None), SearchPath::unknown()),
         ];
         for (effect, expected) in cases {
             let mut machine = Machine::new();
@@ -579,15 +623,44 @@ mod tests {
         machine.apply(
             0,
             &StatementView::Unknown,
-            &unparsed_effect(Some("ALTER TABLE posts SET SCHEMA archive")),
+            &rejected("ALTER TABLE posts SET SCHEMA archive"),
         );
         assert_eq!(machine.search_path(), SearchPath::default());
+    }
+
+    #[test]
+    fn the_parsed_and_the_rejected_form_of_a_statement_change_the_search_path_alike() {
+        let cases = [
+            ("CALL switch_tenant(1)", true),
+            ("EXECUTE plan(1)", true),
+            ("SELECT set_config('search_path', name, false) FROM names", true),
+            ("SELECT f()", false),
+            ("INSERT INTO t SELECT f()", false),
+            ("UPDATE t SET c = f()", false),
+            ("DELETE FROM t WHERE f()", false),
+            ("EXPLAIN SELECT f()", false),
+        ];
+        for (sql, unknown) in cases {
+            let expected = if unknown {
+                SearchPath::unknown()
+            } else {
+                SearchPath::default()
+            };
+            let (statements, _) = parse_with_starts(sql);
+            let mut parsed = Machine::new();
+            parsed.apply(0, &StatementView::Parsed(&statements[0]), &UnparsedEffect::Neutral);
+            let mut rejected_form = Machine::new();
+            rejected_form.apply(0, &StatementView::Unknown, &rejected(sql));
+            assert_eq!(parsed.search_path(), expected, "parsed: {sql}");
+            assert_eq!(rejected_form.search_path(), expected, "rejected: {sql}");
+        }
     }
 
     #[test]
     fn calls_and_set_config_that_can_reach_search_path_make_it_unknown() {
         let cases = [
             "CALL switch_tenant(1); SELECT 1;",
+            "EXECUTE plan(1); SELECT 1;",
             "SELECT pg_catalog.set_config(name, 'archive', false) FROM names; SELECT 1;",
             "SELECT set_config('search_path', archive_schema, false) FROM names; SELECT 1;",
             "SELECT set_config('search_path', 'archive', is_local) FROM names; SELECT 1;",
@@ -760,5 +833,63 @@ mod tests {
         let mut machine = Machine::new();
         machine.apply(0, &StatementView::Parsed(&statements[0]), &UnparsedEffect::Neutral);
         assert_eq!(machine.search_path(), SearchPath::default());
+    }
+
+    #[test]
+    fn a_set_config_with_a_clause_that_can_keep_it_from_running_is_not_followed() {
+        let call = "set_config('search_path', 'archive', false)";
+        let clauses = [
+            format!("SELECT {call} LIMIT 0"),
+            format!("SELECT {call} OFFSET 1"),
+            format!("SELECT {call} FETCH FIRST 0 ROWS ONLY"),
+            format!("SELECT {call} AS applied LIMIT 0"),
+            format!("SELECT {call} ORDER BY 1"),
+            format!("SELECT DISTINCT {call}"),
+            format!("SELECT {call} GROUP BY 1"),
+            format!("SELECT {call} HAVING false"),
+            format!("SELECT {call} INTO applied"),
+        ];
+        for statement in clauses {
+            let paths = search_paths(&format!("{statement}; SELECT 1;"));
+            assert_eq!(paths[0], SearchPath::default(), "{statement}");
+            assert_eq!(paths[1], SearchPath::unknown(), "{statement}");
+        }
+    }
+
+    #[test]
+    fn a_set_config_argument_is_a_literal_only_under_a_cast_to_a_plain_text_type() {
+        let followed = [
+            "SELECT set_config('search_path'::text, 'archive'::text, false::boolean); SELECT 1;",
+            "SELECT set_config(CAST('search_path' AS varchar), ('archive')::character varying, false); SELECT 1;",
+            "SELECT set_config('search_path', E'archive'::text::varchar, (false)); SELECT 1;",
+        ];
+        for sql in followed {
+            assert_eq!(search_paths(sql)[1], archive(), "{sql}");
+        }
+        let not_followed = [
+            "SELECT set_config('search_path'::name, 'archive', false); SELECT 1;",
+            "SELECT set_config('search_path', 'archive'::varchar(10), false); SELECT 1;",
+            "SELECT set_config('search_path', 'archive'::char(7), false); SELECT 1;",
+            "SELECT set_config('search_path', 'archive'::regnamespace, false); SELECT 1;",
+            "SELECT set_config('search_path', 'archive', false::int); SELECT 1;",
+        ];
+        for sql in not_followed {
+            assert_eq!(search_paths(sql)[1], SearchPath::unknown(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn an_escape_string_is_followed_with_its_escapes_decoded() {
+        let cases = [
+            "SELECT set_config(E'search\\137path', 'archive', false); SELECT 1;",
+            "SELECT set_config('search_path', E'arch\\x69ve', false); SELECT 1;",
+            "SELECT set_config('search_path', E'arch\\u0069ve', false); SELECT 1;",
+            "SELECT set_config(E'search_path', E'\\141rchive', false); SELECT 1;",
+        ];
+        for sql in cases {
+            assert_eq!(search_paths(sql)[1], archive(), "{sql}");
+        }
+        let other_setting = search_paths("SELECT set_config(E'app\\x2etenant', '1', false); SELECT 1;");
+        assert_eq!(other_setting[1], SearchPath::default());
     }
 }
