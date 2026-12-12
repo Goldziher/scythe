@@ -103,7 +103,7 @@ schema = ["schema/external.sql", "migrations/*.sql", "schema/views.sql"]
 
 | Value | Layout |
 |-------|--------|
-| `plain` | Each file is one up-only migration (atlas, sqlx, graphile-migrate). A file that nevertheless holds a dbmate `-- migrate:down`, goose `-- +goose Down` or node-pg-migrate `-- Down Migration` marker line is read only up to the first of them. Default. |
+| `plain` | Each file is one up-only migration (atlas, sqlx, graphile-migrate). A file that nevertheless holds a dbmate `-- migrate:down` or goose `-- +goose Down` marker line is read only up to the first of them. Default. |
 | `dbmate` | One file per migration with `-- migrate:up` and `-- migrate:down` sections. |
 | `goose` | One file per migration with `-- +goose Up` and `-- +goose Down` sections, and optional `-- +goose StatementBegin` / `-- +goose StatementEnd` pairs. |
 | `node-pg-migrate` | One file per migration with `-- Up Migration` and `-- Down Migration` sections. |
@@ -122,13 +122,15 @@ block's `engine` (a `# note` line is one for MySQL). Everything outside the up s
 removed, so the line numbers of `scythe audit` findings are those of the file.
 
 With these formats, and with `updown`, the markers of the other tool are ordinary comments and no file is
-scanned for down markers. Only `plain` stops at a down marker of any of these tools. `dbmate`, `goose` and
+scanned for down markers. Only `plain` stops at a dbmate or goose down marker, and it does not know
+node-pg-migrate, whose loose markers also match ordinary comments: set `migration_format = "node-pg-migrate"`
+to read such files. `dbmate`, `goose` and
 `node-pg-migrate` cannot be combined with `schema_source = "execute"`, because the embedded database would
 run the down sections too; `updown` can, since the down files are never read.
 
 With `updown`, a glob such as `migrations/*.sql` can match both files of each pair; the `*.down.sql` files
-are dropped. The suffixes match ignoring case (`1_a.DOWN.SQL`). A `*.down.sql` file without its `*.up.sql` sibling, or a pattern that matches only down
-files, is an error. Files with neither suffix are read as written.
+are dropped. The suffixes match ignoring case (`1_a.DOWN.SQL`), the rest of the name exactly. A `*.down.sql`
+file without its `*.up.sql` sibling, or a pattern that matches only down files, is an error. Files with neither suffix are read as written.
 
 `scythe fmt` is not a replay: it formats every file the `schema` globs match, up and down sections of both
 directions included, whatever `migration_format` says.
@@ -656,9 +658,9 @@ like `row_type` and `field_case`, requires the `[[sql.gen]]` array form above.
 In a database shared with other tools, objects the project does not own (another library's tables,
 extension-created objects, a job queue's schema) would be reported as drift. A glob matches an object's
 qualified name (`schema.name`) or its bare `name`, ignoring case. The globs use the same syntax as
-`schema = [...]` (`*`, `?`, `[abc]`, `[!abc]`); `**` has no meaning for object names, so use `*`. A glob
-that is not valid, or that contains `**`, fails the run with an error that names it
-(`invalid glob 'queue[': ...`). A DDL object written without a schema is matched under the schema of the
+`schema = [...]` (`*`, `?`, `[abc]`, `[!abc]`); `*` also matches the `.` between schema and name, and `**`
+means the same as `*`. A glob that is not valid fails the run, before any database is contacted, with an
+error that names it (`invalid glob 'queue[': ...`). A DDL object written without a schema is matched under the schema of the
 live object it compares against, so `public.users` also ignores `CREATE TABLE users`.
 
 ```toml

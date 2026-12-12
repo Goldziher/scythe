@@ -1911,6 +1911,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
     for sql_config in &config.sql {
         validate_schema_source("check", &sql_config.name, &sql_config.engine, sql_config.schema_source)?;
     }
+    let ignore_objects = config.check.ignore_objects()?;
 
     let mut registry = default_registry();
     if let Some(ref lint_config) = config.lint {
@@ -2234,7 +2235,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             url,
             &verifiable,
             &drift_severities,
-            &config.check.ignore_objects()?,
+            &ignore_objects,
         )?);
     }
 

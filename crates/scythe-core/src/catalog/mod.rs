@@ -200,6 +200,7 @@ fn input_signature(function: &Function) -> Vec<&str> {
 }
 
 impl Catalog {
+    /// [`Catalog::from_ddl_with_dialect`] for PostgreSQL.
     pub fn from_ddl(schema_sql: &[&str]) -> Result<Catalog, ScytheError> {
         Self::from_ddl_with_dialect(schema_sql, &SqlDialect::PostgreSQL)
     }

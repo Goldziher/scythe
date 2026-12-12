@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -668,6 +669,7 @@ fn select_up_files(
     label: &str,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     let mut up_files = Vec::new();
+    let mut up_stems = HashMap::new();
     for path in matches {
         let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned());
         let Some(stem) = file_name
@@ -677,7 +679,7 @@ fn select_up_files(
             up_files.push(path);
             continue;
         };
-        if !has_up_sibling(&path, stem) {
+        if !has_up_sibling(&path, stem, &mut up_stems)? {
             return Err(format!(
                 "{label} migration `{}` has no matching `{stem}{UP_SUFFIX}` file",
                 path.display()
@@ -700,15 +702,36 @@ fn strip_suffix_ignore_case<'a>(name: &'a str, suffix: &str) -> Option<&'a str> 
     tail.eq_ignore_ascii_case(suffix).then_some(stem)
 }
 
-/// Whether the directory of `down` holds `<stem>.up.sql`, in any letter case.
-fn has_up_sibling(down: &Path, stem: &str) -> bool {
-    let wanted = format!("{stem}{UP_SUFFIX}");
-    let Ok(entries) = std::fs::read_dir(down.parent().unwrap_or_else(|| Path::new("."))) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .any(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(&wanted) && entry.path().is_file())
+/// Whether the directory of `down` holds `<stem>.up.sql`: the stem matches
+/// exactly, the suffix in any letter case. `up_stems` caches the stems found
+/// per directory, so each directory is read once.
+fn has_up_sibling(
+    down: &Path,
+    stem: &str,
+    up_stems: &mut HashMap<PathBuf, HashSet<String>>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let directory = down.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    if !up_stems.contains_key(&directory) {
+        let stems = up_stems_in(&directory)?;
+        up_stems.insert(directory.clone(), stems);
+    }
+    Ok(up_stems[&directory].contains(stem))
+}
+
+/// The stems of the `*.up.sql` files in `directory`.
+fn up_stems_in(directory: &Path) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
+    let read_error = |error: std::io::Error| format!("failed to read directory '{}': {error}", directory.display());
+    let mut stems = HashSet::new();
+    for entry in std::fs::read_dir(directory).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = strip_suffix_ignore_case(&name, UP_SUFFIX)
+            && entry.path().is_file()
+        {
+            stems.insert(stem.to_string());
+        }
+    }
+    Ok(stems)
 }
 
 /// Order two paths component by component, so that within a component runs of
@@ -1110,6 +1133,19 @@ mod tests {
             .to_string();
 
         assert!(error.contains("has no matching `2_b.up.sql` file"), "{error}");
+    }
+
+    #[test]
+    fn updown_schema_globs_compare_the_stem_exactly_when_looking_for_the_up_file() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(directory.path(), &["migrations/1_A.up.sql", "migrations/1_a.down.sql"]);
+        let patterns = vec!["migrations/*".to_string()];
+
+        let error = resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("has no matching `1_a.up.sql` file"), "{error}");
     }
 
     #[test]
