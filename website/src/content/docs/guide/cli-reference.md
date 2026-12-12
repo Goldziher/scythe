@@ -40,7 +40,7 @@ scythe check [--config <path>] [--database-url <url>] [--format <format>] [--out
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--database-url` | none | Verify inferred types and detect schema drift against a live PostgreSQL database |
-| `--format` | `human` | Output format: `human`, `sarif`, or `json` |
+| `--format` | `human` | Output format: `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `-o, --output` | stdout | Write findings to a file |
 | `--exit-zero` | false | Exit 0 even if error-severity findings are present (advisory CI gate) |
 
@@ -222,7 +222,7 @@ A block configured for another engine is skipped with a warning rather than fail
 Lint SQL files for correctness, performance, and style.
 
 ```bash
-scythe lint [--config <path>] [--fix] [--dialect <dialect>] [files...]
+scythe lint [--config <path>] [--fix] [--dialect <dialect>] [--format <format>] [--output <path>] [--exit-zero] [files...]
 ```
 
 | Flag | Default | Description |
@@ -230,6 +230,9 @@ scythe lint [--config <path>] [--fix] [--dialect <dialect>] [files...]
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--fix` | false | Auto-fix violations where possible |
 | `--dialect` | (none) | SQL dialect for sqruff rules. If omitted: with a config file, each `[[sql]]` block uses its own `engine` (mapped to its sqruff dialect); with explicit files, scythe falls back to the first `[[sql]].engine` in the config. Falls back to `ansi` if no config resolves a dialect |
+| `--format` | `human` | Output format: `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
+| `-o, --output <PATH>` | (stdout) | Write reporter output to a file instead of stdout |
+| `--exit-zero` | false | Exit 0 even if error-severity findings are present |
 | `files...` | (from config) | SQL files to lint directly |
 
 **Two modes:**
@@ -242,7 +245,7 @@ scythe lint [--config <path>] [--fix] [--dialect <dialect>] [files...]
 Format SQL files using sqruff.
 
 ```bash
-scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
+scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude <glob>]... [files...]
 ```
 
 | Flag | Default | Description |
@@ -251,7 +254,27 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
 | `--check` | false | Report files needing formatting; exit 1 if any |
 | `--diff` | false | Show unified diff of changes |
 | `--dialect` | (none) | SQL dialect for formatting rules. If omitted, scythe falls back to the first `[[sql]].engine` in the config (mapped to its sqruff dialect), then to `ansi` if no config resolves one |
+| `--exclude <GLOB>` | (none) | Leave config-resolved files matching the glob untouched; repeatable, adds to `[fmt] exclude`. Resolved relative to the config file's directory. Files named on the command line are never excluded |
 | `files...` | (from config) | SQL files to format directly |
+
+### Output formats
+
+`check`, `lint`, `audit` and `inspect` share one set of reporters, selected with `--format`:
+
+| Format | Output |
+|--------|--------|
+| `human` | Grouped text (default) |
+| `sarif` | SARIF 2.1.0 for GitHub code scanning |
+| `json` | Flat JSON array of findings |
+| `github` | GitHub Actions workflow commands (`::error file=...,line=...,title=RULE::message`), shown as inline pull-request annotations without a SARIF upload |
+| `junit` | JUnit XML: one `<testsuite>` per file, one `<testcase>` per finding. Errors are `<failure>`, warnings are `<skipped message="warning: ...">` |
+| `gitlab` | GitLab Code Quality JSON (`artifacts:reports:codequality`); errors are `major`, warnings `minor`; fingerprints are stable across runs |
+| `gcc` (alias `compact`) | `file:line:col: severity: message [RULE]`, one line per finding, for editors and `errorformat` |
+
+Findings that carry no line (some lint and audit findings) are reported at line 1, column 1 of their
+file. Findings that carry no file (every `inspect` finding) are attributed to `<unknown>`; `github`
+omits the location and emits a run-level annotation instead. `github` escapes `%`, `\r` and `\n` in
+the message, and also `:` and `,` in property values, as the workflow-command syntax requires.
 
 ### migrate
 
@@ -269,7 +292,7 @@ Reads the sqlc config, converts query annotations from sqlc format to scythe for
 
 ### audit
 
-Run security rules over SQL schema and queries. Emits findings in human, SARIF, or JSON format. See the [Audit guide](/scythe/guide/audit/) for the full rule catalog and CI integration recipes.
+Run security rules over SQL schema and queries. Emits findings in any of the [output formats](#output-formats). See the [Audit guide](/scythe/guide/audit/) for the full rule catalog and CI integration recipes.
 
 ```bash
 scythe audit [OPTIONS] [files...]
@@ -278,7 +301,7 @@ scythe audit [OPTIONS] [files...]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
-| `--format` | `human` | Output format: `human`, `sarif`, `json` |
+| `--format` | `human` | Output format: `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0 |
 | `--explain <RULE_ID>` | -- | Print the description and CWE refs for a rule by id, then exit 0 |
 | `--severity <LEVEL>` | -- | Drop findings below this severity (`off`, `warn`, `error`) |
@@ -296,7 +319,7 @@ With `--cluster-scope`, findings are never suppressed: the command exits 2 on an
 
 ### inspect
 
-Connect to a live database and run operational health checks — missing FK indexes, disabled RLS with policies, duplicate indexes. Supports PostgreSQL (13 checks) and MySQL/MariaDB (4 checks). Emits findings in the same human/SARIF/JSON shape as `scythe audit`. See the [Inspect guide](/scythe/guide/inspect/) for the full check catalog and CI integration recipes.
+Connect to a live database and run operational health checks — missing FK indexes, disabled RLS with policies, duplicate indexes. Supports PostgreSQL (13 checks) and MySQL/MariaDB (4 checks). Emits findings in the same [output formats](#output-formats) as `scythe audit`. See the [Inspect guide](/scythe/guide/inspect/) for the full check catalog and CI integration recipes.
 
 ```bash
 scythe inspect [OPTIONS] [DATABASE_URL]
@@ -305,7 +328,7 @@ scythe inspect [OPTIONS] [DATABASE_URL]
 | Flag | Default | Description |
 |------|---------|-------------|
 | `DATABASE_URL` | (from env) | Positional connection URL. Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL` |
-| `--format` | `human` | Output format: `human`, `sarif`, `json` |
+| `--format` | `human` | Output format: `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-checks` | false | Print the check catalog (id, name, severity, description) and exit 0 |
 | `--severity <LEVEL>` | -- | Drop findings below this severity (`off`, `warn`, `error`) |
 | `--exit-zero` | false | Exit 0 even if error-severity findings are present (advisory CI gate) |

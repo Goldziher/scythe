@@ -1,7 +1,11 @@
+use std::path::Path;
+
 use scythe_lint::sqruff_adapter;
 use scythe_lint::types::SqruffConfig;
 
-use super::shared::{config_dir, dialect_from_config, engine_to_sqruff_dialect, resolve_globs, validate_dialect};
+use super::shared::{
+    config_dir, dialect_from_config, engine_to_sqruff_dialect, rebase_pattern, resolve_globs, validate_dialect,
+};
 
 /// Run the `fmt` command: format SQL files using sqruff.
 ///
@@ -15,6 +19,10 @@ use super::shared::{config_dir, dialect_from_config, engine_to_sqruff_dialect, r
 ///   failure. `lint`/`check` already draw this line at exit 2 for findings
 ///   vs. exit 1 for operational failure (#212); `fmt --check` now matches.
 /// - `diff`: show a unified diff of changes.
+/// - `exclude`: glob patterns (joined with `[fmt] exclude` from the config)
+///   naming config-resolved files to leave untouched, e.g. applied
+///   migrations listed under `schema` (#316). Files passed explicitly are
+///   never excluded.
 /// - Otherwise: write formatted SQL back to files.
 pub fn run_fmt(
     config_path: &str,
@@ -22,10 +30,13 @@ pub fn run_fmt(
     diff: bool,
     dialect: Option<&str>,
     files: &[String],
+    exclude: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (file_paths, config_dialect, sqruff_config) = if files.is_empty() {
         let resolved = resolve_files_from_config(config_path)?;
-        (resolved.files, resolved.dialect, resolved.sqruff_config)
+        let patterns: Vec<String> = resolved.exclude.iter().chain(exclude).cloned().collect();
+        let kept = exclude_files(resolved.files, &patterns, config_dir(config_path))?;
+        (kept, resolved.dialect, resolved.sqruff_config)
     } else {
         let config_dialect = dialect_from_config(config_path)?;
         // Explicit-file mode used to hardcode `None` here, which silently
@@ -121,6 +132,34 @@ struct ResolvedConfig {
     dialect: Option<String>,
     /// `[lint.sqruff]`, shared with `scythe lint`'s own config struct.
     sqruff_config: Option<SqruffConfig>,
+    /// `[fmt] exclude` glob patterns, relative to the config's directory.
+    exclude: Vec<String>,
+}
+
+/// Drop every file matching one of `patterns`.
+///
+/// Patterns resolve relative to `base_dir` exactly like `schema`/`queries`
+/// globs, `*` does not cross `/` and `**` does, so `migrations/*.sql` skips
+/// one directory level while `migrations/**` skips the whole tree.
+fn exclude_files(files: Vec<String>, patterns: &[String], base_dir: &Path) -> Result<Vec<String>, String> {
+    if patterns.is_empty() {
+        return Ok(files);
+    }
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
+    let compiled = patterns
+        .iter()
+        .map(|pattern| {
+            glob::Pattern::new(&rebase_pattern(pattern, base_dir))
+                .map_err(|e| format!("invalid fmt exclude pattern '{pattern}': {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(files
+        .into_iter()
+        .filter(|file| !compiled.iter().any(|p| p.matches_with(file, options)))
+        .collect())
 }
 
 /// Resolve SQL query files and dialect from the scythe config.
@@ -132,6 +171,14 @@ fn resolve_files_from_config(config_path: &str) -> Result<ResolvedConfig, Box<dy
         sql: Vec<MinSqlConfig>,
         #[serde(default)]
         lint: Option<scythe_lint::types::LintConfig>,
+        #[serde(default)]
+        fmt: MinFmtConfig,
+    }
+
+    #[derive(Default, Deserialize)]
+    struct MinFmtConfig {
+        #[serde(default)]
+        exclude: Vec<String>,
     }
 
     #[derive(Deserialize)]
@@ -186,6 +233,7 @@ fn resolve_files_from_config(config_path: &str) -> Result<ResolvedConfig, Box<dy
         files: all_files,
         dialect,
         sqruff_config,
+        exclude: config.fmt.exclude,
     })
 }
 
@@ -247,5 +295,93 @@ fn print_diff(path: &str, original: &str, formatted: &str) {
         } else {
             in_hunk = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn exclude_files_with_no_patterns_keeps_everything() {
+        let input = files(&["migrations/0001_init.sql", "queries/users.sql"]);
+        assert_eq!(exclude_files(input.clone(), &[], Path::new(".")).unwrap(), input);
+    }
+
+    #[test]
+    fn exclude_files_matches_patterns_relative_to_base_dir() {
+        let cases: [(&str, &[&str], &[&str]); 5] = [
+            (
+                "proj",
+                &["migrations/*.sql"],
+                &[
+                    "proj/migrations/nested/0002_add.sql",
+                    "proj/queries/users.sql",
+                    "proj/queries/nested/orders.sql",
+                ],
+            ),
+            (
+                "proj",
+                &["migrations/**"],
+                &["proj/queries/users.sql", "proj/queries/nested/orders.sql"],
+            ),
+            (
+                ".",
+                &["migrations/*.sql"],
+                &[
+                    "migrations/nested/0002_add.sql",
+                    "queries/users.sql",
+                    "queries/nested/orders.sql",
+                ],
+            ),
+            (
+                "proj",
+                &["queries/nested/*.sql", "migrations/**"],
+                &["proj/queries/users.sql"],
+            ),
+            (
+                "a[b]",
+                &["migrations/**"],
+                &["a[b]/queries/users.sql", "a[b]/queries/nested/orders.sql"],
+            ),
+        ];
+        for (base, patterns, expected) in cases {
+            let input: Vec<String> = [
+                "migrations/0001_init.sql",
+                "migrations/nested/0002_add.sql",
+                "queries/users.sql",
+                "queries/nested/orders.sql",
+            ]
+            .iter()
+            .map(|p| {
+                if base == "." {
+                    p.to_string()
+                } else {
+                    format!("{base}/{p}")
+                }
+            })
+            .collect();
+            let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+            let kept = exclude_files(input, &patterns, Path::new(base)).unwrap();
+            let expected: Vec<String> = expected.iter().map(|p| p.to_string()).collect();
+            assert_eq!(kept, expected, "base {base:?} patterns {patterns:?}");
+        }
+    }
+
+    #[test]
+    fn exclude_files_single_star_does_not_cross_directories() {
+        let input = files(&["migrations/nested/0002_add.sql"]);
+        let kept = exclude_files(input.clone(), &files(&["migrations/*.sql"]), Path::new(".")).unwrap();
+        assert_eq!(kept, input);
+    }
+
+    #[test]
+    fn exclude_files_rejects_invalid_pattern() {
+        let err = exclude_files(files(&["a.sql"]), &files(&["[unclosed"]), Path::new(".")).unwrap_err();
+        assert!(err.starts_with("invalid fmt exclude pattern '[unclosed'"), "{err}");
     }
 }

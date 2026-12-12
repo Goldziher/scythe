@@ -237,18 +237,31 @@ All 28 matchers scythe registers, with the `matcher_args` each one reads:
 
 `--exit-zero` keeps the job green so the SARIF upload always runs; GitHub Code Scanning still surfaces findings in the PR.
 
-### GitLab CI — SAST report
+### GitHub Actions — inline annotations
+
+```yaml
+- name: Audit
+  run: scythe audit --format github
+```
+
+Each finding becomes an inline annotation on the pull request, with no SARIF upload or
+code-scanning permissions needed.
+
+### GitLab CI — Code Quality report
 
 ```yaml
 audit:
   image: rust:latest
   script:
     - cargo install scythe-cli
-    - scythe audit --format json -o gl-sast-report.json --exit-zero
+    - scythe audit --format gitlab -o gl-code-quality-report.json --exit-zero
   artifacts:
     reports:
-      sast: gl-sast-report.json
+      codequality: gl-code-quality-report.json
 ```
+
+`--format junit` produces a JUnit report for GitLab test reports, Jenkins and Azure DevOps. See the
+[CLI reference](/scythe/guide/cli-reference/#output-formats) for every format.
 
 ### Pre-commit — block on errors
 

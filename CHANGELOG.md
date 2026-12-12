@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--format github|junit|gitlab|gcc` for `lint`, `check`, `audit` and `inspect`
+  (alias `compact` for `gcc`). `github` emits GitHub Actions workflow commands
+  for inline pull-request annotations, `junit` JUnit XML, `gitlab` GitLab Code
+  Quality JSON with stable fingerprints, and `gcc` `file:line:col: severity:
+  message [RULE]`. Findings without a line are reported at line 1 (issue #351).
+- `scythe fmt` accepts `[fmt] exclude = [...]` in `scythe.toml` and a
+  repeatable `--exclude <glob>` flag to leave config-resolved files, such as
+  applied migrations under `schema`, unformatted (issue #316).
+
 ## [0.21.1] - 2026-12-02
 
 ### Fixed

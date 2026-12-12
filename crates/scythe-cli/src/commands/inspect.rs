@@ -71,7 +71,7 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
     }
 
     let format = Format::parse(&opts.format)
-        .ok_or_else(|| format!("unknown --format '{}' (expected human|sarif|json)", opts.format))?;
+        .ok_or_else(|| format!("unknown --format '{}' (expected {})", opts.format, Format::EXPECTED))?;
 
     let severity_floor = match opts.severity.as_deref() {
         Some(s) => Some(

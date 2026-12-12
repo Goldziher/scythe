@@ -70,7 +70,7 @@ enum Commands {
         /// `DATABASE_URL` happens to be set.
         #[arg(long)]
         database_url: Option<String>,
-        /// Output format: human, sarif, or json
+        /// Output format: human, sarif, json, github, junit, gitlab, or gcc
         #[arg(long, default_value = "human")]
         format: String,
         /// Write findings to a file instead of stdout
@@ -94,6 +94,11 @@ enum Commands {
         /// SQL dialect (e.g. ansi, postgres, mysql, bigquery)
         #[arg(long)]
         dialect: Option<String>,
+        /// Glob of config-resolved files to leave unformatted, relative to
+        /// the config's directory (repeatable; adds to `[fmt] exclude`).
+        /// Files named on the command line are never excluded.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
         /// SQL files to format (if empty, uses config)
         files: Vec<String>,
     },
@@ -120,7 +125,7 @@ enum Commands {
         /// connects to a database, even if `$DATABASE_URL` happens to be set.
         #[arg(long)]
         database_url: Option<String>,
-        /// Output format: human (default), sarif, json
+        /// Output format: human (default), sarif, json, github, junit, gitlab, gcc
         #[arg(long, default_value = "human")]
         format: String,
         /// Write reporter output to file instead of stdout
@@ -137,7 +142,7 @@ enum Commands {
         /// Path to config file
         #[arg(short, long, default_value = "scythe.toml")]
         config: String,
-        /// Output format: human (default), sarif, json
+        /// Output format: human (default), sarif, json, github, junit, gitlab, gcc
         #[arg(long, default_value = "human")]
         format: String,
         /// Print the rule catalog (id, name, severity, category) and exit 0
@@ -185,7 +190,7 @@ enum Commands {
     Inspect {
         /// Database URL (e.g. postgres://user:pass@host/db)
         database_url: Option<String>,
-        /// Output format: human (default), sarif, json
+        /// Output format: human (default), sarif, json, github, junit, gitlab, gcc
         #[arg(long, default_value = "human")]
         format: String,
         /// Print the check catalog (id, name, severity, description) and exit 0
@@ -242,8 +247,9 @@ fn main() {
             check,
             diff,
             dialect,
+            exclude,
             files,
-        } => commands::fmt::run_fmt(&config, check, diff, dialect.as_deref(), &files),
+        } => commands::fmt::run_fmt(&config, check, diff, dialect.as_deref(), &files, &exclude),
         Commands::Lint {
             config,
             fix,

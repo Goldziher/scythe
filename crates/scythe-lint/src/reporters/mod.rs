@@ -1,16 +1,31 @@
 //! Output formats for lint / audit findings.
 //!
-//! Three reporters ship today:
+//! Seven reporters ship today:
 //! - [`human`]: matches the existing `scythe lint` text format.
 //! - [`sarif`]: SARIF 2.1.0, GitHub code-scanning compatible.
 //! - [`json`]: flat machine-readable JSON for CI tooling that doesn't ingest
 //!   SARIF.
+//! - [`github`]: GitHub Actions workflow commands (inline annotations).
+//! - [`junit`]: JUnit XML, one test case per finding grouped by file.
+//! - [`gitlab`]: GitLab Code Quality JSON.
+//! - [`gcc`]: `file:line:col: severity: message [RULE]` for editors and
+//!   `errorformat`.
+//!
+//! The `github`, `junit`, `gitlab` and `gcc` reporters need a position for
+//! every finding. A finding without a line (some lint and audit findings, and
+//! every `inspect` finding) is reported at line 1, column 1 of its file;
+//! a finding without a file is attributed to [`NO_FILE`] (omitted entirely
+//! by `github`, which then emits a run-level annotation).
 //!
 //! Reporters operate on a shared [`Finding`] type so callers can build the
 //! finding list once and dispatch to any format.
 
+pub mod gcc;
+pub mod github;
+pub mod gitlab;
 pub mod human;
 pub mod json;
+pub mod junit;
 pub mod sarif;
 
 use std::io;
@@ -23,14 +38,29 @@ pub enum Format {
     Human,
     Sarif,
     Json,
+    Github,
+    Junit,
+    Gitlab,
+    Gcc,
 }
 
+/// Placeholder path for findings that carry no file (every `inspect`
+/// finding), used by the reporters whose schema requires one.
+pub const NO_FILE: &str = "<unknown>";
+
 impl Format {
+    /// Accepted `--format` values, for error messages.
+    pub const EXPECTED: &'static str = "human|sarif|json|github|junit|gitlab|gcc";
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "human" | "text" | "pretty" => Some(Self::Human),
             "sarif" => Some(Self::Sarif),
             "json" => Some(Self::Json),
+            "github" => Some(Self::Github),
+            "junit" => Some(Self::Junit),
+            "gitlab" => Some(Self::Gitlab),
+            "gcc" | "compact" => Some(Self::Gcc),
             _ => None,
         }
     }
@@ -58,6 +88,33 @@ pub struct Finding {
     pub source: Option<String>,
 }
 
+impl Finding {
+    /// File path to report, or [`NO_FILE`] when the finding has none.
+    pub(crate) fn path(&self) -> &str {
+        if self.file.is_empty() { NO_FILE } else { &self.file }
+    }
+
+    /// 1-based line to report; a finding without a line sits at line 1.
+    pub(crate) fn line_or_default(&self) -> usize {
+        self.line.unwrap_or(1)
+    }
+
+    /// 1-based column to report; a finding without a column sits at column 1.
+    pub(crate) fn column_or_default(&self) -> usize {
+        self.column.unwrap_or(1)
+    }
+
+    /// `"error"` or `"warning"`; `None` for [`Severity::Off`], which no
+    /// reporter emits.
+    pub(crate) fn severity_label(&self) -> Option<&'static str> {
+        match self.severity {
+            Severity::Error => Some("error"),
+            Severity::Warn => Some("warning"),
+            Severity::Off => None,
+        }
+    }
+}
+
 /// Emit findings in the chosen format.
 pub fn emit(
     format: Format,
@@ -70,6 +127,10 @@ pub fn emit(
         Format::Human => human::emit(findings, out),
         Format::Sarif => sarif::emit(tool_name, tool_version, findings, out),
         Format::Json => json::emit(findings, out),
+        Format::Github => github::emit(findings, out),
+        Format::Junit => junit::emit(findings, out),
+        Format::Gitlab => gitlab::emit(findings, out),
+        Format::Gcc => gcc::emit(findings, out),
     }
 }
 
@@ -96,6 +157,28 @@ pub fn extract_cwe(description: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    /// A finding with no query, position, CWE or source, for reporter tests.
+    pub(crate) fn finding(file: &str, rule_id: &str, severity: Severity, message: &str) -> Finding {
+        Finding {
+            file: file.into(),
+            query_name: None,
+            rule_id: rule_id.into(),
+            rule_name: None,
+            rule_description: None,
+            severity,
+            message: message.into(),
+            line: None,
+            column: None,
+            cwe: Vec::new(),
+            source: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -104,7 +187,37 @@ mod tests {
         assert_eq!(Format::parse("human"), Some(Format::Human));
         assert_eq!(Format::parse("SARIF"), Some(Format::Sarif));
         assert_eq!(Format::parse("json"), Some(Format::Json));
+        assert_eq!(Format::parse("GitHub"), Some(Format::Github));
+        assert_eq!(Format::parse("junit"), Some(Format::Junit));
+        assert_eq!(Format::parse("gitlab"), Some(Format::Gitlab));
+        assert_eq!(Format::parse("gcc"), Some(Format::Gcc));
+        assert_eq!(Format::parse("compact"), Some(Format::Gcc));
         assert_eq!(Format::parse("xml"), None);
+    }
+
+    #[test]
+    fn emit_dispatches_each_new_format_over_the_same_finding() {
+        let mut f = tests_support::finding("q.sql", "SC-S01", Severity::Error, "UPDATE without WHERE");
+        f.line = Some(4);
+        let render = |format| {
+            let mut buf = Vec::new();
+            emit(format, "scythe", "0", std::slice::from_ref(&f), &mut buf).unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        assert_eq!(
+            render(Format::Github),
+            "::error file=q.sql,line=4,title=SC-S01::UPDATE without WHERE\n"
+        );
+        assert_eq!(render(Format::Gcc), "q.sql:4:1: error: UPDATE without WHERE [SC-S01]\n");
+        assert!(render(Format::Junit).contains("<failure message=\"UPDATE without WHERE\" type=\"SC-S01\">"));
+        assert!(render(Format::Gitlab).contains("\"begin\": 4"));
+    }
+
+    #[test]
+    fn expected_lists_every_parsable_format() {
+        for name in Format::EXPECTED.split('|') {
+            assert!(Format::parse(name).is_some(), "{name} must parse");
+        }
     }
 
     #[test]

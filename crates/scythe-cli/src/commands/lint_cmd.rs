@@ -73,8 +73,8 @@ pub fn run_lint(opts: RunLintOpts) -> Result<(), Box<dyn std::error::Error>> {
     } = opts;
     let config_path = config_path.as_str();
 
-    let format =
-        Format::parse(&format).ok_or_else(|| format!("unknown --format '{}' (expected human|sarif|json)", format))?;
+    let format = Format::parse(&format)
+        .ok_or_else(|| format!("unknown --format '{}' (expected {})", format, Format::EXPECTED))?;
 
     let has_config = Path::new(config_path).exists();
 

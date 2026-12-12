@@ -57,7 +57,7 @@ pub fn run_audit(opts: RunAuditOpts) -> Result<(), Box<dyn std::error::Error>> {
     // truncates immediately on open, so opening it ahead of validation
     // destroys any existing report before the error is even known.
     let format = Format::parse(&opts.format)
-        .ok_or_else(|| format!("unknown --format '{}' (expected human|sarif|json)", opts.format))?;
+        .ok_or_else(|| format!("unknown --format '{}' (expected {})", opts.format, Format::EXPECTED))?;
 
     let severity_floor = match opts.severity.as_deref() {
         Some(s) => Some(
