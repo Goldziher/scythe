@@ -1,13 +1,13 @@
 # Plugin distribution
 
-The manual `plugin-artifacts.yaml` workflow verifies the selected checkout's generated bundles and requires its core version to match the existing release tag. GitHub marketplace indexes pin the checkout's immutable commit; archives attach to the selected release. No new product tag or release is created.
+The `publish.yaml` release workflow distributes the plugins once the GitHub release is complete, on a tag push and on a dispatch for an existing tag. The plugin jobs check out the workflow's own commit and require its plugin version to match the release tag. GitHub marketplace indexes pin that commit; archives attach to the release. To publish missing plugin versions of an existing release, dispatch `publish.yaml` with its tag: channels that already carry the version are skipped.
 
-Three distribution jobs must succeed: GitHub archives, npm OpenCode/Pi, and a Hermes wheel on PyPI. Each registry job checks versions, public exports and native plugin freshness before invoking the idempotent publisher. Published versions are skipped by the shared publisher; they are never overwritten. The final report rejects failed, cancelled or skipped jobs.
+Three distribution jobs must succeed: GitHub archives, npm OpenCode/Pi, and a Hermes wheel on PyPI. Each registry job checks versions, public exports and native plugin freshness before invoking the idempotent publisher. Published versions are skipped by the shared publisher; they are never overwritten. The workflow's channel check rejects failed, cancelled or skipped plugin jobs.
 
 | Distribution | Package | Required GitHub trusted-publisher claims |
 | --- | --- | --- |
-| npm | `@goldziher/opencode-scythe` | Owner `Goldziher`, repository `scythe`, workflow `plugin-artifacts.yaml`, environment unset |
-| PyPI | `scythe-hermes-plugin` | Owner `Goldziher`, repository `scythe`, workflow `plugin-artifacts.yaml`, environment `pypi` |
+| npm | `@goldziher/opencode-scythe` | Owner `Goldziher`, repository `scythe`, workflow `publish.yaml`, environment unset |
+| PyPI | `scythe-hermes-plugin` | Owner `Goldziher`, repository `scythe`, workflow `publish.yaml`, environment `pypi` |
 
 Both registry jobs use GitHub-hosted runners and `id-token: write`; credentials are obtained through OIDC. Configure the `pypi` GitHub environment and the registry-side trust records before dispatching publication. The workflow verifies actual npm tarball resources and builds the wheel with the normalized PEP 440 version derived from the release tag.
 
