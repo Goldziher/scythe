@@ -91,6 +91,12 @@ impl ScytheError {
         Self::new(ErrorCode::UnknownTable, format!("table \"{name}\" does not exist"))
     }
 
+    /// `name` exists but is not the kind of relation the statement names, e.g.
+    /// `DROP TABLE` on a view. `expected` is the noun the statement used.
+    pub fn wrong_relation_kind(name: &str, expected: &str) -> Self {
+        Self::new(ErrorCode::UnknownTable, format!("\"{name}\" is not a {expected}"))
+    }
+
     pub fn unknown_column(name: &str) -> Self {
         Self::new(ErrorCode::UnknownColumn, format!("column \"{name}\" does not exist"))
     }

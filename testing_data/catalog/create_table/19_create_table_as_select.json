@@ -1,6 +1,6 @@
 {
   "name": "create_table_as_select",
-  "description": "CREATE TABLE ... AS SELECT must register the query's projected columns, not a zero-column table",
+  "description": "CREATE TABLE ... AS SELECT must register the query's projected columns, not a zero-column table; like PostgreSQL, the new columns carry no NOT NULL",
   "category": "catalog/create_table",
   "tags": ["ctas", "as_select"],
   "schema_sql": [
@@ -19,8 +19,8 @@
         },
         "derived": {
           "columns": [
-            { "name": "id", "sql_type": "integer", "nullable": false },
-            { "name": "name", "sql_type": "text", "nullable": false }
+            { "name": "id", "sql_type": "integer", "nullable": true },
+            { "name": "name", "sql_type": "text", "nullable": true }
           ]
         }
       },

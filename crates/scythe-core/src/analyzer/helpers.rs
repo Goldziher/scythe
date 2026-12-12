@@ -91,6 +91,16 @@ fn find_marker_payload<'a>(neutral_type: &'a str, marker: &str) -> Option<&'a st
     Some(&neutral_type[start..end])
 }
 
+/// The error for a column reference that resolved to nothing or to several
+/// columns (`AMBIGUOUS_COLUMN` / `UNKNOWN_COLUMN`), or `None` when
+/// `neutral_type` carries neither marker.
+pub(super) fn column_resolution_error(neutral_type: &str) -> Option<ScytheError> {
+    if let Some(name) = find_marker_payload(neutral_type, AMBIGUOUS_COLUMN_MARKER) {
+        return Some(ScytheError::ambiguous_column(name));
+    }
+    find_marker_payload(neutral_type, UNKNOWN_COLUMN_MARKER).map(ScytheError::unknown_column)
+}
+
 /// Translate an internal resolution marker embedded in a column's neutral
 /// type back into the user-facing error it stands for, or `None` when the
 /// type resolved normally. `column_name` is the already-known output column
@@ -99,11 +109,8 @@ fn find_marker_payload<'a>(neutral_type: &'a str, marker: &str) -> Option<&'a st
 /// column reference) the function/construct they describe does not carry one
 /// naturally at the point the marker is produced.
 pub(super) fn unresolved_type_error(neutral_type: &str, subject: &str, column_name: &str) -> Option<ScytheError> {
-    if let Some(name) = find_marker_payload(neutral_type, AMBIGUOUS_COLUMN_MARKER) {
-        return Some(ScytheError::ambiguous_column(name));
-    }
-    if let Some(name) = find_marker_payload(neutral_type, UNKNOWN_COLUMN_MARKER) {
-        return Some(ScytheError::unknown_column(name));
+    if let Some(error) = column_resolution_error(neutral_type) {
+        return Some(error);
     }
     if let Some(name) = find_marker_payload(neutral_type, UNKNOWN_FUNCTION_MARKER) {
         return Some(ScytheError::unknown_function(name));
@@ -263,16 +270,6 @@ pub(super) fn table_factor_name(tf: &TableFactor) -> String {
     match tf {
         TableFactor::Table { name, .. } => object_name_to_string(name).to_lowercase(),
         _ => String::new(),
-    }
-}
-
-pub(super) fn assignment_target_name(target: &ast::AssignmentTarget) -> String {
-    match target {
-        ast::AssignmentTarget::ColumnName(name) => object_name_to_string(name).to_lowercase(),
-        ast::AssignmentTarget::Tuple(names) => names
-            .first()
-            .map(|n| object_name_to_string(n).to_lowercase())
-            .unwrap_or_default(),
     }
 }
 

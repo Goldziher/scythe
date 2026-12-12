@@ -71,6 +71,13 @@ SQLite does not support:
 - **Network types** -- no `INET`, `CIDR`. Use `TEXT`.
 - **RETURNING** -- only available in SQLite 3.35+ (2021).
 
+## Schema files
+
+SQLite has no schemas, but a schema file may still create a table under a qualified name (`CREATE TABLE
+app.users (...)`). `ALTER TABLE`, `RENAME TO` and `DROP` then match the name as written: `DROP TABLE users`
+does not remove `app.users` and fails with `UNKNOWN_TABLE`. Queries still resolve an unqualified `users` to
+`app.users`.
+
 ## Type mapping table
 
 | SQLite Type | Neutral Type |

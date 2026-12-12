@@ -40,7 +40,7 @@ pub(crate) fn normalize_data_type(
             // `get_domain_base_type` does, so a column's resolved type and
             // its `NOT NULL`-ness never take two different lookup paths
             // that can disagree. See issue #184 (item 3).
-            if let Some(domain) = super::lookup_qualified(domains, &raw, None) {
+            if let Some(domain) = super::lookup_qualified(domains, &raw, super::Scope::new(None, dialect)) {
                 return (domain.base_type.clone(), domain.not_null);
             }
             (raw, false)
@@ -221,13 +221,19 @@ pub(crate) fn normalize_data_type(
     }
 }
 
+/// The lookup key of one part of an object name: its lowercased identifier, or
+/// `None` for a part that is not an identifier (a function-call part).
+pub(crate) fn object_name_part_key(part: &sqlparser::ast::ObjectNamePart) -> Option<String> {
+    match part {
+        sqlparser::ast::ObjectNamePart::Identifier(ident) => Some(ident.value.to_lowercase()),
+        _ => None,
+    }
+}
+
 pub(crate) fn object_name_to_key(name: &ObjectName) -> String {
     name.0
         .iter()
-        .map(|part| match part {
-            sqlparser::ast::ObjectNamePart::Identifier(ident) => ident.value.to_lowercase(),
-            _ => String::new(),
-        })
+        .map(|part| object_name_part_key(part).unwrap_or_default())
         .collect::<Vec<_>>()
         .join(".")
 }
@@ -268,10 +274,6 @@ pub(crate) fn object_name_to_raw_name(name: &ObjectName) -> String {
             _ => None,
         })
         .unwrap_or_default()
-}
-
-pub(crate) fn bare_name(key: &str) -> &str {
-    key.rsplit_once('.').map_or(key, |(_, name)| name)
 }
 
 #[cfg(test)]
@@ -464,12 +466,5 @@ mod tests {
         use sqlparser::ast::Ident;
         assert_eq!(ident_to_lower(&Ident::new("FooBar")), "foobar");
         assert_eq!(ident_to_lower(&Ident::with_quote('"', "FooBar")), "FooBar");
-    }
-
-    #[test]
-    fn test_bare_name() {
-        use super::bare_name;
-        assert_eq!(bare_name("public.users"), "users");
-        assert_eq!(bare_name("users"), "users");
     }
 }

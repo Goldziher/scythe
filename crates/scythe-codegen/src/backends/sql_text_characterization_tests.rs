@@ -375,21 +375,20 @@ fn a_leading_zero_placeholder_parses_as_its_numeric_value() {
 }
 
 #[test]
-fn adjacent_placeholders_with_no_separator_are_both_rewritten() {
-    // `$1$2` is not a dollar-quote open (a dollar-quote tag may not start
-    // with a digit), so both are read as placeholders.
-    assert_eq!(rewrite_pg_placeholders("SELECT $1$2", mark), "SELECT [P1][P2]");
+fn a_dollar_right_after_a_placeholder_is_not_a_second_placeholder() {
+    // A `$` after a word character continues that word, as in an identifier, so
+    // only `$1` is a placeholder. PostgreSQL rejects `$1$2` ("trailing junk after
+    // parameter"), so no valid query depends on reading it as two.
+    assert_eq!(rewrite_pg_placeholders("SELECT $1$2", mark), "SELECT [P1]$2");
 }
 
 #[test]
-fn a_dollar_inside_an_identifier_is_rewritten_as_a_placeholder() {
-    // WRONG: `$` is a legal identifier character after the first position in
-    // PostgreSQL, Oracle and MySQL, so `amount$1` is a column name and the
-    // expected output is the input unchanged. The char-scanner has no
-    // preceding-token context and corrupts the identifier.
+fn a_dollar_inside_an_identifier_is_left_alone() {
+    // `$` is a legal identifier character after the first position in
+    // PostgreSQL, Oracle and MySQL, so `amount$1` is a column name.
     assert_eq!(
         rewrite_pg_placeholders("SELECT amount$1 FROM t", mark),
-        "SELECT amount[P1] FROM t"
+        "SELECT amount$1 FROM t"
     );
 }
 

@@ -5,7 +5,7 @@ use crate::errors::ScytheError;
 
 use super::{
     Catalog, Column, CompositeField, CompositeType, DomainDef, EnumType, Function, FunctionArgument,
-    FunctionArgumentMode, FunctionResultColumn, FunctionReturn, Table,
+    FunctionArgumentMode, FunctionResultColumn, FunctionReturn, Table, ViewKind,
 };
 
 /// A database object name with its original identifier spelling preserved.
@@ -391,6 +391,7 @@ impl CatalogBuilder {
             dialect: self.dialect,
             engine: normalize_optional_engine(self.engine)?,
             search_path: normalize_search_path(self.search_path)?,
+            views: AHashMap::new(),
             relation_names: AHashMap::new(),
             relation_kinds: AHashMap::new(),
             raw_column_types: AHashMap::new(),
@@ -508,6 +509,9 @@ fn add_relations(catalog: &mut Catalog, definitions: Vec<RelationDefinition>) ->
             },
         );
         catalog.relation_names.insert(key.clone(), definition.name);
+        if definition.kind == RelationKind::View {
+            catalog.views.insert(key.clone(), ViewKind::Plain);
+        }
         catalog.relation_kinds.insert(key.clone(), definition.kind);
         catalog.raw_column_types.insert(key.clone(), raw_types);
         if !generated_kinds.is_empty() {
@@ -619,7 +623,7 @@ fn duplicate_error(object_kind: &str, key: &str) -> ScytheError {
 mod tests {
     use crate::catalog::{
         Catalog, CatalogBuilder, CatalogObjectName, ColumnDefinition, CompositeDefinition, CompositeFieldDefinition,
-        DomainDefinition, EnumDefinition, RelationDefinition, RelationKind,
+        DomainDefinition, EnumDefinition, GeneratedColumnKind, RelationDefinition, RelationKind,
     };
     use crate::dialect::SqlDialect;
 
@@ -912,5 +916,29 @@ mod tests {
             .expect_err("blank search path schema must fail");
 
         assert!(error.to_string().contains("search path schema must not be empty"));
+    }
+
+    #[test]
+    fn should_read_generated_kind_from_the_relation_the_name_resolves_to() {
+        let catalog = CatalogBuilder::new(SqlDialect::PostgreSQL)
+            .relation(RelationDefinition::table(
+                CatalogObjectName::qualified("public", "t"),
+                vec![ColumnDefinition::new("id", "INTEGER", false)],
+            ))
+            .relation(RelationDefinition::table(
+                CatalogObjectName::qualified("archive", "t"),
+                vec![ColumnDefinition::new("id", "INTEGER", false).generated(GeneratedColumnKind::Stored)],
+            ))
+            .build()
+            .expect("valid inspected catalog");
+
+        let cases = [
+            ("t", None),
+            ("public.t", None),
+            ("archive.t", Some(GeneratedColumnKind::Stored)),
+        ];
+        for (relation, expected) in cases {
+            assert_eq!(catalog.column_generated_kind(relation, "id"), expected, "{relation}");
+        }
     }
 }
