@@ -83,7 +83,7 @@ and CWE references of a specific rule.
 | SC-SEC05 | literal-password | error | Hard-coded literal password in `CREATE/ALTER ROLE` (CWE-798) — Postgres only |
 | SC-SEC06 | weak-hash-in-auth | error | `md5()` / `sha1()` over credential-like columns (CWE-327, CWE-916) |
 | SC-SEC07 | select-star-pii | warn | `SELECT *` against tables with PII or credential columns (CWE-200) |
-| SC-SEC08 | cartesian-join | error | Unconstrained join producing a cartesian product (CWE-400); a `LATERAL` subquery or a table function (`unnest(t.arr)`, `jsonb_array_elements(t.data)`) that references a preceding `FROM` item is correlated, not a cartesian product |
+| SC-SEC08 | cartesian-join | error | Unconstrained join producing a cartesian product (CWE-400); a `LATERAL` subquery or a table function (`unnest(t.arr)`, `jsonb_array_elements(t.data)`, or a bare `unnest(arr)`) that references a preceding `FROM` item is correlated, not a cartesian product; every `SELECT` of the statement is checked, including CTEs, derived tables and `INSERT ... SELECT` |
 | SC-SEC09 | unbounded-like | warn | `LIKE '%…%'` — both-side wildcards, full-scan, DoS-prone (CWE-1333) |
 | SC-SEC10 | security-definer-no-search-path | error | `SECURITY DEFINER` function without pinned `search_path` (CWE-426) — Postgres only |
 | SC-SEC11 | session-mutation | error | `SET ROLE` / `SET SESSION AUTHORIZATION` / `RESET ROLE` inside application SQL (CWE-269) — Postgres only |
@@ -139,10 +139,10 @@ The body is tokenized, not fully parsed, so the rule is deliberately conservativ
   type that cannot carry SQL (`::int`, `::bigint`, `::numeric`, `::boolean`, `::regclass`, `::uuid`,
   `CAST(x AS bigint)`, ...); nor when the command is a constant string. A cast inside a larger
   expression (`CASE WHEN a::int > 1 THEN tbl END`) does not sanitize it, and in `cfg ->> 'k'::int`
-  the cast applies only to `'k'`.
+  the cast applies only to `'k'`. A comparison inside a parenthesised subquery (`(SELECT tbl WHERE tbl <> '')`) does not make the selected value harmless.
 - **Sanitized in place**: a parameter that is reassigned only through those calls or constants
   (`tbl := quote_ident(tbl)`) is clean in every `EXECUTE` after its first assignment that is not
-  inside an `IF`, `CASE` or loop. A body with an `EXCEPTION` handler does not get this treatment.
+  inside an `IF`, `CASE` or loop. A body with an `EXCEPTION` handler does not get this treatment. Later assignments see the sanitized value: after `tbl := quote_ident(tbl)`, `v := tbl` is clean.
 - **Not detected**: dynamic SQL in `LANGUAGE sql` functions and `DO` blocks, a `format` template that
   is not a string literal, and taint that flows through values read from table columns, `FETCH`,
   `RETURNING ... INTO` or `GET DIAGNOSTICS`.

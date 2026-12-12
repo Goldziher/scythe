@@ -55,6 +55,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `JSON_TABLE`, pivots) when it decides whether a `LATERAL` item is
   correlated, and a name declared in a nested `EXISTS` subquery no longer
   hides an outer reference (issue #313).
+- `SC-SEC08` reports a plain `LEFT JOIN` / `RIGHT JOIN ... ON true`, treats a
+  bare identifier argument of a table function or `UNNEST`
+  (`FROM posts, unnest(tags)`) as a reference to a preceding `FROM` item,
+  reads `JSON_TABLE`, `XMLTABLE` and `OPENJSON` as correlatable, and checks
+  every `SELECT` of the statement (CTE bodies, derived tables, subqueries,
+  `INSERT ... SELECT`) instead of only the top-level query (issue #313).
+- `SC-SEC13` keeps a parameter sanitised in place clean in later assignments
+  (`tbl := quote_ident(tbl); v := tbl;`), no longer treats a comparison inside
+  a parenthesised subquery as making the selected value harmless, and treats
+  `numeric(10,2)`, `char(10)` and `timestamp(3) with time zone` as unnamed
+  procedure parameter types. A procedure keeps the spelling of its name in the
+  finding message (issue #346).
 - Documentation rule counts, the `README` audit rule count (37) and the lint
   rules reference now agree: 13 schema drift rules, 11 provenance rules, and
   a Parse section for `SC-PARSE03`.

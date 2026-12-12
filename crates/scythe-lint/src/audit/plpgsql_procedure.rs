@@ -7,8 +7,12 @@
 //! and types, the language, the security mode and the body.
 
 use sqlparser::ast::{Ident, ObjectName};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::tokenizer::{Token as SqlToken, Tokenizer};
 
-use crate::audit::plpgsql_routine::{Body, NOT_A_LITERAL, Param, Routine, TYPE_TAIL_WORDS, tokens_carry_text};
+use crate::audit::plpgsql_routine::{
+    Body, NOT_A_LITERAL, Param, Routine, TYPE_TAIL_WORDS, short_name, tokens_carry_text,
+};
 use crate::audit::plpgsql_scan::{Token, find_top, matching_paren, split_top, tokenize};
 
 /// Words that start a multi-word type name, so `double precision` written
@@ -51,7 +55,7 @@ pub fn parse(sql: &str) -> Option<Parsed> {
     let tokens = tokenize(sql).ok()?;
     let statement = split_top(&tokens, ";").into_iter().next()?;
     let after_keywords = skip_create_procedure(statement)?;
-    let (parts, after_name) = read_name(after_keywords)?;
+    let after_name = skip_name(after_keywords)?;
     let close = matching_paren(after_name, 0).filter(|_| after_name.first().is_some_and(|open| open.is_punct("(")))?;
     let params = split_top(&after_name[1..close], ",")
         .into_iter()
@@ -59,12 +63,12 @@ pub fn parse(sql: &str) -> Option<Parsed> {
         .map(read_param)
         .collect();
     let clauses = &after_name[close + 1..];
-    let name = ObjectName::from(parts.iter().map(NamePart::ident).collect::<Vec<_>>());
+    let name = written_name(sql)?;
     Some(Parsed {
         routine: Routine {
             kind: "procedure",
-            name: parts.iter().map(NamePart::rendered).collect::<Vec<_>>().join("."),
-            short_name: parts.last().map(NamePart::normalized).unwrap_or_default(),
+            name: name.to_string(),
+            short_name: short_name(&name),
             definer: clauses
                 .windows(2)
                 .any(|pair| pair[0].is_word("security") && pair[1].is_word("definer")),
@@ -74,34 +78,6 @@ pub fn parse(sql: &str) -> Option<Parsed> {
         name,
         language: read_language(clauses),
     })
-}
-
-/// One dot-separated part of a procedure name.
-enum NamePart {
-    Word(String),
-    Quoted(String),
-}
-
-impl NamePart {
-    fn ident(&self) -> Ident {
-        match self {
-            NamePart::Word(word) => Ident::new(word.clone()),
-            NamePart::Quoted(name) => Ident::with_quote('"', name.clone()),
-        }
-    }
-
-    fn rendered(&self) -> String {
-        match self {
-            NamePart::Word(word) => word.clone(),
-            NamePart::Quoted(name) => format!("\"{}\"", name.replace('"', "\"\"")),
-        }
-    }
-
-    fn normalized(&self) -> String {
-        match self {
-            NamePart::Word(name) | NamePart::Quoted(name) => name.clone(),
-        }
-    }
 }
 
 /// The tokens after `CREATE [OR REPLACE] PROCEDURE`.
@@ -117,22 +93,47 @@ fn skip_create_procedure(tokens: &[Token]) -> Option<&[Token]> {
     }
 }
 
-/// The dot-separated name at the start of `tokens` and the tokens after it.
-fn read_name(tokens: &[Token]) -> Option<(Vec<NamePart>, &[Token])> {
-    let mut parts = Vec::new();
+/// The tokens after the dot-separated name at the start of `tokens`.
+fn skip_name(tokens: &[Token]) -> Option<&[Token]> {
     let mut rest = tokens;
     loop {
         let (part, after) = rest.split_first()?;
-        parts.push(match part {
-            Token::Word(word) => NamePart::Word(word.clone()),
-            Token::QuotedIdent(name) => NamePart::Quoted(name.clone()),
-            _ => return None,
-        });
+        if !matches!(part, Token::Word(_) | Token::QuotedIdent(_)) {
+            return None;
+        }
         match after {
             [dot, next @ ..] if dot.is_punct(".") => rest = next,
-            _ => return Some((parts, after)),
+            _ => return Some(after),
         }
     }
+}
+
+/// The procedure name as written, schema included: the PL/pgSQL lexer
+/// lower-cases words, so the spelling is read with the SQL tokenizer.
+fn written_name(sql: &str) -> Option<ObjectName> {
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    let mut significant = tokens
+        .into_iter()
+        .filter(|token| !matches!(token, SqlToken::Whitespace(_)))
+        .skip_while(|token| !is_procedure_keyword(token))
+        .skip(1);
+    let mut parts = Vec::new();
+    loop {
+        let SqlToken::Word(word) = significant.next()? else {
+            return None;
+        };
+        parts.push(match word.quote_style {
+            Some(quote) => Ident::with_quote(quote, word.value),
+            None => Ident::new(word.value),
+        });
+        if significant.next() != Some(SqlToken::Period) {
+            return Some(ObjectName::from(parts));
+        }
+    }
+}
+
+fn is_procedure_keyword(token: &SqlToken) -> bool {
+    matches!(token, SqlToken::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("procedure"))
 }
 
 /// One entry of the parameter list: `[mode] [name] type [DEFAULT expr | = expr]`.
@@ -153,9 +154,10 @@ fn read_param(tokens: &[Token]) -> Param {
 }
 
 /// A parameter written with one token is only a type; with more, the first
-/// token is the name unless the tokens are a multi-word type name.
+/// token is the name unless the tokens are a multi-word type name or a type
+/// with a modifier (`numeric(10,2)`, `char(10)`, `timestamp(3) with time zone`).
 fn split_name_and_type(declaration: &[Token]) -> (Option<String>, &[Token]) {
-    let unnamed = declaration.len() < 2 || is_multi_word_type(declaration);
+    let unnamed = declaration.len() < 2 || declaration[1].is_punct("(") || is_multi_word_type(declaration);
     match declaration {
         [Token::Word(name) | Token::QuotedIdent(name), rest @ ..] if !unnamed => (Some(name.clone()), rest),
         _ => (None, declaration),
@@ -246,6 +248,51 @@ mod tests {
                 param(None, true),
             ]
         );
+    }
+
+    #[test]
+    fn an_unnamed_parameter_with_a_type_modifier_is_a_type_not_a_name() {
+        let parsed = parse(
+            "CREATE PROCEDURE purge(numeric(10,2), char(10), timestamp(3) with time zone, n numeric(10,2), IN varchar(5)) \
+             LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.routine.params,
+            vec![
+                param(None, false),
+                param(None, true),
+                param(None, false),
+                param(Some("n"), false),
+                param(None, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_name_keeps_its_spelling_and_the_short_name_is_normalized() {
+        for (sql, name, short_name) in [
+            (
+                "CREATE PROCEDURE Purge_Old(a text) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+                "Purge_Old",
+                "purge_old",
+            ),
+            (
+                "CREATE OR REPLACE PROCEDURE My_App.Purge_Old(a text) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+                "My_App.Purge_Old",
+                "purge_old",
+            ),
+            (
+                "-- note\nCREATE PROCEDURE app.\"Purge Old\"(a text) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+                "app.\"Purge Old\"",
+                "Purge Old",
+            ),
+        ] {
+            let parsed = parse(sql).unwrap_or_else(|| panic!("not read: {sql}"));
+            assert_eq!(parsed.routine.name, name, "{sql}");
+            assert_eq!(parsed.routine.short_name, short_name, "{sql}");
+            assert_eq!(parsed.name.to_string(), name, "{sql}");
+        }
     }
 
     #[test]

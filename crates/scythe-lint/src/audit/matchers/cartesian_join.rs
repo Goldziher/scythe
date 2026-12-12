@@ -1,32 +1,22 @@
 //! Matcher `"cartesian_join"` — SC-SEC08 cartesian-join.
 //!
-//! No `matcher_args`.  Emits empty `MatcherHit` for each cartesian-product
-//! shape detected: two messages are possible (comma-FROM and
-//! ON-true/CROSS JOIN).  The message field in the TOML carries the
-//! comma-FROM variant; the ON-true/CROSS JOIN variant has its own message.
+//! No `matcher_args`. Every cartesian-product shape emits a `MatcherHit` whose
+//! `msg` binding carries the full message (comma-FROM or ON-true/CROSS JOIN),
+//! and the TOML message template is `{msg}`.
 //!
-//! The baseline output includes only the comma-FROM message for the smoke
-//! fixture, so we emit two distinct MatcherHits for the two shapes — but the
-//! TOML message template is shared.  To keep output byte-identical we emit
-//! `MatcherHit`s with a `shape` binding that the message template can use,
-//! OR we keep both messages hard-coded by emitting pre-rendered strings.
-//!
-//! The existing rule emits two different message strings for the two cases.
-//! The smoke fixture only triggers the comma-FROM shape.  To keep output
-//! byte-identical while using a single message template, we need two separate
-//! TOML rules — or we include both messages inside one matcher by varying the
-//! binding.  The TOML approach uses a `msg` binding for the full text.
-//!
-//! Decision: emit `MatcherHit::with_binding("msg", <full_message>)` and use
-//! `{msg}` as the TOML message template.  This is the cleanest approach that
-//! doesn't require two separate TOML rules.
+//! Every `SELECT` of the statement is checked, including those inside CTEs,
+//! derived tables, subquery expressions and `INSERT ... SELECT`.
 //!
 //! A `LATERAL` subquery, or a table function (`unnest(t.arr)`,
 //! `jsonb_array_elements(t.data)`, with or without the `LATERAL` keyword),
 //! that qualifies a column with the name (alias, else table name) of a
 //! preceding FROM item is correlated: it runs once per outer row, so
 //! `CROSS JOIN LATERAL`, `JOIN LATERAL ... ON true`, `, LATERAL` and a comma
-//! or `CROSS JOIN` table function produce no hit. Every kind of FROM item
+//! or `CROSS JOIN` table function produce no hit. A table function or `UNNEST`
+//! has no columns of its own, so a bare identifier argument
+//! (`posts, unnest(tags)`) also reads a preceding item and counts as a
+//! reference; a `LATERAL` subquery cannot tell a bare identifier from its own
+//! column, so only qualified references count there. Every kind of FROM item
 //! contributes its alias to the names later items may reference (tables,
 //! subqueries, table functions, `UNNEST`, `JSON_TABLE`, pivots, ...). A name a
 //! `SELECT` inside the item declares in its own `FROM` shadows the outer one
@@ -35,9 +25,7 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{
-    Expr, JoinConstraint, JoinOperator, Select, SetExpr, Statement, TableFactor, Value, ValueWithSpan, Visit, Visitor,
-};
+use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Select, TableFactor, Value, ValueWithSpan, Visit, Visitor};
 
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
@@ -46,22 +34,22 @@ const MSG_COMMA_FROM: &str = "comma-separated FROM with no WHERE — this is a c
 const MSG_UNCONSTRAINED_JOIN: &str = "unconstrained join (ON true / CROSS JOIN) — produces a cartesian product";
 
 pub fn match_cartesian_join(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
-    let mut hits = Vec::new();
-    if let Statement::Query(q) = ctx.stmt {
-        walk_set_expr(&q.body, &mut hits);
-    }
-    hits
+    let mut collector = SelectHits { hits: Vec::new() };
+    let _ = ctx.stmt.visit(&mut collector);
+    collector.hits
 }
 
-fn walk_set_expr(set_expr: &SetExpr, hits: &mut Vec<MatcherHit>) {
-    match set_expr {
-        SetExpr::Select(select) => hits.extend(select_hits(select)),
-        SetExpr::Query(q) => walk_set_expr(&q.body, hits),
-        SetExpr::SetOperation { left, right, .. } => {
-            walk_set_expr(left, hits);
-            walk_set_expr(right, hits);
-        }
-        _ => {}
+/// Collects the hits of every `SELECT` in a statement, outer before nested.
+struct SelectHits {
+    hits: Vec<MatcherHit>,
+}
+
+impl Visitor for SelectHits {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        self.hits.extend(select_hits(select));
+        ControlFlow::Continue(())
     }
 }
 
@@ -118,6 +106,15 @@ fn collect_names(factor: &TableFactor, names: &mut Vec<String>) {
                 collect_names(&join.relation, names);
             }
         }
+        TableFactor::UnpivotExpr {
+            value_alias,
+            attribute_alias,
+            ..
+        } => names.extend(
+            std::iter::once(value_alias)
+                .chain(attribute_alias)
+                .map(|i| i.value.to_lowercase()),
+        ),
         TableFactor::Pivot { table, alias: None, .. }
         | TableFactor::Unpivot { table, alias: None, .. }
         | TableFactor::MatchRecognize { table, alias: None, .. } => collect_names(table, names),
@@ -135,14 +132,13 @@ fn collect_names(factor: &TableFactor, names: &mut Vec<String>) {
         | TableFactor::SemanticView { alias, .. } => {
             names.extend(alias.as_ref().map(|a| a.name.value.to_lowercase()));
         }
-        _ => {}
     }
 }
 
 /// A `LATERAL` subquery or a table function (with or without `LATERAL`) that
-/// qualifies a column with the name of a preceding FROM item. Unqualified
-/// outer references cannot be told apart from the item's own columns and are
-/// not recognised.
+/// qualifies a column with the name of a preceding FROM item. A table function
+/// also counts a bare identifier argument; a `LATERAL` subquery's unqualified
+/// columns cannot be told apart from its own and are not recognised.
 fn is_correlated_lateral(factor: &TableFactor, preceding: &[String]) -> bool {
     can_reference_preceding_items(factor) && references_any(factor, preceding)
 }
@@ -155,6 +151,9 @@ fn can_reference_preceding_items(factor: &TableFactor) -> bool {
         TableFactor::Derived { lateral: true, .. }
             | TableFactor::Function { .. }
             | TableFactor::UNNEST { .. }
+            | TableFactor::JsonTable { .. }
+            | TableFactor::OpenJsonTable { .. }
+            | TableFactor::XmlTable { .. }
             | TableFactor::Table { args: Some(_), .. }
     )
 }
@@ -167,14 +166,17 @@ fn can_reference_preceding_items(factor: &TableFactor) -> bool {
 fn references_any(factor: &TableFactor, names: &[String]) -> bool {
     let mut references = OuterReferences {
         names,
+        bare_identifiers_count: !matches!(factor, TableFactor::Derived { .. }),
         scopes: Vec::new(),
     };
     factor.visit(&mut references).is_break()
 }
 
-/// Breaks on the first column qualified with an outer name.
+/// Breaks on the first column qualified with an outer name, or, for a table
+/// function, on the first bare identifier outside any nested `SELECT`.
 struct OuterReferences<'a> {
     names: &'a [String],
+    bare_identifiers_count: bool,
     /// The names each enclosing `SELECT` declares in its own `FROM`, innermost last.
     scopes: Vec<Vec<String>>,
 }
@@ -200,6 +202,9 @@ impl Visitor for OuterReferences<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if matches!(expr, Expr::Identifier(_)) && self.bare_identifiers_count && self.scopes.is_empty() {
+            return ControlFlow::Break(());
+        }
         let Expr::CompoundIdentifier(parts) = expr else {
             return ControlFlow::Continue(());
         };
@@ -218,7 +223,9 @@ fn join_is_unconstrained(op: &JoinOperator) -> bool {
     match op {
         JoinOperator::CrossJoin(_) => true,
         JoinOperator::Inner(c)
+        | JoinOperator::Left(c)
         | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
         | JoinOperator::RightOuter(c)
         | JoinOperator::FullOuter(c)
         | JoinOperator::Join(c) => match c {
@@ -246,11 +253,19 @@ mod tests {
     use scythe_core::catalog::Catalog;
     use scythe_core::dialect::SqlDialect;
     use scythe_core::parser::{Annotations, QueryCommand};
+    use sqlparser::ast::Statement;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
-    fn make_ctx_parts(sql: &str) -> (sqlparser::ast::Statement, AnalyzedQuery, Catalog, Annotations) {
-        let stmt = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().remove(0);
+    fn make_ctx_parts(sql: &str) -> (Statement, AnalyzedQuery, Catalog, Annotations) {
+        make_ctx_parts_with(&PostgreSqlDialect {}, sql)
+    }
+
+    fn make_ctx_parts_with(
+        dialect: &dyn sqlparser::dialect::Dialect,
+        sql: &str,
+    ) -> (Statement, AnalyzedQuery, Catalog, Annotations) {
+        let stmt = Parser::parse_sql(dialect, sql).unwrap().remove(0);
         let analyzed = AnalyzedQuery::build(|aq| {
             aq.name = "q".to_string();
             aq.command = QueryCommand::Many;
@@ -362,6 +377,14 @@ mod tests {
             "SELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT 1 AS at FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = 2) AND o.user_id = u.id) l",
             "SELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT 1 AS at FROM orders o WHERE o.user_id = u.id AND EXISTS (SELECT 1 FROM users u WHERE u.id = 2)) l",
             "SELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT 1 AS at FROM orders o WHERE EXISTS (SELECT 1 FROM users v WHERE v.id = u.id)) l",
+            "SELECT u.id, l.at FROM users u RIGHT JOIN LATERAL (SELECT 1 AS at FROM users x WHERE x.id = u.id) l ON true",
+            "SELECT p.id, tag FROM posts p, unnest(tags) AS tag",
+            "SELECT p.id, tag FROM posts p CROSS JOIN unnest(tags) AS tag",
+            "SELECT e.id, x FROM events e CROSS JOIN jsonb_array_elements(data) AS x",
+            "SELECT e.id, x FROM events e JOIN jsonb_array_elements(data) AS x ON true",
+            "SELECT e.id, jt.id FROM events e, JSON_TABLE(e.data, '$[*]' COLUMNS (id INT PATH '$.id')) AS jt",
+            "SELECT e.id, jt.id FROM events e, JSON_TABLE(data, '$[*]' COLUMNS (id INT PATH '$.id')) AS jt",
+            "SELECT d.id, x.id FROM docs d, XMLTABLE('/r/i' PASSING d.xml COLUMNS id INT PATH 'id') AS x",
         ] {
             let (stmt, analyzed, catalog, annotations) = make_ctx_parts(sql);
             let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
@@ -422,6 +445,34 @@ mod tests {
                 "SELECT p.id, l.at FROM posts p, unnest(p.tags) AS t CROSS JOIN LATERAL (SELECT 1 AS at FROM users x WHERE x.name = other.name) l",
                 MSG_UNCONSTRAINED_JOIN,
             ),
+            (
+                "SELECT u.id, l.at FROM users u LEFT JOIN LATERAL (SELECT max(created_at) AS at FROM users x) l ON true",
+                MSG_UNCONSTRAINED_JOIN,
+            ),
+            (
+                "SELECT a.id, b.id FROM users a LEFT JOIN orders b ON true",
+                MSG_UNCONSTRAINED_JOIN,
+            ),
+            (
+                "SELECT a.id, b.id FROM users a LEFT OUTER JOIN orders b ON true",
+                MSG_UNCONSTRAINED_JOIN,
+            ),
+            (
+                "SELECT a.id, b.id FROM users a RIGHT JOIN orders b ON true",
+                MSG_UNCONSTRAINED_JOIN,
+            ),
+            (
+                "SELECT e.id, x FROM events e CROSS JOIN jsonb_array_elements((SELECT array_agg(id) FROM users)) AS x",
+                MSG_UNCONSTRAINED_JOIN,
+            ),
+            (
+                "SELECT e.id, jt.id FROM events e, JSON_TABLE('[1]', '$[*]' COLUMNS (id INT PATH '$')) AS jt",
+                MSG_COMMA_FROM,
+            ),
+            (
+                "SELECT d.id, x.id FROM docs d, XMLTABLE('/r/i' PASSING '<r/>' COLUMNS id INT PATH 'id') AS x",
+                MSG_COMMA_FROM,
+            ),
         ] {
             let (stmt, analyzed, catalog, annotations) = make_ctx_parts(sql);
             let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
@@ -429,5 +480,63 @@ mod tests {
             assert_eq!(hits.len(), 1, "expected one hit for: {sql}");
             assert_eq!(hits[0].bindings.get("msg").map(|s| s.as_str()), Some(msg), "{sql}");
         }
+    }
+
+    #[test]
+    fn walks_every_select_of_the_statement() {
+        for (sql, msgs) in [
+            (
+                "WITH c AS (SELECT a.id FROM users a, orders b) SELECT id FROM c",
+                vec![MSG_COMMA_FROM],
+            ),
+            (
+                "SELECT d.id FROM (SELECT a.id FROM users a CROSS JOIN orders b) d",
+                vec![MSG_UNCONSTRAINED_JOIN],
+            ),
+            (
+                "INSERT INTO t (id) SELECT a.id FROM users a, orders b",
+                vec![MSG_COMMA_FROM],
+            ),
+            (
+                "SELECT 1 FROM users WHERE EXISTS (SELECT 1 FROM users a, orders b)",
+                vec![MSG_COMMA_FROM],
+            ),
+            (
+                "SELECT 1 FROM users a, orders b UNION SELECT 1 FROM users c CROSS JOIN orders d",
+                vec![MSG_COMMA_FROM, MSG_UNCONSTRAINED_JOIN],
+            ),
+            (
+                "SELECT d.id FROM (SELECT 1 AS id FROM users a, orders b) d CROSS JOIN posts p",
+                vec![MSG_UNCONSTRAINED_JOIN, MSG_COMMA_FROM],
+            ),
+            (
+                "WITH c AS (SELECT a.id FROM users a, orders b WHERE a.id = b.user_id) SELECT id FROM c",
+                vec![],
+            ),
+        ] {
+            let (stmt, analyzed, catalog, annotations) = make_ctx_parts(sql);
+            let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+            let hits = match_cartesian_join(&ctx, &toml::Table::new());
+            let got: Vec<_> = hits.iter().map(|h| h.bindings.get("msg").map(|s| s.as_str())).collect();
+            let want: Vec<_> = msgs.into_iter().map(Some).collect();
+            assert_eq!(got, want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn unpivot_expr_contributes_both_aliases() {
+        let sql = "SELECT 1 FROM UNPIVOT t.data AS v AT k";
+        let stmt = Parser::parse_sql(&sqlparser::dialect::RedshiftSqlDialect {}, sql)
+            .unwrap()
+            .remove(0);
+        let Statement::Query(q) = stmt else {
+            panic!("not a query")
+        };
+        let sqlparser::ast::SetExpr::Select(select) = *q.body else {
+            panic!("not a select")
+        };
+        let mut names = Vec::new();
+        collect_names(&select.from[0].relation, &mut names);
+        assert_eq!(names, vec!["v".to_string(), "k".to_string()]);
     }
 }

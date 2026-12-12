@@ -17,12 +17,12 @@ use sqlparser::ast::{
 };
 
 use crate::audit::plpgsql_procedure;
-use crate::audit::plpgsql_scan::Token;
+use crate::audit::plpgsql_scan::{Token, matching_paren, tokenize};
 
 /// Leading words of a type whose values cannot carry attacker-controlled SQL:
 /// a parameter of such a type is not tainted, and a cast to one sanitises the
 /// value.
-pub const SAFE_TYPES: &[&str] = &[
+const SAFE_TYPES: &[&str] = &[
     "int",
     "int2",
     "int4",
@@ -54,7 +54,7 @@ pub const SAFE_TYPES: &[&str] = &[
 ];
 
 /// Words that may follow the first word of a multi-word type name.
-pub const TYPE_TAIL_WORDS: &[&str] = &["precision", "varying", "with", "without", "time", "zone"];
+pub(crate) const TYPE_TAIL_WORDS: &[&str] = &["precision", "varying", "with", "without", "time", "zone"];
 
 /// Why a body is reported as unreadable when it is not a string literal.
 pub const NOT_A_LITERAL: &str = "the body is not a string literal";
@@ -180,6 +180,7 @@ fn param(name: Option<&Ident>, carries_text: bool) -> Param {
     }
 }
 
+/// The name `ident` resolves to: lower-cased when unquoted, verbatim when quoted.
 fn normalized(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
@@ -188,7 +189,8 @@ fn normalized(ident: &Ident) -> String {
     }
 }
 
-fn short_name(name: &ObjectName) -> String {
+/// The unqualified part of `name`, normalized like [`Param::name`].
+pub(crate) fn short_name(name: &ObjectName) -> String {
     name.0
         .last()
         .and_then(|part| part.as_ident())
@@ -197,17 +199,34 @@ fn short_name(name: &ObjectName) -> String {
 }
 
 fn carries_text(data_type: &DataType) -> bool {
-    let rendered = data_type.to_string().to_lowercase();
-    let base = rendered
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .next()
-        .unwrap_or_default();
-    !SAFE_TYPES.contains(&base)
+    tokenize(&data_type.to_string()).map_or(true, |tokens| tokens_carry_text(&tokens))
 }
 
-/// Whether a type written as `tokens` can hold arbitrary text.
+/// Whether a type written as `tokens` can hold arbitrary text: it does unless
+/// the tokens are exactly one safe type, with at most `(modifiers)`, `[]`
+/// brackets and the trailing words of a multi-word name
+/// (`timestamp(3) with time zone`).
 pub(crate) fn tokens_carry_text(tokens: &[Token]) -> bool {
-    !matches!(tokens.first(), Some(Token::Word(base)) if SAFE_TYPES.contains(&base.as_str()))
+    let Some((Token::Word(name), tail)) = tokens.split_first() else {
+        return true;
+    };
+    !(SAFE_TYPES.contains(&name.as_str()) && type_tail_is_plain(tail))
+}
+
+fn type_tail_is_plain(tail: &[Token]) -> bool {
+    let mut i = 0;
+    while i < tail.len() {
+        i = match &tail[i] {
+            Token::Punct("(") => match matching_paren(tail, i) {
+                Some(close) => close + 1,
+                None => return false,
+            },
+            Token::Punct("[" | "]") | Token::Number(_) => i + 1,
+            Token::Word(word) if TYPE_TAIL_WORDS.contains(&word.as_str()) => i + 1,
+            _ => return false,
+        };
+    }
+    true
 }
 
 /// The text of a string-literal body. `sqlparser` hands `E'...'` bodies over
@@ -266,6 +285,16 @@ mod tests {
     }
 
     #[test]
+    fn function_parameter_types_carry_text_unless_exactly_one_safe_type() {
+        let routine = routine_of(
+            "CREATE FUNCTION f(a numeric(10,2), b timestamp(3) with time zone, c bigint[], d char(10), e interval, f double precision, g text, h varchar(10)[], i public.int4) RETURNS void LANGUAGE plpgsql AS $$ BEGIN NULL; END $$",
+        )
+        .unwrap();
+        let carries: Vec<bool> = routine.params.iter().map(|p| p.carries_text).collect();
+        assert_eq!(carries, vec![false, false, false, true, false, false, true, true, true]);
+    }
+
+    #[test]
     fn reads_function_bodies_written_as_string_literals() {
         for sql in [
             "CREATE FUNCTION f(a text) RETURNS void LANGUAGE plpgsql AS 'BEGIN EXECUTE ''x'' || a; END'",
@@ -319,6 +348,14 @@ mod tests {
                 body: Body::Source(" BEGIN NULL; END ".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn a_recovered_procedure_keeps_the_spelling_of_its_name() {
+        let sql = "CREATE PROCEDURE My_App.Purge_Old(tbl text) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$";
+        let routine = recovered_routine_of(sql).unwrap();
+        assert_eq!(routine.name, "My_App.Purge_Old");
+        assert_eq!(routine.short_name, "purge_old");
     }
 
     #[test]

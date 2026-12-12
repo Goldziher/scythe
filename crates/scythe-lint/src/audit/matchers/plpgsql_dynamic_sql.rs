@@ -46,7 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::audit::plpgsql_assignments::{Assignment, collect, has_exception_handler};
-use crate::audit::plpgsql_routine::{Body, Routine, SAFE_TYPES, TYPE_TAIL_WORDS, plpgsql_routine};
+use crate::audit::plpgsql_routine::{Body, Routine, plpgsql_routine, tokens_carry_text};
 use crate::audit::plpgsql_scan::{Token, find_top, matching_paren, rfind_top, split_top, tokenize};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
@@ -77,6 +77,9 @@ const COMPARISON_WORDS: &[&str] = &["like", "ilike", "in", "is", "between", "sim
 /// only part of the operand: field access, grouping, subscripts and further
 /// casts. Any other operator binds looser than `::`.
 const PRIMARY_PUNCTS: &[&str] = &[".", "::", "(", "[", "]"];
+
+/// Words that open a subquery inside parentheses.
+const SUBQUERY_OPENERS: &[&str] = &["select", "with", "values"];
 
 /// Words that may directly precede the `EXECUTE` of a dynamic command:
 /// statement openers, plus `FOR r IN EXECUTE`, `RETURN QUERY EXECUTE`,
@@ -186,6 +189,8 @@ impl Taint {
         taint.propagate_through_assignments(&assignments);
         if !has_exception_handler(statements) {
             taint.find_sanitised_parameters(&assignments);
+            taint.names = taint.parameters.clone();
+            taint.propagate_through_assignments(&assignments);
         }
         taint
     }
@@ -212,14 +217,15 @@ impl Taint {
     }
 
     /// Mark every variable that receives a tainted expression as tainted,
-    /// until no further variable changes.
+    /// until no further variable changes. A parameter already sanitised at an
+    /// assignment's statement is clean in that assignment's value.
     fn propagate_through_assignments(&mut self, assignments: &[Assignment<'_>]) {
-        let nothing_cleared = BTreeSet::new();
         loop {
-            let walk = self.walk(&nothing_cleared);
             let newly_tainted: Vec<String> = assignments
                 .iter()
                 .filter(|assignment| {
+                    let cleared = self.cleared_before(assignment.statement);
+                    let walk = self.walk(&cleared);
                     assignment
                         .values
                         .iter()
@@ -272,17 +278,20 @@ impl Taint {
     /// The tainted names of `command`, an `EXECUTE` in statement `statement`,
     /// formatted for the message.
     fn describe_unsafe(&self, command: &[Token], statement: usize) -> Option<String> {
-        let cleared: BTreeSet<String> = self
-            .sanitised_after
-            .iter()
-            .filter(|(_, after)| **after < statement)
-            .map(|(name, _)| name.clone())
-            .collect();
-        let names = self.walk(&cleared).unsafe_names(command);
+        let names = self.walk(&self.cleared_before(statement)).unsafe_names(command);
         if names.is_empty() {
             return None;
         }
         Some(names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "))
+    }
+
+    /// The parameters that are clean at statement `statement`.
+    fn cleared_before(&self, statement: usize) -> BTreeSet<String> {
+        self.sanitised_after
+            .iter()
+            .filter(|(_, after)| **after < statement)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     fn walk<'a>(&'a self, cleared: &'a BTreeSet<String>) -> Walk<'a> {
@@ -449,9 +458,17 @@ fn is_harmless(operand: &[Token]) -> bool {
 }
 
 /// A top-level comparison makes the operand a boolean, unless a `CASE` could
-/// still yield text from one of its branches.
+/// still yield text from one of its branches, or the operand is the inside of
+/// a parenthesised subquery, whose `WHERE` comparisons say nothing about the
+/// values it selects.
 fn is_predicate(operand: &[Token]) -> bool {
-    find_top(operand, 0, |token| token.is_word("case")).is_none() && find_top(operand, 0, is_comparison).is_some()
+    !is_subquery(operand)
+        && find_top(operand, 0, |token| token.is_word("case")).is_none()
+        && find_top(operand, 0, is_comparison).is_some()
+}
+
+fn is_subquery(operand: &[Token]) -> bool {
+    matches!(operand.first(), Some(Token::Word(word)) if SUBQUERY_OPENERS.contains(&word.as_str()))
 }
 
 fn is_comparison(token: &Token) -> bool {
@@ -472,7 +489,7 @@ fn has_safe_cast(operand: &[Token]) -> bool {
 /// binds looser than `::`: in `a ->> 'k'::int` only `'k'` is cast.
 fn ends_in_safe_cast(operand: &[Token]) -> bool {
     rfind_top(operand, |token| token.is_punct("::"))
-        .is_some_and(|cast| is_safe_type(&operand[cast + 1..]) && is_single_primary(&operand[..cast]))
+        .is_some_and(|cast| !tokens_carry_text(&operand[cast + 1..]) && is_single_primary(&operand[..cast]))
 }
 
 fn is_single_primary(tokens: &[Token]) -> bool {
@@ -492,26 +509,7 @@ fn is_safe_cast_call(operand: &[Token]) -> bool {
         && open.is_punct("(")
         && close.is_punct(")")
         && matching_paren(operand, 1) == Some(operand.len() - 1)
-        && rfind_top(inner, |token| token.is_word("as")).is_some_and(|at| is_safe_type(&inner[at + 1..]))
-}
-
-/// Whether `type_tokens` is exactly one safe type: its name, then nothing, a
-/// `(modifier)`, or the trailing words of a multi-word name.
-fn is_safe_type(type_tokens: &[Token]) -> bool {
-    let Some((Token::Word(name), tail)) = type_tokens.split_first() else {
-        return false;
-    };
-    SAFE_TYPES.contains(&name.as_str()) && type_tail_is_plain(tail)
-}
-
-fn type_tail_is_plain(tail: &[Token]) -> bool {
-    match tail.first() {
-        None => true,
-        Some(open) if open.is_punct("(") => matching_paren(tail, 0) == Some(tail.len() - 1),
-        Some(_) => tail
-            .iter()
-            .all(|token| matches!(token, Token::Word(word) if TYPE_TAIL_WORDS.contains(&word.as_str()))),
-    }
+        && rfind_top(inner, |token| token.is_word("as")).is_some_and(|at| !tokens_carry_text(&inner[at + 1..]))
 }
 
 /// Skip the type name (and optional `(n)` modifier) after `::`.
@@ -1376,6 +1374,76 @@ mod tests {
                 "procedure `purge` body could not be inspected (the body is not a string literal); its dynamic EXECUTE statements were not checked for SQL injection"
             ]
         );
+    }
+
+    #[test]
+    fn a_parameter_sanitised_in_place_stays_clean_through_later_assignments() {
+        for (params, body) in [
+            (
+                "tbl text",
+                "DECLARE v text; BEGIN tbl := quote_ident(tbl); v := tbl; EXECUTE 'DROP TABLE ' || v; END",
+            ),
+            (
+                "tbl text",
+                "DECLARE v text; w text; BEGIN tbl := quote_ident(tbl); v := 'DROP TABLE ' || tbl; w := v; EXECUTE w; END",
+            ),
+            (
+                "tbl text",
+                "DECLARE v text; BEGIN tbl := quote_ident(tbl); SELECT tbl INTO v; EXECUTE 'DROP TABLE ' || v; END",
+            ),
+        ] {
+            assert_clean(params, body);
+        }
+        for (params, body, names) in [
+            (
+                "tbl text",
+                "DECLARE v text; BEGIN IF true THEN tbl := quote_ident(tbl); END IF; v := tbl; EXECUTE 'DROP TABLE ' || v; END",
+                "`v`",
+            ),
+            (
+                "tbl text",
+                "DECLARE v text; BEGIN v := tbl; tbl := quote_ident(tbl); EXECUTE 'DROP TABLE ' || v; END",
+                "`v`",
+            ),
+            (
+                "tbl text",
+                "DECLARE v text; BEGIN tbl := quote_ident(tbl); v := tbl; EXECUTE 'DROP TABLE ' || v; EXCEPTION WHEN others THEN NULL; END",
+                "`v`",
+            ),
+        ] {
+            assert_flags(params, body, names);
+        }
+    }
+
+    #[test]
+    fn a_comparison_inside_a_subquery_does_not_make_what_it_selects_harmless() {
+        for body in [
+            "BEGIN EXECUTE 'SELECT ' || (SELECT tbl WHERE tbl <> ''); END",
+            "BEGIN EXECUTE 'SELECT ' || (SELECT c FROM t WHERE c <> '' AND d = tbl); END",
+            "BEGIN EXECUTE format('SELECT %s', (SELECT tbl FROM t WHERE c <> '')); END",
+            "BEGIN EXECUTE 'SELECT ' || (WITH x AS (SELECT 1) SELECT tbl FROM x WHERE tbl <> ''); END",
+            "BEGIN EXECUTE 'SELECT ' || (VALUES (tbl)); END",
+        ] {
+            assert_flags("tbl text", body, "`tbl`");
+        }
+        for body in [
+            "BEGIN EXECUTE 'SELECT ' || (tbl <> ''); END",
+            "BEGIN EXECUTE 'SELECT ' || (SELECT tbl)::int; END",
+            "BEGIN EXECUTE 'SELECT ' || (tbl = 'a' AND tbl <> ''); END",
+        ] {
+            assert_clean("tbl text", body);
+        }
+    }
+
+    #[test]
+    fn casts_to_a_safe_type_with_modifiers_or_brackets_are_clean() {
+        for body in [
+            "BEGIN EXECUTE 'SELECT ' || tbl::timestamp(3) with time zone; END",
+            "BEGIN EXECUTE 'SELECT ' || tbl::bigint[]; END",
+        ] {
+            assert_clean("tbl text", body);
+        }
+        assert_flags("tbl text", "BEGIN EXECUTE 'SELECT ' || tbl::int foo; END", "`tbl`");
     }
 
     #[test]

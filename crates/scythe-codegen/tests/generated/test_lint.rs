@@ -1946,6 +1946,43 @@ fn test_cartesian_join_fires() {
 }
 
 #[test]
+fn test_cartesian_join_left_join_lateral_on_true_fires() {
+    // From: testing_data/lint/security/78_cartesian_join_left_join_lateral_on_true_fires.json
+    // "LEFT JOIN LATERAL over a subquery that does not reference the outer row, joined ON true, should trigger SC-SEC08"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ListWithLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u LEFT JOIN LATERAL (SELECT max(created_at) AS at FROM users x) l ON true;";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for cartesian_join_left_join_lateral_on_true_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC08")),
+        "expected violation SC-SEC08"
+    );
+}
+
+#[test]
 fn test_cartesian_join_uncorrelated_lateral_fires() {
     // From: testing_data/lint/security/72_cartesian_join_uncorrelated_lateral_fires.json
     // "CROSS JOIN LATERAL over a subquery that does not reference the outer row should still trigger SC-SEC08"
@@ -2646,6 +2683,73 @@ fn test_plpgsql_dynamic_sql_sanitized_in_place_clean() {
         _violations.is_empty(),
         "expected no lint violations but got {}",
         _violations.len()
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_sanitized_then_copied_clean() {
+    // From: testing_data/lint/security/79_plpgsql_dynamic_sql_sanitized_then_copied_clean.json
+    // "A parameter sanitised in place and then copied into a local variable keeps the copy clean, so SC-SEC13 does not fire"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ DECLARE target text; BEGIN tbl := quote_ident(tbl); target := tbl; EXECUTE 'DROP TABLE ' || target; END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_subquery_predicate_fires() {
+    // From: testing_data/lint/security/80_plpgsql_dynamic_sql_subquery_predicate_fires.json
+    // "A comparison inside a parenthesised subquery does not make the selected parameter harmless, so SC-SEC13 fires"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || (SELECT tbl WHERE tbl <> ''); END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for plpgsql_dynamic_sql_subquery_predicate_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC13")),
+        "expected violation SC-SEC13"
     );
 }
 

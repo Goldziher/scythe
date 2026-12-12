@@ -2,6 +2,12 @@
 //! statements even though `sqlparser` cannot parse them (its grammar is the
 //! T-SQL one): the procedure is recovered from its tokens, so SC-SEC13 and
 //! SC-SEC14 see it and SC-PARSE01 does not report it.
+//!
+//! These cases are CLI tests rather than `testing_data/lint/security` fixtures:
+//! the fixture harness (`tools/test-generator`) parses each `query_sql` with
+//! `scythe_core::parser::parse_query` and runs the lint engine on the result,
+//! and `sqlparser` rejects the PostgreSQL `CREATE PROCEDURE` form, so a fixture
+//! can only reach the recovery path through `scythe audit`.
 
 use assert_cmd::Command;
 use serde_json::Value;
@@ -121,4 +127,5 @@ fn an_unreadable_plpgsql_procedure_body_is_reported_as_not_inspected() {
         sec14[0]["message"],
         "procedure `p` body could not be inspected (unterminated block comment); its dynamic EXECUTE statements were not checked for SQL injection"
     );
+    assert_eq!(with_rule(&findings, "SC-PARSE01").len(), 0, "{findings:?}");
 }
