@@ -240,7 +240,7 @@ impl CodegenBackend for TypescriptMysql2Backend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let write_fn_sig = |out: &mut String, name: &str, sig_params: &[(String, String)], ret: &str| {
             let params_inline = sig_params
@@ -511,7 +511,7 @@ impl CodegenBackend for TypescriptMysql2Backend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_list = params
             .iter()
@@ -684,7 +684,7 @@ impl TypescriptMysql2Backend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let query_sig_params: Vec<(String, String)> = std::iter::once(("pool".to_string(), POOL_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
@@ -920,7 +920,7 @@ impl TypescriptMysql2Backend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let sig_params: Vec<(String, String)> = std::iter::once(("pool".to_string(), POOL_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))

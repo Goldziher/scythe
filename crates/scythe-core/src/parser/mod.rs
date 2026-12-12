@@ -519,45 +519,7 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
         (sql.clone(), sql)
     };
 
-    let parser_dialect = dialect.to_sqlparser_dialect();
-    let statements = Parser::parse_sql(parser_dialect.as_ref(), &parse_sql)
-        .map_err(|e| ScytheError::syntax(format!("syntax error: {}", e)))?;
-
-    if statements.len() != 1 {
-        let non_empty: Vec<_> = statements
-            .into_iter()
-            .filter(|s| !matches!(s, sqlparser::ast::Statement::Flush { .. }) && format!("{s}") != "")
-            .collect();
-        if non_empty.len() != 1 {
-            return Err(ScytheError::syntax("expected exactly one SQL statement"));
-        }
-        let stmt = non_empty.into_iter().next().expect("filtered to exactly one statement");
-        let annotations = Annotations {
-            name: name.clone(),
-            command: command.clone(),
-            param_docs,
-            positional_param_docs: positional_param_docs.clone(),
-            nullable_overrides,
-            nonnull_overrides,
-            json_mappings,
-            deprecated,
-            optional_params,
-            group_by: group_by.clone(),
-            custom,
-        };
-        return Ok(Query {
-            name,
-            command,
-            sql,
-            stmt,
-            annotations,
-        });
-    }
-
-    let stmt = statements
-        .into_iter()
-        .next()
-        .expect("filtered to exactly one statement");
+    let stmt = parse_single_statement(&parse_sql, dialect)?;
 
     let annotations = Annotations {
         name: name.clone(),
@@ -580,6 +542,37 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
         stmt,
         annotations,
     })
+}
+
+/// Parse `sql` (already preprocessed for `dialect`) into its one statement.
+fn parse_single_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::ast::Statement, ScytheError> {
+    let parser_dialect = dialect.to_sqlparser_dialect();
+    let statements = Parser::parse_sql(parser_dialect.as_ref(), sql)
+        .map_err(|e| ScytheError::syntax(format!("syntax error: {}", e)))?;
+
+    if statements.len() == 1 {
+        return Ok(statements.into_iter().next().expect("length checked"));
+    }
+    let mut non_empty = statements
+        .into_iter()
+        .filter(|s| !matches!(s, sqlparser::ast::Statement::Flush { .. }) && format!("{s}") != "");
+    match (non_empty.next(), non_empty.next()) {
+        (Some(stmt), None) => Ok(stmt),
+        _ => Err(ScytheError::syntax("expected exactly one SQL statement")),
+    }
+}
+
+/// Parse the SQL text of one query body, as [`parse_query_with_dialect`] does
+/// after it has stripped the annotations: the dialect's placeholder and
+/// statement preprocessing first, then the parser.
+pub(crate) fn parse_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::ast::Statement, ScytheError> {
+    let parse_sql = match dialect {
+        SqlDialect::Oracle => preprocess_oracle_sql(sql),
+        SqlDialect::MsSql => preprocess_mssql_sql(sql),
+        SqlDialect::PostgreSQL => preprocess_postgres_sql(sql),
+        _ => sql.to_string(),
+    };
+    parse_single_statement(&parse_sql, dialect)
 }
 
 /// Strip the `WHERE …` predicate that PostgreSQL allows between

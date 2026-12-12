@@ -225,10 +225,11 @@ fn clean_sql_lines(sql: &str, dialect: SqlDialect) -> Vec<String> {
 
 /// The `@optional` rewrite lives in `scythe-core` next to the analysis that
 /// rejects an annotation it cannot apply, so both agree on which predicates
-/// are rewritable (#319).
+/// are rewritable (#319), and it re-checks the placement before rewriting.
 pub(crate) use scythe_core::analyzer::{rewrite_optional_params, rewrite_optional_params_pg};
 
-/// Clean SQL under `dialect` and apply optional parameter rewriting.
+/// Clean SQL under `dialect` and apply optional parameter rewriting, failing
+/// where an optional parameter sits where it cannot be applied.
 ///
 /// The same `dialect` the analysis used (`catalog.dialect()`), so the cleaning
 /// and the rewrite agree with it on backticks, brackets and `#` comments.
@@ -237,14 +238,18 @@ pub(crate) fn clean_sql_with_optional_dialect(
     dialect: SqlDialect,
     optional_params: &[String],
     params: &[AnalyzedParam],
-) -> String {
+) -> Result<String, ScytheError> {
     let cleaned = clean_sql_dialect(sql, dialect);
     rewrite_optional_params(&cleaned, dialect, optional_params, params)
 }
 
 /// PostgreSQL [`clean_sql_with_optional_dialect`]: types the placeholder it
 /// introduces so `IS NULL` does not leave it untyped (#298).
-pub(crate) fn clean_sql_with_optional_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
+pub(crate) fn clean_sql_with_optional_pg(
+    sql: &str,
+    optional_params: &[String],
+    params: &[AnalyzedParam],
+) -> Result<String, ScytheError> {
     let cleaned = clean_sql_dialect(sql, SqlDialect::PostgreSQL);
     rewrite_optional_params_pg(&cleaned, optional_params, params)
 }
@@ -256,7 +261,7 @@ pub(crate) fn clean_sql_oneline_with_optional_dialect(
     dialect: SqlDialect,
     optional_params: &[String],
     params: &[AnalyzedParam],
-) -> String {
+) -> Result<String, ScytheError> {
     let cleaned = clean_sql_oneline_dialect(sql, dialect);
     rewrite_optional_params(&cleaned, dialect, optional_params, params)
 }
@@ -949,18 +954,18 @@ mod tests {
         let optional = ["status".to_string()];
         for dialect in [SqlDialect::PostgreSQL, SqlDialect::MySQL, SqlDialect::MsSql] {
             assert_eq!(
-                clean_sql_with_optional_dialect(sql, dialect, &optional, &params),
+                clean_sql_with_optional_dialect(sql, dialect, &optional, &params).unwrap(),
                 "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)",
                 "{dialect:?}"
             );
             assert_eq!(
-                clean_sql_oneline_with_optional_dialect(sql, dialect, &optional, &params),
+                clean_sql_oneline_with_optional_dialect(sql, dialect, &optional, &params).unwrap(),
                 "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)",
                 "{dialect:?}"
             );
         }
         assert_eq!(
-            clean_sql_with_optional_pg(sql, &optional, &params),
+            clean_sql_with_optional_pg(sql, &optional, &params).unwrap(),
             "SELECT * FROM users WHERE ($1::text IS NULL OR status = $1)"
         );
     }
@@ -974,7 +979,7 @@ mod tests {
         let optional = ["status".to_string()];
         let sql = "SELECT `a -- b` FROM users WHERE `status` = $1 # AND status = $1\n";
         assert_eq!(
-            clean_sql_with_optional_dialect(sql, SqlDialect::MySQL, &optional, &params),
+            clean_sql_with_optional_dialect(sql, SqlDialect::MySQL, &optional, &params).unwrap(),
             "SELECT `a -- b` FROM users WHERE ($1 IS NULL OR `status` = $1)"
         );
     }

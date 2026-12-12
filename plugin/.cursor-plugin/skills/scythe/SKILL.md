@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:7760ae1896da1b505f1f37144f4e4dcd0f04733b660c9f73cb8af13c90964f4b
-Source-Hash: blake3:161e6437cb92260bfd168c495b6da75451e23bdddafe5dbaa349a4abf4132ebf
+Content-Hash: blake3:5629ad7318a968510709e8a30e6962607003e5941cebd562807a1d1c3c6f5829
+Source-Hash: blake3:ca60621e3c621c8165d274a1f41fd20750172273d383a16c163fe9c0e9a6f382
 Schema-Version: v1
 -->
 
@@ -148,8 +148,9 @@ The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... 
 query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
 `NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
 `CASE`, a predicate inside a function argument, `$N IS NOT NULL`, select list or `ORDER BY`, it is an
-`INVALID_ANNOTATION` error. In an `UPDATE` or `DELETE`, a NULL argument skips the filter, so keep a
-required condition beside it or every row changes.
+`INVALID_ANNOTATION` error, as is the `WHERE` or `ON` of a `SELECT` that has a `HAVING`. In an `UPDATE`,
+`DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter, so keep a required condition beside
+it or every row changes.
 
 ### @json typed mapping
 

@@ -1,7 +1,7 @@
 //! Parameter nullability, `@optional` placement, array element nullability and
 //! typed JSON parameters (#312, #319, #320, #321, #322).
 
-use super::{AnalyzedQuery, analyze, rewrite_optional_params};
+use super::{AnalyzedQuery, analyze, rewrite_optional_params, rewrite_optional_params_pg};
 use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
@@ -236,6 +236,14 @@ fn optional_rewrites_a_placement_that_only_adds_rows() {
             "SELECT id FROM users WHERE email = 'NOT EXISTS EXCEPT' AND id = $1;",
             "SELECT id FROM users WHERE email = 'NOT EXISTS EXCEPT' AND ($1 IS NULL OR id = $1);",
         ),
+        (
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT lower(x.email) FROM users x WHERE x.id = $1);",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT lower(x.email) FROM users x WHERE ($1 IS NULL OR x.id = $1));",
+        ),
+        (
+            "SELECT created_by FROM users WHERE id = $1 GROUP BY created_by;",
+            "SELECT created_by FROM users WHERE ($1 IS NULL OR id = $1) GROUP BY created_by;",
+        ),
     ];
     for (sql, expected) in cases {
         let query = analyzed(&format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"));
@@ -245,7 +253,8 @@ fn optional_rewrites_a_placement_that_only_adds_rows() {
                 SqlDialect::PostgreSQL,
                 &query.optional_params,
                 &query.params
-            ),
+            )
+            .unwrap(),
             expected,
             "{sql}"
         );
@@ -279,6 +288,16 @@ fn optional_rewrites_double_negations_functions_and_limited_exists() {
             "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1) LIMIT 1);",
         ),
         (
+            "-- @optional $1",
+            "SELECT u.id FROM users u WHERE NOT NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1);",
+            "SELECT u.id FROM users u WHERE NOT NOT EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT u.id FROM users u WHERE NOT (NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1));",
+            "SELECT u.id FROM users u WHERE NOT (NOT EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1)));",
+        ),
+        (
             "-- @param $1 label\n-- @optional $1",
             "SELECT id FROM users WHERE lower(email) = lower($1::text);",
             "SELECT id FROM users WHERE ($1::text IS NULL OR lower(email) = lower($1::text));",
@@ -297,7 +316,8 @@ fn optional_rewrites_double_negations_functions_and_limited_exists() {
                 SqlDialect::PostgreSQL,
                 &query.optional_params,
                 &query.params
-            ),
+            )
+            .unwrap(),
             expected,
             "{sql}"
         );
@@ -362,6 +382,10 @@ fn optional_rejects_a_placement_where_a_null_argument_would_not_only_add_rows() 
             "inside a subquery with a HAVING condition",
         ),
         (
+            "SELECT created_by FROM users WHERE id = $1 GROUP BY created_by HAVING count(*) < 3;",
+            "in a query filtered by HAVING, which a skipped filter would change",
+        ),
+        (
             "SELECT id FROM users WHERE id IN (SELECT max(e.id) FROM events e WHERE e.id = $1);",
             "inside a subquery whose select list calls a function (it may aggregate)",
         ),
@@ -375,6 +399,51 @@ fn optional_rejects_a_placement_where_a_null_argument_would_not_only_add_rows() 
             &format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"),
             &format!("@optional cannot be applied to parameter 'id': `$1` is {kind}, where a NULL argument"),
         );
+    }
+}
+
+/// #369: the public rewrite runs the placement check `analyze` runs, so calling it
+/// on a query the analyzer rejects is the same error and never a rewrite.
+#[test]
+fn optional_rewrite_rejects_what_the_analyzer_rejects() {
+    let cases = [
+        (
+            "many",
+            "id",
+            "SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1);",
+            "inside a NOT EXISTS subquery",
+        ),
+        (
+            "exec",
+            "name",
+            "UPDATE users SET name = $1 WHERE id = $2;",
+            "inside a SET assignment",
+        ),
+    ];
+    for (command, name, sql, kind) in cases {
+        let plain = analyzed(&format!("-- @name Q\n-- @returns :{command}\n{sql}"));
+        let analyzer_error = rejected(&format!("-- @name Q\n-- @returns :{command}\n-- @optional $1\n{sql}"));
+        let selected = ["$1".to_string()];
+        for result in [
+            rewrite_optional_params(&plain.sql, SqlDialect::PostgreSQL, &selected, &plain.params),
+            rewrite_optional_params_pg(&plain.sql, &selected, &plain.params),
+        ] {
+            let error = result.expect_err(sql);
+            assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{sql}: {error}");
+            assert!(
+                error.to_string().starts_with(&format!(
+                    "INVALID_ANNOTATION: @optional cannot be applied to parameter '{name}': `$1` is {kind}, where a NULL argument"
+                )),
+                "{sql}: {error}"
+            );
+            assert_eq!(
+                analyzer_error.to_string(),
+                error
+                    .to_string()
+                    .replacen("INVALID_ANNOTATION: ", "INVALID_ANNOTATION: query \"Q\": ", 1),
+                "{sql}"
+            );
+        }
     }
 }
 
@@ -479,7 +548,7 @@ fn optional_applies_to_mssql_and_oracle_numbered_placeholders() {
             "{engine}: the parameter is nullable"
         );
         assert_eq!(
-            rewrite_optional_params(&analyzed.sql, dialect, &analyzed.optional_params, &analyzed.params),
+            rewrite_optional_params(&analyzed.sql, dialect, &analyzed.optional_params, &analyzed.params).unwrap(),
             "SELECT id FROM users WHERE ($1 IS NULL OR email = $1);",
             "{engine}"
         );
@@ -793,7 +862,7 @@ fn optional_checks_every_selected_duplicate() {
     );
 }
 
-/// A hand-written guard covers its own arm only; `IS NOT NULL` covers nothing.
+/// A hand-written guard covers its own arm only.
 #[test]
 fn optional_requires_every_occurrence_to_be_covered() {
     let cases = [

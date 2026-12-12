@@ -142,7 +142,7 @@ impl CodegenBackend for PythonAiosqliteBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |_| "?".to_string(),
         ));
@@ -395,7 +395,7 @@ impl CodegenBackend for PythonAiosqliteBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |_| "?".to_string(),
         ));

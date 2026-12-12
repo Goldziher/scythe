@@ -185,7 +185,7 @@ impl CodegenBackend for TypescriptWasmSqliteBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         // Takes structured `(name, type)` pairs rather than a pre-joined
         // string. A naive split of a pre-joined `params_inline` on `", "`
@@ -473,7 +473,7 @@ impl CodegenBackend for TypescriptWasmSqliteBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_list = params
             .iter()
@@ -661,7 +661,7 @@ impl TypescriptWasmSqliteBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let query_sig_params: Vec<(String, String)> = std::iter::once(("db".to_string(), DB_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
@@ -892,7 +892,7 @@ impl TypescriptWasmSqliteBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let sig_params: Vec<(String, String)> = std::iter::once(("db".to_string(), DB_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))

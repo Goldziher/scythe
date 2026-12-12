@@ -327,7 +327,7 @@ impl CodegenBackend for PhpPdoBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
             &cleaned_sql,
             self.sql_dialect(),
@@ -560,7 +560,7 @@ impl CodegenBackend for PhpPdoBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
             &cleaned_sql,
             self.sql_dialect(),

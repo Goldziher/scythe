@@ -186,7 +186,7 @@ impl CodegenBackend for RubyOci8Backend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));
@@ -423,7 +423,7 @@ impl CodegenBackend for RubyOci8Backend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));

@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:a31bfa834f1d20a7827d0afa55dfe865f756f6e8af597b61323da96a336c0434
-Source-Hash: blake3:161e6437cb92260bfd168c495b6da75451e23bdddafe5dbaa349a4abf4132ebf
+Content-Hash: blake3:0ae50060df19197672344bb97e49d7c8cab942f3cfaca2ca9844f6f08bb3b8c3
+Source-Hash: blake3:ca60621e3c621c8165d274a1f41fd20750172273d383a16c163fe9c0e9a6f382
 Schema-Version: v1
 -->
 
@@ -74,18 +74,22 @@ Every occurrence of the parameter must be covered: one that is not in a supporte
 SQL. Write placeholders as `$1`, `$2`, ... for `@optional`.
 
 Allowed positions: the parameter must sit where skipping its predicate can only add rows. Accepted: a
-condition of the `WHERE` or `HAVING` of the top-level `SELECT` (or the `WHERE` of an `UPDATE`,
-`DELETE` or `INSERT ... SELECT`) combined with `AND`, `OR` and parentheses; the `ON` of an
-`INNER JOIN` (not before a later `RIGHT` or `FULL` join); and the `WHERE` of a plain subquery (no
-grouping, `HAVING`, function call in its select list, `DISTINCT ON`, `OFFSET`, and no `LIMIT` unless an
-`EXISTS` subquery has a positive integer one) reached through `EXISTS`, `IN` or `= ANY` only. A scalar
+condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` or an `INNER JOIN`'s `ON` when it
+has no `HAVING`, or of the `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`, combined with
+`AND`, `OR` and parentheses (the `ON` not before a later `RIGHT` or `FULL` join); and the `WHERE` of a
+plain subquery (no grouping, `HAVING`, `DISTINCT ON`, `OFFSET`, no function call in its select list
+unless it is an `EXISTS` subquery, and no `LIMIT` unless an `EXISTS` subquery has a positive integer
+one) reached through `EXISTS`, `IN` or `= ANY` only. `GROUP BY` without `HAVING` is accepted (a NULL
+argument aggregates every row). A scalar
 function around the placeholder (`lower(tag) = lower($1)`) is accepted. Rejected with
 `INVALID_ANNOTATION`: `$1 IS NOT NULL` (not a guard), under a
 `NOT`, inside `NOT EXISTS`, `NOT IN` or `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
 `UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a predicate inside a function
-argument, a select list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES` or `RETURNING`. Write the
-`$1 IS NULL OR ...` guard by hand to skip a filter in a rejected placement. In an `UPDATE` or `DELETE`,
-a NULL argument skips the filter, so keep a required condition beside it or every row changes.
+argument, a select list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES`, `RETURNING`, or the `WHERE` or `ON`
+of a `SELECT` that has a `HAVING`. Write the `$1 IS NULL OR ...` guard by hand to skip a filter in a
+rejected placement. In an `UPDATE`, `DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter,
+so keep a required condition beside it or every row changes. `coalesce($1, ...)`, `nullif` and `ifnull`
+around the parameter skip the filter for NULL instead of applying a default.
 
 Parameter names are validated against the query -- typos cause errors.
 

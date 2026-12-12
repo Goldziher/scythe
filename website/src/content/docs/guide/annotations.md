@@ -115,17 +115,19 @@ PostgreSQL `E'...'` string, escapes the next character, so `'it\'s'` is one lite
 A predicate is rewritten only where skipping it can only add rows to the result. The check is made on
 the parsed statement, as an allowlist. `@optional` is accepted in:
 
-- a condition of the `WHERE` or `HAVING` of the top-level `SELECT` (an `INSERT ... SELECT` source
-  counts), or of the `WHERE` of an `UPDATE` or `DELETE`, combined with `AND`, `OR` and parentheses,
-  and under an even number of `NOT`s;
-- the `ON` of an `INNER JOIN` (or plain `JOIN`) of the top-level `SELECT`, unless a later join of the
-  same `FROM` item is a `RIGHT` or `FULL` join (it would keep the rows the `ON` drops);
+- a condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` when it has no `HAVING` (an
+  `INSERT ... SELECT` source counts), or of the `WHERE` of an `UPDATE` or `DELETE`, combined with
+  `AND`, `OR` and parentheses, and under an even number of `NOT`s;
+- the `ON` of an `INNER JOIN` (or plain `JOIN`) of the top-level `SELECT` when it has no `HAVING`,
+  unless a later join of the same `FROM` item is a `RIGHT` or `FULL` join (it would keep the rows the
+  `ON` drops);
 - the `WHERE` of a subquery reached from there only through `EXISTS (...)`, `x IN (...)` or
   `x <op> ANY|SOME (...)`, and recursively inside such a subquery. A subquery of this kind must be a
-  plain `SELECT`: no `GROUP BY` or `HAVING`, no function call in its select list (it may be an
-  aggregate or window function, so any call is refused), no `DISTINCT ON`, `OFFSET` or `FETCH`, and
-  the parameter may not sit in one of its join conditions. It may have no `LIMIT`, except an `EXISTS`
-  subquery, which may end in `LIMIT n` for a positive integer literal `n`;
+  plain `SELECT`: no `GROUP BY` or `HAVING`, no `DISTINCT ON`, `OFFSET` or `FETCH`, and the
+  parameter may not sit in one of its join conditions. An `IN` or `ANY` subquery may not call a
+  function in its select list (it may be an aggregate or window function, so any call is refused);
+  an `EXISTS` subquery may, since only whether a row exists matters. It may have no `LIMIT`, except an
+  `EXISTS` subquery, which may end in `LIMIT n` for a positive integer literal `n`;
 - a `LIMIT` or `OFFSET` operand on an engine where `NULL` means "no limit" (see the table above).
 
 Every other placement is an `INVALID_ANNOTATION` error naming it, because a NULL argument would
@@ -134,7 +136,10 @@ silently invert a filter or change a value there: under a `NOT`, inside `NOT EXI
 (`FROM (SELECT ...) s`, `LATERAL`), a CTE body, a set-operation operand (`UNION`, `INTERSECT`,
 `EXCEPT`), an outer join's `ON` (`LEFT JOIN ... ON t.k = $1 WHERE t.x IS NULL` is an anti-join), a
 `CASE`, a predicate inside a function argument (`coalesce(tag = $1, false)`), an `IS [NOT] TRUE` test,
-a select list, `ORDER BY`, `GROUP BY`, a `SET` assignment, `VALUES` or `RETURNING`. A scalar function
+a select list, `ORDER BY`, `GROUP BY`, a `SET` assignment, `VALUES` or `RETURNING`, and the `WHERE`
+or an `ON` of a `SELECT` that also has a `HAVING` (a skipped filter changes which groups pass it).
+`GROUP BY` without `HAVING` is accepted: `WHERE tag = $1 GROUP BY author` aggregates every row when
+the argument is NULL, so a count or sum then covers more rows, as with any skipped filter. A scalar function
 around the placeholder, below the predicate, is a value and is accepted (`lower(tag) = lower($1)`,
 `ts >= date_trunc('day', $1)`); a predicate on the left of `IN` or `ANY` is not
 (`(a = $1) IN (SELECT ...)`). `$1 IS NOT NULL` is not a guard and is rejected: only `$1 IS NULL`
@@ -146,9 +151,13 @@ To skip a filter in a rejected placement, write the guard on an accepted outer c
 example `WHERE $1::text IS NULL OR NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1)`
 (a hand-written guard needs no `@optional`, see below, and its arm is not checked).
 
-In an `UPDATE` or `DELETE`, a NULL argument skips the filter, so unless another condition that is not
-optional limits the `WHERE`, the statement changes or deletes every row. Keep a required condition
-beside an `@optional` one there.
+In an `UPDATE`, `DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter, so unless another
+condition that is not optional limits the `WHERE`, the statement changes, deletes or copies every row.
+Keep a required condition beside an `@optional` one there.
+
+`coalesce($1, ...)`, `nullif($1, ...)` and `ifnull($1, ...)` around an optional parameter do not
+apply a default for NULL: the rewrite wraps the whole predicate, so a NULL argument skips the filter
+instead. Write the default in the application, or guard by hand.
 
 Selecting parameters: `-- @optional status` selects every parameter named `status`, and
 `-- @optional $2` selects the second placeholder by position, which also works for a parameter that
@@ -158,8 +167,8 @@ A parameter the query already guards by hand, `($1::text IS NULL OR email = $1::
 `@optional` (it is typed nullable on its own), and `@optional` on it does not wrap the predicate a
 second time. Only a `$1 IS NULL OR ...` disjunction guards, and only its own arm, up to the closing
 parenthesis: in `($1 IS NULL OR a = $1) AND b = $1` the predicate `b = $1` is still wrapped, and
-`$1 IS NOT NULL` guards nothing (and `@optional` rejects it). The arm also ends at the next set operator or clause keyword at its
-own level (`UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY`, `GROUP BY`, `LIMIT`, `OFFSET`, `HAVING`), so
+`$1 IS NOT NULL` guards nothing (and `@optional` rejects it). The arm also ends at the next set
+operator or clause keyword at its own level (`UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY`, `GROUP BY`, `LIMIT`, `OFFSET`, `HAVING`), so
 in `WHERE $1 IS NULL OR a = 1 UNION SELECT ... WHERE b = $1` the second `b = $1` is still wrapped.
 
 Every occurrence of the parameter must be covered. An occurrence in none of these placements is an

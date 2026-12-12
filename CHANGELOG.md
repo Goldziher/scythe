@@ -36,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `-- @json <param> = <Type>` and `-- @json $N = <Type>` type a `json`/`jsonb` parameter. A
   `-- @type $N = json_typed<Type>` override no longer conflicts with a `$N::jsonb` cast (issue #322).
 - New public API: `scythe_core::analyzer::rewrite_optional_params(sql, dialect, names, params)` and
-  `rewrite_optional_params_pg` (the `@optional` rewrite, moved out of `scythe-codegen`),
+  `rewrite_optional_params_pg` (the `@optional` rewrite, moved out of `scythe-codegen`; both parse the
+  SQL and run the placement check `analyze` runs, returning `Result<String, ScytheError>`),
   `scythe_core::analyzer::strip_nullable`, `scythe_core::dialect::is_postgresql_engine`, and
   `scythe_core::sql_scan` (the dialect-aware SQL lexer `scythe-codegen` already used, moved into core
   so the rewrite and the backends share it).
@@ -49,17 +50,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it was silently ignored.
 - **Breaking (`@optional`)**: placement is checked on the parsed statement against an allowlist of
   positions where a NULL argument can only add rows (issue #369), replacing the earlier text
-  heuristics. Accepted: a condition of the `WHERE` or `HAVING` of the top-level `SELECT` (or of the
-  `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`), combined with `AND`, `OR` and parentheses;
-  the `ON` of an `INNER JOIN` that no later `RIGHT` or `FULL` join follows; and the `WHERE` of a
+  heuristics. Accepted: a condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` when it
+  has no `HAVING`, or of the `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`, combined with
+  `AND`, `OR` and parentheses (in an `UPDATE`, `DELETE` or `INSERT ... SELECT` a NULL argument skips
+  the filter and changes, deletes or copies every row unless another condition limits it); the `ON` of
+  an `INNER JOIN` of a `SELECT` without `HAVING` that no later `RIGHT` or `FULL` join follows; and the `WHERE` of a
   subquery reached through `EXISTS`, `IN` or `ANY` only. A scalar function around the placeholder
   (`lower(tag) = lower($1)`) is accepted, and so is `EXISTS (... LIMIT n)` for a positive integer
   `n`. Every other placement is rejected with `INVALID_ANNOTATION` naming it: under a `NOT`,
   `NOT EXISTS`, `NOT IN`, `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
   `UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a predicate inside a function
   argument, `$1 IS NOT NULL` (only `$1 IS NULL` guards), a select list, `ORDER BY`, `GROUP BY`,
-  `SET`, `VALUES`, `RETURNING`, or a subquery with grouping, `HAVING`, a function call in its select
-  list, `DISTINCT ON` or a `LIMIT` other than that of `EXISTS`. Derived tables, CTEs and set operands used
+  `SET`, `VALUES`, `RETURNING`, the `WHERE` or `ON` of a `SELECT` that has a `HAVING`, or a subquery
+  with grouping, `HAVING`, a function call in its select list (an `EXISTS` subquery may call one),
+  `DISTINCT ON` or a `LIMIT` other than that of `EXISTS`. Derived tables, CTEs and set operands used
   to be accepted and rewritten, and an `EXCEPT` right operand or a `LEFT JOIN ... ON t.k = $1 WHERE
   t.x IS NULL` anti-join was rewritten into a filter that inverts for NULL: the generated code
   returned wrong rows with no error. To skip a filter in a rejected placement, write the

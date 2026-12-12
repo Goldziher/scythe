@@ -27,10 +27,10 @@
 //!   a quantified comparison `operand <op> ANY|ALL|SOME ($N)`; or a row-value
 //!   comparison `(a, b) <op> ($N, $M)`; an operand may be a function call holding
 //!   the parameter (`lower(tag) = lower($N)`);
-//! - itself a `$N IS [NOT] NULL` test;
+//! - itself a `$N IS NULL` test;
 //! - inside the arm of a hand-written guard, `$N IS NULL OR <arm>`, up to the
 //!   end of its parenthesised group or the next set operator or clause keyword
-//!   at its own level (`IS NOT NULL` guards nothing); or
+//!   at its own level; or
 //! - the operand of `LIMIT` / `OFFSET` on an engine where `NULL` means "no
 //!   limit", in which case nothing needs rewriting.
 //!
@@ -40,12 +40,14 @@
 use std::ops::{Deref, Range};
 
 use super::helpers::neutral_to_sql_label;
+use super::optional_placement::check_optional_placement;
 use super::param_annotations::resolve_targets;
 use super::types::AnalyzedParam;
 use super::unwrap_neutral_containers;
 use crate::SqlDialect;
 use crate::dialect::is_postgresql_engine;
 use crate::errors::ScytheError;
+use crate::parser::parse_statement;
 use crate::sql_scan::{SqlSpanKind, char_kinds};
 
 const COMPARISON_OPERATORS: [&str; 7] = [">=", "<=", "<>", "!=", ">", "<", "="];
@@ -262,6 +264,11 @@ impl Usage {
 /// alone. The `IS NULL` operand carries the placeholder's own cast when the
 /// predicate wrote one.
 ///
+/// The SQL is parsed and each optional parameter's placement checked first,
+/// with the check [`analyze`](super::analyze) runs, so a position where a NULL
+/// argument would remove rows or change a value is an error here too, never a
+/// silently wrong rewrite.
+///
 /// `optional_params` names parameters exactly as `params` does; a name
 /// shared by several parameters selects all of them.
 pub fn rewrite_optional_params(
@@ -269,8 +276,8 @@ pub fn rewrite_optional_params(
     dialect: SqlDialect,
     optional_params: &[String],
     params: &[AnalyzedParam],
-) -> String {
-    plan(sql, dialect, &resolve_targets(params, optional_params), params, false).0
+) -> Result<String, ScytheError> {
+    rewrite_checked(sql, dialect, optional_params, params, false)
 }
 
 /// PostgreSQL variant of [`rewrite_optional_params`] that types the placeholder
@@ -279,15 +286,27 @@ pub fn rewrite_optional_params(
 /// The `IS NULL` operand gives the placeholder no type context, so PostgreSQL
 /// would otherwise reject the query with `could not determine data type of
 /// parameter $1` (#298).
-pub fn rewrite_optional_params_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
-    plan(
-        sql,
-        SqlDialect::PostgreSQL,
-        &resolve_targets(params, optional_params),
-        params,
-        true,
-    )
-    .0
+pub fn rewrite_optional_params_pg(
+    sql: &str,
+    optional_params: &[String],
+    params: &[AnalyzedParam],
+) -> Result<String, ScytheError> {
+    rewrite_checked(sql, SqlDialect::PostgreSQL, optional_params, params, true)
+}
+
+fn rewrite_checked(
+    sql: &str,
+    dialect: SqlDialect,
+    optional_params: &[String],
+    params: &[AnalyzedParam],
+    typed: bool,
+) -> Result<String, ScytheError> {
+    let positions = resolve_targets(params, optional_params);
+    if positions.is_empty() {
+        return Ok(sql.to_string());
+    }
+    check_optional_placement(&parse_statement(sql, &dialect)?, &positions, params)?;
+    Ok(plan(sql, dialect, &positions, params, typed).0)
 }
 
 /// The names of the parameters at `positions`, in that order.
@@ -384,7 +403,7 @@ fn usage_of(
         ..Usage::default()
     };
     for token in tokens {
-        let covered = null_test(scan, token).is_some()
+        let covered = null_test_end(scan, token).is_some()
             || wrapped.iter().any(|range| range.contains(&token.start))
             || guards.iter().any(|range| range.contains(&token.start));
         if covered {
@@ -796,35 +815,26 @@ fn end_of_type_tail(scan: &Scan, head: &str, j: usize) -> Option<usize> {
     tails.iter().find_map(|tail| match_keyword(scan, after, tail))
 }
 
-/// The `$N IS [NOT] NULL` test on `token`, as whether it negates and where it ends.
-fn null_test(scan: &Scan, token: &PlaceholderToken) -> Option<NullTest> {
+/// Where the `$N IS NULL` test on `token` ends, when it is one.
+///
+/// `$N IS NOT NULL` is not a guard, and the placement check rejects it.
+fn null_test_end(scan: &Scan, token: &PlaceholderToken) -> Option<usize> {
     let after_is = match_keyword(scan, skip_whitespace(scan, token.end), "is")?;
-    let j = skip_whitespace(scan, after_is);
-    let after_not = match_keyword(scan, j, "not");
-    let end = match_keyword(scan, after_not.map_or(j, |end| skip_whitespace(scan, end)), "null")?;
-    Some(NullTest {
-        negated: after_not.is_some(),
-        end,
-    })
-}
-
-struct NullTest {
-    negated: bool,
-    end: usize,
+    match_keyword(scan, skip_whitespace(scan, after_is), "null")
 }
 
 /// The arms of every hand-written `$N IS NULL OR <arm>` guard: from after the
 /// `OR` to the end of the enclosing parenthesised group.
 ///
 /// Only an `IS NULL` test that opens its own disjunction (after `(` or a
-/// clause keyword) guards its arm; `IS NOT NULL` guards nothing.
+/// clause keyword) guards its arm.
 fn guard_regions(scan: &Scan, tokens: &[PlaceholderToken]) -> Vec<Range<usize>> {
     tokens
         .iter()
         .filter(|token| opens_disjunction(scan, token.start))
         .filter_map(|token| {
-            let test = null_test(scan, token).filter(|test| !test.negated)?;
-            let arm_start = match_keyword(scan, skip_whitespace(scan, test.end), "or")?;
+            let test_end = null_test_end(scan, token)?;
+            let arm_start = match_keyword(scan, skip_whitespace(scan, test_end), "or")?;
             Some(arm_start..end_of_group(scan, arm_start))
         })
         .collect()
@@ -1028,8 +1038,19 @@ mod tests {
         }
     }
 
+    /// The text rewrite alone, on SQL fragments the placement check would not parse.
+    fn rewrite_text(sql: &str, dialect: SqlDialect, names: &[String], params: &[AnalyzedParam], typed: bool) -> String {
+        plan(sql, dialect, &resolve_targets(params, names), params, typed).0
+    }
+
     fn rewrite_for(dialect: SqlDialect, sql: &str, name: &str, neutral_type: &str) -> String {
-        rewrite_optional_params(sql, dialect, &[name.to_string()], &[param(name, 1, neutral_type)])
+        rewrite_text(
+            sql,
+            dialect,
+            &[name.to_string()],
+            &[param(name, 1, neutral_type)],
+            false,
+        )
     }
 
     fn rewrite(sql: &str, name: &str, neutral_type: &str) -> String {
@@ -1037,7 +1058,7 @@ mod tests {
     }
 
     fn rewrite_pg(sql: &str, name: &str, neutral_type: &str) -> String {
-        rewrite_optional_params_pg(sql, &[name.to_string()], &[param(name, 1, neutral_type)])
+        rewrite_text(sql, PG, &[name.to_string()], &[param(name, 1, neutral_type)], true)
     }
 
     fn check_for(dialect: SqlDialect, sql: &str, name: &str, null_limit: bool) -> Result<(), ScytheError> {
@@ -1227,11 +1248,12 @@ mod tests {
             ),
             "SELECT id FROM t WHERE ($1::timestamptz IS NULL OR (created_at, id) < ($1::timestamptz, $2))"
         );
-        let both = rewrite_optional_params(
+        let both = rewrite_text(
             "SELECT id FROM t WHERE (a, b) > ($1, $2)",
             PG,
             &["x".to_string(), "y".to_string()],
             &[param("x", 1, "int32"), param("y", 2, "int32")],
+            false,
         );
         assert_eq!(
             both,
@@ -1580,7 +1602,10 @@ mod tests {
     #[test]
     fn a_non_optional_parameter_is_untouched() {
         let sql = "WHERE a = $1 AND b = $2";
-        assert_eq!(rewrite_optional_params(sql, PG, &[], &[param("a", 1, "int32")]), sql);
+        assert_eq!(
+            rewrite_optional_params(sql, PG, &[], &[param("a", 1, "int32")]).unwrap(),
+            sql
+        );
     }
 
     #[test]
@@ -1590,7 +1615,6 @@ mod tests {
             "WHERE id = ANY($1)",
             "WHERE (a, b) > ($1, 1)",
             "WHERE $1 IS NULL OR a = $1",
-            "WHERE $1 IS NOT NULL",
         ] {
             assert!(check(sql, "p", false).is_ok(), "{sql}");
         }
@@ -1604,6 +1628,7 @@ mod tests {
             "SELECT id FROM t WHERE a IN ($1, 2)",
             "SELECT id FROM t WHERE a @> $1",
             "SELECT $1::int AS v",
+            "WHERE $1 IS NOT NULL",
         ] {
             let error = check_error(sql);
             assert!(error.contains("INVALID_ANNOTATION"), "{sql}: {error}");
@@ -1772,11 +1797,11 @@ mod tests {
         let positions = vec![1, 2];
         assert_eq!(names_at(&positions, &renamed), ["id_1", "id_2"]);
         assert_eq!(
-            rewrite_optional_params(sql, PG, &names_at(&positions, &renamed), &renamed),
+            rewrite_text(sql, PG, &names_at(&positions, &renamed), &renamed, false),
             "WHERE ($1 IS NULL OR a.id = $1) OR ($2 IS NULL OR b.id = $2)"
         );
         assert_eq!(
-            rewrite_optional_params(sql, PG, &["id_1".to_string()], &renamed),
+            rewrite_text(sql, PG, &["id_1".to_string()], &renamed, false),
             "WHERE ($1 IS NULL OR a.id = $1) OR b.id = $2"
         );
     }

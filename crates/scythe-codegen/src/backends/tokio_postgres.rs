@@ -323,7 +323,7 @@ impl CodegenBackend for TokioPostgresBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         if matches!(analyzed.command, QueryCommand::Batch) {
             let batch_fn_name = format!("{}_batch", func_name);
@@ -598,7 +598,7 @@ impl CodegenBackend for TokioPostgresBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_refs: String = if params.is_empty() {
             "&[]".to_string()

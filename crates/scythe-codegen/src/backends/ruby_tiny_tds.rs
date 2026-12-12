@@ -160,7 +160,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
@@ -337,7 +337,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_list = params
             .iter()

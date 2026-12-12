@@ -292,7 +292,7 @@ impl CodegenBackend for TypescriptDuckdbBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let write_fn_sig = |out: &mut String, name: &str, sig_params: &[(String, String)], ret: &str| {
             let params_inline = sig_params
@@ -531,7 +531,7 @@ impl CodegenBackend for TypescriptDuckdbBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_list = params
             .iter()
@@ -716,7 +716,7 @@ impl TypescriptDuckdbBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let query_sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), DB_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
@@ -930,7 +930,7 @@ impl TypescriptDuckdbBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), DB_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))

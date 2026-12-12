@@ -148,7 +148,7 @@ impl CodegenBackend for CsharpSnowflakeBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |_| "?".to_string(),
         ));
@@ -370,7 +370,7 @@ impl CodegenBackend for CsharpSnowflakeBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |_| "?".to_string(),
         ));

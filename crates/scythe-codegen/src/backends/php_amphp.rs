@@ -319,7 +319,7 @@ impl CodegenBackend for PhpAmphpBackend {
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) = super::rewrite_placeholders_indexed(&cleaned_sql, dialect, |position| {
             let placeholder = "?".to_string();
             let param = super::resolved_param_for_position(&analyzed.params, params, position);
@@ -540,7 +540,7 @@ impl CodegenBackend for PhpAmphpBackend {
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) = super::rewrite_placeholders_indexed(&cleaned_sql, dialect, |position| {
             let param = super::resolved_param_for_position(&analyzed.params, params, position);
             if self.engine == "postgresql" {

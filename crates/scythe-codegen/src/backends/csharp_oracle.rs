@@ -153,7 +153,7 @@ impl CodegenBackend for CsharpOracleBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));
@@ -425,7 +425,7 @@ impl CodegenBackend for CsharpOracleBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));

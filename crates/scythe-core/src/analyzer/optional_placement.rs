@@ -12,16 +12,17 @@
 //! occurrence is accepted in
 //!
 //! - a conjunct or disjunct (through `AND`, `OR`, parentheses and an even number
-//!   of `NOT`s) of the `WHERE` or `HAVING` of the top-level `SELECT`, of the
-//!   source `SELECT` of an `INSERT`, or of the `WHERE` of a top-level `UPDATE` or
-//!   `DELETE`;
-//! - the `ON` of an `INNER JOIN` of that top-level `SELECT`, when no later join of
-//!   the same `FROM` item is a `RIGHT` or `FULL` join;
+//!   of `NOT`s) of the `HAVING` of the top-level `SELECT`, of the `WHERE` of that
+//!   `SELECT` or of the source `SELECT` of an `INSERT` when it has no `HAVING`, or
+//!   of the `WHERE` of a top-level `UPDATE` or `DELETE`;
+//! - the `ON` of an `INNER JOIN` of a top-level `SELECT` that has no `HAVING`, when
+//!   no later join of the same `FROM` item is a `RIGHT` or `FULL` join;
 //! - the `WHERE` of a subquery reached from an accepted position only through
 //!   `EXISTS (...)`, `expr IN (...)` or `expr <op> ANY|SOME (...)`, provided the
-//!   subquery is a plain `SELECT` with no grouping, `HAVING`, function call in its
-//!   select list (it may aggregate), `DISTINCT ON`, `OFFSET` or `FETCH`, and no
-//!   `LIMIT` unless it is an `EXISTS` subquery with a positive integer literal;
+//!   subquery is a plain `SELECT` with no grouping, `HAVING`, `DISTINCT ON`,
+//!   `OFFSET` or `FETCH`, no function call in its select list (it may aggregate)
+//!   unless it is an `EXISTS` subquery, and no `LIMIT` unless it is an `EXISTS`
+//!   subquery with a positive integer literal;
 //! - the operand of the top-level `LIMIT` or `OFFSET` (the engine decides
 //!   whether `NULL` means "no limit"; see `optional_rewrite`);
 //! - the arms of a hand-written `$N IS NULL OR ...` guard.
@@ -81,6 +82,7 @@ const SUBQUERY_JOIN: &str = "inside a join condition within a subquery";
 const UNSUPPORTED_JOIN: &str = "inside a join condition the rewrite cannot guard";
 const INNER_JOIN_BEFORE_RIGHT_JOIN: &str = "inside an inner join's ON that a later RIGHT or FULL join follows";
 const SUBQUERY_HAVING: &str = "inside a subquery with a HAVING condition";
+const FILTERED_BY_HAVING: &str = "in a query filtered by HAVING, which a skipped filter would change";
 const LIMITED_SUBQUERY: &str = "inside a subquery with LIMIT, OFFSET or FETCH (only an EXISTS subquery with a positive \
                                 integer LIMIT and no OFFSET is accepted)";
 const GROUPED_SUBQUERY: &str = "inside a grouped subquery";
@@ -476,26 +478,30 @@ impl Gate {
         self.forbid(&select.qualify, OTHER_QUERY_PART)?;
         self.forbid(&select.named_window, OTHER_QUERY_PART)?;
         let mut accepted = self.from(&select.from, level)? + self.filter(select.selection.as_ref())?;
+        if level == Level::Top && accepted > 0 && select.having.is_some() {
+            return Err(FILTERED_BY_HAVING);
+        }
         accepted += match level {
             Level::Top => self.filter(select.having.as_ref())?,
             Level::Nested | Level::Exists => self.forbid(&select.having, SUBQUERY_HAVING).map(|()| 0)?,
         };
         if level.is_subquery() && accepted > 0 {
-            self.require_monotone_subquery(select)?;
+            self.require_monotone_subquery(select, level)?;
         }
         Ok(accepted)
     }
 
     /// A subquery whose rows an outer filter reads must return more rows, never
-    /// different ones, when its own filter is skipped.
-    fn require_monotone_subquery(&self, select: &Select) -> Result<(), &'static str> {
+    /// different ones, when its own filter is skipped. `EXISTS` reads only whether
+    /// a row exists, so a function call in its select list does not matter.
+    fn require_monotone_subquery(&self, select: &Select, level: Level) -> Result<(), &'static str> {
         if select.having.is_some() {
             return Err(SUBQUERY_HAVING);
         }
         if is_grouped(select) {
             return Err(GROUPED_SUBQUERY);
         }
-        if calls_function(select) {
+        if level == Level::Nested && calls_function(select) {
             return Err(FUNCTION_SUBQUERY);
         }
         if matches!(select.distinct, Some(Distinct::On(_))) {
@@ -773,6 +779,7 @@ mod tests {
             "SELECT id FROM posts WHERE a = 1 OR (b = 2 AND tag = $1)",
             "SELECT id FROM posts WHERE a = $1 OR b = $1",
             "SELECT tag FROM posts GROUP BY tag HAVING count(*) > $1",
+            "SELECT author FROM posts WHERE tag = $1 GROUP BY author",
             "SELECT 1 FROM a JOIN b ON b.k = $1",
             "SELECT 1 FROM a INNER JOIN b ON b.k = a.k AND b.tag = $1",
             "SELECT 1 FROM a LEFT JOIN b ON b.k = a.k WHERE b.tag = $1",
@@ -805,6 +812,8 @@ mod tests {
             "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1)",
             "SELECT id FROM posts p WHERE EXISTS ((SELECT 1 FROM post_tags t WHERE t.tag = $1))",
             "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 LIMIT 1)",
+            "SELECT id FROM posts p WHERE EXISTS (SELECT lower(t.tag) FROM post_tags t WHERE t.k = $1)",
+            "SELECT id FROM posts p WHERE EXISTS (SELECT max(t.n) FROM post_tags t WHERE t.k = $1)",
             "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 ORDER BY t.id LIMIT 5)",
             "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id IN (SELECT x.id FROM x \
              WHERE x.k = $1) LIMIT 1)",
@@ -1063,6 +1072,18 @@ mod tests {
                 "SELECT id FROM posts p WHERE p.id IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1 GROUP BY \
                  t.post_id HAVING count(*) < 3)",
                 SUBQUERY_HAVING,
+            ),
+            (
+                "SELECT author FROM posts WHERE tag = $1 GROUP BY author HAVING count(*) < 3",
+                FILTERED_BY_HAVING,
+            ),
+            (
+                "SELECT a.k FROM a JOIN b ON b.k = $1 GROUP BY a.k HAVING count(*) < 3",
+                FILTERED_BY_HAVING,
+            ),
+            (
+                "INSERT INTO archive (author) SELECT author FROM posts WHERE tag = $1 GROUP BY author HAVING count(*) < 3",
+                FILTERED_BY_HAVING,
             ),
             (
                 "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1 LIMIT 0)",

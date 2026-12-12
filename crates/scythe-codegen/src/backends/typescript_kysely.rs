@@ -475,7 +475,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         // Escape the user's SQL before any of scythe's own `${}` bindings
         // are interpolated into it (see `interpolate_kysely_params` doc).
         let escaped = escape_ts_template_literal(&cleaned);
@@ -742,7 +742,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let escaped = escape_ts_template_literal(&cleaned);
         let exprs: Vec<String> = params
             .iter()
