@@ -161,9 +161,10 @@ pub trait CodegenBackend: Send + Sync {
     /// Defaults to `false`; generation then rejects such a query instead of
     /// emitting a function that runs the unexpanded `{{name}}` template. A
     /// backend that returns `true` must emit the variant arguments, select the
-    /// SQL by looking the argument up in a table of fixed strings (never by
-    /// concatenating caller input), and must not be one whose SQL string cannot
-    /// carry the lookup (a tagged-template driver binds `${}` as a parameter).
+    /// SQL by matching the argument against the fixed strings (never by
+    /// concatenating caller input) and reject any other value at run time, and
+    /// must not be one whose SQL string cannot carry the selection (a
+    /// tagged-template driver binds `${}` as a parameter).
     fn supports_sql_variants(&self) -> bool {
         false
     }

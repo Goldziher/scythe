@@ -15,9 +15,8 @@ use crate::backends::typescript_common::{
     generate_ts_grouped_fold_body, generate_ts_interface_row_struct, generate_ts_many_row_remap,
     generate_ts_one_row_remap, generate_ts_union_row_struct, generate_zod_grouped_structs, generate_zod_row_struct,
     generate_zod_union_row_struct, js_fn_signature_line, js_type_cast, parse_bool_option, ts_index_access,
-    ts_member_access, ts_property_key, ts_row_not_found_throw,
+    ts_member_access, ts_property_key, ts_row_not_found_throw, ts_variant_query,
 };
-use crate::backends::typescript_common::{ts_splice_variants, ts_variant_sig_params, ts_variant_tables};
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-duckdb.toml");
 
@@ -290,15 +289,21 @@ impl CodegenBackend for TypescriptDuckdbBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = ts_variant_tables(analyzed, true);
-
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
-            &analyzed.sql,
+        let variant = ts_variant_query(
+            analyzed,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
-            &analyzed.optional_params,
-            &analyzed.params,
-        ));
-        let sql = ts_splice_variants(&sql, analyzed, &self.manifest.naming);
+            true,
+            ("conn", CONNECTION_TYPE),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
         let write_fn_sig = |out: &mut String, name: &str, sig_params: &[(String, String)], ret: &str| {
             let params_inline = sig_params
@@ -318,11 +323,11 @@ impl CodegenBackend for TypescriptDuckdbBackend {
             }
         };
 
-        let query_sig_params: Vec<(String, String)> =
-            std::iter::once(("conn".to_string(), CONNECTION_TYPE.to_string()))
-                .chain(ts_variant_sig_params(analyzed, &self.manifest.naming))
-                .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
-                .collect();
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
+            .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
+            .collect();
 
         let write_prepare = |out: &mut String, sql: &str| {
             let oneliner = format!("\tconst stmt = await conn.prepare(`{}`);", sql);
@@ -716,18 +721,25 @@ impl TypescriptDuckdbBackend {
         const VALUE_ARRAY_TYPE: &str = "import(\"@duckdb/node-api\").DuckDBValue[]";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = ts_variant_tables(analyzed, false);
-
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
-            &analyzed.sql,
+        let variant = ts_variant_query(
+            analyzed,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
-            &analyzed.optional_params,
-            &analyzed.params,
-        ));
-        let sql = ts_splice_variants(&sql, analyzed, &self.manifest.naming);
+            false,
+            ("conn", DB_TYPE),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
-        let query_sig_params: Vec<(String, String)> = std::iter::once(("conn".to_string(), DB_TYPE.to_string()))
-            .chain(ts_variant_sig_params(analyzed, &self.manifest.naming))
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
             .collect();
 

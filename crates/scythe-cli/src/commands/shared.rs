@@ -164,6 +164,7 @@ pub fn split_query_blocks(content: &str) -> Vec<(usize, String)> {
 /// One query file as the commands read it: its path and its text with every
 /// `-- @fragment` definition blanked out (see [`FragmentLibrary::collect`]),
 /// so splitting it into query blocks never sees a fragment's SQL.
+#[derive(Debug)]
 pub struct QueryFileText {
     pub path: String,
     pub content: String,
@@ -171,26 +172,79 @@ pub struct QueryFileText {
 
 /// The query files of one `[[sql]]` block together with the fragments visible
 /// to all of them.
+#[derive(Debug)]
 pub struct QuerySources {
     pub library: FragmentLibrary,
     pub files: Vec<QueryFileText>,
 }
 
+/// One query block after fragment expansion, with the file it came from and
+/// the 1-based line of its first line there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocatedBlock {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+impl LocatedBlock {
+    /// The line of the block's first line when the block uses `-- @variants`
+    /// (a declaration or a `{{name}}` marker), `None` otherwise.
+    ///
+    /// Variant errors (a marker without a declaration, an option that is not
+    /// plain SQL, combinations that disagree) concern the query as a whole, so
+    /// they are reported at its start; every other error keeps the message it
+    /// always had.
+    pub fn variants_line(&self) -> Option<usize> {
+        let uses_variants = self.text.contains("{{") || self.text.lines().any(declares_variants);
+        uses_variants.then_some(self.line)
+    }
+
+    /// `path:line` for a block that uses `-- @variants`, `path` for any other.
+    pub fn origin(&self) -> String {
+        match self.variants_line() {
+            Some(line) => format!("{}:{line}", self.path),
+            None => self.path.clone(),
+        }
+    }
+
+    /// `error` prefixed with [`LocatedBlock::origin`] when the block uses `-- @variants`.
+    pub fn locate(&self, error: ScytheError) -> ScytheError {
+        match self.variants_line() {
+            Some(_) => ScytheError::new(error.code, format!("{}: {}", self.origin(), error.message)),
+            None => error,
+        }
+    }
+}
+
+fn declares_variants(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("--")
+        .and_then(|rest| rest.trim_start().strip_prefix('@'))
+        .and_then(|body| body.split_whitespace().next())
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("variants"))
+}
+
 /// Read the `queries` files and the `fragments` files of one `[[sql]]` block
 /// and collect every fragment they define.
 ///
-/// Fragments defined in any of the files are visible to every query file;
-/// `fragment_files` may hold nothing but definitions.
+/// Fragments defined in any of the files are visible to every query file. A
+/// file matched by both lists is read once, as a query file. A file that is
+/// only listed under `fragments` may hold nothing but definitions: a query
+/// block in it is an error naming the file and line, because it would
+/// otherwise never be generated.
 pub fn load_query_sources(
     query_files: &[String],
     fragment_files: &[String],
+    dialect: SqlDialect,
 ) -> Result<QuerySources, Box<dyn std::error::Error>> {
+    let fragment_only = fragment_only_files(query_files, fragment_files);
     let mut texts: Vec<(&String, String)> = Vec::new();
     for path in query_files {
         let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read query file '{}': {}", path, e))?;
         texts.push((path, text));
     }
-    for path in fragment_files {
+    for &path in &fragment_only {
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("failed to read fragment file '{}': {}", path, e))?;
         texts.push((path, text));
@@ -202,8 +256,18 @@ pub fn load_query_sources(
             text: text.as_str(),
         })
         .collect();
-    let (library, mut stripped) = FragmentLibrary::collect(&sources)?;
-    stripped.truncate(query_files.len());
+    let (library, mut stripped) = FragmentLibrary::collect(&sources, dialect)?;
+    let fragment_stripped = stripped.split_off(query_files.len());
+    for (path, content) in fragment_only.iter().zip(&fragment_stripped) {
+        if let Some((line, block)) = split_query_blocks(content).first() {
+            return Err(format!(
+                "{path}:{line}: a file listed under `fragments` may only hold `-- @fragment` definitions, but it \
+                 declares the query `{}`; move the query to a `queries` file",
+                block.lines().next().unwrap_or_default().trim()
+            )
+            .into());
+        }
+    }
     let files = query_files
         .iter()
         .zip(stripped)
@@ -215,25 +279,68 @@ pub fn load_query_sources(
     Ok(QuerySources { library, files })
 }
 
-/// Split `file` into query blocks and expand every `-- @include` in them.
+/// The `fragments` files that are not also query files, each once.
+fn fragment_only_files<'a>(query_files: &[String], fragment_files: &'a [String]) -> Vec<&'a String> {
+    let canonical = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let mut seen: Vec<PathBuf> = query_files.iter().map(|path| canonical(path)).collect();
+    let mut only = Vec::new();
+    for path in fragment_files {
+        let resolved = canonical(path);
+        if !seen.contains(&resolved) {
+            seen.push(resolved);
+            only.push(path);
+        }
+    }
+    only
+}
+
+/// The blocks of one query file after fragment expansion, and the error of
+/// every block whose expansion failed.
+#[derive(Debug)]
+pub struct ExpandedBlocks {
+    pub blocks: Vec<LocatedBlock>,
+    pub errors: Vec<ScytheError>,
+}
+
+/// Split `file` into query blocks and expand every `-- @include` in them,
+/// collecting the failures instead of stopping at the first: `check` and
+/// `lint` report a bad include as a finding on that query and go on with the
+/// rest of the file.
+pub fn expand_blocks_lenient(library: &FragmentLibrary, file: &QueryFileText, dialect: SqlDialect) -> ExpandedBlocks {
+    let mut expanded = ExpandedBlocks {
+        blocks: Vec::new(),
+        errors: Vec::new(),
+    };
+    for (line, text) in split_query_blocks(&file.content) {
+        let source = BlockSource {
+            path: &file.path,
+            line,
+            text: &text,
+        };
+        match library.expand_block(&source, dialect) {
+            Ok(text) => expanded.blocks.push(LocatedBlock {
+                path: file.path.clone(),
+                line,
+                text,
+            }),
+            Err(error) => expanded.errors.push(error),
+        }
+    }
+    expanded
+}
+
+/// Split `file` into query blocks and expand every `-- @include` in them,
+/// failing with the first block that does not expand.
 pub fn expanded_query_blocks(
     library: &FragmentLibrary,
     file: &QueryFileText,
     dialect: SqlDialect,
-) -> Result<Vec<String>, ScytheError> {
-    split_query_blocks(&file.content)
-        .into_iter()
-        .map(|(line, text)| {
-            library.expand_block(
-                &BlockSource {
-                    path: &file.path,
-                    line,
-                    text: &text,
-                },
-                dialect,
-            )
-        })
-        .collect()
+) -> Result<Vec<LocatedBlock>, ScytheError> {
+    let ExpandedBlocks { blocks, errors } = expand_blocks_lenient(library, file, dialect);
+    match errors.into_iter().next() {
+        Some(error) => Err(error),
+        None => Ok(blocks),
+    }
 }
 
 /// Whether `content` has SQL text that [`split_query_blocks`] would silently
@@ -962,5 +1069,112 @@ mod tests {
     fn resolve_contained_output_allows_contained_paths() {
         let result = resolve_contained_output(Path::new("proj"), "generated", "rust-sqlx", false);
         assert_eq!(result.unwrap(), Path::new("proj/generated"));
+    }
+
+    fn located(text: &str) -> LocatedBlock {
+        LocatedBlock {
+            path: "q.sql".to_string(),
+            line: 7,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn only_a_block_that_uses_variants_carries_its_line() {
+        let cases = [
+            ("-- @name A\n-- @variants o = a | b\nSELECT {{o}};", Some(7)),
+            ("-- @name A\n--  @VARIANTS o = a | b\nSELECT {{o}};", Some(7)),
+            ("-- @name A\nSELECT {{o}};", Some(7)),
+            ("-- @name A\n-- @returns :one\nSELECT 1;", None),
+            ("-- @name A\n-- @variantsx o\nSELECT 1;", None),
+        ];
+        for (text, expected) in cases {
+            let block = located(text);
+            assert_eq!(block.variants_line(), expected, "{text:?}");
+            let error = block.locate(ScytheError::invalid_annotation("boom"));
+            let (origin, message) = match expected {
+                Some(_) => ("q.sql:7", "q.sql:7: boom"),
+                None => ("q.sql", "boom"),
+            };
+            assert_eq!(block.origin(), origin, "{text:?}");
+            assert_eq!(error.message, message, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_expansion_is_collected_and_the_rest_of_the_file_is_kept() {
+        let file = QueryFileText {
+            path: "q.sql".to_string(),
+            content: "-- @name A\n-- @returns :one\n-- @include missing\n;\n-- @name B\n-- @returns :one\nSELECT 1;\n"
+                .to_string(),
+        };
+        let library = FragmentLibrary::default();
+
+        let expanded = expand_blocks_lenient(&library, &file, SqlDialect::PostgreSQL);
+
+        assert_eq!(
+            expanded.blocks,
+            vec![LocatedBlock {
+                path: "q.sql".to_string(),
+                line: 5,
+                text: "-- @name B\n-- @returns :one\nSELECT 1;".to_string(),
+            }]
+        );
+        assert_eq!(expanded.errors.len(), 1);
+        assert_eq!(
+            expanded.errors[0].message,
+            "q.sql:3: unknown fragment \"missing\" (no fragments are defined)"
+        );
+        let strict = expanded_query_blocks(&library, &file, SqlDialect::PostgreSQL).unwrap_err();
+        assert_eq!(strict.message, expanded.errors[0].message);
+    }
+
+    #[test]
+    fn a_file_listed_under_queries_and_fragments_is_read_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("queries.sql").display().to_string();
+        std::fs::write(
+            &path,
+            "-- @fragment live\ndeleted_at IS NULL\n-- @end\n-- @name A\n-- @returns :one\nSELECT 1;\n",
+        )
+        .unwrap();
+
+        let sources = load_query_sources(
+            std::slice::from_ref(&path),
+            std::slice::from_ref(&path),
+            SqlDialect::PostgreSQL,
+        )
+        .expect("a file in both lists defines its fragments once");
+
+        assert!(!sources.library.is_empty());
+        assert_eq!(sources.files.len(), 1);
+        assert_eq!(
+            sources.files[0].content,
+            "\n\n\n-- @name A\n-- @returns :one\nSELECT 1;"
+        );
+    }
+
+    #[test]
+    fn a_fragments_only_file_may_not_declare_a_query() {
+        let directory = tempfile::tempdir().unwrap();
+        let queries = directory.path().join("queries.sql").display().to_string();
+        let fragments = directory.path().join("fragments.sql").display().to_string();
+        std::fs::write(&queries, "-- @name A\n-- @returns :one\nSELECT 1;\n").unwrap();
+        std::fs::write(
+            &fragments,
+            "-- @fragment live\ndeleted_at IS NULL\n-- @end\n-- @name Stray\n-- @returns :one\nSELECT 2;\n",
+        )
+        .unwrap();
+
+        let error = load_query_sources(&[queries], std::slice::from_ref(&fragments), SqlDialect::PostgreSQL)
+            .expect_err("a query in a fragments-only file is an error");
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{fragments}:4: a file listed under `fragments` may only hold `-- @fragment` definitions, but it \
+                 declares the query `-- @name Stray`; move the query to a `queries` file"
+            )
+        );
     }
 }

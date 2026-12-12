@@ -408,7 +408,8 @@ generated function takes `status` and `tenant`.
 
 - A fragment is `-- @fragment name(@a, @b)` up to `-- @end`. The body holds SQL, comments and
   `-- @include` lines. The parameter list is optional for a fragment without parameters.
-- `-- @include name` goes on its own line, inside the query.
+- `-- @include name` goes on its own line, inside the query. A `-- @fragment`, `-- @end` or
+  `-- @include` line inside a block comment or a multi-line string literal is text, not an annotation.
 - Fragments are visible to every query file of the `[[sql]]` block when they sit in a query file, and
   to all blocks that list the file under `fragments = [...]` (see [Configuration](/guide/configuration/)).
 - A fragment may include other fragments. Cycles, unknown names and duplicate names are errors, and an
@@ -417,11 +418,16 @@ generated function takes `status` and `tenant`.
   and its `-- @param $N name` lines. The same name always maps to the same `$N`, and a name matching a
   `@param $N name` takes that number, so a query and its fragments can share a parameter.
 - A body must not use `$N` placeholders. A declared parameter that the body does not use is an error.
-- Parameters are supported for the PostgreSQL-family engines (`postgresql`, `cockroachdb`, `redshift`).
-  On other engines a fragment with parameters is rejected at the include; a fragment without parameters
-  works on every engine.
-- `scythe check` reports an unknown fragment or a bad include as an `SC-PARSE01` finding and keeps
-  checking the remaining queries.
+- Parameters are supported for the engines `postgresql`, `cockroachdb`, `redshift` and `duckdb`, which
+  all take `$N` placeholders. On other engines a fragment with parameters is rejected at the include; a
+  fragment without parameters works on every engine.
+- A file listed under both `queries` and `fragments` is read once. A file listed only under `fragments`
+  may hold nothing but definitions: a query block in it is an error naming the file and line.
+- `scythe check` reports an unknown fragment or a bad `-- @include` as an `SC-PARSE01` finding and keeps
+  checking the remaining queries. An error in a fragment definition (a duplicate name, a cycle, an
+  unclosed fragment, an unused parameter) stops the run with the file and line of the definition.
+- `scythe fmt` formats a query file as plain SQL, including the fragment definitions in it, and does not
+  read the files under `fragments`.
 - Style linting with sqruff reads the query file as written, so a file with `-- @include` lines can
   report style findings on the unexpanded text.
 
@@ -442,29 +448,49 @@ SELECT id, email FROM users ORDER BY {{order}} {{dir}} LIMIT $1;
   words (`created_at`, `public.users`, `FOR UPDATE`): letters, digits and underscores joined by `.` or a
   single space. Quotes, placeholders and other punctuation are rejected.
 - `{{name}}` marks where the option goes. Every marker needs a declaration and every declaration needs a
-  marker. Markers inside string literals, quoted identifiers and comments are left alone.
+  marker. Markers inside string literals, quoted identifiers and comments are left alone, in analysis,
+  in `check --database-url` and in generated code alike.
 - Every combination is analyzed. All combinations must return the same columns and take the same
   parameters (names, types, nullability and positions), otherwise the query fails and names the
   combination that differs.
 - At most 32 combinations (the product of the option counts). `@variants` cannot be combined with
-  `:batch` or `:grouped`.
+  `:batch`, `:grouped` or `@optional`.
+- A variant becomes a function argument, so its name must differ, after case conversion, from the
+  other variants, from the query's parameters and from the connection argument of the backend
+  (`client`, `pool`, `db` or `conn`). Two queries in one output file must not produce the same
+  `QUERY_VARIANT` function name.
+- An error in a variant declaration or in one combination names the file and the first line of the query.
 
-The generated function takes one union-typed argument per variant and picks the SQL from a
-module-level table, so no caller input is concatenated:
+The generated function takes one union-typed argument per variant and picks the SQL with a module-level
+function that returns the fixed text of the matching option and throws on any other value, so no caller
+input is concatenated:
 
 ```ts
-const LIST_USERS_ORDER = { "id": "id", "email": "email", "created_at": "created_at" } as const;
-const LIST_USERS_DIR = { "ASC": "ASC", "DESC": "DESC" } as const;
+function LIST_USERS_ORDER(key: "id" | "email" | "created_at"): string {
+  switch (key) {
+    case "id":
+      return "id";
+    case "email":
+      return "email";
+    case "created_at":
+      return "created_at";
+    default:
+      throw new Error("scythe: invalid order value");
+  }
+}
+// LIST_USERS_DIR is generated the same way
 
 export async function listUsers(
   client: Queryable,
   order: "id" | "email" | "created_at",
   dir: "ASC" | "DESC",
   limit: number,
-) { /* SELECT ... ORDER BY ${LIST_USERS_ORDER[order]} ${LIST_USERS_DIR[dir]} LIMIT $1 */ }
+) { /* SELECT ... ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)} LIMIT $1 */ }
 ```
 
-The JavaScript output freezes the tables with `Object.freeze`.
+The JavaScript output has the same functions without the types. A value outside the declared options,
+which only an untyped caller can pass, throws `Error("scythe: invalid <variant> value")` before the
+query runs.
 
 ### Backends
 

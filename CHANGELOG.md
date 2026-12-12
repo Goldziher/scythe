@@ -12,15 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `-- @fragment name(@a)` ... `-- @end` and `-- @include name` share SQL between queries. Fragments live
   in the query files or in files listed under the new `fragments` key of `[[sql]]`, may include other
   fragments, and are expanded before analysis. Named parameters are renumbered to the next free `$N`
-  (PostgreSQL-family engines). Unknown or duplicate fragments, cycles and unused fragment parameters
-  fail with the file and line, and `scythe check` reports them as `SC-PARSE01` (issue #327).
+  (engines `postgresql`, `cockroachdb`, `redshift` and `duckdb`). A `-- @fragment`, `-- @end` or
+  `-- @include` line inside a block comment or a multi-line string is text. A file listed under both
+  `queries` and `fragments` is read once, and a file only under `fragments` may not declare a query.
+  Errors in a definition (unknown or duplicate fragments, cycles, unused parameters) stop the run with
+  the file and line; an unknown fragment or bad `-- @include` in a query is an `SC-PARSE01` finding in
+  `scythe check` and `scythe lint`, which keep checking the rest (issue #327). `Query` and
+  `AnalyzedQuery` gain the public field `variants` (see below), and `FragmentLibrary::collect` takes the
+  dialect.
 - `-- @variants name = a | b` with `{{name}}` markers selects an `ORDER BY` column, direction, lock mode
   or table name from an allowlist at run time. All combinations (at most 32) are analyzed and must
-  return the same columns and parameters. The `typescript-pg`, `typescript-mysql2`,
-  `typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`, `typescript-duckdb`
-  and `typescript-snowflake` backends (and their JavaScript forms) generate one function with a
-  union-typed argument that looks the SQL up in a fixed table; other backends reject the query with an
-  error naming the backend (issue #328).
+  return the same columns and parameters; only a marker in live SQL is replaced, never one in a string
+  literal, quoted identifier or comment, identically in analysis, `check --database-url` and generated
+  code. The `typescript-pg`, `typescript-mysql2`, `typescript-better-sqlite3`, `typescript-node-sqlite`,
+  `typescript-wasm-sqlite`, `typescript-duckdb` and `typescript-snowflake` backends (and their
+  JavaScript forms) generate one function with a union-typed argument that picks the SQL with a
+  function over the allowed keys and throws `Error("scythe: invalid <variant> value")` on any other
+  value; other backends reject the query with an error naming the backend. `@variants` cannot be
+  combined with `@optional`, `:batch` or `:grouped`, a variant argument may not share a name with the
+  connection argument, another variant or a parameter, and errors name the file and first line of the
+  query. `Query` gains `variants: Option<VariantTemplate>` and `AnalyzedQuery` gains
+  `variants: Vec<VariantSpec>` (issue #328).
 - `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
   over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
   finding writes nothing, reports the findings of all blocks together and exits 2, the code

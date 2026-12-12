@@ -5,9 +5,11 @@ use scythe_backend::naming::{
     NamingConfig, composite_type_name, enum_type_name, param_name, to_camel_case, to_pascal_case,
     to_screaming_snake_case,
 };
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, NestedStructInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
+use scythe_core::variants::{self, VariantSpec};
 
 use crate::backend_trait::ResolvedColumn;
 
@@ -1276,76 +1278,140 @@ pub fn generate_js_enum_def(type_name: &str, variants: &[(String, String)]) -> S
     out
 }
 
-/// The lookup tables an `@variants` query needs, emitted ahead of its function
-/// (empty for an ordinary query).
+/// What an `@variants` query adds to a TypeScript or JavaScript query function.
 ///
-/// One table per variant maps each allowed key to the fixed SQL text it
-/// stands for, so the generated function selects a string it contains and
-/// never builds SQL from what the caller passes. `typed` marks TypeScript
-/// output (`as const` keeps the keys literal); JavaScript output freezes the
-/// object instead.
-pub fn ts_variant_tables(analyzed: &AnalyzedQuery, typed: bool) -> String {
-    let (open, close) = if typed {
-        ("{", "} as const")
-    } else {
-        ("Object.freeze({", "})")
-    };
+/// Built once per query by [`ts_variant_query`] so every backend renders the
+/// SQL, the selector functions and the leading arguments from one place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsVariantQuery {
+    /// The selector functions of the query's variants, emitted ahead of the
+    /// query function (empty for an ordinary query).
+    pub selectors: String,
+    /// The SQL as the body of a template literal: escaped, with each marker
+    /// replaced by a call of its variant's selector.
+    pub sql: String,
+    /// The leading signature arguments: the connection argument, then one
+    /// argument per variant typed as the union of its keys.
+    pub leading_params: Vec<(String, String)>,
+}
+
+/// Render the SQL, selectors and leading arguments of one query.
+///
+/// `cleaned_sql` is the query SQL after comment stripping and placeholder
+/// rewriting, still holding `{{name}}` markers, lexed under `dialect`. Only a
+/// marker in live SQL is replaced (see [`scythe_core::variants::splice`]); the
+/// text around the markers is escaped for a template literal as one piece.
+/// `typed` marks TypeScript output. `leading` is the connection argument's
+/// name and type; a variant whose argument would shadow it is rejected.
+///
+/// Each variant becomes a function holding a `switch` over its keys that
+/// returns the fixed SQL text of the matching option and throws on any other
+/// value, so the SQL is chosen among strings the generated file contains and
+/// never built from what the caller passes.
+pub fn ts_variant_query(
+    analyzed: &AnalyzedQuery,
+    cleaned_sql: &str,
+    dialect: SqlDialect,
+    typed: bool,
+    leading: (&str, &str),
+    naming: &NamingConfig,
+) -> Result<TsVariantQuery, ScytheError> {
+    reject_connection_shadowing(analyzed, leading.0, naming)?;
+    let sql = variants::splice(
+        cleaned_sql,
+        dialect,
+        &analyzed.variants,
+        escape_ts_template_literal,
+        |index| {
+            let spec = &analyzed.variants[index];
+            format!(
+                "${{{}({})}}",
+                ts_variant_selector_name(&analyzed.name, &spec.name),
+                param_name(&spec.name, naming)
+            )
+        },
+    );
+    let leading_params = std::iter::once((leading.0.to_string(), leading.1.to_string()))
+        .chain(ts_variant_sig_params(analyzed, naming))
+        .collect();
+    Ok(TsVariantQuery {
+        selectors: ts_variant_selectors(analyzed, typed),
+        sql,
+        leading_params,
+    })
+}
+
+/// The module-level function of one variant: `LIST_USERS_ORDER`. Unique per
+/// output file only while no two queries produce the same name, which
+/// [`super::reject_variant_selector_conflicts`] checks.
+pub(crate) fn ts_variant_selector_name(query_name: &str, variant: &str) -> String {
+    format!(
+        "{}_{}",
+        to_screaming_snake_case(query_name),
+        to_screaming_snake_case(variant)
+    )
+}
+
+fn reject_connection_shadowing(
+    analyzed: &AnalyzedQuery,
+    connection: &str,
+    naming: &NamingConfig,
+) -> Result<(), ScytheError> {
+    match analyzed
+        .variants
+        .iter()
+        .find(|spec| param_name(&spec.name, naming) == connection)
+    {
+        None => Ok(()),
+        Some(spec) => Err(ScytheError::invalid_annotation(format!(
+            "@variants {} becomes the argument `{connection}`, which the generated function already uses for the \
+             database connection; rename the variant",
+            spec.name
+        ))
+        .in_query(&analyzed.name)),
+    }
+}
+
+fn ts_variant_selectors(analyzed: &AnalyzedQuery, typed: bool) -> String {
     let mut out = String::new();
     for spec in &analyzed.variants {
+        let (key_type, return_type) = if typed {
+            (format!(": {}", ts_variant_key_union(spec)), ": string")
+        } else {
+            (String::new(), "")
+        };
         let _ = writeln!(
             out,
-            "const {} = {open}",
-            ts_variant_table_name(&analyzed.name, &spec.name)
+            "function {}(key{key_type}){return_type} {{",
+            ts_variant_selector_name(&analyzed.name, &spec.name)
         );
+        let _ = writeln!(out, "\tswitch (key) {{");
         for option in &spec.options {
-            let _ = writeln!(out, "\t\"{option}\": \"{option}\",");
+            let _ = writeln!(out, "\t\tcase \"{option}\":\n\t\t\treturn \"{option}\";");
         }
-        let _ = writeln!(out, "{close};\n");
+        let _ = writeln!(out, "\t\tdefault:");
+        let _ = writeln!(out, "\t\t\tthrow new Error(\"scythe: invalid {} value\");", spec.name);
+        let _ = writeln!(out, "\t}}\n}}\n");
     }
     out
 }
 
 /// The signature arguments an `@variants` query adds ahead of its SQL
 /// parameters: one per variant, typed as the union of its keys.
-pub fn ts_variant_sig_params(analyzed: &AnalyzedQuery, naming: &NamingConfig) -> Vec<(String, String)> {
+fn ts_variant_sig_params(analyzed: &AnalyzedQuery, naming: &NamingConfig) -> Vec<(String, String)> {
     analyzed
         .variants
         .iter()
-        .map(|spec| {
-            let union = spec
-                .options
-                .iter()
-                .map(|option| format!("\"{option}\""))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            (param_name(&spec.name, naming), union)
-        })
+        .map(|spec| (param_name(&spec.name, naming), ts_variant_key_union(spec)))
         .collect()
 }
 
-/// Replace each `{{name}}` marker of already template-literal-escaped SQL
-/// with `${TABLE[name]}`, the lookup of the caller's key in the variant's
-/// table.
-pub fn ts_splice_variants(sql: &str, analyzed: &AnalyzedQuery, naming: &NamingConfig) -> String {
-    analyzed.variants.iter().fold(sql.to_string(), |sql, spec| {
-        sql.replace(
-            &format!("{{{{{}}}}}", spec.name),
-            &format!(
-                "${{{}[{}]}}",
-                ts_variant_table_name(&analyzed.name, &spec.name),
-                param_name(&spec.name, naming)
-            ),
-        )
-    })
-}
-
-/// The module-level table for one variant: `LIST_USERS_ORDER`.
-fn ts_variant_table_name(query_name: &str, variant: &str) -> String {
-    format!(
-        "{}_{}",
-        to_screaming_snake_case(query_name),
-        to_screaming_snake_case(variant)
-    )
+fn ts_variant_key_union(spec: &VariantSpec) -> String {
+    spec.options
+        .iter()
+        .map(|option| format!("\"{option}\""))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 #[cfg(test)]
@@ -2082,37 +2148,92 @@ mod tests {
         })
     }
 
+    const LEAD: (&str, &str) = ("client", "Queryable");
+
+    fn render(analyzed: &AnalyzedQuery, sql: &str, typed: bool) -> TsVariantQuery {
+        ts_variant_query(
+            analyzed,
+            sql,
+            SqlDialect::PostgreSQL,
+            typed,
+            LEAD,
+            &postgres_manifest().naming,
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn variant_tables_map_each_key_to_its_fixed_sql() {
+    fn typescript_selectors_switch_over_the_keys_and_throw_on_anything_else() {
         assert_eq!(
-            ts_variant_tables(&variant_query(), true),
-            "const LIST_USERS_ORDER = {\n\t\"created_at\": \"created_at\",\n\t\"FOR UPDATE\": \"FOR UPDATE\",\n} as const;\n\n\
-             const LIST_USERS_DIR = {\n\t\"asc\": \"asc\",\n\t\"desc\": \"desc\",\n} as const;\n\n"
+            render(&variant_query(), "SELECT 1", true).selectors,
+            "function LIST_USERS_ORDER(key: \"created_at\" | \"FOR UPDATE\"): string {\n\
+             \tswitch (key) {\n\
+             \t\tcase \"created_at\":\n\
+             \t\t\treturn \"created_at\";\n\
+             \t\tcase \"FOR UPDATE\":\n\
+             \t\t\treturn \"FOR UPDATE\";\n\
+             \t\tdefault:\n\
+             \t\t\tthrow new Error(\"scythe: invalid order value\");\n\
+             \t}\n\
+             }\n\n\
+             function LIST_USERS_DIR(key: \"asc\" | \"desc\"): string {\n\
+             \tswitch (key) {\n\
+             \t\tcase \"asc\":\n\
+             \t\t\treturn \"asc\";\n\
+             \t\tcase \"desc\":\n\
+             \t\t\treturn \"desc\";\n\
+             \t\tdefault:\n\
+             \t\t\tthrow new Error(\"scythe: invalid dir value\");\n\
+             \t}\n\
+             }\n\n"
         );
     }
 
     #[test]
-    fn javascript_variant_tables_are_frozen_instead_of_typed() {
+    fn javascript_selectors_carry_no_types() {
         assert_eq!(
-            ts_variant_tables(&variant_query(), false),
-            "const LIST_USERS_ORDER = Object.freeze({\n\t\"created_at\": \"created_at\",\n\t\"FOR UPDATE\": \"FOR UPDATE\",\n});\n\n\
-             const LIST_USERS_DIR = Object.freeze({\n\t\"asc\": \"asc\",\n\t\"desc\": \"desc\",\n});\n\n"
+            render(&variant_query(), "SELECT 1", false).selectors,
+            "function LIST_USERS_ORDER(key) {\n\
+             \tswitch (key) {\n\
+             \t\tcase \"created_at\":\n\
+             \t\t\treturn \"created_at\";\n\
+             \t\tcase \"FOR UPDATE\":\n\
+             \t\t\treturn \"FOR UPDATE\";\n\
+             \t\tdefault:\n\
+             \t\t\tthrow new Error(\"scythe: invalid order value\");\n\
+             \t}\n\
+             }\n\n\
+             function LIST_USERS_DIR(key) {\n\
+             \tswitch (key) {\n\
+             \t\tcase \"asc\":\n\
+             \t\t\treturn \"asc\";\n\
+             \t\tcase \"desc\":\n\
+             \t\t\treturn \"desc\";\n\
+             \t\tdefault:\n\
+             \t\t\tthrow new Error(\"scythe: invalid dir value\");\n\
+             \t}\n\
+             }\n\n"
         );
     }
 
     #[test]
-    fn an_ordinary_query_emits_no_variant_tables_or_arguments() {
+    fn an_ordinary_query_renders_only_its_escaped_sql_and_connection() {
         let query = AnalyzedQuery::build(|query| query.name = "GetUser".to_string());
-        assert_eq!(ts_variant_tables(&query, true), "");
-        assert_eq!(ts_variant_tables(&query, false), "");
-        assert!(ts_variant_sig_params(&query, &postgres_manifest().naming).is_empty());
+        let rendered = render(&query, "SELECT `id` FROM users WHERE id = $1", true);
+        assert_eq!(rendered.selectors, "");
+        assert_eq!(rendered.sql, "SELECT \\`id\\` FROM users WHERE id = $1");
+        assert_eq!(
+            rendered.leading_params,
+            vec![("client".to_string(), "Queryable".to_string())]
+        );
     }
 
     #[test]
-    fn variant_arguments_are_unions_of_their_keys() {
+    fn variant_arguments_follow_the_connection_as_unions_of_their_keys() {
         assert_eq!(
-            ts_variant_sig_params(&variant_query(), &postgres_manifest().naming),
+            render(&variant_query(), "SELECT 1", true).leading_params,
             vec![
+                ("client".to_string(), "Queryable".to_string()),
                 ("order".to_string(), "\"created_at\" | \"FOR UPDATE\"".to_string()),
                 ("dir".to_string(), "\"asc\" | \"desc\"".to_string()),
             ]
@@ -2120,14 +2241,59 @@ mod tests {
     }
 
     #[test]
-    fn markers_become_table_lookups_of_the_matching_argument() {
-        assert_eq!(
-            ts_splice_variants(
-                "SELECT id FROM users ORDER BY {{order}} {{dir}} LIMIT $1",
-                &variant_query(),
-                &postgres_manifest().naming
-            ),
-            "SELECT id FROM users ORDER BY ${LIST_USERS_ORDER[order]} ${LIST_USERS_DIR[dir]} LIMIT $1"
+    fn live_markers_become_selector_calls_and_the_rest_is_escaped_as_one_piece() {
+        let rendered = render(
+            &variant_query(),
+            "SELECT `id` FROM users ORDER BY {{order}} {{dir}} LIMIT $1",
+            true,
         );
+        assert_eq!(
+            rendered.sql,
+            "SELECT \\`id\\` FROM users ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)} LIMIT $1"
+        );
+    }
+
+    #[test]
+    fn markers_in_string_literals_and_quoted_identifiers_stay_text() {
+        let rendered = render(
+            &variant_query(),
+            "SELECT '{{order}}' AS \"{{dir}}\" FROM users ORDER BY {{order}}",
+            false,
+        );
+        assert_eq!(
+            rendered.sql,
+            "SELECT '{{order}}' AS \"{{dir}}\" FROM users ORDER BY ${LIST_USERS_ORDER(order)}"
+        );
+    }
+
+    #[test]
+    fn a_variant_cannot_shadow_the_connection_argument() {
+        let query = AnalyzedQuery::build(|query| {
+            query.name = "ListUsers".to_string();
+            query.variants = vec![VariantSpec {
+                name: "client".to_string(),
+                options: vec!["a".to_string(), "b".to_string()],
+            }];
+        });
+        let error = ts_variant_query(
+            &query,
+            "SELECT {{client}}",
+            SqlDialect::PostgreSQL,
+            true,
+            LEAD,
+            &postgres_manifest().naming,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidAnnotation);
+        assert_eq!(
+            error.message,
+            "query \"ListUsers\": @variants client becomes the argument `client`, which the generated function \
+             already uses for the database connection; rename the variant"
+        );
+    }
+
+    #[test]
+    fn selector_names_join_the_query_and_the_variant() {
+        assert_eq!(ts_variant_selector_name("ListUsers", "order_by"), "LIST_USERS_ORDER_BY");
     }
 }

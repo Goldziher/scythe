@@ -266,6 +266,25 @@ mod tests {
     }
 
     #[test]
+    fn markers_in_literals_and_comments_stay_text_in_every_combination() {
+        let query = parse_query(
+            "-- @name Pick\n-- @returns :many\n-- @variants col = created_at | email\n\
+             SELECT id, '{{col}}' AS label FROM users -- {{col}}\nORDER BY {{col}};",
+        )
+        .unwrap();
+        assert_eq!(
+            query.sql,
+            "SELECT id, '{{col}}' AS label FROM users -- {{col}}\nORDER BY created_at;"
+        );
+        let analyzed = analyze(&catalog(), &query).unwrap();
+        assert_eq!(
+            analyzed.sql,
+            "SELECT id, '{{col}}' AS label FROM users -- {{col}}\nORDER BY {{col}};"
+        );
+        assert_eq!(analyzed.columns.len(), 2);
+    }
+
+    #[test]
     fn variant_parse_errors_name_the_query() {
         let cases = [
             (
@@ -279,6 +298,12 @@ mod tests {
             (
                 "-- @name Q\n-- @returns :batch\n-- @variants col = a | b\nINSERT INTO users (email) VALUES ({{col}});",
                 "query \"Q\": @variants cannot be combined with `@returns :batch`",
+            ),
+            (
+                "-- @name Q\n-- @returns :many\n-- @variants col = id | email\n-- @optional name\n\
+                 SELECT id FROM users WHERE name = $1 ORDER BY {{col}};",
+                "query \"Q\": @variants cannot be combined with @optional: the optional rewrite is applied to one \
+                 fixed statement",
             ),
         ];
         for (sql, expected) in cases {

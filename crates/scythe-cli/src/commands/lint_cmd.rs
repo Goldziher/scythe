@@ -9,10 +9,10 @@ use scythe_lint::{SuppressionSet, emit_findings};
 
 use super::inspect::{build_driver_with_config, build_registry};
 use super::shared::{
-    CatalogLoadRequest, ParseSeverities, SchemaSource, config_dir, engine_to_sqruff_dialect, load_catalog,
-    load_query_sources, resolve_globs, split_query_blocks, validate_dialect, validate_schema_source,
+    CatalogLoadRequest, ParseSeverities, QueryFileText, SchemaSource, config_dir, engine_to_sqruff_dialect,
+    expand_blocks_lenient, load_catalog, load_query_sources, resolve_globs, validate_dialect, validate_schema_source,
 };
-use scythe_core::fragments::{BlockSource, FragmentLibrary, SourceFile};
+use scythe_core::fragments::{FragmentLibrary, SourceFile};
 
 /// A combined lint violation that can come from either scythe rules, sqruff,
 /// or live-DB inspect checks.
@@ -31,6 +31,31 @@ struct FileViolation {
     /// Empty for sqruff, inspect, and parse/analyze failures, none of which
     /// map to a CWE.
     cwe: Vec<String>,
+}
+
+/// A finding that a query could not be examined (`SC-PARSE01` when it does
+/// not parse or expand, `SC-PARSE02` when it does not analyze), so no lint rule
+/// ran on it. `line_no` is the query's first line when the failure belongs to a
+/// query that declares `-- @variants`.
+fn unexaminable(
+    file: &str,
+    rule_id: &'static str,
+    severity: Severity,
+    query_name: Option<String>,
+    message: String,
+    line_no: Option<usize>,
+) -> FileViolation {
+    FileViolation {
+        file: file.to_string(),
+        query_name,
+        rule_id: Cow::Borrowed(rule_id),
+        severity,
+        message: format!("{message} — no lint rule could examine it"),
+        line_no,
+        line_pos: None,
+        source: None,
+        cwe: Vec::new(),
+    }
 }
 
 /// Inputs to [`run_lint`]. Mirrors the clap `Commands::Lint` shape.
@@ -391,70 +416,58 @@ fn lint_files(
             // arbitrary SQL (a bare schema file, a snippet), and it must
             // keep doing that even when a `scythe.toml` happens to sit
             // alongside it.
-            let (library, stripped) = FragmentLibrary::collect(&[SourceFile {
-                path: path.as_str(),
-                text: &sql,
-            }])?;
-            let mut blocks: Vec<String> = Vec::new();
-            for (line, text) in split_query_blocks(&stripped[0]) {
-                let source = BlockSource {
+            let (library, stripped) = FragmentLibrary::collect(
+                &[SourceFile {
                     path: path.as_str(),
-                    line,
-                    text: &text,
-                };
-                match library.expand_block(&source, ctx.sql_dialect) {
-                    Ok(block) => blocks.push(block),
-                    Err(e) => all_violations.push(FileViolation {
-                        file: path.clone(),
-                        query_name: None,
-                        rule_id: Cow::Borrowed("SC-PARSE01"),
-                        severity: ctx.parse_severities.unparseable,
-                        message: format!("failed to parse query: {e} — no lint rule could examine it"),
-                        line_no: None,
-                        line_pos: None,
-                        source: None,
-                        cwe: Vec::new(),
-                    }),
-                }
+                    text: &sql,
+                }],
+                ctx.sql_dialect,
+            )?;
+            let file = QueryFileText {
+                path: path.clone(),
+                content: stripped.into_iter().next().unwrap_or_default(),
+            };
+            let expanded = expand_blocks_lenient(&library, &file, ctx.sql_dialect);
+            for error in &expanded.errors {
+                all_violations.push(unexaminable(
+                    path,
+                    "SC-PARSE01",
+                    ctx.parse_severities.unparseable,
+                    None,
+                    format!("failed to parse query: {error}"),
+                    None,
+                ));
             }
-            for block in blocks {
-                match parse_query_with_dialect(&block, &ctx.sql_dialect) {
+            for block in expanded.blocks {
+                match parse_query_with_dialect(&block.text, &ctx.sql_dialect) {
                     Ok(parsed) => match analyze(&ctx.catalog, &parsed) {
                         Ok(analyzed) => prepared.push(PreparedQuery {
                             file: path.clone(),
-                            suppressions: SuppressionSet::parse(&block),
+                            suppressions: SuppressionSet::parse(&block.text),
                             query: parsed,
                             analyzed,
                         }),
                         Err(e) => {
                             let name = parsed.annotations.name.clone();
-                            all_violations.push(FileViolation {
-                                file: path.clone(),
-                                query_name: Some(name.clone()),
-                                rule_id: Cow::Borrowed("SC-PARSE02"),
-                                severity: ctx.parse_severities.unanalyzable,
-                                message: format!(
-                                    "failed to analyze query '{name}': {e} — no lint rule could examine it"
-                                ),
-                                line_no: None,
-                                line_pos: None,
-                                source: None,
-                                cwe: Vec::new(),
-                            });
+                            all_violations.push(unexaminable(
+                                path,
+                                "SC-PARSE02",
+                                ctx.parse_severities.unanalyzable,
+                                Some(name.clone()),
+                                format!("failed to analyze query '{name}': {e}"),
+                                block.variants_line(),
+                            ));
                         }
                     },
                     Err(e) => {
-                        all_violations.push(FileViolation {
-                            file: path.clone(),
-                            query_name: None,
-                            rule_id: Cow::Borrowed("SC-PARSE01"),
-                            severity: ctx.parse_severities.unparseable,
-                            message: format!("failed to parse query: {e} — no lint rule could examine it"),
-                            line_no: None,
-                            line_pos: None,
-                            source: None,
-                            cwe: Vec::new(),
-                        });
+                        all_violations.push(unexaminable(
+                            path,
+                            "SC-PARSE01",
+                            ctx.parse_severities.unparseable,
+                            None,
+                            format!("failed to parse query: {e}"),
+                            block.variants_line(),
+                        ));
                     }
                 }
             }
@@ -734,7 +747,7 @@ fn lint_from_config(
             base_dir,
             &format!("[{}] fragments", sql_config.name),
         )?;
-        let sources = load_query_sources(&query_files, &fragment_files)?;
+        let sources = load_query_sources(&query_files, &fragment_files, sql_dialect)?;
 
         // Every query in this block, held until the whole block has been
         // read: `build_report` takes the complete set in one call so it can
@@ -831,29 +844,18 @@ fn lint_from_config(
                 }
             }
 
-            let mut blocks: Vec<String> = Vec::new();
-            for (line, text) in split_query_blocks(&source_file.content) {
-                let source = BlockSource {
-                    path: query_file,
-                    line,
-                    text: &text,
-                };
-                match sources.library.expand_block(&source, sql_dialect) {
-                    Ok(block) => blocks.push(block),
-                    Err(e) => all_violations.push(FileViolation {
-                        file: query_file.clone(),
-                        query_name: None,
-                        rule_id: Cow::Borrowed("SC-PARSE01"),
-                        severity: parse_severities.unparseable,
-                        message: format!("failed to parse query: {e} — no lint rule could examine it"),
-                        line_no: None,
-                        line_pos: None,
-                        source: None,
-                        cwe: Vec::new(),
-                    }),
-                }
+            let expanded = expand_blocks_lenient(&sources.library, source_file, sql_dialect);
+            for error in &expanded.errors {
+                all_violations.push(unexaminable(
+                    query_file,
+                    "SC-PARSE01",
+                    parse_severities.unparseable,
+                    None,
+                    format!("failed to parse query: {error}"),
+                    None,
+                ));
             }
-            for block in &blocks {
+            for block in &expanded.blocks {
                 // A parse or analyze failure is an error-severity finding,
                 // not a `continue`. Skipping meant every query-level rule --
                 // security, safety, performance, naming -- was silently
@@ -863,20 +865,17 @@ fn lint_from_config(
                 // though `scythe check` on the same project exited 1 (#158).
                 // The rule ids match the ones `scythe check` already uses for
                 // the same two failures, so the two commands agree.
-                let parsed = match parse_query_with_dialect(block, &sql_dialect) {
+                let parsed = match parse_query_with_dialect(&block.text, &sql_dialect) {
                     Ok(p) => p,
                     Err(e) => {
-                        all_violations.push(FileViolation {
-                            file: query_file.clone(),
-                            query_name: None,
-                            rule_id: Cow::Borrowed("SC-PARSE01"),
-                            severity: parse_severities.unparseable,
-                            message: format!("failed to parse query: {e} — no lint rule could examine it"),
-                            line_no: None,
-                            line_pos: None,
-                            source: None,
-                            cwe: Vec::new(),
-                        });
+                        all_violations.push(unexaminable(
+                            query_file,
+                            "SC-PARSE01",
+                            parse_severities.unparseable,
+                            None,
+                            format!("failed to parse query: {e}"),
+                            block.variants_line(),
+                        ));
                         continue;
                     }
                 };
@@ -884,24 +883,21 @@ fn lint_from_config(
                     Ok(a) => a,
                     Err(e) => {
                         let name = parsed.annotations.name.clone();
-                        all_violations.push(FileViolation {
-                            file: query_file.clone(),
-                            query_name: Some(name.clone()),
-                            rule_id: Cow::Borrowed("SC-PARSE02"),
-                            severity: parse_severities.unanalyzable,
-                            message: format!("failed to analyze query '{name}': {e} — no lint rule could examine it"),
-                            line_no: None,
-                            line_pos: None,
-                            source: None,
-                            cwe: Vec::new(),
-                        });
+                        all_violations.push(unexaminable(
+                            query_file,
+                            "SC-PARSE02",
+                            parse_severities.unanalyzable,
+                            Some(name.clone()),
+                            format!("failed to analyze query '{name}': {e}"),
+                            block.variants_line(),
+                        ));
                         continue;
                     }
                 };
 
                 prepared.push(PreparedQuery {
                     file: query_file.clone(),
-                    suppressions: SuppressionSet::parse(block),
+                    suppressions: SuppressionSet::parse(&block.text),
                     query: parsed,
                     analyzed,
                 });

@@ -80,7 +80,7 @@ performance = "warn"
 | `schema_source` | string | no | Build the catalog by parsing DDL (`"parse"`, default) or executing trusted DDL in an embedded database (`"execute"`). Execute mode supports `sqlite`, `sqlite3`, and `duckdb`. |
 | `schema` | string[] | yes | Glob patterns for schema DDL files. Relative patterns resolve against the config file's directory. |
 | `queries` | string[] | yes | Glob patterns for annotated query files. Relative patterns resolve against the config file's directory. |
-| `fragments` | string[] | no | Glob patterns for files holding `-- @fragment` definitions shared by the queries of this block, in addition to fragments defined in the query files. Each pattern must match at least one file. See [@fragment and @include](/guide/annotations/#fragment-and-include). |
+| `fragments` | string[] | no | Glob patterns for files holding `-- @fragment` definitions shared by the queries of this block, in addition to fragments defined in the query files. Each pattern must match at least one file. A file also matched by `queries` is read once; a file only listed here may hold nothing but definitions. See [@fragment and @include](/guide/annotations/#fragment-and-include). |
 | `output` | string | no | **Legacy.** Output directory used only as the default for the legacy `[sql.gen.<lang>]` table form below. Ignored by the `[[sql.gen]]` array form -- each array target needs its own `output` key. Defaults to `"generated"` when `gen` is absent entirely. A relative path resolves against the config file's directory. |
 | `gen` | table | no | Code generation options per language. |
 | `type_overrides` | array | no | Type mapping overrides. |

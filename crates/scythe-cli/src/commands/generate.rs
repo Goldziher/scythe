@@ -15,14 +15,13 @@ use scythe_codegen::{
 use scythe_core::analyzer::{AnalyzedQuery, EnumInfo, analyze};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
-use scythe_core::fragments::BlockSource;
 use scythe_core::parser::{Query, QueryCommand, parse_query_with_dialect};
 use scythe_lint::{LintContext, LintEngine, QueryViolation, RuleRegistry, Severity, Violation, default_registry};
 
 use super::shared::{
-    CatalogLoadRequest, ParseSeverities, SchemaSource, config_dir, expanded_query_blocks, has_unannotated_sql,
-    load_catalog, load_query_sources, redact_url_password, resolve_contained_output, resolve_globs, split_query_blocks,
-    validate_schema_source,
+    CatalogLoadRequest, LocatedBlock, ParseSeverities, SchemaSource, config_dir, expand_blocks_lenient,
+    expanded_query_blocks, has_unannotated_sql, load_catalog, load_query_sources, redact_url_password,
+    resolve_contained_output, resolve_globs, validate_schema_source,
 };
 
 #[derive(Debug, Deserialize)]
@@ -818,7 +817,7 @@ fn prepare_block<'a>(
         base_dir,
         &format!("[{}] fragments", sql_config.name),
     )?;
-    let sources = load_query_sources(&query_files, &fragment_files)?;
+    let sources = load_query_sources(&query_files, &fragment_files, dialect)?;
 
     let mut all_query_blocks = Vec::new();
     for file in &sources.files {
@@ -839,8 +838,8 @@ fn prepare_block<'a>(
     let mut analyzed_queries: Vec<AnalyzedQuery> = Vec::new();
     let mut findings: Vec<String> = Vec::new();
     for block in &all_query_blocks {
-        let parsed = parse_query_with_dialect(block, &dialect)?;
-        let analyzed = analyze(&catalog, &parsed)?;
+        let parsed = parse_query_with_dialect(&block.text, &dialect).map_err(|error| block.locate(error))?;
+        let analyzed = analyze(&catalog, &parsed).map_err(|error| block.locate(error))?;
         if let Some(engine) = engine {
             findings.extend(
                 lint_query(engine, &parsed, &analyzed, &catalog, dialect)
@@ -1585,6 +1584,8 @@ fn generate_for_backend(
         }
     }
 
+    scythe_codegen::backends::reject_variant_selector_conflicts(analyzed_queries, backend)?;
+
     let initial_codes: Vec<scythe_codegen::GeneratedCode> = analyzed_queries
         .iter()
         .map(|analyzed| generate_with_backend_and_overrides(analyzed, backend, overrides))
@@ -2117,8 +2118,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             base_dir,
             &format!("[{}] fragments", sql_config.name),
         )?;
-        let sources = load_query_sources(&query_files, &fragment_files)?;
-        let mut all_query_blocks: Vec<(String, String)> = Vec::new();
+        let sources = load_query_sources(&query_files, &fragment_files, dialect)?;
+        let mut all_query_blocks: Vec<LocatedBlock> = Vec::new();
         for file in &sources.files {
             if has_unannotated_sql(&file.content) {
                 return Err(format!(
@@ -2129,7 +2130,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            let blocks = split_query_blocks(&file.content);
+            let expanded = expand_blocks_lenient(&sources.library, file, dialect);
             // A file with real content (a license header, a query commented
             // out by hand, a mistyped annotation like `--name:`) that still
             // yields zero blocks is, from here, indistinguishable from one
@@ -2138,7 +2139,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // to the unconditional "All queries valid." below (#186). A
             // genuinely empty (or whitespace-only) file is left alone: there
             // is nothing there that could have been misrecognised.
-            if blocks.is_empty() && !file.content.trim().is_empty() {
+            if expanded.blocks.is_empty() && expanded.errors.is_empty() && !file.content.trim().is_empty() {
                 all_violations.push(QueryViolation {
                     query_name: String::new(),
                     rule_id: Cow::Borrowed("SC-PRV10"),
@@ -2153,22 +2154,15 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             }
             // A bad `-- @include` is a finding on that query, like a query that
             // does not parse: the rest of the file is still checked.
-            for (line, text) in blocks {
-                let source = BlockSource {
-                    path: &file.path,
-                    line,
-                    text: &text,
-                };
-                match sources.library.expand_block(&source, dialect) {
-                    Ok(block) => all_query_blocks.push((file.path.clone(), block)),
-                    Err(e) => all_violations.push(QueryViolation {
-                        query_name: String::new(),
-                        rule_id: Cow::Borrowed("SC-PARSE01"),
-                        severity: parse_severities.unparseable,
-                        message: format!("{}: failed to parse query: {e}", file.path),
-                    }),
-                }
+            for error in &expanded.errors {
+                all_violations.push(QueryViolation {
+                    query_name: String::new(),
+                    rule_id: Cow::Borrowed("SC-PARSE01"),
+                    severity: parse_severities.unparseable,
+                    message: format!("{}: failed to parse query: {error}", file.path),
+                });
             }
+            all_query_blocks.extend(expanded.blocks);
         }
 
         eprintln!("[{}] Checking {} queries...", sql_config.name, all_query_blocks.len());
@@ -2176,7 +2170,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         let mut query_names: Vec<String> = Vec::new();
         let mut analyzed_queries: Vec<scythe_core::analyzer::AnalyzedQuery> = Vec::new();
 
-        for (query_file, block) in &all_query_blocks {
+        for block in &all_query_blocks {
+            let query_file = &block.path;
             // A parse or analyze failure used to propagate via `?`, aborting
             // `run_check` before `emit_findings` and discarding every
             // finding already collected -- for `check --output r.json` that
@@ -2185,14 +2180,14 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // treats an unconstructible backend: unable to fully validate
             // this one query is not the same as nothing being wrong with
             // the rest of the file. See #209, item 4.
-            let parsed = match parse_query_with_dialect(block, &dialect) {
+            let parsed = match parse_query_with_dialect(&block.text, &dialect) {
                 Ok(p) => p,
                 Err(e) => {
                     all_violations.push(QueryViolation {
                         query_name: String::new(),
                         rule_id: Cow::Borrowed("SC-PARSE01"),
                         severity: parse_severities.unparseable,
-                        message: format!("{query_file}: failed to parse query: {e}"),
+                        message: format!("{}: failed to parse query: {e}", block.origin()),
                     });
                     continue;
                 }
@@ -2205,7 +2200,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                         rule_id: Cow::Borrowed("SC-PARSE02"),
                         severity: parse_severities.unanalyzable,
                         message: format!(
-                            "{query_file}: failed to analyze query '{}': {e}",
+                            "{}: failed to analyze query '{}': {e}",
+                            block.origin(),
                             parsed.annotations.name
                         ),
                     });
@@ -3232,13 +3228,6 @@ fn report_rust_format_outcome(
 #[cfg(test)]
 mod tests {
     use super::super::shared::split_query_blocks;
-
-    fn split_query_file(content: &str) -> Vec<String> {
-        split_query_blocks(content)
-            .into_iter()
-            .map(|(_, block)| block)
-            .collect()
-    }
     use super::*;
 
     /// A real tool that finds a genuine problem must make
@@ -3413,7 +3402,7 @@ mod tests {
     }
 
     #[test]
-    fn test_split_query_file_basic() {
+    fn test_split_query_blocks_basic() {
         let content = "\
 -- name: GetUser :one
 SELECT * FROM users WHERE id = $1;
@@ -3421,14 +3410,16 @@ SELECT * FROM users WHERE id = $1;
 -- name: ListUsers :many
 SELECT * FROM users;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 2);
-        assert!(blocks[0].contains("GetUser"));
-        assert!(blocks[1].contains("ListUsers"));
+        assert_eq!(blocks[0].0, 1);
+        assert!(blocks[0].1.contains("GetUser"));
+        assert_eq!(blocks[1].0, 4);
+        assert!(blocks[1].1.contains("ListUsers"));
     }
 
     #[test]
-    fn test_split_query_file_with_preamble() {
+    fn test_split_query_blocks_with_preamble() {
         let content = "\
 -- This is a comment at the top
 -- Another comment
@@ -3436,26 +3427,28 @@ SELECT * FROM users;
 -- name: GetUser :one
 SELECT * FROM users WHERE id = $1;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 1);
-        assert!(blocks[0].contains("GetUser"));
+        assert_eq!(blocks[0].0, 4);
+        assert!(blocks[0].1.contains("GetUser"));
     }
 
     #[test]
-    fn test_split_query_file_at_annotation() {
+    fn test_split_query_blocks_at_annotation() {
         let content = "\
 -- @name GetUser :one
 SELECT * FROM users WHERE id = $1;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 1);
-        assert!(blocks[0].contains("GetUser"));
+        assert_eq!(blocks[0].0, 1);
+        assert!(blocks[0].1.contains("GetUser"));
     }
 
     #[test]
-    fn test_split_query_file_empty() {
+    fn test_split_query_blocks_empty() {
         let content = "-- just a comment\n";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 0);
     }
 

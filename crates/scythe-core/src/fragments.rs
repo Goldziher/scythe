@@ -28,7 +28,12 @@ use std::collections::BTreeMap;
 
 use crate::SqlDialect;
 use crate::errors::ScytheError;
-use crate::sql_scan::{SqlSpanKind, tokenize_sql};
+use crate::sql_scan::{SqlSpanKind, is_identifier, is_identifier_char, tokenize_sql};
+
+/// The engines whose queries take `$N` placeholders, and so the only ones a
+/// fragment with parameters can be included on. They are exactly the engines
+/// whose [`SqlDialect`] is [`SqlDialect::PostgreSQL`].
+pub const NUMBERED_PLACEHOLDER_ENGINES: [&str; 4] = ["postgresql", "cockroachdb", "redshift", "duckdb"];
 
 /// One file's path (for messages) and text.
 #[derive(Debug, Clone, Copy)]
@@ -81,12 +86,14 @@ impl FragmentLibrary {
     ///
     /// Returns the library and, per file, its text with every definition
     /// (header, body and `-- @end`) replaced by blank lines, so the remaining
-    /// query blocks keep their original line numbers.
-    pub fn collect(files: &[SourceFile<'_>]) -> Result<(Self, Vec<String>), ScytheError> {
+    /// query blocks keep their original line numbers. `-- @fragment` and
+    /// `-- @end` lines count only where `dialect` lexes them as comments:
+    /// inside a block comment or a multi-line string they are text.
+    pub fn collect(files: &[SourceFile<'_>], dialect: SqlDialect) -> Result<(Self, Vec<String>), ScytheError> {
         let mut definitions: BTreeMap<String, Definition> = BTreeMap::new();
         let mut stripped = Vec::with_capacity(files.len());
         for file in files {
-            stripped.push(extract_definitions(file, &mut definitions)?);
+            stripped.push(extract_definitions(file, dialect, &mut definitions)?);
         }
         let fragments = resolve_all(&definitions)?;
         Ok((Self { fragments }, stripped))
@@ -98,7 +105,8 @@ impl FragmentLibrary {
     }
 
     /// Expand every `-- @include` line of `block`. A block without one is
-    /// returned unchanged.
+    /// returned unchanged. A `-- @include` inside a block comment or a
+    /// multi-line string is text, not an include.
     ///
     /// Fragment parameters become numbered placeholders: a parameter named like
     /// one of the query's `-- @param $N name` lines takes that `$N`, any other
@@ -107,17 +115,21 @@ impl FragmentLibrary {
     /// numbered parameter is declared with an injected `-- @param $N name` so
     /// the generated argument carries the fragment's name. Parameters need a
     /// numbered-placeholder engine, so a fragment that declares any is
-    /// rejected on every dialect but PostgreSQL's.
+    /// rejected unless the engine is one of [`NUMBERED_PLACEHOLDER_ENGINES`]
+    /// (every engine whose [`SqlDialect`] is PostgreSQL's).
     pub fn expand_block(&self, block: &BlockSource<'_>, dialect: SqlDialect) -> Result<String, ScytheError> {
-        let lines: Vec<&str> = block.text.lines().collect();
-        if !lines.iter().any(|line| include_operand(line).is_some()) {
+        let operands: Vec<Option<&str>> = live_annotations(block.text, dialect)
+            .iter()
+            .map(include_operand)
+            .collect();
+        if operands.iter().all(Option::is_none) {
             return Ok(block.text.to_string());
         }
         let mut numbering = Numbering::new(block.text, dialect);
-        let mut out: Vec<String> = Vec::with_capacity(lines.len());
-        for (index, line) in lines.iter().enumerate() {
-            match include_operand(line) {
-                None => out.push((*line).to_string()),
+        let mut out: Vec<String> = Vec::with_capacity(operands.len());
+        for (index, (line, operand)) in block.text.lines().zip(operands).enumerate() {
+            match operand {
+                None => out.push(line.to_string()),
                 Some(operand) => {
                     out.push(self.render_include(block.path, block.line + index, operand, dialect, &mut numbering)?);
                 }
@@ -157,9 +169,10 @@ impl FragmentLibrary {
                 path,
                 line,
                 format!(
-                    "fragment \"{operand}\" takes parameters ({}), which need numbered placeholders; only the \
-                     PostgreSQL family supports them. Use a fragment without parameters on this engine",
-                    fragment.params.join(", ")
+                    "fragment \"{operand}\" takes parameters ({}), which need `$N` placeholders; only the \
+                     engines {} support them. Use a fragment without parameters on this engine",
+                    fragment.params.join(", "),
+                    NUMBERED_PLACEHOLDER_ENGINES.join(", ")
                 ),
             ));
         }
@@ -172,11 +185,12 @@ impl FragmentLibrary {
     }
 }
 
-/// The operand of a `-- @include <operand>` line, `None` for any other line.
-fn include_operand(line: &str) -> Option<&str> {
-    annotation(line)
-        .filter(|(keyword, _)| keyword == "include")
-        .map(|(_, value)| value)
+/// The operand of a live `-- @include <operand>` line, `None` for any other line.
+fn include_operand<'a>(note: &Option<Annotation<'a>>) -> Option<&'a str> {
+    match note {
+        Some((keyword, value)) if keyword == "include" => Some(*value),
+        _ => None,
+    }
 }
 
 /// Allocates `$N` numbers for fragment parameters within one query.
@@ -237,70 +251,23 @@ fn positional_param(value: &str) -> Option<(String, i64)> {
 
 fn extract_definitions(
     file: &SourceFile<'_>,
+    dialect: SqlDialect,
     definitions: &mut BTreeMap<String, Definition>,
 ) -> Result<String, ScytheError> {
+    let notes = live_annotations(file.text, dialect);
     let mut out: Vec<String> = Vec::new();
     let mut open: Option<Definition> = None;
-    for (index, line) in file.text.lines().enumerate() {
+    for ((index, line), note) in file.text.lines().enumerate().zip(&notes) {
         let line_no = index + 1;
-        let note = annotation(line);
-        let keyword = note.as_ref().map(|(key, _)| key.as_str());
-        let value = note.as_ref().map_or("", |(_, value)| *value);
-
-        if let Some(mut definition) = open.take() {
-            match keyword {
-                Some("end") => insert_definition(definitions, finish(definition)?)?,
-                Some("fragment") => {
-                    return Err(at(
-                        file.path,
-                        line_no,
-                        format!(
-                            "`-- @fragment` inside fragment \"{}\" (opened at line {}); close it with `-- @end` first",
-                            definition.name, definition.line
-                        ),
-                    ));
-                }
-                Some("include") => {
-                    definition.body.push(BodyLine::Include {
-                        name: value.to_string(),
-                        line: line_no,
-                    });
-                    open = Some(definition);
-                }
-                Some(other) => {
-                    return Err(at(
-                        file.path,
-                        line_no,
-                        format!(
-                            "annotation `@{other}` is not allowed inside fragment \"{}\" (opened at line {}); a \
-                             fragment holds SQL, comments and `-- @include` lines, and ends at `-- @end`",
-                            definition.name, definition.line
-                        ),
-                    ));
-                }
-                None => {
-                    definition.body.push(BodyLine::Sql(line.to_string()));
-                    open = Some(definition);
-                }
-            }
-            out.push(String::new());
-            continue;
-        }
-
-        match keyword {
-            Some("fragment") => {
-                open = Some(parse_header(file.path, line_no, value)?);
-                out.push(String::new());
-            }
-            Some("end") => {
-                return Err(at(
-                    file.path,
-                    line_no,
-                    "`-- @end` without a matching `-- @fragment`".to_string(),
-                ));
-            }
-            _ => out.push(line.to_string()),
-        }
+        let (next, keep_line) = match open.take() {
+            Some(definition) => (
+                read_body_line(file.path, definition, note.as_ref(), line, line_no, definitions)?,
+                false,
+            ),
+            None => start_definition(file.path, note.as_ref(), line_no)?,
+        };
+        out.push(if keep_line { line.to_string() } else { String::new() });
+        open = next;
     }
     if let Some(definition) = open {
         return Err(at(
@@ -313,6 +280,71 @@ fn extract_definitions(
         ));
     }
     Ok(out.join("\n"))
+}
+
+/// Handle a line outside any definition: a `-- @fragment` header opens one
+/// (and is blanked), a stray `-- @end` is an error, anything else is kept.
+fn start_definition(
+    path: &str,
+    note: Option<&Annotation<'_>>,
+    line_no: usize,
+) -> Result<(Option<Definition>, bool), ScytheError> {
+    match note {
+        Some((keyword, value)) if keyword == "fragment" => Ok((Some(parse_header(path, line_no, value)?), false)),
+        Some((keyword, _)) if keyword == "end" => Err(at(
+            path,
+            line_no,
+            "`-- @end` without a matching `-- @fragment`".to_string(),
+        )),
+        _ => Ok((None, true)),
+    }
+}
+
+/// Handle a line inside the open `definition`: `-- @end` closes and records it,
+/// an include or SQL line extends its body, any other annotation is an error.
+/// Returns the definition when it is still open.
+fn read_body_line(
+    path: &str,
+    mut definition: Definition,
+    note: Option<&Annotation<'_>>,
+    line: &str,
+    line_no: usize,
+    definitions: &mut BTreeMap<String, Definition>,
+) -> Result<Option<Definition>, ScytheError> {
+    let Some((keyword, value)) = note else {
+        definition.body.push(BodyLine::Sql(line.to_string()));
+        return Ok(Some(definition));
+    };
+    match keyword.as_str() {
+        "end" => {
+            insert_definition(definitions, finish(definition)?)?;
+            Ok(None)
+        }
+        "include" => {
+            definition.body.push(BodyLine::Include {
+                name: (*value).to_string(),
+                line: line_no,
+            });
+            Ok(Some(definition))
+        }
+        "fragment" => Err(at(
+            path,
+            line_no,
+            format!(
+                "`-- @fragment` inside fragment \"{}\" (opened at line {}); close it with `-- @end` first",
+                definition.name, definition.line
+            ),
+        )),
+        other => Err(at(
+            path,
+            line_no,
+            format!(
+                "annotation `@{other}` is not allowed inside fragment \"{}\" (opened at line {}); a fragment \
+                 holds SQL, comments and `-- @include` lines, and ends at `-- @end`",
+                definition.name, definition.line
+            ),
+        )),
+    }
 }
 
 fn insert_definition(
@@ -456,41 +488,16 @@ fn resolve(
     let mut lines: Vec<String> = Vec::with_capacity(definition.body.len());
     let mut params = definition.params.clone();
     for body_line in &definition.body {
-        let (included, line) = match body_line {
-            BodyLine::Sql(text) => {
-                lines.push(text.clone());
-                continue;
-            }
-            BodyLine::Include { name, line } => (name, *line),
-        };
-        if !is_identifier(included) {
-            return Err(at(
-                &definition.path,
-                line,
-                format!("`-- @include` takes exactly one fragment name, got \"{included}\""),
-            ));
-        }
-        if !definitions.contains_key(included) {
-            return Err(unknown_fragment(&definition.path, line, included, definitions.keys()));
-        }
-        if let Some(position) = stack.iter().position(|entry| entry == included) {
-            let cycle: Vec<&str> = stack[position..]
-                .iter()
-                .map(String::as_str)
-                .chain([included.as_str()])
-                .collect();
-            return Err(at(
-                &definition.path,
-                line,
-                format!("fragment include cycle: {}", cycle.join(" -> ")),
-            ));
-        }
-        resolve(included, definitions, resolved, stack)?;
-        let nested = &resolved[included.as_str()];
-        lines.push(nested.text.clone());
-        for param in &nested.params {
-            if !params.contains(param) {
-                params.push(param.clone());
+        match body_line {
+            BodyLine::Sql(text) => lines.push(text.clone()),
+            BodyLine::Include { name: included, line } => {
+                let nested = resolve_include(definition, included, *line, definitions, resolved, stack)?;
+                lines.push(nested.text);
+                for param in nested.params {
+                    if !params.contains(&param) {
+                        params.push(param);
+                    }
+                }
             }
         }
     }
@@ -502,6 +509,50 @@ fn resolve(
             params,
         },
     );
+    Ok(())
+}
+
+/// Resolve the fragment `definition` includes at `line` and return it.
+fn resolve_include(
+    definition: &Definition,
+    included: &str,
+    line: usize,
+    definitions: &BTreeMap<String, Definition>,
+    resolved: &mut BTreeMap<String, ResolvedFragment>,
+    stack: &mut Vec<String>,
+) -> Result<ResolvedFragment, ScytheError> {
+    check_include(definition, included, line, definitions, stack)?;
+    resolve(included, definitions, resolved, stack)?;
+    Ok(resolved[included].clone())
+}
+
+/// Reject an include of `definition` whose operand is not a fragment name,
+/// names no fragment, or closes a cycle through the fragments in `stack`.
+fn check_include(
+    definition: &Definition,
+    included: &str,
+    line: usize,
+    definitions: &BTreeMap<String, Definition>,
+    stack: &[String],
+) -> Result<(), ScytheError> {
+    if !is_identifier(included) {
+        return Err(at(
+            &definition.path,
+            line,
+            format!("`-- @include` takes exactly one fragment name, got \"{included}\""),
+        ));
+    }
+    if !definitions.contains_key(included) {
+        return Err(unknown_fragment(&definition.path, line, included, definitions.keys()));
+    }
+    if let Some(position) = stack.iter().position(|entry| entry == included) {
+        let cycle: Vec<&str> = stack[position..].iter().map(String::as_str).chain([included]).collect();
+        return Err(at(
+            &definition.path,
+            line,
+            format!("fragment include cycle: {}", cycle.join(" -> ")),
+        ));
+    }
     Ok(())
 }
 
@@ -520,25 +571,44 @@ fn at(path: &str, line: usize, message: String) -> ScytheError {
 }
 
 /// A `-- @keyword value` line as `(lowercased keyword, trimmed value)`.
-fn annotation(line: &str) -> Option<(String, &str)> {
+type Annotation<'a> = (String, &'a str);
+
+/// The annotation of every line of `text`, `None` for a line that is not one
+/// or whose `--` the lexer does not read as a comment start: a line inside a
+/// block comment or a multi-line string only looks like an annotation.
+fn live_annotations(text: &str, dialect: SqlDialect) -> Vec<Option<Annotation<'_>>> {
+    let mut span_starts: Vec<(usize, SqlSpanKind)> = Vec::new();
+    let mut offset = 0;
+    for (kind, span) in tokenize_sql(text, dialect) {
+        span_starts.push((offset, kind));
+        offset += span.len();
+    }
+    let mut line_start = 0;
+    text.split_inclusive('\n')
+        .map(|raw| {
+            let first_char = line_start + raw.len() - raw.trim_start().len();
+            line_start += raw.len();
+            let covering = span_starts
+                .partition_point(|(start, _)| *start <= first_char)
+                .checked_sub(1)
+                .map(|index| span_starts[index]);
+            match covering {
+                Some((start, SqlSpanKind::LineComment)) if start == first_char => {
+                    annotation(raw.trim_end_matches(['\r', '\n']))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn annotation(line: &str) -> Option<Annotation<'_>> {
     let body = line.trim().strip_prefix("--")?.trim_start().strip_prefix('@')?;
     let (keyword, value) = match body.find(char::is_whitespace) {
         Some(position) => (&body[..position], body[position..].trim()),
         None => (body, ""),
     };
     Some((keyword.to_ascii_lowercase(), value))
-}
-
-fn is_identifier(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(is_identifier_char)
-}
-
-fn is_identifier_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// The live-SQL spans of `sql`.
@@ -632,7 +702,7 @@ mod tests {
     }
 
     fn library(text: &str) -> FragmentLibrary {
-        FragmentLibrary::collect(&[file("f.sql", text)]).unwrap().0
+        FragmentLibrary::collect(&[file("f.sql", text)], PG).unwrap().0
     }
 
     fn expand(library: &FragmentLibrary, text: &str, dialect: SqlDialect) -> Result<String, ScytheError> {
@@ -647,13 +717,13 @@ mod tests {
     }
 
     fn collect_error(files: &[SourceFile<'_>]) -> String {
-        FragmentLibrary::collect(files).unwrap_err().message
+        FragmentLibrary::collect(files, PG).unwrap_err().message
     }
 
     #[test]
     fn collect_blanks_definitions_and_keeps_line_numbers() {
         let text = "-- @name A\nSELECT 1;\n-- @fragment f\nx = 1\n-- @end\n-- @name B\nSELECT 2;";
-        let (library, stripped) = FragmentLibrary::collect(&[file("a.sql", text)]).unwrap();
+        let (library, stripped) = FragmentLibrary::collect(&[file("a.sql", text)], PG).unwrap();
         assert!(!library.is_empty());
         assert_eq!(stripped, ["-- @name A\nSELECT 1;\n\n\n\n-- @name B\nSELECT 2;"]);
         assert_eq!(stripped[0].lines().count(), text.lines().count());
@@ -840,7 +910,7 @@ mod tests {
     #[test]
     fn a_numbered_placeholder_in_a_string_or_comment_is_fine() {
         let (library, _) =
-            FragmentLibrary::collect(&[file("f.sql", "-- @fragment f\nx = '$1' -- $2\n-- @end")]).unwrap();
+            FragmentLibrary::collect(&[file("f.sql", "-- @fragment f\nx = '$1' -- $2\n-- @end")], PG).unwrap();
         assert!(!library.is_empty());
     }
 
@@ -873,10 +943,13 @@ mod tests {
 
     #[test]
     fn fragments_are_visible_across_files() {
-        let (library, stripped) = FragmentLibrary::collect(&[
-            file("fragments.sql", VISIBLE_TO),
-            file("queries.sql", "-- @name A\n-- @returns :one\nSELECT 1;"),
-        ])
+        let (library, stripped) = FragmentLibrary::collect(
+            &[
+                file("fragments.sql", VISIBLE_TO),
+                file("queries.sql", "-- @name A\n-- @returns :one\nSELECT 1;"),
+            ],
+            PG,
+        )
         .unwrap();
         assert_eq!(stripped[1], "-- @name A\n-- @returns :one\nSELECT 1;");
         let block = "-- @name Q\n-- @returns :many\nSELECT 1 WHERE\n-- @include visible_to\n;";
@@ -898,5 +971,105 @@ mod tests {
         assert_eq!(positional_param("$2"), None);
         assert_eq!(positional_param("tenant: docs only"), None);
         assert_eq!(positional_param("$0 tenant"), None);
+    }
+
+    #[test]
+    fn a_fragment_with_parameters_included_twice_reuses_its_number() {
+        let library = library(VISIBLE_TO);
+        let block =
+            "-- @name Q\n-- @returns :many\nSELECT 1 WHERE\n-- @include visible_to\nOR\n-- @include visible_to\n;";
+        assert_eq!(
+            expand(&library, block, PG).unwrap(),
+            "-- @name Q\n-- @param $1 tenant\n-- @returns :many\nSELECT 1 WHERE\ntenant_id = $1 AND deleted_at IS NULL\nOR\ntenant_id = $1 AND deleted_at IS NULL\n;"
+        );
+    }
+
+    #[test]
+    fn parameters_are_accepted_exactly_on_the_numbered_placeholder_engines() {
+        let library = library(VISIBLE_TO);
+        let block = "-- @name Q\n-- @returns :many\nSELECT 1 WHERE\n-- @include visible_to\n;";
+        let cases = [
+            ("postgresql", true),
+            ("cockroachdb", true),
+            ("redshift", true),
+            ("duckdb", true),
+            ("mysql", false),
+            ("sqlite", false),
+            ("mssql", false),
+            ("oracle", false),
+            ("snowflake", false),
+        ];
+        for (engine, accepted) in cases {
+            let dialect = SqlDialect::from_str(engine).unwrap();
+            assert_eq!(expand(&library, block, dialect).is_ok(), accepted, "{engine}");
+        }
+        for engine in NUMBERED_PLACEHOLDER_ENGINES {
+            assert_eq!(SqlDialect::from_str(engine), Some(PG), "{engine}");
+        }
+    }
+
+    #[test]
+    fn the_parameter_error_lists_the_supported_engines() {
+        let library = library(VISIBLE_TO);
+        let block = "-- @name Q\n-- @returns :many\nSELECT 1 WHERE\n-- @include visible_to\n;";
+        assert_eq!(
+            expand(&library, block, SqlDialect::MySQL).unwrap_err().message,
+            "q.sql:13: fragment \"visible_to\" takes parameters (tenant), which need `$N` placeholders; only the \
+             engines postgresql, cockroachdb, redshift, duckdb support them. Use a fragment without parameters on \
+             this engine"
+        );
+    }
+
+    #[test]
+    fn an_include_inside_a_block_comment_or_string_is_text() {
+        let cases = [
+            "-- @name Q\n-- @returns :one\nSELECT 1 /* start\n-- @include missing\n*/;",
+            "-- @name Q\n-- @returns :one\nSELECT 'start\n-- @include missing\n' AS text;",
+        ];
+        for block in cases {
+            assert_eq!(
+                expand(&FragmentLibrary::default(), block, PG).unwrap(),
+                block,
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_include_after_a_closed_block_comment_is_live() {
+        let library = library("-- @fragment live\ndeleted_at IS NULL\n-- @end");
+        let block =
+            "-- @name Q\n-- @returns :many\nSELECT 1 /* note\n-- @include missing\n*/ WHERE\n-- @include live\n;";
+        assert_eq!(
+            expand(&library, block, PG).unwrap(),
+            "-- @name Q\n-- @returns :many\nSELECT 1 /* note\n-- @include missing\n*/ WHERE\ndeleted_at IS NULL\n;"
+        );
+    }
+
+    #[test]
+    fn fragment_markers_inside_a_block_comment_or_string_define_nothing() {
+        let cases = [
+            "/*\n-- @fragment f\nx = 1\n-- @end\n*/\n-- @name A\n-- @returns :one\nSELECT 1;",
+            "-- @name A\n-- @returns :one\nSELECT '\n-- @fragment f\n' AS a, '\n-- @end\n' AS b;",
+        ];
+        for text in cases {
+            let (library, stripped) = FragmentLibrary::collect(&[file("f.sql", text)], PG).unwrap();
+            assert!(library.is_empty(), "{text}");
+            assert_eq!(stripped, [text], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_mysql_backtick_name_can_span_lines_where_postgresql_sees_a_comment() {
+        let text = "-- @name A\n-- @returns :one\nSELECT `a\n-- @end\n` FROM t;";
+        let (library, stripped) = FragmentLibrary::collect(&[file("f.sql", text)], SqlDialect::MySQL).unwrap();
+        assert!(library.is_empty());
+        assert_eq!(stripped, [text]);
+        assert_eq!(
+            FragmentLibrary::collect(&[file("f.sql", text)], PG)
+                .unwrap_err()
+                .message,
+            "f.sql:4: `-- @end` without a matching `-- @fragment`"
+        );
     }
 }

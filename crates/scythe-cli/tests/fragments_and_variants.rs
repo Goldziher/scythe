@@ -144,10 +144,7 @@ fn a_fragment_with_no_include_changes_nothing() {
     std::fs::write(dir.path().join("queries.sql"), with_fragment).unwrap();
     assert!(scythe("generate", &first).status.success());
 
-    assert_eq!(
-        generated(dir.path(), "queries.ts").lines().count(),
-        baseline.lines().count()
-    );
+    assert_eq!(generated(dir.path(), "queries.ts"), baseline);
 }
 
 #[test]
@@ -289,24 +286,26 @@ fn variants_generate_one_function_that_selects_among_fixed_sql() {
     let code = generated(dir.path(), "queries.ts");
     assert!(
         code.contains(
-            "const LIST_USERS_ORDER = {\n\t\"id\": \"id\",\n\t\"email\": \"email\",\n\t\"name\": \"name\",\n} as const;"
+            "function LIST_USERS_ORDER(key: \"id\" | \"email\" | \"name\"): string {\n\tswitch (key) {\n\t\tcase \"id\":\n\t\t\treturn \"id\";\n\t\tcase \"email\":\n\t\t\treturn \"email\";\n\t\tcase \"name\":\n\t\t\treturn \"name\";\n\t\tdefault:\n\t\t\tthrow new Error(\"scythe: invalid order value\");\n\t}\n}\n"
         ),
         "{code}"
     );
     assert!(
-        code.contains("const LIST_USERS_DIR = {\n\t\"asc\": \"asc\",\n\t\"desc\": \"desc\",\n} as const;"),
+        code.contains(
+            "function LIST_USERS_DIR(key: \"asc\" | \"desc\"): string {\n\tswitch (key) {\n\t\tcase \"asc\":\n\t\t\treturn \"asc\";\n\t\tcase \"desc\":\n\t\t\treturn \"desc\";\n\t\tdefault:\n\t\t\tthrow new Error(\"scythe: invalid dir value\");\n\t}\n}\n"
+        ),
         "{code}"
     );
     assert!(code.contains("order: \"id\" | \"email\" | \"name\""), "{code}");
     assert!(code.contains("dir: \"asc\" | \"desc\""), "{code}");
     assert!(
-        code.contains("ORDER BY ${LIST_USERS_ORDER[order]} ${LIST_USERS_DIR[dir]} LIMIT $1"),
+        code.contains("ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)} LIMIT $1"),
         "{code}"
     );
 }
 
 #[test]
-fn variants_in_javascript_mode_freeze_the_tables() {
+fn variants_in_javascript_mode_emit_untyped_selectors() {
     let dir = TempDir::new().unwrap();
     let config = project(
         dir.path(),
@@ -320,8 +319,15 @@ fn variants_in_javascript_mode_freeze_the_tables() {
 
     assert!(output.status.success(), "{}", output_text(&output));
     let code = generated(dir.path(), "queries.js");
-    assert!(code.contains("const LIST_USERS_DIR = Object.freeze({"), "{code}");
-    assert!(code.contains("${LIST_USERS_ORDER[order]}"), "{code}");
+    assert!(
+        code.contains("function LIST_USERS_DIR(key) {\n\tswitch (key) {"),
+        "{code}"
+    );
+    assert!(
+        code.contains("throw new Error(\"scythe: invalid order value\");"),
+        "{code}"
+    );
+    assert!(code.contains("${LIST_USERS_ORDER(order)}"), "{code}");
 }
 
 #[test]
@@ -393,7 +399,187 @@ ORDER BY {{order}};
 
     let text = output_text(&output);
     assert!(
-        !text.contains("SC-PARSE"),
+        output.status.success(),
         "every combination and include must analyze: {text}"
     );
+    assert!(text.contains("[main] All queries valid."), "{text}");
+}
+
+#[test]
+fn a_fragment_with_parameters_included_twice_takes_one_argument() {
+    let dir = TempDir::new().unwrap();
+    let twice = "\
+-- @name ListPostsEither
+-- @returns :many
+SELECT id, title FROM posts
+WHERE
+-- @include visible_to
+OR
+-- @include visible_to
+;
+";
+    let queries = format!("{VISIBLE_TO}\n{twice}");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", &queries)],
+    );
+
+    let output = scythe("generate", &config);
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    let code = generated(dir.path(), "queries.ts");
+    assert_eq!(
+        code.matches("tenant_id = $1 AND deleted_at IS NULL").count(),
+        2,
+        "{code}"
+    );
+    assert!(code.contains("tenant: number"), "{code}");
+    assert!(!code.contains("$2"), "the same name keeps its number:\n{code}");
+}
+
+#[test]
+fn a_file_listed_under_queries_and_fragments_defines_its_fragments_once() {
+    let dir = TempDir::new().unwrap();
+    let queries = format!("{VISIBLE_TO}\n{LIST_POSTS}");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &["queries.sql"],
+        &[("queries.sql", &queries)],
+    );
+
+    let output = scythe("generate", &config);
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(generated(dir.path(), "queries.ts").contains("tenant_id = $2 AND deleted_at IS NULL"));
+}
+
+#[test]
+fn a_fragments_file_that_declares_a_query_names_the_file_and_line() {
+    let dir = TempDir::new().unwrap();
+    let fragments = format!("{VISIBLE_TO}\n-- @name Stray\n-- @returns :one\nSELECT 1 AS one;\n");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &["fragments.sql"],
+        &[("fragments.sql", &fragments), ("queries.sql", LIST_POSTS)],
+    );
+
+    let output = scythe("generate", &config);
+
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "fragments.sql:5: a file listed under `fragments` may only hold `-- @fragment` definitions, but it \
+             declares the query `-- @name Stray`; move the query to a `queries` file"
+        ),
+        "{text}"
+    );
+    assert!(!dir.path().join("gen").exists(), "nothing may be written on failure");
+}
+
+#[test]
+fn an_include_inside_a_string_or_block_comment_is_not_expanded() {
+    let dir = TempDir::new().unwrap();
+    let queries = "\
+-- @name Notes
+-- @returns :many
+SELECT id, '
+-- @include missing
+' AS note FROM posts /*
+-- @include missing
+*/ WHERE created_at > $1;
+";
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", queries)],
+    );
+
+    let output = scythe("generate", &config);
+
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(!text.contains("unknown fragment"), "{text}");
+}
+
+#[test]
+fn more_than_the_limit_of_variant_combinations_fails_with_the_file_and_line() {
+    let dir = TempDir::new().unwrap();
+    let options = (1..=6).map(|n| format!("c{n}")).collect::<Vec<_>>().join(" | ");
+    let queries = format!(
+        "-- @name One\n-- @returns :one\nSELECT 1 AS one;\n\n\
+         -- @name Wide\n-- @returns :many\n-- @variants a = {options}\n-- @variants b = {options}\n\
+         SELECT id FROM users ORDER BY {{{{a}}}}, {{{{b}}}};\n"
+    );
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", &queries)],
+    );
+
+    let output = scythe("generate", &config);
+
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("queries.sql:5: query \"Wide\": @variants declare 36 combinations, more than the limit of 32"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_variant_error_in_check_names_the_file_and_line() {
+    let dir = TempDir::new().unwrap();
+    let queries = "-- @name One\n-- @returns :one\nSELECT 1 AS one;\n\n\
+                   -- @name Pick\n-- @returns :many\nSELECT id FROM users ORDER BY {{order}};\n";
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", queries)],
+    );
+
+    let check = output_text(&scythe("check", &config));
+
+    assert!(
+        check.contains(
+            "queries.sql:5: failed to parse query: INVALID_ANNOTATION: query \"Pick\": the SQL uses {{order}}"
+        ),
+        "{check}"
+    );
+}
+
+#[test]
+fn fmt_leaves_a_query_file_with_fragment_definitions_usable() {
+    let dir = TempDir::new().unwrap();
+    let queries = format!("{VISIBLE_TO}\n{LIST_POSTS}");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", &queries)],
+    );
+
+    let formatted = scythe("fmt", &config);
+
+    assert!(formatted.status.success(), "{}", output_text(&formatted));
+    let text = std::fs::read_to_string(dir.path().join("queries.sql")).unwrap();
+    assert!(text.contains("-- @fragment visible_to(@tenant)"), "{text}");
+    assert!(text.contains("-- @end"), "{text}");
+    assert!(text.contains("-- @include visible_to"), "{text}");
+    let checked = scythe("check", &config);
+    assert!(checked.status.success(), "{}", output_text(&checked));
 }

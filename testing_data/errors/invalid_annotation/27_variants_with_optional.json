@@ -1,0 +1,21 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "@variants cannot be combined with @optional",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@variants cannot be combined with @optional"
+    },
+    "success": false
+  },
+  "name": "variants_with_optional",
+  "query_sql": "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email\n-- @optional email\nSELECT id FROM users WHERE email = $1 ORDER BY {{order}};",
+  "schema_sql": [
+    "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "variants", "optional"]
+}

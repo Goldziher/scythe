@@ -81,7 +81,7 @@
     },
     "generated_code": {
       "typescript-pg": {
-        "query_fn": "ORDER BY ${LIST_USERS_ORDER[order]} ${LIST_USERS_DIR[dir]}"
+        "query_fn": "ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)}"
       }
     },
     "query": {

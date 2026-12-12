@@ -1834,6 +1834,72 @@ fn test_variants_with_batch() {
 }
 
 #[test]
+fn test_variants_with_optional() {
+    // From: testing_data/errors/invalid_annotation/27_variants_with_optional.json
+    // "@variants cannot be combined with @optional"
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email\n-- @optional email\nSELECT id FROM users WHERE email = $1 ORDER BY {{order}};";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@variants cannot be combined with @optional"),
+                "error should contain {:?}, got: {}",
+                "@variants cannot be combined with @optional",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@variants cannot be combined with @optional"),
+                "error should contain {:?}, got: {}",
+                "@variants cannot be combined with @optional",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@variants cannot be combined with @optional"),
+            "error should contain {:?}, got: {}",
+            "@variants cannot be combined with @optional",
+            err_msg
+        );
+    }
+}
+
+#[test]
 fn test_error_union_column_mismatch() {
     // From: testing_data/errors/invalid_union/01_column_count_mismatch.json
     // "UNION with different column counts should produce an error"

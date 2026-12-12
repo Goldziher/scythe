@@ -6319,12 +6319,12 @@ fn test_variants_order_by_allowlist() {
                     let actual = generated.query_fn.clone().unwrap_or_default();
                     assert!(
                         normalize_whitespace(&actual).contains(&normalize_whitespace(
-                            "ORDER BY ${LIST_USERS_ORDER[order]} ${LIST_USERS_DIR[dir]}"
+                            "ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)}"
                         )),
                         "backend {} query_fn mismatch for {}\n--- expected (substring) ---\n{}\n--- actual ---\n{}",
                         backend_name,
                         "variants_order_by_allowlist",
-                        "ORDER BY ${LIST_USERS_ORDER[order]} ${LIST_USERS_DIR[dir]}",
+                        "ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)}",
                         actual
                     );
                 }

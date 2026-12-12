@@ -12,11 +12,12 @@
 use crate::SqlDialect;
 use crate::errors::ScytheError;
 use crate::parser::CustomAnnotation;
-use crate::sql_scan::{SqlSpanKind, tokenize_sql};
+use crate::sql_scan::{SqlSpanKind, is_identifier, is_identifier_char, tokenize_sql};
 
 /// The most combinations (product of every variant's option count) one query
-/// may declare. Every combination is analyzed and, in generated code, listed
-/// as an entry of a lookup table, so the limit keeps both small.
+/// may declare. Analysis and database verification run every combination, so
+/// the limit bounds that work; generated code lists each variant's options
+/// once, so its size grows with the sum of the option counts, not the product.
 pub const MAX_VARIANT_COMBINATIONS: usize = 32;
 
 const MARKER_OPEN: &str = "{{";
@@ -61,37 +62,48 @@ pub fn parse_specs(custom: &[CustomAnnotation]) -> Result<Vec<VariantSpec>, Scyt
 }
 
 fn parse_spec(value: &str) -> Result<VariantSpec, ScytheError> {
-    let shape_error = || {
+    let (name, options) = value.split_once('=').ok_or_else(|| {
         ScytheError::invalid_annotation(format!(
             "@variants {value}: expected `@variants <name> = <option> | <option> ...`"
         ))
+    })?;
+    let spec = VariantSpec {
+        name: name.trim().to_string(),
+        options: options.split('|').map(|option| option.trim().to_string()).collect(),
     };
-    let (name, options) = value.split_once('=').ok_or_else(shape_error)?;
-    let name = name.trim();
+    validate_spec(&spec)?;
+    Ok(spec)
+}
+
+/// Check that `spec` is one the parser would have accepted: an identifier
+/// name and at least two distinct options that are plain SQL words.
+///
+/// The parser runs this on every declaration, and code generation runs it
+/// again, so an [`AnalyzedQuery`](crate::analyzer::AnalyzedQuery) that was
+/// deserialized rather than parsed cannot carry text into generated code that
+/// a declaration could not.
+pub fn validate_spec(spec: &VariantSpec) -> Result<(), ScytheError> {
+    let name = spec.name.as_str();
     if !is_identifier(name) {
         return Err(ScytheError::invalid_annotation(format!(
             "@variants \"{name}\": the name must be an ASCII letter or underscore followed by letters, digits or \
              underscores, because it becomes an argument name in generated code"
         )));
     }
-    let options: Vec<String> = options.split('|').map(|option| option.trim().to_string()).collect();
-    if options.len() < 2 {
+    if spec.options.len() < 2 {
         return Err(ScytheError::invalid_annotation(format!(
             "@variants {name}: needs at least two options separated by `|`; a single option is just SQL"
         )));
     }
-    for (index, option) in options.iter().enumerate() {
+    for (index, option) in spec.options.iter().enumerate() {
         validate_option(name, option)?;
-        if options[..index].contains(option) {
+        if spec.options[..index].contains(option) {
             return Err(ScytheError::invalid_annotation(format!(
                 "@variants {name}: option \"{option}\" is listed twice"
             )));
         }
     }
-    Ok(VariantSpec {
-        name: name.to_string(),
-        options,
-    })
+    Ok(())
 }
 
 /// An option is pasted into SQL and used as a lookup key, so only plain SQL
@@ -109,14 +121,6 @@ fn validate_option(name: &str, option: &str) -> Result<(), ScytheError> {
          `.` or a single space, e.g. `created_at`, `public.users`, `FOR UPDATE`); quotes, placeholders and other \
          punctuation are not allowed"
     )))
-}
-
-fn is_identifier(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Check that `sql` and `specs` agree: every `{{name}}` marker is declared,
@@ -171,23 +175,43 @@ pub fn combinations(specs: &[VariantSpec]) -> Vec<Vec<usize>> {
 
 /// `sql` with every marker replaced by the option `choice` selects.
 pub fn expand(sql: &str, dialect: SqlDialect, specs: &[VariantSpec], choice: &[usize]) -> String {
+    splice(
+        sql,
+        dialect,
+        specs,
+        |text| text.to_string(),
+        |index| specs[index].options[choice[index]].clone(),
+    )
+}
+
+/// Rebuild `sql` with each live `{{name}}` marker of a declared variant
+/// replaced by `replacement(index of its spec)`, and the text around the
+/// markers passed through `plain`.
+///
+/// This is the one place that decides which markers are live: a marker inside
+/// a string literal, a quoted identifier or a comment is plain text. Analysis,
+/// database verification and generated code all splice through it, so they
+/// agree on where the variant SQL goes. `plain` runs once per stretch between
+/// markers, so a caller that escapes the text still sees every character of
+/// the stretch together.
+pub fn splice(
+    sql: &str,
+    dialect: SqlDialect,
+    specs: &[VariantSpec],
+    plain: impl Fn(&str) -> String,
+    replacement: impl Fn(usize) -> String,
+) -> String {
     let mut out = String::with_capacity(sql.len());
-    for (kind, text) in tokenize_sql(sql, dialect) {
-        if kind != SqlSpanKind::Code {
-            out.push_str(&text);
+    let mut last = 0;
+    for marker in live_markers(sql, dialect) {
+        let Some(index) = specs.iter().position(|spec| spec.name == marker.name) else {
             continue;
-        }
-        let mut last = 0;
-        for marker in markers(&text) {
-            out.push_str(&text[last..marker.start]);
-            match specs.iter().position(|spec| spec.name == marker.name) {
-                Some(index) => out.push_str(&specs[index].options[choice[index]]),
-                None => out.push_str(&text[marker.start..marker.end]),
-            }
-            last = marker.end;
-        }
-        out.push_str(&text[last..]);
+        };
+        out.push_str(&plain(&sql[last..marker.start]));
+        out.push_str(&replacement(index));
+        last = marker.end;
     }
+    out.push_str(&plain(&sql[last..]));
     out
 }
 
@@ -202,39 +226,45 @@ pub fn describe(specs: &[VariantSpec], choice: &[usize]) -> String {
 }
 
 fn marker_names(sql: &str, dialect: SqlDialect) -> Vec<&str> {
-    // Names are borrowed from `sql`, so recompute spans over it by offset
-    // rather than from the owned span texts.
-    let mut names = Vec::new();
+    live_markers(sql, dialect)
+        .into_iter()
+        .map(|marker| marker.name)
+        .collect()
+}
+
+/// The markers in the live (non-string, non-comment) spans of `sql`, with
+/// offsets and names relative to the whole of `sql`.
+fn live_markers(sql: &str, dialect: SqlDialect) -> Vec<Marker<'_>> {
+    let mut found = Vec::new();
     let mut offset = 0;
     for (kind, text) in tokenize_sql(sql, dialect) {
         if kind == SqlSpanKind::Code {
-            for marker in markers(&text) {
-                let start = offset + marker.start + MARKER_OPEN.len();
-                names.push(&sql[start..start + marker.name.len()]);
+            for range in marker_ranges(&text) {
+                let (start, end) = (offset + range.start, offset + range.end);
+                found.push(Marker {
+                    start,
+                    end,
+                    name: &sql[start + MARKER_OPEN.len()..end - MARKER_CLOSE.len()],
+                });
             }
         }
         offset += text.len();
     }
-    names
+    found
 }
 
-/// The `{{name}}` markers inside one span of live SQL.
-fn markers(code: &str) -> Vec<Marker<'_>> {
+/// The byte ranges of the `{{name}}` markers inside one span of live SQL.
+fn marker_ranges(code: &str) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(open) = code[from..].find(MARKER_OPEN).map(|index| from + index) {
         let name_start = open + MARKER_OPEN.len();
         let name_len = code[name_start..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .find(|c: char| !is_identifier_char(c))
             .unwrap_or(code.len() - name_start);
-        let name = &code[name_start..name_start + name_len];
         let close = name_start + name_len;
-        if is_identifier(name) && code[close..].starts_with(MARKER_CLOSE) {
-            found.push(Marker {
-                start: open,
-                end: close + MARKER_CLOSE.len(),
-                name,
-            });
+        if is_identifier(&code[name_start..close]) && code[close..].starts_with(MARKER_CLOSE) {
+            found.push(open..close + MARKER_CLOSE.len());
             from = close + MARKER_CLOSE.len();
         } else {
             from = name_start;
@@ -393,6 +423,78 @@ mod tests {
 
     #[test]
     fn a_marker_with_a_bad_name_is_not_a_marker() {
-        assert!(markers("{{1a}} {{a b}} {{a").is_empty());
+        assert!(marker_ranges("{{1a}} {{a b}} {{a").is_empty());
+    }
+
+    #[test]
+    fn markers_in_literals_and_comments_do_not_count_as_uses() {
+        let specs = [spec("order", &["a", "b"])];
+        let sql = "SELECT '{{order}}' AS \"{{order}}\" -- {{order}}\n/* {{order}} */";
+        let error = validate_markers(sql, SqlDialect::PostgreSQL, &specs).unwrap_err();
+        assert_eq!(
+            error.message,
+            "@variants order is declared but {{order}} does not appear in the SQL"
+        );
+    }
+
+    #[test]
+    fn markers_in_mysql_backtick_identifiers_are_left_alone() {
+        let specs = [spec("col", &["a", "b"])];
+        assert_eq!(
+            expand("SELECT `{{col}}`, {{col}} FROM t", SqlDialect::MySQL, &specs, &[1]),
+            "SELECT `{{col}}`, b FROM t"
+        );
+    }
+
+    #[test]
+    fn splice_hands_each_stretch_between_live_markers_to_plain() {
+        let specs = [spec("order", &["a", "b"])];
+        let spliced = splice(
+            "x '{{order}}' {{order}} y -- {{order}}",
+            SqlDialect::PostgreSQL,
+            &specs,
+            |text| text.to_uppercase(),
+            |index| format!("<{index}>"),
+        );
+        assert_eq!(spliced, "X '{{ORDER}}' <0> Y -- {{ORDER}}");
+    }
+
+    #[test]
+    fn splice_keeps_an_undeclared_marker_as_text() {
+        let specs = [spec("order", &["a", "b"])];
+        let spliced = splice(
+            "{{other}} {{order}}",
+            SqlDialect::PostgreSQL,
+            &specs,
+            |text| text.to_string(),
+            |index| format!("<{index}>"),
+        );
+        assert_eq!(spliced, "{{other}} <0>");
+    }
+
+    #[test]
+    fn validate_spec_rejects_what_the_parser_would_reject() {
+        let cases = [
+            (
+                spec("bad name", &["a", "b"]),
+                "the name must be an ASCII letter or underscore",
+            ),
+            (spec("order", &["a"]), "needs at least two options"),
+            (spec("order", &["a", "a"]), "option \"a\" is listed twice"),
+            (
+                spec("order", &["a", "b\"; DROP TABLE users; --"]),
+                "option \"b\"; DROP TABLE users; --\" must be plain SQL words",
+            ),
+            (spec("order", &["a", "b$1"]), "option \"b$1\" must be plain SQL words"),
+        ];
+        for (candidate, expected) in cases {
+            let error = validate_spec(&candidate).unwrap_err();
+            assert!(
+                error.message.contains(expected),
+                "{candidate:?}: {} does not contain {expected:?}",
+                error.message
+            );
+        }
+        assert!(validate_spec(&spec("order", &["created_at", "FOR UPDATE", "public.users"])).is_ok());
     }
 }

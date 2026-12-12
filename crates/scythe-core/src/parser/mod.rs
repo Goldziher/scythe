@@ -532,7 +532,7 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     let (first_sql, variant_info) = if variant_specs.is_empty() {
         (sql, None)
     } else {
-        let parts = variant_template(&name, &command, sql, dialect, variant_specs)?;
+        let parts = variant_template(&name, &command, &optional_params, sql, dialect, variant_specs)?;
         (parts.first_sql, Some(parts.template))
     };
 
@@ -572,10 +572,13 @@ struct VariantParts {
 ///
 /// `:batch` and `:grouped` queries are rejected: a batch replays one statement
 /// per item and a grouped query folds rows by a fixed column set, and neither
-/// has a place to choose between statements.
+/// has a place to choose between statements. `@optional` is rejected too: it
+/// rewrites predicates of the one statement the analyzer sees, which a
+/// template whose text differs per combination has no single form of.
 fn variant_template(
     query_name: &str,
     command: &QueryCommand,
+    optional_params: &[String],
     sql: String,
     dialect: &SqlDialect,
     specs: Vec<VariantSpec>,
@@ -584,6 +587,13 @@ fn variant_template(
         return Err(ScytheError::invalid_annotation(format!(
             "@variants cannot be combined with `@returns :{command}`: that command has a single fixed statement"
         ))
+        .in_query(query_name));
+    }
+    if !optional_params.is_empty() {
+        return Err(ScytheError::invalid_annotation(
+            "@variants cannot be combined with @optional: the optional rewrite is applied to one fixed statement, \
+             and a variant query has one statement per combination. Write one query per case instead",
+        )
         .in_query(query_name));
     }
     let first_sql = variants::expand(&sql, *dialect, &specs, &vec![0; specs.len()]);

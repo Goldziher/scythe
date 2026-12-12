@@ -64,6 +64,7 @@ use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedParam, AnalyzedQuery};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::sql_scan::{SqlSpanKind, tokenize_sql};
+use scythe_core::variants::validate_spec;
 
 use crate::backend_trait::{CodegenBackend, ResolvedParam};
 
@@ -282,8 +283,13 @@ pub(crate) fn reject_unbindable_optional(
 }
 
 /// Reject a query that declares `@variants` on a backend that cannot render
-/// it (see [`CodegenBackend::supports_sql_variants`]), or whose variant
-/// argument would share a name with a parameter's.
+/// it (see [`CodegenBackend::supports_sql_variants`]), whose declarations the
+/// parser would not accept, or whose variant argument would share a name with
+/// another variant's or with a parameter's.
+///
+/// Declarations are validated again here, not trusted from the analysis, so an
+/// [`AnalyzedQuery`] that was deserialized instead of parsed cannot carry
+/// anything but plain SQL words into generated code.
 pub(crate) fn reject_unsupported_variants(
     analyzed: &AnalyzedQuery,
     backend: &dyn CodegenBackend,
@@ -302,8 +308,17 @@ pub(crate) fn reject_unsupported_variants(
         .in_query(&analyzed.name));
     }
     let naming = &backend.manifest().naming;
+    let mut arguments: Vec<(String, &str)> = Vec::new();
     for spec in &analyzed.variants {
+        validate_spec(spec).map_err(|error| error.in_query(&analyzed.name))?;
         let argument = scythe_backend::naming::param_name(&spec.name, naming);
+        if let Some((_, other)) = arguments.iter().find(|(existing, _)| *existing == argument) {
+            return Err(ScytheError::invalid_annotation(format!(
+                "@variants {other} and @variants {} both become the argument `{argument}`; rename one of them",
+                spec.name
+            ))
+            .in_query(&analyzed.name));
+        }
         if analyzed
             .params
             .iter()
@@ -315,6 +330,36 @@ pub(crate) fn reject_unsupported_variants(
                 spec.name
             ))
             .in_query(&analyzed.name));
+        }
+        arguments.push((argument, spec.name.as_str()));
+    }
+    Ok(())
+}
+
+/// Reject a set of queries written into one output file when two of their
+/// variants would generate a module-level function of the same name, naming
+/// both queries. Backends that do not render variants have nothing to check.
+pub fn reject_variant_selector_conflicts(
+    analyzed_queries: &[AnalyzedQuery],
+    backend: &dyn CodegenBackend,
+) -> Result<(), ScytheError> {
+    if !backend.supports_sql_variants() {
+        return Ok(());
+    }
+    let mut seen: std::collections::HashMap<String, (&str, &str)> = std::collections::HashMap::new();
+    for query in analyzed_queries {
+        for spec in &query.variants {
+            let selector = typescript_common::ts_variant_selector_name(&query.name, &spec.name);
+            if let Some((other_query, other_variant)) =
+                seen.insert(selector.clone(), (query.name.as_str(), spec.name.as_str()))
+            {
+                return Err(ScytheError::invalid_annotation(format!(
+                    "@variants {other_variant} of query \"{other_query}\" and @variants {} of query \"{}\" both \
+                     generate the function `{selector}` in one output file; rename a query or a variant so the names \
+                     differ",
+                    spec.name, query.name
+                )));
+            }
         }
     }
     Ok(())
