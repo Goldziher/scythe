@@ -395,12 +395,16 @@ pub(crate) fn resolved_param_for_position<'a>(
 /// Every backend binds one argument per `?` it rewrites, taken from
 /// `analyzed.params`; a count that differs would bind the wrong values or
 /// read past the parameter list, so it is reported here once, before any
-/// backend runs. A `?` counts under the same rule [`rewrite_pg_placeholders`]
-/// applies: only in a statement without `$N` placeholders. A query without
-/// parameters is not checked: it has nothing to mis-bind, and a PostgreSQL
-/// `?` operator reads as a bare `?` here.
-pub(crate) fn check_positional_placeholder_count(analyzed: &AnalyzedQuery) -> Result<(), ScytheError> {
-    let rewritten = bare_question_placeholder_count(&analyzed.sql);
+/// backend runs. A `?` counts under the rule [`rewrite_placeholders_indexed`]
+/// applies for `dialect`: never in PostgreSQL, where every `?` is an operator.
+/// A statement that also holds `$N` placeholders, and a query without
+/// parameters, are not checked: the first mixes two numbering schemes, the
+/// second has nothing to mis-bind.
+pub(crate) fn check_positional_placeholder_count(
+    analyzed: &AnalyzedQuery,
+    dialect: SqlDialect,
+) -> Result<(), ScytheError> {
+    let rewritten = bare_question_placeholder_count(&analyzed.sql, dialect);
     if rewritten == 0 || analyzed.params.is_empty() || rewritten == analyzed.params.len() {
         return Ok(());
     }
@@ -415,32 +419,29 @@ pub(crate) fn check_positional_placeholder_count(analyzed: &AnalyzedQuery) -> Re
     ))
 }
 
-/// How many bare `?` placeholders [`rewrite_pg_placeholders`] would rewrite in `sql`.
-fn bare_question_placeholder_count(sql: &str) -> usize {
-    let spans = tokenize_sql(sql, SqlDialect::PostgreSQL);
-    let code_spans = || {
-        spans
-            .iter()
-            .filter(|(kind, _)| *kind == SqlSpanKind::Code)
-            .map(|(_, text)| text)
-    };
-    if code_spans().any(|text| code_span_has_dollar_number(text)) {
+/// How many bare `?` placeholders [`rewrite_placeholders_indexed`] would
+/// rewrite in `sql` under `dialect`, or 0 when it also rewrites a `$N`.
+fn bare_question_placeholder_count(sql: &str, dialect: SqlDialect) -> usize {
+    if !dialect_allows_bare_question_mark_placeholder(dialect) {
         return 0;
     }
-    let mut counter: u32 = 0;
+    let mut questions: u32 = 0;
     let mut occurrences: Vec<u32> = Vec::new();
     let mut discarded = String::new();
-    for text in code_spans() {
-        rewrite_code_span_placeholders(
-            text,
-            true,
-            &|_| String::new(),
-            &mut counter,
-            &mut discarded,
-            &mut occurrences,
-        );
+    for (kind, text) in tokenize_sql(sql, dialect) {
+        if kind == SqlSpanKind::Code {
+            rewrite_code_span_placeholders(
+                &text,
+                true,
+                &|_| String::new(),
+                &mut questions,
+                &mut discarded,
+                &mut occurrences,
+            );
+        }
     }
-    occurrences.len()
+    let questions = questions as usize;
+    if occurrences.len() > questions { 0 } else { questions }
 }
 
 /// ~keep Rewrite live SQL placeholders and append PostgreSQL casts derived from their resolved types.
@@ -685,23 +686,43 @@ mod tests {
 
     #[test]
     fn positional_placeholder_count_must_match_the_analyzed_params() {
-        // (sql, params, whether the check passes)
+        // (dialect, sql, params, whether the check passes)
         let cases = [
-            ("SELECT id FROM t WHERE a = ? AND b = ?", 2_i64, true),
-            ("SELECT id FROM t WHERE a = ? AND b = ?", 1, false),
-            ("SELECT id FROM t WHERE a = ?", 2, false),
-            ("SELECT id FROM t WHERE a = '?' /* ? */ AND b = ?", 1, true),
-            ("SELECT id FROM t WHERE a = $1 AND b = $2", 2, true),
-            ("SELECT id FROM t WHERE data ? 'k'", 0, true),
+            (SqlDialect::MySQL, "SELECT id FROM t WHERE a = ? AND b = ?", 2_i64, true),
+            (SqlDialect::MySQL, "SELECT id FROM t WHERE a = ? AND b = ?", 1, false),
+            (SqlDialect::SQLite, "SELECT id FROM t WHERE a = ?", 2, false),
+            (
+                SqlDialect::MySQL,
+                "SELECT id FROM t WHERE a = '?' /* ? */ AND b = ?",
+                1,
+                true,
+            ),
+            (SqlDialect::SQLite, "SELECT id FROM t WHERE a = $1 AND b = ?", 1, true),
+            (
+                SqlDialect::PostgreSQL,
+                "SELECT id FROM t WHERE a = $1 AND b = $2",
+                2,
+                true,
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "SELECT id FROM t WHERE data ? 'k' AND a = $1",
+                1,
+                true,
+            ),
         ];
-        for (sql, param_count, passes) in cases {
+        for (dialect, sql, param_count, passes) in cases {
             let analyzed = AnalyzedQuery::build(|q| {
                 q.name = "FindT".to_string();
                 q.sql = sql.to_string();
                 q.params = (1..=param_count).map(|n| param(&format!("p{n}"), n)).collect();
             });
-            let result = check_positional_placeholder_count(&analyzed);
-            assert_eq!(result.is_ok(), passes, "{sql} with {param_count} params: {result:?}");
+            let result = check_positional_placeholder_count(&analyzed, dialect);
+            assert_eq!(
+                result.is_ok(),
+                passes,
+                "{dialect:?} {sql} with {param_count} params: {result:?}"
+            );
         }
     }
 
@@ -712,7 +733,8 @@ mod tests {
             q.sql = "SELECT id FROM t WHERE a = ? AND b = ?".to_string();
             q.params = vec![param("a", 1)];
         });
-        let err = check_positional_placeholder_count(&analyzed).expect_err("2 `?` against 1 parameter");
+        let err =
+            check_positional_placeholder_count(&analyzed, SqlDialect::MySQL).expect_err("2 `?` against 1 parameter");
         assert_eq!(err.code, ErrorCode::InternalError);
         assert!(
             err.message.contains(
