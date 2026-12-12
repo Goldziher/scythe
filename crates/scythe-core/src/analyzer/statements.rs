@@ -4,7 +4,7 @@ use crate::errors::ScytheError;
 
 use super::helpers::*;
 use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
-use super::type_conversion::datatype_to_neutral;
+use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
 use super::types::*;
 
 /// Overwrite a CTE body's inferred output column names with the CTE's explicit
@@ -58,13 +58,12 @@ fn is_placeholder_or_cast(expr: &Expr) -> bool {
 /// `ORDER BY` over a set operation resolves names against.
 fn output_columns_scope(columns: &[AnalyzedColumn]) -> Scope {
     Scope {
-        sources: vec![ScopeSource {
-            alias: String::new(),
-            table_name: String::new(),
-            columns: columns.iter().map(ScopeColumn::from_analyzed_column).collect(),
-            nullable_from_join: false,
-            implicit_columns: Vec::new(),
-        }],
+        sources: vec![ScopeSource::new(
+            "",
+            "",
+            columns.iter().map(ScopeColumn::from_analyzed_column).collect(),
+            false,
+        )],
     }
 }
 
@@ -586,6 +585,7 @@ impl<'a> Analyzer<'a> {
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
                         if let Some((col_name, col_type, nullable)) = effective_cols.get(i).and_then(|c| c.as_ref()) {
+                            self.report_invalid_column_literal(table_name, col_name, expr);
                             self.collect_param_from_expr_with_type_nullable(expr, col_type, col_name, *nullable);
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
@@ -638,7 +638,24 @@ impl<'a> Analyzer<'a> {
             return;
         };
         let nullable = is_placeholder_or_cast(&assign.value) && self.is_column_nullable(table_name, &column);
+        self.report_invalid_column_literal(table_name, &column, &assign.value);
         self.collect_param_from_expr_with_type_nullable(&assign.value, &column_type, &column, nullable);
+    }
+
+    /// Record the error for an untyped quoted literal stored into `column` of
+    /// `table_name` that the column's type cannot read (`VALUES ('abc')` into a
+    /// `bigint`, `SET flag = 'maybe'`). See [`Self::report_invalid_literal`].
+    fn report_invalid_column_literal(&mut self, table_name: &str, column: &str, value: &Expr) {
+        let Some(sql_type) = self
+            .catalog
+            .get_table(table_name)
+            .and_then(|table| table.columns.iter().find(|c| c.name == column))
+            .map(|c| c.sql_type.clone())
+        else {
+            return;
+        };
+        let neutral_type = sql_type_to_neutral(&sql_type, self.catalog).into_owned();
+        self.report_invalid_literal_for_type(value, Some(&sql_type), &neutral_type);
     }
 
     /// The `(name, type, nullable)` of the column each insert position binds

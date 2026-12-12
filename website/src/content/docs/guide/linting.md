@@ -1,9 +1,9 @@
 ---
 title: Linting
-description: Scythe's 24 built-in lint rules plus sqruff integration for SQL style and formatting.
+description: Scythe's 25 built-in lint rules plus sqruff integration for SQL style and formatting.
 ---
 
-Scythe includes 24 built-in lint rules plus sqruff integration for SQL style and formatting. The same
+Scythe includes 25 built-in lint rules plus sqruff integration for SQL style and formatting. The same
 `default_registry()` also carries the 35 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`,
 `SC-CHK01`), so `scythe lint` runs all 60 built-in rules together -- see [Audit](/scythe/guide/audit/)
 for the audit-only catalog.
@@ -47,7 +47,7 @@ resolves, the live checks are silently skipped — no error, no warning.
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
 | `SC-S07` | error | SQL placeholder $N present in the query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
-| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast such as `$1::bigint`. A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`) fails analysis with `UNRESOLVED_TYPE` (`SC-PARSE02`) instead |
+| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it. A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`) fails analysis with `UNRESOLVED_TYPE` (`SC-PARSE02`) instead |
 
 ### Naming
 

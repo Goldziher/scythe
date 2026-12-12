@@ -136,18 +136,36 @@ pub struct Table {
     pub raw_name: String,
     /// Whether the engine gives this relation implicit columns beyond
     /// [`Table::columns`]: SQLite's `rowid`, PostgreSQL's system columns.
-    /// `false` for views and for a SQLite `WITHOUT ROWID` table, which have
-    /// none. Never part of `SELECT *`.
+    /// `false` for a view and for a SQLite `WITHOUT ROWID` table, which have
+    /// none; `true` for a base table and for a PostgreSQL materialized view,
+    /// which is stored like one. Never part of `SELECT *`.
     pub has_implicit_columns: bool,
+    /// Whether the relation is a view. Only the fingerprint reads it, to
+    /// record an `has_implicit_columns` that differs from the default of
+    /// its kind without moving the fingerprint of a catalog that has none.
+    pub(crate) is_view: bool,
 }
 
 impl Table {
-    /// A view: it exposes its projected columns and no implicit ones.
-    pub(crate) fn view(columns: Vec<Column>, raw_name: String) -> Self {
+    /// A base table; `has_implicit_columns` is `false` for a SQLite
+    /// `WITHOUT ROWID` table.
+    pub(crate) fn base(columns: Vec<Column>, raw_name: String, has_implicit_columns: bool) -> Self {
         Self {
             columns,
             raw_name,
-            has_implicit_columns: false,
+            has_implicit_columns,
+            is_view: false,
+        }
+    }
+
+    /// A view: it exposes its projected columns and no implicit ones. A
+    /// materialized view is stored like a table and keeps the system columns.
+    pub(crate) fn view(columns: Vec<Column>, raw_name: String, materialized: bool) -> Self {
+        Self {
+            columns,
+            raw_name,
+            has_implicit_columns: materialized,
+            is_view: true,
         }
     }
 }
@@ -1141,14 +1159,8 @@ impl Catalog {
             return Ok(());
         }
 
-        self.tables.insert(
-            table_name,
-            Table {
-                columns,
-                raw_name,
-                has_implicit_columns,
-            },
-        );
+        self.tables
+            .insert(table_name, Table::base(columns, raw_name, has_implicit_columns));
         Ok(())
     }
 

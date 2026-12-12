@@ -98,6 +98,12 @@ impl Catalog {
     /// qualified or case-sensitive spelling is therefore significant when
     /// that metadata is present.
     ///
+    /// `Table::has_implicit_columns` is hashed only where it differs from the
+    /// default of the relation's kind (a base table has implicit columns, a
+    /// view has none), that is for a SQLite `WITHOUT ROWID` table and a
+    /// materialized view. The fingerprint of a catalog with neither is
+    /// unchanged.
+    ///
     /// # What is excluded, deliberately
     ///
     /// - `Column.default`: it is `expr.to_string()` of the `sqlparser` AST,
@@ -145,6 +151,9 @@ impl Catalog {
                     column.nullable,
                     column.primary_key
                 ));
+            }
+            if table.has_implicit_columns == table.is_view {
+                lines.push(format!("implicit-columns\t{key}\t{}", table.has_implicit_columns));
             }
         }
 
@@ -575,6 +584,56 @@ mod tests {
             .expect("valid inspected view");
 
         assert_ne!(table.fingerprint(), view.fingerprint());
+    }
+
+    #[test]
+    fn test_without_rowid_table_produces_a_different_hash() {
+        let catalog = |options: &str| {
+            let ddl = format!("CREATE TABLE kv (k INTEGER NOT NULL PRIMARY KEY, v TEXT){options};");
+            Catalog::from_ddl_with_dialect(&[ddl.as_str()], &SqlDialect::SQLite).unwrap()
+        };
+        let rowid = catalog("");
+        let without_rowid = catalog(" WITHOUT ROWID");
+
+        assert_ne!(rowid.fingerprint(), without_rowid.fingerprint());
+        assert!(
+            without_rowid
+                .canonical_form()
+                .lines()
+                .any(|line| line == "implicit-columns\tkv\tfalse")
+        );
+    }
+
+    #[test]
+    fn test_materialized_view_produces_a_different_hash_from_a_view() {
+        let catalog = |keyword: &str| {
+            Catalog::from_ddl(&[
+                "CREATE TABLE t (id INTEGER NOT NULL);",
+                format!("CREATE {keyword} VIEW v AS SELECT id FROM t;").as_str(),
+            ])
+            .unwrap()
+        };
+        let view = catalog("");
+        let materialized = catalog("MATERIALIZED");
+
+        assert_ne!(view.fingerprint(), materialized.fingerprint());
+        assert!(
+            materialized
+                .canonical_form()
+                .lines()
+                .any(|line| line == "implicit-columns\tv\ttrue")
+        );
+    }
+
+    #[test]
+    fn test_plain_tables_and_views_record_no_implicit_columns_line() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE t (id INTEGER NOT NULL);",
+            "CREATE VIEW v AS SELECT id FROM t;",
+        ])
+        .unwrap();
+
+        assert!(!catalog.canonical_form().contains("implicit-columns"));
     }
 
     #[test]

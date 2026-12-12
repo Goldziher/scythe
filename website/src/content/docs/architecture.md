@@ -18,7 +18,7 @@ SQL Schema + Annotated Queries
     Analyze (type inference, nullability, parameters)
         |
         v
-    Lint (24 built-in rules + sqruff) + Format (sqruff)
+    Lint (25 built-in rules + sqruff) + Format (sqruff)
         |
         v
     Backend (manifest.toml per (backend, engine) + CodegenBackend trait)

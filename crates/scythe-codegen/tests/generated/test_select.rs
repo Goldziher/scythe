@@ -2441,6 +2441,179 @@ fn test_select_from_view() {
 }
 
 #[test]
+fn test_postgres_materialized_view_system_columns() {
+    // From: testing_data/select/implicit_columns/05_postgres_materialized_view_system_columns.json
+    // "A materialized view exposes the PostgreSQL system columns, a plain view does not"
+    let schema_sql = &[
+        "CREATE TABLE docs (v INTEGER NOT NULL);",
+        "CREATE MATERIALIZED VIEW doc_snapshot AS SELECT v FROM docs;",
+    ];
+
+    let query_sql = "-- @name ListSnapshotRows\n-- @returns :many\nSELECT ctid, xmin FROM doc_snapshot;";
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
+
+    assert_eq!(analyzed.name, "ListSnapshotRows", "query name");
+    assert_eq!(analyzed.command.to_string(), "many", "query command");
+    assert_eq!(analyzed.columns.len(), 2, "column count");
+    assert_eq!(analyzed.columns[0].name, "ctid", "column name");
+    assert_eq!(
+        analyzed.columns[0].neutral_type, "string",
+        "column neutral_type for ctid"
+    );
+    assert!(!analyzed.columns[0].nullable, "column nullable for ctid");
+    assert_eq!(analyzed.columns[1].name, "xmin", "column name");
+    assert_eq!(
+        analyzed.columns[1].neutral_type, "int64",
+        "column neutral_type for xmin"
+    );
+    assert!(!analyzed.columns[1].nullable, "column nullable for xmin");
+
+    // Codegen verification: every backend that supports this fixture's engine
+    // should produce valid output. The list below is derived at generation
+    // time from the fixture's engine via the real `get_backend` registry, so
+    // every entry here is expected to construct -- a construction failure
+    // below is a real regression, not an expected engine mismatch. See #156.
+    let engine = "postgresql";
+    let all_backends = [
+        "rust-sqlx",
+        "rust-tokio-postgres",
+        "python-psycopg3",
+        "python-asyncpg",
+        "typescript-postgres",
+        "typescript-pg",
+        "typescript-kysely",
+        "go-pgx",
+        "java-jdbc",
+        "java-r2dbc",
+        "kotlin-exposed",
+        "kotlin-jdbc",
+        "kotlin-r2dbc",
+        "csharp-npgsql",
+        "elixir-postgrex",
+        "elixir-ecto",
+        "ruby-pg",
+        "php-pdo",
+        "php-amphp",
+    ];
+    for backend_name in &all_backends {
+        let backend = match scythe_codegen::get_backend(backend_name, engine) {
+            Ok(b) => b,
+            Err(e) => panic!(
+                "backend {} failed to construct for engine {} in fixture {}: {}",
+                backend_name, engine, "postgres_materialized_view_system_columns", e
+            ),
+        };
+        let declared_codegen_failure: Option<&str> = None;
+        match scythe_codegen::generate_with_backend(&analyzed, &*backend) {
+            Ok(generated) => {
+                if let Some(expected_message) = declared_codegen_failure {
+                    panic!(
+                        "backend {} was declared under expected.codegen_errors to fail codegen for fixture {} (declared message {:?}), but codegen succeeded -- delete the stale entry",
+                        backend_name, "postgres_materialized_view_system_columns", expected_message
+                    );
+                }
+                let preamble = backend.file_preamble();
+                let header = backend.file_header();
+                let mut body = String::new();
+                if header.is_empty() {
+                    body.push_str("#![allow(dead_code, unused_imports)]\n");
+                } else {
+                    body.push_str(&header);
+                    body.push('\n');
+                }
+                if let Some(ref s) = generated.enum_def {
+                    body.push_str(s);
+                    body.push('\n');
+                }
+                for def in &generated.nested_struct_defs {
+                    body.push_str(&def.code);
+                    body.push('\n');
+                }
+                if let Some(ref s) = generated.model_struct {
+                    body.push_str(s);
+                    body.push('\n');
+                }
+                if let Some(ref s) = generated.row_struct {
+                    body.push_str(s);
+                    body.push('\n');
+                }
+                if let Some(ref s) = generated.query_fn {
+                    body.push_str(s);
+                    body.push('\n');
+                }
+                let code = scythe_codegen::provenance::assemble_file(
+                    &preamble,
+                    &scythe_codegen::provenance::header_line(
+                        &*backend,
+                        env!("CARGO_PKG_VERSION"),
+                        engine,
+                        "sch1:0123456789abcdef",
+                        "q1:fedcba9876543210",
+                    ),
+                    &body,
+                );
+                if body.lines().count() > 1 {
+                    // Only validate Rust syntax with syn for Rust backends
+                    if matches!(
+                        *backend_name,
+                        "rust-sqlx" | "rust-tokio-postgres" | "rust-tiberius" | "rust-sibyl"
+                    ) {
+                        assert!(
+                            syn::parse_file(&code).is_ok(),
+                            "backend {} generated invalid Rust for {}",
+                            backend_name,
+                            "postgres_materialized_view_system_columns"
+                        );
+                    } else {
+                        // Structural validation for non-Rust backends
+                        let errors = scythe_codegen::validation::validate_structural(&code, backend_name);
+                        assert!(
+                            errors.is_empty(),
+                            "backend {} structural validation failed for {}: {:?}",
+                            backend_name,
+                            "postgres_materialized_view_system_columns",
+                            errors
+                        );
+                    }
+                }
+                assert!(
+                    generated.row_struct.is_some() || generated.model_struct.is_some(),
+                    "backend {} should produce a struct for {}",
+                    backend_name,
+                    "postgres_materialized_view_system_columns"
+                );
+                assert!(
+                    generated.query_fn.is_some(),
+                    "backend {} should produce query_fn for {}",
+                    backend_name,
+                    "postgres_materialized_view_system_columns"
+                );
+            }
+            Err(e) => match declared_codegen_failure {
+                Some(expected_message) => {
+                    let message = e.to_string();
+                    assert!(
+                        message.contains(expected_message),
+                        "backend {} codegen error for fixture {} did not match the declared expected.codegen_errors message\n--- expected (substring) ---\n{}\n--- actual ---\n{}",
+                        backend_name,
+                        "postgres_materialized_view_system_columns",
+                        expected_message,
+                        message
+                    );
+                }
+                None => panic!(
+                    "backend {} failed to generate code for engine {} in fixture {}: {}",
+                    backend_name, engine, "postgres_materialized_view_system_columns", e
+                ),
+            },
+        }
+    }
+}
+
+#[test]
 fn test_postgres_system_columns() {
     // From: testing_data/select/implicit_columns/02_postgres_system_columns.json
     // "PostgreSQL system columns resolve with their types"
@@ -2607,6 +2780,77 @@ fn test_postgres_system_columns() {
                 ),
             },
         }
+    }
+}
+
+#[test]
+fn test_sqlite_bare_rowid_over_declared_and_implicit_is_ambiguous() {
+    // From: testing_data/select/implicit_columns/04_sqlite_bare_rowid_over_declared_and_implicit_is_ambiguous.json
+    // "A bare rowid that one table declares and another provides implicitly is ambiguous"
+    let schema_sql = &[
+        "CREATE TABLE labelled (rowid TEXT NOT NULL, v INTEGER NOT NULL);",
+        "CREATE TABLE docs (v INTEGER NOT NULL);",
+    ];
+
+    let query_sql =
+        "-- @name GetRowId\n-- @returns :many\nSELECT rowid FROM labelled JOIN docs ON docs.v = labelled.v;";
+
+    let catalog_result =
+        scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::SQLite)
+            .map(|catalog| catalog.with_engine("sqlite"));
+    if let Ok(catalog) = catalog_result {
+        let query_result =
+            scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::SQLite);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("AMBIGUOUS_COLUMN"),
+                "error should contain code {:?}, got: {}",
+                "AMBIGUOUS_COLUMN",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("ambiguous"),
+                "error should contain {:?}, got: {}",
+                "ambiguous",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("AMBIGUOUS_COLUMN"),
+                "error should contain code {:?}, got: {}",
+                "AMBIGUOUS_COLUMN",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("ambiguous"),
+                "error should contain {:?}, got: {}",
+                "ambiguous",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("AMBIGUOUS_COLUMN"),
+            "error should contain code {:?}, got: {}",
+            "AMBIGUOUS_COLUMN",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("ambiguous"),
+            "error should contain {:?}, got: {}",
+            "ambiguous",
+            err_msg
+        );
     }
 }
 

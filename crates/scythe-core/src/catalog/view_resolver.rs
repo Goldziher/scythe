@@ -42,7 +42,7 @@ impl Catalog {
         name: ObjectName,
         view_columns: Vec<sqlparser::ast::ViewColumnDef>,
         query: sqlparser::ast::Query,
-        _materialized: bool,
+        materialized: bool,
         dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
         let view_key = object_name_to_key(&name);
@@ -102,12 +102,14 @@ impl Catalog {
                     }
                 })
                 .collect();
-            self.tables.insert(view_key, Table::view(columns, raw_name));
+            self.tables
+                .insert(view_key, Table::view(columns, raw_name, materialized));
             return Ok(());
         }
 
         let columns = self.resolve_select_columns(query)?;
-        self.tables.insert(view_key, Table::view(columns, raw_name));
+        self.tables
+            .insert(view_key, Table::view(columns, raw_name, materialized));
         Ok(())
     }
 

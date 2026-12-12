@@ -47,7 +47,7 @@ sqruff uses the same rule codes as sqlfluff (LT01, CP01, AM01, etc.). Not all sq
 
 ## What scythe adds
 
-scythe's 23 rules (`SC-S*` safety, `SC-C*` codegen, `SC-N*` naming, `SC-A*` antipattern, `SC-P*` performance, `SC-T*` style) use schema and type information that sqlfluff does not have access to. These catch issues like:
+scythe's 25 rules (`SC-S*` safety, `SC-C*` codegen, `SC-N*` naming, `SC-A*` antipattern, `SC-P*` performance, `SC-T*` style) use schema and type information that sqlfluff does not have access to. These catch issues like:
 
 - UPDATE/DELETE without WHERE (SC-S01/S02)
 - Ambiguous columns in JOINs (SC-S06)

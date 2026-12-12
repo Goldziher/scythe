@@ -1,0 +1,19 @@
+{
+  "category": "errors/type_mismatch",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A quoted literal PostgreSQL cannot read as the column's type is an error in INSERT VALUES",
+  "expected": {
+    "error": {
+      "code": "TYPE_MISMATCH",
+      "message_contains": "invalid input syntax for type bigint: \"abc\""
+    },
+    "success": false
+  },
+  "name": "unparseable_literal_in_insert_values",
+  "query_sql": "-- @name AddRow\n-- @returns :exec\nINSERT INTO t_a (id, x) VALUES ('abc', 'note');",
+  "schema_sql": ["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"],
+  "source": "original",
+  "tags": ["error", "type_mismatch", "literal", "insert"]
+}

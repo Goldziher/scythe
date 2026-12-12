@@ -502,10 +502,9 @@ fn add_relations(catalog: &mut Catalog, definitions: Vec<RelationDefinition>) ->
 
         catalog.tables.insert(
             key.clone(),
-            Table {
-                columns,
-                raw_name: definition.name.name.clone(),
-                has_implicit_columns: definition.kind == RelationKind::Table,
+            match definition.kind {
+                RelationKind::Table => Table::base(columns, definition.name.name.clone(), true),
+                RelationKind::View => Table::view(columns, definition.name.name.clone(), false),
             },
         );
         catalog.relation_names.insert(key.clone(), definition.name);

@@ -105,6 +105,21 @@ mod tests {
     }
 
     #[test]
+    fn materialized_views_have_the_system_columns_and_plain_views_none() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE docs (v INTEGER);",
+            "CREATE VIEW doc_values AS SELECT v FROM docs;",
+            "CREATE MATERIALIZED VIEW doc_snapshot AS SELECT v FROM docs;",
+        ])
+        .unwrap();
+        assert_eq!(
+            names(&catalog, "doc_snapshot"),
+            ["tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"]
+        );
+        assert!(names(&catalog, "doc_values").is_empty());
+    }
+
+    #[test]
     fn engines_without_the_system_columns_and_other_dialects_have_none() {
         for engine in ["duckdb", "redshift", "cockroachdb"] {
             let catalog = Catalog::from_ddl(&["CREATE TABLE docs (v INTEGER);"])
@@ -139,9 +154,10 @@ mod analysis_tests {
         "CREATE VIEW doc_values AS SELECT v FROM docs;",
         "CREATE TABLE other (v INTEGER);",
     ];
-    const POSTGRES_DDL: [&str; 2] = [
+    const POSTGRES_DDL: [&str; 3] = [
         "CREATE TABLE docs (v INTEGER NOT NULL);",
         "CREATE VIEW doc_values AS SELECT v FROM docs;",
+        "CREATE MATERIALIZED VIEW doc_snapshot AS SELECT v FROM docs;",
     ];
 
     /// `(name, neutral type, nullable)` of each output column.
@@ -222,19 +238,52 @@ mod analysis_tests {
 
     #[test]
     fn declared_column_is_never_shadowed_by_an_implicit_one() {
-        assert_eq!(
-            outputs(SqlDialect::SQLite, &SQLITE_DDL, "SELECT rowid FROM labelled;").unwrap(),
-            vec![column("rowid", "string")],
-        );
-        assert_eq!(
-            outputs(
-                SqlDialect::SQLite,
-                &SQLITE_DDL,
-                "SELECT rowid FROM labelled JOIN docs ON docs.v = labelled.v;"
-            )
-            .unwrap(),
-            vec![column("rowid", "string")],
-        );
+        let cases = [
+            ("SELECT rowid FROM labelled;", "string"),
+            (
+                "SELECT labelled.rowid FROM labelled JOIN docs ON docs.v = labelled.v;",
+                "string",
+            ),
+            (
+                "SELECT docs.rowid FROM labelled JOIN docs ON docs.v = labelled.v;",
+                "int64",
+            ),
+        ];
+        for (sql, neutral) in cases {
+            assert_eq!(
+                outputs(SqlDialect::SQLite, &SQLITE_DDL, sql).unwrap(),
+                vec![column("rowid", neutral)],
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_name_declared_in_one_source_and_implicit_in_another_is_ambiguous() {
+        let err = outputs(
+            SqlDialect::SQLite,
+            &SQLITE_DDL,
+            "SELECT rowid FROM labelled JOIN docs ON docs.v = labelled.v;",
+        )
+        .expect_err("labelled declares rowid and docs provides it implicitly");
+        assert_eq!(err.code, ErrorCode::AmbiguousColumn, "{err}");
+    }
+
+    #[test]
+    fn sqlite_implicit_names_match_case_insensitively_even_when_quoted() {
+        for sql in [
+            "SELECT \"ROWID\" FROM docs;",
+            "SELECT \"_RowId_\" FROM docs;",
+            "SELECT d.\"Oid\" FROM docs d;",
+            "SELECT RowId FROM docs;",
+        ] {
+            let types: Vec<(String, bool)> = outputs(SqlDialect::SQLite, &SQLITE_DDL, sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+                .into_iter()
+                .map(|(_, neutral, nullable)| (neutral, nullable))
+                .collect();
+            assert_eq!(types, vec![("int64".to_string(), false)], "{sql}");
+        }
     }
 
     #[test]
@@ -278,6 +327,33 @@ mod analysis_tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn postgres_materialized_views_expose_the_system_columns() {
+        let cases = [
+            ("SELECT ctid FROM doc_snapshot;", column("ctid", "string")),
+            ("SELECT xmin FROM doc_snapshot;", column("xmin", "int64")),
+            ("SELECT tableoid FROM doc_snapshot;", column("tableoid", "int64")),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(
+                outputs(SqlDialect::PostgreSQL, &POSTGRES_DDL, sql).unwrap(),
+                vec![expected],
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_system_column_names_are_case_sensitive_when_quoted() {
+        let err = outputs(SqlDialect::PostgreSQL, &POSTGRES_DDL, "SELECT \"CTID\" FROM docs;")
+            .expect_err("a quoted PostgreSQL identifier keeps its case");
+        assert_eq!(err.code, ErrorCode::UnknownColumn, "{err}");
+        assert_eq!(
+            outputs(SqlDialect::PostgreSQL, &POSTGRES_DDL, "SELECT CTID FROM docs;").unwrap(),
+            vec![column("ctid", "string")],
+        );
     }
 
     #[test]

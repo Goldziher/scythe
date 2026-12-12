@@ -3,7 +3,7 @@ title: Lint Rules
 description: All 60 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
 ---
 
-Scythe includes 24 built-in lint rules and integrates sqruff for additional SQL style and formatting
+Scythe includes 25 built-in lint rules and integrates sqruff for additional SQL style and formatting
 rules. `default_registry()` -- the registry `scythe lint` and `scythe audit --list-rules` both read
 from -- also carries the 35 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
 60 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
@@ -28,7 +28,7 @@ these docs refers to the 60; the two check-time families are always stated separ
 | `SC-S05` | `missing-returning` | DML with :one/:many command should have a RETURNING clause (`:opt` does not trigger this rule) | Warn |
 | `SC-S06` | `ambiguous-column-in-join` | SELECT with JOIN has unqualified column references | Warn |
 | `SC-S07` | `unbound-sql-param` | SQL placeholder $N present in query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed | Error |
-| `SC-S08` | `param-without-explicit-cast` | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0` is an integer, `COALESCE($1, 'x')` is text); add an explicit cast such as `$1::bigint`. A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`, `$1 \|\| $2`) fails analysis with `UNRESOLVED_TYPE`, reported as `SC-PARSE02` | Warn |
+| `SC-S08` | `param-without-explicit-cast` | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0` is an integer, `COALESCE($1, 'x')` is text); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it. A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`, `$1 \|\| $2`) fails analysis with `UNRESOLVED_TYPE`, reported as `SC-PARSE02` | Warn |
 
 ### Codegen
 

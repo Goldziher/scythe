@@ -19,21 +19,22 @@ const MAKE_INTERVAL_SIGNATURE: &[(Option<&str>, &str)] = &[
     (Some("secs"), "float64"),
 ];
 
-/// The type of column `col_name` among the columns `columns_of` selects from
-/// each source of `scope`: the first match of a qualified reference, a marker
-/// when an unqualified one matches more than one source.
+/// The type of column `col_name` among the sources of `scope`: the first match
+/// of a qualified reference, a marker when an unqualified one matches more than
+/// one source. A source matches by a declared column or, failing that, by one
+/// of its implicit columns (see [`source_column`]).
 fn lookup_scope_column(
     scope: &Scope,
     col_name: &str,
     qualifier: Option<&str>,
-    columns_of: impl Fn(&ScopeSource) -> &[ScopeColumn],
+    fold_implicit_case: bool,
 ) -> Option<TypeInfo> {
     let mut matches = scope
         .sources
         .iter()
         .filter(|source| qualifier.is_none_or(|qual| source.alias == qual || source.table_name == qual))
         .filter_map(|source| {
-            let col = columns_of(source).iter().find(|c| c.name == col_name)?;
+            let col = source_column(source, col_name, fold_implicit_case)?;
             Some(TypeInfo::from_scope_column(
                 col.sql_type.clone(),
                 col.neutral_type.clone(),
@@ -49,6 +50,22 @@ fn lookup_scope_column(
         return Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false));
     }
     Some(first)
+}
+
+/// The column `name` of `source`. A declared column wins over an implicit one
+/// of the same name (`rowid` of a table that declares a `rowid` column is that
+/// column). `fold_implicit_case` matches the implicit names case-insensitively,
+/// as SQLite does even for a quoted identifier.
+fn source_column<'s>(source: &'s ScopeSource, name: &str, fold_implicit_case: bool) -> Option<&'s ScopeColumn> {
+    source.columns.iter().find(|c| c.name == name).or_else(|| {
+        source.implicit_columns.iter().find(|c| {
+            if fold_implicit_case {
+                c.name.eq_ignore_ascii_case(name)
+            } else {
+                c.name == name
+            }
+        })
+    })
 }
 
 impl<'a> Analyzer<'a> {
@@ -236,8 +253,7 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                self.collect_param_from_expr_with_type(low, &col_ti.neutral_type, "start");
-                self.collect_param_from_expr_with_type(high, &col_ti.neutral_type, "end");
+                self.bind_between_params(&col_ti, low, high);
                 let low_ti = self.infer_expr_type(low, scope);
                 let high_ti = self.infer_expr_type(high, scope);
                 // `NULL BETWEEN 1 AND 5` is NULL, not false (#119).
@@ -475,13 +491,13 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// Resolve a column reference against the sources of `scope`. A declared
-    /// column wins over an implicit one of the same name (`rowid` of a table
-    /// that declares a `rowid` column is that column), in every source.
+    /// Resolve a column reference against the sources of `scope`. Each source
+    /// is searched on its own, declared columns before implicit ones, so a bare
+    /// name that one source declares and another provides implicitly is
+    /// ambiguous.
     pub(super) fn resolve_column_in_scope(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> TypeInfo {
-        if let Some(ti) = lookup_scope_column(scope, col_name, qualifier, |source| source.columns.as_slice())
-            .or_else(|| lookup_scope_column(scope, col_name, qualifier, |source| source.implicit_columns.as_slice()))
-        {
+        let fold_implicit_case = self.catalog.dialect() == SqlDialect::SQLite;
+        if let Some(ti) = lookup_scope_column(scope, col_name, qualifier, fold_implicit_case) {
             return ti;
         }
 
@@ -591,6 +607,7 @@ impl<'a> Analyzer<'a> {
                 let mut result_type = "unknown".to_string();
                 let mut any_non_nullable = false;
                 let mut coalesce_name: Option<String> = None;
+                let mut arg_types = Vec::with_capacity(args.len());
 
                 for arg in &args {
                     let ti = self.infer_expr_type(arg, scope);
@@ -608,7 +625,9 @@ impl<'a> Analyzer<'a> {
                     {
                         coalesce_name = expr_name(arg);
                     }
+                    arg_types.push(ti);
                 }
+                self.report_invalid_coalesce_literals(&args, &arg_types);
 
                 for arg in &args {
                     if let Expr::Value(vws) = arg
@@ -622,7 +641,8 @@ impl<'a> Analyzer<'a> {
                         };
                         match (param_type, coalesce_literal(&args)) {
                             (Some(neutral), Some(literal)) => {
-                                self.register_literal_typed_param(pos, coalesce_name.clone(), neutral, true, literal);
+                                let evidence = LiteralEvidence::new(p, literal);
+                                self.register_literal_typed_param(pos, coalesce_name.clone(), neutral, true, evidence);
                             }
                             (neutral, _) => self.register_param(pos, coalesce_name.clone(), neutral, true, None),
                         }
@@ -1936,13 +1956,12 @@ mod tests {
     /// real neutral type instead of always resolving to `int64`).
     fn scope_with_column(neutral_type: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("c", neutral_type, false)],
-                nullable_from_join: false,
-                implicit_columns: Vec::new(),
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("c", neutral_type, false)],
+                false,
+            )],
         }
     }
 
@@ -1951,13 +1970,12 @@ mod tests {
     /// can be NULL.
     fn scope_with_nullable_column(neutral_type: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("c", neutral_type, true)],
-                nullable_from_join: false,
-                implicit_columns: Vec::new(),
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("c", neutral_type, true)],
+                false,
+            )],
         }
     }
 
@@ -2732,16 +2750,15 @@ mod tests {
     /// shape can express.
     fn scope_with_relation_columns(alias: &str, columns: Vec<(&str, &str, bool)>, nullable_from_join: bool) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: alias.to_string(),
-                table_name: alias.to_string(),
-                columns: columns
+            sources: vec![ScopeSource::new(
+                alias,
+                alias,
+                columns
                     .into_iter()
                     .map(|(name, neutral_type, base_nullable)| ScopeColumn::new(name, neutral_type, base_nullable))
                     .collect(),
                 nullable_from_join,
-                implicit_columns: Vec::new(),
-            }],
+            )],
         }
     }
 
@@ -3063,13 +3080,12 @@ mod tests {
         let catalog = empty_catalog();
         let mut analyzer = make_analyzer(&catalog);
         let mut scope = scope_with_relation_columns("o", vec![("id", "int64", false)], true);
-        scope.sources.push(ScopeSource {
-            alias: "c".to_string(),
-            table_name: "customers".to_string(),
-            columns: vec![ScopeColumn::new("id", "int64", false)],
-            nullable_from_join: false,
-            implicit_columns: Vec::new(),
-        });
+        scope.sources.push(ScopeSource::new(
+            "c",
+            "customers",
+            vec![ScopeColumn::new("id", "int64", false)],
+            false,
+        ));
         let func = with_filter(
             make_func_with_arg_exprs("json_agg", vec![qualified_wildcard("o")]),
             Expr::IsNotNull(Box::new(qualified_col("c", "id"))),
@@ -3397,13 +3413,12 @@ mod tests {
 
     fn scope_with_source_alias(alias: &str, table_name: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: alias.to_string(),
-                table_name: table_name.to_string(),
-                columns: vec![ScopeColumn::new("id", "int64", false)],
-                nullable_from_join: false,
-                implicit_columns: Vec::new(),
-            }],
+            sources: vec![ScopeSource::new(
+                alias,
+                table_name,
+                vec![ScopeColumn::new("id", "int64", false)],
+                false,
+            )],
         }
     }
 

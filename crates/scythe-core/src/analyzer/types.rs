@@ -71,6 +71,9 @@ pub struct WeakParam {
     pub position: i64,
     /// The SQL text of the literal the type was taken from, e.g. `0` or `'x'`.
     pub literal: String,
+    /// The placeholder as the query writes it at the place the literal types:
+    /// `$1`, or `?` for a positional placeholder.
+    pub placeholder: String,
 }
 
 impl AnalyzedQuery {
@@ -335,6 +338,30 @@ pub(super) struct ScopeSource {
     pub(super) implicit_columns: Vec<ScopeColumn>,
 }
 
+impl ScopeSource {
+    /// A source with declared columns only. Implicit columns are added with
+    /// [`ScopeSource::with_implicit_columns`].
+    pub(super) fn new(
+        alias: impl Into<String>,
+        table_name: impl Into<String>,
+        columns: Vec<ScopeColumn>,
+        nullable_from_join: bool,
+    ) -> Self {
+        Self {
+            alias: alias.into(),
+            table_name: table_name.into(),
+            columns,
+            nullable_from_join,
+            implicit_columns: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_implicit_columns(mut self, implicit_columns: Vec<ScopeColumn>) -> Self {
+        self.implicit_columns = implicit_columns;
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ScopeColumn {
     pub(super) name: String,
@@ -441,10 +468,28 @@ pub(super) struct ParamInfo {
     pub(super) nullable: bool,
     /// See [`AnalyzedParam::source_relation`]; carried through unchanged into the public type.
     pub(super) source_relation: Option<String>,
-    /// The SQL text of the literal that is the only evidence for `neutral_type`,
-    /// cleared once a column, cast or annotation also binds the parameter.
-    /// See [`WeakParam`].
-    pub(super) literal_evidence: Option<String>,
+    /// The literal that is the only evidence for `neutral_type`, cleared once a
+    /// column, cast or annotation also binds the parameter. See [`WeakParam`].
+    pub(super) literal_evidence: Option<LiteralEvidence>,
+}
+
+/// The literal a parameter's type was taken from, and the placeholder that
+/// meets it.
+#[derive(Debug, Clone)]
+pub(super) struct LiteralEvidence {
+    /// The SQL text of the literal, e.g. `0` or `'x'`.
+    pub(super) literal: String,
+    /// The placeholder as written, e.g. `$1` or `?`.
+    pub(super) placeholder: String,
+}
+
+impl LiteralEvidence {
+    pub(super) fn new(placeholder: &str, literal: &Expr) -> Self {
+        Self {
+            literal: literal.to_string(),
+            placeholder: placeholder.to_string(),
+        }
+    }
 }
 
 /// Result of inferring an expression's type

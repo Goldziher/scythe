@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:a32ba226bb26c4417c39d18a8501fd268b3eeb9c380c371d8a6ba1a3d4bcb745
-Source-Hash: blake3:2e02e89f07e7b9006ef7ca34325f0701c4cd118f3b7dac6a60a533ac3b15f357
+Content-Hash: blake3:e50abf6e7107589e3c8861da8e6106ee42636141a4504a2c0a9319b1c83247ef
+Source-Hash: blake3:566859f8e6a8ccd37d5d9f2ff5fe2ceabde8e5f7c4ecf436062239dd8193afe9
 Schema-Version: v1
 -->
 
@@ -30,7 +30,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
 | `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature. Backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
-| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast such as `$1::bigint` |
+| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite |
 
 ### Naming (SC-N)
 

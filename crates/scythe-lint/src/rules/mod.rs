@@ -1,4 +1,5 @@
 pub mod antipattern;
+mod cast_hint;
 pub mod codegen;
 pub mod drift;
 pub mod naming;

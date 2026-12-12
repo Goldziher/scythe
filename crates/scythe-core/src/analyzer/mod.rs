@@ -3,6 +3,7 @@ mod helpers;
 mod implicit_columns;
 #[cfg(test)]
 mod literal_coercion_tests;
+mod literal_input;
 mod naming;
 mod optional_rewrite;
 mod param_annotations;
@@ -533,9 +534,10 @@ fn weak_params_of(params: &[types::ParamInfo], overrides: &AHashMap<i64, String>
         .iter()
         .filter(|param| !overrides.contains_key(&param.position))
         .filter_map(|param| {
-            param.literal_evidence.as_ref().map(|literal| WeakParam {
+            param.literal_evidence.as_ref().map(|evidence| WeakParam {
                 position: param.position,
-                literal: literal.clone(),
+                literal: evidence.literal.clone(),
+                placeholder: evidence.placeholder.clone(),
             })
         })
         .collect()

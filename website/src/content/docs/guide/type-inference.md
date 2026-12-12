@@ -460,19 +460,40 @@ analysis error (`SC-PARSE02`), the same as any other query that cannot be analyz
 
 A parameter compared only with a literal (`$1 > 0`, `COALESCE($1, 'x')`) is typed from the literal's
 default type, which is a guess: the lint rule `SC-S08` (`param-without-explicit-cast`) flags it and
-suggests the cast. A column comparison, a cast or a `-- @type` annotation elsewhere in the query pins the
+suggests the cast, spelled for the dialect and with the placeholder as the query writes it (`$1::integer`
+on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite). A signed number (`$1 > -1`)
+counts as a literal, and `NULL` next to a literal in `COALESCE($1, NULL, 0)` does not change that. A column comparison, a cast or a `-- @type` annotation elsewhere in the query pins the
 parameter and silences the rule.
 
 ## Untyped literals
 
 An untyped quoted literal (`'1'`, `'2024-01-01'`, `'true'`) has no type of its own in PostgreSQL: it takes
-the type of the operand it is compared with, so `WHERE id = '1'` on a `bigint` column and
-`WHERE created_at > '2024-01-01'` analyze without error. A literal that PostgreSQL cannot read as an
-integer, float, numeric or boolean operand (`id = 'abc'`, `flag = 'maybe'`) is reported as
-`invalid input syntax for type bigint: "abc"`; other types are validated by the database. A cast
-(`'1'::text`, `CAST('1' AS text)`) or a text column is typed, and comparing it with a number is still
-`operator does not exist`. MySQL, SQLite and the other engines convert the operands at run time and never
-reject the literal.
+the type of the operand it meets, and that type's input function reads it when the query is prepared. The
+operand can be a compared value (`WHERE id = '1'`, `created_at > '2024-01-01'`), the column an `INSERT ...
+VALUES` or an `UPDATE ... SET` (and `ON CONFLICT ... DO UPDATE SET`) stores it in, the tested value of an
+`IN` list or a `BETWEEN`, or the typed argument of a `COALESCE`. A literal the input function rejects is
+reported as `invalid input syntax for type bigint: "abc"`, or `value "40000" is out of range for type
+smallint` when it is well formed but too large.
+
+Scythe validates the types whose input syntax it can decide statically. Every other type (`money`, text,
+dates and timestamps, JSON, arrays, ...) accepts any literal and leaves the check to the database. A domain
+is validated as the type it is built on.
+
+| Type | A literal is valid when it is |
+|------|-------------------------------|
+| `smallint`, `integer`, `bigint` (and `serial` forms) | PostgreSQL 16+ integer syntax within the type's range: optional sign, then decimal digits, or `0x`, `0o` or `0b` followed by at least one digit of that base, with a single `_` allowed between two digits; surrounding whitespace is ignored. `'1_000'` and `'0x1F'` are valid, `'0x'`, `'0b2'`, `'1__0'`, `'_1'` and `'1.5'` are not |
+| `real`, `double precision` | a decimal or exponent number, `NaN` or an infinity, and within the type's range (`'1e50'` is out of range for `real`) |
+| `numeric` | a decimal or exponent number, `NaN`, an infinity, or any integer PostgreSQL 16 reads; the size is not checked |
+| `boolean` | `true`, `false`, `yes`, `no`, `on`, `off`, `1`, `0` or an unambiguous prefix (`t`, `ye`, `of`), in any case |
+| `uuid` | 32 hex digits, optionally in braces, with a hyphen allowed after any group of four digits |
+| an enum | exactly one of its labels (`invalid input value for enum status: "banned"`) |
+
+The integer syntax is PostgreSQL 16's: a server before 16 rejects the `0x`, `0o`, `0b` and `_` forms that
+scythe accepts.
+
+A cast (`'1'::text`, `CAST('1' AS text)`) or a text column is typed, and comparing it with a number is
+still `operator does not exist`. MySQL, SQLite and the other engines convert the operands at run time and
+never reject the literal.
 
 ## Implicit columns
 
@@ -485,9 +506,16 @@ Columns the engine provides without declaring them resolve with their types, but
 | PostgreSQL | `ctid` | `string` (`tid`) |
 | PostgreSQL | `xmin`, `xmax`, `cmin`, `cmax`, `tableoid` | `int64` (`xid`, `cid`, `oid`) |
 
-They are provided by tables only: not by views, CTEs, derived tables or SQLite `WITHOUT ROWID` tables, and
-not by DuckDB, Redshift or CockroachDB. An unqualified `rowid` over two tables is ambiguous, as in the
-engine; qualify it (`docs.rowid`).
+Base tables and PostgreSQL materialized views provide them. Plain views, CTEs, derived tables, SQLite
+`WITHOUT ROWID` tables, DuckDB, Redshift and CockroachDB do not. SQLite matches the implicit names
+case-insensitively, even when quoted (`"ROWID"`); PostgreSQL folds only unquoted names.
+
+Each source of a query is searched on its own, declared columns first, so an unqualified name that two
+sources provide, declared or implicit, is ambiguous (`SELECT rowid FROM a JOIN b` is `AMBIGUOUS_COLUMN`);
+qualify it (`a.rowid`).
+
+Implicit columns are readable only. Using one as the target of an `INSERT` or `UPDATE` assignment is not
+supported yet.
 
 ## Manual Overrides
 

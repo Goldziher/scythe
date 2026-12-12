@@ -8,6 +8,7 @@ use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::*;
+use super::literal_input::input_error;
 use super::type_conversion::datatype_to_neutral;
 use super::types::*;
 
@@ -92,30 +93,25 @@ impl<'a> Analyzer<'a> {
         self.register_param_with_evidence(position, name, neutral_type, nullable, source_relation, None);
     }
 
-    /// Register a parameter whose type was taken from `literal`, the literal it
-    /// is compared with, and from nothing else (see `WeakParam`).
+    /// Register a parameter whose type was taken from a literal and from
+    /// nothing else (see `WeakParam`).
     pub(super) fn register_literal_typed_param(
         &mut self,
         position: i64,
         name: Option<String>,
         neutral_type: String,
         nullable: bool,
-        literal: &Expr,
+        evidence: LiteralEvidence,
     ) {
-        self.register_param_with_evidence(
-            position,
-            name,
-            Some(neutral_type),
-            nullable,
-            None,
-            Some(literal.to_string()),
-        );
+        self.register_param_with_evidence(position, name, Some(neutral_type), nullable, None, Some(evidence));
     }
 
     /// Merge one binding of a placeholder into its `ParamInfo`. `literal` is
     /// the literal the binding's type came from, `None` for a typed binding
     /// (column, cast, insert target, ...). The first type wins, and a typed
-    /// binding clears the literal evidence of a type taken earlier from one.
+    /// binding clears the literal evidence of a type taken earlier from one. An
+    /// `unknown` type (the operand was a `NULL` or an expression of no known
+    /// type) is no type at all, so it never takes the place of a later one.
     fn register_param_with_evidence(
         &mut self,
         position: i64,
@@ -123,8 +119,9 @@ impl<'a> Analyzer<'a> {
         neutral_type: Option<String>,
         nullable: bool,
         source_relation: Option<String>,
-        literal: Option<String>,
+        literal: Option<LiteralEvidence>,
     ) {
+        let neutral_type = neutral_type.filter(|neutral| neutral != "unknown");
         let Some(existing) = self.params.iter_mut().find(|p| p.position == position) else {
             self.params.push(ParamInfo {
                 position,
@@ -185,19 +182,17 @@ impl<'a> Analyzer<'a> {
         (left, left_ti): (&Expr, &TypeInfo),
         (right, right_ti): (&Expr, &TypeInfo),
     ) {
-        if !self.report_operator_mismatch {
-            return;
-        }
         match (untyped_string_literal(left), untyped_string_literal(right)) {
             (Some(_), Some(_)) => {}
-            (Some(text), None) => self.report_invalid_literal(text, right_ti),
-            (None, Some(text)) => self.report_invalid_literal(text, left_ti),
+            (Some(_), None) => self.report_invalid_literal(left, right_ti),
+            (None, Some(_)) => self.report_invalid_literal(right, left_ti),
             (None, None) => self.report_typed_operator_mismatch(op, left_ti, right_ti),
         }
     }
 
     fn report_typed_operator_mismatch(&mut self, op: &BinaryOperator, left: &TypeInfo, right: &TypeInfo) {
-        if !has_known_type(left)
+        if !self.report_operator_mismatch
+            || !has_known_type(left)
             || !has_known_type(right)
             || left.neutral_type == right.neutral_type
             || is_comparable_types(&left.neutral_type, &right.neutral_type)
@@ -212,21 +207,34 @@ impl<'a> Analyzer<'a> {
         ));
     }
 
-    /// Record the error for a literal compared with a column it cannot be read
-    /// as (`id = 'abc'`). Only PostgreSQL rejects this when the query is
-    /// prepared; MySQL, SQLite and the other engines convert the operands at
-    /// run time and never fail on it, so they accept any literal.
-    fn report_invalid_literal(&mut self, text: &str, other: &TypeInfo) {
-        if self.catalog.dialect() != SqlDialect::PostgreSQL
-            || !has_known_type(other)
-            || literal_is_valid_for_type(&other.neutral_type, text)
-        {
+    /// Record the error for an untyped quoted literal that meets a value it
+    /// cannot be read as (`id = 'abc'`, `status IN ('banned')`, `seq BETWEEN
+    /// '1' AND 'x'`). `literal` is ignored when it is anything else. Only
+    /// PostgreSQL rejects this when the query is prepared; MySQL, SQLite and the
+    /// other engines convert the operands at run time and never fail on it, so
+    /// they accept any literal. Types without a validator accept every literal
+    /// (see `literal_input`).
+    pub(super) fn report_invalid_literal(&mut self, literal: &Expr, target: &TypeInfo) {
+        self.report_invalid_literal_for_type(literal, target.sql_type.as_deref(), &target.neutral_type);
+    }
+
+    /// [`Self::report_invalid_literal`] for a target given by its declared SQL
+    /// type, when it has one, and its neutral type.
+    pub(super) fn report_invalid_literal_for_type(
+        &mut self,
+        literal: &Expr,
+        sql_type: Option<&str>,
+        neutral_type: &str,
+    ) {
+        if !self.report_operator_mismatch || self.catalog.dialect() != SqlDialect::PostgreSQL {
             return;
         }
-        self.type_errors.push(format!(
-            "invalid input syntax for type {}: \"{text}\"",
-            neutral_to_sql_label(&other.neutral_type)
-        ));
+        let Some(text) = untyped_string_literal(literal) else {
+            return;
+        };
+        if let Some(message) = input_error(self.catalog, sql_type, neutral_type, text) {
+            self.type_errors.push(message);
+        }
     }
 
     pub(super) fn collect_params_from_where(&mut self, expr: &Expr, scope: &Scope) {
@@ -277,8 +285,7 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                self.collect_param_from_expr_with_type(low, &col_ti.neutral_type, "start");
-                self.collect_param_from_expr_with_type(high, &col_ti.neutral_type, "end");
+                self.bind_between_params(&col_ti, low, high);
             }
             Expr::Like {
                 expr: col_expr,
@@ -468,8 +475,9 @@ impl<'a> Analyzer<'a> {
                     // `AnalyzedColumn` carries for the same reason (#189). Everywhere else
                     // `register_param` is called from, the relation stays `None`.
                     let compared = strip_nesting(col_side);
-                    if is_literal(compared) {
-                        self.register_literal_typed_param(pos, param_name, col_ti.neutral_type, nullable, compared);
+                    if is_literal_operand(compared) {
+                        let evidence = LiteralEvidence::new(p, compared);
+                        self.register_literal_typed_param(pos, param_name, col_ti.neutral_type, nullable, evidence);
                     } else {
                         self.register_param(
                             pos,
@@ -567,12 +575,39 @@ impl<'a> Analyzer<'a> {
     pub(super) fn bind_in_list_params(&mut self, col_expr: &Expr, col_ti: &TypeInfo, list: &[Expr]) {
         let col_name = expr_name(col_expr);
         for item in list {
+            self.report_invalid_literal(item, col_ti);
             if let Expr::Value(vws) = item
                 && let Some(p) = value_is_placeholder(vws)
                 && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
             {
                 self.register_param(pos, col_name.clone(), Some(col_ti.neutral_type.clone()), false, None);
             }
+        }
+    }
+
+    /// Record the error for an untyped literal argument of `COALESCE` that
+    /// cannot be read as the type of the arguments that have one: the call
+    /// resolves to a single type, and a literal takes it.
+    pub(super) fn report_invalid_coalesce_literals(&mut self, args: &[Expr], arg_types: &[TypeInfo]) {
+        let anchor = args
+            .iter()
+            .zip(arg_types)
+            .find(|(arg, ti)| untyped_string_literal(arg).is_none() && has_known_type(ti))
+            .map(|(_, ti)| ti);
+        let Some(anchor) = anchor else {
+            return;
+        };
+        for arg in args {
+            self.report_invalid_literal(arg, anchor);
+        }
+    }
+
+    /// Bind the placeholders of the bounds of `col BETWEEN low AND high`, which
+    /// take the type of `col`, as does an untyped literal bound.
+    pub(super) fn bind_between_params(&mut self, col_ti: &TypeInfo, low: &Expr, high: &Expr) {
+        for (bound, name) in [(low, "start"), (high, "end")] {
+            self.report_invalid_literal(bound, col_ti);
+            self.collect_param_from_expr_with_type(bound, &col_ti.neutral_type, name);
         }
     }
 
@@ -901,16 +936,15 @@ mod tests {
         let catalog = Catalog::from_ddl(&["CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL);"]).unwrap();
         let mut analyzer = Analyzer::new(&catalog, Rc::default());
         let scope = Scope {
-            sources: vec![ScopeSource {
-                alias: "users".to_string(),
-                table_name: "users".to_string(),
-                columns: vec![
+            sources: vec![ScopeSource::new(
+                "users",
+                "users",
+                vec![
                     ScopeColumn::new("id", "int32", false),
                     ScopeColumn::new("name", "string", false),
                 ],
-                nullable_from_join: false,
-                implicit_columns: Vec::new(),
-            }],
+                false,
+            )],
         };
 
         let param_side = placeholder_expr("$1");
@@ -939,13 +973,12 @@ mod tests {
         let catalog = Catalog::from_ddl(&["CREATE TABLE users (id INTEGER NOT NULL);"]).unwrap();
         let mut analyzer = Analyzer::new(&catalog, Rc::default());
         let scope = Scope {
-            sources: vec![ScopeSource {
-                alias: "u".to_string(),
-                table_name: "users".to_string(),
-                columns: vec![ScopeColumn::new("id", "int32", false)],
-                nullable_from_join: false,
-                implicit_columns: Vec::new(),
-            }],
+            sources: vec![ScopeSource::new(
+                "u",
+                "users",
+                vec![ScopeColumn::new("id", "int32", false)],
+                false,
+            )],
         };
 
         let param_side = placeholder_expr("$1");
@@ -967,13 +1000,12 @@ mod tests {
         let catalog = Catalog::from_ddl(&["CREATE TABLE users (id INTEGER NOT NULL);"]).unwrap();
         let mut analyzer = Analyzer::new(&catalog, Rc::default());
         let scope = Scope {
-            sources: vec![ScopeSource {
-                alias: "users".to_string(),
-                table_name: "users".to_string(),
-                columns: vec![ScopeColumn::new("id", "int32", false)],
-                nullable_from_join: false,
-                implicit_columns: Vec::new(),
-            }],
+            sources: vec![ScopeSource::new(
+                "users",
+                "users",
+                vec![ScopeColumn::new("id", "int32", false)],
+                false,
+            )],
         };
         let expr = Expr::In {
             expr: Box::new(Expr::Identifier(Ident::new("id"))),

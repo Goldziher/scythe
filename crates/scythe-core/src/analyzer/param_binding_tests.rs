@@ -1135,10 +1135,57 @@ fn parameter_typed_only_from_a_literal_is_weak() {
         ("SELECT COALESCE($1, 0) AS total;", &[(1, "0")]),
         ("SELECT COALESCE($1, $2, 'a') AS label;", &[(1, "'a'"), (2, "'a'")]),
         ("SELECT id FROM users WHERE $2 = 1 AND id = $1;", &[(2, "1")]),
+        ("SELECT id FROM users WHERE $1 > -1;", &[(1, "-1")]),
+        ("SELECT id FROM users WHERE $1 < +1.5;", &[(1, "+1.5")]),
+        ("SELECT id FROM users WHERE -1 < $1;", &[(1, "-1")]),
+        ("SELECT id FROM users WHERE $1 = (-1);", &[(1, "-1")]),
+        ("SELECT COALESCE($1, -1) AS total;", &[(1, "-1")]),
+        ("SELECT COALESCE($1, NULL, 0) AS total;", &[(1, "0")]),
+        ("SELECT COALESCE(NULL, $1, 'a') AS label;", &[(1, "'a'")]),
+        ("SELECT id FROM users WHERE $1 = NULL AND $1 > 0;", &[(1, "0")]),
     ];
     for (sql, expected) in cases {
         let expected: Vec<(i64, String)> = expected.iter().map(|(p, l)| (*p, l.to_string())).collect();
         assert_eq!(weak_params(sql), expected, "{sql}");
+    }
+}
+
+/// `(position, placeholder)` of every weak parameter of `sql` under `dialect`.
+fn weak_placeholders(dialect: SqlDialect, catalog: &Catalog, sql: &str) -> Vec<(i64, String)> {
+    let query = parse_query_with_dialect(&query_source(sql), &dialect).unwrap();
+    analyze(catalog, &query)
+        .unwrap_or_else(|err| panic!("{sql}: {err}"))
+        .weak_params
+        .into_iter()
+        .map(|weak| (weak.position, weak.placeholder))
+        .collect()
+}
+
+#[test]
+fn weak_parameter_records_the_placeholder_as_the_query_writes_it() {
+    let cases = [
+        (
+            SqlDialect::PostgreSQL,
+            catalog(),
+            "SELECT id FROM users WHERE id = $1 AND $2 > 0;",
+            vec![(2, "$2")],
+        ),
+        (
+            SqlDialect::MySQL,
+            mysql_catalog(),
+            "SELECT id FROM users WHERE id = ? AND ? > 0;",
+            vec![(2, "?")],
+        ),
+        (
+            SqlDialect::MySQL,
+            mysql_catalog(),
+            "SELECT COALESCE(?, 'x') AS label;",
+            vec![(1, "?")],
+        ),
+    ];
+    for (dialect, catalog, sql, expected) in cases {
+        let expected: Vec<(i64, String)> = expected.into_iter().map(|(p, t)| (p, t.to_string())).collect();
+        assert_eq!(weak_placeholders(dialect, &catalog, sql), expected, "{dialect:?} {sql}");
     }
 }
 
@@ -1151,7 +1198,9 @@ fn parameter_with_a_column_cast_or_annotation_is_not_weak() {
         "SELECT id FROM users WHERE $1::bigint > 0;",
         "SELECT COALESCE($1, email) AS label FROM users;",
         "SELECT COALESCE($1, email, 'none') AS label FROM users;",
-        "SELECT COALESCE($1, NULL, 0) AS total;",
+        "SELECT COALESCE($1, NULL, email) AS label FROM users;",
+        "SELECT COALESCE($1, -1, id) AS total FROM users;",
+        "SELECT id FROM users WHERE id > -1 AND $1 = id;",
         "UPDATE users SET email = $1 WHERE id = $2;",
     ] {
         assert!(weak_params(sql).is_empty(), "{sql}");
