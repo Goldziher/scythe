@@ -2,10 +2,18 @@
 //!
 //! A file changes it with `SET`, `SET LOCAL`, `RESET` and `set_config`, and
 //! `BEGIN` / `COMMIT` / `ROLLBACK` decide how long a change lasts. Each file
-//! starts from the configured path, so a path set in one file does not carry
-//! into the next.
+//! starts with no path, so a path set in one file does not carry into the
+//! next, and `DEFAULT` or `RESET` return to no path.
+//!
+//! `SAVEPOINT` and `ROLLBACK TO`, `DISCARD ALL` and `SET SESSION
+//! AUTHORIZATION` do not change the path being replayed.
 
-use crate::sql_scan::{LexOptions, Token, TokenKind, code_tokens};
+use crate::sql_scan::{LexOptions, Token, TokenKind, code_token_iter, code_tokens};
+
+/// The first keywords of the statements [`parse_search_path_event`] reads.
+const EVENT_KEYWORDS: [&str; 9] = [
+    "SET", "RESET", "SELECT", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
+];
 
 /// One statement that changes, or bounds the lifetime of a change to, the
 /// `search_path`.
@@ -13,7 +21,7 @@ use crate::sql_scan::{LexOptions, Token, TokenKind, code_tokens};
 pub(super) enum SearchPathEvent {
     /// `SET [LOCAL] search_path`, `RESET search_path` or `set_config`.
     Set {
-        /// `None` restores the configured path (`DEFAULT`, `RESET`).
+        /// `None` returns to no path (`DEFAULT`, `RESET`).
         schemas: Option<Vec<String>>,
         /// Whether the change ends with the transaction (`SET LOCAL`,
         /// `set_config(..., true)`).
@@ -27,9 +35,8 @@ pub(super) enum SearchPathEvent {
 
 /// The `search_path` of one file's replay: `None` is unset (names resolve as
 /// they do without one), an empty list is `''` (every name must be qualified).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct ReplaySearchPath {
-    configured: Option<Vec<String>>,
     /// The value a commit keeps.
     session: Option<Vec<String>>,
     /// The value in force: `session`, or a `SET LOCAL` value inside a
@@ -40,15 +47,6 @@ pub(super) struct ReplaySearchPath {
 }
 
 impl ReplaySearchPath {
-    pub(super) fn new(configured: Option<Vec<String>>) -> Self {
-        Self {
-            session: configured.clone(),
-            effective: configured.clone(),
-            configured,
-            transaction: None,
-        }
-    }
-
     /// The path in force.
     pub(super) fn current(&self) -> Option<Vec<String>> {
         self.effective.clone()
@@ -57,12 +55,11 @@ impl ReplaySearchPath {
     pub(super) fn apply(&mut self, event: SearchPathEvent) {
         match event {
             SearchPathEvent::Set { schemas, local } => {
-                let value = schemas.or_else(|| self.configured.clone());
                 if !local {
-                    self.session = value.clone();
-                    self.effective = value;
+                    self.session = schemas.clone();
+                    self.effective = schemas;
                 } else if self.transaction.is_some() {
-                    self.effective = value;
+                    self.effective = schemas;
                 }
             }
             SearchPathEvent::Begin => {
@@ -87,16 +84,16 @@ impl ReplaySearchPath {
 /// with a computed value, `COMMIT AND CHAIN`, `ROLLBACK TO SAVEPOINT`), which
 /// then replays as before.
 pub(super) fn parse_search_path_event(statement: &str) -> Option<SearchPathEvent> {
+    let leading = leading_keyword(statement)?;
+    if !EVENT_KEYWORDS.contains(&leading.as_str()) {
+        return None;
+    }
     let mut tokens = code_tokens(statement, LexOptions::POSTGRESQL);
     if tokens.last().is_some_and(|token| text(statement, token) == ";") {
         tokens.pop();
     }
-    let first = tokens.first()?;
-    if first.kind != TokenKind::Word {
-        return None;
-    }
     let keyword = |index: usize, word: &str| tokens.get(index).is_some_and(|token| token.is_keyword(statement, word));
-    match text(statement, first).to_ascii_uppercase().as_str() {
+    match leading.as_str() {
         "SET" => parse_set(statement, &tokens),
         "RESET" if keyword(1, "search_path") || keyword(1, "ALL") => Some(SearchPathEvent::Set {
             schemas: None,
@@ -193,16 +190,46 @@ fn schema_names(sql: &str, tokens: &[Token]) -> Option<Vec<String>> {
             }
             continue;
         }
-        let name = match token.kind {
-            TokenKind::Word => token_text.to_lowercase(),
-            TokenKind::Quoted => unquote(token_text)?.to_lowercase(),
-            TokenKind::Symbol => return None,
-        };
+        let name = schema_name(sql, token)?;
         if is_creatable_schema(&name) {
             schemas.push(name);
         }
     }
     is_well_formed.then_some(schemas)
+}
+
+/// The lowercase name a word or quoted token spells, or `None` for any other
+/// token.
+fn schema_name(sql: &str, token: &Token) -> Option<String> {
+    match token.kind {
+        TokenKind::Word => Some(text(sql, token).to_lowercase()),
+        TokenKind::Quoted => Some(unquote(text(sql, token))?.to_lowercase()),
+        TokenKind::Symbol => None,
+    }
+}
+
+/// The schema `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role]` creates,
+/// or `CREATE SCHEMA AUTHORIZATION role`, which is named after the role. `None`
+/// for any other statement.
+pub(super) fn parse_create_schema(statement: &str) -> Option<String> {
+    let tokens = code_tokens(statement, LexOptions::POSTGRESQL);
+    let keyword = |index: usize, word: &str| tokens.get(index).is_some_and(|token| token.is_keyword(statement, word));
+    if !(keyword(0, "CREATE") && keyword(1, "SCHEMA")) {
+        return None;
+    }
+    let after_if_not_exists = if keyword(2, "IF") && keyword(3, "NOT") && keyword(4, "EXISTS") {
+        5
+    } else {
+        2
+    };
+    let name = after_if_not_exists + usize::from(keyword(after_if_not_exists, "AUTHORIZATION"));
+    schema_name(statement, tokens.get(name)?)
+}
+
+/// The first keyword of `statement`, uppercased, without lexing the rest.
+fn leading_keyword(statement: &str) -> Option<String> {
+    let first = code_token_iter(statement, LexOptions::POSTGRESQL).next()?;
+    (first.kind == TokenKind::Word).then(|| text(statement, &first).to_ascii_uppercase())
 }
 
 /// Whether objects of a replayed file can live in `schema`. The `$user`
@@ -297,7 +324,7 @@ mod tests {
     }
 
     fn path(events: impl IntoIterator<Item = SearchPathEvent>) -> Option<Vec<String>> {
-        let mut path = ReplaySearchPath::new(None);
+        let mut path = ReplaySearchPath::default();
         for event in events {
             path.apply(event);
         }
@@ -354,11 +381,48 @@ mod tests {
     }
 
     #[test]
-    fn should_restore_the_configured_path_on_default() {
-        let mut path = ReplaySearchPath::new(Some(vec!["configured".to_string()]));
+    fn should_return_to_no_path_on_default() {
+        let mut path = ReplaySearchPath::default();
         path.apply(set(Some(&["app"]), false));
         assert_eq!(path.current(), Some(vec!["app".to_string()]));
         path.apply(set(None, false));
-        assert_eq!(path.current(), Some(vec!["configured".to_string()]));
+        assert_eq!(path.current(), None);
+    }
+
+    #[test]
+    fn should_not_read_other_statements_as_path_events() {
+        let cases = [
+            "CREATE TABLE begin (id int);",
+            "SELECT 1;",
+            "SELECT * FROM set_config;",
+            "SAVEPOINT s;",
+            "ROLLBACK TO s;",
+            "DISCARD ALL;",
+            "SET SESSION AUTHORIZATION app;",
+            "-- note\nCREATE TABLE t (id int);",
+            "'SET search_path = app'",
+            "",
+        ];
+        for statement in cases {
+            assert_eq!(parse_search_path_event(statement), None, "{statement}");
+        }
+    }
+
+    #[test]
+    fn should_name_the_schema_a_create_schema_statement_creates() {
+        let cases = [
+            ("CREATE SCHEMA app;", Some("app")),
+            ("create schema if not exists App;", Some("app")),
+            ("CREATE SCHEMA \"Tenant\" AUTHORIZATION owner;", Some("tenant")),
+            ("CREATE SCHEMA AUTHORIZATION owner;", Some("owner")),
+            ("CREATE SCHEMA IF NOT EXISTS AUTHORIZATION owner;", Some("owner")),
+            ("CREATE SCHEMA;", None),
+            ("CREATE SCHEMA IF NOT EXISTS;", None),
+            ("CREATE TABLE app.t (id int);", None),
+            ("DROP SCHEMA app;", None),
+        ];
+        for (statement, expected) in cases {
+            assert_eq!(parse_create_schema(statement).as_deref(), expected, "{statement}");
+        }
     }
 }

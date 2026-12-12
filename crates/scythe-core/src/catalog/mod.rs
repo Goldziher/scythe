@@ -5,11 +5,12 @@ mod search_path;
 pub(crate) mod type_normalizer;
 mod view_resolver;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterTypeOperation, AlterView, AlterViewOperation, ArgMode,
     ArrayElemTypeDef, ColumnOption, CreateFunction, DataType, DropBehavior, Expr, FunctionReturnType, GeneratedAs,
-    ObjectName, ObjectType, Query, SelectInto, SetExpr, Statement, TableConstraint, UserDefinedTypeRepresentation,
+    ObjectName, ObjectNamePart, ObjectType, Query, SelectInto, SetExpr, Statement, TableConstraint,
+    UserDefinedTypeRepresentation,
 };
 use sqlparser::parser::Parser;
 
@@ -18,7 +19,7 @@ use crate::errors::ScytheError;
 use crate::sql_scan::{LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask};
 
 use dependencies::Dependency;
-use search_path::{ReplaySearchPath, SearchPathEvent, parse_search_path_event};
+use search_path::{ReplaySearchPath, SearchPathEvent, parse_create_schema, parse_search_path_event};
 use type_normalizer::{
     ident_to_lower, normalize_data_type, object_name_part_key, object_name_to_key, object_name_to_raw_name,
 };
@@ -59,7 +60,14 @@ pub struct Catalog {
     /// unit tests, and any embedder that never had an engine string)
     /// behaving exactly as it did before this field existed.
     engine: Option<String>,
+    /// The schemas unqualified names resolve through, in order: set by
+    /// [`CatalogBuilder::search_path`], or, while a schema file is replayed, by
+    /// its `SET search_path` statements.
     search_path: Option<Vec<String>>,
+    /// The schemas the replayed files created (`public` always exists). An
+    /// unqualified `CREATE` goes to the first schema of the `search_path` that
+    /// is in this set.
+    created_schemas: AHashSet<String>,
     /// Views and materialized views created by DDL, keyed like `tables`. A
     /// `tables` entry without one here is a base table.
     views: AHashMap<String, ViewKind>,
@@ -76,11 +84,13 @@ pub struct Catalog {
 }
 
 /// One step of replaying a schema file: SQL for sqlparser, a `CREATE DOMAIN`
-/// statement scythe parses itself, or a statement that changes the
-/// `search_path` the following statements are replayed under.
+/// statement scythe parses itself, a `CREATE SCHEMA` (by the schema's name), or
+/// a statement that changes the `search_path` the following statements are
+/// replayed under.
 enum ReplayChunk {
     Sql(String),
     CreateDomain(String),
+    CreateSchema(String),
     SearchPath(SearchPathEvent),
 }
 
@@ -122,6 +132,7 @@ pub enum FunctionReturn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Function {
     pub arguments: Vec<FunctionArgument>,
     pub return_type: FunctionReturn,
@@ -133,12 +144,29 @@ pub struct Function {
 
 impl Function {
     /// A function whose overloads are told apart by the identity of the
-    /// declared argument types, for definitions that carry no parsed types.
-    pub(crate) fn from_declared_types(arguments: Vec<FunctionArgument>, return_type: FunctionReturn) -> Self {
+    /// declared spelling of its argument types. Output arguments are not part
+    /// of the signature. A catalog resolves the types it defines itself.
+    pub fn new(arguments: Vec<FunctionArgument>, return_type: FunctionReturn) -> Self {
+        let identities = arguments
+            .iter()
+            .map(|argument| type_identity(&argument.sql_type))
+            .collect();
+        Self::with_argument_identities(arguments, return_type, identities)
+    }
+
+    /// The one place a function's input identity is derived: `identities` is
+    /// the identity of every argument's type, in order, of which the output
+    /// arguments' are dropped.
+    pub(crate) fn with_argument_identities(
+        arguments: Vec<FunctionArgument>,
+        return_type: FunctionReturn,
+        identities: Vec<String>,
+    ) -> Self {
         let input_identity = arguments
             .iter()
-            .filter(|argument| argument.mode != FunctionArgumentMode::Out)
-            .map(|argument| type_identity(&argument.sql_type))
+            .zip(identities)
+            .filter(|(argument, _)| argument.mode != FunctionArgumentMode::Out)
+            .map(|(_, identity)| identity)
             .collect();
         Self {
             arguments,
@@ -231,6 +259,7 @@ impl Catalog {
             dialect: *dialect,
             engine: None,
             search_path: None,
+            created_schemas: AHashSet::new(),
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
             relation_names: AHashMap::new(),
@@ -244,12 +273,11 @@ impl Catalog {
         };
 
         let parser_dialect = dialect.to_sqlparser_dialect();
-        let configured_search_path = catalog.search_path.clone();
 
         for sql in schema_sql {
-            // Each file replays from the configured path: a `SET search_path`
-            // of one file does not carry into the next.
-            let mut replay_path = ReplaySearchPath::new(configured_search_path.clone());
+            // Each file replays with no path: a `SET search_path` of one file
+            // does not carry into the next.
+            let mut replay_path = ReplaySearchPath::default();
             catalog.search_path = replay_path.current();
             // Client lines go first: an apostrophe in `\! echo don't` would
             // otherwise open a string in the mask and hide a real down marker.
@@ -260,6 +288,9 @@ impl Catalog {
                 match chunk {
                     ReplayChunk::CreateDomain(statement) => {
                         catalog.try_parse_create_domain(&statement, dialect)?;
+                    }
+                    ReplayChunk::CreateSchema(schema) => {
+                        catalog.created_schemas.insert(schema);
                     }
                     ReplayChunk::SearchPath(event) => {
                         replay_path.apply(event);
@@ -279,7 +310,7 @@ impl Catalog {
             }
         }
 
-        catalog.search_path = configured_search_path;
+        catalog.search_path = None;
         Ok(catalog)
     }
 
@@ -416,10 +447,13 @@ impl Catalog {
     /// order. Statements that sqlparser cannot handle are taken out of the
     /// SQL handed to it: `CREATE DOMAIN` becomes a [`ReplayChunk::CreateDomain`]
     /// at its original position (so a later `DROP DOMAIN` or re-creation sees
-    /// the right definition); on PostgreSQL a statement that changes the
+    /// the right definition); `CREATE SCHEMA` becomes a
+    /// [`ReplayChunk::CreateSchema`] naming its schema (the statement itself
+    /// contributes nothing); on PostgreSQL a statement that changes the
     /// `search_path` becomes a [`ReplayChunk::SearchPath`] at its position;
-    /// `CREATE SCHEMA`, Oracle `CREATE SEQUENCE` and triggers contribute
-    /// nothing and are dropped.
+    /// Oracle `CREATE SEQUENCE` and triggers contribute nothing and are
+    /// dropped. A `BEGIN ATOMIC ... END` function body stays in its statement,
+    /// so its `END` is never read as a `COMMIT`.
     fn split_replay_chunks(sql: &str, dialect: &SqlDialect) -> Vec<ReplayChunk> {
         let mut chunks = Vec::new();
         let mut result = String::with_capacity(sql.len());
@@ -438,17 +472,17 @@ impl Catalog {
             let no_comments = Self::strip_leading_comments(trimmed);
             let upper = no_comments.to_uppercase();
             if upper.starts_with("CREATE DOMAIN") {
-                if !result.is_empty() {
-                    chunks.push(ReplayChunk::Sql(std::mem::take(&mut result)));
-                }
+                flush_sql(&mut chunks, &mut result);
                 chunks.push(ReplayChunk::CreateDomain(no_comments.to_string()));
             } else if upper.starts_with("CREATE SCHEMA") {
+                if let Some(schema) = parse_create_schema(no_comments) {
+                    flush_sql(&mut chunks, &mut result);
+                    chunks.push(ReplayChunk::CreateSchema(schema));
+                }
             } else if *dialect == SqlDialect::PostgreSQL
                 && let Some(event) = parse_search_path_event(no_comments)
             {
-                if !result.is_empty() {
-                    chunks.push(ReplayChunk::Sql(std::mem::take(&mut result)));
-                }
+                flush_sql(&mut chunks, &mut result);
                 chunks.push(ReplayChunk::SearchPath(event));
             } else if *dialect == SqlDialect::PostgreSQL && starts_with_words(no_comments, &["ALTER", "SEQUENCE"]) {
                 // ~keep A sequence contributes no columns or types, and
@@ -481,9 +515,7 @@ impl Catalog {
                 }
             }
         }
-        if !result.is_empty() {
-            chunks.push(ReplayChunk::Sql(result));
-        }
+        flush_sql(&mut chunks, &mut result);
         chunks
     }
 
@@ -767,9 +799,13 @@ impl Catalog {
     /// Split SQL text into top-level statements by semicolons, preserving
     /// the semicolons and whitespace in the returned fragments. A `;` inside
     /// a string, quoted identifier, comment or (where `options` allow them)
-    /// dollar-quoted body does not split.
+    /// dollar-quoted body does not split, nor does one inside a
+    /// `BEGIN ATOMIC ... END` function body.
     fn split_top_level_statements(sql: &str, options: LexOptions) -> Vec<&str> {
-        let outside = sql_outside_mask(sql, options);
+        let mut outside = sql_outside_mask(sql, options);
+        for body in atomic_body_spans(sql, options) {
+            outside[body].fill(false);
+        }
         let mut statements = Vec::new();
         let mut start = 0;
         for (index, byte) in sql.bytes().enumerate() {
@@ -993,7 +1029,7 @@ impl Catalog {
                 self.process_create_view(cv.name, cv.columns, *cv.query, cv.materialized, dialect)
             }
             Statement::AlterView(alter) => self.process_alter_view(alter, dialect),
-            Statement::CreateFunction(function) => self.process_create_function(function, dialect),
+            Statement::CreateFunction(function) => self.process_create_function(function),
             Statement::Query(query) => self.process_select_into(*query, dialect),
             Statement::Drop {
                 object_type,
@@ -1004,7 +1040,7 @@ impl Catalog {
             } => self.process_drop(&object_type, if_exists, &names, cascade),
             Statement::DropFunction(drop) => {
                 let cascade = drop.drop_behavior == Some(DropBehavior::Cascade);
-                self.process_drop_function(drop.func_desc, cascade, dialect)
+                self.process_drop_function(drop.func_desc, cascade)
             }
             Statement::DropDomain(drop) => {
                 let cascade = drop.drop_behavior == Some(DropBehavior::Cascade);
@@ -1016,8 +1052,8 @@ impl Catalog {
 
     /// Whether a table or view already holds the name a `CREATE` of `key`
     /// would give it. In PostgreSQL an unqualified name is created in the
-    /// default schema (`public`, or the first schema of the search path), so a
-    /// relation of another schema does not hold it. Other dialects register
+    /// schema [`Self::creation_schema`] names, so a relation of another schema
+    /// does not hold it. Other dialects register
     /// names as written, so only the exact key holds it.
     fn has_relation_created_as(&self, key: &str) -> bool {
         self.relation_created_as(key).is_some()
@@ -1028,7 +1064,7 @@ impl Catalog {
     fn relation_created_as(&self, key: &str) -> Option<String> {
         let scope = self.scope();
         let key = if scope.dialect == SqlDialect::PostgreSQL && !key.contains('.') {
-            format!("{}.{key}", default_schema(scope.search_path))
+            format!("{}.{key}", self.creation_schema())
         } else {
             key.to_string()
         };
@@ -1049,7 +1085,8 @@ impl Catalog {
     ///
     /// On PostgreSQL the views that read a dropped object are dropped with it
     /// under `CASCADE`, and without it make the drop an error (see
-    /// [`Self::drop_dependent_views`]).
+    /// [`Self::views_to_drop`]). Every name of the statement is checked before
+    /// any is removed, so a refused drop changes nothing.
     fn process_drop(
         &mut self,
         object_type: &ObjectType,
@@ -1057,38 +1094,54 @@ impl Catalog {
         names: &[ObjectName],
         cascade: bool,
     ) -> Result<(), ScytheError> {
-        let relation_target = relation_drop_target(object_type);
-        let being_dropped: Vec<String> = if relation_target.is_some() {
-            names
-                .iter()
-                .filter_map(|name| resolve_ddl_key(&self.tables, &object_name_to_key(name), self.scope()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        for name in names {
-            let key = object_name_to_key(name);
-            if let Some((view_kind, label)) = relation_target {
-                self.drop_relation(&key, view_kind, label, if_exists, cascade, &being_dropped)?;
-            } else if matches!(object_type, ObjectType::Type) {
-                self.drop_type(&key, cascade)?;
-            }
+        if let Some((view_kind, label)) = relation_drop_target(object_type) {
+            return self.drop_relations(view_kind, label, names, if_exists, cascade);
+        }
+        if matches!(object_type, ObjectType::Type) {
+            return self.drop_types(names, cascade);
         }
         Ok(())
     }
 
-    fn drop_relation(
+    fn drop_relations(
         &mut self,
+        view_kind: Option<ViewKind>,
+        label: &str,
+        names: &[ObjectName],
+        if_exists: bool,
+        cascade: bool,
+    ) -> Result<(), ScytheError> {
+        let being_dropped: Vec<String> = names
+            .iter()
+            .filter_map(|name| resolve_ddl_key(&self.tables, &object_name_to_key(name), self.scope()))
+            .collect();
+        let mut removals = Vec::new();
+        for name in names {
+            let key = object_name_to_key(name);
+            let removal = self.plan_relation_drop(&key, view_kind, label, if_exists, cascade, &being_dropped)?;
+            removals.extend(removal);
+        }
+        for removal in removals {
+            self.remove_views(&removal.views);
+            self.remove_relation(&removal.key);
+        }
+        Ok(())
+    }
+
+    /// What dropping the relation `key` removes, or `None` when `IF EXISTS`
+    /// lets a missing one pass.
+    fn plan_relation_drop(
+        &self,
         key: &str,
         view_kind: Option<ViewKind>,
         label: &str,
         if_exists: bool,
         cascade: bool,
         being_dropped: &[String],
-    ) -> Result<(), ScytheError> {
+    ) -> Result<Option<Removal>, ScytheError> {
         let Some(resolved) = resolve_ddl_key(&self.tables, key, self.scope()) else {
             return if if_exists {
-                Ok(())
+                Ok(None)
             } else {
                 Err(ScytheError::unknown_table(key))
             };
@@ -1096,14 +1149,13 @@ impl Catalog {
         if self.views.get(&resolved).copied() != view_kind {
             return Err(ScytheError::wrong_relation_kind(key, label));
         }
-        self.drop_dependent_views(
+        let views = self.views_to_drop(
             &Dependency::Relation(resolved.clone()),
             &format!("{label} \"{key}\""),
             cascade,
             being_dropped,
         )?;
-        self.remove_relation(&resolved);
-        Ok(())
+        Ok(Some(Removal { key: resolved, views }))
     }
 
     /// Remove the table or view registered as `key`, and what the catalog
@@ -1128,45 +1180,66 @@ impl Catalog {
     /// share one namespace, so the name resolves to one key across all three:
     /// an unqualified name never names two types of different schemas.
     fn resolve_type(&self, name: &str) -> Option<String> {
-        let type_keys: AHashMap<String, ()> = self
+        let is_type = |key: &str| {
+            self.enums.contains_key(key) || self.composites.contains_key(key) || self.domains.contains_key(key)
+        };
+        let keys = self
             .enums
             .keys()
             .chain(self.composites.keys())
-            .chain(self.domains.keys())
-            .map(|type_key| (type_key.clone(), ()))
-            .collect();
-        resolve_ddl_key(&type_keys, name, self.scope())
+            .chain(self.domains.keys());
+        resolve_ddl_key_among(keys, is_type, name, self.scope())
     }
 
-    /// Apply `DROP TYPE`, which removes the one type the name resolves to.
-    fn drop_type(&mut self, key: &str, cascade: bool) -> Result<(), ScytheError> {
-        let Some(resolved) = self.resolve_type(key) else {
-            return Ok(());
-        };
-        self.drop_dependent_views(
-            &Dependency::Type(resolved.clone()),
-            &format!("type \"{key}\""),
-            cascade,
-            &[],
-        )?;
-        self.enums.remove(&resolved);
-        self.enum_names.remove(&resolved);
-        self.composites.remove(&resolved);
-        self.composite_names.remove(&resolved);
-        self.remove_domain(&resolved);
+    /// The key of the domain `name` resolves to.
+    fn resolve_domain(&self, name: &ObjectName) -> Option<String> {
+        self.resolve_type(&object_name_to_key(name))
+            .filter(|key| self.domains.contains_key(key))
+    }
+
+    /// Apply `DROP TYPE`, which removes the one type each name resolves to.
+    fn drop_types(&mut self, names: &[ObjectName], cascade: bool) -> Result<(), ScytheError> {
+        let mut removals = Vec::new();
+        for name in names {
+            let key = object_name_to_key(name);
+            let Some(resolved) = self.resolve_type(&key) else {
+                continue;
+            };
+            let views = self.views_to_drop(
+                &Dependency::Type(resolved.clone()),
+                &format!("type \"{key}\""),
+                cascade,
+                &[],
+            )?;
+            removals.push(Removal { key: resolved, views });
+        }
+        for removal in removals {
+            self.remove_views(&removal.views);
+            self.remove_type(&removal.key);
+        }
         Ok(())
+    }
+
+    /// Remove the enum, composite type or domain registered as `resolved`.
+    fn remove_type(&mut self, resolved: &str) {
+        self.enums.remove(resolved);
+        self.enum_names.remove(resolved);
+        self.composites.remove(resolved);
+        self.composite_names.remove(resolved);
+        self.remove_domain(resolved);
     }
 
     fn process_drop_domain(&mut self, key: &str, cascade: bool) -> Result<(), ScytheError> {
         let Some(resolved) = resolve_ddl_key(&self.domains, key, self.scope()) else {
             return Ok(());
         };
-        self.drop_dependent_views(
+        let views = self.views_to_drop(
             &Dependency::Type(resolved.clone()),
             &format!("domain \"{key}\""),
             cascade,
             &[],
         )?;
+        self.remove_views(&views);
         self.remove_domain(&resolved);
         Ok(())
     }
@@ -1179,66 +1252,79 @@ impl Catalog {
 
     /// Apply `DROP FUNCTION`. A signature removes the overload with that
     /// input signature, from the first schema that has one; a bare name
-    /// removes every overload of the function it resolves to. Views that call
-    /// the function are settled when its last overload goes: while another
-    /// overload remains, which one a view calls is not recorded.
+    /// removes the one overload of the function it resolves to, and is an
+    /// error when there are several, as in PostgreSQL. Every name of the
+    /// statement is checked before any overload is removed. A function never
+    /// refuses a drop because a view calls it, but `CASCADE` removes the views
+    /// that call it when its last overload goes: while another overload
+    /// remains, which one a view calls is not recorded.
     fn process_drop_function(
         &mut self,
         descriptors: Vec<sqlparser::ast::FunctionDesc>,
         cascade: bool,
-        dialect: &SqlDialect,
     ) -> Result<(), ScytheError> {
-        for descriptor in descriptors {
-            let key = object_name_to_key(&descriptor.name);
-            let Some(arguments) = descriptor.args else {
-                if let Some(resolved) = resolve_ddl_key(&self.functions, &key, self.scope()) {
-                    self.drop_overloads(&resolved, &key, None, cascade)?;
-                }
-                continue;
-            };
-            let identity: Vec<String> = arguments
-                .iter()
-                .filter(|argument| !matches!(argument.mode, Some(ArgMode::Out)))
-                .map(|argument| function_type_identity(&argument.data_type, &self.domains, *dialect))
-                .collect();
-            let has_signature =
-                |overloads: &Vec<Function>| overloads.iter().any(|function| function.input_identity == identity);
-            let Some(resolved) = resolve_ddl_key_matching(&self.functions, &key, self.scope(), has_signature) else {
-                continue;
-            };
-            self.drop_overloads(&resolved, &key, Some(identity.as_slice()), cascade)?;
+        let targets = descriptors
+            .iter()
+            .map(|descriptor| self.function_drop_target(descriptor))
+            .collect::<Result<Vec<_>, _>>()?;
+        for target in targets.into_iter().flatten() {
+            self.drop_overloads(&target, cascade);
         }
         Ok(())
     }
 
-    /// Remove the overloads of the function registered as `resolved` whose
-    /// input identity is `identity`, or every overload when it is `None`.
-    fn drop_overloads(
-        &mut self,
-        resolved: &str,
-        key: &str,
-        identity: Option<&[String]>,
-        cascade: bool,
-    ) -> Result<(), ScytheError> {
-        let keeps = |function: &Function| identity.is_some_and(|identity| function.input_identity != identity);
-        let remaining = self.functions.get(resolved).map_or(0, |overloads| {
-            overloads.iter().filter(|function| keeps(function)).count()
-        });
-        if remaining == 0 {
-            self.drop_dependent_views(
-                &Dependency::Function(resolved.to_string()),
-                &format!("function \"{key}\""),
-                cascade,
-                &[],
-            )?;
-        }
-        if let Some(overloads) = self.functions.get_mut(resolved) {
-            overloads.retain(|function| keeps(function));
-            if overloads.is_empty() {
-                self.functions.remove(resolved);
+    /// The overloads a `DROP FUNCTION` descriptor names, or `None` when the
+    /// catalog has none of them.
+    fn function_drop_target(
+        &self,
+        descriptor: &sqlparser::ast::FunctionDesc,
+    ) -> Result<Option<FunctionDropTarget>, ScytheError> {
+        let key = object_name_to_key(&descriptor.name);
+        let Some(arguments) = &descriptor.args else {
+            let Some(resolved) = resolve_ddl_key(&self.functions, &key, self.scope()) else {
+                return Ok(None);
+            };
+            if self.functions.get(&resolved).map_or(0, Vec::len) > 1 {
+                return Err(ScytheError::syntax(format!("function name \"{key}\" is not unique")));
             }
+            return Ok(Some(FunctionDropTarget {
+                key: resolved,
+                identity: None,
+            }));
+        };
+        let identity: Vec<String> = arguments
+            .iter()
+            .filter(|argument| !matches!(argument.mode, Some(ArgMode::Out)))
+            .map(|argument| self.function_type_identity(&argument.data_type))
+            .collect();
+        let has_signature =
+            |overloads: &Vec<Function>| overloads.iter().any(|function| function.input_identity == identity);
+        let resolved = resolve_ddl_key_matching(&self.functions, &key, self.scope(), has_signature);
+        Ok(resolved.map(|key| FunctionDropTarget {
+            key,
+            identity: Some(identity),
+        }))
+    }
+
+    /// Remove the overloads `target` names, and with `cascade`, when none is
+    /// left, the views that call the function.
+    fn drop_overloads(&mut self, target: &FunctionDropTarget, cascade: bool) {
+        let keeps = |function: &Function| {
+            target
+                .identity
+                .as_ref()
+                .is_some_and(|identity| function.input_identity != *identity)
+        };
+        let Some(overloads) = self.functions.get_mut(&target.key) else {
+            return;
+        };
+        overloads.retain(|function| keeps(function));
+        if !overloads.is_empty() {
+            return;
         }
-        Ok(())
+        self.functions.remove(&target.key);
+        let views = self.views_calling(&target.key, cascade);
+        self.remove_views(&views);
     }
 
     /// `SELECT ... INTO <name>` (PostgreSQL) creates a table with the
@@ -1269,76 +1355,152 @@ impl Catalog {
         Ok(())
     }
 
-    fn process_create_function(&mut self, definition: CreateFunction, dialect: &SqlDialect) -> Result<(), ScytheError> {
+    fn process_create_function(&mut self, definition: CreateFunction) -> Result<(), ScytheError> {
         let key = self.creation_key(&definition.name)?;
-        let mut arguments = Vec::new();
-        let mut input_identity = Vec::new();
-        for argument in definition.args.unwrap_or_default() {
-            let sql_type = function_sql_type(&argument.data_type, &self.domains, *dialect);
-            let mode = match argument.mode {
-                None | Some(ArgMode::In) => FunctionArgumentMode::In,
-                Some(ArgMode::Out) => FunctionArgumentMode::Out,
-                Some(ArgMode::InOut) => FunctionArgumentMode::InOut,
-                Some(ArgMode::Variadic) => FunctionArgumentMode::Variadic,
-            };
-            if mode != FunctionArgumentMode::Out {
-                input_identity.push(function_type_identity(&argument.data_type, &self.domains, *dialect));
+        let Some(function) = self.declared_function(&definition) else {
+            return Ok(());
+        };
+        let replaces = definition.or_replace || definition.or_alter;
+        let existing = self.functions.get(&key).and_then(|overloads| {
+            overloads
+                .iter()
+                .position(|existing| existing.input_identity == function.input_identity)
+        });
+        let Some(index) = existing else {
+            self.functions.entry(key).or_default().push(function);
+            return Ok(());
+        };
+        if replaces {
+            let keeps_return_type = self
+                .functions
+                .get(&key)
+                .and_then(|overloads| overloads.get(index))
+                .is_some_and(|existing| self.has_same_return_type(existing, &function));
+            if !keeps_return_type {
+                return Err(ScytheError::syntax(format!(
+                    "cannot change return type of existing function \"{key}\""
+                )));
             }
-            arguments.push(FunctionArgument {
-                name: argument.name.map(|name| ident_to_lower(&name)),
-                sql_type,
-                mode,
-                has_default: argument.default_expr.is_some(),
-            });
+            self.functions.entry(key).or_default()[index] = function;
+        } else if !definition.if_not_exists {
+            return Err(ScytheError::syntax(format!(
+                "function \"{key}\" with the same input signature already exists"
+            )));
         }
+        Ok(())
+    }
 
-        let output_columns = arguments
+    /// The function a `CREATE FUNCTION` declares, or `None` when it names no
+    /// return type.
+    fn declared_function(&self, definition: &CreateFunction) -> Option<Function> {
+        let declared = definition.args.as_deref().unwrap_or_default();
+        let arguments: Vec<FunctionArgument> = declared
             .iter()
-            .filter(|argument| matches!(argument.mode, FunctionArgumentMode::Out | FunctionArgumentMode::InOut))
-            .enumerate()
-            .map(|(index, argument)| FunctionResultColumn {
-                name: argument.name.clone().unwrap_or_else(|| format!("column{}", index + 1)),
-                sql_type: argument.sql_type.clone(),
-                nullable: true,
+            .map(|argument| FunctionArgument {
+                name: argument.name.as_ref().map(ident_to_lower),
+                sql_type: self.function_sql_type(&argument.data_type),
+                mode: argument_mode(argument.mode.as_ref()),
+                has_default: argument.default_expr.is_some(),
             })
-            .collect::<Vec<_>>();
-        let return_type = if !output_columns.is_empty() {
+            .collect();
+        let identities = declared
+            .iter()
+            .map(|argument| self.function_type_identity(&argument.data_type))
+            .collect();
+        let output_columns = output_columns(&arguments);
+        let return_type = if output_columns.is_empty() {
+            match definition.return_type.as_ref()? {
+                FunctionReturnType::DataType(data_type) => FunctionReturn::Scalar {
+                    sql_type: self.function_sql_type(data_type),
+                },
+                FunctionReturnType::SetOf(data_type) => FunctionReturn::SetOf {
+                    sql_type: self.function_sql_type(data_type),
+                },
+            }
+        } else {
             FunctionReturn::Table {
                 columns: output_columns,
             }
-        } else {
-            match definition.return_type {
-                Some(FunctionReturnType::DataType(data_type)) => FunctionReturn::Scalar {
-                    sql_type: function_sql_type(&data_type, &self.domains, *dialect),
-                },
-                Some(FunctionReturnType::SetOf(data_type)) => FunctionReturn::SetOf {
-                    sql_type: function_sql_type(&data_type, &self.domains, *dialect),
-                },
-                None => return Ok(()),
-            }
         };
+        Some(Function::with_argument_identities(arguments, return_type, identities))
+    }
 
-        let function = Function {
-            arguments,
-            return_type,
-            input_identity,
-        };
-        let overloads = self.functions.entry(key.clone()).or_default();
-        if let Some(index) = overloads
-            .iter()
-            .position(|existing| existing.input_identity == function.input_identity)
-        {
-            if definition.or_replace || definition.or_alter {
-                overloads[index] = function;
-            } else if !definition.if_not_exists {
-                return Err(ScytheError::syntax(format!(
-                    "function \"{key}\" with the same input signature already exists"
-                )));
-            }
-        } else {
-            overloads.push(function);
+    /// Whether `replacement` returns the type `existing` does, which
+    /// `CREATE OR REPLACE FUNCTION` requires. Types are compared by identity,
+    /// so `varchar(10)` and `varchar(20)` are the same return type.
+    fn has_same_return_type(&self, existing: &Function, replacement: &Function) -> bool {
+        self.return_identity(&existing.return_type) == self.return_identity(&replacement.return_type)
+    }
+
+    /// What identifies the type a function returns: the shape of the result
+    /// and the identity of its types (and, for a row, its column names).
+    fn return_identity(&self, return_type: &FunctionReturn) -> (&'static str, Vec<String>) {
+        match return_type {
+            FunctionReturn::Scalar { sql_type } => ("scalar", vec![self.declared_type_identity(sql_type)]),
+            FunctionReturn::SetOf { sql_type } => ("setof", vec![self.declared_type_identity(sql_type)]),
+            FunctionReturn::Table { columns } => (
+                "table",
+                columns
+                    .iter()
+                    .flat_map(|column| [column.name.clone(), self.declared_type_identity(&column.sql_type)])
+                    .collect(),
+            ),
         }
-        Ok(())
+    }
+
+    /// The type of a function argument as the catalog records it. A domain is
+    /// named by the key it is registered under, so `d` and `public.d` are the
+    /// same type and a domain stays distinct from its base type.
+    fn function_sql_type(&self, data_type: &DataType) -> String {
+        let normalized = || normalize_data_type(data_type, &self.domains, self.dialect).0;
+        match data_type {
+            DataType::Custom(name, _) => self.resolve_domain(name).unwrap_or_else(normalized),
+            DataType::Array(element) => {
+                let Some(inner) = array_element_type(element) else {
+                    return "unknown[]".to_string();
+                };
+                match inner {
+                    DataType::Custom(name, _) => self
+                        .resolve_domain(name)
+                        .map_or_else(normalized, |key| format!("{key}[]")),
+                    _ => normalized(),
+                }
+            }
+            _ => normalized(),
+        }
+    }
+
+    /// The identity PostgreSQL gives an argument type when it tells overloads
+    /// apart: the type without its typmod (`varchar(10)` is `varchar`,
+    /// `numeric(10,2)` is `numeric`), with aliases folded (`int4` is `integer`),
+    /// array dimensions ignored, and `varchar` kept apart from `text` and
+    /// `"char"` from `char`. An enum, composite type or domain of the catalog
+    /// is its registered key, however the name is spelled, so `mood` and
+    /// `app.mood` are one type when the `search_path` makes them so.
+    fn function_type_identity(&self, data_type: &DataType) -> String {
+        match data_type {
+            DataType::Varchar(_) | DataType::CharVarying(_) | DataType::CharacterVarying(_) => "varchar".to_string(),
+            DataType::Array(element) => match array_element_type(element) {
+                Some(inner) => format!("{}[]", self.function_type_identity(inner).trim_end_matches("[]")),
+                None => "unknown[]".to_string(),
+            },
+            DataType::Custom(name, _) if is_internal_char(name) => INTERNAL_CHAR_IDENTITY.to_string(),
+            DataType::Custom(name, _) => self
+                .resolve_type(&object_name_to_key(name))
+                .unwrap_or_else(|| type_identity(&self.function_sql_type(data_type))),
+            other => type_identity(&self.function_sql_type(other)),
+        }
+    }
+
+    /// [`Self::function_type_identity`] for a type known only by its SQL
+    /// spelling, as an inspected database reports it.
+    fn declared_type_identity(&self, sql_type: &str) -> String {
+        let lower = sql_type.trim().to_lowercase();
+        let (element, dimensions) = lower
+            .split_once('[')
+            .map_or((lower.as_str(), ""), |(element, _)| (element.trim(), "[]"));
+        self.resolve_type(element)
+            .map_or_else(|| type_identity(sql_type), |key| format!("{key}{dimensions}"))
     }
 
     fn process_create_table(
@@ -1835,8 +1997,8 @@ impl Catalog {
     }
 
     /// The key an object created under `key` is registered under. On
-    /// PostgreSQL an unqualified name belongs to the first schema of the
-    /// `search_path` in force while a file is replayed; without a path it is
+    /// PostgreSQL an unqualified name belongs to the schema
+    /// [`Self::creation_schema`] names; without a `search_path` it is
     /// registered as written. An empty path (`pg_dump` sets one) has no schema
     /// to create in, so an unqualified name is an error, as in PostgreSQL.
     /// Other dialects register names as written.
@@ -1846,11 +2008,29 @@ impl Catalog {
         }
         match self.search_path.as_deref() {
             None => Ok(key),
-            Some([schema, ..]) => Ok(format!("{schema}.{key}")),
             Some([]) => Err(ScytheError::syntax(format!(
                 "no schema has been selected to create \"{key}\" in"
             ))),
+            Some(_) => Ok(format!("{}.{key}", self.creation_schema())),
         }
+    }
+
+    /// The schema an unqualified `CREATE` goes to: the first schema of the
+    /// `search_path` that exists (`public`, or one a replayed file created).
+    /// When none of them is known to exist, the first one named: schemas can
+    /// come from outside the files. `"$user"`, `pg_catalog` and `pg_temp` are
+    /// not on the path (see [`ReplaySearchPath`]). Without a path it is
+    /// `public`.
+    fn creation_schema(&self) -> &str {
+        let path = self.search_path.as_deref().unwrap_or_default();
+        path.iter()
+            .find(|schema| self.schema_exists(schema))
+            .or_else(|| path.first())
+            .map_or(DEFAULT_SCHEMA, String::as_str)
+    }
+
+    fn schema_exists(&self, schema: &str) -> bool {
+        schema == DEFAULT_SCHEMA || self.created_schemas.contains(schema)
     }
 }
 
@@ -1886,74 +2066,99 @@ fn array_element_type(element: &ArrayElemTypeDef) -> Option<&DataType> {
     }
 }
 
-/// The type of a function argument as the catalog records it. A domain is
-/// named by the key it is registered under, so `d` and `public.d` are the same
-/// type and a domain stays distinct from its base type.
-fn function_sql_type(data_type: &DataType, domains: &AHashMap<String, DomainDef>, dialect: SqlDialect) -> String {
-    let domain_key = |name: &ObjectName| resolve_ddl_key(domains, &object_name_to_key(name), Scope::new(None, dialect));
-    match data_type {
-        DataType::Custom(name, _) => {
-            domain_key(name).unwrap_or_else(|| normalize_data_type(data_type, domains, dialect).0)
-        }
-        DataType::Array(element) => {
-            let Some(inner) = array_element_type(element) else {
-                return "unknown[]".to_string();
-            };
-            if let DataType::Custom(name, _) = inner
-                && let Some(key) = domain_key(name)
-            {
-                return format!("{key}[]");
-            }
-            normalize_data_type(data_type, domains, dialect).0
-        }
-        _ => normalize_data_type(data_type, domains, dialect).0,
+/// What a validated `DROP` removes: the object registered as `key` and the
+/// views dropped with it.
+struct Removal {
+    key: String,
+    views: Vec<String>,
+}
+
+/// The overloads a `DROP FUNCTION` names: those of the function registered as
+/// `key` with the input `identity`, or every overload when it is `None`.
+struct FunctionDropTarget {
+    key: String,
+    identity: Option<Vec<String>>,
+}
+
+fn argument_mode(mode: Option<&ArgMode>) -> FunctionArgumentMode {
+    match mode {
+        None | Some(ArgMode::In) => FunctionArgumentMode::In,
+        Some(ArgMode::Out) => FunctionArgumentMode::Out,
+        Some(ArgMode::InOut) => FunctionArgumentMode::InOut,
+        Some(ArgMode::Variadic) => FunctionArgumentMode::Variadic,
     }
 }
 
-/// The identity PostgreSQL gives an argument type when it tells overloads
-/// apart: the type without its typmod (`varchar(10)` is `varchar`,
-/// `numeric(10,2)` is `numeric`), with aliases folded (`int4` is `integer`),
-/// array dimensions ignored, and `varchar` kept apart from `text`. A domain
-/// stays distinct from its base type.
-fn function_type_identity(data_type: &DataType, domains: &AHashMap<String, DomainDef>, dialect: SqlDialect) -> String {
-    match data_type {
-        DataType::Varchar(_) | DataType::CharVarying(_) | DataType::CharacterVarying(_) => "varchar".to_string(),
-        DataType::Array(element) => match array_element_type(element) {
-            Some(inner) => format!(
-                "{}[]",
-                function_type_identity(inner, domains, dialect).trim_end_matches("[]")
-            ),
-            None => "unknown[]".to_string(),
-        },
-        other => type_identity(&function_sql_type(other, domains, dialect)),
-    }
+/// The columns a function with output arguments returns: its `OUT` and `INOUT`
+/// arguments, unnamed ones as `column<N>`.
+fn output_columns(arguments: &[FunctionArgument]) -> Vec<FunctionResultColumn> {
+    arguments
+        .iter()
+        .filter(|argument| matches!(argument.mode, FunctionArgumentMode::Out | FunctionArgumentMode::InOut))
+        .enumerate()
+        .map(|(index, argument)| FunctionResultColumn {
+            name: argument.name.clone().unwrap_or_else(|| format!("column{}", index + 1)),
+            sql_type: argument.sql_type.clone(),
+            nullable: true,
+        })
+        .collect()
 }
 
-/// [`function_type_identity`] for a type known only by its SQL spelling, as an
-/// inspected database reports it: the typmod dropped, aliases folded, array
-/// dimensions ignored.
+/// The identity of the internal one-byte type `"char"`, which is not `char`
+/// (`bpchar`).
+const INTERNAL_CHAR_IDENTITY: &str = "\"char\"";
+
+/// Whether `name` is the quoted `"char"` (optionally schema-qualified).
+fn is_internal_char(name: &ObjectName) -> bool {
+    matches!(name.0.last(), Some(ObjectNamePart::Identifier(ident))
+        if ident.quote_style.is_some() && ident.value == "char")
+}
+
+/// The largest `float(p)` precision that is `real`; a larger one is `double
+/// precision`.
+const REAL_MAX_FLOAT_PRECISION: u32 = 24;
+
+/// The identity of a type known only by its SQL spelling, as an inspected
+/// database reports it: the typmod dropped, aliases folded, array dimensions
+/// ignored. `float(p)` is `real` up to `REAL_MAX_FLOAT_PRECISION` and `double
+/// precision` above it, and `"char"` stays apart from `char`. Types the
+/// catalog defines are not known here; see `Catalog::declared_type_identity`.
 fn type_identity(sql_type: &str) -> String {
     let lower = sql_type.trim().to_lowercase();
     let (element, is_array) = match lower.split_once('[') {
         Some((element, _)) => (element, true),
         None => (lower.as_str(), false),
     };
-    let without_typmod = match element.split_once('(') {
-        Some((before, after)) => {
-            let rest = after.split_once(')').map_or("", |(_, rest)| rest);
-            format!("{before}{rest}")
-        }
-        None => element.to_string(),
-    };
+    let (without_typmod, typmod) = split_typmod(element);
     let name = without_typmod.trim();
     let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
-    let canonical = match name {
+    let canonical = canonical_type_name(name, typmod);
+    if is_array {
+        format!("{canonical}[]")
+    } else {
+        canonical.to_string()
+    }
+}
+
+/// `element` without its parenthesised typmod, and the typmod's text.
+fn split_typmod(element: &str) -> (String, Option<&str>) {
+    let Some((before, after)) = element.split_once('(') else {
+        return (element.to_string(), None);
+    };
+    let (typmod, rest) = after.split_once(')').unwrap_or((after, ""));
+    (format!("{before}{rest}"), Some(typmod.trim()))
+}
+
+/// The one name PostgreSQL knows the type `name` (lowercase, no typmod) by.
+fn canonical_type_name<'a>(name: &'a str, typmod: Option<&str>) -> &'a str {
+    match name {
         "int" | "int4" => "integer",
         "int2" => "smallint",
         "int8" => "bigint",
         "bool" => "boolean",
         "float4" => "real",
         "float8" => "double precision",
+        "float" => float_name(typmod),
         "character varying" | "varchar" => "varchar",
         "character" | "bpchar" => "char",
         "decimal" | "dec" => "numeric",
@@ -1963,11 +2168,15 @@ fn type_identity(sql_type: &str) -> String {
         "time without time zone" => "time",
         "bit varying" => "varbit",
         other => other,
-    };
-    if is_array {
-        format!("{canonical}[]")
-    } else {
-        canonical.to_string()
+    }
+}
+
+/// What `float` or `float(p)` is: `real` for a precision of up to
+/// `REAL_MAX_FLOAT_PRECISION` bits, else `double precision`.
+fn float_name(typmod: Option<&str>) -> &'static str {
+    match typmod.and_then(|precision| precision.parse::<u32>().ok()) {
+        Some(precision) if precision <= REAL_MAX_FLOAT_PRECISION => "real",
+        _ => "double precision",
     }
 }
 
@@ -2097,30 +2306,40 @@ fn resolve_key_matching<T>(
     scope: Scope<'_>,
     accept: impl Fn(&T) -> bool,
 ) -> Option<String> {
+    let accepted = |key: &str| map.get(key).is_some_and(&accept);
+    resolve_key_among(map.keys(), accepted, name, scope)
+}
+
+/// [`resolve_key_matching`] over any set of keys: `keys` are the registered
+/// ones, and `accepted` tells whether a key is registered (and approved). One
+/// resolution serves several maps that share a namespace.
+fn resolve_key_among<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    accepted: impl Fn(&str) -> bool,
+    name: &str,
+    scope: Scope<'_>,
+) -> Option<String> {
     let lower = name.to_lowercase();
-    let accepted = |key: &String| map.get(key).is_some_and(&accept);
     if accepted(&lower) {
         return Some(lower);
     }
     let postgres = scope.dialect == SqlDialect::PostgreSQL;
     if let Some((schema, bare)) = lower.split_once('.') {
-        let bare = bare.to_string();
         let bare_registration = postgres && !bare.contains('.') && is_default_schema(schema, scope.search_path);
-        return (bare_registration && accepted(&bare)).then_some(bare);
+        return (bare_registration && accepted(bare)).then(|| bare.to_string());
     }
     if let Some(search_path) = scope.search_path {
         return search_path
             .iter()
             .map(|schema| format!("{schema}.{lower}"))
-            .find(|key| accepted(key));
+            .find(|key| accepted(key.as_str()));
     }
     let public = format!("{DEFAULT_SCHEMA}.{lower}");
     if postgres && accepted(&public) {
         return Some(public);
     }
     let suffix = format!(".{lower}");
-    map.keys()
-        .filter(|key| key.ends_with(&suffix) && accepted(key))
+    keys.filter(|key| key.ends_with(&suffix) && accepted(key.as_str()))
         .min()
         .cloned()
 }
@@ -2140,11 +2359,22 @@ fn resolve_ddl_key_matching<T>(
     scope: Scope<'_>,
     accept: impl Fn(&T) -> bool,
 ) -> Option<String> {
+    let accepted = |key: &str| map.get(key).is_some_and(&accept);
+    resolve_ddl_key_among(map.keys(), accepted, name, scope)
+}
+
+/// [`resolve_ddl_key`] over any set of keys, as [`resolve_key_among`].
+fn resolve_ddl_key_among<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    accepted: impl Fn(&str) -> bool,
+    name: &str,
+    scope: Scope<'_>,
+) -> Option<String> {
     if scope.dialect == SqlDialect::PostgreSQL {
-        return resolve_key_matching(map, name, scope, accept);
+        return resolve_key_among(keys, accepted, name, scope);
     }
     let lower = name.to_lowercase();
-    map.get(&lower).is_some_and(accept).then_some(lower)
+    accepted(&lower).then_some(lower)
 }
 
 /// The schema an unqualified name belongs to when nothing configures one.
@@ -2279,6 +2509,49 @@ fn starts_with_words(sql: &str, words: &[&str]) -> bool {
     words
         .iter()
         .all(|word| tokens.next().is_some_and(|token| token.is_keyword(sql, word)))
+}
+
+/// Hand the SQL gathered so far to the replay as one chunk.
+fn flush_sql(chunks: &mut Vec<ReplayChunk>, sql: &mut String) {
+    if !sql.is_empty() {
+        chunks.push(ReplayChunk::Sql(std::mem::take(sql)));
+    }
+}
+
+/// The byte ranges of the `BEGIN ATOMIC ... END` function bodies of `sql`,
+/// from `BEGIN` to the `END` that closes it; `CASE ... END` inside a body does
+/// not close it. A body never closed runs to the end of `sql`.
+fn atomic_body_spans(sql: &str, options: LexOptions) -> Vec<std::ops::Range<usize>> {
+    if !sql
+        .as_bytes()
+        .windows(6)
+        .any(|word| word.eq_ignore_ascii_case(b"atomic"))
+    {
+        return Vec::new();
+    }
+    let tokens = code_tokens(sql, options);
+    let mut spans = Vec::new();
+    let mut open = 0;
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        let begins_body =
+            token.is_keyword(sql, "BEGIN") && tokens.get(index + 1).is_some_and(|next| next.is_keyword(sql, "ATOMIC"));
+        if begins_body && depth == 0 {
+            open = token.span.start;
+            depth = 1;
+        } else if depth > 0 && token.is_keyword(sql, "CASE") {
+            depth += 1;
+        } else if depth > 0 && token.is_keyword(sql, "END") {
+            depth -= 1;
+            if depth == 0 {
+                spans.push(open..token.span.end);
+            }
+        }
+    }
+    if depth > 0 {
+        spans.push(open..sql.len());
+    }
+    spans
 }
 
 /// Byte offset of the first non-whitespace character in `s` at or after
@@ -3740,13 +4013,13 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
     fn should_replace_only_an_identical_function_input_signature() {
         let catalog = Catalog::from_ddl(&[
             "CREATE FUNCTION f(value integer) RETURNS integer LANGUAGE SQL AS 'SELECT value';",
-            "CREATE OR REPLACE FUNCTION f(value integer) RETURNS text LANGUAGE SQL AS 'SELECT value::text';",
+            "CREATE OR REPLACE FUNCTION f(value int4) RETURNS integer LANGUAGE SQL AS 'SELECT value + 1';",
             "CREATE FUNCTION f(value bigint) RETURNS bigint LANGUAGE SQL AS 'SELECT value';",
         ])
         .expect("replacement and overload should catalog");
         let overloads = catalog.get_functions("f").expect("function should exist");
         assert_eq!(overloads.len(), 2);
-        assert!(matches!(&overloads[0].return_type, FunctionReturn::Scalar { sql_type } if sql_type == "text"));
+        assert!(matches!(&overloads[1].return_type, FunctionReturn::Scalar { sql_type } if sql_type == "bigint"));
     }
 
     #[test]
@@ -5113,12 +5386,13 @@ ALTER TABLE ONLY public.orders
             "CREATE FUNCTION f(v varchar(10)) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
              DROP FUNCTION f(varchar);
              CREATE FUNCTION f(v varchar(10)) RETURNS text LANGUAGE sql AS $$ SELECT 'two' $$;
-             CREATE OR REPLACE FUNCTION f(v varchar(20)) RETURNS bigint LANGUAGE sql AS $$ SELECT 3 $$;",
+             CREATE OR REPLACE FUNCTION f(v varchar(20)) RETURNS text LANGUAGE sql AS $$ SELECT 3 $$;",
         ])
         .unwrap();
         let overloads = catalog.get_functions("f").unwrap();
         assert_eq!(overloads.len(), 1);
-        assert!(matches!(&overloads[0].return_type, FunctionReturn::Scalar { sql_type } if sql_type == "bigint"));
+        assert_eq!(overloads[0].arguments[0].sql_type, "varchar(20)");
+        assert!(matches!(&overloads[0].return_type, FunctionReturn::Scalar { sql_type } if sql_type == "text"));
     }
 
     #[test]
@@ -5157,6 +5431,20 @@ ALTER TABLE ONLY public.orders
             ("varchar(10)[]", "varchar[]"),
             ("text", "text"),
             ("my_domain", "my_domain"),
+            ("float", "double precision"),
+            ("float(10)", "real"),
+            ("float(24)", "real"),
+            ("float(25)", "double precision"),
+            ("float(53)", "double precision"),
+            ("float4", "real"),
+            ("float8[]", "double precision[]"),
+            ("\"char\"", "\"char\""),
+            ("pg_catalog.\"char\"", "\"char\""),
+            ("char", "char"),
+            ("bpchar", "char"),
+            ("character(5)", "char"),
+            ("name", "name"),
+            ("pg_catalog.name", "name"),
         ];
         for (spelling, identity) in cases {
             assert_eq!(type_identity(spelling), identity, "{spelling}");
@@ -5249,11 +5537,6 @@ ALTER TABLE ONLY public.orders
                 "CREATE TYPE status AS ENUM ('a'); CREATE TABLE t (s status); \
                  CREATE VIEW v AS SELECT s FROM t; DROP TYPE status;",
                 "cannot drop type \"status\" because other objects depend on it: view \"v\"",
-            ),
-            (
-                "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
-                 CREATE TABLE t (id int); CREATE VIEW v AS SELECT f(id) AS x FROM t; DROP FUNCTION f(int);",
-                "cannot drop function \"f\" because other objects depend on it: view \"v\"",
             ),
         ];
         for (ddl, message) in cases {
@@ -5356,10 +5639,14 @@ ALTER TABLE ONLY public.orders
 
     #[test]
     fn should_create_unqualified_names_in_the_schema_the_search_path_names() {
-        let cases: [(&str, &[&str]); 8] = [
+        let cases: [(&str, &[&str]); 9] = [
             ("SET search_path = app; CREATE TABLE users (id bigint);", &["app.users"]),
             (
                 "SET search_path TO app, public; CREATE TABLE users (id bigint);",
+                &["public.users"],
+            ),
+            (
+                "CREATE SCHEMA app; SET search_path TO app, public; CREATE TABLE users (id bigint);",
                 &["app.users"],
             ),
             (
@@ -5518,5 +5805,480 @@ ALTER TABLE ONLY public.orders
         )
         .unwrap();
         assert_eq!(table_names(&catalog), ["users"]);
+    }
+
+    // -- review follow-ups: resolution, scoping and multi-name drops ------------
+
+    /// Run `sql` against `catalog` the way a replayed file would, without
+    /// starting over, so a test can inspect the catalog after a refused
+    /// statement.
+    fn apply(catalog: &mut Catalog, sql: &str) -> Result<(), ScytheError> {
+        let statements = Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql).unwrap();
+        statements
+            .into_iter()
+            .try_for_each(|statement| catalog.process_statement(statement, &SqlDialect::PostgreSQL))
+    }
+
+    fn overload_count(catalog: &Catalog, key: &str) -> usize {
+        catalog.functions.get(key).map_or(0, Vec::len)
+    }
+
+    #[test]
+    fn should_identify_a_custom_type_argument_by_the_key_the_search_path_resolves_it_to() {
+        let setup = "CREATE SCHEMA app; SET search_path = app;
+             CREATE TYPE mood AS ENUM ('ok'); CREATE TYPE other AS ENUM ('ok');
+             CREATE TYPE pair AS (a int, b int); CREATE DOMAIN d AS text;";
+        let cases: [(&str, usize, &str); 8] = [
+            (
+                "CREATE FUNCTION f(m mood) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(app.mood);",
+                0,
+                "an enum named bare, dropped by its qualified name",
+            ),
+            (
+                "CREATE FUNCTION f(m app.mood) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(mood);",
+                0,
+                "an enum named qualified, dropped by its bare name",
+            ),
+            (
+                "CREATE FUNCTION f(m mood) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+                 CREATE OR REPLACE FUNCTION f(m app.mood) RETURNS int LANGUAGE sql AS 'SELECT 2';",
+                1,
+                "a replacement spelled differently finds the overload",
+            ),
+            (
+                "CREATE FUNCTION f(p pair) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(app.pair);",
+                0,
+                "a composite type",
+            ),
+            (
+                "CREATE FUNCTION f(x d) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(app.d);",
+                0,
+                "a domain",
+            ),
+            (
+                "CREATE FUNCTION f(m mood[]) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(app.mood[]);",
+                0,
+                "an array of an enum",
+            ),
+            (
+                "CREATE FUNCTION f(m mood) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+                 CREATE FUNCTION f(m other) RETURNS int LANGUAGE sql AS 'SELECT 2'; DROP FUNCTION f(app.mood);",
+                1,
+                "two enums are two overloads",
+            ),
+            (
+                "CREATE FUNCTION f(m mood) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(public.mood);",
+                1,
+                "another schema's type is another type",
+            ),
+        ];
+        for (ddl, remaining, why) in cases {
+            let catalog = Catalog::from_ddl(&[&format!("{setup} {ddl}")]).unwrap_or_else(|e| panic!("{why}: {e}"));
+            assert_eq!(overload_count(&catalog, "app.f"), remaining, "{why}");
+        }
+    }
+
+    #[test]
+    fn should_drop_the_domain_the_replay_search_path_resolves_to() {
+        let catalog = Catalog::from_ddl(&["CREATE DOMAIN public.d AS text; CREATE DOMAIN app.d AS integer;
+             SET search_path = app, public; DROP DOMAIN d;"])
+        .unwrap();
+        assert!(catalog.domains.contains_key("public.d"));
+        assert!(!catalog.domains.contains_key("app.d"));
+    }
+
+    #[test]
+    fn should_resolve_a_type_name_to_one_key_across_enums_composites_and_domains() {
+        let catalog = Catalog::from_ddl(&["CREATE TYPE b.x AS ENUM ('a'); CREATE DOMAIN a.x AS text;
+             SET search_path = a, b; DROP TYPE x;"])
+        .unwrap();
+        assert!(catalog.domains.is_empty());
+        assert!(catalog.enums.contains_key("b.x"));
+    }
+
+    #[test]
+    fn should_create_unqualified_names_in_the_first_search_path_schema_that_exists() {
+        let cases: [(&str, &[&str]); 10] = [
+            (
+                "SET search_path = tenant, public; CREATE TABLE users (id bigint);",
+                &["public.users"],
+            ),
+            (
+                "CREATE SCHEMA tenant; SET search_path = tenant, public; CREATE TABLE users (id bigint);",
+                &["tenant.users"],
+            ),
+            (
+                "SET search_path = tenant; CREATE TABLE users (id bigint);",
+                &["tenant.users"],
+            ),
+            (
+                "SET search_path = tenant, other; CREATE TABLE users (id bigint);",
+                &["tenant.users"],
+            ),
+            (
+                "CREATE SCHEMA other; SET search_path = tenant, other; CREATE TABLE users (id bigint);",
+                &["other.users"],
+            ),
+            (
+                "SET search_path = \"$user\", app; CREATE TABLE users (id bigint);",
+                &["app.users"],
+            ),
+            (
+                "CREATE SCHEMA IF NOT EXISTS tenant AUTHORIZATION owner; \
+                 SET search_path = tenant, public; CREATE TABLE users (id bigint);",
+                &["tenant.users"],
+            ),
+            (
+                "CREATE SCHEMA AUTHORIZATION tenant; SET search_path = tenant, public; \
+                 CREATE TABLE users (id bigint);",
+                &["tenant.users"],
+            ),
+            (
+                "SET search_path = tenant, public; CREATE TABLE a (id bigint); CREATE SCHEMA tenant; \
+                 CREATE TABLE b (id bigint);",
+                &["public.a", "tenant.b"],
+            ),
+            (
+                "SET search_path = tenant, public; CREATE TABLE users (id bigint); \
+                 CREATE TABLE IF NOT EXISTS users (id bigint, extra int);",
+                &["public.users"],
+            ),
+        ];
+        for (ddl, expected) in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert_eq!(table_names(&catalog), expected, "{ddl}");
+        }
+    }
+
+    #[test]
+    fn should_remember_a_created_schema_in_the_next_schema_file() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE SCHEMA tenant;",
+            "SET search_path = tenant, public; CREATE TABLE users (id bigint);",
+        ])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["tenant.users"]);
+    }
+
+    fn dependencies_of(catalog: &Catalog, sql: &str) -> Vec<Dependency> {
+        let statements = Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql).unwrap();
+        let Some(Statement::Query(query)) = statements.into_iter().next() else {
+            panic!("{sql} is not a query");
+        };
+        catalog.query_dependencies(&query)
+    }
+
+    #[test]
+    fn should_record_what_a_query_reads_in_every_position() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE orders (id bigint); CREATE TABLE users (id bigint);
+             CREATE TYPE mood AS ENUM ('a');
+             CREATE FUNCTION recent(n int) RETURNS TABLE (id bigint) LANGUAGE sql AS 'SELECT 1';"])
+        .unwrap();
+        let relation = |name: &str| Dependency::Relation(name.to_string());
+        let function = |name: &str| Dependency::Function(name.to_string());
+        let type_ = |name: &str| Dependency::Type(name.to_string());
+        let cases: [(&str, Vec<Dependency>); 11] = [
+            ("SELECT id FROM recent(5)", vec![function("recent")]),
+            (
+                "SELECT o.id FROM orders o, recent(5)",
+                vec![relation("orders"), function("recent")],
+            ),
+            ("SELECT mood 'a'", vec![type_("mood")]),
+            ("SELECT 'a'::mood[]", vec![type_("mood")]),
+            ("SELECT ARRAY['a']::mood[]", vec![type_("mood")]),
+            (
+                "SELECT id FROM (WITH orders AS (SELECT 1 AS id) SELECT id FROM orders) AS q, orders",
+                vec![relation("orders")],
+            ),
+            (
+                "WITH orders AS (SELECT id FROM orders) SELECT id FROM orders",
+                vec![relation("orders")],
+            ),
+            (
+                "WITH users AS (SELECT 1 AS id), orders AS (SELECT id FROM users) SELECT id FROM orders",
+                vec![],
+            ),
+            (
+                "WITH a AS (SELECT id FROM users), users AS (SELECT 1 AS id) SELECT id FROM a, users",
+                vec![relation("users")],
+            ),
+            (
+                "WITH RECURSIVE orders AS (SELECT 1 AS id UNION ALL SELECT id FROM orders) SELECT id FROM orders",
+                vec![],
+            ),
+            (
+                "SELECT (WITH users AS (SELECT 1) SELECT 1 FROM users) AS x FROM users",
+                vec![relation("users")],
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(dependencies_of(&catalog, sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_not_refuse_dropping_a_function_a_view_calls() {
+        let setup = "CREATE DOMAIN myint AS integer;
+             CREATE FUNCTION lower(v myint) RETURNS myint LANGUAGE sql AS 'SELECT v';
+             CREATE TABLE people (name text);
+             CREATE VIEW names AS SELECT lower(name) AS lowered FROM people;";
+        let catalog = Catalog::from_ddl(&[&format!("{setup} DROP FUNCTION lower(myint);")]).unwrap();
+        assert_eq!(table_names(&catalog), ["names", "people"]);
+        assert!(catalog.get_functions("lower").is_none());
+
+        let catalog = Catalog::from_ddl(&[&format!("{setup} DROP FUNCTION lower(myint) CASCADE;")]).unwrap();
+        assert_eq!(table_names(&catalog), ["people"]);
+    }
+
+    #[test]
+    fn should_leave_table_columns_of_a_dropped_type_in_the_catalog() {
+        let catalog = Catalog::from_ddl(&["CREATE TYPE status AS ENUM ('a'); CREATE TABLE t (s status);
+             CREATE VIEW v AS SELECT s FROM t; DROP TYPE status CASCADE;"])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["t"]);
+        assert_eq!(catalog.get_table("t").unwrap().columns[0].sql_type, "status");
+    }
+
+    fn drop_statement_leaves(setup: &str, statement: &str) -> Catalog {
+        let mut catalog = Catalog::from_ddl(&[setup]).unwrap();
+        assert!(apply(&mut catalog, statement).is_err(), "{statement}");
+        catalog
+    }
+
+    #[test]
+    fn should_check_every_name_of_a_drop_before_removing_any() {
+        let relations = "CREATE TABLE a (id int); CREATE TABLE b (id int); CREATE VIEW v AS SELECT id FROM a;";
+        let types = "CREATE TYPE alpha AS ENUM ('x'); CREATE TYPE beta AS ENUM ('x');
+             CREATE TABLE t (c beta); CREATE VIEW tv AS SELECT c FROM t;";
+        let functions = "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION g(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION g(a text) RETURNS int LANGUAGE sql AS 'SELECT 1';";
+        let catalog = drop_statement_leaves(relations, "DROP TABLE b, a;");
+        assert_eq!(table_names(&catalog), ["a", "b", "v"], "a refused name stops the rest");
+        let catalog = drop_statement_leaves(relations, "DROP TABLE b, missing;");
+        assert_eq!(table_names(&catalog), ["a", "b", "v"], "a missing name stops the rest");
+        let catalog = drop_statement_leaves(relations, "DROP VIEW v, a;");
+        assert_eq!(table_names(&catalog), ["a", "b", "v"], "a table is not a view");
+        let catalog = drop_statement_leaves(types, "DROP TYPE alpha, beta;");
+        assert!(catalog.enums.contains_key("alpha"), "a refused type stops the rest");
+        let catalog = drop_statement_leaves(functions, "DROP FUNCTION f(int), g;");
+        assert_eq!(overload_count(&catalog, "f"), 1, "an ambiguous name stops the rest");
+    }
+
+    #[test]
+    fn should_drop_every_name_of_a_statement() {
+        let mut catalog = Catalog::from_ddl(&["CREATE TABLE a (id int); CREATE TABLE b (id int);
+             CREATE TYPE alpha AS ENUM ('x'); CREATE TYPE beta AS ENUM ('x');
+             CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION g(a text) RETURNS int LANGUAGE sql AS 'SELECT 1';"])
+        .unwrap();
+        apply(
+            &mut catalog,
+            "DROP TABLE a, b; DROP TYPE alpha, beta; DROP FUNCTION f(int), g(text);",
+        )
+        .unwrap();
+        assert!(table_names(&catalog).is_empty());
+        assert!(catalog.enums.is_empty());
+        assert!(catalog.functions.is_empty());
+    }
+
+    #[test]
+    fn should_reject_dropping_a_function_name_that_is_not_unique() {
+        let error = Catalog::from_ddl(&["CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION f(a text) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f;"])
+        .unwrap_err();
+        assert_eq!(error.message, "function name \"f\" is not unique");
+        let catalog = Catalog::from_ddl(&["CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             DROP FUNCTION f;"])
+        .unwrap();
+        assert!(catalog.get_functions("f").is_none());
+    }
+
+    #[test]
+    fn should_derive_the_input_identity_of_a_declared_function() {
+        let argument = |sql_type: &str, mode| FunctionArgument {
+            name: None,
+            sql_type: sql_type.to_string(),
+            mode,
+            has_default: false,
+        };
+        let function = Function::new(
+            vec![
+                argument("varchar(10)", FunctionArgumentMode::In),
+                argument("integer", FunctionArgumentMode::Out),
+                argument("float(10)", FunctionArgumentMode::InOut),
+                argument("int4[]", FunctionArgumentMode::Variadic),
+            ],
+            FunctionReturn::Scalar {
+                sql_type: "integer".to_string(),
+            },
+        );
+        assert_eq!(function.input_identity, ["varchar", "real", "integer[]"]);
+    }
+
+    #[test]
+    fn should_tell_overloads_apart_by_input_arguments_only() {
+        let cases: [(&str, usize, &str); 6] = [
+            (
+                "CREATE FUNCTION f(a int, OUT b int) LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(int);",
+                0,
+                "an output argument is not part of the signature",
+            ),
+            (
+                "CREATE FUNCTION f(a int, OUT b int) LANGUAGE sql AS 'SELECT 1'; \
+                 DROP FUNCTION f(a int, OUT b text);",
+                0,
+                "DROP ignores the output arguments it is given",
+            ),
+            (
+                "CREATE FUNCTION f(INOUT a int) LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(text);",
+                1,
+                "an INOUT argument is an input of another type",
+            ),
+            (
+                "CREATE FUNCTION f(INOUT a int) LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(int);",
+                0,
+                "an INOUT argument is an input",
+            ),
+            (
+                "CREATE FUNCTION f(VARIADIC a int[]) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(int[]);",
+                0,
+                "a VARIADIC argument is its array type",
+            ),
+            (
+                "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
+                 CREATE FUNCTION f(a int, VARIADIC b text[]) RETURNS int LANGUAGE sql AS 'SELECT 2';",
+                2,
+                "a VARIADIC argument adds to the signature",
+            ),
+        ];
+        for (ddl, remaining, why) in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{why}: {e}"));
+            assert_eq!(overload_count(&catalog, "f"), remaining, "{why}");
+        }
+    }
+
+    #[test]
+    fn should_reject_overloads_that_differ_only_in_output_arguments_or_variadic_marking() {
+        let cases = [
+            "CREATE FUNCTION f(a int, OUT b int) LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION f(a int, OUT c text) LANGUAGE sql AS 'SELECT 1';",
+            "CREATE FUNCTION f(VARIADIC a int[]) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION f(a int[]) RETURNS int LANGUAGE sql AS 'SELECT 1';",
+            "CREATE FUNCTION f(a bpchar) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION f(a char) RETURNS int LANGUAGE sql AS 'SELECT 1';",
+            "CREATE FUNCTION f(a float) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION f(a double precision) RETURNS int LANGUAGE sql AS 'SELECT 1';",
+            "CREATE FUNCTION f(a float(10)) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION f(a real) RETURNS int LANGUAGE sql AS 'SELECT 1';",
+            "CREATE FUNCTION f(a float(40)) RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION f(a float8) RETURNS int LANGUAGE sql AS 'SELECT 1';",
+        ];
+        for ddl in cases {
+            let error = Catalog::from_ddl(&[ddl]).unwrap_err();
+            assert_eq!(
+                error.message, "function \"f\" with the same input signature already exists",
+                "{ddl}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_keep_internal_char_and_name_apart_from_the_types_they_resemble() {
+        let cases = [
+            ("a \"char\"", "a char"),
+            ("a \"char\"", "a bpchar"),
+            ("a name", "a text"),
+            ("a name", "a varchar"),
+            ("a real", "a double precision"),
+        ];
+        for (first, second) in cases {
+            let catalog = Catalog::from_ddl(&[&format!(
+                "CREATE FUNCTION f({first}) RETURNS int LANGUAGE sql AS 'SELECT 1';
+                 CREATE FUNCTION f({second}) RETURNS int LANGUAGE sql AS 'SELECT 2';"
+            )])
+            .unwrap_or_else(|e| panic!("{first} / {second}: {e}"));
+            assert_eq!(overload_count(&catalog, "f"), 2, "{first} / {second}");
+        }
+    }
+
+    #[test]
+    fn should_reject_replacing_a_function_with_another_return_type() {
+        let create = "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';";
+        let cases = [
+            "CREATE OR REPLACE FUNCTION f(a int) RETURNS text LANGUAGE sql AS 'SELECT 2';",
+            "CREATE OR REPLACE FUNCTION f(a int) RETURNS SETOF int LANGUAGE sql AS 'SELECT 2';",
+            "CREATE OR REPLACE FUNCTION f(a int, OUT b int) LANGUAGE sql AS 'SELECT 2';",
+            "CREATE OR REPLACE FUNCTION f(a int) RETURNS bigint LANGUAGE sql AS 'SELECT 2';",
+        ];
+        for replacement in cases {
+            let error = Catalog::from_ddl(&[&format!("{create} {replacement}")]).unwrap_err();
+            assert_eq!(
+                error.message, "cannot change return type of existing function \"f\"",
+                "{replacement}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_replace_a_function_that_keeps_its_return_type() {
+        let create = "CREATE TYPE mood AS ENUM ('ok');
+             CREATE FUNCTION f(a int) RETURNS varchar(10) LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION g(a int) RETURNS mood LANGUAGE sql AS 'SELECT 1';";
+        let cases = [
+            (
+                "f",
+                "CREATE OR REPLACE FUNCTION f(b integer) RETURNS varchar(20) LANGUAGE sql AS 'SELECT 2';",
+            ),
+            (
+                "g",
+                "CREATE OR REPLACE FUNCTION g(b int4) RETURNS public.mood LANGUAGE sql AS 'SELECT 2';",
+            ),
+        ];
+        for (name, replacement) in cases {
+            let catalog = Catalog::from_ddl(&[&format!("{create} {replacement}")]).unwrap_or_else(|e| panic!("{e}"));
+            let overloads = catalog.get_functions(name).unwrap();
+            assert_eq!(overloads.len(), 1, "{replacement}");
+            assert_eq!(overloads[0].arguments[0].name.as_deref(), Some("b"), "{replacement}");
+        }
+    }
+
+    #[test]
+    fn should_keep_a_begin_atomic_body_in_one_statement() {
+        let function = "CREATE FUNCTION add_one(a int) RETURNS int LANGUAGE sql BEGIN ATOMIC \
+                        SELECT CASE WHEN a > 0 THEN a ELSE 0 END; SELECT a + 1; END;";
+        let sql = format!("{function} CREATE TABLE after_body (id int);");
+        let statements = Catalog::split_top_level_statements(&sql, LexOptions::POSTGRESQL);
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0], function);
+        assert_eq!(statements[1].trim(), "CREATE TABLE after_body (id int);");
+
+        let chunks = Catalog::split_replay_chunks(&sql, &SqlDialect::PostgreSQL);
+        assert_eq!(chunks.len(), 1);
+        assert!(matches!(&chunks[0], ReplayChunk::Sql(text)
+            if text.contains("BEGIN ATOMIC") && text.contains("CREATE TABLE after_body")));
+    }
+
+    #[test]
+    fn should_not_read_the_end_of_a_begin_atomic_body_as_a_commit() {
+        let sql = "BEGIN; CREATE FUNCTION one() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; COMMIT;";
+        let chunks = Catalog::split_replay_chunks(sql, &SqlDialect::PostgreSQL);
+        assert_eq!(chunks.len(), 3);
+        assert!(matches!(chunks[0], ReplayChunk::SearchPath(SearchPathEvent::Begin)));
+        assert!(matches!(&chunks[1], ReplayChunk::Sql(text) if text.contains("BEGIN ATOMIC SELECT 1; END;")));
+        assert!(matches!(
+            chunks[2],
+            ReplayChunk::SearchPath(SearchPathEvent::End { commit: true })
+        ));
+    }
+
+    #[test]
+    fn should_name_a_created_schema_in_the_replay_chunks() {
+        let chunks = Catalog::split_replay_chunks(
+            "CREATE TABLE a (id int); CREATE SCHEMA IF NOT EXISTS Tenant; CREATE TABLE b (id int);",
+            &SqlDialect::PostgreSQL,
+        );
+        assert_eq!(chunks.len(), 3);
+        assert!(matches!(&chunks[1], ReplayChunk::CreateSchema(schema) if schema == "tenant"));
     }
 }

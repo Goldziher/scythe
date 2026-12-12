@@ -10,12 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Views are linked to the tables, views, functions and types they read, so on PostgreSQL `DROP ... CASCADE`
-  removes the views over a dropped object (and the views over those), and a drop without `CASCADE` of an
-  object a view reads is an error naming the views, with the catalog unchanged (issue #365).
+  removes the views over a dropped object (and the views over those), including views that read it through
+  a table function (`FROM f(...)`), a typed literal (`mood 'ok'`) or an array cast (`::mood[]`); a `WITH`
+  alias shadows a table only within the query that declares it, and a plain `WITH` alias is not visible to
+  itself or to the aliases declared after it. `DROP ... CASCADE` of a type or domain removes the dependent
+  views but leaves table columns of that type in the catalog. A function never refuses a drop (built-in
+  functions and overloads make resolving a bare name unreliable), but `DROP FUNCTION ... CASCADE` removes the
+  views that call it once its last overload is gone (issue #365).
 - `SET search_path`, `SET LOCAL`, `RESET` and `set_config('search_path', ...)` are applied while schema files
   are replayed (PostgreSQL), so unqualified names created after them land in the right schema and resolve
-  through it; each file starts without a path, and an unqualified `CREATE` under an empty path (as set by
-  `pg_dump`) is an error (issue #366).
+  through it. Each file starts with no path, and `DEFAULT` or `RESET` return to no path;
+  `CatalogBuilder::search_path` does not affect replay. An unqualified `CREATE` goes to the first schema of
+  the path that exists (`public`, or one a replayed file created with `CREATE SCHEMA`), and to the first one
+  named when none is known to exist, as schemas may come from outside the files. `"$user"` is skipped. An
+  unqualified `CREATE` under an empty path (as set by `pg_dump`) is an error (issue #366).
+- `Function::new` builds a `Function` from its arguments and return type.
 
 ### Changed
 
@@ -23,13 +32,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `UNKNOWN_TABLE` error unless `IF EXISTS` is given, as is dropping a view with `DROP TABLE` or a table
   with `DROP VIEW`. Schema files that dropped a name they never created, which used to be ignored, now fail.
   `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` of a missing object are still ignored.
+- On PostgreSQL, dropping a table, view, type or domain that a view reads, without `CASCADE`, is now a syntax
+  error naming the dependent views and leaves the catalog unchanged; before, the drop went through and the
+  view stayed behind (issue #365).
+- A `DROP` of several names (`DROP TABLE a, b`, `DROP FUNCTION f(int), g(text)`) checks every name before
+  removing any, so a refused or failing one changes nothing. `DROP FUNCTION f` of a name with several
+  overloads is an error (`function name "f" is not unique`) instead of removing all of them (issue #365).
+- `CREATE OR REPLACE FUNCTION` that changes the return type of the overload it replaces is an error
+  (`cannot change return type of existing function`), as in PostgreSQL (issue #373).
+- `Function` is `#[non_exhaustive]`: build one with `Function::new` instead of a struct literal (issue #373).
 
 ### Fixed
 
 - Function overloads are identified by PostgreSQL type identity: argument typmods and type aliases no longer
   matter, so `CREATE OR REPLACE FUNCTION f(v varchar(10))` and `DROP FUNCTION f(varchar)` find the same overload
   instead of leaving a stale one behind, while `varchar` and `text`, and a domain and its base type, stay
-  separate overloads (issue #373).
+  separate overloads (issue #373). An argument that is an enum, composite type or domain is identified by the
+  key the `search_path` resolves its name to, so `f(mood)` and `f(app.mood)` are one overload; output
+  arguments are not part of the identity, `INOUT` and `VARIADIC` ones are, `float` is `double precision`,
+  `float(p)` is `real` up to 24 bits and `double precision` above, and `"char"` stays apart from `char`.
+- A `BEGIN ATOMIC ... END` function body stays in its statement while a schema file is replayed, so its `END`
+  is never read as a `COMMIT` (issue #366).
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
   schema files now remove the object from the catalog instead of being ignored, in statement order, so
   `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).

@@ -335,7 +335,10 @@ impl CatalogBuilder {
         self
     }
 
-    /// Register the ordered schemas used to resolve unqualified object names.
+    /// Register the ordered schemas used to resolve unqualified object names
+    /// in the catalog this builder constructs. It does not affect
+    /// [`Catalog::from_ddl`]: schema files replay with no path of their own,
+    /// then the `SET search_path` statements they contain.
     #[must_use]
     pub fn search_path<I, S>(mut self, schemas: I) -> Self
     where
@@ -391,6 +394,7 @@ impl CatalogBuilder {
             dialect: self.dialect,
             engine: normalize_optional_engine(self.engine)?,
             search_path: normalize_search_path(self.search_path)?,
+            created_schemas: AHashSet::new(),
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
             relation_names: AHashMap::new(),
@@ -447,7 +451,11 @@ fn add_functions(catalog: &mut Catalog, definitions: Vec<FunctionDefinition>) ->
                     .collect::<Result<Vec<_>, ScytheError>>()?,
             },
         };
-        let function = Function::from_declared_types(arguments, return_type);
+        let identities = arguments
+            .iter()
+            .map(|argument| catalog.declared_type_identity(&argument.sql_type))
+            .collect();
+        let function = Function::with_argument_identities(arguments, return_type, identities);
         let overloads = catalog.functions.entry(key.clone()).or_default();
         if overloads
             .iter()
@@ -654,6 +662,30 @@ mod tests {
             .build()
             .expect("varchar and text are distinct argument types");
 
+        assert_eq!(catalog.functions.get("public.slugify").map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn should_identify_a_function_argument_type_the_catalog_defines_by_its_resolved_key() {
+        let build = |second: &str| {
+            CatalogBuilder::new(SqlDialect::PostgreSQL)
+                .search_path(["app"])
+                .enum_type(EnumDefinition::new(
+                    CatalogObjectName::qualified("app", "mood"),
+                    vec!["ok".to_string()],
+                ))
+                .function(overload("mood"))
+                .function(overload(second))
+                .build()
+        };
+
+        let error = build("app.mood").expect_err("mood and app.mood are one argument type");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate function signature `public.slugify`")
+        );
+        let catalog = build("mood[]").expect("an array of mood is another argument type");
         assert_eq!(catalog.functions.get("public.slugify").map(Vec::len), Some(2));
     }
 
