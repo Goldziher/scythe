@@ -1,6 +1,6 @@
 //! `scythe inspect` — connect to a live database and run operational health
 //! checks, emitting findings in the same reporter shapes used by `scythe
-//! audit` (human / SARIF / JSON).
+//! audit` (human, SARIF, JSON, GitHub, JUnit, GitLab or GCC).
 //!
 //! Phase 1C additions:
 //! - `[inspect]` config section in `scythe.toml` (database_url, api_schemas,
@@ -29,7 +29,7 @@ const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct RunInspectOpts {
     /// Positional database URL, if supplied.
     pub database_url: Option<String>,
-    /// Reporter format string (human / sarif / json).
+    /// Reporter format string (human / sarif / json / github / junit / gitlab / gcc).
     pub format: String,
     /// `--list-checks` flag: print the catalog and exit 0.
     pub list_checks: bool,

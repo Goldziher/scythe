@@ -22,10 +22,16 @@ use super::Finding;
 
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
     for f in findings {
-        let Some(command) = f.severity_label() else {
+        let Some(level) = f.level() else {
             continue;
         };
-        writeln!(out, "::{command} {}::{}", properties(f), escape_data(&f.message))?;
+        writeln!(
+            out,
+            "::{} {}::{}",
+            level.label(),
+            properties(f),
+            escape_data(&f.message)
+        )?;
     }
     Ok(())
 }
@@ -33,7 +39,7 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
 fn properties(f: &Finding) -> String {
     let mut props = Vec::new();
     if !f.file.is_empty() {
-        props.push(format!("file={}", escape_property(&f.file)));
+        props.push(format!("file={}", escape_property(&f.path())));
         props.push(format!("line={}", f.line_or_default()));
         if let Some(column) = f.column {
             props.push(format!("col={column}"));

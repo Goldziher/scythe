@@ -1,6 +1,6 @@
 //! `scythe audit` — run security-category lint rules with security-flavoured
-//! defaults (all-on, error-by-default) and emit findings in human / SARIF /
-//! JSON format.
+//! defaults (all-on, error-by-default) and emit findings in human, SARIF, JSON,
+//! GitHub, JUnit, GitLab or GCC format.
 //!
 //! Supports:
 //! - Inline `-- scythe-audit: ignore[ID]` suppression annotations.

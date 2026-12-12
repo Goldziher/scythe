@@ -612,7 +612,7 @@ exclude = ["migrations/**"]
 |-------|------|----------|-------------|
 | `exclude` | array of strings | no | Globs, relative to the config file's directory, of `schema`/`queries` files `scythe fmt` leaves untouched (e.g. applied migrations). Combined with `--exclude`. Files named on the command line are never excluded. |
 
-See [Formatting](/scythe/guide/formatting/#excluding-files).
+Unknown keys under `[fmt]` are rejected. `[fmt] exclude` applies to `scythe fmt` only. See [Formatting](/scythe/guide/formatting/#excluding-files).
 
 ### `[lint.sqruff]`
 

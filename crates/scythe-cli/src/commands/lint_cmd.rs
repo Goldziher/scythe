@@ -53,7 +53,7 @@ pub struct RunLintOpts {
 /// - If a config is available, run both scythe rules (with schema context) and sqruff rules.
 /// - `--fix`: apply sqruff auto-fixes to files.
 ///
-/// Findings are emitted via `emit_findings` (human/sarif/json, matching
+/// Findings are emitted via `emit_findings` (human/sarif/json/github/junit/gitlab/gcc, matching
 /// `audit`/`check`/`inspect`) to stdout or `--output`; per-violation detail
 /// and progress messages stay on stderr. Exits 2 on any error-severity
 /// finding unless `--exit-zero` is set -- previously `lint` returned a plain
@@ -1048,7 +1048,7 @@ fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_overrid
 /// Report violations two ways:
 ///
 /// - The full finding set, converted to `scythe_lint::reporters::Finding`
-///   and written via `emit_findings` (human/sarif/json) to stdout or
+///   and written via `emit_findings` (human/sarif/json/github/junit/gitlab/gcc) to stdout or
 ///   `--output` -- matching `audit`/`check`/`inspect`. Before this, every
 ///   `scythe lint` finding went only to stderr with no `--format`/`--output`,
 ///   so `scythe lint 2>/dev/null` produced empty stdout even with real

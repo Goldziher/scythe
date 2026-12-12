@@ -5,73 +5,91 @@
 //! test reports. An error-severity finding is a `<failure>`. JUnit has no
 //! warning outcome, so a warning is a `<skipped>` case whose message starts
 //! with `warning:`: visible in every viewer without failing the build. A
-//! finding without a line is reported at line 1.
+//! finding without a line is reported at line 1. A run with no findings emits
+//! one passing `scythe` test case, since viewers treat an empty report as a
+//! missing one.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
-use crate::types::Severity;
-
-use super::Finding;
+use super::{Finding, Level};
 
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
-    let mut suites: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
-    for f in findings.iter().filter(|f| f.severity != Severity::Off) {
-        suites.entry(f.path()).or_default().push(f);
+    let mut suites: BTreeMap<String, Vec<(&Finding, Level)>> = BTreeMap::new();
+    for (f, level) in findings.iter().filter_map(|f| Some((f, f.level()?))) {
+        suites.entry(f.path()).or_default().push((f, level));
     }
 
-    let (failures, skipped) = counts(suites.values().flatten().copied());
+    writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
+    if suites.is_empty() {
+        return write_clean_run(out);
+    }
+
+    let (failures, skipped) = counts(suites.values().flatten().map(|(_, level)| *level));
     let total: usize = suites.values().map(Vec::len).sum();
 
-    writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
     writeln!(
         out,
         r#"<testsuites name="scythe" tests="{total}" failures="{failures}" skipped="{skipped}">"#
     )?;
     for (file, suite) in &suites {
-        let (failures, skipped) = counts(suite.iter().copied());
+        let (failures, skipped) = counts(suite.iter().map(|(_, level)| *level));
         writeln!(
             out,
             r#"  <testsuite name="{}" tests="{}" failures="{failures}" skipped="{skipped}">"#,
             attr(file),
             suite.len()
         )?;
-        for f in suite {
-            write_case(f, out)?;
+        for (f, level) in suite {
+            write_case(f, *level, out)?;
         }
         writeln!(out, "  </testsuite>")?;
     }
     writeln!(out, "</testsuites>")
 }
 
-fn counts<'a>(findings: impl Iterator<Item = &'a Finding>) -> (usize, usize) {
-    findings.fold((0, 0), |(failures, skipped), f| match f.severity {
-        Severity::Error => (failures + 1, skipped),
-        _ => (failures, skipped + 1),
+fn write_clean_run(out: &mut dyn Write) -> io::Result<()> {
+    writeln!(out, r#"<testsuites name="scythe" tests="1" failures="0" skipped="0">"#)?;
+    writeln!(
+        out,
+        r#"  <testsuite name="scythe" tests="1" failures="0" errors="0" skipped="0">"#
+    )?;
+    writeln!(out, r#"    <testcase classname="scythe" name="scythe"/>"#)?;
+    writeln!(out, "  </testsuite>")?;
+    writeln!(out, "</testsuites>")
+}
+
+fn counts(levels: impl Iterator<Item = Level>) -> (usize, usize) {
+    levels.fold((0, 0), |(failures, skipped), level| match level {
+        Level::Error => (failures + 1, skipped),
+        Level::Warning => (failures, skipped + 1),
     })
 }
 
-fn write_case(f: &Finding, out: &mut dyn Write) -> io::Result<()> {
+fn case_name(f: &Finding) -> String {
+    let position = format!("{}:{}", f.line_or_default(), f.column_or_default());
+    match f.query_name.as_deref() {
+        Some(query) => format!("{} {query} {position}", f.rule_id),
+        None => format!("{} {position}", f.rule_id),
+    }
+}
+
+fn write_case(f: &Finding, level: Level, out: &mut dyn Write) -> io::Result<()> {
     writeln!(
         out,
         r#"    <testcase name="{}" classname="{}">"#,
-        attr(&format!(
-            "{} {}:{}",
-            f.rule_id,
-            f.line_or_default(),
-            f.column_or_default()
-        )),
-        attr(f.path())
+        attr(&case_name(f)),
+        attr(&f.path())
     )?;
-    match f.severity {
-        Severity::Error => writeln!(
+    match level {
+        Level::Error => writeln!(
             out,
             r#"      <failure message="{}" type="{}">{}</failure>"#,
             attr(&f.message),
             attr(&f.rule_id),
             text(&f.message)
         )?,
-        _ => writeln!(
+        Level::Warning => writeln!(
             out,
             r#"      <skipped message="{}"/>"#,
             attr(&format!("warning: {}", f.message))
@@ -115,6 +133,7 @@ fn text(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::reporters::tests_support::finding;
+    use crate::types::Severity;
 
     fn render(findings: &[Finding]) -> String {
         let mut buf = Vec::new();
@@ -127,9 +146,27 @@ mod tests {
         assert_eq!(
             render(&[]),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <testsuites name=\"scythe\" tests=\"0\" failures=\"0\" skipped=\"0\">\n\
+             <testsuites name=\"scythe\" tests=\"1\" failures=\"0\" skipped=\"0\">\n\
+             \x20 <testsuite name=\"scythe\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\">\n\
+             \x20   <testcase classname=\"scythe\" name=\"scythe\"/>\n\
+             \x20 </testsuite>\n\
              </testsuites>\n"
         );
+    }
+
+    #[test]
+    fn only_off_findings_is_the_clean_report() {
+        let off = finding("q.sql", "SC-X01", Severity::Off, "hidden");
+        assert_eq!(render(&[off]), render(&[]));
+    }
+
+    #[test]
+    fn query_name_is_part_of_the_case_name() {
+        let mut f = finding("q.sql", "SC-S01", Severity::Error, "UPDATE without WHERE");
+        f.query_name = Some("DeleteUser".into());
+        f.line = Some(5);
+        f.column = Some(2);
+        assert!(render(&[f]).contains(r#"<testcase name="SC-S01 DeleteUser 5:2" classname="q.sql">"#),);
     }
 
     #[test]

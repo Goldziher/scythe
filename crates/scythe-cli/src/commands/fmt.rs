@@ -136,11 +136,22 @@ struct ResolvedConfig {
     exclude: Vec<String>,
 }
 
+/// The `[fmt]` table of `scythe.toml`. Unknown keys are rejected so a
+/// misspelled `excludes` cannot silently format everything.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MinFmtConfig {
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
 /// Drop every file matching one of `patterns`.
 ///
 /// Patterns resolve relative to `base_dir` exactly like `schema`/`queries`
 /// globs, `*` does not cross `/` and `**` does, so `migrations/*.sql` skips
-/// one directory level while `migrations/**` skips the whole tree.
+/// one directory level while `migrations/**` skips the whole tree. Files and
+/// patterns are compared after [`normalize_lexically`], so `./a/b.sql`,
+/// `a/./b.sql` and `x/../a/b.sql` are the same path.
 fn exclude_files(files: Vec<String>, patterns: &[String], base_dir: &Path) -> Result<Vec<String>, String> {
     if patterns.is_empty() {
         return Ok(files);
@@ -152,14 +163,40 @@ fn exclude_files(files: Vec<String>, patterns: &[String], base_dir: &Path) -> Re
     let compiled = patterns
         .iter()
         .map(|pattern| {
-            glob::Pattern::new(&rebase_pattern(pattern, base_dir))
+            let normalized = normalize_lexically(pattern);
+            let rebased = rebase_pattern(&normalized, base_dir);
+            glob::Pattern::new(&normalize_lexically(&rebased))
                 .map_err(|e| format!("invalid fmt exclude pattern '{pattern}': {e}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(files
         .into_iter()
-        .filter(|file| !compiled.iter().any(|p| p.matches_with(file, options)))
+        .filter(|file| {
+            let normalized = normalize_lexically(file);
+            !compiled.iter().any(|p| p.matches_with(&normalized, options))
+        })
         .collect())
+}
+
+/// Drop `.` segments and empty segments (including a leading `./`) and
+/// resolve `x/..` without touching the filesystem; a leading `/` and
+/// `..` segments with nothing to cancel are kept.
+fn normalize_lexically(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        match (segment, segments.last()) {
+            ("..", Some(last)) if *last != ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let joined = segments.join("/");
+    if path.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
 }
 
 /// Resolve SQL query files and dialect from the scythe config.
@@ -173,12 +210,6 @@ fn resolve_files_from_config(config_path: &str) -> Result<ResolvedConfig, Box<dy
         lint: Option<scythe_lint::types::LintConfig>,
         #[serde(default)]
         fmt: MinFmtConfig,
-    }
-
-    #[derive(Default, Deserialize)]
-    struct MinFmtConfig {
-        #[serde(default)]
-        exclude: Vec<String>,
     }
 
     #[derive(Deserialize)]
@@ -370,6 +401,56 @@ mod tests {
             let expected: Vec<String> = expected.iter().map(|p| p.to_string()).collect();
             assert_eq!(kept, expected, "base {base:?} patterns {patterns:?}");
         }
+    }
+
+    #[test]
+    fn exclude_files_compares_lexically_normalized_paths() {
+        let cases: [(&str, &str, &str, bool); 6] = [
+            (".", "./migrations/*.sql", "migrations/0001_init.sql", true),
+            ("proj", "./migrations/*.sql", "proj/./migrations/0001_init.sql", true),
+            (".", "migrations/**", "./migrations/nested/0002_add.sql", true),
+            (".", "../shared/**", "../shared/common.sql", true),
+            ("proj", "../shared/**", "proj/../shared/common.sql", true),
+            ("proj", "../shared/*.sql", "proj/queries/users.sql", false),
+        ];
+        for (base, pattern, file, excluded) in cases {
+            let kept = exclude_files(files(&[file]), &files(&[pattern]), Path::new(base)).unwrap();
+            let expected = if excluded { Vec::new() } else { files(&[file]) };
+            assert_eq!(kept, expected, "base {base:?} pattern {pattern:?} file {file:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_lexically_resolves_dots_and_keeps_unresolvable_parents() {
+        let cases = [
+            ("./a/b.sql", "a/b.sql"),
+            ("a/./b.sql", "a/b.sql"),
+            ("a//b.sql", "a/b.sql"),
+            ("a/x/../b.sql", "a/b.sql"),
+            ("../shared/a.sql", "../shared/a.sql"),
+            ("a/../../b.sql", "../b.sql"),
+            ("/abs/./x/../y.sql", "/abs/y.sql"),
+            ("migrations/**", "migrations/**"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_lexically(input), expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn fmt_config_rejects_unknown_keys_naming_the_key() {
+        let err = toml::from_str::<MinFmtConfig>("excludes = [\"migrations/**\"]")
+            .err()
+            .expect("unknown key must fail")
+            .to_string();
+        assert!(err.contains("unknown field `excludes`"), "{err}");
+        assert!(err.contains("expected `exclude`"), "{err}");
+    }
+
+    #[test]
+    fn fmt_config_accepts_exclude() {
+        let config = toml::from_str::<MinFmtConfig>("exclude = [\"migrations/**\"]").unwrap();
+        assert_eq!(config.exclude, vec!["migrations/**".to_string()]);
     }
 
     #[test]

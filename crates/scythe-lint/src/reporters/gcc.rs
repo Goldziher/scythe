@@ -10,7 +10,7 @@ use super::Finding;
 
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
     for f in findings {
-        let Some(severity) = f.severity_label() else {
+        let Some(level) = f.level() else {
             continue;
         };
         writeln!(
@@ -19,7 +19,7 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
             f.path(),
             f.line_or_default(),
             f.column_or_default(),
-            severity,
+            level.label(),
             single_line(&f.message),
             f.rule_id
         )?;

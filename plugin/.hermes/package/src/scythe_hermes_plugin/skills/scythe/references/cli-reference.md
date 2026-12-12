@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:1442e3461b8481624ce69b3f7b27411722f38de49e1fa33c08fc9e7b669602b9
-Source-Hash: blake3:c8c8fc59fa95a086a0bc2a7fe4bd1285bce8f25f9b0b523aac65a27d26254e8b
+Content-Hash: blake3:45cc910319ce103c482d3ccc41f6109e397ddf53587025abc51dd7a768b1e259
+Source-Hash: blake3:8df2e51618cc33913e63fa620be50ae5ddbeed7d4071eafa283379abde8c2283
 Schema-Version: v1
 -->
 
@@ -41,7 +41,7 @@ scythe check [--config <path>] [--database-url <url>] [--format <fmt>] [--output
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--database-url` | none | Verify inferred types and detect schema drift against a live database. PostgreSQL only. Never read from the environment -- `check` cannot start requiring a database just because `DATABASE_URL` is set |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` |
 | `-o, --output` | stdout | Write findings to a file |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
@@ -61,7 +61,7 @@ scythe lint [--config <path>] [--fix] [--dialect <dialect>] [--database-url <url
 | `--fix` | false | Auto-fix violations where possible |
 | `--dialect` | none | SQL dialect for sqruff rules. No default is declared; sqruff resolves it |
 | `--database-url` | none | Also run the live-database `inspect` checks (PostgreSQL or MySQL/MariaDB) as part of this `lint` run. Opt-in like `check --database-url` -- never read from `$DATABASE_URL` automatically; falls back to `[inspect].database_url` in `scythe.toml` when omitted |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` |
 | `-o, --output` | stdout | Write reporter output to a file |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
@@ -84,7 +84,7 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` |
 | `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0 |
 | `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0 |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
@@ -111,7 +111,7 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` |
 | `--list-checks` | false | Print the check catalog and exit 0 |
 | `--explain <CHECK_ID>` | none | Print a check's rationale and remediation, then exit 0 |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
@@ -125,7 +125,7 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 Format SQL files using sqruff.
 
 ```bash
-scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
+scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude <glob>]... [files...]
 ```
 
 | Flag | Default | Description |
@@ -133,6 +133,7 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
 | `--check` | false | Report unformatted files; exit 1 |
 | `--diff` | false | Show unified diff of changes |
 | `--dialect` | none | SQL dialect for formatting rules. No default is declared; sqruff resolves it |
+| `--exclude` | none | Repeatable glob, relative to the config directory, of config-resolved files to skip; adds to `[fmt] exclude`. Applies to `fmt` only; files named on the command line are never excluded |
 
 ### migrate
 

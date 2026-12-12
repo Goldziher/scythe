@@ -2,12 +2,12 @@
   "source": "plugin/skills",
   "skill_count": 1,
   "files": {
-    "scythe/SKILL.md": "431caf4d468d06222bd0738a0773c77eff6e679f1db87a510f6550f815fe8958",
-    "scythe/index.md": "dd19b497e7cfc8e3f954f6ae2d093bfc9982a60cb0b7f2125cc6fd0a1e9ca479",
-    "scythe/references/annotations.md": "958a6d6807edc2b531b2c6d8921facbb6f05b00abd07ca1c1ae4e45b037d51d5",
-    "scythe/references/backends.md": "222e79908a570343bab056fc8b38ac5937d24b15dc12eee48cb8323e36b20f71",
-    "scythe/references/cli-reference.md": "29b885278186811c0ffab79bf3a5ec28afeecee9ef8b9ac837f4a1d5ad81d14b",
-    "scythe/references/configuration.md": "3410a943ff85085c16190490853a8cd610026debe8cd619517a557ce8a0b82cc",
-    "scythe/references/lint-rules.md": "c1a0039a8c7e57a8641490d4601bdaa91ea4649bdacfe90553f31b842b724f64"
+    "scythe/SKILL.md": "8fecb8ea857595d118a320d5cf2302a3cfcd2913c8152cd2019f1f5077fc876f",
+    "scythe/index.md": "6813152a9639394c1914160f327857c60ebbda9f7456e1a5d37c4a40149f27c4",
+    "scythe/references/annotations.md": "39da0dfdc7d49256d10ed953de7d2463460e24ef930894d8fdb293995c62b061",
+    "scythe/references/backends.md": "39af5b08d926bea0ce277aeb515037828c9de0d353ec0f0f981fb0744987619f",
+    "scythe/references/cli-reference.md": "5983a4469c0bf6e13789c369dfe17f4b4f9e2cb3dc84eb39b1f52035f9705e81",
+    "scythe/references/configuration.md": "ae361c47eedcbb733dca1152c749e7fb7eb8b451d7b5b3cb700cab69760dcb8f",
+    "scythe/references/lint-rules.md": "95eef0451931192fa3d68a110b6291a72f9f17ca6fe4d0fd4216ecb6e101d7d8"
   }
 }

@@ -17,6 +17,10 @@
 //! a finding without a file is attributed to [`NO_FILE`] (omitted entirely
 //! by `github`, which then emits a run-level annotation).
 //!
+//! Paths are reported relative to the working directory: an absolute path
+//! beneath it is shortened and a leading `./` is dropped, so CI should run
+//! `scythe` from the repository root for annotations to land on the right file.
+//!
 //! Reporters operate on a shared [`Finding`] type so callers can build the
 //! finding list once and dispatch to any format.
 
@@ -29,6 +33,7 @@ pub mod junit;
 pub mod sarif;
 
 use std::io;
+use std::path::Path;
 
 use crate::types::Severity;
 
@@ -88,10 +93,35 @@ pub struct Finding {
     pub source: Option<String>,
 }
 
+/// Reported severity of a finding; [`Severity::Off`] findings have none and
+/// no reporter emits them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    Error,
+    Warning,
+}
+
+impl Level {
+    /// Lowercase name used by the GitHub and GCC formats.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
 impl Finding {
-    /// File path to report, or [`NO_FILE`] when the finding has none.
-    pub(crate) fn path(&self) -> &str {
-        if self.file.is_empty() { NO_FILE } else { &self.file }
+    /// File path to report, relative to the working directory (see
+    /// [`relative_path`]), or [`NO_FILE`] when the finding has none.
+    pub(crate) fn path(&self) -> String {
+        if self.file.is_empty() {
+            return NO_FILE.to_string();
+        }
+        match std::env::current_dir() {
+            Ok(cwd) => relative_path(&self.file, &cwd),
+            Err(_) => relative_path(&self.file, Path::new("")),
+        }
     }
 
     /// 1-based line to report; a finding without a line sits at line 1.
@@ -104,15 +134,29 @@ impl Finding {
         self.column.unwrap_or(1)
     }
 
-    /// `"error"` or `"warning"`; `None` for [`Severity::Off`], which no
-    /// reporter emits.
-    pub(crate) fn severity_label(&self) -> Option<&'static str> {
+    /// The reported level, or `None` for [`Severity::Off`].
+    pub(crate) fn level(&self) -> Option<Level> {
         match self.severity {
-            Severity::Error => Some("error"),
-            Severity::Warn => Some("warning"),
+            Severity::Error => Some(Level::Error),
+            Severity::Warn => Some(Level::Warning),
             Severity::Off => None,
         }
     }
+}
+
+/// `file` relative to `cwd` when it is an absolute path beneath it, with any
+/// leading `./` removed; any other path is returned unchanged.
+fn relative_path(file: &str, cwd: &Path) -> String {
+    let path = Path::new(file);
+    let relative = match path.strip_prefix(cwd) {
+        Ok(rest) if path.is_absolute() && !rest.as_os_str().is_empty() => rest.to_string_lossy(),
+        _ => file.into(),
+    };
+    let mut trimmed: &str = &relative;
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed.to_string()
 }
 
 /// Emit findings in the chosen format.
@@ -209,8 +253,58 @@ mod tests {
             "::error file=q.sql,line=4,title=SC-S01::UPDATE without WHERE\n"
         );
         assert_eq!(render(Format::Gcc), "q.sql:4:1: error: UPDATE without WHERE [SC-S01]\n");
-        assert!(render(Format::Junit).contains("<failure message=\"UPDATE without WHERE\" type=\"SC-S01\">"));
-        assert!(render(Format::Gitlab).contains("\"begin\": 4"));
+        assert_eq!(
+            render(Format::Junit),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <testsuites name=\"scythe\" tests=\"1\" failures=\"1\" skipped=\"0\">\n\
+             \x20 <testsuite name=\"q.sql\" tests=\"1\" failures=\"1\" skipped=\"0\">\n\
+             \x20   <testcase name=\"SC-S01 4:1\" classname=\"q.sql\">\n\
+             \x20     <failure message=\"UPDATE without WHERE\" type=\"SC-S01\">UPDATE without WHERE</failure>\n\
+             \x20   </testcase>\n\
+             \x20 </testsuite>\n\
+             </testsuites>\n"
+        );
+        let mut issues: serde_json::Value = serde_json::from_str(&render(Format::Gitlab)).unwrap();
+        let fingerprint = issues[0]["fingerprint"].take();
+        let fingerprint = fingerprint.as_str().unwrap();
+        assert_eq!(fingerprint.len(), 32);
+        assert!(fingerprint.chars().all(|c| c.is_ascii_hexdigit()), "{fingerprint}");
+        assert_eq!(
+            issues,
+            serde_json::json!([{
+                "description": "UPDATE without WHERE",
+                "check_name": "SC-S01",
+                "fingerprint": null,
+                "severity": "major",
+                "location": {"path": "q.sql", "lines": {"begin": 4}},
+            }])
+        );
+    }
+
+    #[test]
+    fn relative_path_shortens_only_paths_under_the_working_directory() {
+        let cwd = Path::new("/work/repo");
+        let cases = [
+            ("/work/repo/queries/a.sql", "queries/a.sql"),
+            ("./queries/a.sql", "queries/a.sql"),
+            ("././queries/a.sql", "queries/a.sql"),
+            ("queries/a.sql", "queries/a.sql"),
+            ("/elsewhere/a.sql", "/elsewhere/a.sql"),
+            ("/work/repository/a.sql", "/work/repository/a.sql"),
+            ("/work/repo", "/work/repo"),
+            ("../shared/a.sql", "../shared/a.sql"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(relative_path(input, cwd), expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn finding_path_is_relative_to_the_current_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let absolute = cwd.join("queries").join("a.sql");
+        let f = tests_support::finding(absolute.to_str().unwrap(), "SC-S01", Severity::Error, "m");
+        assert_eq!(f.path(), Path::new("queries").join("a.sql").to_str().unwrap());
     }
 
     #[test]

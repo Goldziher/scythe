@@ -1861,7 +1861,7 @@ pub struct RunCheckOpts {
     /// prepared server-side and the reported shape is diffed against static
     /// inference. When absent, `check` needs no database at all.
     pub database_url: Option<String>,
-    /// Reporter format string (human / sarif / json).
+    /// Reporter format string (human / sarif / json / github / junit / gitlab / gcc).
     pub format: String,
     /// Output path; `None` means stdout.
     pub output: Option<String>,

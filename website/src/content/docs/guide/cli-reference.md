@@ -267,9 +267,13 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude
 | `sarif` | SARIF 2.1.0 for GitHub code scanning |
 | `json` | Flat JSON array of findings |
 | `github` | GitHub Actions workflow commands (`::error file=...,line=...,title=RULE::message`), shown as inline pull-request annotations without a SARIF upload |
-| `junit` | JUnit XML: one `<testsuite>` per file, one `<testcase>` per finding. Errors are `<failure>`, warnings are `<skipped message="warning: ...">` |
-| `gitlab` | GitLab Code Quality JSON (`artifacts:reports:codequality`); errors are `major`, warnings `minor`; fingerprints are stable across runs |
+| `junit` | JUnit XML: one `<testsuite>` per file, one `<testcase>` per finding, named `RULE [query] line:col`. Errors are `<failure>`, warnings are `<skipped message="warning: ...">`. A run with no findings emits one passing `scythe` test case, so test reports never see an empty file |
+| `gitlab` | GitLab Code Quality JSON (`artifacts:reports:codequality`); errors are `major`, warnings `minor`. The fingerprint hashes the path, rule, query name and message (not the position), so it survives edits that only move a finding, and is stable across runs and machines |
 | `gcc` (alias `compact`) | `file:line:col: severity: message [RULE]`, one line per finding, for editors and `errorformat` |
+
+`github`, `junit`, `gitlab` and `gcc` report file paths relative to the working directory: an absolute
+path beneath it is shortened and a leading `./` is dropped. CI annotations only land on the right file
+when the paths match the repository, so run `scythe` from the repository root.
 
 Findings that carry no line (some lint and audit findings) are reported at line 1, column 1 of their
 file. Findings that carry no file (every `inspect` finding) are attributed to `<unknown>`; `github`

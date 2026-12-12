@@ -5,10 +5,11 @@
 //! `location.{path, lines.begin}`. Errors map to `major`, warnings to
 //! `minor`. A finding without a line is reported at line 1.
 //!
-//! The fingerprint is a 128-bit FNV-1a hash of the finding's file, rule,
-//! query, position and message, so it is identical across runs and machines.
-//! Findings that agree on all of those get a trailing occurrence index so
-//! every fingerprint in a report stays unique.
+//! The fingerprint is a 128-bit FNV-1a hash of the finding's path, rule,
+//! query and message, so it is identical across runs and machines and survives
+//! edits that only move a finding within its file. Findings that agree on all
+//! of those get a trailing occurrence index so every fingerprint in a report
+//! stays unique.
 //!
 //! Reference: <https://docs.gitlab.com/ci/testing/code_quality/#code-quality-report-format>
 
@@ -17,7 +18,7 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
-use super::Finding;
+use super::{Finding, Level};
 
 #[derive(Serialize)]
 struct Issue<'a> {
@@ -25,12 +26,12 @@ struct Issue<'a> {
     check_name: &'a str,
     fingerprint: String,
     severity: &'static str,
-    location: Location<'a>,
+    location: Location,
 }
 
 #[derive(Serialize)]
-struct Location<'a> {
-    path: &'a str,
+struct Location {
+    path: String,
     lines: Lines,
 }
 
@@ -44,9 +45,9 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
     let issues: Vec<Issue<'_>> = findings
         .iter()
         .filter_map(|f| {
-            let severity = match f.severity_label()? {
-                "error" => "major",
-                _ => "minor",
+            let severity = match f.level()? {
+                Level::Error => "major",
+                Level::Warning => "minor",
             };
             Some(Issue {
                 description: &f.message,
@@ -70,11 +71,9 @@ pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
 
 fn fingerprint(f: &Finding, seen: &mut HashMap<String, usize>) -> String {
     let key = [
-        f.path(),
+        f.path().as_str(),
         &f.rule_id,
         f.query_name.as_deref().unwrap_or(""),
-        &f.line_or_default().to_string(),
-        &f.column_or_default().to_string(),
         &f.message,
     ]
     .join("\u{0}");
@@ -119,7 +118,7 @@ mod tests {
         let issues = render(&[f]);
         let expected_fingerprint = format!(
             "{:032x}",
-            fnv1a_128("queries.sql\u{0}SC-S01\u{0}\u{0}12\u{0}1\u{0}UPDATE without WHERE\u{0}0")
+            fnv1a_128("queries.sql\u{0}SC-S01\u{0}\u{0}UPDATE without WHERE\u{0}0")
         );
         assert_eq!(
             issues,
@@ -155,6 +154,21 @@ mod tests {
         assert_ne!(prints[0], prints[1]);
         assert_ne!(prints[0], prints[2]);
         assert_ne!(prints[1], prints[2]);
+    }
+
+    #[test]
+    fn fingerprint_ignores_position_but_not_query_or_message() {
+        let at = |line: usize, column: usize| {
+            let mut f = finding("q.sql", "SC-S03", Severity::Warn, "SELECT *");
+            f.line = Some(line);
+            f.column = Some(column);
+            render(&[f])[0]["fingerprint"].clone()
+        };
+        assert_eq!(at(4, 1), at(5, 9));
+
+        let mut named = finding("q.sql", "SC-S03", Severity::Warn, "SELECT *");
+        named.query_name = Some("ListUsers".into());
+        assert_ne!(render(&[named])[0]["fingerprint"], at(4, 1));
     }
 
     #[test]

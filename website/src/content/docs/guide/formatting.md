@@ -50,7 +50,10 @@ scythe fmt --check --exclude "migrations/**"
 ```
 
 Patterns are globs resolved relative to the config file's directory, like `schema` and `queries`.
-`*` does not cross `/`; `**` matches nested directories. Exclusion applies to files resolved from the
+`*` does not cross `/`; `**` matches nested directories. Paths and patterns are normalised lexically
+before matching (`./` and `.` segments are dropped, `x/..` is resolved), so `./migrations/*.sql`
+and `../shared/**` behave as written. A misspelled key such as `excludes` under `[fmt]` is an error.
+`[fmt] exclude` applies to `scythe fmt` only; `scythe lint` and `scythe audit` still read every file. Exclusion applies to files resolved from the
 config; a file named explicitly on the command line is always formatted. An invalid pattern is an
 operational error (exit 1).
 
