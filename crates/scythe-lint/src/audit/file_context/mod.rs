@@ -23,14 +23,19 @@
 //! run by the migration runner: they have no transaction, create nothing and
 //! are not checked ([`StatementScope::is_inert`]).
 //!
-//! State tracking is conservative. A statement the parser rejected, a
-//! statement it has no grammar for (a `DO` block), a `CALL` and a `set_config`
-//! call that can reach `search_path` leave the transaction state untouched and
-//! make the search path unknown for the rest of the section: no unqualified
-//! name then resolves to something the file created, so a rule does not
-//! exempt it. A rollback takes back what it undoes. A scope without a file
-//! context (the `scythe lint` path) reports [`TransactionState::Unknown`] and
-//! no created objects, so rules that depend on it stay silent there.
+//! State tracking is conservative. A statement the parser rejected whose text
+//! sets a parameter or runs code (`SET`, `SELECT`, `CALL`, ...; DDL does
+//! neither), a statement it has no grammar for (a `DO` block), a `CALL` and a
+//! `set_config` call that can reach `search_path` leave the transaction state
+//! untouched and make the search path unknown: no unqualified name then
+//! resolves to something the file created, so a rule does not exempt it. The
+//! search path is known again after a session `SET search_path` or `RESET`,
+//! and a rollback takes back what it undoes, the uncertainty included. A
+//! `set_config` call whose arguments are all literals is read as the `SET` it
+//! stands for, and an unparsed `ALTER TABLE ... SET SCHEMA` moves the table it
+//! names. A scope without a file context (the `scythe lint` path) reports
+//! [`TransactionState::Unknown`] and no created objects, so rules that depend
+//! on it stay silent there.
 
 mod facts;
 mod machine;
@@ -48,6 +53,7 @@ pub use names::{ObjectKey, QualifiedName, SearchPath};
 
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
+use statement_text::{UnparsedEffect, unparsed_effect};
 
 /// Identifies one transaction within a file; two statements share a
 /// transaction when their ids are equal.
@@ -163,7 +169,7 @@ impl FileContext {
     /// suppressions use). It places each statement in its section and gives
     /// the source text the statement is checked against for transaction
     /// incompatibility; a statement without an offset is placed in the first
-    /// section and has no text.
+    /// section that the runner runs and has no text.
     pub fn build(sql: &str, options: FileOptions, starts: &[usize], statements: &[StatementView<'_>]) -> Self {
         let sections = options.migration_transaction.sections(sql, starts);
         let mut machine = Machine::new();
@@ -176,19 +182,27 @@ impl FileContext {
                 machine.enter_section(index, sections.get(current).wrap);
                 section = Some(current);
             }
+            let text = statement_text(sql, starts, index);
             let state = StatementState {
                 transaction: machine.transaction(),
                 search_path: machine.search_path(),
                 section: current,
                 inert: sections.get(current).inert,
-                incompatible_in_transaction: statement_text(sql, starts, index)
-                    .and_then(statement_text::incompatible_in_transaction),
+                incompatible_in_transaction: text.and_then(statement_text::incompatible_in_transaction),
             };
             if !state.inert {
-                if let StatementView::Parsed(stmt) = view {
-                    facts.record(&state.at(index), stmt);
+                let unparsed = match view {
+                    StatementView::Unknown => unparsed_effect(text),
+                    StatementView::Parsed(_) | StatementView::Maintenance(_) => UnparsedEffect::Neutral,
+                };
+                match (view, &unparsed) {
+                    (StatementView::Parsed(stmt), _) => facts.record(&state.at(index), stmt),
+                    (_, UnparsedEffect::MovesTable { table, schema }) => {
+                        facts.move_table_to_schema(&state.at(index), table, schema);
+                    }
+                    _ => {}
                 }
-                if let Some(since) = machine.apply(index, view) {
+                if let Some(since) = machine.apply(index, view, &unparsed) {
                     facts.roll_back(since, index, current);
                 }
             }
@@ -224,13 +238,17 @@ impl FileContext {
     }
 
     /// The columns of `table` at statement `index`, in table order. A table the
-    /// file created has the columns the file declared. Another table has the
-    /// `catalog` columns with the file's `DROP COLUMN`, `RENAME COLUMN` and
-    /// `ALTER COLUMN ... TYPE` applied, followed by the columns the file added.
+    /// file created with a column list has the columns the file declared.
+    /// Another table, and one the file created without a column list (`LIKE`,
+    /// `AS`, `INHERITS`, `PARTITION OF`), has the `catalog` columns with the
+    /// file's `DROP COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE`
+    /// applied, followed by the columns the file added. `None` when they cannot
+    /// be told: an unqualified `table` while the search path is unknown, and a
+    /// table created without a column list that the catalog does not know.
     /// Without a file context the `catalog` columns are returned as they are.
-    pub fn columns_at(&self, table: &ObjectName, index: usize, catalog: Vec<TableColumn>) -> Vec<TableColumn> {
+    pub fn columns_at(&self, table: &ObjectName, index: usize, catalog: Vec<TableColumn>) -> Option<Vec<TableColumn>> {
         let (Some(key), Some(state)) = (ObjectKey::from_object_name(table), self.state(index)) else {
-            return catalog;
+            return Some(catalog);
         };
         self.facts.columns_at(&state.at(index), &key, catalog)
     }
@@ -390,6 +408,7 @@ mod tests {
 
     fn columns(file: &FileContext, table: &str, index: usize) -> Vec<TableColumn> {
         file.columns_at(&name(table), index, Vec::new())
+            .expect("the columns are known")
     }
 
     fn column_names(file: &FileContext, table: &str, index: usize) -> Vec<String> {
@@ -926,13 +945,14 @@ mod tests {
             created(&file, 4, &["posts", "public.posts", "users", "public.users"]),
             [false, false, false, true]
         );
-        assert!(column_names(&file, "posts", 4).is_empty());
+        assert_eq!(file.columns_at(&name("posts"), 4, Vec::new()), None);
+        assert_eq!(column_names(&file, "public.users", 4), ["id"]);
     }
 
     #[test]
     fn set_config_and_call_that_can_reach_search_path_make_unqualified_names_unresolvable() {
         let reaching = [
-            "SELECT set_config('search_path', 'archive', false);",
+            "SELECT set_config('search_path', schema_name, false) FROM schemas;",
             "SELECT pg_catalog.set_config(setting_name, 'archive', false) FROM settings;",
             "WITH c AS (SELECT set_config('search_path', 'archive', true)) SELECT 1 FROM c;",
             "SELECT * FROM set_config('search_path', 'archive', false);",
@@ -959,17 +979,133 @@ mod tests {
     }
 
     #[test]
-    fn alter_table_set_schema_is_a_statement_the_audit_does_not_read() {
+    fn a_literal_set_config_of_the_search_path_is_followed_like_a_set() {
+        let file = build_file(
+            "SELECT pg_catalog.set_config('search_path', 'archive, public', false); CREATE TABLE posts (id BIGINT); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(
+            created(&file, 2, &["archive.posts", "public.posts", "posts"]),
+            [true, false, true]
+        );
+
+        let dump_header = build_file(
+            "SELECT pg_catalog.set_config('search_path', '', false); CREATE TABLE public.posts (id BIGINT); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(created(&dump_header, 2, &["public.posts", "posts"]), [true, false]);
+    }
+
+    #[test]
+    fn a_literal_set_config_replaces_what_an_earlier_call_made_unknown() {
+        let file = build_file(
+            "CALL switch_tenant(1); SELECT set_config('search_path', 'archive', false); CREATE TABLE posts (id BIGINT); SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(created(&file, 3, &["archive.posts", "posts"]), [true, true]);
+    }
+
+    #[test]
+    fn a_rolled_back_call_leaves_the_search_path_known() {
+        let file = build_file(
+            "BEGIN; SAVEPOINT s; CALL switch_tenant(1); ROLLBACK TO s; CREATE TABLE posts (id BIGINT); SELECT 1; COMMIT;",
+            PLAIN,
+        );
+        assert_eq!(created(&file, 5, &["posts", "public.posts"]), [true, true]);
+    }
+
+    #[test]
+    fn a_rolled_back_do_block_leaves_the_search_path_known() {
+        let sql = "BEGIN; SAVEPOINT s; ROLLBACK TO s; CREATE TABLE posts (id BIGINT); SELECT 1; COMMIT;";
+        let file = build_with_views(sql, &[(2, StatementView::Maintenance(MaintenanceKind::Do))]);
+        assert_eq!(created(&file, 5, &["posts", "public.posts"]), [true, true]);
+    }
+
+    #[test]
+    fn discard_all_returns_to_the_session_default_search_path() {
+        let file = build_file(
+            "SET search_path = archive; CREATE TABLE posts (id BIGINT); DISCARD ALL; SELECT 1;",
+            PLAIN,
+        );
+        assert_eq!(created(&file, 3, &["archive.posts", "posts"]), [true, false]);
+    }
+
+    /// The statements a file context holds when `middle` is the statement the
+    /// parser rejected between a `CREATE TABLE` and a `SELECT`.
+    fn after_unparsed(middle: &str) -> FileContext {
+        build_file_with_unparsed(&["CREATE TABLE posts (id BIGINT)", middle, "SELECT 1"], PLAIN)
+    }
+
+    #[test]
+    fn an_unparsed_statement_that_cannot_change_the_search_path_leaves_it_known() {
+        let cases = [
+            "CREATE TABLESPACE fast LOCATION '/ssd'",
+            "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p",
+            "ALTER SYSTEM SET work_mem = '64MB'",
+            "GRANT garbage ON posts",
+            "CREATE garbage posts",
+            "DROP garbage posts",
+            "ALTER garbage posts",
+        ];
+        for middle in cases {
+            let file = after_unparsed(middle);
+            assert_eq!(created(&file, 2, &["posts", "public.posts"]), [true, true], "{middle}");
+        }
+    }
+
+    #[test]
+    fn an_unparsed_statement_that_sets_a_parameter_or_runs_code_makes_the_search_path_unknown() {
+        let cases = [
+            "SET SCHEMA 'archive'",
+            "SELECT 1 +",
+            "INSERT INTO",
+            "WITH c AS (SELECT 1",
+            "DO garbage",
+            "DISCARD garbage",
+            "RESET",
+            "ALTER TYPE mood SET SCHEMA archive",
+        ];
+        for middle in cases {
+            let file = after_unparsed(middle);
+            assert_eq!(created(&file, 2, &["posts", "public.posts"]), [false, true], "{middle}");
+        }
+    }
+
+    #[test]
+    fn an_unparsed_alter_table_set_schema_moves_the_table_it_names() {
         let file = build_file_with_unparsed(
             &[
-                "CREATE TABLE posts (id BIGINT)",
-                "ALTER TABLE posts SET SCHEMA archive",
+                "CREATE TABLE posts (id BIGINT, tag TEXT)",
+                "ALTER TABLE IF EXISTS ONLY posts SET SCHEMA archive",
+                "CREATE TABLE users (id BIGINT)",
                 "SELECT 1",
             ],
             PLAIN,
         );
-        assert_eq!(created(&file, 1, &["posts"]), [true]);
-        assert_eq!(created(&file, 2, &["posts"]), [false]);
+        assert_eq!(created(&file, 1, &["posts", "archive.posts"]), [true, false]);
+        assert_eq!(
+            created(
+                &file,
+                3,
+                &["posts", "public.posts", "archive.posts", "users", "public.users"]
+            ),
+            [false, false, true, true, true]
+        );
+        assert_eq!(column_names(&file, "archive.posts", 3), ["id", "tag"]);
+        assert!(column_names(&file, "public.posts", 3).is_empty());
+    }
+
+    #[test]
+    fn an_unparsed_alter_table_set_schema_of_a_table_the_file_did_not_create_changes_nothing_else() {
+        let file = build_file_with_unparsed(
+            &[
+                "CREATE TABLE posts (id BIGINT)",
+                "ALTER TABLE users SET SCHEMA archive",
+                "SELECT 1",
+            ],
+            PLAIN,
+        );
+        assert_eq!(created(&file, 2, &["posts", "archive.users"]), [true, false]);
     }
 
     #[test]
@@ -1055,7 +1191,7 @@ mod tests {
             "ALTER TABLE diary ADD COLUMN n text; ALTER TABLE diary DROP COLUMN note; ALTER TABLE diary RENAME COLUMN id TO key; ALTER TABLE diary ALTER COLUMN m TYPE text; SELECT 1;",
             PLAIN,
         );
-        let at = |index: usize| file.columns_at(&name("diary"), index, catalog());
+        let at = |index: usize| file.columns_at(&name("diary"), index, catalog()).unwrap();
         let names = |columns: Vec<TableColumn>| -> Vec<String> { columns.into_iter().map(|c| c.name).collect() };
         assert_eq!(names(at(0)), ["id", "note", "m"]);
         assert_eq!(names(at(1)), ["id", "note", "m", "n"]);
@@ -1070,7 +1206,9 @@ mod tests {
             "CREATE TABLE diary (code TEXT); ALTER TABLE diary ADD COLUMN n text; SELECT 1;",
             PLAIN,
         );
-        let columns = file.columns_at(&name("diary"), 2, vec![catalog_column("id", None)]);
+        let columns = file
+            .columns_at(&name("diary"), 2, vec![catalog_column("id", None)])
+            .unwrap();
         assert_eq!(columns.into_iter().map(|c| c.name).collect::<Vec<_>>(), ["code", "n"]);
     }
 
@@ -1078,10 +1216,67 @@ mod tests {
     fn catalog_columns_are_returned_as_they_are_without_a_file_context_and_after_a_rolled_back_drop() {
         let catalog = vec![catalog_column("id", None)];
         let file = build_file("BEGIN; ALTER TABLE diary DROP COLUMN id; ROLLBACK; SELECT 1;", PLAIN);
-        assert!(file.columns_at(&name("diary"), 2, catalog.clone()).is_empty());
-        assert_eq!(file.columns_at(&name("diary"), 3, catalog.clone()), catalog);
+        assert_eq!(file.columns_at(&name("diary"), 2, catalog.clone()), Some(Vec::new()));
+        assert_eq!(
+            file.columns_at(&name("diary"), 3, catalog.clone()),
+            Some(catalog.clone())
+        );
         let no_file = FileContext::build("", FileOptions::default(), &[], &[]);
-        assert_eq!(no_file.columns_at(&name("diary"), 0, catalog.clone()), catalog);
+        assert_eq!(no_file.columns_at(&name("diary"), 0, catalog.clone()), Some(catalog));
+    }
+
+    #[test]
+    fn a_statement_without_an_offset_is_in_the_first_section_the_runner_runs() {
+        let (parsed, _) = parse_with_starts("CREATE TABLE posts (id BIGINT); SELECT 1;");
+        let views: Vec<StatementView<'_>> = parsed.iter().map(StatementView::Parsed).collect();
+        let file = FileContext::build("-- migrate:up\nSELECT 1;\n", FileOptions::default(), &[], &views);
+        assert!(!file.scope(0).is_inert());
+        assert!(!file.scope(1).is_inert());
+        assert!(inside(&file, 0));
+        assert_eq!(created(&file, 1, &["posts"]), [true]);
+    }
+
+    #[test]
+    fn unqualified_columns_are_unknown_while_the_search_path_is_unknown() {
+        let file = build_with_views(
+            "ALTER TABLE diary DROP COLUMN note; SELECT 1;",
+            &[(0, StatementView::Maintenance(MaintenanceKind::Do))],
+        );
+        let catalog = || vec![catalog_column("id", None), catalog_column("note", None)];
+        assert_eq!(file.columns_at(&name("diary"), 2, catalog()), None);
+    }
+
+    #[test]
+    fn a_table_created_without_a_column_list_takes_the_catalog_columns() {
+        let cases = [
+            "CREATE TABLE diary AS SELECT 1 AS id",
+            "CREATE TABLE diary () INHERITS (base)",
+            "CREATE TABLE diary ()",
+            "CREATE TABLE diary PARTITION OF base FOR VALUES IN ('a')",
+        ];
+        let catalog = || vec![catalog_column("id", None), catalog_column("m", Some("mood"))];
+        for create in cases {
+            let file = build_file(
+                &format!("{create}; ALTER TABLE diary ADD COLUMN n text; ALTER TABLE diary DROP COLUMN id; SELECT 1;"),
+                PLAIN,
+            );
+            let names = |columns: Option<Vec<TableColumn>>| -> Option<Vec<String>> {
+                columns.map(|columns| columns.into_iter().map(|column| column.name).collect())
+            };
+            assert_eq!(
+                names(file.columns_at(&name("diary"), 1, catalog())),
+                Some(vec!["id".to_string(), "m".to_string()]),
+                "{create}"
+            );
+            assert_eq!(
+                names(file.columns_at(&name("diary"), 3, catalog())),
+                Some(vec!["m".to_string(), "n".to_string()]),
+                "{create}"
+            );
+            assert_eq!(file.columns_at(&name("diary"), 1, Vec::new()), None, "{create}");
+            assert_eq!(file.columns_at(&name("diary"), 3, Vec::new()), None, "{create}");
+            assert!(file.table_created_before(&name("diary"), 1), "{create}");
+        }
     }
 
     #[test]

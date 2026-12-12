@@ -5,12 +5,13 @@ use std::ops::ControlFlow;
 use scythe_core::maintenance::MaintenanceKind;
 
 use sqlparser::ast::{
-    ContextModifier, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Reset, ResetStatement, Set,
-    Statement, TableFactor, Value, Visit, Visitor,
+    ContextModifier, DiscardObject, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Reset,
+    ResetStatement, SelectItem, Set, SetExpr, Statement, TableFactor, Value, Visit, Visitor,
 };
 
 use super::names::{ObjectKey, SearchPath};
 use super::settings::{Assignment, SEARCH_PATH, SessionSettings, assignment, setting_name};
+use super::statement_text::UnparsedEffect;
 use super::{StatementView, TransactionId, TransactionOrigin, TransactionState};
 
 struct Savepoint {
@@ -78,22 +79,32 @@ impl Machine {
     /// of the first statement whose effects a rollback at `index` undoes.
     ///
     /// A statement the parser rejected cannot be a transaction-control
-    /// statement (those parse), so only the search path is marked uncertain;
-    /// so is it by a `DO` block (it can run `set_config`; `REINDEX`, `CLUSTER`,
-    /// `VACUUM` and `CREATE PUBLICATION` cannot change it), by a `CALL` and by a `set_config`
-    /// call that can reach `search_path`.
-    pub(super) fn apply(&mut self, index: usize, view: &StatementView<'_>) -> Option<usize> {
+    /// statement (those parse), so only the search path is marked uncertain,
+    /// when its `unparsed` effect says it may have changed it. So is it by a
+    /// `DO` block (it can run `set_config`; `REINDEX`, `CLUSTER`, `VACUUM` and
+    /// `CREATE PUBLICATION` cannot change it), by a `CALL` and by a
+    /// `set_config` call that can reach `search_path`. The uncertainty is part
+    /// of the transactional state: a rollback undoes it with the statement.
+    pub(super) fn apply(&mut self, index: usize, view: &StatementView<'_>, unparsed: &UnparsedEffect) -> Option<usize> {
         match view {
             StatementView::Parsed(stmt) => self.apply_statement(index, stmt),
-            StatementView::Unknown | StatementView::Maintenance(MaintenanceKind::Do) => {
+            StatementView::Unknown if *unparsed == UnparsedEffect::SearchPathMayChange => {
                 self.settings.mark_search_path_uncertain();
                 None
             }
-            StatementView::Maintenance(_) => None,
+            StatementView::Maintenance(MaintenanceKind::Do) => {
+                self.settings.mark_search_path_uncertain();
+                None
+            }
+            StatementView::Unknown | StatementView::Maintenance(_) => None,
         }
     }
 
     fn apply_statement(&mut self, index: usize, stmt: &Statement) -> Option<usize> {
+        if let Some(call) = literal_set_config(stmt) {
+            self.assign(&call.name, call.local, Assignment::Value(call.value));
+            return None;
+        }
         if matches!(stmt, Statement::Call(_)) || may_change_search_path(stmt) {
             self.settings.mark_search_path_uncertain();
         }
@@ -123,6 +134,12 @@ impl Machine {
             }
             Statement::Reset(ResetStatement { reset }) => {
                 self.apply_reset(reset);
+                None
+            }
+            Statement::Discard {
+                object_type: DiscardObject::ALL,
+            } => {
+                self.settings.reset_all();
                 None
             }
             _ => None,
@@ -174,9 +191,9 @@ impl Machine {
     }
 
     /// `ROLLBACK TO name` keeps the transaction and the savepoint, drops the
-    /// savepoints made after it and returns the settings to what they were at
-    /// the savepoint. Returns the first statement after the savepoint, whose
-    /// effects the rollback undoes.
+    /// savepoints made after it and returns the settings (and the uncertainty
+    /// about the search path) to what they were at the savepoint. Returns the
+    /// first statement after the savepoint, whose effects the rollback undoes.
     fn rollback_to(&mut self, name: &str) -> Option<usize> {
         let open = self.open.as_mut()?;
         let position = open.savepoints.iter().rposition(|saved| saved.name == name)?;
@@ -199,12 +216,18 @@ impl Machine {
         let Some(name) = setting_name(variable) else {
             return;
         };
-        match (matches!(scope, Some(ContextModifier::Local)), assignment(values)) {
+        self.assign(&name, matches!(scope, Some(ContextModifier::Local)), assignment(values));
+    }
+
+    /// Set the setting `name` for the session, or for the transaction when
+    /// `local` says so.
+    fn assign(&mut self, name: &str, local: bool, assigned: Assignment) {
+        match (local, assigned) {
             // `SET LOCAL` outside a transaction block has no effect.
-            (true, assigned) if self.open.is_some() => self.settings.set_local(&name, assigned),
+            (true, assigned) if self.open.is_some() => self.settings.set_local(name, assigned),
             (true, _) => {}
-            (false, Assignment::Default) => self.settings.reset(&name),
-            (false, Assignment::Value(value)) => self.settings.set_session(&name, value),
+            (false, Assignment::Default) => self.settings.reset(name),
+            (false, Assignment::Value(value)) => self.settings.set_session(name, value),
         }
     }
 
@@ -219,6 +242,52 @@ impl Machine {
             Reset::SessionAuthorization => {}
         }
     }
+}
+
+/// A `SELECT set_config('name', 'value', is_local)` whose arguments are all
+/// literals: the `SET` it stands for.
+struct LiteralSetConfig {
+    /// The setting's name, lower-cased.
+    name: String,
+    value: String,
+    local: bool,
+}
+
+/// The [`LiteralSetConfig`] that `stmt` is, when the statement is nothing but
+/// that call: no `FROM`, `WHERE` or `WITH` that could keep it from running.
+fn literal_set_config(stmt: &Statement) -> Option<LiteralSetConfig> {
+    let Statement::Query(query) = stmt else {
+        return None;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if query.with.is_some() || !select.from.is_empty() || select.selection.is_some() {
+        return None;
+    }
+    let [item] = select.projection.as_slice() else {
+        return None;
+    };
+    let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
+        return None;
+    };
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    let FunctionArguments::List(list) = &function.args else {
+        return None;
+    };
+    let [name, value, local] = list.args.as_slice() else {
+        return None;
+    };
+    if !is_set_config(&function.name) {
+        return None;
+    }
+    Some(LiteralSetConfig {
+        name: literal_text(unnamed(name)?)?.trim().to_ascii_lowercase(),
+        value: literal_text(unnamed(value)?)?.to_string(),
+        local: boolean_literal(unnamed(local)?)?,
+    })
 }
 
 /// Whether `stmt` calls `set_config(...)` anywhere, in an expression or as a
@@ -274,33 +343,87 @@ fn is_set_config(name: &ObjectName) -> bool {
 /// Whether the first argument of a `set_config` call, the setting's name, is
 /// not a string literal naming another setting than `search_path`.
 fn may_name_search_path(args: &[FunctionArg]) -> bool {
-    match args.first() {
-        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(value)))) => match &value.value {
-            Value::SingleQuotedString(name) => name.trim().eq_ignore_ascii_case(SEARCH_PATH),
-            _ => true,
+    match args.first().and_then(unnamed).and_then(literal_text) {
+        Some(name) => name.trim().eq_ignore_ascii_case(SEARCH_PATH),
+        None => true,
+    }
+}
+
+fn unnamed(arg: &FunctionArg) -> Option<&Expr> {
+    match arg {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+        _ => None,
+    }
+}
+
+/// The text of a string literal, written as `'x'` or `E'x'`, with or without a
+/// cast (`'x'::text`) or parentheses around it.
+fn literal_text(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => Some(text),
+            _ => None,
         },
-        _ => true,
+        Expr::Cast { expr, .. } | Expr::Nested(expr) => literal_text(expr),
+        _ => None,
+    }
+}
+
+/// A `true` or `false` literal, with or without a cast or parentheses.
+fn boolean_literal(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Boolean(flag) => Some(*flag),
+            _ => None,
+        },
+        Expr::Cast { expr, .. } | Expr::Nested(expr) => boolean_literal(expr),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::file_context::statement_text::unparsed_effect;
     use crate::audit::matchers::test_support::parse_with_starts;
 
-    /// The search path in effect before each statement of `sql`.
-    fn search_paths(sql: &str) -> Vec<SearchPath> {
+    /// The effect the context builder derives for `view`: what a statement the
+    /// parser rejected is read as when it has no source text.
+    fn effect_of(view: &StatementView<'_>) -> UnparsedEffect {
+        match view {
+            StatementView::Unknown => unparsed_effect(None),
+            StatementView::Parsed(_) | StatementView::Maintenance(_) => UnparsedEffect::Neutral,
+        }
+    }
+
+    /// The search path in effect before each statement of `sql`, with the
+    /// statements the audit does not read (`inserted`) at the given positions
+    /// among the parsed ones.
+    fn search_paths_with(sql: &str, inserted: &[(usize, StatementView<'static>)]) -> Vec<SearchPath> {
         let (statements, _) = parse_with_starts(sql);
+        let mut views: Vec<StatementView<'_>> = statements.iter().map(StatementView::Parsed).collect();
+        for (position, view) in inserted {
+            views.insert(*position, *view);
+        }
         let mut machine = Machine::new();
-        statements
+        views
             .iter()
             .enumerate()
-            .map(|(index, stmt)| {
+            .map(|(index, view)| {
                 let path = machine.search_path();
-                machine.apply(index, &StatementView::Parsed(stmt));
+                machine.apply(index, view, &effect_of(view));
                 path
             })
             .collect()
+    }
+
+    /// The search path in effect before each statement of `sql`.
+    fn search_paths(sql: &str) -> Vec<SearchPath> {
+        search_paths_with(sql, &[])
+    }
+
+    fn do_block() -> StatementView<'static> {
+        StatementView::Maintenance(MaintenanceKind::Do)
     }
 
     /// The `lock_timeout` in effect before each statement of `sql`.
@@ -312,7 +435,7 @@ mod tests {
             .enumerate()
             .map(|(index, stmt)| {
                 let timeout = machine.settings.effective("lock_timeout").map(str::to_string);
-                machine.apply(index, &StatementView::Parsed(stmt));
+                machine.apply(index, &StatementView::Parsed(stmt), &UnparsedEffect::Neutral);
                 timeout
             })
             .collect()
@@ -401,7 +524,7 @@ mod tests {
         let (statements, _) = parse_with_starts("SET app.tenant = 'a'; SET other.tenant = 'b'; RESET other.tenant;");
         let mut machine = Machine::new();
         for (index, stmt) in statements.iter().enumerate() {
-            machine.apply(index, &StatementView::Parsed(stmt));
+            machine.apply(index, &StatementView::Parsed(stmt), &UnparsedEffect::Neutral);
         }
         assert_eq!(machine.settings.effective("app.tenant"), Some("a"));
         assert_eq!(machine.settings.effective("other.tenant"), None);
@@ -419,22 +542,60 @@ mod tests {
     #[test]
     fn statements_the_audit_does_not_follow_make_the_search_path_unknown() {
         let (statements, _) = parse_with_starts("SELECT 1; SELECT 2;");
-        for view in [StatementView::Unknown, StatementView::Maintenance(MaintenanceKind::Do)] {
+        for view in [StatementView::Unknown, do_block()] {
             let mut machine = Machine::new();
-            machine.apply(0, &StatementView::Parsed(&statements[0]));
+            machine.apply(0, &StatementView::Parsed(&statements[0]), &UnparsedEffect::Neutral);
             assert_eq!(machine.search_path(), SearchPath::default());
-            machine.apply(1, &view);
+            machine.apply(1, &view, &effect_of(&view));
             assert_eq!(machine.search_path(), SearchPath::unknown());
         }
+    }
+
+    #[test]
+    fn a_statement_the_parser_rejected_marks_the_search_path_unknown_only_when_its_text_says_it_may_change() {
+        let cases = [
+            (unparsed_effect(Some("CREATE TABLE t (id int)")), SearchPath::default()),
+            (
+                unparsed_effect(Some("COMMENT ON TABLE t IS 'x'")),
+                SearchPath::default(),
+            ),
+            (
+                unparsed_effect(Some("SET search_path = archive")),
+                SearchPath::unknown(),
+            ),
+            (unparsed_effect(Some("SELECT f()")), SearchPath::unknown()),
+            (unparsed_effect(None), SearchPath::unknown()),
+        ];
+        for (effect, expected) in cases {
+            let mut machine = Machine::new();
+            machine.apply(0, &StatementView::Unknown, &effect);
+            assert_eq!(machine.search_path(), expected, "{effect:?}");
+        }
+    }
+
+    #[test]
+    fn an_unparsed_alter_table_set_schema_that_is_read_leaves_the_search_path_known() {
+        let mut machine = Machine::new();
+        machine.apply(
+            0,
+            &StatementView::Unknown,
+            &unparsed_effect(Some("ALTER TABLE posts SET SCHEMA archive")),
+        );
+        assert_eq!(machine.search_path(), SearchPath::default());
     }
 
     #[test]
     fn calls_and_set_config_that_can_reach_search_path_make_it_unknown() {
         let cases = [
             "CALL switch_tenant(1); SELECT 1;",
-            "SELECT set_config('search_path', 'archive', false); SELECT 1;",
-            "SELECT set_config('SEARCH_PATH', 'archive', false); SELECT 1;",
             "SELECT pg_catalog.set_config(name, 'archive', false) FROM names; SELECT 1;",
+            "SELECT set_config('search_path', archive_schema, false) FROM names; SELECT 1;",
+            "SELECT set_config('search_path', 'archive', is_local) FROM names; SELECT 1;",
+            "SELECT set_config('search_path', 'archive', 'false'); SELECT 1;",
+            "SELECT set_config('search_path', 'archive', false) WHERE EXISTS (SELECT 1 FROM names); SELECT 1;",
+            "SELECT set_config('search_path'::text, 'archive', false) FROM names; SELECT 1;",
+            "SELECT set_config(E'search_path', 'archive', false) FROM names; SELECT 1;",
+            "SELECT * FROM set_config('search_path'::text, 'archive', false); SELECT 1;",
             "SELECT set_config('app.' || suffix, '1', false) FROM names; SELECT 1;",
             "SELECT 1 WHERE EXISTS (SELECT pg_catalog.SET_CONFIG('search_path', 'archive', true)); SELECT 1;",
             "WITH c AS (SELECT set_config('search_path', 'archive', true)) SELECT 1 FROM c; SELECT 1;",
@@ -454,6 +615,11 @@ mod tests {
             "SELECT set_config('app.tenant', '1', false); SELECT 1;",
             "SELECT * FROM set_config('app.tenant', '1', false); SELECT 1;",
             "SELECT upper('a'); SELECT 1;",
+            "SELECT set_config('app.tenant'::text, tenant, false) FROM names; SELECT 1;",
+            "SELECT set_config(E'app.tenant', tenant, false) FROM names; SELECT 1;",
+            "SELECT set_config(('app.tenant')::text, tenant, false) FROM names; SELECT 1;",
+            "SELECT * FROM set_config('app.tenant'::text, '1', false); SELECT 1;",
+            "SELECT * FROM set_config(E'app.tenant', '1', false); SELECT 1;",
         ];
         for sql in cases {
             assert_eq!(search_paths(sql)[1], SearchPath::default(), "{sql}");
@@ -461,15 +627,138 @@ mod tests {
     }
 
     #[test]
-    fn an_uncertain_search_path_stays_unknown_through_a_set_and_a_rollback() {
-        let paths = search_paths("BEGIN; CALL switch_tenant(1); SET search_path = archive; ROLLBACK; SELECT 1;");
-        assert_eq!(paths[3], SearchPath::unknown());
-        assert_eq!(paths[4], SearchPath::unknown());
+    fn a_session_set_of_the_search_path_replaces_what_the_audit_did_not_know() {
+        let paths =
+            search_paths("CALL switch_tenant(1); SET search_path = archive; SELECT 1; RESET search_path; SELECT 2;");
+        assert_eq!(paths[1], SearchPath::unknown());
+        assert_eq!(paths[2], archive());
+        assert_eq!(paths[4], SearchPath::default());
+
+        let after_reset = search_paths("CALL switch_tenant(1); RESET ALL; SELECT 1;");
+        assert_eq!(after_reset[2], SearchPath::default());
+
+        let after_default = search_paths("CALL switch_tenant(1); SET search_path TO DEFAULT; SELECT 1;");
+        assert_eq!(after_default[2], SearchPath::default());
     }
 
     #[test]
-    fn rollback_to_does_not_forget_what_the_audit_does_not_follow() {
-        let paths = search_paths("BEGIN; SAVEPOINT s; CALL switch_tenant(1); ROLLBACK TO s; SELECT 1; COMMIT;");
-        assert_eq!(paths[4], SearchPath::unknown());
+    fn a_local_set_or_another_setting_does_not_replace_what_the_audit_did_not_know() {
+        let local = search_paths("BEGIN; CALL switch_tenant(1); SET LOCAL search_path = archive; SELECT 1; COMMIT;");
+        assert_eq!(local[3], SearchPath::unknown());
+        let other = search_paths("CALL switch_tenant(1); SET lock_timeout = '5s'; SELECT 1;");
+        assert_eq!(other[2], SearchPath::unknown());
+    }
+
+    #[test]
+    fn the_search_path_a_committed_set_leaves_is_known_after_an_uncertain_statement() {
+        let paths = search_paths("BEGIN; CALL switch_tenant(1); SET search_path = archive; COMMIT; SELECT 1;");
+        assert_eq!(paths[3], archive());
+        assert_eq!(paths[4], archive());
+    }
+
+    #[test]
+    fn a_rollback_undoes_the_uncertainty_of_the_statements_it_rolls_back() {
+        let transaction = search_paths("BEGIN; CALL switch_tenant(1); SET search_path = archive; ROLLBACK; SELECT 1;");
+        assert_eq!(transaction[3], archive());
+        assert_eq!(transaction[4], SearchPath::default());
+
+        let call = search_paths("BEGIN; CALL switch_tenant(1); ROLLBACK; SELECT 1;");
+        assert_eq!(call[2], SearchPath::unknown());
+        assert_eq!(call[3], SearchPath::default());
+    }
+
+    #[test]
+    fn a_rollback_keeps_the_uncertainty_from_before_the_rolled_back_span() {
+        let paths = search_paths(
+            "CALL switch_tenant(1); BEGIN; SAVEPOINT s; SET search_path = archive; ROLLBACK TO s; SELECT 1; ROLLBACK; SELECT 2;",
+        );
+        assert_eq!(paths[3], SearchPath::unknown());
+        assert_eq!(paths[4], archive());
+        assert_eq!(paths[5], SearchPath::unknown());
+        assert_eq!(paths[7], SearchPath::unknown());
+    }
+
+    #[test]
+    fn rollback_to_forgets_what_the_audit_did_not_follow_in_the_rolled_back_span() {
+        let call = search_paths("BEGIN; SAVEPOINT s; CALL switch_tenant(1); ROLLBACK TO s; SELECT 1; COMMIT;");
+        assert_eq!(call[3], SearchPath::unknown());
+        assert_eq!(call[4], SearchPath::default());
+
+        let block = search_paths_with(
+            "BEGIN; SAVEPOINT s; ROLLBACK TO s; SELECT 1; COMMIT;",
+            &[(2, do_block())],
+        );
+        assert_eq!(block[3], SearchPath::unknown());
+        assert_eq!(block[4], SearchPath::default());
+    }
+
+    #[test]
+    fn each_nested_savepoint_restores_the_uncertainty_it_was_established_with() {
+        let paths = search_paths(
+            "BEGIN; SAVEPOINT a; CALL switch_tenant(1); SAVEPOINT b; SELECT 1; ROLLBACK TO b; SELECT 2; ROLLBACK TO a; SELECT 3; COMMIT;",
+        );
+        assert_eq!(paths[6], SearchPath::unknown());
+        assert_eq!(paths[8], SearchPath::default());
+    }
+
+    #[test]
+    fn discard_all_returns_the_search_path_to_the_session_default() {
+        let known = search_paths("SET search_path = archive; SELECT 1; DISCARD ALL; SELECT 2;");
+        assert_eq!(known[1], archive());
+        assert_eq!(known[3], SearchPath::default());
+
+        let uncertain = search_paths("CALL switch_tenant(1); DISCARD ALL; SELECT 1;");
+        assert_eq!(uncertain[2], SearchPath::default());
+
+        let other = search_paths("SET search_path = archive; DISCARD PLANS; SELECT 1;");
+        assert_eq!(other[2], archive());
+    }
+
+    #[test]
+    fn a_set_config_with_literal_arguments_is_followed_like_a_set() {
+        let session = search_paths("SELECT set_config('search_path', 'archive', false); SELECT 1;");
+        assert_eq!(session[1], archive());
+
+        let cased = search_paths("SELECT SET_CONFIG(E'Search_Path'::text, 'archive', false) AS applied; SELECT 1;");
+        assert_eq!(cased[1], archive());
+
+        let local =
+            search_paths("BEGIN; SELECT set_config('search_path', 'archive', true); SELECT 1; COMMIT; SELECT 2;");
+        assert_eq!(local[2], archive());
+        assert_eq!(local[4], SearchPath::default());
+
+        let outside = search_paths("SELECT set_config('search_path', 'archive', true); SELECT 1;");
+        assert_eq!(outside[1], SearchPath::default());
+
+        let replaces =
+            search_paths("CALL switch_tenant(1); SELECT set_config('search_path', 'archive', false); SELECT 1;");
+        assert_eq!(replaces[2], archive());
+    }
+
+    #[test]
+    fn a_set_config_with_literal_arguments_sets_the_setting_it_names() {
+        let cases = [
+            (
+                "SELECT set_config('Lock_Timeout', '5s', false);",
+                "lock_timeout",
+                Some("5s"),
+            ),
+            (
+                "SELECT pg_catalog.set_config('search_path', '', false);",
+                "search_path",
+                Some(""),
+            ),
+            ("SELECT set_config('lock_timeout', '5s', true);", "lock_timeout", None),
+        ];
+        for (sql, setting, expected) in cases {
+            let (statements, _) = parse_with_starts(sql);
+            let mut machine = Machine::new();
+            machine.apply(0, &StatementView::Parsed(&statements[0]), &UnparsedEffect::Neutral);
+            assert_eq!(machine.settings.effective(setting), expected, "{sql}");
+        }
+        let (statements, _) = parse_with_starts("SELECT set_config('lock_timeout', '5s', false);");
+        let mut machine = Machine::new();
+        machine.apply(0, &StatementView::Parsed(&statements[0]), &UnparsedEffect::Neutral);
+        assert_eq!(machine.search_path(), SearchPath::default());
     }
 }

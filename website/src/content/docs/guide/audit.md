@@ -143,7 +143,7 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 | SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
 | SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE`/`DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
-| SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or typed literal, a default, an index predicate) — a literal bound to another column is not flagged — `unsafe use of new value` |
+| SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or typed literal, a default, an index predicate) — a literal bound to another column is not flagged. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value` |
 | SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
 
 SC-MIG22, SC-MIG26 and SC-MIG27 read the [migration context](#migration-context). SC-MIG22 is the
@@ -178,25 +178,38 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   string, which PostgreSQL runs as an implicit transaction. A `CONCURRENTLY` statement that shares
   the section with other statements is therefore flagged by SC-MIG22; keep it alone in its section.
 - **Rollback.** `ROLLBACK` and `ROLLBACK TO` discard what was created or recorded inside the rolled-back
-  span, and return the `search_path` to what it was at `BEGIN` or at the savepoint, so an index on a
+  span, and return the `search_path` to what it was at `BEGIN` or at the savepoint (an unknown
+  `search_path` caused by a statement inside the span included), so an index on a
   table whose `CREATE TABLE` was rolled back is still reported by SC-MIG03. `SET LOCAL` lasts until
   the transaction ends (`SET LOCAL … TO DEFAULT` too: the `SET` value is back after it); `SET` lasts
-  for the session and survives `COMMIT`.
+  for the session and survives `COMMIT`. `RESET ALL` and `DISCARD ALL` return the settings to their
+  defaults.
 - **Before the first marker.** In a dbmate or goose file the migration runner never runs the
-  statements before the first marker, so no rule checks them and they create nothing.
+  statements before the first marker, so no rule checks them, they create nothing, and a statement
+  there that the parser cannot read is not reported as SC-PARSE01 or SC-PARSE04 either. A statement
+  without a known position counts as part of the first section the runner runs.
 - **Names.** An unqualified name resolves through the effective `search_path` (default `public`), so
   `CREATE TABLE archive.posts` does not make `CREATE INDEX ON posts` safe. Quoted schemas keep their
   case (`SET search_path = "Tenant", public`), and `SET search_path = ''` is an empty path that
   resolves no unqualified name. `ALTER TABLE … RENAME TO` moves the created table, `DROP TABLE`,
   `DROP COLUMN` and `ALTER COLUMN … TYPE` update the table or the column, and `ALTER TYPE … RENAME TO`
   renames the type. Names are folded to lower case unless quoted.
-- **Unknown `search_path`.** A statement the parser could not read, a `DO` block, a `CALL`, and a
-  `set_config(...)` call whose setting is not a string literal other than `search_path` (also as
-  `SELECT * FROM set_config(...)`) may have changed the `search_path`; `REINDEX`, `CLUSTER`, `VACUUM`
-  and `CREATE PUBLICATION` cannot, and leave it known. From there to the end of the section no
-  unqualified name resolves to something the file created, so SC-MIG03 does not exempt an index on an
-  unqualified table, and the rules that match types and columns by an unqualified name stay silent.
-  Schema-qualified names still resolve.
+- **Unknown `search_path`.** A `DO` block, a `CALL`, a `set_config(...)` call whose setting is not a
+  string literal other than `search_path` (also as `SELECT * FROM set_config(...)`, and unless it is a
+  plain `SELECT set_config('search_path', 'schema', false)` with literal arguments, which is followed
+  like the `SET` it stands for: `false` is a session `SET`, `true` a `SET LOCAL`), and a statement the
+  parser could not read whose text sets a parameter or runs code (`SET`, `RESET`, `DISCARD`, `SELECT`,
+  `WITH`, `VALUES`, `DO`, `CALL`, `EXECUTE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `EXPLAIN`, `COPY`,
+  `ALTER ROLE` / `USER` / `DATABASE … SET`, `ALTER … SET SCHEMA`) may have changed the `search_path`.
+  Unparsed DDL such as `CREATE`, other `ALTER`, `COMMENT`, `GRANT`, `REVOKE` and `DROP`, and `REINDEX`,
+  `CLUSTER`, `VACUUM` and `CREATE PUBLICATION`, cannot, and leave it known. An unparsed `ALTER TABLE …
+  SET SCHEMA` that scythe can read moves the table it names and leaves the `search_path` known. Until
+  a session `SET search_path`, `RESET` or `DISCARD ALL` (or a rollback of the span the statement ran in)
+  no unqualified name resolves to something the file created, so SC-MIG03 does not exempt an index on
+  an unqualified table, and the rules that match types and columns by an unqualified name stay silent
+  (SC-MIG26 skips an unqualified table whose columns it cannot tell). Schema-qualified names still
+  resolve. `SET LOCAL search_path` does not end the uncertainty, which comes back with the session
+  value when the transaction ends.
 
 Whether the runner wraps files in a transaction is set with `migration_transaction`:
 

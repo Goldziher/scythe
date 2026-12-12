@@ -49,10 +49,10 @@ pub(super) struct Sections(Vec<Section>);
 
 impl Sections {
     /// The index of the section the statement starting at `offset` is in; the
-    /// first section when the offset is unknown.
+    /// first section the runner runs when the offset is unknown.
     pub(super) fn index_of(&self, offset: Option<usize>) -> usize {
         let Some(offset) = offset else {
-            return 0;
+            return self.0.iter().position(|section| !section.inert).unwrap_or(0);
         };
         self.0
             .partition_point(|section| section.start <= offset)
@@ -331,7 +331,16 @@ mod tests {
             .into_iter()
             .map(|offset| sections.index_of(offset))
             .collect();
-        assert_eq!(indices, [0, 1, 2, 0]);
+        assert_eq!(indices, [0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn a_statement_without_an_offset_is_in_the_first_section_the_runner_runs() {
+        let marked = MigrationTransaction::Auto.sections("SELECT 0;\n-- migrate:up\nSELECT 1;\n", &[]);
+        assert!(marked.get(0).inert);
+        assert_eq!(marked.index_of(None), 1);
+        let plain = MigrationTransaction::Auto.sections("SELECT 0;\n", &[]);
+        assert_eq!(plain.index_of(None), 0);
     }
 
     #[test]

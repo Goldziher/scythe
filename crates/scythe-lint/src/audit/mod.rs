@@ -68,11 +68,7 @@ pub fn register_user_rules(
             reason: e.to_string(),
         })?;
 
-        let mut rule = MatcherRule::new(spec.clone(), matcher_fn);
-        if let Some(unparsed_fn) = matcher_registry.get_unparsed(&spec.matcher) {
-            rule = rule.with_unparsed(unparsed_fn);
-        }
-        registry.register(Box::new(rule));
+        registry.register(Box::new(matcher_registry.build_rule(spec.clone(), matcher_fn)));
     }
     Ok(())
 }

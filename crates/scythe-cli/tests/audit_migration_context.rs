@@ -36,6 +36,26 @@ fn audit_json(sql: &str, config: Option<&str>) -> Vec<serde_json::Value> {
     parsed.as_array().expect("array").clone()
 }
 
+/// Run `scythe audit` on `sql` as `migration.sql`, with `config` as
+/// `scythe.toml`, and return the process output.
+fn audit_explicit_output(sql: &str, config: &str) -> std::process::Output {
+    let dir = TempDir::new().unwrap();
+    let sql_path = dir.path().join("migration.sql");
+    std::fs::write(&sql_path, sql).unwrap();
+    let config_path = dir.path().join("scythe.toml");
+    std::fs::write(&config_path, config).unwrap();
+
+    Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args([
+            "audit",
+            "--config",
+            config_path.to_str().unwrap(),
+            sql_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run scythe audit")
+}
+
 fn lines_of(findings: &[serde_json::Value], rule_id: &str) -> Vec<u64> {
     findings
         .iter()
@@ -102,28 +122,38 @@ fn none_config_overrides_runner_markers() {
 
 #[test]
 fn unknown_migration_transaction_value_is_rejected() {
-    let dir = TempDir::new().unwrap();
-    let sql_path = dir.path().join("migration.sql");
-    std::fs::write(&sql_path, "SELECT 1;\n").unwrap();
-    let config_path = dir.path().join("scythe.toml");
-    std::fs::write(&config_path, "[audit]\nmigration_transaction = \"sometimes\"\n").unwrap();
-
-    let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
-        .args([
-            "audit",
-            "--config",
-            config_path.to_str().unwrap(),
-            sql_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run scythe audit");
-
+    let output = audit_explicit_output("SELECT 1;\n", "[audit]\nmigration_transaction = \"sometimes\"\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
         stderr.contains("invalid [audit] migration_transaction") && stderr.contains("expected auto|per-file|none"),
         "{stderr}"
     );
+}
+
+#[test]
+fn an_audit_value_that_is_not_a_table_is_not_blamed_on_migration_transaction() {
+    let output = audit_explicit_output("SELECT 1;\n", "audit = 5\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("invalid [audit]") && stderr.contains("expected a table, found integer"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("migration_transaction"), "{stderr}");
+}
+
+#[test]
+fn an_unparseable_statement_before_the_first_runner_marker_does_not_fail_the_audit() {
+    let before = "CREATE garbage FOO;\n-- migrate:up\nSELECT 1;\n";
+    let output = audit_explicit_output(before, "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("failed to parse a statement"), "{stderr}");
+
+    let after = "-- migrate:up\nCREATE garbage FOO;\n";
+    let output = audit_explicit_output(after, "");
+    assert!(!output.status.success());
 }
 
 #[test]
@@ -256,6 +286,16 @@ fn transaction_state_survives_a_parse_failure_between_begin_and_commit() {
 /// `queries`, with `audit_table` as the rest of `scythe.toml`, and return the
 /// process output.
 fn audit_config_mode(queries: &str, audit_table: &str) -> std::process::Output {
+    run_config_mode(queries, &format!("{SQL_BLOCK}{audit_table}"))
+}
+
+/// The `[[sql]]` block of the config-mode tests: `schema.sql` and `queries.sql`.
+const SQL_BLOCK: &str =
+    "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n";
+
+/// Run `scythe audit` in config mode over a `queries.sql` holding `queries`,
+/// with `config` as the whole `scythe.toml`.
+fn run_config_mode(queries: &str, config: &str) -> std::process::Output {
     let dir = TempDir::new().unwrap();
     std::fs::write(
         dir.path().join("schema.sql"),
@@ -264,13 +304,7 @@ fn audit_config_mode(queries: &str, audit_table: &str) -> std::process::Output {
     .unwrap();
     std::fs::write(dir.path().join("queries.sql"), queries).unwrap();
     let config_path = dir.path().join("scythe.toml");
-    std::fs::write(
-        &config_path,
-        format!(
-            "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n{audit_table}"
-        ),
-    )
-    .unwrap();
+    std::fs::write(&config_path, config).unwrap();
 
     Command::new(env!("CARGO_BIN_EXE_scythe"))
         .args([
@@ -309,6 +343,30 @@ fn an_invalid_migration_transaction_is_rejected_in_config_mode_like_in_explicit_
         "{stderr}"
     );
     assert!(stderr.contains("sometimes"), "{stderr}");
+}
+
+#[test]
+fn config_mode_reports_a_bad_audit_field_with_its_line_and_column() {
+    let output = audit_config_mode("SELECT 1;\n", "[audit]\nextra_rules = 5\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("failed to parse config") && stderr.contains("line 8"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("migration_transaction"), "{stderr}");
+}
+
+#[test]
+fn config_mode_does_not_blame_migration_transaction_for_an_audit_value_that_is_not_a_table() {
+    let output = run_config_mode("SELECT 1;\n", &format!("audit = 5\n\n{SQL_BLOCK}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("failed to parse config") && stderr.contains("line 1"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("migration_transaction"), "{stderr}");
 }
 
 #[test]

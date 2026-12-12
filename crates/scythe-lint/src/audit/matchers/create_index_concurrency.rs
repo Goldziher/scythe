@@ -203,6 +203,22 @@ mod tests {
     }
 
     #[test]
+    fn still_fires_after_discard_all_returns_the_search_path_to_its_default() {
+        let sql =
+            "SET search_path = archive;\nCREATE TABLE posts (id INT);\nDISCARD ALL;\nCREATE INDEX i ON posts (id);";
+        assert_eq!(
+            run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn exempts_an_index_on_a_table_created_under_a_search_path_a_literal_set_config_set() {
+        let sql = "SELECT pg_catalog.set_config('search_path', 'archive, public', false);\nCREATE TABLE posts (id INT);\nCREATE INDEX i ON posts (id);";
+        assert!(run_last(match_create_index_concurrency, sql, MigrationTransaction::Disabled).is_empty());
+    }
+
+    #[test]
     fn still_fires_when_the_creation_was_rolled_back() {
         let sql =
             "BEGIN;\nSAVEPOINT s;\nCREATE TABLE posts (id BIGINT);\nROLLBACK TO s;\nCREATE INDEX i ON posts (id);";

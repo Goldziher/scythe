@@ -164,12 +164,7 @@ pub fn default_registry() -> RuleRegistry {
         if let Err(e) = audit::validate_matcher_args(&spec.matcher, &spec.matcher_args) {
             panic!("canonical rule {}: {}", spec.id, e);
         }
-        let unparsed_fn = matcher_reg.get_unparsed(&spec.matcher);
-        let mut rule = audit::MatcherRule::new(spec, matcher_fn);
-        if let Some(unparsed_fn) = unparsed_fn {
-            rule = rule.with_unparsed(unparsed_fn);
-        }
-        reg.register(Box::new(rule));
+        reg.register(Box::new(matcher_reg.build_rule(spec, matcher_fn)));
     }
 
     reg

@@ -150,6 +150,14 @@ impl QualifiedName {
         }
     }
 
+    /// The same name in another schema (`ALTER TABLE ... SET SCHEMA`).
+    pub(super) fn in_schema(&self, schema: &str) -> Self {
+        Self {
+            schema: schema.to_string(),
+            name: self.name.clone(),
+        }
+    }
+
     /// The name written with its schema, as a reference to this object.
     pub(super) fn key(&self) -> ObjectKey {
         ObjectKey {
@@ -196,6 +204,11 @@ impl SearchPath {
     /// does not follow. No unqualified name resolves through it.
     pub fn unknown() -> Self {
         Self { schemas: Vec::new() }
+    }
+
+    /// Whether an unqualified name resolves to some schema: the path lists one.
+    pub(super) fn resolves_unqualified(&self) -> bool {
+        !self.schemas.is_empty()
     }
 
     /// The name `key` denotes when it creates an object: a qualified name

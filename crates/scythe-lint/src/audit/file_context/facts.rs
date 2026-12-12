@@ -2,8 +2,8 @@
 //! created, and the statement spans a rollback undoes.
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, DataType, Ident, ObjectName, ObjectType,
-    RenameTableNameKind, Statement, TableConstraint,
+    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, CreateTable, DataType, Ident, ObjectName,
+    ObjectType, RenameTableNameKind, Statement, TableConstraint,
 };
 
 use super::TransactionState;
@@ -90,6 +90,10 @@ pub(super) struct CreatedObject {
     pub(super) name: QualifiedName,
     pub(super) transaction: TransactionState,
     pub(super) life: Lifetime,
+    /// Whether the statement listed every column of the table. A table made
+    /// with `LIKE`, `AS`, `INHERITS` or `PARTITION OF`, or with no column list,
+    /// has columns the file does not spell out. Always `true` for a type.
+    columns_known: bool,
 }
 
 /// A column of a table, as the file leaves it.
@@ -213,14 +217,17 @@ impl Facts {
                 else {
                     return;
                 };
-                for column in &create.columns {
-                    self.declare_column(at, &table, &column.name, &column.data_type);
+                let columns_known = lists_every_column(create);
+                if columns_known {
+                    for column in &create.columns {
+                        self.declare_column(at, &table, &column.name, &column.data_type);
+                    }
                 }
-                self.create(at, ObjectKind::Table, table);
+                self.create(at, ObjectKind::Table, table, columns_known);
             }
             Statement::CreateType { name, .. } => {
                 if let Some(name) = ObjectKey::from_object_name(name).and_then(|key| at.path.resolve(&key)) {
-                    self.create(at, ObjectKind::Type, name);
+                    self.create(at, ObjectKind::Type, name, true);
                 }
             }
             Statement::Drop { object_type, names, .. } => self.drop_objects(at, object_type, names),
@@ -253,12 +260,13 @@ impl Facts {
         }
     }
 
-    fn create(&mut self, at: &At<'_>, kind: ObjectKind, name: QualifiedName) {
+    fn create(&mut self, at: &At<'_>, kind: ObjectKind, name: QualifiedName, columns_known: bool) {
         self.objects.push(CreatedObject {
             kind,
             name,
             transaction: at.transaction,
             life: Lifetime::new(at),
+            columns_known,
         });
     }
 
@@ -469,26 +477,37 @@ impl Facts {
         }
     }
 
-    /// The columns of `table` at statement `at`, in table order. A table the
-    /// file created has the columns the file declared. Another table has the
+    /// The columns of `table` at statement `at`, in table order, or `None` when
+    /// they cannot be told.
+    ///
+    /// A table the file created with a full column list has the columns the
+    /// file declared. Another table, and one the file created without listing
+    /// its columns (`LIKE`, `AS`, `INHERITS`, `PARTITION OF`, no list), has the
     /// `catalog` columns, with the file's drops, renames and type changes
-    /// applied, followed by the columns the file added.
-    pub(super) fn columns_at(&self, at: &At<'_>, table: &ObjectKey, catalog: Vec<TableColumn>) -> Vec<TableColumn> {
-        let created = self.objects.iter().any(|object| {
+    /// applied, followed by the columns the file added. The columns are unknown
+    /// for an unqualified `table` when the search path resolves none (the file
+    /// may have altered a table of another schema than the one the catalog
+    /// lists), and for a table created without a column list that the catalog
+    /// does not know.
+    pub(super) fn columns_at(
+        &self,
+        at: &At<'_>,
+        table: &ObjectKey,
+        catalog: Vec<TableColumn>,
+    ) -> Option<Vec<TableColumn>> {
+        if table.schema().is_none() && !at.path.resolves_unqualified() {
+            return None;
+        }
+        let creation = self.objects.iter().rev().find(|object| {
             object.kind == ObjectKind::Table
                 && object.life.visible_at(at.index, at.section)
                 && at.path.refers_to(table, &object.name)
         });
-        let mut columns = if created { Vec::new() } else { catalog };
-        if !created {
-            for edit in self
-                .column_edits
-                .iter()
-                .filter(|edit| edit.life.visible_at(at.index, at.section) && at.path.refers_to(table, &edit.table))
-            {
-                edit.apply(&mut columns);
-            }
-        }
+        let mut columns = match creation {
+            Some(object) if object.columns_known => Vec::new(),
+            Some(_) if catalog.is_empty() => return None,
+            _ => self.edited(at, table, catalog),
+        };
         let mut declared: Vec<&DeclaredColumn> = self
             .columns
             .iter()
@@ -498,6 +517,18 @@ impl Facts {
             .collect();
         declared.sort_by_key(|declared| declared.ordinal);
         columns.extend(declared.into_iter().map(|declared| declared.column.clone()));
+        Some(columns)
+    }
+
+    /// `columns` of `table` with the file's changes to them applied.
+    fn edited(&self, at: &At<'_>, table: &ObjectKey, mut columns: Vec<TableColumn>) -> Vec<TableColumn> {
+        for edit in self
+            .column_edits
+            .iter()
+            .filter(|edit| edit.life.visible_at(at.index, at.section) && at.path.refers_to(table, &edit.table))
+        {
+            edit.apply(&mut columns);
+        }
         columns
     }
 
@@ -522,6 +553,19 @@ impl Facts {
     /// `ALTER TABLE ... RENAME TO`: what the file knew of the table is known
     /// under the new name from the next statement on.
     fn rename_table(&mut self, at: &At<'_>, table: &ObjectKey, new_name: &str) {
+        self.relocate_table(at, table, |name| name.renamed(new_name));
+    }
+
+    /// `ALTER TABLE ... SET SCHEMA`: what the file knew of the table is known
+    /// in the new schema from the next statement on.
+    pub(super) fn move_table_to_schema(&mut self, at: &At<'_>, table: &ObjectKey, schema: &str) {
+        self.relocate_table(at, table, |name| name.in_schema(schema));
+    }
+
+    /// Give what the file knew of `table` (the table, its columns and its
+    /// `NOT VALID` constraints) the name `relocated` computes from the old one,
+    /// from the next statement on.
+    fn relocate_table(&mut self, at: &At<'_>, table: &ObjectKey, relocated: impl Fn(&QualifiedName) -> QualifiedName) {
         let mut objects = Vec::new();
         for object in &mut self.objects {
             if object.kind == ObjectKind::Table
@@ -530,7 +574,7 @@ impl Facts {
             {
                 object.life.remove(at.index);
                 objects.push(CreatedObject {
-                    name: object.name.renamed(new_name),
+                    name: relocated(&object.name),
                     life: Lifetime::new(at),
                     ..object.clone()
                 });
@@ -543,7 +587,7 @@ impl Facts {
             if column.life.visible_at(at.index, at.section) && at.path.refers_to(table, &column.table) {
                 column.life.remove(at.index);
                 columns.push(DeclaredColumn {
-                    table: column.table.renamed(new_name),
+                    table: relocated(&column.table),
                     life: Lifetime::new(at),
                     ..column.clone()
                 });
@@ -556,7 +600,7 @@ impl Facts {
             if constraint.life.visible_at(at.index, at.section) && at.path.refers_to(table, &constraint.table) {
                 constraint.life.remove(at.index);
                 constraints.push(NotValidConstraint {
-                    table: constraint.table.renamed(new_name),
+                    table: relocated(&constraint.table),
                     life: Lifetime::new(at),
                     ..constraint.clone()
                 });
@@ -564,6 +608,16 @@ impl Facts {
         }
         self.not_valid_constraints.extend(constraints);
     }
+}
+
+/// Whether `create` lists every column of the table it creates.
+fn lists_every_column(create: &CreateTable) -> bool {
+    !create.columns.is_empty()
+        && create.like.is_none()
+        && create.query.is_none()
+        && create.clone.is_none()
+        && create.inherits.is_none()
+        && create.partition_of.is_none()
 }
 
 impl ColumnEdit {

@@ -5,6 +5,8 @@ use ahash::AHashMap;
 use crate::types::LintContext;
 
 use super::file_context::StatementScope;
+use super::matcher_rule::MatcherRule;
+use super::spec::RuleSpec;
 
 /// Bindings produced by a matcher on a hit.  Keys match the `{var}`
 /// placeholders used in the rule's message template.
@@ -75,6 +77,18 @@ impl MatcherRegistry {
         self.unparsed.get(name).copied()
     }
 
+    /// The rule `spec` describes, driven by `matcher_fn` (the matcher
+    /// `spec.matcher` names) and, when the registry has one for it, by that
+    /// matcher's form for statements with no parsed form.
+    pub fn build_rule(&self, spec: RuleSpec, matcher_fn: MatcherFn) -> MatcherRule {
+        let unparsed = self.get_unparsed(&spec.matcher);
+        let rule = MatcherRule::new(spec, matcher_fn);
+        match unparsed {
+            Some(unparsed_fn) => rule.with_unparsed(unparsed_fn),
+            None => rule,
+        }
+    }
+
     /// Build the canonical registry with all built-in matchers wired.
     pub fn canonical() -> Self {
         let mut reg = Self::new();
@@ -109,6 +123,43 @@ mod tests {
     fn get_unknown_returns_none() {
         let reg = MatcherRegistry::new();
         assert!(reg.get("does-not-exist").is_none());
+    }
+
+    fn unparsed_matcher(_scope: StatementScope<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
+        vec![MatcherHit::empty()]
+    }
+
+    fn spec_for(matcher: &str) -> RuleSpec {
+        RuleSpec {
+            id: "SC-TEST01".to_string(),
+            name: "test-rule".to_string(),
+            category: crate::types::RuleCategory::Security,
+            severity: crate::types::Severity::Error,
+            dialects: vec![],
+            cwe: vec![],
+            description: "test description".to_string(),
+            message: "message".to_string(),
+            matcher: matcher.to_string(),
+            matcher_args: toml::Table::new(),
+        }
+    }
+
+    #[test]
+    fn build_rule_wires_the_unparsed_form_of_the_matcher_when_there_is_one() {
+        use crate::rule::LintRule;
+        use scythe_core::dialect::SqlDialect;
+
+        let mut reg = MatcherRegistry::new();
+        reg.register("with-unparsed", dummy_matcher);
+        reg.register_unparsed("with-unparsed", unparsed_matcher);
+        reg.register("without-unparsed", dummy_matcher);
+        let violations = |matcher: &str| {
+            reg.build_rule(spec_for(matcher), dummy_matcher)
+                .check_unparsed_statement(StatementScope::none(), SqlDialect::PostgreSQL)
+                .len()
+        };
+        assert_eq!(violations("with-unparsed"), 1);
+        assert_eq!(violations("without-unparsed"), 0);
     }
 
     #[test]

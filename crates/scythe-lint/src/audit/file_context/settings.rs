@@ -49,7 +49,9 @@ pub(super) struct SessionSettings {
     values: BTreeMap<String, SettingValue>,
     /// Something the audit does not follow (a statement the parser rejected, a
     /// `CALL`, a `DO` block, a `set_config` call that can reach `search_path`)
-    /// may have changed the search path.
+    /// may have changed the search path. Part of the transactional state: a
+    /// rollback returns it to what it was, and a session `SET search_path`
+    /// replaces what it does not know with a value.
     search_path_uncertain: bool,
 }
 
@@ -78,8 +80,10 @@ impl SessionSettings {
     }
 
     /// `SET name = value`: the value outlives the transaction and replaces an
-    /// earlier `SET LOCAL`.
+    /// earlier `SET LOCAL`. For `search_path` it is the whole path, so what the
+    /// audit did not know about it is gone.
     pub(super) fn set_session(&mut self, name: &str, value: String) {
+        self.forget_search_path_uncertainty(name);
         self.values.insert(
             name.to_string(),
             SettingValue {
@@ -97,11 +101,20 @@ impl SessionSettings {
 
     /// `RESET name`, and `SET name TO DEFAULT`.
     pub(super) fn reset(&mut self, name: &str) {
+        self.forget_search_path_uncertainty(name);
         self.values.remove(name);
     }
 
+    /// `RESET ALL`, and `DISCARD ALL`.
     pub(super) fn reset_all(&mut self) {
+        self.search_path_uncertain = false;
         self.values.clear();
+    }
+
+    fn forget_search_path_uncertainty(&mut self, name: &str) {
+        if name == SEARCH_PATH {
+            self.search_path_uncertain = false;
+        }
     }
 
     pub(super) fn mark_search_path_uncertain(&mut self) {
@@ -117,13 +130,11 @@ impl SessionSettings {
     }
 
     /// `ROLLBACK`, and `ROLLBACK TO` a savepoint: every setting returns to its
-    /// state in `saved`, taken at `BEGIN` or at the savepoint. An uncertainty
-    /// stays: what the statement the audit does not follow did is not known to
-    /// be undone.
+    /// state in `saved`, taken at `BEGIN` or at the savepoint, and so does the
+    /// uncertainty about the search path: a statement the audit does not follow
+    /// that ran in the rolled-back span changed nothing that outlives it.
     pub(super) fn restore(&mut self, saved: &Self) {
-        let uncertain = self.search_path_uncertain;
-        *self = saved.clone();
-        self.search_path_uncertain = uncertain;
+        self.clone_from(saved);
     }
 }
 
@@ -213,17 +224,56 @@ mod tests {
     }
 
     #[test]
-    fn restore_returns_both_values_but_keeps_the_uncertainty() {
+    fn restore_returns_the_values_and_the_uncertainty_of_the_saved_state() {
         let mut settings = SessionSettings::new();
         settings.set_session("lock_timeout", "5s".to_string());
-        let saved = settings.clone();
+        let certain = settings.clone();
+        settings.mark_search_path_uncertain();
+        let uncertain = settings.clone();
+
         settings.set_local("lock_timeout", value("1s"));
         settings.set_session("statement_timeout", "9s".to_string());
-        settings.mark_search_path_uncertain();
-        settings.restore(&saved);
+        settings.restore(&certain);
         assert_eq!(settings.effective("lock_timeout"), Some("5s"));
         assert_eq!(settings.effective("statement_timeout"), None);
+        assert_eq!(settings.search_path(), SearchPath::default());
+
+        settings.mark_search_path_uncertain();
+        settings.restore(&certain);
+        assert_eq!(settings.search_path(), SearchPath::default());
+
+        settings.restore(&uncertain);
         assert_eq!(settings.search_path(), SearchPath::unknown());
+    }
+
+    #[test]
+    fn a_session_value_of_the_search_path_replaces_the_uncertainty() {
+        let clears: [fn(&mut SessionSettings); 3] = [
+            |settings| settings.set_session(SEARCH_PATH, "archive".to_string()),
+            |settings| settings.reset(SEARCH_PATH),
+            SessionSettings::reset_all,
+        ];
+        for clear in clears {
+            let mut settings = SessionSettings::new();
+            settings.mark_search_path_uncertain();
+            clear(&mut settings);
+            assert_ne!(settings.search_path(), SearchPath::unknown());
+        }
+    }
+
+    #[test]
+    fn other_settings_and_set_local_leave_the_uncertainty_in_place() {
+        let leaves: [fn(&mut SessionSettings); 3] = [
+            |settings| settings.set_session("lock_timeout", "5s".to_string()),
+            |settings| settings.reset("lock_timeout"),
+            |settings| settings.set_local(SEARCH_PATH, Assignment::Value("archive".to_string())),
+        ];
+        for leave in leaves {
+            let mut settings = SessionSettings::new();
+            settings.mark_search_path_uncertain();
+            leave(&mut settings);
+            assert_eq!(settings.search_path(), SearchPath::unknown());
+        }
     }
 
     #[test]

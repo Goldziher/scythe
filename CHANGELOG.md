@@ -25,10 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effective `search_path` (quoted schemas keep their case, `SET search_path = ''` is an empty path),
   `ALTER TABLE ... RENAME TO`, `DROP TABLE`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` and
   `ALTER TYPE ... RENAME TO` update the tracked objects, and `SET LOCAL` is kept apart from `SET`.
-  A statement the parser could not read, a `DO` block, a `CALL` and a `set_config(...)` call that can
-  reach `search_path` make the `search_path` unknown for the rest of the section (`REINDEX`, `CLUSTER`,
-  `VACUUM` and `CREATE PUBLICATION` do not): no unqualified name then resolves to something the file
-  created, so SC-MIG03 does not exempt it.
+  A statement the parser could not read whose text sets a parameter or runs code (`SET`, `RESET`,
+  `DISCARD`, `SELECT`, `WITH`, `DO`, `CALL`, `EXECUTE`, a data-changing statement, `ALTER ROLE` /
+  `DATABASE ... SET`, an `ALTER ... SET SCHEMA` it cannot read), a `DO` block, a `CALL` and a
+  `set_config(...)` call that can reach `search_path` make the `search_path` unknown (`REINDEX`,
+  `CLUSTER`, `VACUUM`, `CREATE PUBLICATION` and unparsed DDL do not): no unqualified name then resolves
+  to something the file created, so SC-MIG03 does not exempt it. A session `SET search_path`, `RESET` or
+  `DISCARD ALL` makes it known again, and a rollback undoes the uncertainty of the span it rolls back.
+  `SELECT set_config('search_path', 'x', false)` with literal arguments is read as the `SET` it stands
+  for, and an unparsed `ALTER TABLE ... SET SCHEMA` moves the table it names. A statement before the
+  first dbmate or goose marker is not reported as unparseable or unanalysed either, since the runner
+  never runs it.
 - `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the
   text of a statement the parser could not read, with the same file context as parsed statements.
   `scythe_core::code_tokens_as_text` returns the code tokens of a SQL text. `LintContext::new` and
@@ -43,7 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sharing it is reported too, also with `migration_transaction = "none"`.
 - SC-MIG26 enum-value-used-in-same-transaction: an enum value added by `ALTER TYPE ... ADD VALUE` and
   bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or
-  typed literal, a default); a literal bound to another column is not reported (issue #339).
+  typed literal, a default); a literal bound to another column is not reported (issue #339). A column
+  written with a qualifier (`d.m`, `diary.m`) is matched against the relation the qualifier names, column
+  names are compared exactly after case folding, the columns of a table that is not created in the file
+  come from the catalog with the file's `DROP COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE`
+  applied (also for a table the file creates with `LIKE`, `AS`, `INHERITS`, `PARTITION OF` or no column
+  list), and a column follows an `ALTER TYPE ... RENAME TO` of its type. A table whose columns cannot be
+  told (an unqualified name while the `search_path` is unknown) is skipped.
 - SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
   the constraint `NOT VALID` (issue #340).
 

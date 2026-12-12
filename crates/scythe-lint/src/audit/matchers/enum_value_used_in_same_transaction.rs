@@ -22,14 +22,18 @@
 //!
 //! A column has type `t` when the file declared it so earlier, or the catalog
 //! says so and the file has not dropped it or given it another type; a table
-//! the file created has only the columns the file declared, and any other has
-//! the catalog's columns followed by the ones the file added. The column's type
-//! is matched by name through the search path, with quoting respected, so
-//! `mood[]` and `"Mood"` are not `mood`, and follows an `ALTER TYPE ... RENAME
-//! TO`. A column written with a qualifier (`d.m`, `diary.m`) is a column of the
-//! relation the qualifier names. A literal that merely appears in a statement
-//! that touches such a table (`INSERT INTO diary (note) VALUES ('v')`) is not a
-//! use.
+//! the file created with a column list has only the columns the file declared,
+//! and any other has the catalog's columns, with the file's `DROP COLUMN`,
+//! `RENAME COLUMN` and `ALTER COLUMN ... TYPE` applied, followed by the ones the
+//! file added. Column names are compared exactly after folding (a quoted `"M"`
+//! is not `m`). The column's type is matched by name through the search path,
+//! with quoting respected, so `mood[]` and `"Mood"` are not `mood`, and follows
+//! an `ALTER TYPE ... RENAME TO`. A column written with a qualifier (`d.m`,
+//! `diary.m`) is a column of the relation the qualifier names. A literal that
+//! merely appears in a statement that touches such a table (`INSERT INTO diary
+//! (note) VALUES ('v')`) is not a use. While the search path is unknown (see
+//! `FileContext`) the columns of an unqualified table cannot be told, so such a
+//! table is skipped and the rule stays silent for it.
 //!
 //! A value added to an enum type created in the same transaction is usable at
 //! once, so it is not matched. Emits a hit per value with bindings `type`,
@@ -160,10 +164,10 @@ impl Usage {
             return;
         };
         let columns: Vec<String> = if insert.columns.is_empty() {
-            table_columns(ctx, table)
-                .into_iter()
-                .map(|column| column.name)
-                .collect()
+            let Some(columns) = table_columns(ctx, table) else {
+                return;
+            };
+            columns.into_iter().map(|column| column.name).collect()
         } else {
             insert
                 .columns
@@ -272,8 +276,9 @@ fn is_named_by(relation: &ObjectName, qualifier: &ObjectKey) -> bool {
 }
 
 /// The columns of `table` in table order: the catalog's with the file's
-/// changes applied, or only the file's for a table the file created.
-fn table_columns(ctx: &LintContext<'_>, table: &ObjectName) -> Vec<TableColumn> {
+/// changes applied, or only the file's for a table the file created. `None`
+/// when they cannot be told (see `FileContext::columns_at`).
+fn table_columns(ctx: &LintContext<'_>, table: &ObjectName) -> Option<Vec<TableColumn>> {
     let catalog = catalog_table(ctx, table).map_or_else(Vec::new, |table| {
         table
             .columns
@@ -294,16 +299,20 @@ fn catalog_table<'a>(ctx: &LintContext<'a>, table: &ObjectName) -> Option<&'a Ta
     names.iter().find_map(|name| ctx.catalog.get_table(name))
 }
 
-/// Whether `relation` has a column `column` of the enum type of `added`.
+/// Whether `relation` has a column `column` of the enum type of `added`. Column
+/// names are already case-folded (a quoted one keeps its case), so they are
+/// compared exactly. A relation whose columns cannot be told has none.
 fn has_column_of_type(ctx: &LintContext<'_>, relation: &ObjectName, column: &str, added: &AddedEnumValue) -> bool {
     let file = ctx.file.file();
     let index = ctx.file.index();
-    table_columns(ctx, relation).iter().any(|candidate| {
-        candidate.name.eq_ignore_ascii_case(column)
-            && candidate
-                .custom_type
-                .as_ref()
-                .is_some_and(|written| file.type_names(written, &added.enum_type, index))
+    table_columns(ctx, relation).is_some_and(|columns| {
+        columns.iter().any(|candidate| {
+            candidate.name == column
+                && candidate
+                    .custom_type
+                    .as_ref()
+                    .is_some_and(|written| file.type_names(written, &added.enum_type, index))
+        })
     })
 }
 
@@ -402,7 +411,7 @@ impl Visitor for Usage {
 mod tests {
     use super::*;
     use crate::audit::file_context::{MigrationTransaction, TransactionOrigin};
-    use crate::audit::matchers::test_support::{run_last, run_last_with_catalog};
+    use crate::audit::matchers::test_support::{run_last, run_last_with_catalog, run_last_with_unparsed};
 
     const DIARY: &str = "CREATE TABLE diary (id BIGINT, m mood, note TEXT);\n";
 
@@ -729,6 +738,54 @@ mod tests {
             let sql = format!("{tables}BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\n{statement}");
             assert_eq!(used(&sql).len(), fires, "{statement}");
         }
+    }
+
+    #[test]
+    fn column_names_are_compared_exactly_after_folding() {
+        let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id int, \"M\" mood, m text);"];
+        let hits_for = |statement: &str| {
+            let sql = format!("BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\n{statement}");
+            run_last_with_catalog(
+                match_enum_value_used_in_same_transaction,
+                &sql,
+                &schema,
+                MigrationTransaction::Disabled,
+            )
+            .len()
+        };
+        assert_eq!(hits_for("UPDATE diary SET m = 'ok';"), 0);
+        assert_eq!(hits_for("UPDATE diary SET \"M\" = 'ok';"), 1);
+        assert_eq!(hits_for("SELECT id FROM diary WHERE m = 'ok';"), 0);
+        assert_eq!(hits_for("SELECT id FROM diary WHERE \"M\" = 'ok';"), 1);
+        assert_eq!(hits_for("INSERT INTO diary (m) VALUES ('ok');"), 0);
+        assert_eq!(hits_for("INSERT INTO diary (id, \"M\") VALUES (1, 'ok');"), 1);
+    }
+
+    #[test]
+    fn silent_for_an_unqualified_table_while_the_search_path_is_unknown() {
+        // The unqualified `ALTER TABLE` after the `DO` block may have dropped
+        // `note` from a table of another schema than the catalog's, so which
+        // column holds 'ok' cannot be told.
+        let schema = ["CREATE TYPE mood AS ENUM ('sad'); CREATE TABLE diary (id BIGINT, note public.mood, m TEXT);"];
+        let hits_for = |statement: &str| {
+            run_last_with_unparsed(
+                match_enum_value_used_in_same_transaction,
+                &[
+                    "BEGIN",
+                    "ALTER TYPE mood ADD VALUE 'ok'",
+                    "DO $$ BEGIN END $$",
+                    "ALTER TABLE diary DROP COLUMN note",
+                    statement,
+                ],
+                &schema,
+                MigrationTransaction::Disabled,
+            )
+            .len()
+        };
+        assert_eq!(hits_for("INSERT INTO diary VALUES (1, 'ok')"), 0);
+        assert_eq!(hits_for("INSERT INTO diary (note) VALUES ('ok')"), 0);
+        assert_eq!(hits_for("UPDATE diary SET note = 'ok'"), 0);
+        assert_eq!(hits_for("SELECT 'ok'::public.mood"), 1);
     }
 
     #[test]

@@ -335,14 +335,6 @@ fn apply_lint_config(mut registry: RuleRegistry, config: Option<&toml::Value>) -
     registry
 }
 
-/// The `[audit]` keys that decide how a file's transaction state is derived,
-/// read from the config of both audit modes.
-#[derive(serde::Deserialize, Default)]
-struct AuditFileSettings {
-    #[serde(default)]
-    migration_transaction: MigrationTransaction,
-}
-
 /// The `[audit]` options of `config` that decide how a file's transaction
 /// state is derived (`migration_transaction`). The defaults when there is no
 /// config, mirroring [`load_registry`]. `config_path` names the file in the
@@ -351,15 +343,33 @@ fn read_file_options(
     config: Option<&toml::Value>,
     config_path: &str,
 ) -> Result<FileOptions, Box<dyn std::error::Error>> {
-    let settings = match config.and_then(|parsed| parsed.get("audit")) {
-        Some(audit) => audit.clone().try_into::<AuditFileSettings>().map_err(|e| {
+    let migration_transaction = match config.and_then(|parsed| parsed.get("audit")) {
+        None => None,
+        Some(toml::Value::Table(audit)) => audit.get("migration_transaction"),
+        Some(other) => {
+            return Err(format!(
+                "invalid [audit] in '{config_path}': expected a table, found {}",
+                other.type_str()
+            )
+            .into());
+        }
+    };
+    audit_file_options(migration_transaction, config_path)
+}
+
+/// The [`FileOptions`] of the `[audit] migration_transaction` value, the
+/// default when the key is absent.
+fn audit_file_options(
+    migration_transaction: Option<&toml::Value>,
+    config_path: &str,
+) -> Result<FileOptions, Box<dyn std::error::Error>> {
+    let migration_transaction = match migration_transaction {
+        Some(value) => value.clone().try_into::<MigrationTransaction>().map_err(|e| {
             format!("invalid [audit] migration_transaction in '{config_path}' (expected auto|per-file|none): {e}")
         })?,
-        None => AuditFileSettings::default(),
+        None => MigrationTransaction::default(),
     };
-    Ok(FileOptions {
-        migration_transaction: settings.migration_transaction,
-    })
+    Ok(FileOptions { migration_transaction })
 }
 
 /// Every rule of `registries`, active or not.
@@ -541,6 +551,10 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         extra_rules: Vec<String>,
         #[serde(default, rename = "rule")]
         rules: Vec<RuleSpec>,
+        /// Kept as written, so [`audit_file_options`] reports a bad value the same
+        /// way in both audit modes.
+        #[serde(default)]
+        migration_transaction: Option<toml::Value>,
     }
 
     #[derive(Deserialize)]
@@ -569,12 +583,11 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
 
     let config_str =
         std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{}': {}", config_path, e))?;
-    let parsed: toml::Value =
+    // Parsed from the original text, not from a `toml::Value`, so an error in
+    // any field keeps its line and column.
+    let config: ScytheConfig =
         toml::from_str(&config_str).map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
-    let file_options = read_file_options(Some(&parsed), config_path)?;
-    let config: ScytheConfig = parsed
-        .try_into()
-        .map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
+    let file_options = audit_file_options(config.audit.migration_transaction.as_ref(), config_path)?;
 
     for sql_config in &config.sql {
         validate_schema_source("audit", &sql_config.name, &sql_config.engine, sql_config.schema_source)?;
@@ -1124,8 +1137,12 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
         starts,
     } = parse_statements_lenient(dialect, sql);
     let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
+    let file = build_file_context(sql, file_options, &starts, &statements);
 
-    for failure in &failures {
+    // The migration runner never runs the statements before the first marker of
+    // a dbmate or goose file, so nothing there is reported, an unparseable
+    // statement included.
+    for failure in failures.iter().filter(|failure| !file.scope(failure.index).is_inert()) {
         eprintln!(
             "warning: failed to parse a statement in '{}' at line {}: {}",
             path, failure.line, failure.message
@@ -1155,7 +1172,6 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
 
     let empty_annotations = Annotations::default();
     let empty_analyzed = AnalyzedQuery::default();
-    let file = build_file_context(sql, file_options, &starts, &statements);
     let audited = AuditedFile {
         path,
         run,
@@ -1177,6 +1193,7 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
             StatementBody::Parsed(stmt) => stmt,
             StatementBody::Unparsed { kind, parse_error } => {
                 if parse_severities.unanalysed != Severity::Off
+                    && !file.scope(idx).is_inert()
                     && !is_suppressed(&suppressions, UNANALYSED_RULE_ID, idx, ignore_suppressions)
                 {
                     findings.push(unanalysed_finding(
@@ -1383,6 +1400,24 @@ mod tests {
         let findings = audit("DO garbage;\n", SqlDialect::PostgreSQL);
         assert_eq!(rule_ids(&findings), ["SC-PARSE01"], "{findings:?}");
         assert_eq!(findings[0].line, Some(1));
+    }
+
+    #[test]
+    fn statements_before_the_first_runner_marker_are_neither_unparseable_nor_unanalysed() {
+        let preamble = "CREATE garbage FOO;\nREINDEX INDEX i;\nDO garbage;\n";
+        let marker = "-- migrate:up\nSELECT 1;\n";
+        let before = audit(&format!("{preamble}{marker}"), SqlDialect::PostgreSQL);
+        assert!(before.is_empty(), "{before:?}");
+
+        let after = audit(&format!("{marker}{preamble}"), SqlDialect::PostgreSQL);
+        assert_eq!(
+            rule_ids(&after),
+            ["SC-PARSE01", "SC-PARSE01", "SC-PARSE04"],
+            "{after:?}"
+        );
+
+        let without_markers = audit(preamble, SqlDialect::PostgreSQL);
+        assert_eq!(rule_ids(&without_markers).len(), 3, "{without_markers:?}");
     }
 
     #[test]
