@@ -1,0 +1,38 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional on a predicate the query already guards with an IS NULL OR disjunction leaves the SQL as written",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "Since",
+      "params": [
+        {
+          "name": "since",
+          "nullable": true,
+          "type": "datetime_tz"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_existing_guard",
+  "query_sql": "-- @name Since\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE ($1::timestamptz IS NULL OR created_at > $1::timestamptz);",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "guard"]
+}

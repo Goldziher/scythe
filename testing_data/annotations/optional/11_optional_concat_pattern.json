@@ -1,0 +1,38 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional wraps a LIKE pattern built by concatenation around the placeholder",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "Search",
+      "params": [
+        {
+          "name": "query",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_concat_pattern",
+  "query_sql": "-- @name Search\n-- @returns :many\n-- @param $1 query\n-- @optional query\nSELECT id FROM users WHERE name ILIKE '%' || $1::text || '%';",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "like"]
+}

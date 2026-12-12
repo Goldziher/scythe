@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:0acb5afe69bef9fa46a0f522d2e533a9cf6071f0e2ad81339cab6a00cb2631bd
-Source-Hash: blake3:0437394db31c928a0e7e0e2bada2f950054f26b254ee3dd56b33a8980998f7e2
+Content-Hash: blake3:20dc848e2a1d71f711222058ea875757491554be5964df4b6358f994d31de770
+Source-Hash: blake3:ac7acf25fb19e0f78c82e4cf5f58db1e912c6c22aa641be3085eecd97659bb72
 Schema-Version: v1
 -->
 
@@ -60,7 +60,18 @@ SELECT id, name FROM users WHERE status = $1 AND name ILIKE $2;
 
 Rewritten: `WHERE ($1 IS NULL OR status = $1) AND ($2 IS NULL OR name ILIKE $2)`
 
-Supported operators: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`
+Supported placements: `col <op> $N` or `$N <op> col` with `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`,
+`[NOT] LIKE`, `[NOT] ILIKE`; `col = ANY($N::int[])` (also `ALL`, `SOME`); a row value
+`(a, b) < ($N, $M)`; and `LIMIT $N` / `OFFSET $N` on PostgreSQL and CockroachDB, where NULL means no
+limit and the SQL is left as written. A cast written on the placeholder (`$N::timestamptz`) stays
+inside the predicate. The right side may be a `||` concatenation containing the placeholder
+(`name ILIKE '%' || $1 || '%'`), and an operand may be quoted (`"a"`, `` `a` ``, `[a]`). A predicate already
+inside a hand-written `$N IS NULL OR ...` arm is left as written (`($1::text IS NULL OR email = $1::text)`
+needs no `@optional`); `$N IS NOT NULL` guards nothing, so the predicates beside it are still wrapped.
+Every occurrence of the parameter must be covered: one that is not in a supported placement (`BETWEEN`,
+`IN (...)`, an expression, a predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN` or `IN`, or a
+`?`, `:N` or `@pN` placeholder) is an `INVALID_ANNOTATION` error instead of a nullable type over unchanged
+SQL. Write placeholders as `$1`, `$2`, ... for `@optional`.
 
 Parameter names are validated against the query -- typos cause errors.
 
@@ -75,11 +86,17 @@ Documents a query parameter (does not affect code generation).
 
 ## @nullable
 
-Forces columns to be nullable in generated code.
+Forces columns or parameters to be nullable in generated code.
 
 ```sql
 -- @nullable bio, avatar_url
 ```
+
+A bare name is an output column when the query has one of that name and a parameter otherwise; `$N`
+always names the parameter; a name that matches neither is an `INVALID_ANNOTATION` error. A nullable
+parameter changes only the generated type, not the SQL (unlike `@optional`). A parameter is nullable
+on its own when it is the whole value of `SET col = $N` / `INSERT ... VALUES ($N)` for a nullable
+column, is tested with `$N IS [NOT] NULL`, or is compared with `IS [NOT] DISTINCT FROM`.
 
 ## @nonnull
 
@@ -98,6 +115,26 @@ Maps a column to a typed JSON struct.
 ```
 
 Generates `Json<EventData>` (Rust), typed wrapper in other languages.
+
+`-- @json <parameter> = <TypeName>` and `-- @json $N = <TypeName>` type a `json`/`jsonb` parameter the
+same way (`-- @json $2 = EventPayload`). A bare name is an output column when the query has one of that
+name and a parameter otherwise. An unknown `$N`, a parameter that is not json, and a type name that
+does not start with an uppercase letter are `INVALID_ANNOTATION` errors.
+
+## @nullable_elements
+
+`-- @nullable_elements <parameter or $N>[, ...]` allows NULL elements in an array parameter:
+`array<int32>` becomes `array<nullable<int32>>` (`Array<number | null>` in TypeScript,
+`Vec<Option<i32>>` in Rust, `list[int | None]` in Python). The array itself stays non-null. A
+parameter that is not an array is an `INVALID_ANNOTATION` error.
+
+```sql
+-- @name ByPins
+-- @returns :many
+-- @param $1 pins
+-- @nullable_elements pins
+SELECT id FROM users WHERE pin = ANY($1::int[]);
+```
 
 ## @type
 

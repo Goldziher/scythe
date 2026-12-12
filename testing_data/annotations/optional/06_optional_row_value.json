@@ -1,0 +1,43 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional on a row-value comparison guards the tuple on each optional placeholder",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "Page",
+      "params": [
+        {
+          "name": "cursor_at",
+          "nullable": true,
+          "type": "datetime_tz"
+        },
+        {
+          "name": "cursor_id",
+          "nullable": true,
+          "type": "int32"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_row_value",
+  "query_sql": "-- @name Page\n-- @returns :many\n-- @param $1 cursor_at\n-- @param $2 cursor_id\n-- @optional cursor_at\n-- @optional cursor_id\nSELECT id FROM users WHERE (created_at, id) < ($1::timestamptz, $2);",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "row_value"]
+}

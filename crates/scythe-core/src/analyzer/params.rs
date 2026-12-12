@@ -236,16 +236,17 @@ impl<'a> Analyzer<'a> {
             // placeholder used inside it (e.g. `WHERE coalesce(x, $1) IS
             // NULL`) registered nothing and silently dropped a parameter
             // from the signature while `$1` stayed in the emitted SQL
-            // (#171). `IS NULL`/`IS NOT NULL` themselves are never
-            // placeholders -- there is nothing dialect-specific to bind at
-            // this node -- so this only needs to keep walking.
+            // (#171). A placeholder that is itself the operand is being tested
+            // for NULL, so it is registered nullable before the walk continues.
             //
             // The `IS [NOT] TRUE/FALSE/UNKNOWN` tests wrap their operand the same
             // way (`$1::boolean IS NOT TRUE`) and were skipped for the same reason
             // (#310).
-            Expr::IsNull(inner)
-            | Expr::IsNotNull(inner)
-            | Expr::IsTrue(inner)
+            Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
+                self.register_null_tested_param(inner);
+                self.collect_params_from_where(inner, scope);
+            }
+            Expr::IsTrue(inner)
             | Expr::IsNotTrue(inner)
             | Expr::IsFalse(inner)
             | Expr::IsNotFalse(inner)
@@ -324,6 +325,26 @@ impl<'a> Analyzer<'a> {
             _ => {
                 let _ = self.infer_expr_type(expr, scope);
             }
+        }
+    }
+
+    /// `$1 IS NULL` and `$1 IS NOT NULL` ask whether the caller passed NULL, so
+    /// the parameter accepts it (#320): the hand-written
+    /// `($1::text IS NULL OR email = $1::text)` filter needs no `@optional`.
+    /// Only a placeholder, or a cast of one, is such a test; `coalesce($1, x) IS
+    /// NULL` tests the result of an expression.
+    fn register_null_tested_param(&mut self, operand: &Expr) {
+        let (placeholder, neutral_type) = match strip_nesting(operand) {
+            Expr::Cast { expr, data_type, .. } => {
+                (strip_nesting(expr), Some(datatype_to_neutral(data_type, self.catalog)))
+            }
+            other => (other, None),
+        };
+        if let Expr::Value(vws) = placeholder
+            && let Some(text) = value_is_placeholder(vws)
+            && let Some(position) = self.resolve_placeholder_position(text, vws.span)
+        {
+            self.register_param(position, None, neutral_type, true, None);
         }
     }
 

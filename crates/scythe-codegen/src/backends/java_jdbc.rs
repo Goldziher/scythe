@@ -221,8 +221,11 @@ fn ps_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiver
 /// unboxed (`int32` -> `int`) because that is the right spelling for a plain
 /// field. `List<int>` is not legal Java, so the element is re-resolved here
 /// and boxed exactly like a nullable primitive *field* already is.
+/// A NULL-accepting element (`nullable<int32>`) is unwrapped first: the manifest spells it
+/// `@Nullable int`, which is neither boxed nor legal as a cast target.
 fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
-    resolve_type(element_neutral, manifest, false)
+    let element = scythe_core::analyzer::strip_nullable(element_neutral).unwrap_or(element_neutral);
+    resolve_type(element, manifest, false)
         .map(|t| box_primitive(&t).to_string())
         .unwrap_or_else(|_| "Object".to_string())
 }
@@ -434,8 +437,21 @@ fn java_field_type(col: &ResolvedColumn, manifest: &BackendManifest) -> String {
     }
 }
 
+/// The Java type an array parameter is declared as: `List<T>` with `T` boxed,
+/// since a generic argument cannot be a primitive. A boxed element already
+/// accepts NULL, so `array<nullable<T>>` needs no annotation; the generated
+/// `javax.annotation.Nullable` has no `TYPE_USE` target and cannot mark a type
+/// argument. Not `param.full_type`, which keeps the manifest's unboxed scalar
+/// spelling (`List<int>`).
+fn java_array_param_type(element_neutral: &str, manifest: &BackendManifest) -> String {
+    format!("List<{}>", java_array_element_type(element_neutral, manifest))
+}
+
 /// Resolve the display type for a Java param, boxing primitives when nullable.
-fn java_param_type(param: &ResolvedParam) -> String {
+fn java_param_type(param: &ResolvedParam, manifest: &BackendManifest) -> String {
+    if let Some(element) = jvm_common::array_element_neutral_type(&param.neutral_type) {
+        return java_array_param_type(element, manifest);
+    }
     if param.nullable {
         box_primitive(&param.lang_type).to_string()
     } else {
@@ -452,8 +468,8 @@ fn is_java_primitive(java_type: &str) -> bool {
 }
 
 /// Format a Java parameter with nullability annotation.
-fn java_annotated_param(param: &ResolvedParam) -> String {
-    let param_type = java_param_type(param);
+fn java_annotated_param(param: &ResolvedParam, manifest: &BackendManifest) -> String {
+    let param_type = java_param_type(param, manifest);
     if param.nullable {
         format!("@Nullable {} {}", param_type, param.field_name)
     } else if !is_java_primitive(&param.lang_type) {
@@ -730,7 +746,11 @@ impl CodegenBackend for JavaJdbcBackend {
         };
         let sql = crate::sql_literal::escape_java_string(&rewritten_sql);
 
-        let param_list = params.iter().map(java_annotated_param).collect::<Vec<_>>().join(", ");
+        let param_list = params
+            .iter()
+            .map(|p| java_annotated_param(p, &self.manifest))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
         let mut out = String::new();
@@ -885,7 +905,7 @@ impl CodegenBackend for JavaJdbcBackend {
                     let params_record_name = format!("{}BatchParams", to_pascal_case(&analyzed.name));
                     let record_fields = params
                         .iter()
-                        .map(|p| format!("{} {}", java_param_type(p), p.field_name))
+                        .map(|p| format!("{} {}", java_param_type(p, &self.manifest), p.field_name))
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _ = writeln!(out, "public record {}({}) {{}}", params_record_name, record_fields);
@@ -921,7 +941,7 @@ impl CodegenBackend for JavaJdbcBackend {
                         out,
                         "public static void {}(Connection conn, List<{}> items) throws SQLException {{",
                         batch_fn_name,
-                        java_param_type(param)
+                        java_param_type(param, &self.manifest)
                     );
                     let _ = writeln!(out, "    conn.setAutoCommit(false);");
                     let _ = writeln!(out, "    try (var ps = conn.prepareStatement(\"{}\")) {{", sql);
@@ -1197,7 +1217,11 @@ impl CodegenBackend for JavaJdbcBackend {
         };
         let sql = crate::sql_literal::escape_java_string(&rewritten_sql);
 
-        let param_list = params.iter().map(java_annotated_param).collect::<Vec<_>>().join(", ");
+        let param_list = params
+            .iter()
+            .map(|p| java_annotated_param(p, &self.manifest))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
         let key_col = parent_columns

@@ -441,7 +441,17 @@ that name. Repeated names are suffixed `_1`, `_2` in positional order, and `-- @
 always wins over an inferred name.
 
 A placeholder reused in several positions is one parameter, nullable if any of its uses accepts
-NULL (for example `IS NOT DISTINCT FROM`), whichever use comes first.
+NULL, whichever use comes first. These uses accept NULL:
+
+- `col IS [NOT] DISTINCT FROM $1`;
+- `$1 IS NULL` and `$1 IS NOT NULL` (so a hand-written `($1::text IS NULL OR email = $1::text)` filter
+  needs no annotation);
+- a bare `SET col = $1`, `INSERT ... VALUES ($1)` or `ON CONFLICT ... DO UPDATE SET col = $1` whose
+  target column is nullable, so the column can be set to NULL;
+- `COALESCE($1, col)`.
+
+`-- @nullable <param>` and `-- @optional <param>` cover the rest; see
+[Annotations](/scythe/guide/annotations/).
 
 If nothing in the query determines a parameter's type, analysis fails with `UNRESOLVED_TYPE` naming
 the query and the parameter, and suggests an explicit cast such as `$1::text` or a

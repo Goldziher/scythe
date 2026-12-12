@@ -1,0 +1,38 @@
+{
+  "category": "params/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "A $N IS NOT NULL test makes the parameter nullable",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "ById",
+      "params": [
+        {
+          "name": "id",
+          "nullable": true,
+          "type": "int32"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "is_not_null_test_makes_param_nullable",
+  "query_sql": "-- @name ById\n-- @returns :many\nSELECT id FROM users WHERE $1::int IS NOT NULL AND id = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["param", "nullable", "is_not_null"]
+}

@@ -1,0 +1,22 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@json on a parameter that is not json/jsonb is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "only a json/jsonb parameter can be typed"
+    },
+    "success": false
+  },
+  "name": "json_param_not_json",
+  "query_sql": "-- @name CreateEvent\n-- @returns :exec\n-- @json $1 = EventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2);",
+  "schema_sql": ["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"],
+  "source": "original",
+  "tags": ["error", "annotation", "json"]
+}

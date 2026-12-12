@@ -255,6 +255,17 @@ pub(super) fn disambiguate_duplicate_names<'a>(names: impl IntoIterator<Item = &
     );
 }
 
+/// `nullable<T>` -> `Some(T)`; any other neutral type -> `None`.
+///
+/// The one place the `nullable<...>` spelling of a NULL-accepting array
+/// element is parsed.
+pub fn strip_nullable(neutral_type: &str) -> Option<&str> {
+    neutral_type
+        .strip_prefix("nullable<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map(str::trim)
+}
+
 pub(super) fn value_is_placeholder(vws: &ast::ValueWithSpan) -> Option<&str> {
     match &vws.value {
         Value::Placeholder(s) => Some(s.as_str()),

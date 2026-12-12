@@ -1,0 +1,38 @@
+{
+  "category": "annotations/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@nullable $N marks the numbered parameter nullable",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "ByEmail",
+      "params": [
+        {
+          "name": "email",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "nullable_param_by_position",
+  "query_sql": "-- @name ByEmail\n-- @returns :many\n-- @nullable $1\nSELECT id FROM users WHERE email = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "nullable", "param", "position"]
+}

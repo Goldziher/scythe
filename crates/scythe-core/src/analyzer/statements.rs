@@ -554,10 +554,7 @@ impl<'a> Analyzer<'a> {
         {
             let scope = self.build_scope_for_table(&table_name)?;
             for assign in &do_update.assignments {
-                let col_name = assignment_target_name(&assign.target);
-                if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                    self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
-                }
+                self.bind_assignment_param(&table_name, assign);
             }
             if let Some(ref selection) = do_update.selection {
                 self.collect_params_from_where(selection, &scope);
@@ -628,6 +625,21 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
+    /// Bind the placeholder of a `SET column = <value>` assignment to the column
+    /// it assigns.
+    ///
+    /// A bare placeholder (or a cast of one) takes the column's nullability, so a
+    /// nullable column can be set to NULL; a placeholder inside an expression
+    /// (`age = age + $1`) is an operand, not the stored value, and stays non-null.
+    fn bind_assignment_param(&mut self, table_name: &str, assign: &ast::Assignment) {
+        let column = assignment_target_name(&assign.target);
+        let Some(column_type) = self.get_column_type(table_name, &column) else {
+            return;
+        };
+        let nullable = is_placeholder_or_cast(&assign.value) && self.is_column_nullable(table_name, &column);
+        self.collect_param_from_expr_with_type_nullable(&assign.value, &column_type, &column, nullable);
+    }
+
     /// The `(name, type, nullable)` of the column each insert position binds
     /// to: the explicit column list, or -- when omitted -- every column of the
     /// table in catalog order (standard SQL positional binding for
@@ -675,10 +687,7 @@ impl<'a> Analyzer<'a> {
         }
 
         for assign in assignments {
-            let col_name = assignment_target_name(&assign.target);
-            if let Some(col_type) = self.get_column_type(&table_name, &col_name) {
-                self.collect_param_from_expr_with_type(&assign.value, &col_type, &col_name);
-            }
+            self.bind_assignment_param(&table_name, assign);
         }
 
         self.collect_join_condition_params(&joins, &scope, target_sources);

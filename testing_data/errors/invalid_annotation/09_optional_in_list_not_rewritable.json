@@ -1,0 +1,24 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional on an IN list item is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@optional cannot be applied to parameter 'first_id'"
+    },
+    "success": false
+  },
+  "name": "optional_in_list_not_rewritable",
+  "query_sql": "-- @name ByTwo\n-- @returns :many\n-- @param $1 first_id\n-- @optional first_id\nSELECT id FROM users WHERE id IN ($1, $2);",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "optional"]
+}

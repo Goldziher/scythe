@@ -1,0 +1,43 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional on a name shared by several parameters selects every one of them, renamed id_1 and id_2",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "EitherId",
+      "params": [
+        {
+          "name": "id_1",
+          "nullable": true,
+          "type": "int32"
+        },
+        {
+          "name": "id_2",
+          "nullable": true,
+          "type": "int32"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_duplicate_names",
+  "query_sql": "-- @name EitherId\n-- @returns :many\n-- @optional id\nSELECT id FROM users WHERE id = $1 OR id = $2;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "duplicate"]
+}

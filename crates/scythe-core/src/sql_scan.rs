@@ -1,0 +1,286 @@
+//! Dialect-aware SQL lexing shared by SQL text rewriting in `scythe-core` and
+//! `scythe-codegen`.
+//!
+//! One lexer decides which characters are live SQL and which sit inside a
+//! string, quoted identifier, dollar-quoted body or comment, so the `@optional`
+//! rewrite and the comment/placeholder rewrites of every backend agree.
+
+use crate::SqlDialect;
+
+/// A classified span of SQL text produced by [`tokenize_sql`].
+///
+/// One lexer pass drives both comment-stripping (`clean_sql`,
+/// `clean_sql_oneline`) and placeholder-rewriting (`rewrite_pg_placeholders`)
+/// -- see #186 and board #148, where two independent character scanners each got
+/// string/comment handling wrong in a different way. `Code` spans are the
+/// only spans either consumer may rewrite; every other span is opaque SQL
+/// text that must be reproduced byte-for-byte (module the caller's own
+/// whitespace joining).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlSpanKind {
+    /// Ordinary SQL: identifiers, keywords, operators, placeholders.
+    Code,
+    /// A `'...'` string literal, with `''` as the escape for an embedded quote.
+    SingleQuoted,
+    /// A `"..."` quoted identifier, with `""` as the escape for an embedded quote.
+    DoubleQuoted,
+    /// A PostgreSQL `$$...$$` or `$tag$...$tag$` dollar-quoted string.
+    DollarQuoted,
+    /// A MySQL/MariaDB `` `...` `` quoted identifier, with `` `` `` as the
+    /// escape for an embedded backtick. Only ever produced when the caller's
+    /// dialect is [`SqlDialect::MySQL`] (board #148 item 2).
+    Backtick,
+    /// An MSSQL `[...]` delimited identifier, with `]]` as the escape for an
+    /// embedded `]`. Only ever produced when the caller's dialect is
+    /// [`SqlDialect::MsSql`] (board #148 item 4) -- gating on dialect is what keeps
+    /// this from misreading PostgreSQL array-subscript syntax (`arr[1]`).
+    Bracketed,
+    /// A `-- ...` comment, running to end of line (the newline itself is not
+    /// part of the span).
+    LineComment,
+    /// A `/* ... */` comment. PostgreSQL nests these, so this tracks nesting
+    /// depth; an unterminated comment consumes to end of input.
+    BlockComment,
+}
+
+/// Tokenize `sql` into a sequence of classified spans whose text
+/// concatenates back to exactly `sql`.
+///
+/// This is the single source of truth for "is this character part of a
+/// string/identifier/comment, or is it live SQL". `dialect` gates the lexical
+/// forms that cannot be told apart from the text alone without knowing the
+/// target engine: MySQL/MariaDB backtick identifiers and `#` line comments
+/// (only under [`SqlDialect::MySQL`]), and MSSQL `[bracketed]` identifiers
+/// (only under [`SqlDialect::MsSql`]) -- `#` in particular collides with
+/// PostgreSQL's `#>`/`#>>` JSON operators, and `[`/`]` collide with
+/// PostgreSQL array-subscript syntax, so neither can be recognized
+/// dialect-blind (board #148).
+pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)> {
+    let chars: Vec<char> = sql.chars().collect();
+    let len = chars.len();
+    let mut spans: Vec<(SqlSpanKind, String)> = Vec::new();
+    let mut code_buf = String::new();
+    let mut i = 0;
+
+    while i < len {
+        let c = chars[i];
+
+        if c == '-' && i + 1 < len && chars[i + 1] == '-' {
+            flush_code_buf(&mut code_buf, &mut spans);
+            let start = i;
+            i += 2;
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            spans.push((SqlSpanKind::LineComment, chars[start..i].iter().collect()));
+            continue;
+        }
+
+        if c == '/' && i + 1 < len && chars[i + 1] == '*' {
+            flush_code_buf(&mut code_buf, &mut spans);
+            let start = i;
+            i += 2;
+            let mut depth = 1u32;
+            while i < len && depth > 0 {
+                if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            spans.push((SqlSpanKind::BlockComment, chars[start..i].iter().collect()));
+            continue;
+        }
+
+        if c == '\'' {
+            flush_code_buf(&mut code_buf, &mut spans);
+            let start = i;
+            i += 1;
+            while i < len {
+                if chars[i] == '\'' {
+                    if i + 1 < len && chars[i + 1] == '\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            spans.push((SqlSpanKind::SingleQuoted, chars[start..i].iter().collect()));
+            continue;
+        }
+
+        if c == '"' {
+            flush_code_buf(&mut code_buf, &mut spans);
+            let start = i;
+            i += 1;
+            while i < len {
+                if chars[i] == '"' {
+                    if i + 1 < len && chars[i + 1] == '"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            spans.push((SqlSpanKind::DoubleQuoted, chars[start..i].iter().collect()));
+            continue;
+        }
+
+        if c == '`' && dialect == SqlDialect::MySQL {
+            flush_code_buf(&mut code_buf, &mut spans);
+            let start = i;
+            i += 1;
+            while i < len {
+                if chars[i] == '`' {
+                    if i + 1 < len && chars[i + 1] == '`' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            spans.push((SqlSpanKind::Backtick, chars[start..i].iter().collect()));
+            continue;
+        }
+
+        if c == '#' && dialect == SqlDialect::MySQL {
+            flush_code_buf(&mut code_buf, &mut spans);
+            let start = i;
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            spans.push((SqlSpanKind::LineComment, chars[start..i].iter().collect()));
+            continue;
+        }
+
+        if c == '[' && dialect == SqlDialect::MsSql {
+            flush_code_buf(&mut code_buf, &mut spans);
+            let start = i;
+            i += 1;
+            while i < len {
+                if chars[i] == ']' {
+                    if i + 1 < len && chars[i + 1] == ']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            spans.push((SqlSpanKind::Bracketed, chars[start..i].iter().collect()));
+            continue;
+        }
+
+        if c == '$'
+            && let Some(open_end) = match_dollar_quote_open(&chars, i)
+        {
+            flush_code_buf(&mut code_buf, &mut spans);
+            let start = i;
+            let delim: Vec<char> = chars[i..open_end].to_vec();
+            let mut j = open_end;
+            let mut found = false;
+            while j < len {
+                if chars[j] == '$' && j + delim.len() <= len && chars[j..j + delim.len()] == delim[..] {
+                    j += delim.len();
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                j = len;
+            }
+            spans.push((SqlSpanKind::DollarQuoted, chars[start..j].iter().collect()));
+            i = j;
+            continue;
+        }
+
+        code_buf.push(c);
+        i += 1;
+    }
+
+    flush_code_buf(&mut code_buf, &mut spans);
+    spans
+}
+
+fn flush_code_buf(code_buf: &mut String, spans: &mut Vec<(SqlSpanKind, String)>) {
+    if !code_buf.is_empty() {
+        spans.push((SqlSpanKind::Code, std::mem::take(code_buf)));
+    }
+}
+
+/// If `chars[i]` (a `$`) opens a dollar-quote delimiter (`$$` or `$tag$`),
+/// return the index just past the opening delimiter. A tag follows SQL
+/// identifier rules (must not start with a digit), which is exactly what
+/// keeps this from misfiring on a `$1`-style placeholder.
+fn match_dollar_quote_open(chars: &[char], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    if j < chars.len() && chars[j] == '$' {
+        return Some(j + 1);
+    }
+    let tag_start = j;
+    while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+        j += 1;
+    }
+    if j > tag_start && j < chars.len() && chars[j] == '$' && !chars[tag_start].is_ascii_digit() {
+        return Some(j + 1);
+    }
+    None
+}
+
+/// The [`SqlSpanKind`] of every character of `sql`, indexed by `char` position
+/// so it lines up with a `Vec<char>` of the same text.
+pub fn char_kinds(sql: &str, dialect: SqlDialect) -> Vec<SqlSpanKind> {
+    tokenize_sql(sql, dialect)
+        .into_iter()
+        .flat_map(|(kind, text)| std::iter::repeat_n(kind, text.chars().count()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opaque(sql: &str, dialect: SqlDialect) -> String {
+        sql.chars()
+            .zip(char_kinds(sql, dialect))
+            .map(|(c, kind)| if kind == SqlSpanKind::Code { '.' } else { c })
+            .collect()
+    }
+
+    #[test]
+    fn kinds_cover_every_character() {
+        let sql = "SELECT 'a' -- c\n, \"q\" /* b */ FROM t";
+        assert_eq!(char_kinds(sql, SqlDialect::PostgreSQL).len(), sql.chars().count());
+    }
+
+    #[test]
+    fn kinds_hide_strings_identifiers_dollar_bodies_and_comments() {
+        assert_eq!(
+            opaque("a = 'x' AND \"b\" = $$y$$ -- z", SqlDialect::PostgreSQL),
+            "....'x'.....\"b\"...$$y$$.-- z"
+        );
+    }
+
+    #[test]
+    fn mysql_hides_backticks_and_hash_comments() {
+        assert_eq!(opaque("`a` = 1 # c", SqlDialect::MySQL), "`a`.....# c");
+        assert_eq!(opaque("`a` = 1", SqlDialect::PostgreSQL), ".......");
+    }
+
+    #[test]
+    fn mssql_hides_bracketed_identifiers() {
+        assert_eq!(opaque("[a b] = 1", SqlDialect::MsSql), "[a b]....");
+    }
+}

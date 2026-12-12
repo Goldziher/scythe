@@ -1,0 +1,43 @@
+{
+  "category": "annotations/nullable_elements",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@nullable_elements wraps only the arrays it names",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "ByIdsAndAuthors",
+      "params": [
+        {
+          "name": "ids",
+          "nullable": false,
+          "type": "array<int32>"
+        },
+        {
+          "name": "authors",
+          "nullable": false,
+          "type": "array<nullable<string>>"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "nullable_elements_only_named_array",
+  "query_sql": "-- @name ByIdsAndAuthors\n-- @returns :many\n-- @param $1 ids\n-- @param $2 authors\n-- @nullable_elements authors\nSELECT id FROM users WHERE id = ANY($1::int[]) AND created_by = ANY($2::text[]);",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "array", "nullable_elements"]
+}

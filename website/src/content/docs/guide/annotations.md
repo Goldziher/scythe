@@ -1,6 +1,6 @@
 ---
 title: Annotations
-description: All scythe SQL comment annotations -- @name, @returns, @optional, @nullable, @json, @type, and more.
+description: All scythe SQL comment annotations -- @name, @returns, @optional, @nullable, @nullable_elements, @json, @type, and more.
 ---
 
 Scythe uses SQL comment annotations to control code generation. All annotations start with `-- @`.
@@ -81,21 +81,42 @@ SELECT id, name, email FROM users WHERE status = $1;
 
 Scythe rewrites `WHERE status = $1` into `WHERE ($1 IS NULL OR status = $1)`. At runtime, passing NULL returns all rows; passing a value filters normally.
 
-### Supported operators
+### Supported placements
 
-`@optional` works with the following comparison operators:
+`@optional` rewrites a predicate only in the shapes below. Every occurrence of the parameter in one of
+them is wrapped; a cast written on the placeholder stays inside the predicate and is reused by the
+`IS NULL` test.
 
-| Operator | Rewritten form |
-|----------|----------------|
-| `=` | `($1 IS NULL OR col = $1)` |
-| `<>` | `($1 IS NULL OR col <> $1)` |
-| `!=` | `($1 IS NULL OR col != $1)` |
-| `>` | `($1 IS NULL OR col > $1)` |
-| `<` | `($1 IS NULL OR col < $1)` |
-| `>=` | `($1 IS NULL OR col >= $1)` |
-| `<=` | `($1 IS NULL OR col <= $1)` |
-| `LIKE` | `($1 IS NULL OR col LIKE $1)` |
-| `ILIKE` | `($1 IS NULL OR col ILIKE $1)` |
+| Placement | Rewritten form |
+|-----------|----------------|
+| `col = $1`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE` (either operand order) | `($1 IS NULL OR col = $1)` |
+| `col = $1::timestamptz` | `($1::timestamptz IS NULL OR col = $1::timestamptz)` |
+| `col = ANY($1::int[])`, `ALL`, `SOME` | `($1::int[] IS NULL OR col = ANY($1::int[]))` |
+| `name ILIKE '%' \|\| $1 \|\| '%'` (a `\|\|` concatenation containing the placeholder on the right) | `($1 IS NULL OR name ILIKE '%' \|\| $1 \|\| '%')` |
+| `(a, b) < ($1, $2)` | `($1 IS NULL OR (a, b) < ($1, $2))`, once per optional placeholder in the tuple |
+| a predicate inside a hand-written `$1 IS NULL OR ...` arm | left as written |
+| `LIMIT $1`, `OFFSET $1` on PostgreSQL and CockroachDB | left as written: `LIMIT NULL` means no limit and `OFFSET NULL` means no offset |
+
+Operands can be qualified, function calls or cast (`lower(email) = $1`, `created_at :: date = $1`), and
+quoted as `"a"`, `` `a` `` (MySQL) or `[a]` (SQL Server). String literals, dollar-quoted bodies and
+comments are never read as predicates.
+
+A parameter the query already guards by hand, `($1::text IS NULL OR email = $1::text)`, needs no
+`@optional` (it is typed nullable on its own), and `@optional` on it does not wrap the predicate a
+second time. Only a `$1 IS NULL OR ...` disjunction guards, and only its own arm, up to the closing
+parenthesis: in `($1 IS NULL OR a = $1) AND b = $1` the predicate `b = $1` is still wrapped, and
+`$1 IS NOT NULL` guards nothing.
+
+Every occurrence of the parameter must be covered. An occurrence in none of these placements is an
+`INVALID_ANNOTATION` error naming it: `BETWEEN`, an `IN (...)` list, `@>`, a parameter inside an
+expression (`a + $1 = b`), a `NOT` predicate, a `SET` assignment, a predicate followed by `AT TIME ZONE`,
+`COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, a pattern built by a function
+(`ILIKE concat('%', $1, '%')`; write `ILIKE '%' || $1 || '%'`), or a `?`, `:N` or `@pN` placeholder
+(`@optional` rewrites `$N` placeholders, so number them `$1`, `$2`, ...). A nullable parameter whose SQL
+did not change would make NULL match nothing instead of skipping the filter, so scythe refuses to
+generate it. On an engine where `LIMIT NULL` does not mean "no limit" (MySQL, SQLite, SQL Server,
+Oracle, Snowflake, DuckDB, Redshift), `@optional` on a `LIMIT` or `OFFSET` operand is rejected the
+same way.
 
 ### Multiple optional parameters
 
@@ -111,6 +132,10 @@ WHERE status = $1 AND name ILIKE $2;
 ### Parameter name validation
 
 Parameter names in `@optional` are validated against the query. If the name does not match any parameter, scythe produces an error -- catching typos at generation time rather than at runtime.
+
+When several parameters share a name (`WHERE a.id = $1 OR b.id = $2` infers `id` twice), scythe renames
+them `id_1`, `id_2`. `-- @optional id` applies to every parameter named `id`; `-- @optional id_1` applies to
+that one only.
 
 ## @param
 
@@ -144,7 +169,8 @@ Format: `-- @param $N name[: description]`. The `$N` token must come first; anyt
 
 ## @nullable
 
-Forces specific columns to be nullable in generated code, overriding the inferred nullability.
+Forces specific columns or parameters to be nullable in generated code, overriding the inferred
+nullability.
 
 ```sql
 -- @name GetUserProfile
@@ -153,7 +179,32 @@ Forces specific columns to be nullable in generated code, overriding the inferre
 SELECT id, name, bio, avatar_url FROM users WHERE id = $1;
 ```
 
-Accepts a comma-separated list of column names.
+Accepts a comma-separated list. A bare name is an output column when the query has one of that name,
+and a parameter otherwise; `$N` always names the parameter. A name that matches neither is an
+`INVALID_ANNOTATION` error.
+
+### Nullable parameters
+
+`@nullable` on a parameter changes only the generated type; the SQL is not rewritten, unlike
+`@optional`:
+
+```sql
+-- @name SetEmail
+-- @returns :exec
+-- @nullable email
+UPDATE users SET email = $2 WHERE id = $1;
+```
+
+Most nullable parameters need no annotation. A parameter is nullable on its own when it
+
+- is the whole value of `SET col = $N` or `INSERT ... VALUES ($N)` and `col` is nullable (so the
+  column can be set to NULL), or the value of `ON CONFLICT ... DO UPDATE SET col = $N`;
+- is tested with `$N IS NULL` or `$N IS NOT NULL`, including the hand-written
+  `($1::text IS NULL OR email = $1::text)` filter; or
+- is compared with `IS [NOT] DISTINCT FROM`.
+
+`@nullable $N` covers everything else. `SET col = col + $N` is an expression, not the stored value,
+so its parameter stays non-null.
 
 ## @nonnull
 
@@ -170,7 +221,7 @@ Useful when you know a column cannot be null due to application logic that the a
 
 ## @json
 
-Maps a column to a typed JSON struct instead of a generic JSON value.
+Maps a column or a parameter to a typed JSON struct instead of a generic JSON value.
 
 ```sql
 -- @name GetEvent
@@ -180,6 +231,24 @@ SELECT id, data FROM events WHERE id = $1;
 ```
 
 Format: `-- @json <column> = <TypeName>`. The generated code will use `Json<EventData>` (Rust) or equivalent typed wrapper instead of a raw JSON value.
+
+### Typed JSON parameters
+
+`-- @json <parameter> = <TypeName>` and `-- @json $N = <TypeName>` type a `json`/`jsonb` parameter the
+same way, so the payload is checked at every call site:
+
+```sql
+-- @name CreateEvent
+-- @returns :exec
+-- @json $2 = EventPayload
+INSERT INTO events (id, payload) VALUES ($1, $2);
+```
+
+A bare name is an output column when the query has one of that name, and a parameter otherwise;
+`$N` always names the parameter. The type must be a type name starting with an uppercase letter that
+the generated code can refer to. An unknown `$N`, and a parameter that is not `json`/`jsonb`, are
+`INVALID_ANNOTATION` errors. A `jsonb` cast on the placeholder (`$2::jsonb`) is accepted;
+`-- @type $2 = json_typed<EventPayload>` is the equivalent spelling.
 
 ## @type
 
@@ -216,6 +285,28 @@ It replaces any inferred type for that parameter and combines with `-- @param $N
 query does not use, a second `@type $N` for the same placeholder, and one that disagrees with an
 explicit cast on that placeholder (`$1::int` with `@type $1 = string`) are errors. A column literally
 named `$1` cannot take a `@type` override, because `@type $N` always targets the numbered parameter.
+
+## @nullable_elements
+
+Allows NULL elements in an array parameter. An array parameter is otherwise typed with non-null
+elements, so a sparse column passed to `unnest` or `= ANY(...)` could not be expressed.
+
+```sql
+-- @name ByPins
+-- @returns :many
+-- @param $1 pins
+-- @nullable_elements pins
+SELECT id FROM users WHERE pin = ANY($1::int[]);
+```
+
+Format: `-- @nullable_elements <parameter or $N>[, ...]`. The parameter's type `array<int32>` becomes
+`array<nullable<int32>>`, which each backend renders with its own nullable form for the element, for
+example `Array<number | null>` (TypeScript), `Vec<Option<i32>>` (Rust), `list[int | None]` (Python),
+`[]*int32` (Go), `List<Int?>` (Kotlin), `List<Integer>` (Java, whose boxed elements accept `null` as they are) and `List<int?>` (C#). The
+Ruby backends render `Array<Integer>`, since their YARD types have no nullable form (a NULL element
+arrives as `nil` regardless); the RBS output declares `Array[Integer?]`. The array itself stays non-null; combine
+with `@nullable` or `@optional` for that. A parameter that is not an array, or an unknown name, is an
+`INVALID_ANNOTATION` error.
 
 ## @deprecated
 

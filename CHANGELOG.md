@@ -27,6 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (issue #318). A duplicate `@type $N`, or one that disagrees with an explicit cast on that
   placeholder, is an `INVALID_ANNOTATION` error.
 - New public API: `ErrorCode::UnboundPlaceholder` and `scythe_core::analyzer::numbered_placeholders`.
+- `-- @nullable <name>` and `-- @nullable $N` mark a parameter nullable with no SQL rewrite. A bare name
+  still means the output column when the query has one of that name; a name that matches neither a
+  column nor a parameter is an `INVALID_ANNOTATION` error (issue #320).
+- `-- @nullable_elements <param>[, ...]` allows NULL elements in an array parameter: `array<int32>`
+  becomes `array<nullable<int32>>`, rendered per backend as `Array<number | null>`, `Vec<Option<i32>>`,
+  `list[int | None]`, `[]*int32`, `List<Int?>`, `List<int?>`, and so on (issue #321).
+- `-- @json <param> = <Type>` and `-- @json $N = <Type>` type a `json`/`jsonb` parameter. A
+  `-- @type $N = json_typed<Type>` override no longer conflicts with a `$N::jsonb` cast (issue #322).
+- New public API: `scythe_core::analyzer::rewrite_optional_params(sql, dialect, names, params)` and
+  `rewrite_optional_params_pg` (the `@optional` rewrite, moved out of `scythe-codegen`),
+  `scythe_core::analyzer::strip_nullable`, `scythe_core::dialect::is_postgresql_engine`, and
+  `scythe_core::sql_scan` (the dialect-aware SQL lexer `scythe-codegen` already used, moved into core
+  so the rewrite and the backends share it).
 
 ### Changed
 
@@ -57,6 +70,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SC-S04` (`unused-params`) reads placeholders from the parsed statement too, so `$N` inside a
   string literal, a dollar-quoted string or a comment no longer counts as a reference.
 - `IS [NOT] DISTINCT FROM` projects a non-null `bool`.
+- A parameter is now inferred nullable, with no annotation, when it is the whole value of
+  `SET col = $N` or `ON CONFLICT ... DO UPDATE SET col = $N` for a nullable column, so the column can be
+  set to NULL, and when the query tests it with `$N IS NULL` or `$N IS NOT NULL`, including the
+  hand-written `($1::text IS NULL OR email = $1::text)` filter (issue #320). This changes the generated
+  signature of such queries (`string` becomes `string | null`, `String` becomes `Option<String>`, and so
+  on): regenerate your code and update the call sites that pass these parameters.
+- `@optional` is validated at analysis time. A parameter with no occurrence in a placement scythe can
+  rewrite (`col <op> $N`, `col <op> ANY($N)`, a row value `(a, b) <op> ($N, ...)`, an existing
+  `$N IS NULL OR ...` guard, or `LIMIT` / `OFFSET` on PostgreSQL and CockroachDB) is an
+  `INVALID_ANNOTATION` error instead of a nullable parameter over unchanged SQL, and so is any single
+  occurrence of an `@optional` parameter that none of those covers (`WHERE a > $1 AND b BETWEEN $1 AND
+  now()`). This now rejects `@optional` on `BETWEEN`, `IN (...)`, expressions, `SET` assignments, a
+  predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, and `?`,
+  `:N` or `@pN` placeholders, and on `LIMIT` / `OFFSET` for engines where `LIMIT NULL` does not mean
+  "no limit" (issue #319).
+- `@optional` now also guards `col = ANY($N::int[])` (and `ALL`, `SOME`), row-value comparisons, and
+  `[NOT] LIKE` / `[NOT] ILIKE` regardless of case (including `name ILIKE '%' || $1 || '%'`), and matches
+  operands that are qualified, function calls or cast, with or without spaces around `::`
+  (`lower(email) = $1`, `created_at :: date = $1`), and quoted as `"a"` everywhere, `` `a` `` and
+  `[a]` (issue #319). Only a `$N IS NULL OR ...` disjunction counts as a hand-written guard, and only for
+  its own arm: `$N IS NOT NULL` guards nothing, so `($1 IS NULL OR a = $1) AND b = $1` still wraps
+  `b = $1`. The rewrite reads SQL through the shared dialect-aware lexer, so string literals,
+  dollar-quoted bodies and comments (`#` on MySQL) are never read as predicates.
+- `@nullable` or `@json` with a name that is neither an output column nor a parameter is an
+  `INVALID_ANNOTATION` error; it was silently ignored.
+- `@json` on a parameter that is not `json`/`jsonb` is an `INVALID_ANNOTATION` error.
+- `AnalyzedQuery.optional_params` lists the final parameter names, so a duplicated name selected by
+  `@optional` (`id` for `a.id = $1 OR b.id = $2`) appears as `id_1`, `id_2`.
 
 ### Fixed
 
@@ -87,6 +128,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is an `INTERNAL_ERROR` instead of arguments bound to the wrong placeholders.
 - A semi or anti join inside a parenthesised join group makes its relation nullable, as it already
   did outside one.
+- `@optional` on a predicate whose placeholder carries a cast (`created_at > $1::timestamptz`) left the
+  cast outside the guarded predicate, producing `(...)::timestamptz` and invalid SQL. The cast now
+  stays inside the predicate and is reused by the `IS NULL` test (issue #312).
+- `@optional` on a query that already guards a predicate with `$N IS NULL OR ...` no longer wraps that
+  predicate a second time; the SQL is emitted as written (issue #312).
+- `@optional` on a name shared by several parameters (`id` for `a.id = $1 OR b.id = $2`, renamed
+  `id_1` / `id_2`) rewrote none of them; a bare name now selects every one, and the renamed name
+  selects one.
+- `java-jdbc` and `java-r2dbc` declared array parameters with a primitive element (`List<int>`,
+  `List<@Nullable int>`), which is not valid Java; elements are now boxed (`List<Integer>`), which
+  also accepts a `null` element.
+- A `@type` or other known custom annotation (`@type`, `@nullable_elements`) is no longer reported by
+  lint rule `SC-PARSE03` as a misspelling of itself.
 
 ## [0.21.1] - 2026-12-02
 

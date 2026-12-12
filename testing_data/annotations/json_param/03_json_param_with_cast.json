@@ -1,0 +1,35 @@
+{
+  "category": "annotations/json_param",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@json $N types a parameter that is cast to jsonb",
+  "expected": {
+    "query": {
+      "columns": [],
+      "command": "exec",
+      "name": "CreateEvent",
+      "params": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "payload",
+          "nullable": false,
+          "type": "json_typed<EventPayload>"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "json_param_with_jsonb_cast",
+  "query_sql": "-- @name CreateEvent\n-- @returns :exec\n-- @json $2 = EventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2::jsonb);",
+  "schema_sql": ["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"],
+  "source": "original",
+  "tags": ["annotation", "json", "param", "cast"]
+}

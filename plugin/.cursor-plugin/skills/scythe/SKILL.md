@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:f4a3a234f58d18e1ae4a857a7e738599eb9ff49b004faab89a5b25627b17dacc
-Source-Hash: blake3:0437394db31c928a0e7e0e2bada2f950054f26b254ee3dd56b33a8980998f7e2
+Content-Hash: blake3:827666cedaea7631e4fd957952889b0f7de06c9ffd5cc4ceebf34127eb261c40
+Source-Hash: blake3:ac7acf25fb19e0f78c82e4cf5f58db1e912c6c22aa641be3085eecd97659bb72
 Schema-Version: v1
 -->
 
@@ -112,9 +112,10 @@ All annotations use `-- @` prefix in SQL comments.
 | `@group_by table.column` | With `:grouped` | Specifies parent table for grouped results |
 | `@optional param` | No | Makes a parameter optional (SQL rewritten to skip filter when NULL) |
 | `@param name: desc` | No | Documents a parameter |
-| `@nullable col1, col2` | No | Forces columns to be nullable |
+| `@nullable col1, param, $N` | No | Forces columns or parameters to be nullable (SQL unchanged) |
+| `@nullable_elements param, $N` | No | Allows NULL elements in an array parameter |
 | `@nonnull col1, col2` | No | Forces columns to be non-nullable |
-| `@json col = TypeName` | No | Maps column to typed JSON struct |
+| `@json col = TypeName` | No | Maps column (or `$N` / parameter) to typed JSON struct |
 | `@deprecated message` | No | Marks query as deprecated |
 
 ### @returns values

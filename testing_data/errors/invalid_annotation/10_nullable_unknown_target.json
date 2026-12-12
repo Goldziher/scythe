@@ -1,0 +1,24 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@nullable naming neither an output column nor a parameter is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@nullable references unknown output column or parameter 'nope'"
+    },
+    "success": false
+  },
+  "name": "nullable_unknown_target",
+  "query_sql": "-- @name ById\n-- @returns :one\n-- @nullable nope\nSELECT id FROM users WHERE id = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "nullable"]
+}

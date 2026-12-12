@@ -1,0 +1,38 @@
+{
+  "category": "annotations/nullable_elements",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@nullable_elements makes the elements of an ANY array parameter nullable",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "ByPins",
+      "params": [
+        {
+          "name": "pins",
+          "nullable": false,
+          "type": "array<nullable<int32>>"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "nullable_elements_any_array",
+  "query_sql": "-- @name ByPins\n-- @returns :many\n-- @param $1 pins\n-- @nullable_elements pins\nSELECT id FROM users WHERE id = ANY($1::int[]);",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "array", "nullable_elements"]
+}

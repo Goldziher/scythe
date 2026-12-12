@@ -1,0 +1,38 @@
+{
+  "category": "params/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "A hand-written ($1 IS NULL OR col = $1) guard types the parameter nullable without @optional",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "Search",
+      "params": [
+        {
+          "name": "email",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "is_null_guard_makes_param_nullable",
+  "query_sql": "-- @name Search\n-- @returns :many\nSELECT id FROM users WHERE ($1::text IS NULL OR email = $1::text);",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["param", "nullable", "is_null", "guard"]
+}

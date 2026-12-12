@@ -1,0 +1,24 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional on a BETWEEN bound is rejected: the SQL cannot be guarded, so NULL would match nothing",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@optional cannot be applied to parameter 'start'"
+    },
+    "success": false
+  },
+  "name": "optional_placement_not_rewritable",
+  "query_sql": "-- @name InRange\n-- @returns :many\n-- @optional start\nSELECT id FROM users WHERE created_at BETWEEN $1 AND $2;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "optional"]
+}

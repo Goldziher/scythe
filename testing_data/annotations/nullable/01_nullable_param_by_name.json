@@ -1,0 +1,37 @@
+{
+  "category": "annotations/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@nullable names a parameter when no output column has that name",
+  "expected": {
+    "query": {
+      "columns": [],
+      "command": "exec",
+      "name": "SetEmail",
+      "params": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "email",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "nullable_param_by_name",
+  "query_sql": "-- @name SetEmail\n-- @returns :exec\n-- @nullable email\nUPDATE users SET email = $2 WHERE id = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "nullable", "param"]
+}

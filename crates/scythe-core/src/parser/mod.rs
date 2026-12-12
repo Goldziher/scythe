@@ -85,9 +85,11 @@ pub struct JsonMapping {
 /// A custom (non-native) annotation captured verbatim from the SQL source.
 ///
 /// Scythe parses its known annotations (`@name`, `@returns`, `@param`, `@nullable`,
-/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`) into typed fields.
-/// `@type` is captured here as a custom annotation and applied by the analyzer, rather than
-/// adding a field every downstream `Annotations { .. }` literal would have to spell out.
+/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`,
+/// `@nullable_elements`) into typed fields.
+/// `@type` and `@nullable_elements` are captured here as custom annotations and applied by the
+/// analyzer, rather than adding fields every downstream `Annotations { .. }` literal would have
+/// to spell out.
 /// Any other `-- @<name> <value>` line is captured here as an opaque triple and
 /// exposed to crate consumers, who can layer their own annotation vocabulary on
 /// top of scythe without coupling scythe to their domain.
@@ -136,6 +138,7 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "group_by",
     "optional",
     "type",
+    "nullable_elements",
 ];
 
 /// Maximum Levenshtein edit distance at which an unrecognised annotation name is flagged as a
@@ -147,11 +150,15 @@ const ANNOTATION_TYPO_DISTANCE_THRESHOLD: usize = 2;
 
 /// Suggest a known annotation keyword for an unrecognised annotation `name`, if one is within
 /// [`ANNOTATION_TYPO_DISTANCE_THRESHOLD`] edits.
+///
+/// An exact match is never a typo: `@type` and `@nullable_elements` are known keywords the
+/// analyzer reads from the custom-annotation list, so they must not be flagged as misspellings
+/// of themselves.
 fn suggest_known_keyword(name: &str) -> Option<&'static str> {
     KNOWN_ANNOTATION_KEYWORDS
         .iter()
         .map(|&candidate| (candidate, annotation_levenshtein_distance(name, candidate)))
-        .filter(|&(_, distance)| distance <= ANNOTATION_TYPO_DISTANCE_THRESHOLD)
+        .filter(|&(_, distance)| (1..=ANNOTATION_TYPO_DISTANCE_THRESHOLD).contains(&distance))
         .min_by_key(|&(_, distance)| distance)
         .map(|(candidate, _)| candidate)
 }
@@ -1089,6 +1096,36 @@ SELECT id FROM users WHERE id = $1";
                 annotation.name
             );
         }
+    }
+
+    /// `@type` and `@nullable_elements` are read from the custom-annotation list, so they are
+    /// known keywords that never reach a native match arm. They must not be flagged as a
+    /// misspelling of themselves, while a near miss still is.
+    #[test]
+    fn test_known_custom_keywords_are_not_flagged_as_typos() {
+        let input = "-- @name GetUser
+-- @returns :one
+-- @type id = int64
+-- @nullable_elements ids
+-- @nullable_element ids
+-- @types id = int64
+SELECT id FROM users WHERE id = $1";
+        let q = parse(input).unwrap();
+        let suggestions: Vec<(&str, Option<&str>)> = q
+            .annotations
+            .custom
+            .iter()
+            .map(|annotation| (annotation.name.as_str(), annotation.suggested_keyword.as_deref()))
+            .collect();
+        assert_eq!(
+            suggestions,
+            vec![
+                ("type", None),
+                ("nullable_elements", None),
+                ("nullable_element", Some("nullable_elements")),
+                ("types", Some("type")),
+            ]
+        );
     }
 
     // ---- @param positional form ----
