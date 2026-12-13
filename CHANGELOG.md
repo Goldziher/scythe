@@ -28,6 +28,230 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lexically before matching, unknown keys under `[fmt]` are an error in both
   modes, and `[fmt] exclude` applies to `scythe fmt` only, not `scythe lint`
   (issue #316).
+- `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
+  only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose
+  `StatementBegin` / `StatementEnd` markers), or the `*.up.sql` files of paired `*.up.sql` /
+  `*.down.sql` migrations. A malformed file is an error (issue #359). A leading byte order mark is ignored,
+  the `*.up.sql` / `*.down.sql` suffixes match ignoring case, and MySQL `#` comments count as comments
+  before the up marker. The default `plain` format stops at a dbmate or goose down marker only, not at
+  node-pg-migrate's, whose loose markers also match ordinary comments.
+- `[check] ignore_objects` lists globs of live database objects that `scythe check --database-url` leaves
+  out of the schema drift comparison, so a database shared with other tools can gate CI. `check` prints how
+  many live objects the globs matched (issue #357). A glob that is not valid is an error
+  that names it before any database is contacted, `**` means the same as `*`, and a qualified glob also ignores a DDL object written without a schema.
+- `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
+  over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
+  finding writes nothing, reports the findings of all blocks together and exits 2, the code
+  `scythe check` uses for findings (issue #330).
+- Parameter types are inferred for `INSERT ... SELECT $1, $2` (from the target columns), the
+  regular-expression operators `~`, `!~`, `~*`, `!~*`, `RLIKE` and `SIMILAR TO` (text), the JSON
+  accessors `#>`, `#>>` (text-array path), and row-value comparisons `(a, b) < ($1, $2)` (pairwise)
+  (issue #318). Only a projected placeholder, or a cast of one, takes the target column's type; a
+  placeholder nested in an expression (`substr(email, $1)`) is typed by its own context.
+- Arguments of `make_interval(...)` are typed and named (`days => $1` is an `int32` named `days`).
+- A parameter whose type cannot be inferred fails with `UNRESOLVED_TYPE`, naming the query and the
+  placeholder and suggesting an explicit cast, instead of `INTERNAL_ERROR: unknown neutral type`
+  (issue #318). The key of a `->` or `->>` accessor is deliberately left untyped, since a `json`/`jsonb`
+  operand accepts a key or an index: cast it (`$1::text`).
+- `-- @type $N = <neutral_type>` declares a parameter's type when no cast can express it
+  (issue #318). A duplicate `@type $N`, or one that disagrees with an explicit cast on that
+  placeholder, is an `INVALID_ANNOTATION` error.
+- New public API: `ErrorCode::UnboundPlaceholder` and `scythe_core::analyzer::numbered_placeholders`.
+
+### Changed
+
+- `schema` globs are read in natural order: runs of digits compare by value, so `2_init.sql` precedes
+  `10_add.sql`, on every platform. The replay order of an existing config changes when its file names hold
+  numbers of different lengths. The entries of the `schema` list are still processed in list order, each
+  expanded and sorted on its own (issue #358).
+- `scythe generate` reads, analyzes and (under `--strict`) lints every `[[sql]]` block before it
+  writes anything, with or without `--strict`. Schema loading for all blocks now happens first, and
+  an analysis error in a later block writes nothing instead of leaving the earlier blocks' files
+  behind.
+- Generated parameter names change in two cases. A placeholder that is a direct argument of a
+  function compared with a column (`lower($1::text) = email`) is now named after the column
+  (`email`) instead of `p1`; a placeholder compared with a literal, or with no column at all
+  (`$1::text = 'x'`, `'a' = ANY($1::text[])`, `'a' IN ($1)`, `CASE 'x' WHEN $1 ...`), is named
+  `p<N>` instead of `unknown` / `unknowns`. Regenerate and update call sites that use keyword
+  arguments or typed parameter names (issue #323).
+- A placeholder used in several positions is nullable if any use accepts NULL, regardless of which
+  use comes first. `a = $1 OR b IS NOT DISTINCT FROM $1` now yields a nullable parameter in both
+  orders.
+- A placeholder written to a `NOT NULL` column stays non-nullable even when another use of it
+  (`col IS NOT DISTINCT FROM $1`) accepts NULL. This holds for the placeholder itself and for one
+  nested in parentheses, casts, operators and ordinary functions (`lower($1)`, `$1 || '@x'`), where
+  a NULL input makes the written value NULL. It stops at the functions that can turn a NULL into a
+  value, matched on the last part of the name (`pg_catalog.coalesce` too): `COALESCE`, `IFNULL`,
+  `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `CONCAT_WS`, `FORMAT`, `GREATEST`, `LEAST`, `IF`, `IIF`,
+  `DECODE`, `ARRAY_APPEND`, `ARRAY_PREPEND`, `ARRAY_CAT` and the `JSON[B]_BUILD_OBJECT`,
+  `JSON[B]_BUILD_ARRAY`, `JSON_OBJECT` and `JSON_ARRAY` builders; at `CASE`, `AND` / `OR`, the
+  second argument of `NULLIF` and subqueries (`SET email = COALESCE($1, email)`). The function list
+  is explicit, not exhaustive: any other function is taken to return NULL for a NULL argument.
+  Nullability follows PostgreSQL semantics in every dialect; MySQL, SQLite, SQL Server, Oracle and
+  Snowflake functions that differ (`CONCAT` returning NULL in MySQL, say) are not modelled.
+  A placeholder in the condition of a `CASE` (`CASE WHEN $1::int > 0 THEN $2 ...`) is not the
+  written value, so it keeps its own name and type instead of the target column's.
+- A placeholder written to a nullable column by `UPDATE ... SET` or `ON CONFLICT DO UPDATE SET`
+  (`UPDATE users SET nickname = $1`) is nullable, as it already was in `INSERT`; it was typed
+  non-nullable. Regenerate and update call sites that passed a non-optional value.
+- A placeholder inside `TRIM(...)`, `SUBSTRING(...)`, `CEIL(...)` and `FLOOR(...)` in a written
+  position (`INSERT ... VALUES (..., trim(lower($1)))`, `SET email = trim(lower($1))`) is bound and
+  typed from the target column at any nesting depth; it used to be reported as `UNBOUND_PLACEHOLDER`.
+- In `INSERT INTO t (a) SELECT $1 ... WHERE b = $1` the target column gives the parameter its name
+  and type (`a`), wherever the placeholder is reused. An explicit cast on the projected placeholder
+  (`$1::bigint`) wins over the target column's type; a cast on a reuse in the `WHERE` clause
+  (`WHERE b = $1::bigint`) does not. Regenerate if you relied on the reuse naming it.
+- `?` is a placeholder in every dialect but PostgreSQL, so `LIKE ?||'%'` and `c = ?-1` in MySQL,
+  SQLite, Snowflake, Oracle and SQL Server bind one parameter followed by an operator. In
+  PostgreSQL, `?|`, `?&`, `?-`, `?-|`, `?||` and `@?` stay operators and `?` is never a placeholder.
+  Every code generator for a MySQL, SQLite, SQL Server, Oracle or Snowflake engine rewrites the
+  placeholders under that dialect, so the rewrite and the `?` count check always agree. DuckDB and
+  Redshift follow the PostgreSQL rules: write their placeholders as `$N`.
+- A numbered (`?1`) or named (`:name`, `$name`) placeholder is rejected with `TYPE_MISMATCH` and the
+  message `unsupported placeholder "<spelling>": named placeholders are not supported; use $N
+  (PostgreSQL) or ? (MySQL/SQLite) instead`.
+- A statement that mixes `$N` and bare `?` placeholders, or uses a spelling scythe cannot number
+  (`?1`, `:name`) in a clause the analyzer does not walk (`GROUP BY`), is rejected with
+  `TYPE_MISMATCH` instead of generating a call with the wrong number of arguments.
+- `generate --strict` also runs the duplicate-`@name` rule (`SC-C03`) before writing, and still
+  reports the findings collected from earlier blocks when a later block fails analysis (exit 1).
+- The code generators check that the bare `?` count they bind equals the analyzer's parameter count
+  under the engine's own SQL dialect (a `?` in a MySQL backtick identifier or `#` comment is not a
+  placeholder), and no longer skip the check for a query without parameters.
+- The `UNRESOLVED_TYPE` hint for an untyped MySQL `?` suggests `CAST(? AS CHAR)`.
+- Generated parameter names change for a placeholder compared with a function call, in both operand
+  orders. A function with exactly one column argument names the parameter after that column, looking
+  through parentheses and casts: `lower(email) = $1`, `$1 = lower(email)`, `(lower(email)) = $1` and
+  `lower(email)::text = $1` are all `email`. Only the type-preserving text functions `lower`,
+  `upper`, `trim`, `btrim`, `ltrim`, `rtrim`, `unaccent`, `lcase` and `ucase` name the parameter,
+  also through nested calls of them (`lower(trim(email))` is `email`); any other function
+  (`length(email) = $1`), and one with no column argument or several (`concat(name, email) = $1`),
+  names it `p<N>`, and an aggregate against a bound keeps its prefix
+  (`count(*) > $1` is `min_count`). Regenerate and update call sites that use keyword arguments.
+  A `-- @type $N` declaration is checked against every explicit cast on the placeholder, and
+  types a bare projected `SELECT $N`.
+- A column a correlated subquery does not have resolves against the enclosing queries, innermost
+  first, so `EXISTS (SELECT 1 WHERE b.id = $1)` and a correlated scalar subquery in a projection type
+  `$1`. A qualifier that names a source of the subquery, or an unqualified name when a source has
+  untyped columns, ends the search. A derived table sees the queries around it and, when `LATERAL`,
+  the `FROM` sources before it; `-- @type $N` reaches placeholders inside derived tables.
+  `ROW(a, b) < ROW($1, $2)` binds pairwise like the tuple form; `make_interval(days => ($1))` binds.
+- An error inside a subquery (an unknown table in `EXISTS (SELECT ... FROM missing)`, say) is
+  returned with its own error code instead of being dropped.
+- A placeholder inside `COALESCE($1, col)` is nullable: the expression exists to accept NULL. It was
+  typed non-null, so callers could not pass the NULL the query is written for.
+- A projected `col ~ 'x'`, `!~`, `~*` and `!~*` is `bool` (nullable when an operand is) instead of
+  the type of its left operand; `RLIKE` and `SIMILAR TO` project as `bool` instead of failing with an
+  unresolved type.
+- `scythe check` and `scythe audit` now report a parameter whose type cannot be inferred as an
+  `UNRESOLVED_TYPE` analysis failure (`SC-PARSE02`); previously only `generate` rejected it, and
+  `check` passed queries that `generate` then failed on.
+- `scythe check` reports an unbound placeholder as an `UNBOUND_PLACEHOLDER` analysis failure
+  (`SC-PARSE02`) instead of an `SC-S07` finding. `SC-S07` (`unbound-sql-param`) keeps its id as a
+  backstop and now reads placeholders from the parsed statement instead of scanning the SQL text.
+- `SC-S04` (`unused-params`) reads placeholders from the parsed statement too, so `$N` inside a
+  string literal, a dollar-quoted string or a comment no longer counts as a reference.
+- `IS [NOT] DISTINCT FROM` projects a non-null `bool`.
+- `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
+  `UNKNOWN_TABLE` error unless `IF EXISTS` is given, as is dropping a view with `DROP TABLE` or a table
+  with `DROP VIEW`. Schema files that dropped a name they never created, which used to be ignored, now fail.
+  `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` of a missing object are still ignored.
+
+### Fixed
+
+- Backtick-quoted identifiers are recognised when schema SQL is scanned before parsing for MySQL and
+  SQLite, so `` `t#1` `` in MySQL no longer starts a comment. MySQL `# ...` comments are recognised too,
+  so a quote or semicolon inside one no longer opens a string or splits a statement, and a `#` comment
+  before a `CREATE SCHEMA` or `CREATE DOMAIN` statement is skipped.
+- Placeholders in `count(*) FILTER (WHERE ...)`, `IS [NOT] DISTINCT FROM`, named function arguments
+  (`make_interval(days => $1)`), `ORDER BY` expressions and `IS [NOT] TRUE / FALSE / UNKNOWN` were
+  silently dropped from the generated signature. They are now bound (issue #310).
+- `generate` fails with `UNBOUND_PLACEHOLDER` when any `$N` or `?` placeholder in a query is not
+  bound to a generated parameter, instead of writing code that fails at runtime with a bind-count
+  mismatch (issue #310).
+- A parameter compared with a literal after a cast (`$1::text = 'x'`) is named `p<N>` instead of
+  `unknown`, and a placeholder inside a function call (`lower($1::text) = email`) is named after
+  the compared column (issue #323).
+- A placeholder in a `JOIN ... ON` condition was dropped from the generated signature, or rejected
+  with `UNBOUND_PLACEHOLDER`. It is now bound, named and typed like the same predicate in `WHERE`,
+  against the relations joined up to that join. This covers inner, outer, `STRAIGHT_JOIN`, nested
+  and parenthesised joins in `SELECT`, in `UPDATE ... FROM` and in `DELETE ... USING`, including
+  joins inside subqueries and CTEs, and the joins of a MySQL multi-table `UPDATE a JOIN b ON ... SET`
+  and `DELETE t1 FROM t1 JOIN t2 ON ...`. Join conditions are only searched for placeholders:
+  comparing columns of different types in `ON` (`a.code = b.a_code` over text and int) is not a type
+  error, as before. Not covered, and still failing with `UNBOUND_PLACEHOLDER` when they hold a
+  placeholder: the `match_condition` of an `ASOF JOIN` and the operand of `CROSS APPLY` and
+  `OUTER APPLY`.
+- A bare `?` placeholder is numbered by where it is written in the query. It was numbered in the
+  order the analyzer visited the query, so a `?` in a derived table (`FROM (SELECT ... ?) s`) was
+  numbered before one in the select list or in an `ON` condition written ahead of it, and the
+  generated parameters swapped names and types. Code generation now checks that the
+  number of `?` it binds equals the number of parameters the analyzer numbered, and a disagreement
+  is an `INTERNAL_ERROR` instead of arguments bound to the wrong placeholders.
+- A semi or anti join inside a parenthesised join group makes its relation nullable, as it already
+  did outside one.
+- `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
+  schema files now remove the object from the catalog instead of being ignored, in statement order, so
+  `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).
+  `CASCADE` removes only the named objects: views over a dropped table stay in the catalog.
+  `DROP TYPE` removes one type across enums, composites and domains, and `DROP FUNCTION name(types)`
+  finds the overload with that signature in any schema. `SELECT ... INTO` (including over a set
+  operation, parenthesised or not) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is
+  applied, a renamed table keeps its schema, and `CREATE VIEW IF NOT EXISTS` leaves an existing relation
+  unchanged.
+- Qualified references through the alias of an `UPDATE`, `DELETE` or `INSERT ... AS` target
+  (`UPDATE users u ... WHERE u.email = $1`, `INSERT INTO users AS u ... ON CONFLICT ... DO UPDATE SET
+  name = u.name`), including `RETURNING`, the `FROM` / `USING` relations and the relations joined to an
+  `UPDATE` target (MySQL's `UPDATE users u JOIN posts p ...`), resolve (issue #309). `RETURNING c.*` over an
+  outer-joined source stays nullable, and on PostgreSQL a whole-row reference (`SET payload = s FROM users s`)
+  is accepted unless the name is also a column. Bare `?` placeholders in the join conditions of a MySQL
+  `UPDATE` target bind before `SET` and `WHERE`, and a qualified `SET` target (`SET p.title = ?`) takes its
+  placeholder's type from the relation it names.
+- `pg_dump --schema-only` output parses as a schema: `ALTER SEQUENCE` statements are accepted (PostgreSQL;
+  comments between the two words are fine, as they are before the identity options),
+  the `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)` form marks the column `NOT NULL` with a default,
+  inline identity columns are `NOT NULL`, `ALTER COLUMN ... DROP IDENTITY` is accepted (with `IF EXISTS`
+  it keeps the ordinary default of a non-identity column), and `;` inside a `$_$` dollar-quoted body no
+  longer splits a statement. A `$` inside an identifier (`a$$tag$`, `c$1`) never opens a dollar quote
+  (issue #355).
+- Schema files that hold both directions of a migration contribute only the "up" part: everything after a
+  dbmate `-- migrate:down` or goose `-- +goose Down` line is ignored (a line of that form inside a block
+  comment, string or dollar-quoted body, whose tag may hold non-ASCII letters, is not a directive, and psql
+  client lines such as `\! echo don't` never hide one), so the `DROP` statements of a down section no longer
+  empty the catalog.
+- `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve a name the way the dialect does. On
+  PostgreSQL an unqualified name resolves through the catalog's `search_path` when one is set
+  (`CatalogBuilder::search_path`), otherwise to `public` and then to the schema that sorts first, and a name
+  qualified with the first schema of the `search_path` (`public` when none is set) also matches a relation
+  created without a schema. On every other dialect the name must match as written, for `ALTER TABLE`,
+  `RENAME TO` and every `DROP` alike, so `ALTER TABLE users` and `DROP TABLE users` no longer find
+  `app.users` there (queries still resolve an unqualified name to it). Renaming a relation onto another
+  existing relation of its schema, in either spelling, is an error (a table of another schema with that
+  name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
+  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name. A
+  `SET search_path` statement in a schema file is not applied.
+- `CREATE TABLE ... AS` on PostgreSQL and SQLite registers nullable columns, as `SELECT ... INTO` does,
+  instead of keeping the source's `NOT NULL` (issue #367). MySQL keeps `NOT NULL`.
+- `CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged whether it names it with or without the
+  default schema.
+- A whole-row reference in an `UPDATE` or `ON CONFLICT ... DO UPDATE` assignment names an aliased relation
+  by its alias only, and on PostgreSQL `excluded` is accepted as a whole row (`SET payload = excluded`).
+- `a$$tag$` and `c$1` in a query file are read as identifiers by the code generators' scanners too (including
+  `java-r2dbc` and `ruby-tiny-tds`): a `$` after an identifier character neither opens a dollar quote nor
+  starts a `$N` placeholder.
+- A qualified `SET` target names a relation of the statement by its alias or table name, with or without the
+  schema (`SET p.title`, `SET posts.title`, `SET db.posts.title`), and a qualifier that names none is an
+  `UNKNOWN_COLUMN` error. A quoted column in a `SET` target keeps its case (`SET "createdAt" = $1`), and a
+  tuple target (`SET (name, age) = ($1, $2)`) types each placeholder from its own column.
+- The relations joined to a MySQL `DELETE` target (`DELETE u FROM users u JOIN posts p ON ...`) are in scope
+  for its `WHERE` clause, and bare `?` placeholders in their `ON` conditions bind before it.
+- `ruby-tiny-tds` leaves a bracketed identifier (`[a?b]`, `[col $1]`) alone when it names placeholders `@pN`,
+  in grouped and ungrouped queries alike.
+- `Catalog::column_generated_kind` resolves the relation among the catalog's tables first, so a table with no
+  generated columns no longer lends its name to a same-named table of another schema.
+- A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
+  assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
+  instead of being ignored.
 
 ## [0.21.1] - 2026-12-02
 

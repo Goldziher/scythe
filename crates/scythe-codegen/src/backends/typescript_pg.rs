@@ -1494,6 +1494,7 @@ impl TypescriptPgBackend {
 mod tests {
     use super::TypescriptPgBackend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::id_param;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1538,7 +1539,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -2184,13 +2185,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -2380,13 +2375,7 @@ mod tests {
         let backend = js_backend();
         let mut query = query_with_nullable_and_non_nullable_columns(QueryCommand::ExecResult);
         query.sql = "DELETE FROM users WHERE id = $1".to_string();
-        query.params = vec![AnalyzedParam {
-            name: "id".to_string(),
-            neutral_type: "int32".to_string(),
-            nullable: false,
-            position: 1,
-            source_relation: None,
-        }];
+        query.params = vec![id_param()];
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
 

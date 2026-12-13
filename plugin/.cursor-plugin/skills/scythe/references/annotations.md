@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:9faebdc4be8cf6282b4092246fd91032bb3d7b8ef2c1101b16959316ea16a9ef
-Source-Hash: blake3:e87d02144ec87184d193bd4e754426c848b074c24f9c76be0d8683ab5947a003
+Content-Hash: blake3:d9037899df70cdcc8128e7e4a63d14da1fe018b131aca4c4c719f354f58bf2d9
+Source-Hash: blake3:de4d509483d6b907860ea83e0d9f1505b3e5ef56ebce99b8555692cd5a7f607c
 Schema-Version: v1
 -->
 
@@ -66,11 +66,12 @@ Parameter names are validated against the query -- typos cause errors.
 
 ## @param
 
-Documents a query parameter (does not affect code generation).
+Documents a query parameter. The docs-only form `-- @param <name>: <description>` does not affect code generation; `-- @param $N <name>` renames the generated parameter `$N`.
 
 ```sql
 -- @param id: the user's unique identifier
 -- @param status: filter by account status
+-- @param $1 user_id
 ```
 
 ## @nullable
@@ -98,6 +99,26 @@ Maps a column to a typed JSON struct.
 ```
 
 Generates `Json<EventData>` (Rust), typed wrapper in other languages.
+
+## @type
+
+`-- @type <column> = <neutral_type>` overrides the type of an output column. The value must be a neutral
+type: a scalar (`string`, `int64`, `float64`, `json`, ...), `array<scalar>`, `enum::<name>`,
+`composite::<name>`, or `json_typed<<type>>`. An unknown column or an invalid neutral type is an error.
+
+`-- @type $N = <neutral_type>` declares the type of parameter `$N` instead. It is the escape hatch for
+a placeholder whose type inference cannot choose, such as the key of a `json ->` accessor, where a cast (`$1::text`) is the alternative. It replaces any inferred type
+and combines with `-- @param $N name`. A `$N` the query does not use, a second `@type $N` for the same
+placeholder, and one that disagrees with an explicit cast on that placeholder are errors. A column
+literally named `$1` cannot take a `@type` override.
+
+```sql
+-- @name FindByAttribute
+-- @returns :many
+-- @param $1 attribute
+-- @type $1 = string
+SELECT id FROM users WHERE attrs -> $1 IS NOT NULL;
+```
 
 ## @deprecated
 

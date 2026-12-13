@@ -20,7 +20,8 @@ use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::parser::parse_query_with_dialect;
 use scythe_inspect::schema_diff::{
-    DriftSeverities, describe_catalog, diff_schemas, fetch_live_catalog, fetch_live_schema,
+    DriftSeverities, IgnoreObjects, describe_catalog, diff_schemas, drift_findings_ignoring, fetch_live_catalog,
+    fetch_live_schema,
 };
 use scythe_lint::reporters::Finding;
 use tokio_postgres::{Client, NoTls};
@@ -266,6 +267,39 @@ async fn warns_about_a_table_only_the_database_has() {
 
     assert_eq!(rule_ids(&findings), vec!["SC-DRF02"], "{findings:?}");
     assert_eq!(findings[0].severity, scythe_lint::types::Severity::Warn);
+}
+
+/// Objects another tool owns are ignored on the live side, so a shared database
+/// does not fail the gate, and they are counted once even though the live
+/// description holds both a qualified entry and a bare search-path alias.
+#[tokio::test]
+async fn ignores_live_tables_matching_ignore_objects() {
+    let client = client_with_schema(
+        "drift_ignored_tables",
+        "CREATE TABLE users (id integer);
+         CREATE TABLE other_tool_jobs (id integer);
+         CREATE TABLE schema_migrations (version text);",
+    )
+    .await;
+    let catalog = Catalog::from_ddl_with_dialect(&["CREATE TABLE users (id integer);"], &SqlDialect::PostgreSQL)
+        .expect("catalog from ddl");
+    let ddl = describe_catalog(&catalog).expect("describe catalog");
+    let ignore = IgnoreObjects::new(&["other_tool_*", "drift_ignored_tables.schema_migrations"]).expect("valid globs");
+
+    let live = fetch_live_schema(&client, &[]).await.expect("fetch live schema");
+    for key in ["other_tool_jobs", "drift_ignored_tables.other_tool_jobs"] {
+        assert!(
+            live.tables.contains_key(key),
+            "live schema lacks `{key}`: {:?}",
+            live.tables.keys()
+        );
+    }
+    let report = drift_findings_ignoring(&client, &[("test", &ddl)], &DriftSeverities::default(), &ignore)
+        .await
+        .expect("drift check");
+
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.ignored_objects, 2);
 }
 
 /// Enum drift is the reason the fetch layer reads `pg_catalog` rather than

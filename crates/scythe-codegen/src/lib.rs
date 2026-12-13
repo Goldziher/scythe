@@ -251,6 +251,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
         manifest,
         overrides,
     )?;
+    backends::check_positional_placeholder_count(analyzed, backend.sql_dialect())?;
     let params = resolve::resolve_params(&analyzed.params, manifest, overrides, source_table)?;
 
     let mut result = GeneratedCode::default();
@@ -2652,6 +2653,58 @@ mod tests {
         },
     ];
 
+    /// The placeholder count check lexes under `backend.sql_dialect()`, so it
+    /// must be the dialect of the engine the backend was requested for. The
+    /// expectation is written out here, not derived from the engine name the
+    /// way the implementation does, so a wrong mapping fails.
+    #[test]
+    fn test_sql_dialect_matches_the_requested_engine_for_every_backend() {
+        use scythe_core::SqlDialect::{MsSql, MySQL, Oracle, PostgreSQL, SQLite, Snowflake};
+        const ENGINE_DIALECTS: &[(&str, scythe_core::SqlDialect)] = &[
+            ("postgresql", PostgreSQL),
+            ("cockroachdb", PostgreSQL),
+            ("mysql", MySQL),
+            ("mariadb", MySQL),
+            ("sqlite", SQLite),
+            ("duckdb", PostgreSQL),
+            ("redshift", PostgreSQL),
+            ("mssql", MsSql),
+            ("oracle", Oracle),
+            ("snowflake", Snowflake),
+        ];
+        let expected_dialect = |engine: &str| {
+            ENGINE_DIALECTS
+                .iter()
+                .find_map(|(name, dialect)| (*name == engine).then_some(*dialect))
+                .unwrap_or_else(|| panic!("engine {engine} has no expected dialect in ENGINE_DIALECTS"))
+        };
+        for &name in ALL_BACKEND_NAMES {
+            let mut engines: Vec<String> = ENGINE_DIALECTS
+                .iter()
+                .map(|(engine, _)| *engine)
+                .filter(|engine| get_backend(name, engine).is_ok())
+                .map(str::to_string)
+                .collect();
+            assert!(
+                !engines.is_empty(),
+                "{name}: no engine in ENGINE_DIALECTS builds this backend"
+            );
+            for engine in &engines.clone() {
+                let backend = get_backend(name, engine).unwrap();
+                engines.extend(backend.supported_engines().iter().map(|e| (*e).to_string()));
+            }
+            for engine in engines {
+                let backend = get_backend(name, &engine)
+                    .unwrap_or_else(|err| panic!("{name} advertises engine {engine} but cannot build it: {err}"));
+                assert_eq!(
+                    backend.sql_dialect(),
+                    expected_dialect(&engine),
+                    "{name} built for {engine}"
+                );
+            }
+        }
+    }
+
     /// Ratcheting guard for #164: `SELECT *` must declare and reference the
     /// same struct name. Every backend not in [`KNOWN_DIVERGENT_BACKENDS`]
     /// or [`NOT_APPLICABLE_BACKENDS`] must agree; every backend in
@@ -2736,5 +2789,76 @@ mod tests {
             ALL_BACKEND_NAMES.len(),
             failures.join("\n")
         );
+    }
+
+    /// A `?` glued to an operator is a placeholder followed by that operator
+    /// outside PostgreSQL, so every backend that targets another engine rewrites
+    /// it under its own dialect, in agreement with the placeholder count check.
+    #[test]
+    fn non_postgresql_backends_rewrite_a_question_mark_glued_to_an_operator_as_a_placeholder() {
+        let cases = [
+            (
+                "python-aiomysql",
+                "mysql",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = %s-1",
+            ),
+            (
+                "python-aiomysql",
+                "mysql",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE %s||'%%'",
+            ),
+            (
+                "python-aiosqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = ?-1",
+            ),
+            (
+                "python-aiosqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE ?||'%'",
+            ),
+            (
+                "csharp-microsoft-sqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c = ?-1",
+                "WHERE c = ?1-1",
+            ),
+            (
+                "csharp-microsoft-sqlite",
+                "sqlite",
+                "SELECT id FROM t WHERE c LIKE ?||'%'",
+                "WHERE c LIKE ?1||'%'",
+            ),
+        ];
+        for (name, engine, sql, expected) in cases {
+            let query = make_query(
+                "FindT",
+                QueryCommand::Many,
+                sql,
+                vec![AnalyzedColumn {
+                    name: "id".to_string(),
+                    neutral_type: "int32".to_string(),
+                    nullable: false,
+                    ..Default::default()
+                }],
+                vec![AnalyzedParam {
+                    name: "c".to_string(),
+                    neutral_type: "int32".to_string(),
+                    nullable: false,
+                    position: 1,
+                    source_relation: None,
+                }],
+            );
+            let backend = get_backend(name, engine).unwrap();
+            let query_fn = generate_with_backend(&query, &*backend)
+                .unwrap_or_else(|err| panic!("{name} ({engine}): {sql}: {err}"))
+                .query_fn
+                .unwrap();
+            assert!(query_fn.contains(expected), "{name} ({engine}): {sql}\n{query_fn}");
+        }
     }
 }

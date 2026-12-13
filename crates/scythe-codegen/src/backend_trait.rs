@@ -1,4 +1,5 @@
 use scythe_backend::naming::row_struct_name;
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo, NestedStructInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 
@@ -128,6 +129,14 @@ pub trait CodegenBackend: Send + Sync {
     /// per-backend divergence that #82 was filed for. Making it required
     /// turns that into a compile error.
     fn manifest_mut(&mut self) -> &mut scythe_backend::manifest::BackendManifest;
+
+    /// The SQL dialect of the engine this backend was built for, read from its
+    /// manifest. The code generators lex the query text under it, so it decides
+    /// what counts as a bare `?` placeholder. An engine scythe has no dialect
+    /// for lexes as PostgreSQL.
+    fn sql_dialect(&self) -> SqlDialect {
+        SqlDialect::from_str(&self.manifest().backend.engine).unwrap_or_default()
+    }
 
     /// The file extension for this backend's generated output, without a
     /// leading dot.

@@ -9,10 +9,10 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"postgres": "^4.1.1"
+		"postgres": "^4.3.0"
 	},
 	"devDependencies": {
-		"@types/node": "^26.6.6",
+		"@types/node": "^26.6.12",
 		"tsx": "^4.23.15",
 		"typescript": "^7.0.2"
 	}

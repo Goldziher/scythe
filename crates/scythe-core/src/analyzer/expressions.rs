@@ -7,6 +7,61 @@ use super::helpers::*;
 use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
 use super::types::*;
 
+/// `make_interval(years, months, weeks, days, hours, mins, secs)`: every field
+/// is an integer except `secs`, a `double precision`.
+const MAKE_INTERVAL_SIGNATURE: &[(Option<&str>, &str)] = &[
+    (Some("years"), "int32"),
+    (Some("months"), "int32"),
+    (Some("weeks"), "int32"),
+    (Some("days"), "int32"),
+    (Some("hours"), "int32"),
+    (Some("mins"), "int32"),
+    (Some("secs"), "float64"),
+];
+
+/// The column `col_name` (optionally under `qualifier`) names among the
+/// sources of `scope`: its type, an ambiguity marker when an unqualified name
+/// matches several sources, or `None` when no source has it.
+fn find_column_in_sources(col_name: &str, qualifier: Option<&str>, scope: &Scope) -> Option<TypeInfo> {
+    let type_info = |source: &ScopeSource, col: &ScopeColumn| {
+        TypeInfo::from_scope_column(
+            col.sql_type.clone(),
+            col.neutral_type.clone(),
+            col.base_nullable,
+            &source.alias,
+            source.nullable_from_join,
+            &source.table_name,
+            col.untyped_literal,
+        )
+    };
+    let mut matches = scope
+        .sources
+        .iter()
+        .filter(|source| qualifier.is_none_or(|qual| source.alias == qual || source.table_name == qual))
+        .filter_map(|source| {
+            source
+                .columns
+                .iter()
+                .find(|c| c.name == col_name)
+                .map(|col| type_info(source, col))
+        });
+    let first = matches.next()?;
+    match (qualifier, matches.next()) {
+        (None, Some(_)) => Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false)),
+        _ => Some(first),
+    }
+}
+
+/// Whether `scope` settles a name its columns do not have, so the search must
+/// not continue outward: a qualifier names one of its sources, or an
+/// unqualified name may belong to a source whose columns scythe cannot type.
+fn scope_claims_name(scope: &Scope, qualifier: Option<&str>) -> bool {
+    scope.sources.iter().any(|source| match qualifier {
+        Some(qual) => source.alias == qual || source.table_name == qual,
+        None => source.columns.is_empty(),
+    })
+}
+
 impl<'a> Analyzer<'a> {
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
         match expr {
@@ -66,8 +121,15 @@ impl<'a> Analyzer<'a> {
                     // (#170). `resolve_placeholder_position` handles both: it parses
                     // `$N` exactly as before and, for `?`, assigns (and memoizes by
                     // span) the next positional slot.
-                    if let Some(pos) = self.resolve_placeholder_position(p, vws.span) {
+                    let position = self.resolve_placeholder_position(p, vws.span);
+                    if let Some(pos) = position {
                         self.register_param(pos, None, None, false, None);
+                    }
+                    // A `-- @type $N = <type>` declaration is the type this
+                    // placeholder was given, so the projected column has one.
+                    // Nullable like the `$N::<type>` cast it stands in for.
+                    if let Some(declared) = position.and_then(|pos| self.param_type_overrides.get(&pos)) {
+                        return TypeInfo::new(declared.clone(), true);
                     }
                     // ~keep Same "nothing to infer a type from" shape as the NULL arm
                     // above -- a bare placeholder reached with no CAST/comparison/
@@ -122,7 +184,11 @@ impl<'a> Analyzer<'a> {
                     | BinaryOperator::Gt
                     | BinaryOperator::GtEq
                     | BinaryOperator::And
-                    | BinaryOperator::Or => {
+                    | BinaryOperator::Or
+                    | BinaryOperator::PGRegexMatch
+                    | BinaryOperator::PGRegexIMatch
+                    | BinaryOperator::PGRegexNotMatch
+                    | BinaryOperator::PGRegexNotIMatch => {
                         // SQL is three-valued: a comparison (or AND/OR) with
                         // a NULL operand yields NULL, not `false` (#119).
                         // `false AND NULL = false` is a stricter true
@@ -151,6 +217,9 @@ impl<'a> Analyzer<'a> {
 
             Expr::IsNull(_) | Expr::IsNotNull(_) => TypeInfo::new("bool", false),
 
+            // The null-safe comparisons never yield NULL.
+            Expr::IsDistinctFrom(..) | Expr::IsNotDistinctFrom(..) => TypeInfo::new("bool", false),
+
             Expr::IsTrue(_)
             | Expr::IsFalse(_)
             | Expr::IsNotTrue(_)
@@ -164,15 +233,7 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                for item in list {
-                    if let Expr::Value(vws) = item
-                        && let Some(p) = value_is_placeholder(vws)
-                        && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                    {
-                        let col_name = expr_to_name(col_expr);
-                        self.register_param(pos, Some(col_name), Some(col_ti.neutral_type.clone()), false, None);
-                    }
-                }
+                self.bind_in_list_params(col_expr, &col_ti, list);
                 // `NULL IN (1, 2)` is NULL, not false (#119).
                 TypeInfo::new("bool", col_ti.nullable)
             }
@@ -193,7 +254,6 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                let _col_name = expr_to_name(col_expr);
                 self.collect_param_from_expr_with_type(low, &col_ti.neutral_type, "start");
                 self.collect_param_from_expr_with_type(high, &col_ti.neutral_type, "end");
                 let low_ti = self.infer_expr_type(low, scope);
@@ -213,10 +273,24 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                self.collect_param_from_expr_with_type(pattern, "string", &expr_to_name(col_expr));
+                self.collect_named_param(pattern, Some("string"), expr_name(col_expr).as_deref(), false);
                 let pattern_ti = self.infer_expr_type(pattern, scope);
                 // `NULL LIKE 'A%'` is NULL, not false (#119, #163).
                 TypeInfo::new("bool", col_ti.nullable || pattern_ti.nullable)
+            }
+
+            // MySQL `RLIKE` and `SIMILAR TO` are boolean like the other pattern
+            // matches, NULL when either operand is. Their pattern placeholders
+            // are bound by `collect_pattern_operand_params`.
+            Expr::RLike {
+                expr: left, pattern, ..
+            }
+            | Expr::SimilarTo {
+                expr: left, pattern, ..
+            } => {
+                let left_ti = self.infer_expr_type(left, scope);
+                let pattern_ti = self.infer_expr_type(pattern, scope);
+                TypeInfo::new("bool", left_ti.nullable || pattern_ti.nullable)
             }
 
             Expr::Case {
@@ -244,7 +318,7 @@ impl<'a> Analyzer<'a> {
                     {
                         match &operand_ti {
                             Some(op_ti) => {
-                                let name = operand.as_ref().map(|op| expr_to_name(op));
+                                let name = operand.as_ref().and_then(|op| expr_name(op));
                                 self.register_param(pos, name, Some(op_ti.neutral_type.clone()), false, None);
                             }
                             None => {
@@ -283,9 +357,11 @@ impl<'a> Analyzer<'a> {
             }
 
             Expr::Subquery(query) => {
-                if let Ok(cols) = self.analyze_query(query)
-                    && let Some(first) = cols.first()
-                {
+                // Analyzed against the enclosing scope, so a correlated column
+                // resolves and its placeholders are typed; a repeat visit
+                // re-registers the same positions, which merge.
+                let cols = self.analyze_subquery_recording(query, scope);
+                if let Some(first) = cols.first() {
                     // A scalar subquery evaluates to SQL NULL when it matches
                     // zero rows, regardless of the projected column's own
                     // nullability — unless the query is guaranteed to return
@@ -299,45 +375,20 @@ impl<'a> Analyzer<'a> {
                     };
                     return TypeInfo::new(first.neutral_type.clone(), nullable);
                 }
-                // The inner query failed to analyze (its error is dropped here,
-                // a pre-existing and separate gap from #223) or produced no
-                // columns -- either way there is nothing to give this scalar
-                // subquery a type, so mark it rather than surface a bare
-                // "unknown".
+                // The inner query failed to analyze (its error is recorded and
+                // returned by `analyze()`) or produced no columns -- either way
+                // there is nothing to give this scalar subquery a type, so mark
+                // it rather than surface a bare "unknown".
                 TypeInfo::new(UNRESOLVED_EXPR_MARKER, true)
             }
 
             Expr::Exists { .. } => TypeInfo::new("bool", false),
 
-            Expr::AnyOp { left, right, .. } => {
-                let left_ti = self.infer_expr_type(left, scope);
-                if let Expr::Value(vws) = right.as_ref()
-                    && let Some(p) = value_is_placeholder(vws)
-                    && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                {
-                    let array_type = format!("array<{}>", left_ti.neutral_type);
-                    let name = pluralize(&expr_to_name(left));
-                    self.register_param(pos, Some(name), Some(array_type), false, None);
-                }
-                self.collect_param_from_any(right, &left_ti, &expr_to_name(left));
-                TypeInfo::new("bool", false)
-            }
-
-            Expr::AllOp { left, right, .. } => {
-                let left_ti = self.infer_expr_type(left, scope);
-                if let Expr::Value(vws) = right.as_ref()
-                    && let Some(p) = value_is_placeholder(vws)
-                    && let Some(pos) = self.resolve_placeholder_position(p, vws.span)
-                {
-                    let array_type = format!("array<{}>", left_ti.neutral_type);
-                    let name = pluralize(&expr_to_name(left));
-                    self.register_param(pos, Some(name), Some(array_type), false, None);
-                }
-                // A cast operand (`$1::text[]`) needs the same array
-                // registration `AnyOp` does; without this the placeholder was
-                // never added to the signature and the emitted SQL referenced
-                // a parameter that did not exist (#295).
-                self.collect_param_from_any(right, &left_ti, &expr_to_name(left));
+            // `ALL` needs the same array registration as `ANY`, cast operands
+            // (`$1::text[]`) included; without it the placeholder never reached
+            // the signature while the emitted SQL still referenced it (#295).
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                self.bind_quantified_param(left, right, scope);
                 TypeInfo::new("bool", false)
             }
 
@@ -443,59 +494,23 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Resolve a column against `scope`, then against the enclosing queries'
+    /// scopes (innermost first) when `scope` does not have it, so a local
+    /// column always wins over an outer one.
     pub(super) fn resolve_column_in_scope(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> TypeInfo {
-        if let Some(qual) = qualifier {
-            for source in &scope.sources {
-                if (source.alias == qual || source.table_name == qual)
-                    && let Some(col) = source.columns.iter().find(|c| c.name == col_name)
-                {
-                    return TypeInfo::from_scope_column(
-                        col.sql_type.clone(),
-                        col.neutral_type.clone(),
-                        col.base_nullable,
-                        &source.alias,
-                        source.nullable_from_join,
-                        &source.table_name,
-                        col.untyped_literal,
-                    );
-                }
+        for candidate in std::iter::once(scope).chain(self.outer_scopes.iter().rev()) {
+            if let Some(found) = find_column_in_sources(col_name, qualifier, candidate) {
+                return found;
             }
-        } else {
-            let mut found: Option<TypeInfo> = None;
-            for source in &scope.sources {
-                if let Some(col) = source.columns.iter().find(|c| c.name == col_name) {
-                    let ti = TypeInfo::from_scope_column(
-                        col.sql_type.clone(),
-                        col.neutral_type.clone(),
-                        col.base_nullable,
-                        &source.alias,
-                        source.nullable_from_join,
-                        &source.table_name,
-                        col.untyped_literal,
-                    );
-                    if found.is_some() {
-                        return TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false);
-                    }
-                    found = Some(ti);
-                }
-            }
-            if let Some(ti) = found {
-                return ti;
+            if scope_claims_name(candidate, qualifier) {
+                break;
             }
         }
-
-        let has_sources = scope.sources.iter().any(|s| !s.columns.is_empty());
-        if has_sources {
-            return TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true);
-        }
-
-        // ~keep No source in scope carries any typed columns at all (no FROM clause,
-        // or every FROM-clause function is one scythe cannot type). The name still
-        // resolves against nothing, so this is the same user error as the branch
-        // above and reports identically -- PostgreSQL says `column "x" does not
-        // exist` for `SELECT COALESCE(x, 'y')` too. Deliberately not the generic
-        // #223 marker: "scythe could not determine a type for this expression" would
-        // describe scythe's difficulty rather than the user's typo.
+        // ~keep Nothing in scope has the column -- including a scope with no typed
+        // columns at all (no FROM clause, or only FROM-clause functions scythe
+        // cannot type). It is a user error either way, reported as PostgreSQL
+        // does (`column "x" does not exist`), not as the generic #223 marker
+        // "scythe could not determine a type for this expression".
         TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true)
     }
 
@@ -605,10 +620,7 @@ impl<'a> Analyzer<'a> {
                     if coalesce_name.is_none()
                         && !matches!(arg, Expr::Value(vws) if value_is_placeholder(vws).is_some())
                     {
-                        let n = expr_to_name(arg);
-                        if n != "unknown" {
-                            coalesce_name = Some(n);
-                        }
+                        coalesce_name = expr_name(arg);
                     }
                 }
 
@@ -762,7 +774,10 @@ impl<'a> Analyzer<'a> {
             "make_time" => TypeInfo::new("time", self.any_arg_nullable(func, scope)),
             "make_timestamp" => TypeInfo::new("datetime", self.any_arg_nullable(func, scope)),
             "make_timestamptz" => TypeInfo::new("datetime_tz", self.any_arg_nullable(func, scope)),
-            "make_interval" => TypeInfo::new("interval", self.any_arg_nullable(func, scope)),
+            "make_interval" => {
+                self.register_signature_arg_types(func, MAKE_INTERVAL_SIGNATURE);
+                TypeInfo::new("interval", self.any_arg_nullable(func, scope))
+            }
             "to_timestamp" => TypeInfo::new("datetime_tz", first_arg_nullable),
             "to_date" => TypeInfo::new("date", first_arg_nullable),
             "to_char" => TypeInfo::new("string", first_arg_nullable),
@@ -1139,13 +1154,41 @@ impl<'a> Analyzer<'a> {
     /// aligned positionally; a trailing variable-arity slot is not modelled,
     /// which is sufficient for the fixed-signature builtins this is used for.
     fn register_function_arg_types(&mut self, func: &ast::Function, types: &[&str]) {
-        let args = self.get_function_args(func);
-        for (arg, neutral_type) in args.iter().zip(types) {
-            if let Expr::Value(vws) = arg
+        let signature: Vec<(Option<&str>, &str)> = types.iter().map(|neutral_type| (None, *neutral_type)).collect();
+        self.register_signature_arg_types(func, &signature);
+    }
+
+    /// Type bare placeholder arguments against a function's declared
+    /// `(name, neutral type)` signature, matching a named argument
+    /// (`make_interval(days => $1)`) by its name and a positional one by its
+    /// index. A slot with a name also names the parameter after the argument it
+    /// fills.
+    fn register_signature_arg_types(&mut self, func: &ast::Function, signature: &[(Option<&str>, &str)]) {
+        let ast::FunctionArguments::List(arg_list) = &func.args else {
+            return;
+        };
+        let Some(call_arguments) = catalog_call_arguments_from_args(&arg_list.args) else {
+            return;
+        };
+        for (index, (name, expression)) in call_arguments.into_iter().enumerate() {
+            let slot = match name {
+                Some(name) => signature
+                    .iter()
+                    .find(|(slot_name, _)| *slot_name == Some(name.as_str())),
+                None => signature.get(index),
+            };
+            if let Some((slot_name, neutral_type)) = slot
+                && let Expr::Value(vws) = strip_nesting(expression)
                 && let Some(placeholder) = value_is_placeholder(vws)
                 && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)
             {
-                self.register_param(position, None, Some((*neutral_type).to_string()), false, None);
+                self.register_param(
+                    position,
+                    slot_name.map(str::to_string),
+                    Some((*neutral_type).to_string()),
+                    false,
+                    None,
+                );
             }
         }
     }
@@ -1757,13 +1800,13 @@ pub(super) enum FuncArgShape {
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
-    use ahash::AHashMap;
     use sqlparser::ast::{
         Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, Ident,
         NullTreatment, ObjectName, ObjectNamePart, Value, ValueWithSpan, WildcardAdditionalOptions, WindowFrame,
         WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
     };
     use sqlparser::tokenizer::Span;
+    use std::rc::Rc;
 
     fn empty_catalog() -> Catalog {
         Catalog::from_ddl(&[]).unwrap()
@@ -1774,17 +1817,7 @@ mod tests {
     }
 
     fn make_analyzer(catalog: &Catalog) -> Analyzer<'_> {
-        Analyzer {
-            catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-            type_overrides: AHashMap::new(),
-        }
+        Analyzer::new(catalog, Rc::default())
     }
 
     fn empty_scope() -> Scope {
