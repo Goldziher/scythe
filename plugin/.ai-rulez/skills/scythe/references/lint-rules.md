@@ -89,7 +89,7 @@ backend and scythe version. Runs on every `scythe check`, no flag required.
 | `SC-PRV05` | warn | Generated artifact has no provenance header, so it cannot be checked for schema drift |
 | `SC-PRV06` | warn | Generated artifact's provenance header is missing one or more required fields |
 | `SC-PRV07` | warn | Generation target could not be verified: backend construction or artifact read failed |
-| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set |
+| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | error | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root |
 | `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
 | `SC-PRV11` | error | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |

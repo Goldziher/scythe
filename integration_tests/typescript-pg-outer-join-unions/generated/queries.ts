@@ -395,7 +395,7 @@ function parseUserAddressFields(text: string): (string | null)[] {
 	return fields;
 }
 
-function encodeUserAddress(value: UserAddress | null): string | null {
+export function encodeUserAddress(value: UserAddress | null): string | null {
 	if (value === null) return null;
 	const encode = (field: unknown): string => {
 		if (field === null || field === undefined) return "";

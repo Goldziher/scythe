@@ -489,6 +489,7 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         group_by,
         custom: query.annotations.custom.clone(),
         nested_structs,
+        row_name: query.annotations.row_name().map(str::to_string),
     })
 }
 
@@ -673,6 +674,80 @@ SELECT id, name, email FROM users WHERE id = $1;",
         assert_eq!(result.params[0].position, 1);
         assert_eq!(result.params[0].neutral_type, "int32");
         assert_eq!(result.params[0].name, "id");
+    }
+
+    #[test]
+    fn test_row_count_placeholders_are_int64_params() {
+        let catalog = make_catalog();
+        let cases = [
+            (
+                "SELECT id FROM users WHERE id > $1 LIMIT $2 OFFSET $3",
+                ["limit_val", "offset_val"],
+            ),
+            (
+                "SELECT id FROM users WHERE id > $1 OFFSET $3 ROWS FETCH NEXT $2 ROWS ONLY",
+                ["limit_val", "offset_val"],
+            ),
+        ];
+        for (sql, [limit, offset]) in cases {
+            let query = parse_query(&format!("-- @name Page\n-- @returns :many\n{sql};")).unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, [("id", "int32"), (limit, "int64"), (offset, "int64")], "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_insert_select_registers_the_row_count_placeholders_of_its_source() {
+        let catalog = make_catalog();
+        let cases: [(&str, Vec<(&str, &str)>); 3] = [
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts WHERE id > $1 LIMIT $2 OFFSET $3",
+                vec![("id", "int32"), ("limit_val", "int64"), ("offset_val", "int64")],
+            ),
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts FETCH FIRST $1 ROWS ONLY",
+                vec![("limit_val", "int64")],
+            ),
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts FETCH FIRST $1 PERCENT ROWS ONLY",
+                vec![("fetch_percent", "float64")],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let query = parse_query(&format!("-- @name Archive\n-- @returns :exec\n{sql};")).unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_fetch_percent_placeholder_is_not_an_int64_row_limit() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Top\n-- @returns :many\nSELECT id FROM users WHERE id > $1 FETCH FIRST $2 PERCENT ROWS ONLY;",
+        )
+        .unwrap();
+
+        let result = analyze(&catalog, &query).unwrap();
+
+        let params: Vec<(&str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [("id", "int32"), ("fetch_percent", "float64")]);
     }
 
     #[test]

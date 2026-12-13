@@ -109,7 +109,7 @@ part of the 23 scythe rules or the 58 built-in total quoted above.
 | `SC-PRV05` | `missing-provenance-header` | Generated artifact has no provenance header, so it cannot be checked for schema drift | Warn |
 | `SC-PRV06` | `malformed-provenance-header` | Generated artifact's provenance header is missing one or more required fields | Warn |
 | `SC-PRV07` | `unverifiable-provenance` | Generation target could not be verified: backend construction or artifact read failed | Warn |
-| `SC-PRV08` | `query-drift` | Generated artifact's embedded query fingerprint differs from the current query set | Error |
+| `SC-PRV08` | `query-drift` | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to | Error |
 | `SC-PRV09` | `gen-target-invalid` | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root | Error |
 | `SC-PRV10` | `empty-query-file` | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked | Error |
 | `SC-PRV11` | `options-drift` | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures | Error |

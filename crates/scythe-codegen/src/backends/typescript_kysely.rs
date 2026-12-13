@@ -90,7 +90,7 @@ fn ts_encode_composite_helper(composite: &CompositeInfo, naming: &scythe_backend
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "function encode{name}(value: {name} | null): string | null {{\n\
+        "export function encode{name}(value: {name} | null): string | null {{\n\
 \tif (value === null) return null;\n\
 \tconst encode = (field: unknown): string => {{\n\
 \t\tif (field === null || field === undefined) return \"\";\n\

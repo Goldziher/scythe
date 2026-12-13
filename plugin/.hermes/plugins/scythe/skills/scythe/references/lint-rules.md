@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:5240b5ff39a1a9ff47e6593eee99e4ae205d34dae938f0e8529da3c0191e67ef
-Source-Hash: blake3:f675d290ab8d6826f7911f9bdb6ff58ac224800d4669a9ba0588b949727e3ca5
+Content-Hash: blake3:838295280a275e02be661bf0cec7c47512ec76447f30c10ce9a3557c2b83963a
+Source-Hash: blake3:4932dd694e8754b3b64134af8cae1f8d90958012bfc7718cf7e5961cc5701a52
 Schema-Version: v1
 -->
 
@@ -12,16 +12,10 @@ Scythe has 24 built-in lint rules and 35 audit rules (59 built-in), plus sqruff'
 The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 59. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
-`SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
-did not examine a PostgreSQL maintenance statement) are also not counted in the 59: they are not produced
-through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
-instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
-`SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
-`check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
-suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` and run with `--ignore-suppressions` when a `DO` body must not go
-unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
-`check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
-`SC-PARSE02`.
+`SC-PARSE01` (query fails to parse) and `SC-PARSE02` (query fails analysis) are also not counted in the
+59: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
+so they live in their own `parse_registry()` (category `parse`) instead of the default one. They are
+configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
 
 ## Scythe Rules
 
@@ -96,7 +90,7 @@ backend and scythe version. Runs on every `scythe check`, no flag required.
 | `SC-PRV05` | warn | Generated artifact has no provenance header, so it cannot be checked for schema drift |
 | `SC-PRV06` | warn | Generated artifact's provenance header is missing one or more required fields |
 | `SC-PRV07` | warn | Generation target could not be verified: backend construction or artifact read failed |
-| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set |
+| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | error | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root |
 | `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
 | `SC-PRV11` | error | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |

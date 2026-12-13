@@ -2,10 +2,12 @@ use std::fmt::Write;
 
 use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::{composite_type_name, enum_type_name, to_camel_case, to_pascal_case};
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{CompositeInfo, NestedStructInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use super::{SqlSpanKind, tokenize_sql};
 use crate::backend_trait::ResolvedColumn;
 
 /// Supported TypeScript row type styles for generated code.
@@ -1273,6 +1275,143 @@ pub fn generate_js_enum_def(type_name: &str, variants: &[(String, String)]) -> S
     out
 }
 
+/// Wrap the value a generated function returns in `<parser>.parse(...)`.
+///
+/// `body` is a function body without its closing brace whose last statement is a
+/// `\treturn <expr>;` indented by exactly one tab -- the shape every `:one`, `:opt`, `:many`
+/// and `:grouped` emitter produces, including the multi-line `return { ... };` object literals
+/// of the composite and `camelCase` paths. A `return` nested deeper (an early `return null;`
+/// inside an `if`) carries more indentation and is left alone. The expression may span several
+/// lines; only its first and last characters move.
+///
+/// Fails instead of returning `body` unchanged when there is no such statement: a caller that
+/// asked for validation and silently got none would ship an unvalidated function.
+pub fn wrap_final_return_in_parse(body: &str, parser: &str) -> Result<String, ScytheError> {
+    const RETURN: &str = "\n\treturn ";
+    let missing = || {
+        ScytheError::new(
+            ErrorCode::InternalError,
+            "generated function body has no final `return <expr>;` statement to validate".to_string(),
+        )
+    };
+    let at = body.rfind(RETURN).ok_or_else(missing)?;
+    let expr_start = at + RETURN.len();
+    let expr = body[expr_start..].trim_end().strip_suffix(';').ok_or_else(missing)?;
+    Ok(format!("{}{parser}.parse({expr});\n", &body[..expr_start]))
+}
+
+/// The `$N` positions that only ever bound a result's row count: every occurrence of the
+/// placeholder sits right after `LIMIT` or `OFFSET`, or after `FETCH FIRST` / `FETCH NEXT`, in
+/// `sql`.
+///
+/// Those clauses are the one place a caller always holds a plain JS number, while the analyzer
+/// types the placeholder `int64` (`bigint`) -- so a driver that returns `int8` as a string would
+/// otherwise force a `string` parameter on `LIMIT $1`. A placeholder that is also compared or
+/// assigned elsewhere (`WHERE id >= $1 LIMIT $1`) is a real int8 value too and is not listed: its
+/// parameter keeps the configured int8 type. The operand may carry a cast, `$1::bigint` or
+/// `CAST($1 AS bigint)`. `LIMIT ALL`, a literal count and an expression (`LIMIT LEAST($1, 100)`)
+/// bind no placeholder directly and yield nothing.
+///
+/// Comments, string literals, quoted identifiers and dollar-quoted bodies are blanked first, as the
+/// shared SQL lexer classifies them, so text inside them never counts.
+pub fn limit_offset_param_positions(sql: &str) -> Vec<i64> {
+    let masked = mask_sql_text(sql);
+    let tokens = sql_tokens(&masked);
+    let mut bound = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let operand = match token.to_ascii_lowercase().as_str() {
+            "limit" | "offset" => index + 1,
+            "fetch" if tokens.get(index + 1).is_some_and(|next| is_fetch_direction(next)) => index + 2,
+            _ => continue,
+        };
+        if let Some(position) = row_count_placeholder(&tokens, operand) {
+            bound.push(position);
+        }
+    }
+    let occurrences = |positions: &[i64], wanted: i64| positions.iter().filter(|position| **position == wanted).count();
+    let used: Vec<i64> = tokens.iter().filter_map(|token| placeholder_position(token)).collect();
+    let mut exclusive: Vec<i64> = bound
+        .iter()
+        .copied()
+        .filter(|position| occurrences(&bound, *position) == occurrences(&used, *position))
+        .collect();
+    exclusive.sort_unstable();
+    exclusive.dedup();
+    exclusive
+}
+
+// Integer type names a row count may be cast to with `CAST($N AS <type>)`.
+const ROW_COUNT_CAST_TYPES: [&str; 7] = ["bigint", "int8", "integer", "int", "int4", "smallint", "int2"];
+
+// The position of the placeholder `tokens[operand..]` starts with as a row count: `$N`
+// (`$N::bigint` included, as the `::` cast leaves `$N` first) or `CAST($N AS <integer type>)`.
+fn row_count_placeholder(tokens: &[&str], operand: usize) -> Option<i64> {
+    let token = tokens.get(operand)?;
+    if !token.eq_ignore_ascii_case("cast") {
+        return placeholder_position(token);
+    }
+    let [open, placeholder, as_keyword, target] = tokens.get(operand + 1..operand + 5)? else {
+        return None;
+    };
+    let is_cast = *open == "("
+        && as_keyword.eq_ignore_ascii_case("as")
+        && ROW_COUNT_CAST_TYPES
+            .iter()
+            .any(|name| target.eq_ignore_ascii_case(name));
+    is_cast.then(|| placeholder_position(placeholder)).flatten()
+}
+
+// Whether `token` is the `FIRST` or `NEXT` of a `FETCH FIRST|NEXT <count> ROWS` clause.
+fn is_fetch_direction(token: &str) -> bool {
+    token.eq_ignore_ascii_case("first") || token.eq_ignore_ascii_case("next")
+}
+
+// The `N` of a `$N` placeholder token.
+fn placeholder_position(token: &str) -> Option<i64> {
+    token.strip_prefix('$')?.parse().ok()
+}
+
+// Split masked SQL into words (ASCII alphanumerics, `_` and non-ASCII characters, which may also
+// hold `$` after their first character, as in the identifiers `price$1` and `é$1`), placeholders (`$N`) and single punctuation
+// characters; whitespace separates tokens and is dropped.
+fn sql_tokens(masked: &str) -> Vec<&str> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace());
+    let mut tokens = Vec::new();
+    let mut chars = masked.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        let mut end = start + c.len_utf8();
+        if is_word(c) || c == '$' {
+            while let Some(&(next, n)) = chars.peek() {
+                if !(is_word(n) || (c != '$' && n == '$')) {
+                    break;
+                }
+                end = next + n.len_utf8();
+                chars.next();
+            }
+        }
+        tokens.push(&masked[start..end]);
+    }
+    tokens
+}
+
+// `sql` with every comment, string literal, quoted identifier and dollar-quoted body replaced by
+// spaces, keeping the code (including `$N` placeholders) in place.
+fn mask_sql_text(sql: &str) -> String {
+    tokenize_sql(sql, SqlDialect::PostgreSQL)
+        .into_iter()
+        .map(|(kind, text)| {
+            if kind == SqlSpanKind::Code {
+                text
+            } else {
+                " ".repeat(text.chars().count())
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1988,5 +2127,87 @@ mod tests {
                 .code,
             ErrorCode::InvalidConfig
         );
+    }
+
+    #[test]
+    fn wrap_final_return_in_parse_wraps_single_and_multi_line_returns() {
+        let single = "\tconst row = rows[0];\n\treturn row;\n";
+        assert_eq!(
+            wrap_final_return_in_parse(single, "UserSchema").unwrap(),
+            "\tconst row = rows[0];\n\treturn UserSchema.parse(row);\n"
+        );
+
+        let multi = "\tif (!row) {\n\t\treturn null;\n\t}\n\treturn {\n\t\tid: row.id as number,\n\t};\n";
+        assert_eq!(
+            wrap_final_return_in_parse(multi, "UserSchema").unwrap(),
+            "\tif (!row) {\n\t\treturn null;\n\t}\n\treturn UserSchema.parse({\n\t\tid: row.id as number,\n\t});\n"
+        );
+
+        let many = "\tconst { rows } = await client.query();\n\treturn rows;\n";
+        assert_eq!(
+            wrap_final_return_in_parse(many, "z.array(UserSchema)").unwrap(),
+            "\tconst { rows } = await client.query();\n\treturn z.array(UserSchema).parse(rows);\n"
+        );
+    }
+
+    #[test]
+    fn wrap_final_return_in_parse_rejects_a_body_without_a_final_return() {
+        for body in ["\tawait client.query();\n", "\tif (x) {\n\t\treturn null;\n\t}\n"] {
+            let err = wrap_final_return_in_parse(body, "S").expect_err("no final return to wrap");
+            assert_eq!(err.code, ErrorCode::InternalError, "{body}");
+        }
+    }
+
+    #[test]
+    fn limit_offset_param_positions_finds_the_bound_placeholders() {
+        let cases: [(&str, Vec<i64>); 36] = [
+            ("SELECT id FROM users LIMIT $1", vec![1]),
+            ("SELECT id FROM users ORDER BY id LIMIT $2 OFFSET $3", vec![2, 3]),
+            ("select id from users limit  $10", vec![10]),
+            ("SELECT id FROM users WHERE id = $1 LIMIT 10", vec![]),
+            ("SELECT id FROM users WHERE id = $1", vec![]),
+            ("SELECT limited FROM t WHERE offset_id = $1", vec![]),
+            ("SELECT id FROM users LIMIT LEAST($1, 100)", vec![]),
+            ("SELECT id FROM users LIMIT $1::bigint", vec![1]),
+            ("SELECT id FROM users LIMIT ALL OFFSET $1", vec![1]),
+            ("SELECT id FROM users LIMIT ALL", vec![]),
+            ("SELECT id FROM users ORDER BY id FETCH FIRST $1 ROWS ONLY", vec![1]),
+            (
+                "SELECT id FROM users OFFSET $2 ROWS FETCH NEXT $3 ROWS ONLY",
+                vec![2, 3],
+            ),
+            ("SELECT id FROM users FETCH FIRST 5 ROWS ONLY", vec![]),
+            ("SELECT id FROM users -- LIMIT $9\nWHERE id = $1", vec![]),
+            ("SELECT id /* OFFSET $9 */ FROM users WHERE id = $1", vec![]),
+            ("SELECT 'LIMIT $9' AS note, \"limit\" FROM users WHERE id = $1", vec![]),
+            ("SELECT $tag$ LIMIT $9 $tag$ FROM users WHERE id = $1 LIMIT $2", vec![2]),
+            ("SELECT id FROM users WHERE note = E'it\\'s' LIMIT $1", vec![1]),
+            ("SELECT id FROM users WHERE note = e'a\\\\' LIMIT $1", vec![1]),
+            ("SELECT id FROM users WHERE note = E'it''s LIMIT $9' LIMIT $1", vec![1]),
+            ("SELECT id FROM users WHERE note = 'it\\' LIMIT $1", vec![1]),
+            ("SELECT id FROM users WHERE id >= $1 LIMIT $1", vec![]),
+            ("SELECT id FROM users WHERE id >= $1 LIMIT $2", vec![2]),
+            ("SELECT id FROM users LIMIT $1 OFFSET $1", vec![1]),
+            ("SELECT id FROM users WHERE id < $2 LIMIT $1 OFFSET $2", vec![1]),
+            ("SELECT id FROM users LIMIT CAST($1 AS bigint)", vec![1]),
+            (
+                "SELECT id FROM users LIMIT cast($1 as INT8) OFFSET CAST($2 AS integer)",
+                vec![1, 2],
+            ),
+            ("SELECT id FROM users FETCH FIRST CAST($1 AS bigint) ROWS ONLY", vec![1]),
+            ("SELECT id FROM users WHERE id >= $1 LIMIT CAST($1 AS bigint)", vec![]),
+            ("SELECT id FROM users LIMIT CAST($1 AS text)", vec![]),
+            ("SELECT price$1 FROM products LIMIT $1", vec![1]),
+            ("SELECT é$1 FROM products LIMIT $1", vec![1]),
+            ("SELECT price$tag$ FROM products LIMIT $1", vec![1]),
+            ("SELECT é$tag$ FROM products LIMIT $1", vec![1]),
+            ("SELECT id FROM products WHERE id >= $1 LIMIT $1 -- é$1", vec![]),
+            ("SELECT id FROM t WHERE note = E'\\' $1' LIMIT $2", vec![2]),
+        ];
+        for (sql, expected) in cases {
+            let mut positions = limit_offset_param_positions(sql);
+            positions.sort_unstable();
+            assert_eq!(positions, expected, "{sql}");
+        }
     }
 }

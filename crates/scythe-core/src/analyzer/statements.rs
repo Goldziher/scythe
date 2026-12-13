@@ -235,6 +235,13 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        self.collect_row_count_params(query);
+
+        Ok(result)
+    }
+
+    /// Register the placeholders of `query`'s own `LIMIT`, `OFFSET` and `FETCH` clauses.
+    fn collect_row_count_params(&mut self, query: &ast::Query) {
         if let Some(ref limit_clause) = query.limit_clause {
             match limit_clause {
                 sqlparser::ast::LimitClause::LimitOffset { limit, offset, .. } => {
@@ -252,7 +259,18 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        Ok(result)
+        // `FETCH FIRST $1 ROWS ONLY` is the standard spelling of `LIMIT $1`. With `PERCENT` the
+        // quantity is a percentage, not a row count, so it is no `int64` limit.
+        if let Some(fetch) = &query.fetch
+            && let Some(quantity) = &fetch.quantity
+        {
+            let (name, neutral_type) = if fetch.percent {
+                ("fetch_percent", "float64")
+            } else {
+                ("limit_val", "int64")
+            };
+            self.collect_param_from_expr(quantity, name, neutral_type);
+        }
     }
 
     /// Analyze a query body and return the scope its `ORDER BY` resolves
@@ -605,6 +623,7 @@ impl<'a> Analyzer<'a> {
 
         if let Some(ref source) = insert.source {
             self.collect_insert_params(&table_name, &target_cols, &source.body)?;
+            self.collect_row_count_params(source);
         }
 
         let do_update = match &insert.on {
