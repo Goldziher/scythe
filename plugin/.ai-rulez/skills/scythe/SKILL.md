@@ -85,7 +85,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
-| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json` |
+| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` |
 | `-o, --output` | check, lint, audit, inspect | Write findings to a file instead of stdout |
 | `--severity` | audit, inspect | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | check, lint, audit, inspect | Exit 0 even when error-severity findings are present |

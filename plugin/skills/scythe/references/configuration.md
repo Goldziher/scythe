@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:e900604b5f5413705e4ba24cca1df993a70e8384c7063b776929e4433e801f0e
-Source-Hash: blake3:4932dd694e8754b3b64134af8cae1f8d90958012bfc7718cf7e5961cc5701a52
+Content-Hash: blake3:06a0b716c5224a883101bdcff0b43bbcdde13422c8af2c4b4eb0b6c5ab9215ac
+Source-Hash: blake3:de4d509483d6b907860ea83e0d9f1505b3e5ef56ebce99b8555692cd5a7f607c
 Schema-Version: v1
 -->
 
@@ -70,6 +70,18 @@ style = "off"
 | `gen` | array | no | Code generation backend configurations. |
 | `type_overrides` | array | no | Type mapping overrides. |
 
+### `[fmt]`
+
+```toml
+[fmt]
+exclude = ["migrations/**"]
+```
+
+`exclude` is an array of globs, relative to the config file's directory, of files `scythe fmt` leaves
+untouched (e.g. applied migrations). It is combined with `--exclude`, applies to files named on the
+command line as well as config-resolved ones, and affects `scythe fmt` only. Unknown keys under
+`[fmt]` are an error.
+
 ### `[[sql.gen]]`
 
 | Field | Type | Required | Description |
@@ -78,19 +90,6 @@ style = "off"
 | `output` | string | yes | Output directory for this backend. |
 | `manifest` | string | no | Partial manifest merged over the backend's built-in one. See below. |
 | `row_type` | string | no | Row type style. Python: `dataclass`/`pydantic`/`msgspec`. TypeScript: `interface`/`zod`. |
-| `bigint` | string | no | `typescript-pg` and `javascript-pg`: type of `int8` values, `string` (default), `number` or `bigint`. |
-| `zod_parse` | string | no | `typescript-pg` only, with `row_type = "zod"`: `"true"` returns `Schema.parse(row)` instead of casting the driver result. |
-| `output_layout` | string | no | TypeScript backends other than `javascript-*`: `single` (default) or `per_file`. |
-
-#### TypeScript `bigint`, `zod_parse` and `output_layout`
-
-`bigint = "number"` or `"bigint"` makes the generated file export `registerScytheTypeParsers(types)`. Call it once at start-up (`import { types } from "pg"; registerScytheTypeParsers(types);`), or `int8` values are still returned as strings. With `output_layout = "per_file"` import it from `_common`. A placeholder used only as a `LIMIT` or `OFFSET` row count is typed `number` under every setting; one also compared against a column keeps the column's `int8` type.
-
-`zod_parse = "true"` needs `row_type = "zod"` (otherwise a configuration error) and is rejected by `javascript-pg`. Elements of nested JSON shapes and composite columns are not validated.
-
-`output_layout = "per_file"` writes one module per query file, mirroring its path relative to the static prefix of the `queries` glob (`queries/users.sql` becomes `users.ts`), plus `_common.ts` for declarations used by more than one module (`@row` types, enums, composites, the bigint helper); `_common.ts` is omitted when nothing is shared. Query files mapping to the same module, compared case-insensitively, or a query file named `_common`, are an error. Every module carries its own provenance header and `scythe check` verifies all of them; it reports SC-PRV08 for a generated module that no query file maps to any more.
-
-`scythe generate` treats the output directory of a `per_file` target as its own: after every block is written it deletes every file there with the target's extension and a complete scythe provenance header for the same backend and engine that this run did not write (`_common.ts` once nothing is shared, the module of a deleted query file, the `queries.ts` of an earlier `single` layout). Files without a provenance header, files that are not text, `node_modules` and dot directories are never touched. A failed run, or one whose `--validate-output` check failed, deletes nothing. Switching back to `single` does not delete the per-file modules; remove them by hand.
 
 #### `manifest`
 

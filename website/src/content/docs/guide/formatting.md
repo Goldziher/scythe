@@ -34,6 +34,31 @@ If `--dialect` is not given, scythe falls back to the first `[[sql]].engine` in 
 to its sqruff dialect); only when no config resolves a dialect either does it fall back to `ansi`. When
 using a config file, both query files and schema files are included.
 
+## Excluding files
+
+Applied migrations are immutable (migration tools checksum them), so reformatting a `schema` file
+that points at them is wrong. Exclude them with `[fmt] exclude` in `scythe.toml`, the repeatable
+`--exclude` flag, or both (the lists are combined):
+
+```toml
+[fmt]
+exclude = ["migrations/**"]
+```
+
+```bash
+scythe fmt --check --exclude "migrations/**"
+```
+
+Patterns are globs resolved relative to the config file's directory, like `schema` and `queries`.
+`*` does not cross `/`; `**` matches nested directories. Paths and patterns are normalised lexically
+before matching (`./` and `.` segments are dropped, `x/..` is resolved), so `./migrations/*.sql`
+and `../shared/**` behave as written. A misspelled key such as `excludes` under `[fmt]` is an error.
+`[fmt] exclude` applies to `scythe fmt` only; `scythe lint` and `scythe audit` still read every file.
+Exclusion applies to files named on the command line as well as to files resolved from the config, so
+a pre-commit hook that passes every staged filename honours it: each file is made absolute against the
+working directory before matching. An invalid pattern, or an unknown key under `[fmt]`, is an
+operational error (exit 1) in both modes.
+
 `scythe fmt` always runs sqruff's default rule set and ignores `[lint.sqruff]` entirely -- a rule
 turned `"off"` there for `scythe lint` still runs (and can still rewrite files) under `scythe fmt`.
 The one exception is `LT01`, which is excluded under both `scythe lint` and `scythe fmt` -- it splits

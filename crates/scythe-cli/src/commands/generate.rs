@@ -2994,7 +2994,7 @@ pub struct RunCheckOpts {
     /// prepared server-side and the reported shape is diffed against static
     /// inference. When absent, `check` needs no database at all.
     pub database_url: Option<String>,
-    /// Reporter format string (human / sarif / json).
+    /// Reporter format string (human / sarif / json / github / junit / gitlab / gcc).
     pub format: String,
     /// Output path; `None` means stdout.
     pub output: Option<String>,
@@ -3008,8 +3008,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
 
     let config_path = opts.config_path.as_str();
 
-    let format = Format::parse(&opts.format)
-        .ok_or_else(|| format!("unknown --format '{}' (expected human|sarif|json)", opts.format))?;
+    let format = Format::parse_arg(&opts.format)?;
 
     let config_str =
         std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{}': {}", config_path, e))?;

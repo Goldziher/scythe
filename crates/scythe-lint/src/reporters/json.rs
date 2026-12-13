@@ -26,6 +26,7 @@ struct JsonFinding<'a> {
     source: Option<&'a str>,
 }
 
+/// Write the findings as a flat JSON array.
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
     let payload: Vec<JsonFinding<'_>> = findings
         .iter()

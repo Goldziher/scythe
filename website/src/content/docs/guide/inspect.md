@@ -12,7 +12,8 @@ unlogged tables, sequences approaching overflow, and more. Stats-based checks
 It is the live counterpart to `scythe audit` (static rules) and `scythe lint`
 (schema-aware static rules + sqruff). All three share the same `Finding`
 shape, severity model, and reporter dispatch — output is human-readable text,
-SARIF 2.1.0, or JSON.
+SARIF 2.1.0, JSON, or the CI formats `github`, `junit`, `gitlab` and `gcc`
+(see [output formats](/scythe/guide/cli-reference/#output-formats)).
 
 ## Quick start
 

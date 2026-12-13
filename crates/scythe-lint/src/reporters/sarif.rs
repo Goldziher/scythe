@@ -109,6 +109,7 @@ struct SarifProperties<'a> {
     source: Option<&'a str>,
 }
 
+/// Write the findings as a SARIF 2.1.0 log.
 pub fn emit(tool_name: &str, tool_version: &str, findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
     let mut rules_seen: BTreeMap<&str, (Option<&str>, Option<&str>)> = BTreeMap::new();
     for f in findings {

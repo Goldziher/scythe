@@ -5,7 +5,7 @@ description: Run scythe's curated security rule set over SQL schema and queries.
 
 `scythe audit` runs a curated set of security rules over your SQL schema and queries. It catches the kinds of issues that lint rules don't surface and that would otherwise only show up in a manual review or an incident: dangerous functions, over-broad GRANTs, cartesian joins, unbounded LIKE patterns, `SECURITY DEFINER` functions without a pinned `search_path`, role privilege escalation, literal passwords in DDL, weak hashes over credential columns, `SELECT *` over PII columns, and runtime session-state mutation.
 
-The output is human-readable by default, and SARIF 2.1.0 or flat JSON for CI integration.
+The output is human-readable by default, and SARIF 2.1.0, flat JSON, `github`, `junit`, `gitlab` or `gcc` for CI integration (see [output formats](/scythe/guide/cli-reference/#output-formats)).
 
 ## Quick start
 
@@ -252,18 +252,31 @@ All 28 matchers scythe registers, with the `matcher_args` each one reads:
 
 `--exit-zero` keeps the job green so the SARIF upload always runs; GitHub Code Scanning still surfaces findings in the PR.
 
-### GitLab CI — SAST report
+### GitHub Actions — inline annotations
+
+```yaml
+- name: Audit
+  run: scythe audit --format github
+```
+
+Each finding becomes an inline annotation on the pull request, with no SARIF upload or
+code-scanning permissions needed.
+
+### GitLab CI — Code Quality report
 
 ```yaml
 audit:
   image: rust:latest
   script:
     - cargo install scythe-cli
-    - scythe audit --format json -o gl-sast-report.json --exit-zero
+    - scythe audit --format gitlab -o gl-code-quality-report.json --exit-zero
   artifacts:
     reports:
-      sast: gl-sast-report.json
+      codequality: gl-code-quality-report.json
 ```
+
+`--format junit` produces a JUnit report for GitLab test reports, Jenkins and Azure DevOps. See the
+[CLI reference](/scythe/guide/cli-reference/#output-formats) for every format.
 
 ### Pre-commit — block on errors
 

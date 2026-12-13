@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:960edcf30fb33d14aae89e362f6439bfa9c713e2c0288578fc1265c3f68da5bf
-Source-Hash: blake3:4932dd694e8754b3b64134af8cae1f8d90958012bfc7718cf7e5961cc5701a52
+Content-Hash: blake3:d9037899df70cdcc8128e7e4a63d14da1fe018b131aca4c4c719f354f58bf2d9
+Source-Hash: blake3:de4d509483d6b907860ea83e0d9f1505b3e5ef56ebce99b8555692cd5a7f607c
 Schema-Version: v1
 -->
 
@@ -119,36 +119,6 @@ literally named `$1` cannot take a `@type` override.
 -- @type $1 = string
 SELECT id FROM users WHERE attrs -> $1 IS NOT NULL;
 ```
-
-## @row
-
-Names the row type a query returns, so several queries can share one declaration.
-
-```sql
--- @name GetUser
--- @returns :one
--- @row UserRow
-SELECT id, email FROM users WHERE id = $1;
-
--- @name CreateUser
--- @returns :one
--- @row UserRow
-INSERT INTO users (id, email) VALUES ($1, $2) RETURNING id, email;
-```
-
-The TypeScript backends emit `UserRow` once and use it as the return type of both functions. The
-name is used verbatim and must be an identifier that TypeScript can declare a type under: a reserved
-word such as `class`, a contextual keyword such as `async` or `type`, a predefined type such as
-`string` or a global type the generated signatures use (`Promise`, `Array`, `Record`, `Date`, `Buffer`,
-`Map`, `Pick`, `Uint8Array`) is rejected, and so is a name the generated
-module already imports or declares (`PoolClient` with `typescript-pg`, `Database` with
-`typescript-better-sqlite3`, `z` with `row_type = "zod"`). A name that matches a composite type the
-generated code declares (`@row Address` next to a composite `address`) or a query function is
-rejected too, with an error naming both declarations. `@row` needs `@returns :one`, `:opt` or `:many`
-(it is rejected on `:exec`, `:grouped` and the other commands) and may appear once per query. Two
-queries that declare the same name with different columns fail generation with an error naming
-both queries. Backends other than the TypeScript ones ignore `@row` and keep the per-query
-`<QueryName>Row` type.
 
 ## @deprecated
 

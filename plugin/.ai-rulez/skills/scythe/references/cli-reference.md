@@ -35,7 +35,7 @@ scythe check [--config <path>] [--database-url <url>] [--format <fmt>] [--output
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--database-url` | none | Verify inferred types and detect schema drift against a live database. PostgreSQL only. Never read from the environment -- `check` cannot start requiring a database just because `DATABASE_URL` is set |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` |
 | `-o, --output` | stdout | Write findings to a file |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
@@ -55,7 +55,7 @@ scythe lint [--config <path>] [--fix] [--dialect <dialect>] [--database-url <url
 | `--fix` | false | Auto-fix violations where possible |
 | `--dialect` | none | SQL dialect for sqruff rules. No default is declared; sqruff resolves it |
 | `--database-url` | none | Also run the live-database `inspect` checks (PostgreSQL or MySQL/MariaDB) as part of this `lint` run. Opt-in like `check --database-url` -- never read from `$DATABASE_URL` automatically; falls back to `[inspect].database_url` in `scythe.toml` when omitted |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` |
 | `-o, --output` | stdout | Write reporter output to a file |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
@@ -78,9 +78,9 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
-| `--format` | `human` | `human`, `sarif`, or `json` |
-| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0; includes the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
-| `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0; accepts the ids `--list-rules` shows |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` |
+| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0 |
+| `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0 |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 | `-o, --output` | stdout | Write reporter output to a file |
@@ -105,7 +105,7 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` |
 | `--list-checks` | false | Print the check catalog and exit 0 |
 | `--explain <CHECK_ID>` | none | Print a check's rationale and remediation, then exit 0 |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
@@ -119,7 +119,7 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 Format SQL files using sqruff.
 
 ```bash
-scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
+scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude <glob>]... [files...]
 ```
 
 | Flag | Default | Description |
@@ -127,6 +127,21 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
 | `--check` | false | Report unformatted files; exit 1 |
 | `--diff` | false | Show unified diff of changes |
 | `--dialect` | none | SQL dialect for formatting rules. No default is declared; sqruff resolves it |
+| `--exclude` | none | Repeatable glob, relative to the config directory, of files to skip; adds to `[fmt] exclude`. Applies to `fmt` only, and to files named on the command line as well as config-resolved ones |
+
+### Output formats
+
+`check`, `lint`, `audit` and `inspect` accept `--format human|sarif|json|github|junit|gitlab|gcc`
+(`compact` is an alias of `gcc`).
+
+- `github`, `junit`, `gitlab` and `gcc` print paths relative to the working directory, so run `scythe`
+  from the repository root in CI for annotations to land on the right file.
+- A finding without a line is reported at line 1 (column 1); a finding without a file (every `inspect`
+  finding) is attributed to `<unknown>`, and `github` emits it as a run-level annotation.
+- `junit` maps errors to `<failure>` and warnings to `<skipped message="warning: ...">`; a run with no
+  findings emits one passing `scythe` test case.
+- GitHub displays at most 10 error and 10 warning annotations per step (50 per job); the rest stay in
+  the step log.
 
 ### migrate
 

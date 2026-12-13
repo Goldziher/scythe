@@ -1,6 +1,6 @@
 //! `scythe audit` — run security-category lint rules with security-flavoured
-//! defaults (all-on, error-by-default) and emit findings in human / SARIF /
-//! JSON format.
+//! defaults (all-on, error-by-default) and emit findings in human, SARIF, JSON,
+//! GitHub, JUnit, GitLab or GCC format.
 //!
 //! Supports:
 //! - Inline `-- scythe-audit: ignore[ID]` suppression annotations.
@@ -58,8 +58,7 @@ pub fn run_audit(opts: RunAuditOpts) -> Result<(), Box<dyn std::error::Error>> {
     // `--output`'s file to 0 bytes and then erroring (#212): `File::create`
     // truncates immediately on open, so opening it ahead of validation
     // destroys any existing report before the error is even known.
-    let format = Format::parse(&opts.format)
-        .ok_or_else(|| format!("unknown --format '{}' (expected human|sarif|json)", opts.format))?;
+    let format = Format::parse_arg(&opts.format)?;
 
     let severity_floor = match opts.severity.as_deref() {
         Some(s) => Some(

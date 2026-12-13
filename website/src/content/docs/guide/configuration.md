@@ -757,6 +757,19 @@ the globs matched; a count of zero means a glob matches nothing, usually a typo.
 
 See [Linting](/scythe/guide/linting/) for the full list of rules and categories.
 
+### `[fmt]`
+
+```toml
+[fmt]
+exclude = ["migrations/**"]
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `exclude` | array of strings | no | Globs, relative to the config file's directory, of `schema`/`queries` files `scythe fmt` leaves untouched (e.g. applied migrations). Combined with `--exclude`. Also applies to files named on the command line, so a pre-commit hook honours it. |
+
+Unknown keys under `[fmt]` are rejected. `[fmt] exclude` applies to `scythe fmt` only. See [Formatting](/scythe/guide/formatting/#excluding-files).
+
 ### `[lint.sqruff]`
 
 Controls the sqruff style-rule integration used by `scythe lint` (not `scythe fmt`, which always runs
