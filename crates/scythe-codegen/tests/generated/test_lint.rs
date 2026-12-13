@@ -2181,38 +2181,6 @@ fn test_disallowed_unique_constraint_fires() {
 }
 
 #[test]
-fn test_drop_index_not_concurrent_clean() {
-    // From: testing_data/lint/security/72_drop_index_not_concurrent_clean.json
-    // "DROP VIEW should not trigger SC-MIG28 (DROP INDEX CONCURRENTLY, the compliant form, is not parseable here and is covered by the audit tests)"
-    let schema_sql = &[];
-
-    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
-    let registry = scythe_lint::default_registry();
-    let engine = scythe_lint::LintEngine::new(registry);
-    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
-
-    _violations.extend(engine.check_catalog(&catalog));
-
-    let query_sql = "-- @name DeleteUserEmailSummaryView\n-- @returns :exec\nDROP VIEW user_email_summary";
-    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
-    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext::new(
-        &query.sql,
-        &query.stmt,
-        &analyzed,
-        &catalog,
-        &query.annotations,
-        scythe_core::dialect::SqlDialect::PostgreSQL,
-    );
-    _violations.extend(engine.check_query(&ctx));
-    assert!(
-        _violations.is_empty(),
-        "expected no lint violations but got {}",
-        _violations.len()
-    );
-}
-
-#[test]
 fn test_drop_index_not_concurrent_fires() {
     // From: testing_data/lint/security/71_drop_index_not_concurrent_fires.json
     // "DROP INDEX without CONCURRENTLY should trigger SC-MIG28"
@@ -2244,6 +2212,38 @@ fn test_drop_index_not_concurrent_fires() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG28")),
         "expected violation SC-MIG28"
+    );
+}
+
+#[test]
+fn test_drop_view_clean() {
+    // From: testing_data/lint/security/72_drop_view_clean.json
+    // "DROP VIEW is not a DROP INDEX and should not trigger SC-MIG28 (the compliant DROP INDEX CONCURRENTLY form is covered by the audit CLI tests)"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name DeleteUserEmailSummaryView\n-- @returns :exec\nDROP VIEW user_email_summary";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
     );
 }
 

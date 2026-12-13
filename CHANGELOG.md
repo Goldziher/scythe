@@ -208,12 +208,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
   instead of being ignored.
 - `scythe audit` and schema loading accept the PostgreSQL maintenance statements
-  `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option
-  list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
+  `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `DROP INDEX CONCURRENTLY`
+  (the form SC-MIG28 recommends, which the parser does not read) and `VACUUM`
+  with an option list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
   exits 1, and they add nothing to the catalog (issue #343). They have no parse
   tree, so the migration rules that read statement text (SC-MIG20, SC-MIG22,
-  SC-MIG28 to SC-MIG32) look at `REINDEX`, `CLUSTER` and `VACUUM FULL` and no
-  other rule does; audit reports each one as an `SC-PARSE04` warning that carries
+  SC-MIG28 to SC-MIG32) look at `REINDEX`, `CLUSTER`, `DROP INDEX CONCURRENTLY`
+  and `VACUUM FULL` and no other rule does; audit reports each one as an `SC-PARSE04` warning that carries
   the SQL parser's error message, and an inline annotation suppresses a finding
   of those rules on it. `SC-PARSE04` is configurable through `[lint.rules]` and
   `[lint.categories]`, can be suppressed inline, and is listed by
@@ -222,6 +223,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that through sets `SC-PARSE04` to `error`, which makes audit exit 2. A `DO`
   counts only when a dollar-quoted or `'` string follows it, directly or after
   `LANGUAGE <name>`; `DO garbage` is still an `SC-PARSE01` parse failure.
+  `DROP INDEX CONCURRENTLY` also removes the indexes it names from those the file
+  created, so a later `REINDEX` of one is no longer exempt.
+- `scythe audit` exempts the indexes PostgreSQL creates for `PRIMARY KEY`,
+  `UNIQUE` and `EXCLUDE` constraints of a table created earlier in the file
+  (`CREATE TABLE` and `ALTER TABLE ... ADD CONSTRAINT`), like an explicit
+  `CREATE INDEX`: `REINDEX INDEX t_pkey` right after `CREATE TABLE t (id INT
+  PRIMARY KEY)` no longer fires SC-MIG29 or SC-MIG20. Unnamed constraints get
+  PostgreSQL's default name (`t_pkey`, `t_a_b_key`, `t_a_excl`), shortened to 63
+  characters; the numeric suffix for a taken name is not modelled.
 - `scythe audit` inline suppressions keep applying to the intended statement after
   an earlier statement in the file failed to parse, after an empty statement
   (`;;`) or after a `DO $$ ... $$` block. They now follow the statements the audit

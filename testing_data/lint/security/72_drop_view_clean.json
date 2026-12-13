@@ -1,0 +1,15 @@
+{
+  "name": "drop_view_clean",
+  "description": "DROP VIEW is not a DROP INDEX and should not trigger SC-MIG28 (the compliant DROP INDEX CONCURRENTLY form is covered by the audit CLI tests)",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "drop-view"],
+  "schema_sql": [],
+  "query_sql": "-- @name DeleteUserEmailSummaryView\n-- @returns :exec\nDROP VIEW user_email_summary",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

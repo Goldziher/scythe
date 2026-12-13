@@ -4,8 +4,8 @@
 //! - Statements PostgreSQL refuses to run inside a transaction block. The text,
 //!   not the parsed statement, because the parser has no grammar for several of
 //!   them (`REINDEX`, `CLUSTER`, `VACUUM (...)`, `CREATE TABLESPACE`, `ALTER
-//!   SYSTEM`, `CREATE SUBSCRIPTION`) or reads one differently (`DROP INDEX
-//!   CONCURRENTLY`), and a statement the parser rejects still has text.
+//!   SYSTEM`, `CREATE SUBSCRIPTION`, `DROP INDEX CONCURRENTLY`), and a
+//!   statement the parser rejects still has text.
 //! - What a statement the parser rejected may do to the state the audit tracks
 //!   ([`Step::of`]).
 //! - The locks of the statements the parser has no grammar for or reads only in
@@ -43,7 +43,15 @@ impl<'a> Step<'a> {
     pub(super) fn of(view: &StatementView<'a>, text: Option<&str>, postgres: bool) -> Self {
         match view {
             StatementView::Parsed(stmt) => Self::Parsed(stmt),
-            StatementView::Maintenance(MaintenanceKind::Do) | StatementView::Unknown if postgres => {
+            // A `DROP INDEX CONCURRENTLY` cannot change the search path, so
+            // without its text it changes nothing the audit tracks.
+            StatementView::Maintenance(MaintenanceKind::DropIndexConcurrently) if text.is_none() => {
+                Self::Unparsed(UnparsedEffect::Neutral)
+            }
+            StatementView::Maintenance(MaintenanceKind::Do | MaintenanceKind::DropIndexConcurrently)
+            | StatementView::Unknown
+                if postgres =>
+            {
                 Self::Unparsed(unparsed_effect(text))
             }
             StatementView::Maintenance(_) | StatementView::Unknown => Self::Unparsed(UnparsedEffect::Neutral),
@@ -74,6 +82,9 @@ pub(super) enum UnparsedEffect {
     /// `names`, the bare names the statement mentions, to a schema the audit
     /// does not know. The search path is untouched.
     MovesUnknown { names: Vec<String> },
+    /// `DROP INDEX CONCURRENTLY [IF EXISTS] name [, ...]`, read exactly: the
+    /// file no longer has the indexes named.
+    DropsIndexes { names: Vec<ObjectKey> },
 }
 
 /// The leading keywords of a statement that sets a session parameter or runs
@@ -108,6 +119,9 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
     let words: Vec<&str> = tokens[..end].iter().map(String::as_str).collect();
     if let Some(moved) = moves_object(&words) {
         return moved;
+    }
+    if let Some(dropped) = drops_indexes(&words) {
+        return dropped;
     }
     if may_change_search_path(&words) {
         UnparsedEffect::SearchPathMayChange
@@ -183,6 +197,18 @@ fn moves_object(words: &[&str]) -> Option<UnparsedEffect> {
     Some(moves_exactly(words).unwrap_or_else(|| UnparsedEffect::MovesUnknown {
         names: mentioned_names(rest),
     }))
+}
+
+/// `DROP INDEX CONCURRENTLY [IF EXISTS] name [, ...]`, the form the parser does
+/// not read: the indexes it drops.
+fn drops_indexes(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["DROP", "INDEX", "CONCURRENTLY", rest @ ..] = words else {
+        return None;
+    };
+    let rest = rest.strip_prefix(&["IF", "EXISTS"]).unwrap_or(rest);
+    Some(UnparsedEffect::DropsIndexes {
+        names: read_names(rest),
+    })
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema` and `ALTER TYPE name
@@ -807,6 +833,21 @@ mod tests {
         );
         let maintenance = StatementView::Maintenance(MaintenanceKind::Reindex);
         assert_eq!(effect(maintenance, set, true), UnparsedEffect::Neutral);
+        let drop_index = StatementView::Maintenance(MaintenanceKind::DropIndexConcurrently);
+        assert_eq!(
+            effect(drop_index, Some("DROP INDEX CONCURRENTLY a, public.b"), true),
+            UnparsedEffect::DropsIndexes {
+                names: vec![
+                    ObjectKey::from_text("A").unwrap(),
+                    ObjectKey::from_text("PUBLIC.B").unwrap()
+                ]
+            }
+        );
+        assert_eq!(
+            effect(drop_index, Some("DROP INDEX CONCURRENTLY a"), false),
+            UnparsedEffect::Neutral
+        );
+        assert_eq!(effect(drop_index, None, true), UnparsedEffect::Neutral);
         assert!(matches!(
             Step::of(&StatementView::Parsed(&statement), set, true),
             Step::Parsed(_)

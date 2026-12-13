@@ -24,14 +24,17 @@
 //! silent until the file sets it again.
 //!
 //! A statement on a table, materialized view or index of a table that the file
-//! created earlier is exempt: nothing can be blocked. One finding per
-//! transaction, or per session section for statements outside one, on the first
-//! statement that needs a timeout: later statements in the same span have the
-//! same fix. A statement whose finding an inline `ignore[SC-MIG20]` suppresses
-//! does not count as reported: the next statement of the span that needs a
-//! timeout is. `LOCK TABLE ... NOWAIT` never waits, so it needs none. A timeout set only after the statement does not cover it. A
-//! timeout the role or the database sets (`ALTER ROLE ... SET lock_timeout`) is
-//! not visible in the file; a project that sets one can turn the rule off.
+//! created earlier is exempt: nothing can be blocked. That includes the indexes
+//! PostgreSQL creates for a `PRIMARY KEY`, `UNIQUE` or `EXCLUDE` constraint of
+//! such a table. One finding per transaction, or per session section for
+//! statements outside one, on the first statement that needs a timeout: later
+//! statements in the same span have the same fix. A statement whose finding an
+//! inline `ignore[SC-MIG20]` suppresses does not count as reported: the next
+//! statement of the span that needs a timeout is. `LOCK TABLE ... NOWAIT` never
+//! waits, so it needs none. A timeout set only after the statement does not
+//! cover it. A timeout the role or the database sets (`ALTER ROLE ... SET
+//! lock_timeout`) is not visible in the file; a project that sets one can turn
+//! the rule off.
 
 use crate::audit::file_context::StatementScope;
 use crate::audit::lock_table::StatementLock;

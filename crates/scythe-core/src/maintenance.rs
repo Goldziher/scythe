@@ -1,6 +1,7 @@
 //! Classification of PostgreSQL maintenance statements that `sqlparser` does
-//! not parse (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, and
-//! `VACUUM`, whose option list the parser cannot read).
+//! not parse (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`,
+//! `DROP INDEX CONCURRENTLY`, and `VACUUM`, whose option list the parser
+//! cannot read).
 //!
 //! These statements change no catalog state: schema loading skips them, and
 //! `scythe audit` reports each one as an unanalysed statement instead of as a
@@ -42,6 +43,9 @@ maintenance_kinds! {
     Do => "DO",
     /// `CREATE PUBLICATION ...`
     CreatePublication => "CREATE PUBLICATION",
+    /// `DROP INDEX CONCURRENTLY ...`; a plain `DROP INDEX` parses and is not
+    /// classified.
+    DropIndexConcurrently => "DROP INDEX CONCURRENTLY",
     /// `VACUUM ...`; the parenthesised option list form is the one the parser
     /// cannot read.
     Vacuum => "VACUUM",
@@ -121,6 +125,14 @@ mod tests {
                 "CREATE /* c */ -- n\n PUBLICATION p",
                 Some(MaintenanceKind::CreatePublication),
             ),
+            (
+                "DROP INDEX CONCURRENTLY IF EXISTS i",
+                Some(MaintenanceKind::DropIndexConcurrently),
+            ),
+            (
+                "drop /* c */ index\n concurrently i",
+                Some(MaintenanceKind::DropIndexConcurrently),
+            ),
             ("VACUUM (ANALYZE) t", Some(MaintenanceKind::Vacuum)),
             ("vacuum(analyze) t", Some(MaintenanceKind::Vacuum)),
             ("VACUUM t", Some(MaintenanceKind::Vacuum)),
@@ -146,6 +158,10 @@ mod tests {
             "DOMAIN x",
             "DOUBLE PRECISION",
             "CLUSTERED t",
+            "DROP INDEX i",
+            "DROP INDEX IF EXISTS i",
+            "DROP INDEX CONCURRENTLYX i",
+            "DROP TABLE CONCURRENTLY t",
             "REINDEXED t",
             "SELECT 1",
             "-- DO\nSELECT 1",
@@ -184,6 +200,7 @@ mod tests {
             (MaintenanceKind::Cluster, "CLUSTER"),
             (MaintenanceKind::Do, "DO"),
             (MaintenanceKind::CreatePublication, "CREATE PUBLICATION"),
+            (MaintenanceKind::DropIndexConcurrently, "DROP INDEX CONCURRENTLY"),
             (MaintenanceKind::Vacuum, "VACUUM"),
         ];
         let actual: Vec<_> = MaintenanceKind::ALL

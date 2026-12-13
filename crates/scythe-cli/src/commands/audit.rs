@@ -973,7 +973,7 @@ struct LenientParse {
 /// checking the exit code) marking what happened. See issue #208.
 ///
 /// A skipped statement that is a PostgreSQL maintenance statement
-/// (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `VACUUM` with an option list; see
+/// (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `DROP INDEX CONCURRENTLY`, `VACUUM` with an option list; see
 /// [`classify_maintenance_statement`]) is returned as
 /// [`StatementBody::Unparsed`] instead of a failure: it is valid SQL that the
 /// parser lacks a grammar for, and only the rules that read statement text examine it. See issue #343.
@@ -1580,6 +1580,7 @@ mod tests {
             ("CLUSTER t USING i;", "CLUSTER"),
             ("DO $$ BEGIN PERFORM 1; END $$;", "DO"),
             ("CREATE PUBLICATION p FOR ALL TABLES;", "CREATE PUBLICATION"),
+            ("DROP INDEX CONCURRENTLY IF EXISTS i;", "DROP INDEX CONCURRENTLY"),
             ("VACUUM (ANALYZE) t;", "VACUUM"),
         ];
         for (statement, keywords) in cases {
@@ -2015,8 +2016,8 @@ mod tests {
             "REINDEX INDEX CONCURRENTLY i;",
             "REINDEX DATABASE reports;",
             "CLUSTER;",
-            // The parser rejects it: a parse failure.
             "DROP INDEX CONCURRENTLY i;",
+            // The parser rejects it: a parse failure.
             "CREATE TABLESPACE fast LOCATION '/ssd';",
             "ALTER SYSTEM SET work_mem = '64MB';",
             "CREATE SUBSCRIPTION s CONNECTION 'host=db' PUBLICATION p;",

@@ -30,9 +30,9 @@ Exit codes:
 
 ## Unparsed maintenance statements
 
-PostgreSQL maintenance statements the SQL parser has no grammar for (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option list the parser cannot read) are not parse failures: `scythe audit` does not report `SC-PARSE01` for them and keeps auditing the rest of the file. Any other statement the parser rejects still produces `SC-PARSE01`.
+PostgreSQL maintenance statements the SQL parser has no grammar for (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `DROP INDEX CONCURRENTLY` and `VACUUM` with an option list the parser cannot read) are not parse failures: `scythe audit` does not report `SC-PARSE01` for them and keeps auditing the rest of the file. Any other statement the parser rejects still produces `SC-PARSE01`.
 
-They have no parse tree, so most rules cannot examine them: the migration rules that read the statement text (SC-MIG20, SC-MIG22 and SC-MIG28 to SC-MIG32) check `REINDEX`, `CLUSTER` and `VACUUM FULL`, and no other rule does. Each one is reported as an `SC-PARSE04` warning (`REINDEX statement at line 4 was not analysed: ...`) so the missing coverage is visible. The warning does not fail the audit, and includes the SQL parser's own error message. A plain `VACUUM t` is parsed normally and gets no warning.
+They have no parse tree, so most rules cannot examine them: the migration rules that read the statement text (SC-MIG20, SC-MIG22 and SC-MIG28 to SC-MIG32) check `REINDEX`, `CLUSTER`, `DROP INDEX CONCURRENTLY` and `VACUUM FULL`, and no other rule does. A `DROP INDEX CONCURRENTLY` (the form SC-MIG28 asks for) also takes the named indexes out of the set the file created, so a later `REINDEX` of one is judged as for any other index. Each one is reported as an `SC-PARSE04` warning (`REINDEX statement at line 4 was not analysed: ...`) so the missing coverage is visible. The warning does not fail the audit, and includes the SQL parser's own error message. A plain `VACUUM t` is parsed normally and gets no warning.
 
 The body of a `DO` block is never audited: DDL, `GRANT`s or dynamic SQL inside it are not seen by any rule. A pipeline that must not let such a statement through unexamined should set `[lint.rules] "SC-PARSE04" = "error"`, and the audit then exits 2 on every one of them. `SC-PARSE04` is configurable like `SC-PARSE01` (`"off"`, `"warn"` or `"error"`, or `[lint.categories] parse = ...`) and can be suppressed with `-- scythe-audit: ignore[SC-PARSE04]` before the statement; the findings of the other rules on such a statement (for example `ignore[SC-MIG29]` before a `REINDEX`) are suppressed the same way. `scythe audit --list-rules` and `--explain` list it, and `SC-PARSE01`; `SC-PARSE02` needs the analyzer, which audit never runs, so audit does not list it.
 
@@ -155,7 +155,13 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 SC-MIG03, SC-MIG05 and SC-MIG18 exempt an object the file itself creates (`CREATE TABLE` or, for SC-MIG03, `CREATE MATERIALIZED VIEW`): the object has no rows and no deployed readers or writers. SC-MIG18 holds the exemption only while the table cannot hold rows: an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` that targets the table after its `CREATE TABLE` in the file, or a table made by `CREATE TABLE … AS` or `SELECT … INTO`, makes a later `ADD COLUMN … NOT NULL` without a default reportable again (SC-MIG03 and SC-MIG05 keep the exemption). A renamed or moved table, and a renamed or moved materialized view, is exempt under its new name only. `CREATE ... IF NOT EXISTS` is never exempt, since it may match an object that already exists. SC-MIG08 is not exempt: `TRUNCATE ... CASCADE` clears the tables that reference the target, which may be old tables. Findings are reported in the order of the statements in the file.
 
 SC-MIG28 to SC-MIG32 name the lock the statement takes and what it blocks, and exempt what the file
-itself creates: a table or materialized view created earlier in the file, and an index on one. The `CONCURRENTLY` forms take a weaker lock but cannot run inside a transaction block, so
+itself creates: a table or materialized view created earlier in the file, and an index on one. The indexes
+PostgreSQL creates for a `PRIMARY KEY` or `UNIQUE` constraint (in `CREATE TABLE` or `ALTER TABLE ... ADD
+CONSTRAINT`) or an `EXCLUDE` constraint of such a table count too, under the constraint's own name or, for an
+unnamed one, the default name PostgreSQL gives it: `<table>_pkey`, `<table>_<columns>_key`,
+`<table>_<columns>_excl`, shortened to 63 characters the way PostgreSQL does. The numeric suffix PostgreSQL
+adds when the default name is taken, and the column names it derives for an expression in an `EXCLUDE`
+element, are not modelled: such an index is not recognised as new. The `CONCURRENTLY` forms take a weaker lock but cannot run inside a transaction block, so
 SC-MIG22 asks for their own migration (or, with dbmate, `transaction:false`). `REINDEX CONCURRENTLY`
 needs PostgreSQL 12, `DETACH PARTITION … CONCURRENTLY` needs 14, and `REFRESH MATERIALIZED VIEW
 CONCURRENTLY` needs a unique index on an already populated view.
@@ -276,7 +282,7 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   `SET`, `RESET`, `DISCARD`, `CALL` or `EXECUTE`, or is a `DO` block of the kind above, or calls `set_config` (also quoted, whatever the
   case: `"set_config"(...)`, `pg_catalog."Set_Config"(...)`). Queries and data-changing
   statements, `EXPLAIN`, `ALTER ROLE` / `DATABASE … SET`, unparsed DDL such as `CREATE`, other `ALTER`,
-  `COMMENT`, `GRANT`, `REVOKE` and `DROP`, and `REINDEX`, `CLUSTER`, `VACUUM` and `CREATE PUBLICATION`
+  `COMMENT`, `GRANT`, `REVOKE` and `DROP`, and `REINDEX`, `CLUSTER`, `DROP INDEX CONCURRENTLY`, `VACUUM` and `CREATE PUBLICATION`
   cannot, and leave it known, whether the parser read them or not. A user function that changes
   `search_path` inside its body is not followed, whether it is called directly or under `EXPLAIN ANALYZE`
   (which runs the call it explains): `EXPLAIN ANALYZE SELECT f()` leaves the path known, as

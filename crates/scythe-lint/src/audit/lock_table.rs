@@ -381,9 +381,9 @@ fn operation_locks(table: &LockTarget, operation: &AlterTableOperation) -> Vec<S
         // The lock of a storage parameter depends on which one.
         Action::SetOptionsParens { .. } | Action::ResetOptions { .. } => Vec::new(),
         Action::AddConstraint {
-            constraint: TableConstraint::ForeignKey(foreign_key),
+            constraint: constraint @ TableConstraint::ForeignKey(foreign_key),
             ..
-        } => foreign_key_locks(table, &foreign_key.foreign_table),
+        } => foreign_key_locks(table, constraint, &foreign_key.foreign_table),
         Action::AttachPartitionOf { partition, .. } => attach_partition_locks(table, partition),
         Action::DetachPartitionOf { mode, .. } => vec![StatementLock::with_concurrent_form(
             Shape::DetachPartition,
@@ -402,7 +402,7 @@ fn operation_locks(table: &LockTarget, operation: &AlterTableOperation) -> Vec<S
 }
 
 /// The operation and mode of an `ALTER TABLE` action that locks only its own
-/// table. The manual says `ALTER TABLE` takes `ACCESS EXCLUSIVE` unless an
+/// table (a foreign key, which locks two, is read by [`operation_locks`]). The manual says `ALTER TABLE` takes `ACCESS EXCLUSIVE` unless an
 /// action says otherwise, so an action not named here is that.
 fn action_lock(operation: &AlterTableOperation) -> (&'static str, LockMode) {
     use AlterTableOperation as Action;
@@ -429,9 +429,10 @@ fn action_lock(operation: &AlterTableOperation) -> (&'static str, LockMode) {
     }
 }
 
-/// `ADD FOREIGN KEY` locks the table and the table it references.
-fn foreign_key_locks(table: &LockTarget, referenced: &ObjectName) -> Vec<StatementLock> {
-    let mode = LockMode::ShareRowExclusive;
+/// `ADD FOREIGN KEY` locks the table and the table it references, in the mode
+/// [`add_constraint_mode`] gives the `constraint`.
+fn foreign_key_locks(table: &LockTarget, constraint: &TableConstraint, referenced: &ObjectName) -> Vec<StatementLock> {
+    let mode = add_constraint_mode(constraint);
     let own = StatementLock::other("ALTER TABLE ... ADD FOREIGN KEY", mode, table.clone());
     let referenced = LockTarget::relation(referenced)
         .map(|referenced| StatementLock::other("ALTER TABLE ... ADD FOREIGN KEY (referenced table)", mode, referenced));

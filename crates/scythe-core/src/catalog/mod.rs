@@ -427,7 +427,7 @@ impl Catalog {
                 // Trigger definitions do not add catalog state and may contain
                 // dialect-specific bodies or argument literals that sqlparser
                 // cannot parse. They are dropped before parser handoff.
-                // REINDEX, CLUSTER, DO, CREATE PUBLICATION and VACUUM with an
+                // REINDEX, CLUSTER, DO, CREATE PUBLICATION, DROP INDEX CONCURRENTLY and VACUUM with an
                 // option list change no catalog state and sqlparser rejects them,
                 // so migrations that contain them skip them here rather than
                 // failing the schema load. Anything a skipped statement does (DDL
@@ -3714,6 +3714,7 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
             "CLUSTER users USING users_pkey;",
             "DO $$ BEGIN PERFORM 1; END $$;",
             "CREATE PUBLICATION users_pub FOR ALL TABLES;",
+            "DROP INDEX CONCURRENTLY IF EXISTS users_email_idx;",
             "VACUUM (ANALYZE) users;",
         ];
         for statement in statements {

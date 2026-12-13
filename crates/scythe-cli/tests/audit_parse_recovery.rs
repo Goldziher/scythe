@@ -215,8 +215,9 @@ fn rule_ids(findings: &[serde_json::Value]) -> Vec<&str> {
 /// `lock_timeout` is set first so that SC-MIG20 stays out of the way.
 #[test]
 fn audit_accepts_postgres_maintenance_statements() {
-    let cases: [(&str, &[&str], i32); 6] = [
+    let cases: [(&str, &[&str], i32); 7] = [
         ("REINDEX INDEX CONCURRENTLY users_pkey;", &["SC-PARSE04"], 0),
+        ("DROP INDEX CONCURRENTLY users_status_idx;", &["SC-PARSE04"], 0),
         ("CLUSTER users USING users_pkey;", &["SC-PARSE04", "SC-MIG32"], 2),
         ("CREATE PUBLICATION users_pub FOR ALL TABLES;", &["SC-PARSE04"], 0),
         ("DO $$ BEGIN PERFORM 1; END $$;", &["SC-PARSE04"], 0),

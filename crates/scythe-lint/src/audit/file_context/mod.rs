@@ -48,6 +48,7 @@
 //! and the question whether a statement cannot run in a transaction block is
 //! answered from its first two tokens unless it can be such a statement.
 
+mod constraint_indexes;
 mod facts;
 mod machine;
 mod markers;
@@ -124,7 +125,7 @@ pub enum StatementView<'a> {
     /// A statement the parser read.
     Parsed(&'a sqlparser::ast::Statement),
     /// A recognised maintenance statement the parser has no grammar for
-    /// (`REINDEX`, `CLUSTER`, `DO`, `VACUUM (...)`): it changes no tracked
+    /// (`REINDEX`, `CLUSTER`, `DO`, `DROP INDEX CONCURRENTLY`, `VACUUM (...)`): it changes no tracked
     /// state, and only a `DO` block whose code names `search_path`,
     /// `set_config`, `EXECUTE` or `RESET` may change the search path.
     Maintenance(MaintenanceKind),
@@ -1115,6 +1116,7 @@ mod tests {
             MaintenanceKind::Reindex,
             MaintenanceKind::Cluster,
             MaintenanceKind::CreatePublication,
+            MaintenanceKind::DropIndexConcurrently,
             MaintenanceKind::Vacuum,
         ] {
             let file = build_with_views(sql, &[(2, StatementView::Maintenance(kind))]);
@@ -1144,6 +1146,78 @@ mod tests {
             let file = build_file_with_unparsed(&[block, creates[0], creates[1]], PLAIN);
             assert_eq!(created(&file, 2, &["posts", "public.posts"]), [false, false], "{block}");
         }
+    }
+
+    /// Whether the index `name` is one the file created on a relation of its own
+    /// before statement `index`.
+    fn index_is_new(file: &FileContext, index: usize, name: &str) -> bool {
+        file.lock_target_created_before(&LockTarget::Index(ObjectKey::from_text(name).unwrap()), index)
+    }
+
+    #[test]
+    fn the_indexes_of_constraints_on_a_table_the_file_created_are_new_relation_indexes() {
+        let cases = [
+            ("CREATE TABLE t (id INT PRIMARY KEY);", "t_pkey"),
+            ("CREATE TABLE t (id INT, PRIMARY KEY (id));", "t_pkey"),
+            ("CREATE TABLE t (id INT, email TEXT UNIQUE);", "t_email_key"),
+            ("CREATE TABLE t (a INT, b INT, UNIQUE (a, b));", "t_a_b_key"),
+            ("CREATE TABLE t (a INT, CONSTRAINT t_a_uq UNIQUE (a));", "t_a_uq"),
+            ("CREATE TABLE t (a INT); ALTER TABLE t ADD PRIMARY KEY (a);", "t_pkey"),
+            (
+                "CREATE TABLE t (a INT); ALTER TABLE t ADD CONSTRAINT t_a_uq UNIQUE (a);",
+                "t_a_uq",
+            ),
+            (
+                "CREATE TABLE t (a INT); ALTER TABLE public.t ADD UNIQUE (a);",
+                "t_a_key",
+            ),
+            (
+                "CREATE TABLE t (a INT); ALTER TABLE t ADD EXCLUDE USING gist (a WITH =);",
+                "t_a_excl",
+            ),
+        ];
+        for (sql, index) in cases {
+            let file = build_file(&format!("{sql} SELECT 1;"), PLAIN);
+            let last = file.statements.len() - 1;
+            assert!(index_is_new(&file, last, index), "{sql}");
+            assert!(index_is_new(&file, last, &format!("public.{index}")), "{sql}");
+            assert!(!index_is_new(&file, last, "other_pkey"), "{sql}");
+            assert!(!index_is_new(&file, 0, index), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_constraint_index_is_not_new_when_the_table_is_not_or_the_statement_is_undone() {
+        let cases = [
+            "ALTER TABLE t ADD PRIMARY KEY (a); SELECT 1;",
+            "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY); SELECT 1;",
+            "CREATE TABLE archive.t (id INT PRIMARY KEY); SELECT 1;",
+            "CREATE TABLE t (id INT); ALTER TABLE t ADD CONSTRAINT c CHECK (id > 0); SELECT 1;",
+            "BEGIN; SAVEPOINT s; CREATE TABLE t (id INT PRIMARY KEY); ROLLBACK TO s; SELECT 1; COMMIT;",
+        ];
+        for sql in cases {
+            let file = build_file(sql, PLAIN);
+            let last = file.statements.len() - 2;
+            assert!(!index_is_new(&file, last.max(1), "t_pkey"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn drop_index_concurrently_takes_an_index_of_a_new_relation_back() {
+        let drop = "DROP INDEX CONCURRENTLY IF EXISTS public.i, j";
+        assert_unparsed(drop);
+        let snippets = [
+            "CREATE TABLE t (id INT);",
+            "CREATE INDEX i ON t (id);",
+            "CREATE INDEX j ON t (id);",
+            "CREATE INDEX k ON t (id);",
+            drop,
+            "SELECT 1;",
+        ];
+        let file = build_file_with_unparsed(&snippets, PLAIN);
+        let seen = |index: usize| ["i", "j", "k"].map(|name| index_is_new(&file, index, name));
+        assert_eq!(seen(4), [true, true, true]);
+        assert_eq!(seen(5), [false, false, true]);
     }
 
     #[test]

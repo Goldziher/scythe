@@ -8,6 +8,7 @@ use sqlparser::ast::{
 };
 
 use super::TransactionState;
+use super::constraint_indexes::{column_option_index, table_constraint_index};
 use super::names::{ObjectKey, QualifiedName, SearchPath};
 use super::statement_text::{Step, UnparsedEffect};
 
@@ -322,6 +323,7 @@ impl Facts {
             }
             Step::Unparsed(UnparsedEffect::MovesType { name, schema }) => self.move_type_to_schema(at, name, schema),
             Step::Unparsed(UnparsedEffect::MovesUnknown { names }) => self.forget_names(at, names),
+            Step::Unparsed(UnparsedEffect::DropsIndexes { names }) => self.drop_indexes(at, names.iter().cloned()),
             Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
         }
     }
@@ -343,7 +345,53 @@ impl Facts {
         if create.query.is_some() {
             self.push_populated(at, table.clone());
         }
+        let indexes: Vec<String> = create
+            .columns
+            .iter()
+            .flat_map(|column| {
+                column
+                    .options
+                    .iter()
+                    .filter_map(|option| column_option_index(table.name(), column, option))
+            })
+            .chain(
+                create
+                    .constraints
+                    .iter()
+                    .filter_map(|constraint| table_constraint_index(table.name(), constraint)),
+            )
+            .collect();
+        for index in &indexes {
+            self.push_new_relation_index(at, table.renamed(index));
+        }
         self.create(at, ObjectKind::Table, table, source);
+    }
+
+    fn push_new_relation_index(&mut self, at: &At<'_>, name: QualifiedName) {
+        self.new_relation_indexes.push(NewRelationIndex {
+            name,
+            life: Lifetime::new(at),
+        });
+    }
+
+    /// The table or materialized view `table` refers to, when the file created it.
+    fn created_relation(&self, at: &At<'_>, table: &ObjectKey, kinds: &[ObjectKind]) -> Option<QualifiedName> {
+        kinds.iter().find_map(|kind| {
+            self.live_objects(at, *kind)
+                .find(|object| at.path.refers_to(table, &object.name))
+                .map(|object| object.name.clone())
+        })
+    }
+
+    /// `ALTER TABLE ... ADD PRIMARY KEY | UNIQUE | EXCLUDE`: remember the index
+    /// PostgreSQL creates when the file created the table.
+    fn record_constraint_index(&mut self, at: &At<'_>, table: &ObjectKey, constraint: &TableConstraint) {
+        let Some(created) = self.created_relation(at, table, &[ObjectKind::Table]) else {
+            return;
+        };
+        if let Some(index) = table_constraint_index(created.name(), constraint) {
+            self.push_new_relation_index(at, created.renamed(&index));
+        }
     }
 
     /// `CREATE INDEX name ON table`: remember the index when the file created
@@ -355,24 +403,14 @@ impl Facts {
         ) else {
             return;
         };
-        let created = [ObjectKind::Table, ObjectKind::MaterializedView]
-            .into_iter()
-            .find_map(|kind| {
-                self.live_objects(at, kind)
-                    .find(|object| at.path.refers_to(&table, &object.name))
-                    .map(|object| object.name.renamed(index.name()))
-            });
-        if let Some(name) = created {
-            self.new_relation_indexes.push(NewRelationIndex {
-                name,
-                life: Lifetime::new(at),
-            });
+        if let Some(relation) = self.created_relation(at, &table, &[ObjectKind::Table, ObjectKind::MaterializedView]) {
+            self.push_new_relation_index(at, relation.renamed(index.name()));
         }
     }
 
     /// `DROP INDEX`: the file no longer has the indexes named.
-    fn drop_indexes(&mut self, at: &At<'_>, names: &[ObjectName]) {
-        for key in names.iter().filter_map(ObjectKey::from_object_name) {
+    fn drop_indexes(&mut self, at: &At<'_>, keys: impl IntoIterator<Item = ObjectKey>) {
+        for key in keys {
             for index in &mut self.new_relation_indexes {
                 if index.life.visible_at(at.index, at.section) && at.path.refers_to(&key, &index.name) {
                     index.life.remove(at.index);
@@ -597,7 +635,7 @@ impl Facts {
 
     fn drop_objects(&mut self, at: &At<'_>, object_type: &ObjectType, names: &[ObjectName]) {
         if matches!(object_type, ObjectType::Index) {
-            self.drop_indexes(at, names);
+            self.drop_indexes(at, names.iter().filter_map(ObjectKey::from_object_name));
             return;
         }
         let kind = match object_type {
@@ -670,27 +708,32 @@ impl Facts {
                     self.rename_table(at, table, new_name.name());
                 }
             }
-            AlterTableOperation::AddConstraint {
-                constraint,
-                not_valid: true,
-            } => {
-                let name = match constraint {
-                    TableConstraint::ForeignKey(fk) => fk.name.as_ref(),
-                    TableConstraint::Check(check) => check.name.as_ref(),
-                    _ => None,
-                };
-                if let Some(name) = name
-                    && let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table)
-                {
-                    self.not_valid_constraints.push(NotValidConstraint {
-                        table,
-                        name: ObjectKey::from_ident(name).name().to_string(),
-                        transaction: at.transaction,
-                        life: Lifetime::new(at),
-                    });
+            AlterTableOperation::AddConstraint { constraint, not_valid } => {
+                self.record_constraint_index(at, table, constraint);
+                if *not_valid {
+                    self.record_not_valid_constraint(at, table, constraint);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `ADD CONSTRAINT ... NOT VALID`: remember a named foreign key or check.
+    fn record_not_valid_constraint(&mut self, at: &At<'_>, table: &ObjectKey, constraint: &TableConstraint) {
+        let name = match constraint {
+            TableConstraint::ForeignKey(fk) => fk.name.as_ref(),
+            TableConstraint::Check(check) => check.name.as_ref(),
+            _ => None,
+        };
+        if let Some(name) = name
+            && let Some(table) = self.existing_or_resolved(at, ObjectKind::Table, table)
+        {
+            self.not_valid_constraints.push(NotValidConstraint {
+                table,
+                name: ObjectKey::from_ident(name).name().to_string(),
+                transaction: at.transaction,
+                life: Lifetime::new(at),
+            });
         }
     }
 

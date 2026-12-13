@@ -101,7 +101,7 @@ impl LintRule for UnanalyzableQuery {
 }
 
 /// `SC-PARSE04` — a PostgreSQL maintenance statement (`REINDEX`, `CLUSTER`,
-/// `DO`, `CREATE PUBLICATION`, `VACUUM` with an option list) that the SQL
+/// `DO`, `CREATE PUBLICATION`, `DROP INDEX CONCURRENTLY`, `VACUUM` with an option list) that the SQL
 /// parser has no grammar for, so `scythe audit` kept it as source text and the
 /// built-in rules never examined it.
 ///

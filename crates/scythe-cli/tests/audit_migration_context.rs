@@ -294,6 +294,43 @@ fn statements_the_parser_cannot_read_are_flagged_by_mig22_inside_a_transaction()
 }
 
 #[test]
+fn drop_index_concurrently_outside_a_transaction_is_an_unanalysed_statement_not_a_parse_failure() {
+    let sql = "SET lock_timeout = '5s';\nDROP INDEX CONCURRENTLY orders_status_idx;\n";
+    let findings = audit_json(sql, None);
+    assert_eq!(lines_of(&findings, "SC-PARSE04"), vec![2], "{findings:?}");
+    for rule in ["SC-PARSE01", "SC-MIG20", "SC-MIG22", "SC-MIG28"] {
+        assert!(lines_of(&findings, rule).is_empty(), "{rule}: {findings:?}");
+    }
+    let without_timeout = audit_json("DROP INDEX CONCURRENTLY orders_status_idx;\n", None);
+    assert_eq!(lines_of(&without_timeout, "SC-MIG20"), vec![1], "{without_timeout:?}");
+    assert!(lines_of(&without_timeout, "SC-PARSE01").is_empty());
+}
+
+#[test]
+fn an_index_dropped_concurrently_is_no_longer_an_index_of_a_new_table() {
+    let sql = "CREATE TABLE orders (id BIGINT, status TEXT);\nCREATE INDEX orders_status_idx ON orders (status);\n\
+               REINDEX INDEX orders_status_idx;\nDROP INDEX CONCURRENTLY orders_status_idx;\n\
+               REINDEX INDEX orders_status_idx;\n";
+    let findings = audit_json(sql, None);
+    assert_eq!(lines_of(&findings, "SC-MIG29"), vec![5], "{findings:?}");
+}
+
+#[test]
+fn the_indexes_of_constraints_on_a_table_created_in_the_file_are_exempt_like_explicit_ones() {
+    let created = "CREATE TABLE orders (id BIGINT PRIMARY KEY, slug TEXT UNIQUE, a INT, b INT, UNIQUE (a, b));\n\
+                   ALTER TABLE orders ADD CONSTRAINT orders_slug_uq UNIQUE (slug);\n\
+                   REINDEX INDEX orders_pkey;\nREINDEX INDEX orders_slug_key;\nREINDEX INDEX orders_a_b_key;\n\
+                   REINDEX INDEX orders_slug_uq;\n";
+    let findings = audit_json(created, None);
+    for rule in ["SC-MIG20", "SC-MIG29"] {
+        assert!(lines_of(&findings, rule).is_empty(), "{rule}: {findings:?}");
+    }
+    let existing = audit_json("REINDEX INDEX orders_pkey;\n", None);
+    assert_eq!(lines_of(&existing, "SC-MIG29"), vec![1], "{existing:?}");
+    assert_eq!(lines_of(&existing, "SC-MIG20"), vec![1], "{existing:?}");
+}
+
+#[test]
 fn transaction_state_survives_a_parse_failure_between_begin_and_commit() {
     let sql = "BEGIN;\nCREATE FROBNICATE widgets;\nCREATE INDEX CONCURRENTLY orders_status_idx ON orders (status);\n\
                COMMIT;\nCREATE INDEX CONCURRENTLY orders_note_idx ON orders (note);\n";
