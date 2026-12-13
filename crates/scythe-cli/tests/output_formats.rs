@@ -1,5 +1,6 @@
 //! End-to-end checks of the `github`, `junit`, `gitlab` and `gcc` output
-//! formats for `scythe lint` and `scythe audit` (issue #351).
+//! formats for `scythe lint` and `scythe audit` (issue #351), plus the
+//! `--format` validation shared with `scythe check` and `scythe inspect`.
 //!
 //! The fixtures yield one error and one warning per command, so the error and
 //! warning mappings (GitHub `::error`/`::warning`, GitLab `major`/`minor`,
@@ -250,7 +251,7 @@ fn absolute_paths_under_the_working_directory_are_printed_relative() {
 
 #[test]
 fn invalid_format_lists_the_accepted_formats() {
-    for command in ["lint", "audit"] {
+    for command in ["lint", "audit", "check", "inspect"] {
         let dir = project();
         let output = run(&dir, command, "xml");
         let stderr = stderr(&output);
@@ -261,4 +262,28 @@ fn invalid_format_lists_the_accepted_formats() {
         );
         assert_eq!(stdout(&output), "");
     }
+}
+
+#[test]
+fn output_flag_writes_the_report_to_the_file_instead_of_stdout() {
+    let dir = project();
+    let output = Command::cargo_bin("scythe")
+        .expect("scythe binary must exist")
+        .current_dir(dir.path())
+        .env_remove("DATABASE_URL")
+        .env_remove("SCYTHE_DATABASE_URL")
+        .args([
+            "lint",
+            "--config",
+            "lint.toml",
+            "--format",
+            "gcc",
+            "--output",
+            "report.txt",
+        ])
+        .output()
+        .expect("run scythe");
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(EXIT_FINDINGS));
+    assert_eq!(fs::read_to_string(dir.path().join("report.txt")).unwrap(), LINT_GCC);
 }

@@ -144,8 +144,7 @@ struct ResolvedConfig {
     exclude: Vec<String>,
 }
 
-/// The `[fmt]` table of `scythe.toml`. Unknown keys are rejected so a
-/// misspelled `excludes` cannot silently format everything.
+// Unknown keys are rejected so a misspelled `excludes` cannot silently format everything.
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MinFmtConfig {
@@ -153,15 +152,9 @@ struct MinFmtConfig {
     exclude: Vec<String>,
 }
 
-/// Glob patterns naming the files `fmt` leaves untouched.
-///
-/// Patterns resolve relative to the config file's directory exactly like
-/// `schema`/`queries` globs; `*` does not cross `/` and `**` does, so
-/// `migrations/*.sql` skips one directory level while `migrations/**` skips
-/// the whole tree. Patterns and files are made absolute against the working
-/// directory and compared after [`normalize_lexically`], so `./a/b.sql`,
-/// `a/./b.sql`, `x/../a/b.sql` and `<cwd>/a/b.sql` are the same path, whether
-/// a file was resolved from the config or named on the command line.
+// Patterns resolve relative to the config file's directory; `*` does not cross
+// `/` and `**` does, so `migrations/*.sql` skips one directory level while
+// `migrations/**` skips the whole tree.
 struct ExcludeMatcher {
     patterns: Vec<glob::Pattern>,
     cwd: PathBuf,
@@ -198,19 +191,14 @@ impl ExcludeMatcher {
             .any(|pattern| pattern.matches_with(&absolute, Self::OPTIONS))
     }
 
-    /// Keep the files no pattern excludes, in their original order and spelling.
     fn retain(&self, files: Vec<String>) -> Vec<String> {
         files.into_iter().filter(|file| !self.excludes(file)).collect()
     }
 }
 
-/// Drop `.` segments and empty segments (including a leading `./`) and
-/// resolve `x/..` without touching the filesystem. A leading `/` is kept; a
-/// `..` with nothing to cancel is kept in a relative path and dropped in an
-/// absolute one, since `/..` is `/`.
-///
-/// Every segment is a plain name, glob metacharacters included: `a/*/../b`
-/// collapses to `a/b` even though `*` could match more than one directory.
+// Resolves `.` and `x/..` without touching the filesystem. Every segment is a
+// plain name, glob metacharacters included: `a/*/../b` collapses to `a/b` even
+// though `*` could match more than one directory.
 fn normalize_lexically(path: &str) -> String {
     let absolute = path.starts_with('/');
     let mut segments: Vec<&str> = Vec::new();
@@ -227,38 +215,40 @@ fn normalize_lexically(path: &str) -> String {
     if absolute { format!("/{joined}") } else { joined }
 }
 
+// The slice of `scythe.toml` that `fmt` reads, shared by config and
+// explicit-file mode.
+#[derive(serde::Deserialize)]
+struct MinConfig {
+    #[serde(default)]
+    sql: Vec<MinSqlConfig>,
+    #[serde(default)]
+    lint: Option<scythe_lint::types::LintConfig>,
+    #[serde(default)]
+    fmt: MinFmtConfig,
+}
+
+#[derive(serde::Deserialize)]
+struct MinSqlConfig {
+    // Falls back to the block's array index when the block has no `name`.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    queries: Vec<String>,
+    #[serde(default)]
+    schema: Vec<String>,
+}
+
+fn parse_min_config(config_str: &str, config_path: &str) -> Result<MinConfig, String> {
+    toml::from_str(config_str).map_err(|e| format!("failed to parse config '{config_path}': {e}"))
+}
+
 /// Resolve SQL query files and dialect from the scythe config.
 fn resolve_files_from_config(config_path: &str) -> Result<ResolvedConfig, Box<dyn std::error::Error>> {
-    use serde::Deserialize;
-
-    #[derive(Deserialize)]
-    struct MinConfig {
-        sql: Vec<MinSqlConfig>,
-        #[serde(default)]
-        lint: Option<scythe_lint::types::LintConfig>,
-        #[serde(default)]
-        fmt: MinFmtConfig,
-    }
-
-    #[derive(Deserialize)]
-    struct MinSqlConfig {
-        /// Falls back to the block's array index (matching every other
-        /// command's `[sql[N]]` label) when a block predates the required
-        /// `name` field or is otherwise malformed enough that this narrow,
-        /// partial-projection struct still deserializes it.
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        engine: Option<String>,
-        queries: Vec<String>,
-        #[serde(default)]
-        schema: Vec<String>,
-    }
-
     let config_str =
         std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{}': {}", config_path, e))?;
-    let config: MinConfig =
-        toml::from_str(&config_str).map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
+    let config = parse_min_config(&config_str, config_path)?;
 
     let dialect = config
         .sql
@@ -272,9 +262,6 @@ fn resolve_files_from_config(config_path: &str) -> Result<ResolvedConfig, Box<dy
 
     let mut all_files = Vec::new();
     for (idx, sql_config) in config.sql.iter().enumerate() {
-        // Uses the block's own `name`, like `audit`/`check`/`lint`'s
-        // `[{sql_config.name}] ...` labels, instead of the positional
-        // `[sql[{idx}]]` every other command replaced years ago -- #212.
         let label = sql_config.name.clone().unwrap_or_else(|| format!("sql[{idx}]"));
         all_files.extend(resolve_globs(
             &sql_config.queries,
@@ -296,43 +283,22 @@ fn resolve_files_from_config(config_path: &str) -> Result<ResolvedConfig, Box<dy
     })
 }
 
-/// What explicit-file mode takes from `scythe.toml`: `[lint.sqruff]` and
-/// `[fmt] exclude`.
 #[derive(Default)]
 struct ExplicitModeSettings {
     sqruff_config: Option<SqruffConfig>,
     exclude: Vec<String>,
 }
 
-/// Read `[lint.sqruff]` and `[fmt]` out of `scythe.toml` for explicit-file
-/// mode, when a config file is present.
-///
-/// Returns the defaults -- not an error -- when `config_path` does not exist,
-/// mirroring `dialect_from_config`'s own tolerance for a missing config:
-/// `scythe fmt some/file.sql` with no `scythe.toml` at all is a valid,
-/// unaffected mode, and must keep behaving exactly as it did before this
-/// function existed. When the config *does* exist, `[fmt]` is parsed like in
-/// config mode, so a misspelled key fails here too. Only the top-level
-/// `[lint]` and `[fmt]` tables are read -- unlike `resolve_files_from_config`,
-/// this has no need of `[[sql]]` at all, since neither is scoped to a block.
+// A missing config file yields the defaults rather than an error, so
+// `scythe fmt some/file.sql` works without a `scythe.toml`; an existing one is
+// parsed like in config mode, so a misspelled `[fmt]` key fails here too.
 fn explicit_mode_settings(config_path: &str) -> Result<ExplicitModeSettings, String> {
-    use serde::Deserialize;
-
-    #[derive(Deserialize)]
-    struct MinConfig {
-        #[serde(default)]
-        lint: Option<scythe_lint::types::LintConfig>,
-        #[serde(default)]
-        fmt: MinFmtConfig,
-    }
-
     let config_str = match std::fs::read_to_string(config_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExplicitModeSettings::default()),
         Err(e) => return Err(format!("failed to read config '{config_path}': {e}")),
     };
-    let config: MinConfig =
-        toml::from_str(&config_str).map_err(|e| format!("failed to parse config '{config_path}': {e}"))?;
+    let config = parse_min_config(&config_str, config_path)?;
 
     Ok(ExplicitModeSettings {
         sqruff_config: config.lint.and_then(|lc| lc.sqruff),
@@ -527,5 +493,29 @@ mod tests {
         let settings = explicit_mode_settings("/nonexistent-dir/scythe.toml").unwrap();
         assert!(settings.sqruff_config.is_none());
         assert!(settings.exclude.is_empty());
+    }
+
+    #[test]
+    fn parse_min_config_reads_sql_lint_and_fmt_in_one_pass() {
+        let config = parse_min_config(
+            "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nqueries = [\"q/*.sql\"]\n\n\
+             [fmt]\nexclude = [\"migrations/**\"]\n",
+            "scythe.toml",
+        )
+        .unwrap();
+        assert_eq!(config.sql.len(), 1);
+        assert_eq!(config.sql[0].name.as_deref(), Some("main"));
+        assert_eq!(config.sql[0].queries, vec!["q/*.sql".to_string()]);
+        assert!(config.lint.is_none());
+        assert_eq!(config.fmt.exclude, vec!["migrations/**".to_string()]);
+    }
+
+    #[test]
+    fn parse_min_config_names_the_file_and_the_unknown_fmt_key() {
+        let err = parse_min_config("[fmt]\nexcludes = []\n", "proj/scythe.toml")
+            .err()
+            .expect("unknown key must fail");
+        assert!(err.starts_with("failed to parse config 'proj/scythe.toml':"), "{err}");
+        assert!(err.contains("unknown field `excludes`"), "{err}");
     }
 }

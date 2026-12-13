@@ -147,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_input_is_an_empty_report() {
+    fn empty_input_emits_one_passing_case() {
         assert_eq!(
             render(&[]),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn only_off_findings_is_the_clean_report() {
+    fn only_off_findings_emit_one_passing_case() {
         let off = finding("q.sql", "SC-X01", Severity::Off, "hidden");
         assert_eq!(render(&[off]), render(&[]));
     }
