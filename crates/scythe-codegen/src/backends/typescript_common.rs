@@ -1306,8 +1306,9 @@ pub fn wrap_final_return_in_parse(body: &str, parser: &str) -> Result<String, Sc
 /// types the placeholder `int64` (`bigint`) -- so a driver that returns `int8` as a string would
 /// otherwise force a `string` parameter on `LIMIT $1`. A placeholder that is also compared or
 /// assigned elsewhere (`WHERE id >= $1 LIMIT $1`) is a real int8 value too and is not listed: its
-/// parameter keeps the configured int8 type. `LIMIT ALL`, a literal count and an expression
-/// (`LIMIT LEAST($1, 100)`) bind no placeholder directly and yield nothing.
+/// parameter keeps the configured int8 type. The operand may carry a cast, `$1::bigint` or
+/// `CAST($1 AS bigint)`. `LIMIT ALL`, a literal count and an expression (`LIMIT LEAST($1, 100)`)
+/// bind no placeholder directly and yield nothing.
 ///
 /// Comments, string literals, quoted identifiers and dollar-quoted bodies are blanked first, so
 /// text inside them never counts.
@@ -1321,7 +1322,7 @@ pub fn limit_offset_param_positions(sql: &str) -> Vec<i64> {
             "fetch" if tokens.get(index + 1).is_some_and(|next| is_fetch_direction(next)) => index + 2,
             _ => continue,
         };
-        if let Some(position) = tokens.get(operand).and_then(|operand| placeholder_position(operand)) {
+        if let Some(position) = row_count_placeholder(&tokens, operand) {
             bound.push(position);
         }
     }
@@ -1337,6 +1338,27 @@ pub fn limit_offset_param_positions(sql: &str) -> Vec<i64> {
     exclusive
 }
 
+/// Integer type names a row count may be cast to with `CAST($N AS <type>)`.
+const ROW_COUNT_CAST_TYPES: [&str; 7] = ["bigint", "int8", "integer", "int", "int4", "smallint", "int2"];
+
+/// The position of the placeholder `tokens[operand..]` starts with as a row count: `$N`
+/// (`$N::bigint` included, as the `::` cast leaves `$N` first) or `CAST($N AS <integer type>)`.
+fn row_count_placeholder(tokens: &[&str], operand: usize) -> Option<i64> {
+    let token = tokens.get(operand)?;
+    if !token.eq_ignore_ascii_case("cast") {
+        return placeholder_position(token);
+    }
+    let [open, placeholder, as_keyword, target] = tokens.get(operand + 1..operand + 5)? else {
+        return None;
+    };
+    let is_cast = *open == "("
+        && as_keyword.eq_ignore_ascii_case("as")
+        && ROW_COUNT_CAST_TYPES
+            .iter()
+            .any(|name| target.eq_ignore_ascii_case(name));
+    is_cast.then(|| placeholder_position(placeholder)).flatten()
+}
+
 /// Whether `token` is the `FIRST` or `NEXT` of a `FETCH FIRST|NEXT <count> ROWS` clause.
 fn is_fetch_direction(token: &str) -> bool {
     token.eq_ignore_ascii_case("first") || token.eq_ignore_ascii_case("next")
@@ -1347,7 +1369,8 @@ fn placeholder_position(token: &str) -> Option<i64> {
     token.strip_prefix('$')?.parse().ok()
 }
 
-/// Split masked SQL into words (`[A-Za-z0-9_]+`), placeholders (`$N`) and single punctuation
+/// Split masked SQL into words (`[A-Za-z0-9_]+`, which may also hold `$` after their first
+/// character, as in the identifier `price$1`), placeholders (`$N`) and single punctuation
 /// characters; whitespace separates tokens and is dropped.
 fn sql_tokens(masked: &str) -> Vec<&str> {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -1360,7 +1383,7 @@ fn sql_tokens(masked: &str) -> Vec<&str> {
         let mut end = start + c.len_utf8();
         if is_word(c) || c == '$' {
             while let Some(&(next, n)) = chars.peek() {
-                if !is_word(n) {
+                if !(is_word(n) || (c != '$' && n == '$')) {
                     break;
                 }
                 end = next + n.len_utf8();
@@ -2231,7 +2254,7 @@ mod tests {
 
     #[test]
     fn limit_offset_param_positions_finds_the_bound_placeholders() {
-        let cases: [(&str, Vec<i64>); 25] = [
+        let cases: [(&str, Vec<i64>); 31] = [
             ("SELECT id FROM users LIMIT $1", vec![1]),
             ("SELECT id FROM users ORDER BY id LIMIT $2 OFFSET $3", vec![2, 3]),
             ("select id from users limit  $10", vec![10]),
@@ -2260,6 +2283,15 @@ mod tests {
             ("SELECT id FROM users WHERE id >= $1 LIMIT $2", vec![2]),
             ("SELECT id FROM users LIMIT $1 OFFSET $1", vec![1]),
             ("SELECT id FROM users WHERE id < $2 LIMIT $1 OFFSET $2", vec![1]),
+            ("SELECT id FROM users LIMIT CAST($1 AS bigint)", vec![1]),
+            (
+                "SELECT id FROM users LIMIT cast($1 as INT8) OFFSET CAST($2 AS integer)",
+                vec![1, 2],
+            ),
+            ("SELECT id FROM users FETCH FIRST CAST($1 AS bigint) ROWS ONLY", vec![1]),
+            ("SELECT id FROM users WHERE id >= $1 LIMIT CAST($1 AS bigint)", vec![]),
+            ("SELECT id FROM users LIMIT CAST($1 AS text)", vec![]),
+            ("SELECT price$1 FROM products LIMIT $1", vec![1]),
         ];
         for (sql, expected) in cases {
             let mut positions = limit_offset_param_positions(sql);

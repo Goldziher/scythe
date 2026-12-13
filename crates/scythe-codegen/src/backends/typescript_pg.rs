@@ -516,6 +516,9 @@ pub struct TypescriptPgBackend {
     /// Opt-in: the schemas describe the manifest's types, so a column whose
     /// driver value differs from them would start to throw.
     zod_parse: bool,
+    /// Whether `zod_parse` added [`ZOD_IMPORT_NAME`] to the manifest's reserved bindings, so that
+    /// switching it off removes exactly that reservation and leaves one the manifest brought.
+    zod_binding_reserved: bool,
 }
 
 impl TypescriptPgBackend {
@@ -544,6 +547,7 @@ impl TypescriptPgBackend {
             bigint: TsBigint::default(),
             batch_transaction: TsBatchTransaction::default(),
             zod_parse: false,
+            zod_binding_reserved: false,
         })
     }
 
@@ -552,6 +556,22 @@ impl TypescriptPgBackend {
         let mut backend = Self::new(engine)?;
         backend.js_mode = true;
         Ok(backend)
+    }
+
+    /// Make the manifest mangle a parameter called [`ZOD_IMPORT_NAME`] while `zod_parse` is on, so
+    /// it cannot shadow the Zod import a parsing query function refers to, and undo exactly that
+    /// reservation once it is off.
+    fn sync_zod_binding_reservation(&mut self) {
+        let reserved = &mut self.manifest.naming.reserved_bindings;
+        if self.zod_parse {
+            if !reserved.iter().any(|name| name == ZOD_IMPORT_NAME) {
+                reserved.push(ZOD_IMPORT_NAME.to_string());
+                self.zod_binding_reserved = true;
+            }
+        } else if self.zod_binding_reserved {
+            reserved.retain(|name| name != ZOD_IMPORT_NAME);
+            self.zod_binding_reserved = false;
+        }
     }
 
     fn write_batch_open(&self, out: &mut String) {
@@ -608,13 +628,6 @@ impl TypescriptPgBackend {
 /// The identifier the generated module imports Zod as. A query function that parses its rows
 /// refers to it, so no parameter of that function may take the name.
 const ZOD_IMPORT_NAME: &str = "z";
-
-/// Make `naming` mangle a parameter called `name`, so it cannot shadow a module-level binding.
-fn reserve_binding(naming: &mut scythe_backend::naming::NamingConfig, name: &str) {
-    if !naming.reserved_bindings.iter().any(|reserved| reserved == name) {
-        naming.reserved_bindings.push(name.to_string());
-    }
-}
 
 /// Type the parameters that bound a row count (`LIMIT $N`, `OFFSET $N`, `FETCH FIRST $N ROWS`)
 /// as a plain `number`, whatever `bigint` is set to (#326).
@@ -1336,44 +1349,48 @@ impl CodegenBackend for TypescriptPgBackend {
             options,
         )?;
 
-        if let Some(value) = options.get("row_type") {
-            self.row_type = TsRowType::from_option(value)?;
-        }
-        if let Some(value) = options.get("outer_join_unions") {
-            self.outer_join_unions = parse_bool_option("outer_join_unions", value)?;
-        }
-        if let Some(value) = options.get("structs_only") {
-            self.structs_only = parse_bool_option("structs_only", value)?;
-        }
-        if let Some(value) = options.get("field_case") {
-            self.field_case = TsFieldCase::from_option(value)?;
-            self.manifest.naming.field_case = value.clone();
-        }
-        if let Some(value) = options.get("bigint") {
-            self.bigint = TsBigint::from_option(value)?;
-            self.manifest
-                .types
-                .scalars
-                .insert("int64".to_string(), self.bigint.manifest_type().to_string());
-        }
-        if let Some(value) = options.get("batch_transaction") {
-            self.batch_transaction = TsBatchTransaction::from_option(value)?;
-        }
+        // Every option is parsed and checked against the others before any of them is applied, so a
+        // rejected update leaves the backend exactly as it was.
+        let row_type = options
+            .get("row_type")
+            .map(|value| TsRowType::from_option(value))
+            .transpose()?
+            .unwrap_or(self.row_type);
+        let outer_join_unions = options
+            .get("outer_join_unions")
+            .map(|value| parse_bool_option("outer_join_unions", value))
+            .transpose()?
+            .unwrap_or(self.outer_join_unions);
+        let structs_only = options
+            .get("structs_only")
+            .map(|value| parse_bool_option("structs_only", value))
+            .transpose()?
+            .unwrap_or(self.structs_only);
+        let field_case = options
+            .get("field_case")
+            .map(|value| TsFieldCase::from_option(value))
+            .transpose()?
+            .unwrap_or(self.field_case);
+        let bigint = options
+            .get("bigint")
+            .map(|value| TsBigint::from_option(value))
+            .transpose()?;
+        let batch_transaction = options
+            .get("batch_transaction")
+            .map(|value| TsBatchTransaction::from_option(value))
+            .transpose()?
+            .unwrap_or(self.batch_transaction);
         let zod_parse = options
             .get("zod_parse")
             .map(|value| parse_bool_option("zod_parse", value))
             .transpose()?
             .unwrap_or(self.zod_parse);
-        if zod_parse && self.row_type != TsRowType::Zod {
+        if zod_parse && row_type != TsRowType::Zod {
             return Err(ScytheError::new(
                 ErrorCode::InvalidConfig,
                 "zod_parse = true needs row_type = \"zod\": there is no schema to parse rows with otherwise"
                     .to_string(),
             ));
-        }
-        self.zod_parse = zod_parse;
-        if zod_parse {
-            reserve_binding(&mut self.manifest.naming, ZOD_IMPORT_NAME);
         }
 
         // Plain `.js` has no `type`/`interface` alias syntax and no `as T`
@@ -1384,7 +1401,7 @@ impl CodegenBackend for TypescriptPgBackend {
         // manifest that requests one of these an explicit, caught error
         // instead of quietly emitting `typescript-pg`'s default shape.
         if self.js_mode {
-            if self.row_type == TsRowType::Zod {
+            if row_type == TsRowType::Zod {
                 return Err(ScytheError::new(
                     ErrorCode::InternalError,
                     "javascript-pg does not support row_type = \"zod\": the inferred `export type X = \
@@ -1393,7 +1410,7 @@ impl CodegenBackend for TypescriptPgBackend {
                         .to_string(),
                 ));
             }
-            if self.outer_join_unions {
+            if outer_join_unions {
                 return Err(ScytheError::new(
                     ErrorCode::InternalError,
                     "javascript-pg does not support outer_join_unions: the discriminated union is a \
@@ -1402,7 +1419,7 @@ impl CodegenBackend for TypescriptPgBackend {
                         .to_string(),
                 ));
             }
-            if self.field_case == TsFieldCase::Camel {
+            if field_case == TsFieldCase::Camel {
                 return Err(ScytheError::new(
                     ErrorCode::InternalError,
                     "javascript-pg does not support field_case = \"camelCase\": the field remap needs a \
@@ -1411,6 +1428,24 @@ impl CodegenBackend for TypescriptPgBackend {
                 ));
             }
         }
+
+        self.row_type = row_type;
+        self.outer_join_unions = outer_join_unions;
+        self.structs_only = structs_only;
+        self.field_case = field_case;
+        if let Some(value) = options.get("field_case") {
+            self.manifest.naming.field_case = value.clone();
+        }
+        if let Some(bigint) = bigint {
+            self.bigint = bigint;
+            self.manifest
+                .types
+                .scalars
+                .insert("int64".to_string(), bigint.manifest_type().to_string());
+        }
+        self.batch_transaction = batch_transaction;
+        self.zod_parse = zod_parse;
+        self.sync_zod_binding_reservation();
         Ok(())
     }
 }
@@ -3180,6 +3215,15 @@ export function registerScytheTypeParsers(parsers) {
                 "SELECT id FROM users WHERE id >= $1 LIMIT $2 OFFSET $3",
                 [false, true, true],
             ),
+            (
+                "SELECT id FROM users WHERE id > $1 LIMIT CAST($2 AS bigint) OFFSET CAST($3 AS int8)",
+                [false, true, true],
+            ),
+            (
+                "SELECT id FROM users WHERE id >= $1 LIMIT CAST($1 AS bigint)",
+                [false, false, false],
+            ),
+            ("SELECT price$1 FROM products LIMIT $1", [true, false, false]),
         ];
         let backend = TypescriptPgBackend::new("postgresql").unwrap();
         for (sql, are_numbers) in cases {
@@ -3489,6 +3533,80 @@ export function registerScytheTypeParsers(parsers) {
 
         let many = query_fn_for(&backend, "ListUsers", QueryCommand::Many);
         assert!(!many.contains(".parse("), "got:\n{many}");
+    }
+
+    fn option_map(options: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        options
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    /// A rejected update leaves every option as it was, not only the ones checked first.
+    #[test]
+    fn test_a_rejected_options_update_changes_nothing() {
+        let mut backend = backend_with(&[("row_type", "zod"), ("zod_parse", "true")]);
+        backend
+            .apply_options(&option_map(&[("row_type", "interface")]))
+            .expect_err("zod_parse is still on, so the interface row type must be rejected");
+
+        let row = crate::generate_with_backend(&users_query("GetUser", QueryCommand::One), &backend)
+            .unwrap()
+            .row_struct
+            .unwrap();
+        assert!(row.contains("z.object("), "the zod row type must be kept, got:\n{row}");
+
+        let mut backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let field_case = backend.manifest().naming.field_case.clone();
+        backend
+            .apply_options(&option_map(&[("field_case", "camelCase"), ("zod_parse", "true")]))
+            .expect_err("zod_parse needs the zod row type");
+        assert_eq!(backend.manifest().naming.field_case, field_case);
+    }
+
+    #[test]
+    fn test_switching_the_row_type_and_zod_parse_together_is_accepted() {
+        let mut backend = backend_with(&[("row_type", "zod"), ("zod_parse", "true")]);
+
+        backend
+            .apply_options(&option_map(&[("row_type", "interface"), ("zod_parse", "false")]))
+            .unwrap();
+
+        let result = crate::generate_with_backend(&users_query("GetUser", QueryCommand::One), &backend).unwrap();
+        assert!(result.row_struct.unwrap().contains("export interface"));
+        assert!(!result.query_fn.unwrap().contains(".parse("));
+    }
+
+    /// Turning `zod_parse` off again leaves a parameter called `z` alone, exactly as a backend that
+    /// never turned it on, and keeps a reservation the manifest itself brought.
+    #[test]
+    fn test_turning_zod_parse_off_undoes_only_its_own_reservation() {
+        let query = paged_query("SELECT id FROM users WHERE id = $1", ["z", "b", "c"]);
+        for (manifest_reserves_z, expected, rejected) in
+            [(false, "z: string", "z_: string"), (true, "z_: string", "z: string")]
+        {
+            let mut backend = TypescriptPgBackend::new("postgresql").unwrap();
+            if manifest_reserves_z {
+                backend.manifest_mut().naming.reserved_bindings.push("z".to_string());
+            }
+            backend
+                .apply_options(&option_map(&[("row_type", "zod"), ("zod_parse", "true")]))
+                .unwrap();
+            backend.apply_options(&option_map(&[("zod_parse", "false")])).unwrap();
+
+            let query_fn = crate::generate_with_backend(&query, &backend)
+                .unwrap()
+                .query_fn
+                .unwrap();
+            assert!(
+                query_fn.contains(expected),
+                "manifest reserves z: {manifest_reserves_z}\n{query_fn}"
+            );
+            assert!(
+                !query_fn.contains(rejected),
+                "manifest reserves z: {manifest_reserves_z}\n{query_fn}"
+            );
+        }
     }
 
     #[test]

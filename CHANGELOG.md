@@ -62,16 +62,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolve on disk, so `gen` and `gen/sub/..` collide.
 - `scythe check` reports (SC-PRV08) a generated per-file module that no query
   file maps to any more, such as the one a moved query file leaves behind.
+  A per-file module's `queries=` fingerprint also covers the queries assigned to
+  it, so two query files that swap their contents report drift on both modules.
+  Cleanup compares files by where they resolve on disk, so a module another target
+  wrote under a different spelling of its directory is kept.
 - `typescript-pg` and `typescript-kysely` export the composite `encode<Name>`
   function, so a per-file query module can import it from `_common.ts`.
 - `typescript-pg` with `zod_parse = true` binds a parameter named `z` as `z_`, so
-  it cannot shadow the Zod import.
+  it cannot shadow the Zod import; turning `zod_parse` off again undoes that
+  reservation (a reservation the manifest brought stays). A rejected option update,
+  such as `row_type = "interface"` while `zod_parse` is on, changes nothing, and
+  `row_type = "interface"` with `zod_parse = false` in one update is accepted.
+- `zod_parse` validates a row's scalar, array and nullable columns only: the
+  elements of a nested `json_agg(...)` array, a `row_to_json(...)` object and a
+  composite column are typed with `z.custom<T>()` and are not checked at runtime.
 - `-- @row` rejects names TypeScript cannot declare a type under (`class`,
-  `string`, ...) with an error naming the query.
+  `string`, ...) with an error naming the query, and names the generated module
+  already imports or declares (`PoolClient` with `typescript-pg`). A named row
+  that shares its name with a composite type, or whose `row_type = "zod"` schema
+  (`<row>Schema`) shares it with a query function, fails generation with an error
+  naming both declarations.
 - `typescript-pg`: a placeholder that is both compared and used as a row count
   (`WHERE id >= $1 LIMIT $1`) keeps its int8 type instead of becoming `number`;
   a PostgreSQL `E'...'` string with an escaped quote no longer hides a later
-  `LIMIT $N` from that detection.
+  `LIMIT $N` from that detection. `LIMIT CAST($1 AS bigint)` is typed like
+  `LIMIT $1::bigint`, and an identifier such as `price$1` is no longer read as a
+  placeholder.
 - `output_layout = "per_file"` no longer mistakes the contents of a multi-line SQL
   literal, or a non-ASCII enum name such as `État`, for imports and exports when
   it splits modules.
@@ -81,7 +97,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scythe generate` reads, analyzes and (under `--strict`) lints every `[[sql]]` block before it
   writes anything, with or without `--strict`. Schema loading for all blocks now happens first, and
   an analysis error in a later block writes nothing instead of leaving the earlier blocks' files
-  behind.
+  behind. Every target of every block is also resolved, and every destination claimed, before the
+  first file is written, so a destination clash or a misconfigured target in a later block writes
+  nothing either.
 - Generated parameter names change in two cases. A placeholder that is a direct argument of a
   function compared with a column (`lower($1::text) = email`) is now named after the column
   (`email`) instead of `p1`; a placeholder compared with a literal, or with no column at all

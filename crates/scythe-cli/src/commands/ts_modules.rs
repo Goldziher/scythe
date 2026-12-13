@@ -84,11 +84,12 @@ pub(super) fn prune_unused_imports(module: &str) -> String {
 /// The statement is `import type { ... }` when every name is a type, and otherwise an `import`
 /// whose type names carry an inline `type` modifier -- both stay valid under
 /// `verbatimModuleSyntax`. A name exported as both a type and a value (a schema library's
-/// `const Status` with `type Status`) is imported once, as the value, which brings the type along. A name mentioned only in a comment or string is not imported.
+/// `const Status` with `type Status`) is imported once, as the value, which brings the type along. A name
+/// that only appears in a comment, a string or as a property key (see [`references_name`]) is not imported.
 pub(super) fn import_shared_declarations(module: &str, shared_exports: &[ExportedName], specifier: &str) -> String {
     let code = mask_code(module);
     let mut used: BTreeMap<&str, bool> = BTreeMap::new();
-    for (name, is_type) in shared_exports.iter().filter(|(name, _)| contains_word(&code, name)) {
+    for (name, is_type) in shared_exports.iter().filter(|(name, _)| references_name(&code, name)) {
         let only_types = used.entry(name).or_insert(true);
         *only_types &= *is_type;
     }
@@ -127,13 +128,41 @@ fn is_identifier_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-/// Whether `word` occurs in `text` as a whole identifier.
-fn contains_word(text: &str, word: &str) -> bool {
-    text.match_indices(word).any(|(start, _)| {
-        let before = text[..start].chars().next_back();
-        let after = text[start + word.len()..].chars().next();
-        before.is_none_or(|c| !is_identifier_char(c)) && after.is_none_or(|c| !is_identifier_char(c))
+/// Whether `word` occurs in `code` as a reference to the binding of that name, rather than as a
+/// property key (`{ word: 1 }`, `interface X { word?: T }`, a parameter `(word: T)`) or as a member
+/// of another expression (`row.word`, `row?.word`). A spread (`...word`) and a shorthand property
+/// (`{ word }`) do reference it.
+///
+/// `code` is masked (see [`mask_code`]). The two exclusions are read from the characters around the
+/// occurrence, which is exact for the declarations scythe generates: a key follows `{`, `,`, `;` or
+/// `(` and is followed by `:` or `?:`, whereas the `:` after a ternary's consequent follows a `?`.
+fn references_name(code: &str, word: &str) -> bool {
+    code.match_indices(word).any(|(start, _)| {
+        let before = &code[..start];
+        let after = &code[start + word.len()..];
+        let is_whole_word = before.chars().next_back().is_none_or(|c| !is_identifier_char(c))
+            && after.chars().next().is_none_or(|c| !is_identifier_char(c));
+        is_whole_word && !is_member_access(before) && !is_property_key(before, after)
     })
+}
+
+/// Whether text ending in `before` leaves the next identifier a member of an expression (`a.`), as
+/// opposed to a spread (`...`).
+fn is_member_access(before: &str) -> bool {
+    let before = before.trim_end();
+    before.ends_with('.') && !before.ends_with("...")
+}
+
+/// Whether an identifier between `before` and `after` is a property key or parameter name: it
+/// opens a member (after `{`, `,`, `;`, `(` or at the start) and is followed by `:` or `?:`.
+fn is_property_key(before: &str, after: &str) -> bool {
+    let opens_member = before
+        .trim_end()
+        .chars()
+        .next_back()
+        .is_none_or(|c| matches!(c, '{' | ',' | ';' | '('));
+    let after = after.trim_start();
+    opens_member && (after.starts_with(':') || after.starts_with("?:"))
 }
 
 /// One name an import statement binds.
@@ -173,7 +202,7 @@ enum Retained {
 
 impl ImportStatement {
     fn retain_used(&self, rest: &str) -> Retained {
-        let used = |local: &str| contains_word(rest, local);
+        let used = |local: &str| references_name(rest, local);
         let default = self.default.clone().filter(|name| used(name));
         let namespace = self.namespace.clone().filter(|name| used(name));
         let named: Vec<&Specifier> = self.named.iter().filter(|specifier| used(&specifier.local)).collect();
@@ -417,6 +446,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_declarations_are_imported_only_where_the_module_references_them() {
+        let shared = [("UserRow".to_string(), true)];
+        let import = "import type { UserRow } from \"./_common.js\";";
+        let cases = [
+            ("interface A {\n\tUserRow: number;\n}\n", false),
+            ("interface A {\n\tid: number;\n\tUserRow?: number;\n}\n", false),
+            ("const a = { UserRow: 1, other: 2 };\n", false),
+            ("function f(UserRow: number) {}\n", false),
+            ("const b = row.UserRow;\nconst c = row?.UserRow;\n", false),
+            ("interface A {\n\tUserRow: UserRow;\n}\n", true),
+            ("const a = flag ? UserRow : other;\n", true),
+            ("const a = { UserRow };\nconst b = { ...UserRow };\n", true),
+            ("function f(): Promise<UserRow> {}\n", true),
+            ("// UserRow\nconst a = \"UserRow\";\n", false),
+        ];
+        for (module, imported) in cases {
+            let result = import_shared_declarations(module, &shared, "./_common.js");
+            assert_eq!(result.contains(import), imported, "{module}");
+            if !imported {
+                assert_eq!(result, module, "{module}");
+            }
+        }
+    }
+
+    #[test]
+    fn pruning_drops_an_import_whose_name_only_appears_as_a_property_key() {
+        let module = "import type { PoolClient } from \"pg\";\n\ninterface A {\n\tPoolClient: number;\n}\n";
+
+        assert_eq!(
+            prune_unused_imports(module),
+            "interface A {\n\tPoolClient: number;\n}\n"
+        );
+    }
+
+    #[test]
     fn exported_names_marks_types_and_values() {
         let module = "export interface UserRow {\n}\nexport type Id = string;\nexport const Ids = {};\n\
                       export async function getUser() {}\nconst hidden = 1;\n";
@@ -439,9 +503,9 @@ mod tests {
         let masked = mask_code(text);
 
         assert_eq!(masked.lines().count(), text.lines().count());
-        assert!(!contains_word(&masked, "Hidden"), "{masked}");
-        assert!(contains_word(&masked, "Shown"), "{masked}");
-        assert!(contains_word(&masked, "const"), "{masked}");
+        assert!(!references_name(&masked, "Hidden"), "{masked}");
+        assert!(references_name(&masked, "Shown"), "{masked}");
+        assert!(references_name(&masked, "const"), "{masked}");
     }
 
     #[test]
@@ -449,8 +513,8 @@ mod tests {
         let masked = mask_code("const r = a / b; const s = \"say \\\"Hidden\\\"\"; const t = Kept;\n");
 
         assert!(masked.contains("a / b"), "{masked}");
-        assert!(!contains_word(&masked, "Hidden"), "{masked}");
-        assert!(contains_word(&masked, "Kept"), "{masked}");
+        assert!(!references_name(&masked, "Hidden"), "{masked}");
+        assert!(references_name(&masked, "Kept"), "{masked}");
     }
 
     #[test]
@@ -587,9 +651,9 @@ mod tests {
         let masked = mask_code(text);
 
         assert_eq!(masked.lines().count(), text.lines().count());
-        assert!(!contains_word(&masked, "Hidden"), "{masked}");
+        assert!(!references_name(&masked, "Hidden"), "{masked}");
         for kept in ["Shown", "Kept", "cond", "After"] {
-            assert!(contains_word(&masked, kept), "{kept} in {masked}");
+            assert!(references_name(&masked, kept), "{kept} in {masked}");
         }
     }
 
@@ -660,14 +724,14 @@ mod tests {
     }
 
     #[test]
-    fn contains_word_treats_non_ascii_letters_as_part_of_the_identifier() {
+    fn references_name_treats_non_ascii_letters_as_part_of_the_identifier() {
         let cases = [
             ("let x: \u{c9}tat;", "\u{c9}tat", true),
             ("let x: Pr\u{e9}\u{c9}tat;", "\u{c9}tat", false),
             ("let x: \u{c9}tats;", "\u{c9}tat", false),
         ];
         for (text, word, expected) in cases {
-            assert_eq!(contains_word(text, word), expected, "{text}");
+            assert_eq!(references_name(text, word), expected, "{text}");
         }
     }
 

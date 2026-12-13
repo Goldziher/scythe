@@ -323,7 +323,7 @@ export type GetUserOrdersRow = {
 | `structs_only` | `true`, `false` | `false` | Emit only row types (interfaces/Zod schemas, enums, composites) -- no query functions, no driver import |
 | `field_case` | `snake_case`, `camelCase` | `snake_case` | Case convention for generated row/interface field names and function parameter names. Quoted SQL identifiers keep their literal casing either way |
 | `bigint` (`typescript-pg`) | `string`, `number`, `bigint` | `string` | Type node-postgres `int8` values. The driver returns a string by default; `number` and `bigint` emit an exported `registerScytheTypeParsers(types)` helper to call once at start-up (with `output_layout = "per_file"` it lives in `_common`) |
-| `zod_parse` (`typescript-pg`) | `true`, `false` | `false` | With `row_type = "zod"`, return `Schema.parse(row)` instead of casting the driver result |
+| `zod_parse` (`typescript-pg`) | `true`, `false` | `false` | With `row_type = "zod"`, return `Schema.parse(row)` instead of casting the driver result. Elements of nested JSON shapes and composite columns are not validated |
 | `output_layout` | `single`, `per_file` | `single` | `per_file` writes one module per query file plus `_common.ts`. Not available in `javascript-*` modes |
 | `batch_transaction` (`typescript-pg`) | `savepoint`, `begin`, `none` | `savepoint` | What a `:batch` helper does with the client's transaction. `savepoint` joins the caller's transaction, `begin` opens its own, `none` leaves it entirely to the caller |
 

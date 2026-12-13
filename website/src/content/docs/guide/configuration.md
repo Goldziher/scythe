@@ -447,6 +447,13 @@ types (for example `interval`), so enabling validation on such a column can reje
 (the default) the schema expects the string the driver returns. `zod_parse` without
 `row_type = "zod"` is a configuration error.
 
+Validation covers the row's own scalar, array and nullable columns. The elements of a nested shape
+are not validated: a `json_agg(p.*) AS posts` column is checked to be an array, but its elements, a
+`row_to_json(u.*) AS author` object and a composite-typed column are typed with `z.custom<T>()`,
+which performs no runtime check. An element with a wrong field type therefore passes `parse` and
+reaches the caller typed as the generated interface. Scythe does not generate validators for these
+nested shapes.
+
 ### `output_layout`
 
 TypeScript backends other than the `javascript-*` modes. `"single"` (default) writes one
@@ -460,7 +467,9 @@ shared. Module paths are relative to the static prefix of the `queries` glob (`q
 gives `queries`), so a query file added in a sibling directory never renames an existing module; when
 several globs have different prefixes, the deepest directory all matched files share is used. Two
 query files that map to the same module, or a query file named `_common`, are an error.
-Every module carries its own provenance header, and `scythe check` verifies all of them. It also
+Every module carries its own provenance header, and `scythe check` verifies all of them. A module's
+`queries=` fingerprint covers the whole query set and the queries assigned to that module, so two
+query files that swap their contents report drift on both modules. `scythe check` also
 reports (SC-PRV08) a generated module that no current query file maps to, which is what a moved or
 renamed query file leaves behind until `scythe generate` removes it. An unsupported backend rejects
 the option.
@@ -473,14 +482,17 @@ was not written by this run. That removes
 earlier `single` layout. A file without a provenance header, or one that cannot be read as text, is
 never touched, and `node_modules` and dot directories are not searched. A run that fails writes
 nothing it would clean up after, and deletes nothing; so does a run whose `--validate-output` check
-failed. Switching back to `single` does not delete the
+failed. A file another target of the same run wrote is never deleted, however the two paths are
+spelled. Switching back to `single` does not delete the
 per-file modules; remove them by hand.
 
 Give each configuration its own output directory, and do not nest one configuration's output
 inside another's: generated files of the same backend and engine below the output directory are
 indistinguishable from this target's stale ones. Two `[[sql]]` blocks that would write the same file
 (for instance `_common.ts` of two `per_file` blocks into one directory) are an error naming both,
-however the two `output` paths are spelled (`gen` and `gen/sub/..` are one directory).
+however the two `output` paths are spelled (`gen` and `gen/sub/..` are one directory). Every destination of every block is
+checked before the first file is written, so such a clash, like any other configuration error,
+writes nothing.
 
 ### `batch_transaction`
 

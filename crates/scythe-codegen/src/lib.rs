@@ -235,13 +235,16 @@ const TS_PREDEFINED_TYPE_NAMES: [&str; 12] = [
     "void",
 ];
 
-/// Reject a `-- @row` name the target language cannot declare a type under.
+/// Reject a `-- @row` name the target language cannot declare a type under, or that a name the
+/// generated module already binds would shadow.
 ///
 /// The name is emitted verbatim (see [`named_row_type`]), so `@row class` would otherwise write
 /// `export interface class` and fail only when the generated file is compiled. A TypeScript
 /// manifest lists its reserved words in `[naming] reserved_bindings`; the predefined type names
-/// are rejected as well.
-fn check_named_row_type_name(analyzed: &AnalyzedQuery, manifest: &BackendManifest) -> Result<(), ScytheError> {
+/// are rejected as well, and so is any name the backend's file header imports or declares
+/// (`@row PoolClient` against `import type { PoolClient } from "pg"`).
+fn check_named_row_type_name(analyzed: &AnalyzedQuery, backend: &dyn CodegenBackend) -> Result<(), ScytheError> {
+    let manifest = backend.manifest();
     let Some(name) = named_row_type(analyzed, manifest) else {
         return Ok(());
     };
@@ -255,7 +258,56 @@ fn check_named_row_type_name(analyzed: &AnalyzedQuery, manifest: &BackendManifes
             to_pascal_case(&name)
         )));
     }
+    if header_bindings(&backend.file_header()).contains(&name) {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@row '{name}' (query '{}') is a name the generated module already imports or declares; choose \
+             another name, e.g. `{}Row`",
+            analyzed.name,
+            to_pascal_case(&name)
+        )));
+    }
     Ok(())
+}
+
+/// The names a generated file header binds: what its `import` statements bring in (named,
+/// default and namespace imports, after any `as`) and what its top-level `function`, `const`,
+/// `class`, `interface` and `type` declarations declare.
+fn header_bindings(header: &str) -> AHashSet<String> {
+    let identifier = |text: &str| -> String {
+        text.trim()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+            .collect()
+    };
+    let mut bindings = AHashSet::new();
+    for line in header.lines() {
+        if let Some(import) = line.strip_prefix("import ") {
+            let import = import.strip_prefix("type ").unwrap_or(import);
+            let clause = import.split(" from ").next().unwrap_or(import);
+            if let Some((_, rest)) = clause.split_once('{')
+                && let Some((named, _)) = rest.split_once('}')
+            {
+                for entry in named.split(',') {
+                    let entry = entry.trim().strip_prefix("type ").unwrap_or(entry.trim());
+                    bindings.insert(identifier(entry.rsplit(" as ").next().unwrap_or(entry)));
+                }
+            }
+            let default = clause.split('{').next().unwrap_or(clause).trim().trim_end_matches(',');
+            if !default.is_empty() {
+                bindings.insert(identifier(default.rsplit(" as ").next().unwrap_or(default)));
+            }
+            continue;
+        }
+        let declaration = line.strip_prefix("export ").unwrap_or(line);
+        let declaration = declaration.strip_prefix("async ").unwrap_or(declaration);
+        if let Some((keyword, rest)) = declaration.split_once(' ')
+            && matches!(keyword, "function" | "const" | "let" | "class" | "interface" | "type")
+        {
+            bindings.insert(identifier(rest));
+        }
+    }
+    bindings.remove("");
+    bindings
 }
 
 /// Determine the struct name for a query (named row, model struct or row struct).
@@ -349,7 +401,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
 
     if needs_row_struct && !analyzed.columns.is_empty() {
         if named_row_type(analyzed, manifest).is_some() {
-            check_named_row_type_name(analyzed, manifest)?;
+            check_named_row_type_name(analyzed, backend)?;
             // The doc name is the shared type's own name, not this query's: two queries
             // declaring one row type must render byte-identical declarations, or the file
             // assembler would see a conflict where there is none.
@@ -2938,5 +2990,87 @@ mod tests {
                 .unwrap();
             assert!(query_fn.contains(expected), "{name} ({engine}): {sql}\n{query_fn}");
         }
+    }
+
+    fn named_row_query(row_name: &str) -> AnalyzedQuery {
+        let mut query = make_query(
+            "GetUser",
+            QueryCommand::One,
+            "SELECT id FROM users LIMIT 1",
+            vec![AnalyzedColumn {
+                name: "id".to_string(),
+                neutral_type: "int32".to_string(),
+                nullable: false,
+                ..Default::default()
+            }],
+            vec![],
+        );
+        query.row_name = Some(row_name.to_string());
+        query
+    }
+
+    #[test]
+    fn named_row_may_not_shadow_a_name_the_generated_module_imports() {
+        for (backend_name, engine, row_name) in [
+            ("typescript-pg", "postgresql", "PoolClient"),
+            ("typescript-better-sqlite3", "sqlite", "Database"),
+            ("typescript-mysql2", "mysql", "RowDataPacket"),
+        ] {
+            let backend = get_backend(backend_name, engine).unwrap();
+            let message = generate_with_backend(&named_row_query(row_name), &*backend)
+                .expect_err(&format!("{backend_name}: @row {row_name} must be rejected"))
+                .to_string();
+            assert!(
+                message.contains(&format!("@row '{row_name}' (query 'GetUser')")),
+                "{backend_name}: {message}"
+            );
+            assert!(
+                message.contains("already imports or declares") && message.contains(&format!("`{row_name}Row`")),
+                "{backend_name}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_row_keeps_names_that_only_resemble_an_import() {
+        let backend = get_backend("typescript-pg", "postgresql").unwrap();
+        for row_name in ["UserRow", "PoolClientRow", "poolClient"] {
+            let generated = generate_with_backend(&named_row_query(row_name), &*backend).unwrap();
+            assert!(
+                generated.row_struct.unwrap().starts_with(&format!(
+                    "/** Row type for {row_name} queries. */\nexport interface {row_name} {{"
+                )),
+                "{row_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_bindings_lists_imported_and_declared_names() {
+        let header = "import type { PoolClient, Other as Renamed, type Typed } from \"pg\";\n\
+                      import type Database from \"better-sqlite3\";\n\
+                      import * as zod from \"zod\";\n\
+                      import { z } from \"zod\";\n\
+                      function normalizeRow(row: unknown) {}\n\
+                      export const Helper = 1;\n\
+                      type Local = string;\n";
+
+        let mut bindings: Vec<String> = header_bindings(header).into_iter().collect();
+        bindings.sort();
+
+        assert_eq!(
+            bindings,
+            [
+                "Database",
+                "Helper",
+                "Local",
+                "PoolClient",
+                "Renamed",
+                "Typed",
+                "normalizeRow",
+                "z",
+                "zod"
+            ]
+        );
     }
 }

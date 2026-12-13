@@ -788,33 +788,112 @@ fn two_blocks_writing_distinct_directories_both_generate() {
 }
 
 #[test]
-fn an_error_in_a_later_block_skips_the_cleanup_of_stale_files() {
+fn a_write_failure_in_a_later_block_skips_the_cleanup_of_stale_files() {
     let dir = TempDir::new().unwrap();
     write_query(dir.path(), "qa/users.sql", USERS_SQL);
-    let config_path = write_blocks(dir.path(), &[per_file_block("first", "qa", "gen_a")]);
+    write_query(dir.path(), "qb/invoices.sql", INVOICES_SQL);
+    let blocks = [
+        per_file_block("first", "qa", "gen_a"),
+        per_file_block("second", "qb", "gen_b"),
+    ];
+    let config_path = write_blocks(dir.path(), &blocks);
     generate_ok(&config_path);
     let generated = read(dir.path(), "gen_a/users.ts");
     std::fs::write(dir.path().join("gen_a/stale.ts"), generated).unwrap();
 
-    write_query(dir.path(), "qb/broken.sql", "SELECT 1;\n");
-    let config_path = write_blocks(
-        dir.path(),
-        &[
-            per_file_block("first", "qa", "gen_a"),
-            per_file_block("second", "qb", "gen_b"),
-        ],
-    );
+    // The first block's module changes, and the second block's output directory is a file, so
+    // that block resolves but cannot be written.
+    write_query(dir.path(), "qa/users.sql", &USERS_SQL.replace("GetUser", "FetchUser"));
+    std::fs::remove_dir_all(dir.path().join("gen_b")).unwrap();
+    std::fs::write(dir.path().join("gen_b"), "not a directory").unwrap();
     let output = run("generate", &config_path);
 
+    let text = combined_output(&output);
     assert!(
         !output.status.success(),
-        "the unannotated query must fail: {}",
-        combined_output(&output)
+        "an output directory that is a file must fail: {text}"
+    );
+    assert!(
+        text.contains("failed to create output dir"),
+        "the failure must be the later block's write: {text}"
+    );
+    assert!(
+        read(dir.path(), "gen_a/users.ts").contains("export async function fetchUser("),
+        "the first block must have been written before the failure"
     );
     assert!(
         dir.path().join("gen_a/stale.ts").exists(),
         "a run that failed midway must not delete anything"
     );
+}
+
+#[test]
+fn a_destination_clash_in_a_later_block_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    write_query(dir.path(), "qa/users.sql", USERS_SQL);
+    write_query(dir.path(), "qb/invoices.sql", INVOICES_SQL);
+    write_query(dir.path(), "qc/more_invoices.sql", INVOICES_SQL);
+    let config_path = write_blocks(
+        dir.path(),
+        &[
+            per_file_block("first", "qa", "gen_a"),
+            per_file_block("second", "qb", "gen_b"),
+            per_file_block("third", "qc", "gen_b"),
+        ],
+    );
+
+    let output = run("generate", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("[second] target 'typescript-pg'"), "{text}");
+    assert!(text.contains("[third] target 'typescript-pg'"), "{text}");
+    assert!(text.contains("both write"), "{text}");
+    for untouched in ["gen_a", "gen_b"] {
+        assert!(
+            !dir.path().join(untouched).exists(),
+            "{untouched} must not exist: a clash found in a later block aborts before any write"
+        );
+    }
+}
+
+#[test]
+fn a_misconfigured_target_in_a_later_block_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    write_query(dir.path(), "qa/users.sql", USERS_SQL);
+    write_query(dir.path(), "qb/invoices.sql", INVOICES_SQL);
+    let broken = per_file_block("second", "qb", "gen_b").replace("per_file", "per_dir");
+    let config_path = write_blocks(dir.path(), &[per_file_block("first", "qa", "gen_a"), broken]);
+
+    let output = run("generate", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("output_layout must be"), "{text}");
+    assert!(!dir.path().join("gen_a").exists(), "nothing may be written: {text}");
+}
+
+#[test]
+fn cleanup_keeps_a_module_another_target_wrote_under_a_different_spelling_of_its_directory() {
+    let dir = TempDir::new().unwrap();
+    write_query(dir.path(), "qa/users.sql", USERS_SQL);
+    write_query(dir.path(), "qb/invoices.sql", INVOICES_SQL);
+    let config_path = write_blocks(
+        dir.path(),
+        &[
+            per_file_block("first", "qa", "gen"),
+            per_file_block("second", "qb", "gen/sub/../other"),
+        ],
+    );
+
+    generate_ok(&config_path);
+
+    assert!(dir.path().join("gen/users.ts").exists());
+    assert!(
+        dir.path().join("gen/other/invoices.ts").exists(),
+        "the module the second block just wrote must not be cleaned up as stale"
+    );
+    assert!(dir.path().join("gen/other/_common.ts").exists());
 }
 
 #[test]
@@ -947,4 +1026,138 @@ fn check_is_clean_when_nothing_was_generated_yet() {
     let config_path = per_file_project(dir.path());
 
     check_ok(&config_path);
+}
+
+#[test]
+fn check_reports_modules_whose_query_files_swapped_contents() {
+    let dir = TempDir::new().unwrap();
+    let config_path = per_file_project(dir.path());
+    generate_ok(&config_path);
+    check_ok(&config_path);
+
+    let users = read(dir.path(), "queries/users.sql");
+    let invoices = read(dir.path(), "queries/billing/invoices.sql");
+    write_query(dir.path(), "queries/users.sql", &invoices);
+    write_query(dir.path(), "queries/billing/invoices.sql", &users);
+    let output = run("check", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "swapped query files must fail check: {text}");
+    for module in ["users.ts", "invoices.ts"] {
+        assert!(
+            text.lines()
+                .any(|line| line.contains("SC-PRV08") && line.contains("query drift") && line.contains(module)),
+            "SC-PRV08 must name {module}: {text}"
+        );
+    }
+
+    generate_ok(&config_path);
+    assert!(read(dir.path(), "gen/users.ts").contains("export async function listInvoices("));
+    check_ok(&config_path);
+}
+
+#[test]
+fn per_file_modules_do_not_import_a_shared_type_they_only_use_as_a_property_key() {
+    let dir = TempDir::new().unwrap();
+    let odd = "-- @name GetOdd\n-- @returns :one\nSELECT 1 AS \"UserRow\" FROM users WHERE id = $1;\n";
+    let config_path = write_project(
+        dir.path(),
+        &[("queries/users.sql", USERS_SQL), ("queries/odd.sql", odd)],
+        "typescript-pg",
+        "output_layout = \"per_file\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    let module = read(dir.path(), "gen/odd.ts");
+    assert!(
+        module.contains("\tUserRow:"),
+        "the column stays a property key: {module}"
+    );
+    assert!(
+        !module.contains("_common.js"),
+        "a property key is no reference to the shared type: {module}"
+    );
+}
+
+const COMPOSITE_SCHEMA_SQL: &str = "\
+CREATE TYPE address AS (street TEXT, city TEXT);
+CREATE TABLE users (id INT PRIMARY KEY, addr address);
+";
+
+#[test]
+fn a_named_row_may_not_share_its_name_with_a_composite_type() {
+    let cases = [
+        ("-- @row Address\n", "", true),
+        ("-- @row Address\n", "output_layout = \"per_file\"\n", true),
+        ("", "", false),
+        ("", "output_layout = \"per_file\"\n", false),
+    ];
+    for (row_annotation, gen_options, is_rejected) in cases {
+        let dir = TempDir::new().unwrap();
+        let query = format!(
+            "-- @name GetUserAddress\n-- @returns :one\n{row_annotation}SELECT addr FROM users WHERE id = $1;\n"
+        );
+        let config_path = write_project(
+            dir.path(),
+            &[("queries/users.sql", &query)],
+            "typescript-pg",
+            gen_options,
+        );
+        std::fs::write(dir.path().join("schema.sql"), COMPOSITE_SCHEMA_SQL).unwrap();
+
+        let output = run("generate", &config_path);
+
+        let text = combined_output(&output);
+        let label = format!("{row_annotation:?} / {gen_options:?}: {text}");
+        assert_eq!(!output.status.success(), is_rejected, "{label}");
+        if is_rejected {
+            assert!(text.contains("named 'Address' with different bodies"), "{label}");
+        }
+    }
+}
+
+#[test]
+fn a_named_row_may_not_shadow_a_name_the_driver_import_brings_in() {
+    let dir = TempDir::new().unwrap();
+    let query = USERS_SQL.replace("UserRow", "PoolClient");
+    let config_path = write_project(dir.path(), &[("queries/users.sql", &query)], "typescript-pg", "");
+
+    let output = run("generate", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("@row 'PoolClient'"), "{text}");
+    assert!(text.contains("already imports or declares"), "{text}");
+}
+
+#[test]
+fn a_zod_row_schema_may_not_share_its_name_with_a_query_function() {
+    let queries = "\
+-- @name GetUser
+-- @returns :one
+-- @row foo
+SELECT id, email FROM users WHERE id = $1;
+
+-- @name FooSchema
+-- @returns :one
+SELECT id FROM users WHERE id = $1;
+";
+    for (gen_options, is_rejected) in [("row_type = \"zod\"\n", true), ("", false)] {
+        let dir = TempDir::new().unwrap();
+        let config_path = write_project(
+            dir.path(),
+            &[("queries/users.sql", queries)],
+            "typescript-pg",
+            gen_options,
+        );
+
+        let output = run("generate", &config_path);
+
+        let text = combined_output(&output);
+        assert_eq!(!output.status.success(), is_rejected, "{gen_options:?}: {text}");
+        if is_rejected {
+            assert!(text.contains("named 'fooSchema' with different bodies"), "{text}");
+        }
+    }
 }

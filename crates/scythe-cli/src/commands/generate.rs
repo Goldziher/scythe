@@ -858,14 +858,25 @@ fn run_generate_inner(
         return Err(Box::new(StrictFindings(strict_findings)));
     }
 
-    for PreparedBlock {
-        sql_config,
-        schema_fingerprint,
-        analyzed_queries,
-        query_files,
-        query_root,
-        query_file_of,
-    } in &prepared
+    // Every target of every block is resolved, and every destination claimed, before the first
+    // file is written, so a clash or a misconfigured target in a later block leaves nothing
+    // behind from an earlier one.
+    let mut resolved_blocks: Vec<ResolvedBlock> = Vec::new();
+    for block in &prepared {
+        resolved_blocks.push(resolve_block(block, base_dir, allow_output_escape, &mut seen_paths)?);
+    }
+
+    for (
+        PreparedBlock {
+            sql_config,
+            schema_fingerprint,
+            analyzed_queries,
+            query_files,
+            query_root,
+            query_file_of,
+        },
+        ResolvedBlock { overrides, outputs },
+    ) in prepared.iter().zip(&resolved_blocks)
     {
         // Computed once per `[[sql]]` block, not per target, exactly like
         // `schema_fingerprint` and for the same reason: every target
@@ -873,115 +884,20 @@ fn run_generate_inner(
         // `verify_provenance` recomputes the identical value from the same
         // inputs when checking these same artifacts later (#94). Each target
         // picks the variant its backend's behaviour is sensitive to.
-        let queries_fingerprints = QueryFingerprints::of(analyzed_queries);
-
-        let overrides: Vec<TypeOverride> = sql_config
-            .type_overrides
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|o| TypeOverride {
-                column: o.column.clone(),
-                db_type: o.db_type.clone(),
-                neutral_type: o.neutral_type.clone(),
-            })
-            .collect();
-
-        // A `column = "table.col"` override that names no relation/column pair present in
-        // any query this block resolves is a config mistake -- almost always a typo'd table
-        // or column name -- that would otherwise stay completely silent: it simply never
-        // gets a chance to fire (#189). Checked once per block, before any target is
-        // generated -- a hard error rather than a warning, the same severity this file
-        // already gives a config mistake that can never be correct (e.g. two targets
-        // colliding on one output path, an unannotated SQL block): a warning would compete
-        // with the other `eprintln!` progress lines and is easy to miss in CI.
-        check_type_overrides_resolve(&sql_config.name, analyzed_queries, &overrides)?;
-
-        let gen_targets = resolve_gen_targets(sql_config)?;
-
-        // Resolve every target's backend and output directory before writing
-        // any of them. This does two things a single combined loop cannot:
-        // (1) it lets a containment violation or a filename collision on the
-        // *last* target abort before the *first* target's files are written,
-        // and (2) it makes the collision check below possible at all, since
-        // detecting "two targets write the same file" requires knowing every
-        // target's resolved (output_dir, filename) up front.
-        let mut resolved: Vec<(&ResolvedGenTarget, Box<dyn CodegenBackend>, String, OutputLayout)> = Vec::new();
-        for target in &gen_targets {
-            let mut backend = get_backend(&target.backend, &sql_config.engine).map_err(|e| {
-                format!(
-                    "backend '{}' with engine '{}': {}",
-                    target.backend, sql_config.engine, e
-                )
-            })?;
-
-            // Merged before `apply_options`, not after: some backends derive
-            // state from the manifest inside `apply_options` (python-psycopg3
-            // computes its import set from the scalar mappings), so the
-            // overlay has to already be in place or those derivations would
-            // be based on the mappings the user just replaced.
-            if let Some(ref manifest_path) = target.manifest_override {
-                apply_manifest_override(backend.manifest_mut(), &target.backend, manifest_path, base_dir)?;
-            }
-
-            let backend_options = backend_options(target);
-            if !backend_options.is_empty() {
-                backend
-                    .apply_options(&backend_options)
-                    .map_err(|e| format!("backend '{}' apply_options failed: {}", target.backend, e))?;
-            }
-
-            let layout = output_layout(target)?;
-            ensure_layout_supported(backend.as_ref(), target, layout)?;
-
-            // ~keep `output` is a path, not a glob pattern, so it is resolved via
-            // plain `Path::join` (not `rebase_pattern`/`glob::Pattern::escape`)
-            // — an output directory literally named `a[1]` must not be
-            // mangled. `PathBuf::push` (which `join` uses internally) leaves
-            // an already-absolute `target.output` unchanged: pushing an
-            // absolute path replaces the buffer instead of appending to it.
-            //
-            // Rejected by default when the resolved directory escapes
-            // `base_dir` (`../` traversal, or an absolute path) -- `scythe
-            // generate` running in CI against a PR-modified `scythe.toml` is
-            // otherwise an arbitrary directory-create-and-write primitive.
-            // See #207.
-            let output_dir = resolve_contained_output(base_dir, &target.output, &target.backend, allow_output_escape)?
-                .to_string_lossy()
-                .into_owned();
-
-            resolved.push((target, backend, output_dir, layout));
-        }
-
-        // Two targets whose (output directory, filename) coincide would
-        // otherwise silently clobber each other -- the second one to write
-        // wins and the first target's generated code simply vanishes with
-        // no error. Detected up front (before either is written) rather
-        // than left for `scythe check`'s SC-PRV03 to notice after the fact,
-        // and across `[[sql]]` blocks as well as within one. A file is identified by where it
-        // lands on disk, not by how its path is spelled.
-        // See #207.
-        for (target, backend, output_dir, layout) in &resolved {
-            for module in target_module_paths(backend.as_ref(), *layout, query_files, query_root)? {
-                let full_path = Path::new(output_dir).join(&module);
-                let claimant = format!("[{}] target '{}'", sql_config.name, target.backend);
-                if let Some(existing) = seen_paths.insert(destination_identity(&full_path), claimant.clone()) {
-                    return Err(format!(
-                        "{existing} and {claimant} both write '{}'; give one of them a distinct \
-                         `output` directory so neither silently overwrites the other's generated code",
-                        full_path.display()
-                    )
-                    .into());
-                }
-            }
-        }
+        let queries_fingerprints = QueryFingerprints::of(analyzed_queries, query_file_of);
 
         let sources = QuerySources {
             files: query_files,
             root: query_root,
             file_of_query: query_file_of,
         };
-        for (target, backend, output_dir, layout) in &resolved {
+        for ResolvedOutput {
+            target,
+            backend,
+            output_dir,
+            layout,
+        } in outputs
+        {
             let options_fingerprint = resolve_options_fingerprint(target, base_dir)?;
             let outcome = generate_for_backend(
                 &sql_config.name,
@@ -992,12 +908,13 @@ fn run_generate_inner(
                     layout: *layout,
                     sources,
                 },
-                &overrides,
+                overrides,
                 ProvenanceFields {
                     engine: &sql_config.engine,
                     schema: schema_fingerprint,
                     queries: queries_fingerprints.for_backend(backend.as_ref()),
                     options: &options_fingerprint,
+                    fingerprints: &queries_fingerprints,
                 },
                 validate_output,
             )?;
@@ -1018,10 +935,132 @@ fn run_generate_inner(
 
     // After every block has written: a file another target of this run wrote is never an orphan,
     // wherever it sits relative to this target's directory.
-    let written_paths: AHashSet<std::path::PathBuf> = written.iter().map(std::path::PathBuf::from).collect();
+    let written_paths: AHashSet<std::path::PathBuf> = written
+        .iter()
+        .map(|path| destination_identity(Path::new(path)))
+        .collect();
     remove_stale_modules(&per_file_outputs, &written_paths, *validation_failed)?;
 
     Ok(())
+}
+
+/// One `[[sql.gen]]` target of a block with its backend constructed and its output directory
+/// resolved.
+struct ResolvedOutput {
+    target: ResolvedGenTarget,
+    backend: Box<dyn CodegenBackend>,
+    output_dir: String,
+    layout: OutputLayout,
+}
+
+/// A prepared block's type overrides and targets, ready to be written.
+struct ResolvedBlock {
+    overrides: Vec<TypeOverride>,
+    outputs: Vec<ResolvedOutput>,
+}
+
+/// Resolve every target of `block` and claim each file it writes in `seen_paths`, without writing
+/// anything.
+///
+/// This lets a containment violation, a misconfigured target or a filename collision on the *last*
+/// target of the *last* block abort before the first file is written. Two targets whose
+/// destinations coincide would otherwise silently clobber each other -- the second to write wins
+/// and the first target's generated code vanishes with no error -- whether they share a block or
+/// not. A file is identified by where it lands on disk, not by how its path is spelled. See #207.
+fn resolve_block(
+    block: &PreparedBlock<'_>,
+    base_dir: &Path,
+    allow_output_escape: bool,
+    seen_paths: &mut AHashMap<std::path::PathBuf, String>,
+) -> Result<ResolvedBlock, Box<dyn std::error::Error>> {
+    let sql_config = block.sql_config;
+    let overrides: Vec<TypeOverride> = sql_config
+        .type_overrides
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|o| TypeOverride {
+            column: o.column.clone(),
+            db_type: o.db_type.clone(),
+            neutral_type: o.neutral_type.clone(),
+        })
+        .collect();
+
+    // A `column = "table.col"` override that names no relation/column pair present in
+    // any query this block resolves is a config mistake -- almost always a typo'd table
+    // or column name -- that would otherwise stay completely silent: it simply never
+    // gets a chance to fire (#189). A hard error rather than a warning, the same severity
+    // this file gives a config mistake that can never be correct (e.g. two targets
+    // colliding on one output path): a warning would compete with the other `eprintln!`
+    // progress lines and is easy to miss in CI.
+    check_type_overrides_resolve(&sql_config.name, &block.analyzed_queries, &overrides)?;
+
+    let mut outputs = Vec::new();
+    for target in resolve_gen_targets(sql_config)? {
+        let mut backend = get_backend(&target.backend, &sql_config.engine).map_err(|e| {
+            format!(
+                "backend '{}' with engine '{}': {}",
+                target.backend, sql_config.engine, e
+            )
+        })?;
+
+        // Merged before `apply_options`, not after: some backends derive
+        // state from the manifest inside `apply_options` (python-psycopg3
+        // computes its import set from the scalar mappings), so the
+        // overlay has to already be in place or those derivations would
+        // be based on the mappings the user just replaced.
+        if let Some(ref manifest_path) = target.manifest_override {
+            apply_manifest_override(backend.manifest_mut(), &target.backend, manifest_path, base_dir)?;
+        }
+
+        let backend_options = backend_options(&target);
+        if !backend_options.is_empty() {
+            backend
+                .apply_options(&backend_options)
+                .map_err(|e| format!("backend '{}' apply_options failed: {}", target.backend, e))?;
+        }
+
+        let layout = output_layout(&target)?;
+        ensure_layout_supported(backend.as_ref(), &target, layout)?;
+
+        // ~keep `output` is a path, not a glob pattern, so it is resolved via
+        // plain `Path::join` (not `rebase_pattern`/`glob::Pattern::escape`)
+        // — an output directory literally named `a[1]` must not be
+        // mangled. `PathBuf::push` (which `join` uses internally) leaves
+        // an already-absolute `target.output` unchanged: pushing an
+        // absolute path replaces the buffer instead of appending to it.
+        //
+        // Rejected by default when the resolved directory escapes
+        // `base_dir` (`../` traversal, or an absolute path) -- `scythe
+        // generate` running in CI against a PR-modified `scythe.toml` is
+        // otherwise an arbitrary directory-create-and-write primitive.
+        // See #207.
+        let output_dir = resolve_contained_output(base_dir, &target.output, &target.backend, allow_output_escape)?
+            .to_string_lossy()
+            .into_owned();
+
+        let claimant = format!("[{}] target '{}'", sql_config.name, target.backend);
+        for module in target_module_paths(backend.as_ref(), layout, &block.query_files, &block.query_root)? {
+            let full_path = Path::new(&output_dir).join(&module);
+            if let Some(existing) = seen_paths.insert(destination_identity(&full_path), claimant.clone()) {
+                return Err(format!(
+                    "{existing} and {claimant} both write '{}'; give one of them a distinct \
+                     `output` directory so neither silently overwrites the other's generated code",
+                    full_path.display()
+                )
+                .into());
+            }
+        }
+
+        outputs.push(ResolvedOutput {
+            target,
+            backend,
+            output_dir,
+            layout,
+        });
+    }
+
+    Ok(ResolvedBlock { overrides, outputs })
 }
 
 /// Delete the generated modules of every per-file target that this run did not write, reporting
@@ -1085,6 +1124,7 @@ fn remove_orphaned_modules(
 }
 
 /// The generated modules under a per-file target's output directory that `written` does not list.
+/// `written` holds [`destination_identity`] values.
 ///
 /// Only a file with the target's extension that carries a complete scythe provenance header
 /// naming the target's backend and engine is listed. A file without it, or one that cannot be
@@ -1145,6 +1185,10 @@ fn collect_orphans_under(
 
 /// Whether `path` is a file of `output`'s own that this run no longer writes.
 ///
+/// `written` holds the [`destination_identity`] of every file the run writes, and `path` is
+/// compared by its identity too, so two spellings of one file (`gen/sub/../queries.ts` and
+/// `gen/queries.ts`) are one file.
+///
 /// Reads only the lines a provenance header can sit in ([`PROVENANCE_SCAN_LINES`]); a file that
 /// cannot be opened or read as text is not one scythe generated. The header must carry every
 /// field `scythe check` requires: a file that merely mentions the sentinel with a few of them is
@@ -1153,7 +1197,7 @@ fn is_orphaned_module(path: &Path, output: &PerFileOutput, written: &AHashSet<st
     if path
         .extension()
         .is_none_or(|extension| extension != output.extension.as_str())
-        || written.contains(path)
+        || written.contains(&destination_identity(path))
     {
         return false;
     }
@@ -1746,6 +1790,53 @@ fn check_file_level_type_name_collisions(
             )?;
         }
 
+        // A row type can declare values as well as a type (`row_type = "zod"` adds
+        // `export const <Row>Schema`); they share a namespace with the query functions.
+        if let Some(ref body) = result.code.row_struct {
+            for (name, is_type) in exported_names(body) {
+                if is_type {
+                    continue;
+                }
+                record_type_declaration(
+                    &mut declared_fns,
+                    name,
+                    format!("the row type of query '{}'", analyzed.name),
+                    body,
+                    "@row or @name",
+                )?;
+            }
+        }
+
+        if let Some(ref body) = result.code.model_struct {
+            // The composite types a query reaches are declared next to its model: a type of the
+            // same name from another query (`@row Address` against a composite `address`) would
+            // merge into one interface instead of failing here. The model's own name is recorded
+            // above, with its body, and is skipped.
+            let own_model = scythe_codegen::named_row_type(analyzed, naming_manifest)
+                .is_none()
+                .then(|| {
+                    analyzed
+                        .source_table
+                        .as_deref()
+                        .map(|table| scythe_codegen::model_struct_name(table, naming))
+                })
+                .flatten();
+            for (name, is_type) in exported_names(body) {
+                if is_type && own_model.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
+                let declarations = if is_type { &mut declared } else { &mut declared_fns };
+                let marker = format!("model declaration {name}");
+                record_type_declaration(
+                    declarations,
+                    name,
+                    format!("the composite types and model of query '{}'", analyzed.name),
+                    &marker,
+                    "@name, @row, or the composite type's name",
+                )?;
+            }
+        }
+
         if let Some(ref body) = result.code.query_fn {
             let name = fn_name(&analyzed.name, naming);
             record_type_declaration(
@@ -2064,6 +2155,7 @@ fn with_provenance(backend: &dyn CodegenBackend, body: &str, provenance: Provena
         schema,
         queries,
         options,
+        ..
     } = provenance;
     scythe_codegen::provenance::assemble_file(
         &backend.file_preamble(),
@@ -2075,9 +2167,10 @@ fn with_provenance(backend: &dyn CodegenBackend, body: &str, provenance: Provena
 /// Split a block's results across one module per query file plus a shared module, and render
 /// each with its own provenance header (`output_layout = "per_file"`).
 ///
-/// Every module carries the same `queries=` fingerprint -- the one of the whole analyzed query
-/// set -- so editing any query file reports drift on every module, the conservative reading of
-/// "generated from the current queries". Collisions are checked where the names live: shared
+/// The shared module carries the `queries=` fingerprint of the whole analyzed query set, so editing
+/// any query file reports drift on it. A query file's module carries that fingerprint combined
+/// with the queries the file holds, so editing any query file reports drift on every module, and
+/// so does moving a query to another file. Collisions are checked where the names live: shared
 /// declarations across the whole block, a query's own row type and function within its module.
 fn assemble_per_file_modules(
     backend: &dyn CodegenBackend,
@@ -2142,9 +2235,13 @@ fn assemble_per_file_modules(
             .into());
         }
         let body = import_shared_declarations(&body, &shared_exports, &shared_module_specifier(relative));
+        let module_provenance = ProvenanceFields {
+            queries: provenance.fingerprints.for_module(backend, file_index),
+            ..provenance
+        };
         modules.push(OutputModule {
             relative: relative.clone(),
-            content: with_provenance(backend, &body, provenance),
+            content: with_provenance(backend, &body, module_provenance),
         });
     }
 
@@ -2216,6 +2313,9 @@ struct ProvenanceFields<'a> {
     /// options), which is why it is computed alongside the other three
     /// inside the per-target loop rather than once per block.
     options: &'a str,
+    /// Every fingerprint of the block's query set, for the per-file layout's modules, whose
+    /// `queries=` field also follows which queries each one holds.
+    fingerprints: &'a QueryFingerprints,
 }
 
 /// The `queries=` fingerprints of one `[[sql]]` block's analyzed queries.
@@ -2226,27 +2326,59 @@ struct ProvenanceFields<'a> {
 struct QueryFingerprints {
     with_row_names: String,
     without_row_names: String,
+    /// Per query file (by index into the block's query files), the fingerprints of the queries it
+    /// holds, as a per-file layout's module records them. A file without queries has no entry.
+    modules: AHashMap<usize, ModuleFingerprints>,
+}
+
+/// The `queries=` fingerprint of one per-file module, in both `@row` variants.
+struct ModuleFingerprints {
+    with_row_names: String,
+    without_row_names: String,
 }
 
 impl QueryFingerprints {
-    fn of(queries: &[AnalyzedQuery]) -> Self {
+    /// `file_of_query` is parallel to `queries`: the index of the query file each one came from.
+    fn of(queries: &[AnalyzedQuery], file_of_query: &[usize]) -> Self {
         let with_row_names = AnalyzedQuery::fingerprint_set(queries);
+        let unnamed: Vec<AnalyzedQuery> = queries
+            .iter()
+            .cloned()
+            .map(|mut query| {
+                query.row_name = None;
+                query
+            })
+            .collect();
         let without_row_names = if queries.iter().any(|query| query.row_name.is_some()) {
-            let unnamed: Vec<AnalyzedQuery> = queries
-                .iter()
-                .cloned()
-                .map(|mut query| {
-                    query.row_name = None;
-                    query
-                })
-                .collect();
             AnalyzedQuery::fingerprint_set(&unnamed)
         } else {
             with_row_names.clone()
         };
+
+        let mut assigned: AHashMap<usize, Vec<usize>> = AHashMap::new();
+        for (query_index, file_index) in file_of_query.iter().enumerate() {
+            assigned.entry(*file_index).or_default().push(query_index);
+        }
+        let modules = assigned
+            .into_iter()
+            .map(|(file_index, indices)| {
+                let fingerprints = ModuleFingerprints {
+                    with_row_names: AnalyzedQuery::fingerprint_module(
+                        &with_row_names,
+                        indices.iter().map(|index| &queries[*index]),
+                    ),
+                    without_row_names: AnalyzedQuery::fingerprint_module(
+                        &without_row_names,
+                        indices.iter().map(|index| &unnamed[*index]),
+                    ),
+                };
+                (file_index, fingerprints)
+            })
+            .collect();
         Self {
             with_row_names,
             without_row_names,
+            modules,
         }
     }
 
@@ -2256,6 +2388,20 @@ impl QueryFingerprints {
             &self.with_row_names
         } else {
             &self.without_row_names
+        }
+    }
+
+    /// The fingerprint `backend` writes into the module of query file `file_index`: the block's
+    /// fingerprint combined with the queries the file holds, so moving a query between files
+    /// moves it. The block's own fingerprint for a file that holds no query.
+    fn for_module(&self, backend: &dyn CodegenBackend, file_index: usize) -> &str {
+        let Some(module) = self.modules.get(&file_index) else {
+            return self.for_backend(backend);
+        };
+        if scythe_codegen::honours_named_rows(backend.manifest()) {
+            &module.with_row_names
+        } else {
+            &module.without_row_names
         }
     }
 }
@@ -2319,6 +2465,7 @@ fn generate_for_backend(
                 schema,
                 queries,
                 options,
+                ..
             } = provenance;
             vec![OutputModule {
                 relative: std::path::PathBuf::from(output_filename(backend)),
@@ -2646,6 +2793,7 @@ fn generate_rbs_if_supported(
         schema,
         queries,
         options,
+        ..
     } = provenance;
 
     let manifest = backend.manifest();
@@ -2917,8 +3065,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         ));
 
         let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-        let mut all_query_blocks: Vec<(String, String)> = Vec::new();
-        for query_file in &query_files {
+        let mut all_query_blocks: Vec<(String, String, usize)> = Vec::new();
+        for (file_index, query_file) in query_files.iter().enumerate() {
             let content = std::fs::read_to_string(query_file)
                 .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
             if has_unannotated_sql(&content) {
@@ -2953,7 +3101,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             for block in blocks {
-                all_query_blocks.push((query_file.clone(), block));
+                all_query_blocks.push((query_file.clone(), block, file_index));
             }
         }
 
@@ -2961,8 +3109,9 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
 
         let mut query_names: Vec<String> = Vec::new();
         let mut analyzed_queries: Vec<scythe_core::analyzer::AnalyzedQuery> = Vec::new();
+        let mut query_file_of: Vec<usize> = Vec::new();
 
-        for (query_file, block) in &all_query_blocks {
+        for (query_file, block, file_index) in &all_query_blocks {
             // A parse or analyze failure used to propagate via `?`, aborting
             // `run_check` before `emit_findings` and discarding every
             // finding already collected -- for `check --output r.json` that
@@ -3022,13 +3171,14 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // still conditional; only the always-needed part (holding
             // `analyzed` long enough to fingerprint it) is not.
             analyzed_queries.push(analyzed);
+            query_file_of.push(*file_index);
         }
 
         // ~keep Computed from every analyzed query in this block, exactly as
         // `run_generate` computes the same value -- see
         // `AnalyzedQuery::fingerprint_set` for what participates. Read
         // before the possible move into `VerifiableBlock` just below.
-        let queries_fingerprints = QueryFingerprints::of(&analyzed_queries);
+        let queries_fingerprints = QueryFingerprints::of(&analyzed_queries, &query_file_of);
 
         if should_retain_for_verification(opts.database_url.as_deref()) {
             verifiable.push(VerifiableBlock {
@@ -3654,17 +3804,6 @@ fn verify_provenance(
             }
         };
 
-        let expected = ProvenanceExpectation {
-            target_label: &target_label,
-            backend_name: backend.name(),
-            engine: sanitized_engine.as_ref(),
-            schema: &current_schema,
-            queries: current_queries.for_backend(&*backend),
-            options: &options_fingerprint,
-            version: env!("CARGO_PKG_VERSION"),
-            severities,
-        };
-
         let output_dir = base_dir.join(&target.output);
         let artifacts = match target_artifact_paths(sql_config, base_dir, &target, &*backend, &output_dir) {
             Ok(paths) => paths,
@@ -3678,8 +3817,22 @@ fn verify_provenance(
                 continue;
             }
         };
-        for artifact_path in artifacts {
-            violations.extend(verify_artifact(&artifact_path, &expected));
+        for artifact in artifacts {
+            let queries = artifact.query_file.map_or_else(
+                || current_queries.for_backend(&*backend),
+                |file_index| current_queries.for_module(&*backend, file_index),
+            );
+            let expected = ProvenanceExpectation {
+                target_label: &target_label,
+                backend_name: backend.name(),
+                engine: sanitized_engine.as_ref(),
+                schema: &current_schema,
+                queries,
+                options: &options_fingerprint,
+                version: env!("CARGO_PKG_VERSION"),
+                severities,
+            };
+            violations.extend(verify_artifact(&artifact.path, &expected));
         }
     }
 
@@ -3716,7 +3869,11 @@ fn verify_stale_modules(
             let Ok(artifacts) = target_artifact_paths(sql_config, base_dir, &target, &*backend, &output_dir) else {
                 continue;
             };
-            current.extend(artifacts);
+            current.extend(
+                artifacts
+                    .into_iter()
+                    .map(|artifact| destination_identity(&artifact.path)),
+            );
             if uses_per_file_layout(&target, &*backend).unwrap_or(false) {
                 per_file_targets.push((
                     format!("{}:{}", sql_config.name, target.backend),
@@ -3780,6 +3937,15 @@ fn uses_per_file_layout(target: &ResolvedGenTarget, backend: &dyn CodegenBackend
     Ok(output_layout(target)? == OutputLayout::PerFile && backend.supports_per_file_output())
 }
 
+/// A file `scythe check` verifies: where it is, and the query file whose module it is under a
+/// per-file layout.
+struct TargetArtifact {
+    path: std::path::PathBuf,
+    /// The index into the block's query files of the file this module holds the queries of; `None`
+    /// for every other artifact, including the shared module.
+    query_file: Option<usize>,
+}
+
 /// Every file `target` writes, for provenance verification: [`artifact_paths`] under the
 /// default layout, and under `output_layout = "per_file"` the shared module plus one module per
 /// query file -- the same set [`per_file_module_paths`] gives generation.
@@ -3792,9 +3958,12 @@ fn target_artifact_paths(
     target: &ResolvedGenTarget,
     backend: &dyn CodegenBackend,
     output_dir: &Path,
-) -> Result<Vec<std::path::PathBuf>, String> {
+) -> Result<Vec<TargetArtifact>, String> {
     if !uses_per_file_layout(target, backend)? {
-        return Ok(artifact_paths(backend, output_dir));
+        return Ok(artifact_paths(backend, output_dir)
+            .into_iter()
+            .map(|path| TargetArtifact { path, query_file: None })
+            .collect());
     }
     let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))
         .map_err(|e| e.to_string())?;
@@ -3803,10 +3972,21 @@ fn target_artifact_paths(
         &module_root(&sql_config.queries, base_dir, &query_files),
         backend.output_extension(),
     )?;
-    Ok(modules
-        .all()
-        .into_iter()
-        .map(|module| output_dir.join(module))
+    let shared = TargetArtifact {
+        path: output_dir.join(&modules.shared),
+        query_file: None,
+    };
+    Ok(std::iter::once(shared)
+        .chain(
+            modules
+                .per_file
+                .iter()
+                .enumerate()
+                .map(|(index, module)| TargetArtifact {
+                    path: output_dir.join(module),
+                    query_file: Some(index),
+                }),
+        )
         .collect())
 }
 
@@ -7589,7 +7769,9 @@ backend = \"rust-sqlx\"
             "other_backend.ts",
             &GENERATED_TS.replace("typescript-pg", "typescript-mysql"),
         );
-        let written: AHashSet<std::path::PathBuf> = [dir.path().join("users.ts")].into_iter().collect();
+        let written: AHashSet<std::path::PathBuf> = [destination_identity(&dir.path().join("users.ts"))]
+            .into_iter()
+            .collect();
 
         let mut removed = remove_orphaned_modules(&per_file_output(dir.path()), &written).unwrap();
         removed.sort();
@@ -7606,11 +7788,34 @@ backend = \"rust-sqlx\"
     }
 
     #[test]
+    fn orphan_detection_compares_destinations_not_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "sub/placeholder.txt", "x");
+        write_file(dir.path(), "queries.ts", GENERATED_TS);
+        let written: AHashSet<std::path::PathBuf> = [destination_identity(&dir.path().join("sub/../queries.ts"))]
+            .into_iter()
+            .collect();
+
+        assert!(!is_orphaned_module(
+            &dir.path().join("queries.ts"),
+            &per_file_output(dir.path()),
+            &written
+        ));
+        assert!(is_orphaned_module(
+            &dir.path().join("queries.ts"),
+            &per_file_output(dir.path()),
+            &AHashSet::new()
+        ));
+    }
+
+    #[test]
     fn orphaned_modules_keeps_a_directory_that_still_holds_files() {
         let dir = tempfile::tempdir().unwrap();
         write_file(dir.path(), "billing/old.ts", GENERATED_TS);
         write_file(dir.path(), "billing/kept.ts", GENERATED_TS);
-        let written: AHashSet<std::path::PathBuf> = [dir.path().join("billing/kept.ts")].into_iter().collect();
+        let written: AHashSet<std::path::PathBuf> = [destination_identity(&dir.path().join("billing/kept.ts"))]
+            .into_iter()
+            .collect();
 
         remove_orphaned_modules(&per_file_output(dir.path()), &written).unwrap();
 
@@ -7684,6 +7889,7 @@ backend = \"rust-sqlx\"
         QueryFingerprints {
             with_row_names: queries.to_string(),
             without_row_names: queries.to_string(),
+            modules: AHashMap::new(),
         }
     }
 
@@ -7699,8 +7905,8 @@ backend = \"rust-sqlx\"
     fn row_names_change_the_queries_fingerprint_only_for_backends_that_honour_them() {
         let typescript = get_backend("typescript-pg", "postgresql").unwrap();
         let rust = get_backend("rust-sqlx", "postgresql").unwrap();
-        let plain = QueryFingerprints::of(&[query_with_row_name(None)]);
-        let named = QueryFingerprints::of(&[query_with_row_name(Some("UserRow"))]);
+        let plain = QueryFingerprints::of(&[query_with_row_name(None)], &[0]);
+        let named = QueryFingerprints::of(&[query_with_row_name(Some("UserRow"))], &[0]);
 
         assert_ne!(
             plain.for_backend(typescript.as_ref()),

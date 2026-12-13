@@ -138,6 +138,30 @@ impl AnalyzedQuery {
         let hex: String = digest[..TRUNCATED_BYTES].iter().map(|b| format!("{b:02x}")).collect();
         format!("{QUERY_FINGERPRINT_ALGORITHM_TAG}:{hex}")
     }
+
+    /// Fingerprint of one module of a per-file layout: the fingerprint of the whole query set
+    /// (`set_fingerprint`, from [`fingerprint_set`](Self::fingerprint_set)) together with the
+    /// queries `assigned` to the module.
+    ///
+    /// [`fingerprint_set`](Self::fingerprint_set) ignores which file a query came from, so two
+    /// query files that swap their contents leave it unchanged although each module would now
+    /// export the other's functions. Folding the assigned queries in moves the module's
+    /// fingerprint whenever the assignment does, and still moves it when any query of the set
+    /// changes.
+    #[must_use]
+    pub fn fingerprint_module<'a, I>(set_fingerprint: &str, assigned: I) -> String
+    where
+        I: IntoIterator<Item = &'a AnalyzedQuery>,
+    {
+        let canonical = format!(
+            "module\t{}\n{}",
+            escape_field(set_fingerprint),
+            canonical_form(assigned)
+        );
+        let digest = Sha256::digest(canonical.as_bytes());
+        let hex: String = digest[..TRUNCATED_BYTES].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{QUERY_FINGERPRINT_ALGORITHM_TAG}:{hex}")
+    }
 }
 
 /// Render a set of analyzed queries into a line-oriented, tab-separated
@@ -359,6 +383,25 @@ mod tests {
             AnalyzedQuery::fingerprint_set([&a]),
             AnalyzedQuery::fingerprint_set([&b])
         );
+    }
+
+    #[test]
+    fn test_module_fingerprint_follows_the_assignment_of_queries_to_the_module() {
+        let users = analyzed("-- @name GetUser\n-- @returns :one\nSELECT id FROM users WHERE id = $1;");
+        let names = analyzed("-- @name GetName\n-- @returns :one\nSELECT name FROM users WHERE id = $1;");
+        let set = AnalyzedQuery::fingerprint_set([&users, &names]);
+
+        let first = AnalyzedQuery::fingerprint_module(&set, [&users]);
+        let second = AnalyzedQuery::fingerprint_module(&set, [&names]);
+
+        assert_ne!(first, second, "a module holding other queries has another fingerprint");
+        assert_eq!(first, AnalyzedQuery::fingerprint_module(&set, [&users]));
+        assert_ne!(
+            first,
+            AnalyzedQuery::fingerprint_module(&AnalyzedQuery::fingerprint_set([&users]), [&users]),
+            "a change elsewhere in the query set still moves every module"
+        );
+        assert!(first.starts_with("q1:"), "{first}");
     }
 
     #[test]
