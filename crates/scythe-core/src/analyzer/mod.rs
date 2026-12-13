@@ -979,7 +979,7 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
             let query = parse_query(&format!("-- @name Q\n-- @returns :exec\n{sql}")).unwrap();
             let error = analyze(&catalog, &query).unwrap_err();
             assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn, "{sql}");
-            assert!(error.message.contains("nope"), "{sql}: {error}");
+            assert_eq!(error.message, "column \"nope\" does not exist", "{sql}");
         }
     }
 
@@ -1003,7 +1003,7 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
             parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET name = u.nope WHERE u.id = $1;").unwrap();
         let error = analyze(&catalog, &query).unwrap_err();
         assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
-        assert!(error.message.contains("nope"), "{error}");
+        assert_eq!(error.message, "column \"nope\" does not exist");
     }
 
     #[test]
@@ -1044,7 +1044,7 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         .unwrap();
         let error = analyze(&catalog, &query).unwrap_err();
         assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
-        assert!(error.message.contains("nope"), "{error}");
+        assert_eq!(error.message, "column \"nope\" does not exist");
     }
 
     /// A bare relation name in a `SET` value is that relation's whole-row
@@ -1146,7 +1146,7 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
 
         let error = analyze(&catalog, &parse("p.nope")).unwrap_err();
         assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
-        assert!(error.message.contains("nope"), "{error}");
+        assert_eq!(error.message, "column \"nope\" does not exist");
     }
 
     /// Bare `?` placeholders bind in source order: the target's join
@@ -1241,7 +1241,7 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         .unwrap();
         let error = analyze(&catalog, &query).unwrap_err();
         assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
-        assert!(error.message.contains("nope"), "{error}");
+        assert_eq!(error.message, "column \"nope\" does not exist");
     }
 
     fn mysql_users_and_posts() -> Catalog {
@@ -1370,7 +1370,7 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         .unwrap();
         let error = analyze(&catalog, &query).unwrap_err();
         assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
-        assert!(error.message.contains("nope"), "{error}");
+        assert_eq!(error.message, "column \"nope\" does not exist");
     }
 
     #[test]

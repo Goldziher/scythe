@@ -12,44 +12,44 @@
 
 use crate::sql_scan::{LexOptions, Token, TokenKind, code_token_iter, code_tokens};
 
-/// The first keywords of the statements [`parse_search_path_event`] reads.
 const EVENT_KEYWORDS: [&str; 9] = [
     "SET", "RESET", "SELECT", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT",
 ];
 
-/// One statement that changes, or bounds the lifetime of a change to, the
-/// `search_path`.
+// One statement that changes, or bounds the lifetime of a change to, the
+// `search_path`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SearchPathEvent {
-    /// `SET [LOCAL] search_path`, `RESET search_path` or `set_config`.
+    // `SET [LOCAL] search_path`, `RESET search_path` or `set_config`.
     Set {
-        /// `None` returns to no path (`DEFAULT`, `RESET`).
+        // `None` returns to no path (`DEFAULT`, `RESET`).
         schemas: Option<Vec<String>>,
-        /// Whether the change ends with the transaction (`SET LOCAL`,
-        /// `set_config(..., true)`).
+        // Whether the change ends with the transaction (`SET LOCAL`,
+        // `set_config(..., true)`).
         local: bool,
     },
-    /// `BEGIN` or `START TRANSACTION`.
+    // `BEGIN` or `START TRANSACTION`.
     Begin,
-    /// `COMMIT`, `END`, `ROLLBACK` or `ABORT`.
-    End { commit: bool },
+    // `COMMIT`, `END`, `ROLLBACK` or `ABORT`.
+    End {
+        commit: bool,
+    },
 }
 
-/// The `search_path` of one file's replay: `None` is unset (names resolve as
-/// they do without one), an empty list is `''` (every name must be qualified).
+// The `search_path` of one file's replay: `None` is unset (names resolve as
+// they do without one), an empty list is `''` (every name must be qualified).
 #[derive(Debug, Default)]
 pub(super) struct ReplaySearchPath {
-    /// The value a commit keeps.
+    // The value a commit keeps.
     session: Option<Vec<String>>,
-    /// The value in force: `session`, or a `SET LOCAL` value until the
-    /// transaction (explicit, or the one the file runs in) ends.
+    // The value in force: `session`, or a `SET LOCAL` value until the
+    // transaction (explicit, or the one the file runs in) ends.
     effective: Option<Vec<String>>,
-    /// Inside a transaction block, the `session` value a rollback restores.
+    // Inside a transaction block, the `session` value a rollback restores.
     transaction: Option<Option<Vec<String>>>,
 }
 
 impl ReplaySearchPath {
-    /// The path in force.
     pub(super) fn current(&self) -> Option<Vec<String>> {
         self.effective.clone()
     }
@@ -79,10 +79,10 @@ impl ReplaySearchPath {
     }
 }
 
-/// The path event `statement` is, or `None` for any other statement and for a
-/// form this does not evaluate (`SET search_path FROM CURRENT`, `set_config`
-/// with a computed value, `COMMIT AND CHAIN`, `ROLLBACK TO SAVEPOINT`), which
-/// then replays as before.
+// The path event `statement` is, or `None` for any other statement and for a
+// form this does not evaluate (`SET search_path FROM CURRENT`, `set_config`
+// with a computed value, `COMMIT AND CHAIN`, `ROLLBACK TO SAVEPOINT`), which
+// then replays as before.
 pub(super) fn parse_search_path_event(statement: &str) -> Option<SearchPathEvent> {
     let leading = leading_keyword(statement)?;
     if !EVENT_KEYWORDS.contains(&leading.as_str()) {
@@ -108,7 +108,7 @@ pub(super) fn parse_search_path_event(statement: &str) -> Option<SearchPathEvent
     }
 }
 
-/// `SET [SESSION | LOCAL] search_path { TO | = } { DEFAULT | schema [, ...] }`.
+// `SET [SESSION | LOCAL] search_path { TO | = } { DEFAULT | schema [, ...] }`.
 fn parse_set(statement: &str, tokens: &[Token]) -> Option<SearchPathEvent> {
     let keyword = |index: usize, word: &str| tokens.get(index).is_some_and(|token| token.is_keyword(statement, word));
     let local = keyword(1, "LOCAL");
@@ -133,8 +133,8 @@ fn parse_set(statement: &str, tokens: &[Token]) -> Option<SearchPathEvent> {
     })
 }
 
-/// `SELECT [pg_catalog.]set_config('search_path', '<schemas>', <true|false>)`,
-/// the statement `pg_dump` writes to empty the path.
+// `SELECT [pg_catalog.]set_config('search_path', '<schemas>', <true|false>)`,
+// the statement `pg_dump` writes to empty the path.
 fn parse_set_config(statement: &str, tokens: &[Token]) -> Option<SearchPathEvent> {
     let qualified = tokens
         .get(1)
@@ -166,8 +166,8 @@ fn parse_set_config(statement: &str, tokens: &[Token]) -> Option<SearchPathEvent
     })
 }
 
-/// Whether the statement is its keyword alone or followed by `WORK` or
-/// `TRANSACTION`, with no `AND CHAIN`, `TO SAVEPOINT` or `PREPARED`.
+// Whether the statement is its keyword alone or followed by `WORK` or
+// `TRANSACTION`, with no `AND CHAIN`, `TO SAVEPOINT` or `PREPARED`.
 fn ends_plainly(statement: &str, tokens: &[Token]) -> bool {
     match tokens {
         [_] => true,
@@ -176,9 +176,9 @@ fn ends_plainly(statement: &str, tokens: &[Token]) -> bool {
     }
 }
 
-/// The schemas of a comma-separated list of names, in order, without the ones a
-/// replayed object can never be created in. `None` when `tokens` is not a
-/// plain list of names.
+// The schemas of a comma-separated list of names, in order, without the ones a
+// replayed object can never be created in. `None` when `tokens` is not a
+// plain list of names.
 fn schema_names(sql: &str, tokens: &[Token]) -> Option<Vec<String>> {
     let is_well_formed = tokens.len() % 2 == 1 || tokens.is_empty();
     let mut schemas = Vec::new();
@@ -198,8 +198,6 @@ fn schema_names(sql: &str, tokens: &[Token]) -> Option<Vec<String>> {
     is_well_formed.then_some(schemas)
 }
 
-/// The lowercase name a word or quoted token spells, or `None` for any other
-/// token.
 pub(super) fn schema_name(sql: &str, token: &Token) -> Option<String> {
     match token.kind {
         TokenKind::Word => Some(text(sql, token).to_lowercase()),
@@ -208,28 +206,26 @@ pub(super) fn schema_name(sql: &str, token: &Token) -> Option<String> {
     }
 }
 
-/// The first keyword of `statement`, uppercased, without lexing the rest.
 fn leading_keyword(statement: &str) -> Option<String> {
     let first = code_token_iter(statement, LexOptions::POSTGRESQL).next()?;
     (first.kind == TokenKind::Word).then(|| text(statement, &first).to_ascii_uppercase())
 }
 
-/// Whether objects of a replayed file can live in `schema`. The `$user`
-/// placeholder names no schema, and `pg_catalog` and `pg_temp` hold no user
-/// objects.
+// Whether objects of a replayed file can live in `schema`. The `$user`
+// placeholder names no schema, and `pg_catalog` and `pg_temp` hold no user
+// objects.
 fn is_creatable_schema(schema: &str) -> bool {
     !matches!(schema, "" | "$user" | "pg_catalog" | "pg_temp")
 }
 
-/// The contents of a `'...'` string literal.
 fn string_literal(sql: &str, token: &Token) -> Option<String> {
     let literal = text(sql, token);
     literal.starts_with('\'').then_some(())?;
     unquote(literal)
 }
 
-/// The contents of a `'...'` or `"..."` token, with the doubled quote of its
-/// own kind unescaped.
+// The contents of a `'...'` or `"..."` token, with the doubled quote of its
+// own kind unescaped.
 fn unquote(quoted: &str) -> Option<String> {
     let quote = quoted
         .chars()

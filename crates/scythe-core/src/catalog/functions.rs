@@ -15,30 +15,29 @@ use super::{
     array_element_type, resolve_ddl_key, resolve_ddl_key_matching,
 };
 
-/// The overloads a `DROP FUNCTION` names: those of the function registered as
-/// `key` with the input `identity`, or every overload when it is `None`.
+// The overloads a `DROP FUNCTION` names: those of the function registered as
+// `key` with the input `identity`, or every overload when it is `None`.
 struct FunctionDropTarget {
     key: String,
     identity: Option<Vec<String>>,
 }
 
-/// The overloads that go because the types they are declared over are dropped
-/// with `CASCADE`, and the views that call a function none of whose overloads
-/// remain.
+// The overloads that go because the types they are declared over are dropped
+// with `CASCADE`, and the views that call a function none of whose overloads
+// remain.
 #[derive(Debug, Default)]
 pub(super) struct FunctionRemovals {
-    /// The key of a function and the input identity of each overload to remove.
     overloads: Vec<(String, Vec<Vec<String>>)>,
     views: Vec<String>,
 }
 
 impl Catalog {
-    /// Apply `CREATE [OR REPLACE] FUNCTION`. On PostgreSQL an overload with the
-    /// same input identity is an error unless it is replaced, and a replacement
-    /// must keep the return type: `CREATE OR REPLACE` cannot change it. Other
-    /// dialects have no overloading: a function of the same name is an error
-    /// unless it is replaced (`CREATE OR ALTER`, `OR REPLACE`), and the
-    /// replacement may return anything.
+    // Apply `CREATE [OR REPLACE] FUNCTION`. On PostgreSQL an overload with the
+    // same input identity is an error unless it is replaced, and a replacement
+    // must keep the return type: `CREATE OR REPLACE` cannot change it. Other
+    // dialects have no overloading: a function of the same name is an error
+    // unless it is replaced (`CREATE OR ALTER`, `OR REPLACE`), and the
+    // replacement may return anything.
     pub(super) fn process_create_function(&mut self, definition: CreateFunction) -> Result<(), ScytheError> {
         let key = self.creation_key(&definition.name)?;
         let function = self.declared_function(&definition)?;
@@ -59,17 +58,13 @@ impl Catalog {
                 format!("function \"{key}\" already exists")
             }));
         }
-        if overloaded && overloads[index].return_identity != function.return_identity {
-            return Err(ScytheError::syntax(format!(
-                "cannot change return type of existing function \"{key}\""
-            )));
+        if overloaded && let Some(message) = refused_replacement(&overloads[index], &function, &key) {
+            return Err(ScytheError::syntax(message));
         }
         overloads[index] = function;
         Ok(())
     }
 
-    /// The function a `CREATE FUNCTION` declares, or the error of a function
-    /// that has neither a return type nor output arguments.
     fn declared_function(&self, definition: &CreateFunction) -> Result<Function, ScytheError> {
         let declared = definition.args.as_deref().unwrap_or_default();
         let arguments: Vec<FunctionArgument> = declared
@@ -106,8 +101,6 @@ impl Catalog {
         ))
     }
 
-    /// What a function without output arguments returns, as its `RETURNS`
-    /// clause declares it.
     fn declared_return(
         &self,
         return_type: Option<&FunctionReturnType>,
@@ -129,9 +122,9 @@ impl Catalog {
         })
     }
 
-    /// The type of a function argument as the catalog records it. A domain is
-    /// named by the key it is registered under, so `d` and `public.d` are the
-    /// same type and a domain stays distinct from its base type.
+    // The type of a function argument as the catalog records it. A domain is
+    // named by the key it is registered under, so `d` and `public.d` are the
+    // same type and a domain stays distinct from its base type.
     pub(super) fn function_sql_type(&self, data_type: &DataType) -> String {
         if let Some((name, suffix)) = custom_element(data_type)
             && let Some(key) = self.resolve_domain(name)
@@ -144,17 +137,18 @@ impl Catalog {
         }
     }
 
-    /// Apply `DROP FUNCTION`. A signature removes the overload with that
-    /// input signature, from the first schema that has one; a bare name
-    /// removes the one overload of the function it resolves to, and is an
-    /// error when the schemas it is visible through hold several, as in
-    /// PostgreSQL. Every name of the statement is checked before any overload
-    /// is removed. A signature that names no overload is ignored, with or
-    /// without `IF EXISTS`: the catalog does not hold the functions of
-    /// extensions or built-ins, so a missing one proves nothing. A function
-    /// never refuses a drop because a view calls it, but `CASCADE` removes the
-    /// views that call it when its last overload goes: while another overload
-    /// remains, which one a view calls is not recorded.
+    // Apply `DROP FUNCTION`. A signature removes the overload with that
+    // input signature, from the first schema that has one; a bare name
+    // removes the one overload of the function it resolves to, and is an
+    // error when the schemas it is visible through hold several, as in
+    // PostgreSQL. Every name of the statement is checked before any overload
+    // is removed. A signature that names no overload is ignored, with or
+    // without `IF EXISTS`: the catalog does not hold the functions of
+    // extensions or built-ins, so a missing one proves nothing. A function
+    // never refuses a drop because a view calls it, but `CASCADE` removes the
+    // views that call it, and the functions declared over those views' row
+    // types, when its last overload goes: while another overload remains, which
+    // one a view calls is not recorded.
     pub(super) fn process_drop_function(
         &mut self,
         descriptors: Vec<FunctionDesc>,
@@ -170,8 +164,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// The overloads a `DROP FUNCTION` descriptor names, or `None` when the
-    /// catalog has none of them.
     fn function_drop_target(&self, descriptor: &FunctionDesc) -> Result<Option<FunctionDropTarget>, ScytheError> {
         let key = object_name_to_key(&descriptor.name);
         let Some(arguments) = &descriptor.args else {
@@ -191,10 +183,10 @@ impl Catalog {
         }))
     }
 
-    /// The function a `DROP FUNCTION name` without an argument list names: the
-    /// one the name is visible as, which must be the only overload across every
-    /// schema the name reaches. An overload another schema holds with the same
-    /// input signature is hidden by the earlier one and does not count.
+    // The function a `DROP FUNCTION name` without an argument list names: the
+    // one the name is visible as, which must be the only overload across every
+    // schema the name reaches. An overload another schema holds with the same
+    // input signature is hidden by the earlier one and does not count.
     fn unspecified_signature_target(&self, name: &str) -> Result<Option<FunctionDropTarget>, ScytheError> {
         let keys = self.function_keys_visible_as(name);
         let mut signatures: Vec<&Vec<String>> = Vec::new();
@@ -212,10 +204,10 @@ impl Catalog {
             .map(|key| FunctionDropTarget { key, identity: None }))
     }
 
-    /// The keys of the functions the name `name` is visible as, in the order
-    /// PostgreSQL looks them up: the name as registered, then each schema of the
-    /// `search_path` (or `public`). A qualified name, or one nothing holds
-    /// through those schemas, is the one key it resolves to.
+    // The keys of the functions the name `name` is visible as, in the order
+    // PostgreSQL looks them up: the name as registered, then each schema of the
+    // `search_path` (or `public`). A qualified name, or one nothing holds
+    // through those schemas, is the one key it resolves to.
     fn function_keys_visible_as(&self, name: &str) -> Vec<String> {
         let lower = name.to_lowercase();
         if self.dialect != SqlDialect::PostgreSQL || lower.contains('.') {
@@ -238,8 +230,6 @@ impl Catalog {
         keys
     }
 
-    /// Remove the overloads `target` names, and with `cascade`, when none is
-    /// left, the views that call the function.
     fn drop_overloads(&mut self, target: &FunctionDropTarget, cascade: bool) {
         let keeps = |function: &Function| {
             target
@@ -256,18 +246,38 @@ impl Catalog {
         }
         self.functions.remove(&target.key);
         let views = self.views_calling(&target.key, cascade);
+        let declared_over_views = self.functions_depending_on(&views);
         self.remove_views(&views);
+        self.remove_functions(&declared_over_views);
     }
 
-    /// The overloads that depend on the types or relations registered as
-    /// `keys` (a function is declared over the row type of a table or view as
-    /// well), and the views that call a function none of whose overloads
-    /// remain. With `CASCADE` dropping the object drops them; PostgreSQL only
-    /// replays them, so other dialects have none.
+    // The overloads that depend on the types or relations registered as
+    // `keys` (a function is declared over the row type of a table or view as
+    // well), and the views that call a function none of whose overloads
+    // remain. A view that goes has a row type too, so the functions declared
+    // over it go as well, until nothing new does. With `CASCADE` dropping the
+    // object drops them; PostgreSQL only replays them, so other dialects have
+    // none.
     pub(super) fn functions_depending_on(&self, keys: &[String]) -> FunctionRemovals {
         if self.dialect != SqlDialect::PostgreSQL {
             return FunctionRemovals::default();
         }
+        // A view that goes with a function has a row type that functions are
+        // declared over, so repeat with those views until no new one appears.
+        let mut views: Vec<String> = Vec::new();
+        loop {
+            let reached: Vec<String> = keys.iter().chain(&views).cloned().collect();
+            let mut removals = self.functions_over(&reached);
+            removals.views.sort();
+            removals.views.dedup();
+            if removals.views == views {
+                return removals;
+            }
+            views = removals.views;
+        }
+    }
+
+    fn functions_over(&self, keys: &[String]) -> FunctionRemovals {
         let mut removals = FunctionRemovals::default();
         let mut functions: Vec<(&String, &Vec<Function>)> = self.functions.iter().collect();
         functions.sort_by_key(|(key, _)| *key);
@@ -288,7 +298,6 @@ impl Catalog {
         removals
     }
 
-    /// Remove what [`Self::functions_depending_on`] found.
     pub(super) fn remove_functions(&mut self, removals: &FunctionRemovals) {
         self.remove_views(&removals.views);
         for (key, identities) in &removals.overloads {
@@ -302,11 +311,11 @@ impl Catalog {
         }
     }
 
-    /// Point every function that names the type or relation registered as
-    /// `old` at `new`, after `ALTER TYPE ... RENAME TO` or `ALTER TABLE ...
-    /// RENAME TO`: the types of its arguments and result, and the identities
-    /// that tell its overloads apart. Call it before the object itself is
-    /// re-registered, as a spelling without a schema is resolved to `old`.
+    // Point every function that names the type or relation registered as
+    // `old` at `new`, after `ALTER TYPE ... RENAME TO` or `ALTER TABLE ...
+    // RENAME TO`: the types of its arguments and result, and the identities
+    // that tell its overloads apart. Call it before the object itself is
+    // re-registered, as a spelling without a schema is resolved to `old`.
     pub(super) fn rename_type_in_functions(&mut self, old: &str, new: &str) {
         let mut functions = std::mem::take(&mut self.functions);
         let rename_spelling = |sql_type: &mut String| {
@@ -340,6 +349,36 @@ impl Catalog {
     }
 }
 
+// Why `CREATE OR REPLACE FUNCTION` cannot replace `existing` with `function`,
+// in PostgreSQL's order of checks: the return type stays, an input argument
+// keeps its name, and the defaults are not removed.
+fn refused_replacement(existing: &Function, function: &Function, key: &str) -> Option<String> {
+    if existing.return_identity != function.return_identity {
+        return Some(format!("cannot change return type of existing function \"{key}\""));
+    }
+    let (old_inputs, new_inputs) = (input_arguments(existing), input_arguments(function));
+    for (old, new) in old_inputs.iter().zip(&new_inputs) {
+        if let Some(name) = &old.name
+            && old.name != new.name
+        {
+            return Some(format!("cannot change name of input parameter \"{name}\""));
+        }
+    }
+    let defaults = |inputs: &[&FunctionArgument]| inputs.iter().filter(|argument| argument.has_default).count();
+    if defaults(&new_inputs) < defaults(&old_inputs) {
+        return Some("cannot remove parameter defaults from existing function".to_string());
+    }
+    None
+}
+
+fn input_arguments(function: &Function) -> Vec<&FunctionArgument> {
+    function
+        .arguments
+        .iter()
+        .filter(|argument| argument.mode != FunctionArgumentMode::Out)
+        .collect()
+}
+
 fn argument_mode(mode: Option<&ArgMode>) -> FunctionArgumentMode {
     match mode {
         None | Some(ArgMode::In) => FunctionArgumentMode::In,
@@ -349,13 +388,12 @@ fn argument_mode(mode: Option<&ArgMode>) -> FunctionArgumentMode {
     }
 }
 
-/// Whether a function returns an argument of this mode.
 fn is_output(mode: FunctionArgumentMode) -> bool {
     matches!(mode, FunctionArgumentMode::Out | FunctionArgumentMode::InOut)
 }
 
-/// The columns a function with output arguments returns: its `OUT` and `INOUT`
-/// arguments, unnamed ones as `column<N>`.
+// The columns a function with output arguments returns: its `OUT` and `INOUT`
+// arguments, unnamed ones as `column<N>`.
 fn output_columns(arguments: &[FunctionArgument]) -> Vec<FunctionResultColumn> {
     arguments
         .iter()
@@ -369,8 +407,6 @@ fn output_columns(arguments: &[FunctionArgument]) -> Vec<FunctionResultColumn> {
         .collect()
 }
 
-/// The name and type identity of each of `columns`, the output columns of
-/// `arguments`, whose type identities are `identities`.
 fn output_identity(
     arguments: &[FunctionArgument],
     identities: &[String],
@@ -1016,5 +1052,114 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, ["public.h"]);
         assert_eq!(table_names(&catalog), ["keep"]);
+    }
+
+    #[test]
+    fn should_drop_the_functions_declared_over_a_view_that_goes_with_a_dropped_function() {
+        let setup = format!(
+            "CREATE TYPE mood AS ENUM ('ok'); CREATE TABLE t (id int);
+             CREATE FUNCTION f(a int) RETURNS int {BODY};
+             CREATE FUNCTION h(m mood) RETURNS int {BODY};
+             CREATE VIEW v AS SELECT f(id) AS x, h('ok'::mood) AS y FROM t;
+             CREATE FUNCTION g(r v) RETURNS int {BODY};
+             CREATE FUNCTION keep(a int) RETURNS int {BODY};"
+        );
+        let cases: [(&str, &[&str]); 4] = [
+            ("DROP FUNCTION f(int) CASCADE;", &["h", "keep"]),
+            ("DROP TYPE mood CASCADE;", &["f", "keep"]),
+            ("DROP FUNCTION f(int);", &["g", "h", "keep"]),
+            ("DROP TABLE t CASCADE;", &["f", "h", "keep"]),
+        ];
+        for (statement, kept) in cases {
+            let catalog =
+                Catalog::from_ddl(&[&format!("{setup} {statement}")]).unwrap_or_else(|e| panic!("{statement}: {e}"));
+            let mut names: Vec<&str> = catalog.functions_iter().map(|(name, _)| name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, kept, "{statement}");
+        }
+    }
+
+    #[test]
+    fn should_reject_replacing_a_function_that_renames_an_input_argument() {
+        let cases = [
+            ("(a int) RETURNS int", "(b int) RETURNS int", "a"),
+            ("(a int, b int) RETURNS int", "(a int, c int) RETURNS int", "b"),
+            ("(a int) RETURNS int", "(int) RETURNS int", "a"),
+            ("(a int, OUT o int)", "(b int, OUT o int)", "a"),
+            ("(INOUT a int)", "(INOUT b int)", "a"),
+        ];
+        for (first, second, name) in cases {
+            let error = replace(first, second)
+                .err()
+                .unwrap_or_else(|| panic!("{first} -> {second}"));
+            assert_eq!(error.code, ErrorCode::SyntaxError, "{first} -> {second}");
+            assert_eq!(
+                error.message,
+                format!("cannot change name of input parameter \"{name}\""),
+                "{first} -> {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_accept_replacing_a_function_that_keeps_the_names_of_its_input_arguments() {
+        let cases = [
+            ("(a int) RETURNS int", "(a int4) RETURNS integer"),
+            ("(a int, OUT o int)", "(a int, OUT p int)"),
+            ("(a int DEFAULT 1) RETURNS int", "(a int DEFAULT 2) RETURNS int"),
+        ];
+        for (first, second) in cases {
+            let catalog = replace(first, second).unwrap_or_else(|e| panic!("{first} -> {second}: {e}"));
+            assert_eq!(overload_count(&catalog, "f"), 1, "{first} -> {second}");
+        }
+    }
+
+    #[test]
+    fn should_reject_replacing_a_function_that_removes_a_parameter_default() {
+        let cases = [
+            ("(a int DEFAULT 0) RETURNS int", "(a int) RETURNS int"),
+            (
+                "(a int DEFAULT 0, b int DEFAULT 1) RETURNS int",
+                "(a int DEFAULT 0, b int) RETURNS int",
+            ),
+            ("(a int, b int DEFAULT 1) RETURNS int", "(a int, b int) RETURNS int"),
+        ];
+        for (first, second) in cases {
+            let error = replace(first, second)
+                .err()
+                .unwrap_or_else(|| panic!("{first} -> {second}"));
+            assert_eq!(error.code, ErrorCode::SyntaxError, "{first} -> {second}");
+            assert_eq!(
+                error.message, "cannot remove parameter defaults from existing function",
+                "{first} -> {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_accept_replacing_a_function_that_keeps_or_adds_parameter_defaults() {
+        let cases = [
+            ("(a int DEFAULT 0) RETURNS int", "(a int DEFAULT 5) RETURNS int"),
+            (
+                "(a int, b int DEFAULT 0) RETURNS int",
+                "(a int DEFAULT 1, b int DEFAULT 0) RETURNS int",
+            ),
+            ("(a int) RETURNS int", "(a int DEFAULT 0) RETURNS int"),
+        ];
+        for (first, second) in cases {
+            let catalog = replace(first, second).unwrap_or_else(|e| panic!("{first} -> {second}: {e}"));
+            assert_eq!(overload_count(&catalog, "f"), 1, "{first} -> {second}");
+        }
+    }
+
+    #[test]
+    fn should_replace_a_function_that_renames_an_argument_outside_postgresql() {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &["CREATE FUNCTION f(@a INT) RETURNS INT AS BEGIN RETURN 1; END;
+               CREATE OR ALTER FUNCTION f(@b INT) RETURNS INT AS BEGIN RETURN 1; END;"],
+            &SqlDialect::MsSql,
+        )
+        .unwrap();
+        assert_eq!(overload_count(&catalog, "f"), 1);
     }
 }

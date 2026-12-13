@@ -7,33 +7,33 @@ use sqlparser::ast::{DataType, ObjectName, ObjectNamePart};
 use super::type_normalizer::{float_precision_type, object_name_to_key};
 use super::{Catalog, FunctionReturn, array_element_type, resolve_ddl_key};
 
-/// The identity of the internal one-byte type `"char"`, which is not `char`
-/// (`bpchar`).
+// The identity of the internal one-byte type `"char"`, which is not `char`
+// (`bpchar`).
 const INTERNAL_CHAR_IDENTITY: &str = "\"char\"";
 
-/// What a function returns, by the identity of its types: two spellings of one
-/// return type (`varchar(10)` and `character varying`) are equal. This is what
-/// PostgreSQL compares when `CREATE OR REPLACE FUNCTION` must keep the return
-/// type: the type and whether it is a set, and for a row of several columns
-/// their names too.
+// What a function returns, by the identity of its types: two spellings of one
+// return type (`varchar(10)` and `character varying`) are equal. This is what
+// PostgreSQL compares when `CREATE OR REPLACE FUNCTION` must keep the return
+// type: the type and whether it is a set, and for a row of several columns
+// their names too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReturnIdentity {
-    /// One value of a type, which is also what a single `OUT` argument returns.
+    // One value of a type, which is also what a single `OUT` argument returns.
     Scalar(String),
-    /// A set of values of a type, which is also what `RETURNS TABLE` of a
-    /// single column returns.
+    // A set of values of a type, which is also what `RETURNS TABLE` of a
+    // single column returns.
     SetOf(String),
-    /// Several output columns, as the name and the type identity of each: one
-    /// row, or a set of rows when `set` is true.
+    // Several output columns, as the name and the type identity of each: one
+    // row, or a set of rows when `set` is true.
     Row { set: bool, columns: Vec<(String, String)> },
 }
 
 impl ReturnIdentity {
-    /// The identity of what `columns`, the name and type identity of each
-    /// output column, make a function return, `set` telling whether it returns
-    /// a set of them. PostgreSQL returns the type of a lone output column
-    /// itself, so its name does not matter; only a row of several columns is
-    /// compared by name.
+    // The identity of what `columns`, the name and type identity of each
+    // output column, make a function return, `set` telling whether it returns
+    // a set of them. PostgreSQL returns the type of a lone output column
+    // itself, so its name does not matter; only a row of several columns is
+    // compared by name.
     pub(super) fn of_columns(set: bool, mut columns: Vec<(String, String)>) -> Self {
         if columns.len() != 1 {
             return Self::Row { set, columns };
@@ -46,9 +46,9 @@ impl ReturnIdentity {
         }
     }
 
-    /// The identity of `return_type`, `identify` giving the identity of a type
-    /// known by its SQL spelling. Table columns are a set of rows, as in
-    /// `RETURNS TABLE`.
+    // The identity of `return_type`, `identify` giving the identity of a type
+    // known by its SQL spelling. Table columns are a set of rows, as in
+    // `RETURNS TABLE`.
     pub(super) fn declared(return_type: &FunctionReturn, identify: impl Fn(&str) -> String) -> Self {
         match return_type {
             FunctionReturn::Scalar { sql_type } => Self::Scalar(identify(sql_type)),
@@ -63,7 +63,6 @@ impl ReturnIdentity {
         }
     }
 
-    /// Visit the identity of every type this returns.
     pub(super) fn for_each_type(&mut self, mut visit: impl FnMut(&mut String)) {
         match self {
             Self::Scalar(identity) | Self::SetOf(identity) => visit(identity),
@@ -71,7 +70,6 @@ impl ReturnIdentity {
         }
     }
 
-    /// Whether any type this returns is the one registered as `key`.
     pub(super) fn names_type(&self, key: &str) -> bool {
         match self {
             Self::Scalar(identity) | Self::SetOf(identity) => identity_names_type(identity, key),
@@ -80,20 +78,16 @@ impl ReturnIdentity {
     }
 }
 
-/// Whether `identity`, or the element of the array it is, is the type
-/// registered as `key`.
 pub(super) fn identity_names_type(identity: &str, key: &str) -> bool {
     split_dimensions(identity).0 == key
 }
 
-/// A type spelling split into its element type and its array dimensions as
-/// written (`"mood[]"` into `"mood"` and `"[]"`).
 pub(super) fn split_dimensions(spelling: &str) -> (&str, &str) {
     spelling.split_at(spelling.find('[').unwrap_or(spelling.len()))
 }
 
-/// The name of the user-defined type `data_type` is, or of the element of an
-/// array of one, with the array suffix to put after what it resolves to.
+// The name of the user-defined type `data_type` is, or of the element of an
+// array of one, with the array suffix to put after what it resolves to.
 pub(super) fn custom_element(data_type: &DataType) -> Option<(&ObjectName, &'static str)> {
     match data_type {
         DataType::Custom(name, _) => Some((name, "")),
@@ -106,15 +100,15 @@ pub(super) fn custom_element(data_type: &DataType) -> Option<(&ObjectName, &'sta
 }
 
 impl Catalog {
-    /// The identity PostgreSQL gives an argument type when it tells overloads
-    /// apart: the type without its typmod (`varchar(10)` is `varchar`,
-    /// `numeric(10,2)` is `numeric`), with aliases folded (`int4` is `integer`),
-    /// array dimensions ignored, and `varchar` kept apart from `text` and
-    /// `"char"` from `char`. An enum, composite type, domain or table row type
-    /// of the catalog is its registered key, however the name is spelled, so
-    /// `mood` and `app.mood` are one type when the `search_path` makes them so.
-    /// Any other type is known by its last name part: `citext` and
-    /// `public.citext` are one type.
+    // The identity PostgreSQL gives an argument type when it tells overloads
+    // apart: the type without its typmod (`varchar(10)` is `varchar`,
+    // `numeric(10,2)` is `numeric`), with aliases folded (`int4` is `integer`),
+    // array dimensions ignored, and `varchar` kept apart from `text` and
+    // `"char"` from `char`. An enum, composite type, domain or table row type
+    // of the catalog is its registered key, however the name is spelled, so
+    // `mood` and `app.mood` are one type when the `search_path` makes them so.
+    // Any other type is known by its last name part: `citext` and
+    // `public.citext` are one type.
     pub(super) fn function_type_identity(&self, data_type: &DataType) -> String {
         if let Some((name, suffix)) = custom_element(data_type) {
             return format!("{}{suffix}", self.custom_type_identity(name));
@@ -129,8 +123,6 @@ impl Catalog {
         }
     }
 
-    /// The identity of the type named `name`, which is not one of the built-in
-    /// spellings.
     fn custom_type_identity(&self, name: &ObjectName) -> String {
         if is_internal_char(name) {
             return INTERNAL_CHAR_IDENTITY.to_string();
@@ -139,8 +131,8 @@ impl Catalog {
         self.resolve_named_type(&key).unwrap_or_else(|| type_identity(&key))
     }
 
-    /// [`Self::function_type_identity`] for a type known only by its SQL
-    /// spelling, as an inspected database reports it.
+    // [`Self::function_type_identity`] for a type known only by its SQL
+    // spelling, as an inspected database reports it.
     pub(super) fn declared_type_identity(&self, sql_type: &str) -> String {
         let lower = sql_type.trim().to_lowercase();
         let (element, dimensions) = split_dimensions(&lower);
@@ -149,25 +141,22 @@ impl Catalog {
             .map_or_else(|| type_identity(sql_type), |key| format!("{key}{suffix}"))
     }
 
-    /// The key of the enum, composite type, domain or table the type name
-    /// `name` resolves to.
     pub(super) fn resolve_named_type(&self, name: &str) -> Option<String> {
         self.resolve_type(name)
             .or_else(|| resolve_ddl_key(&self.tables, name, self.scope()))
     }
 }
 
-/// Whether `name` is the quoted `"char"` (optionally schema-qualified).
 fn is_internal_char(name: &ObjectName) -> bool {
     matches!(name.0.last(), Some(ObjectNamePart::Identifier(ident))
         if ident.quote_style.is_some() && ident.value == "char")
 }
 
-/// The identity of a type known only by its SQL spelling, as an inspected
-/// database reports it: the schema and the typmod dropped, aliases folded, array
-/// dimensions ignored. `float(p)` is `real` up to 24 bits and `double
-/// precision` above it, and `"char"` stays apart from `char`. Types the catalog
-/// defines are not known here; see `Catalog::declared_type_identity`.
+// The identity of a type known only by its SQL spelling, as an inspected
+// database reports it: the schema and the typmod dropped, aliases folded, array
+// dimensions ignored. `float(p)` is `real` up to 24 bits and `double
+// precision` above it, and `"char"` stays apart from `char`. Types the catalog
+// defines are not known here; see `Catalog::declared_type_identity`.
 pub(super) fn type_identity(sql_type: &str) -> String {
     let lower = sql_type.trim().to_lowercase();
     let (element, dimensions) = split_dimensions(&lower);
@@ -183,7 +172,6 @@ pub(super) fn type_identity(sql_type: &str) -> String {
     }
 }
 
-/// `element` without its parenthesised typmod, and the typmod's text.
 fn split_typmod(element: &str) -> (String, Option<&str>) {
     let Some((before, after)) = element.split_once('(') else {
         return (element.to_string(), None);
@@ -192,7 +180,6 @@ fn split_typmod(element: &str) -> (String, Option<&str>) {
     (format!("{before}{rest}"), Some(typmod.trim()))
 }
 
-/// The one name PostgreSQL knows the type `name` (lowercase, no typmod) by.
 fn canonical_type_name<'a>(name: &'a str, typmod: Option<&str>) -> &'a str {
     match name {
         "int" | "int4" => "integer",
@@ -214,7 +201,7 @@ fn canonical_type_name<'a>(name: &'a str, typmod: Option<&str>) -> &'a str {
     }
 }
 
-/// What `float` or `float(p)` is: `double precision` for a bare `float`.
+// What `float` or `float(p)` is: `double precision` for a bare `float`.
 fn float_name(typmod: Option<&str>) -> &'static str {
     typmod
         .and_then(|precision| precision.parse::<u64>().ok())

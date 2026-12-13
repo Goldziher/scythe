@@ -15,24 +15,22 @@ use super::search_path::schema_name;
 use super::type_normalizer::object_name_to_key;
 use super::{Catalog, DEFAULT_SCHEMA, ViewKind};
 
-/// The schema PostgreSQL keeps a session's temporary tables and views in.
 pub(super) const TEMP_SCHEMA: &str = "pg_temp";
 
-/// A `CREATE SCHEMA` statement.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct CreateSchema {
-    /// The schema it creates: the name given, or for `AUTHORIZATION role`
-    /// alone, the role's.
+    // The schema it creates: the name given, or for `AUTHORIZATION role`
+    // alone, the role's.
     pub(super) name: String,
-    /// The `CREATE` and `GRANT` statements written inside it, each as a
-    /// statement of its own. PostgreSQL creates them in the new schema.
+    // The `CREATE` and `GRANT` statements written inside it, each as a
+    // statement of its own. PostgreSQL creates them in the new schema.
     pub(super) elements: Vec<String>,
 }
 
-/// The `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role] [element ...]`
-/// statement `statement` is, or `None` for any other statement and for one that
-/// names no schema. Only PostgreSQL creates the elements written inside the
-/// statement, so for any other dialect there are none.
+// The `CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role] [element ...]`
+// statement `statement` is, or `None` for any other statement and for one that
+// names no schema. Only PostgreSQL creates the elements written inside the
+// statement, so for any other dialect there are none.
 pub(super) fn parse_create_schema(statement: &str, dialect: &SqlDialect) -> Option<CreateSchema> {
     let tokens = code_tokens(statement, LexOptions::for_dialect(dialect));
     let keyword = |index: usize, word: &str| tokens.get(index).is_some_and(|token| token.is_keyword(statement, word));
@@ -59,9 +57,9 @@ pub(super) fn parse_create_schema(statement: &str, dialect: &SqlDialect) -> Opti
     Some(CreateSchema { name, elements })
 }
 
-/// The statements of the schema elements `tokens` hold: each starts at a
-/// `CREATE` or `GRANT` outside parentheses. A `GRANT` right after `WITH` is the
-/// `GRANT OPTION` of a grant element, not an element of its own.
+// The statements of the schema elements `tokens` hold: each starts at a
+// `CREATE` or `GRANT` outside parentheses. A `GRANT` right after `WITH` is the
+// `GRANT OPTION` of a grant element, not an element of its own.
 fn schema_elements(statement: &str, tokens: &[Token]) -> Vec<String> {
     let mut depth = 0usize;
     let mut starts = Vec::new();
@@ -86,28 +84,24 @@ fn schema_elements(statement: &str, tokens: &[Token]) -> Vec<String> {
         .collect()
 }
 
-/// What dropping a schema removes: the objects in it, the views outside it
-/// that read them and the functions outside it declared over them.
 struct SchemaRemoval {
     relations: Vec<String>,
     types: Vec<String>,
     functions: Vec<String>,
     views: Vec<String>,
-    /// The functions of other schemas declared over the relations and types
-    /// removed.
+    // The functions of other schemas declared over the relations and types
+    // removed.
     dependent_functions: FunctionRemovals,
 }
 
 impl Catalog {
-    /// The key a statement that creates `name` registers it under; see
-    /// [`Self::qualify_created`].
     pub(super) fn creation_key(&self, name: &ObjectName) -> Result<String, ScytheError> {
         self.qualify_created(object_name_to_key(name), name.0.len() == 1)
     }
 
-    /// The key a statement that creates the table or view `name` registers it
-    /// under. A `TEMPORARY` one with no schema lives in `pg_temp` on PostgreSQL,
-    /// whatever the `search_path` is, even an empty one.
+    // The key a statement that creates the table or view `name` registers it
+    // under. A `TEMPORARY` one with no schema lives in `pg_temp` on PostgreSQL,
+    // whatever the `search_path` is, even an empty one.
     pub(super) fn relation_key(&self, name: &ObjectName, temporary: bool) -> Result<String, ScytheError> {
         if temporary && self.dialect == SqlDialect::PostgreSQL && name.0.len() == 1 {
             return Ok(format!("{TEMP_SCHEMA}.{}", object_name_to_key(name)));
@@ -115,12 +109,12 @@ impl Catalog {
         self.creation_key(name)
     }
 
-    /// The key an object created under `key` is registered under. On
-    /// PostgreSQL an unqualified name belongs to the schema
-    /// [`Self::creation_schema`] names; without a `search_path` it is
-    /// registered as written. An empty path (`pg_dump` sets one) has no schema
-    /// to create in, so an unqualified name is an error, as in PostgreSQL.
-    /// Other dialects register names as written.
+    // The key an object created under `key` is registered under. On
+    // PostgreSQL an unqualified name belongs to the schema
+    // [`Self::creation_schema`] names; without a `search_path` it is
+    // registered as written. An empty path (`pg_dump` sets one) has no schema
+    // to create in, so an unqualified name is an error, as in PostgreSQL.
+    // Other dialects register names as written.
     pub(super) fn qualify_created(&self, key: String, unqualified: bool) -> Result<String, ScytheError> {
         if self.dialect != SqlDialect::PostgreSQL || !unqualified {
             return Ok(key);
@@ -134,12 +128,12 @@ impl Catalog {
         }
     }
 
-    /// The schema an unqualified `CREATE` goes to: the first one the
-    /// `search_path` names, unless a `DROP SCHEMA` of a replayed file removed
-    /// it. Schemas are commonly created outside the replayed files, so a named
-    /// one is taken to exist. `"$user"`, `pg_catalog` and `pg_temp` are not on
-    /// the path (see [`super::search_path::ReplaySearchPath`]). With no schema
-    /// left it is `public`.
+    // The schema an unqualified `CREATE` goes to: the first one the
+    // `search_path` names, unless a `DROP SCHEMA` of a replayed file removed
+    // it. Schemas are commonly created outside the replayed files, so a named
+    // one is taken to exist. `"$user"`, `pg_catalog` and `pg_temp` are not on
+    // the path (see [`super::search_path::ReplaySearchPath`]). With no schema
+    // left it is `public`.
     pub(super) fn creation_schema(&self) -> &str {
         self.search_path
             .as_deref()
@@ -149,13 +143,13 @@ impl Catalog {
             .map_or(DEFAULT_SCHEMA, String::as_str)
     }
 
-    /// Apply `DROP SCHEMA` (PostgreSQL). With `CASCADE` every table, view, type
-    /// and function of the schema goes, and the views and functions elsewhere
-    /// that read or are declared over them;
-    /// without it a schema that holds any is an error. A schema the replayed
-    /// files never created is dropped without complaint, as schemas can come
-    /// from outside them. Every name of the statement is checked before any is
-    /// dropped.
+    // Apply `DROP SCHEMA` (PostgreSQL). With `CASCADE` every table, view, type
+    // and function of the schema goes, and the views and functions elsewhere
+    // that read or are declared over them;
+    // without it a schema that holds any is an error. A schema the replayed
+    // files never created is dropped without complaint, as schemas can come
+    // from outside them. Every name of the statement is checked before any is
+    // dropped.
     pub(super) fn drop_schemas(&mut self, names: &[ObjectName], cascade: bool) -> Result<(), ScytheError> {
         if self.dialect != SqlDialect::PostgreSQL {
             return Ok(());
@@ -178,7 +172,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// What dropping `schema` removes, or the error that refuses it.
     fn plan_schema_drop(&self, schema: &str, cascade: bool) -> Result<SchemaRemoval, ScytheError> {
         let relations = keys_in_schema(&self.tables, schema);
         let types: Vec<String> = [
@@ -223,7 +216,6 @@ impl Catalog {
         })
     }
 
-    /// The objects of a schema as an error names them: `table app.t`.
     fn schema_contents(&self, relations: &[String], types: &[String], functions: &[String]) -> Vec<String> {
         let relation = |key: &String| match self.views.get(key) {
             None => format!("table {key}"),
@@ -239,8 +231,8 @@ impl Catalog {
     }
 }
 
-/// The keys of `map`, in order, of the objects in `schema`. A key without a
-/// schema was registered as written, which PostgreSQL files under `public`.
+// The keys of `map`, in order, of the objects in `schema`. A key without a
+// schema was registered as written, which PostgreSQL files under `public`.
 fn keys_in_schema<T>(map: &AHashMap<String, T>, schema: &str) -> Vec<String> {
     let mut keys: Vec<String> = map
         .keys()
@@ -528,7 +520,12 @@ mod tests {
     #[test]
     fn should_drop_every_schema_of_a_statement_together() {
         let mut catalog = Catalog::from_ddl(&["CREATE TABLE a.t (id int); CREATE TABLE b.u (id int);"]).unwrap();
-        assert!(replay(&mut catalog, "DROP SCHEMA missing, a;").is_err());
+        let error = replay(&mut catalog, "DROP SCHEMA missing, a;").unwrap_err();
+        assert_eq!(error.code, ErrorCode::SyntaxError);
+        assert_eq!(
+            error.message,
+            "cannot drop schema a because other objects depend on it: table a.t"
+        );
         assert_eq!(table_names(&catalog), ["a.t", "b.u"]);
         assert!(catalog.dropped_schemas.is_empty());
 
@@ -609,6 +606,53 @@ mod tests {
         let error = Catalog::from_ddl(&["SET search_path = ''; CREATE SCHEMA app CREATE TABLE t (id int);
              CREATE TABLE u (id int);"])
         .unwrap_err();
-        assert!(error.message.starts_with("no schema has been selected to create"));
+        assert_eq!(error.message, "no schema has been selected to create \"u\" in");
+    }
+
+    #[test]
+    fn should_resolve_the_elements_of_a_create_schema_statement_with_the_new_schema_in_front_of_the_search_path() {
+        let cases: [(&str, &[&str]); 5] = [
+            (
+                "SET search_path = public; CREATE TABLE users (id int); \
+                 CREATE SCHEMA app CREATE VIEW v AS SELECT id FROM users;",
+                &["app.v", "public.users"],
+            ),
+            (
+                "SET search_path = public; CREATE TABLE users (id int); \
+                 CREATE SCHEMA app CREATE TABLE t (id int) \
+                 CREATE VIEW v AS SELECT u.id FROM users u JOIN t ON t.id = u.id;",
+                &["app.t", "app.v", "public.users"],
+            ),
+            (
+                "SET search_path = other, public; CREATE TABLE users (id int); \
+                 CREATE SCHEMA app CREATE TABLE t (id int REFERENCES users (id));",
+                &["app.t", "other.users"],
+            ),
+            (
+                "CREATE TABLE users (id int); CREATE SCHEMA app CREATE VIEW v AS SELECT id FROM users;",
+                &["app.v", "users"],
+            ),
+            (
+                "SET search_path = public; CREATE TABLE users (id int); \
+                 CREATE SCHEMA app CREATE TABLE users (id int, name text) \
+                 CREATE VIEW v AS SELECT name FROM users; CREATE TABLE after (id int);",
+                &["app.users", "app.v", "public.after", "public.users"],
+            ),
+        ];
+        for (ddl, expected) in cases {
+            let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert_eq!(table_names(&catalog), expected, "{ddl}");
+        }
+    }
+
+    #[test]
+    fn should_link_a_view_element_to_the_table_the_extended_search_path_resolves() {
+        let catalog = Catalog::from_ddl(&["SET search_path = public; CREATE TABLE users (id int);
+             CREATE SCHEMA app CREATE VIEW v AS SELECT id FROM users;"])
+        .unwrap();
+        assert_eq!(
+            catalog.view_dependencies["app.v"],
+            [Dependency::Relation("public.users".to_string())]
+        );
     }
 }

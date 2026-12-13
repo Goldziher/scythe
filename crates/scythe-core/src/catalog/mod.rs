@@ -22,7 +22,7 @@ use crate::sql_scan::{LexOptions, Token, code_token_iter, code_tokens, is_identi
 
 use dependencies::Dependency;
 use functions::FunctionRemovals;
-use identity::{ReturnIdentity, type_identity};
+use identity::ReturnIdentity;
 use schemas::{TEMP_SCHEMA, parse_create_schema};
 use search_path::{ReplaySearchPath, SearchPathEvent, parse_search_path_event};
 use type_normalizer::{
@@ -190,10 +190,12 @@ pub struct Function {
 }
 
 impl Function {
-    /// A function whose overloads are told apart by the identity of the
-    /// declared spelling of its argument types. Output arguments are not part
-    /// of the signature. A catalog resolves the types it defines itself.
-    pub fn new(arguments: Vec<FunctionArgument>, return_type: FunctionReturn) -> Self {
+    // Identities come from the spelling alone: unlike a catalog, this does not
+    // resolve the domains, enums and tables a spelling names.
+    #[cfg(test)]
+    pub(crate) fn new(arguments: Vec<FunctionArgument>, return_type: FunctionReturn) -> Self {
+        use identity::type_identity;
+
         let argument_identities = arguments
             .iter()
             .map(|argument| type_identity(&argument.sql_type))
@@ -362,7 +364,10 @@ impl Catalog {
                         catalog.dropped_schemas.remove(&schema);
                     }
                     ReplayChunk::SchemaElements { schema, sql } => {
-                        catalog.search_path = Some(vec![schema]);
+                        // As in PostgreSQL, the new schema goes in front of the path in force.
+                        let mut path = vec![schema];
+                        path.extend(replay_path.current().unwrap_or_default());
+                        catalog.search_path = Some(path);
                         let replayed = catalog.replay_sql(&sql, parser_dialect.as_ref(), dialect);
                         catalog.search_path = replay_path.current();
                         replayed?;
@@ -3927,7 +3932,7 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
         assert_ne!(integer.fingerprint(), text.fingerprint());
     }
 
-    // -- #308: DROP statements --------------------------------------------
+    // -- DROP statements ---------------------------------------------------
 
     #[test]
     fn should_remove_dropped_relations_from_the_catalog() {
@@ -4017,7 +4022,7 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
         assert!(catalog.get_functions("g").is_none());
     }
 
-    // -- #355: pg_dump output ---------------------------------------------
+    // -- pg_dump output ----------------------------------------------------
 
     #[test]
     fn should_parse_alter_sequence_owned_by() {
@@ -5411,10 +5416,12 @@ ALTER TABLE ONLY public.orders
         let mut catalog =
             Catalog::from_ddl(&["CREATE TABLE orders (id bigint); CREATE VIEW v AS SELECT id FROM orders;"]).unwrap();
         let orders = ObjectName::from(vec![sqlparser::ast::Ident::new("orders")]);
-        assert!(
-            catalog
-                .process_drop(&ObjectType::Table, false, &[orders], false)
-                .is_err()
+        let error = catalog
+            .process_drop(&ObjectType::Table, false, &[orders], false)
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "cannot drop table \"orders\" because other objects depend on it: view \"v\""
         );
         assert_eq!(table_names(&catalog), ["orders", "v"]);
     }
@@ -5436,7 +5443,10 @@ ALTER TABLE ONLY public.orders
              ALTER TABLE orders RENAME TO purchases; DROP TABLE purchases;",
         ])
         .unwrap_err();
-        assert!(error.message.ends_with("view \"v\""), "{}", error.message);
+        assert_eq!(
+            error.message,
+            "cannot drop table \"purchases\" because other objects depend on it: view \"v\""
+        );
     }
 
     #[test]
@@ -5714,7 +5724,7 @@ ALTER TABLE ONLY public.orders
         assert_eq!(table_names(&catalog), ["users"]);
     }
 
-    // -- review follow-ups: resolution, scoping and multi-name drops ------------
+    // -- search_path resolution, scoping and multi-name drops --------------------
 
     /// Run `sql` against `catalog` the way a replayed file would, without
     /// starting over, so a test can inspect the catalog after a refused
@@ -5998,9 +6008,11 @@ ALTER TABLE ONLY public.orders
         assert_eq!(catalog.get_table("t").unwrap().columns[0].sql_type, "status");
     }
 
-    fn drop_statement_leaves(setup: &str, statement: &str) -> Catalog {
+    /// The catalog after `statement` is refused with `message`.
+    fn drop_statement_leaves(setup: &str, statement: &str, message: &str) -> Catalog {
         let mut catalog = Catalog::from_ddl(&[setup]).unwrap();
-        assert!(apply(&mut catalog, statement).is_err(), "{statement}");
+        let error = apply(&mut catalog, statement).unwrap_err();
+        assert_eq!(error.message, message, "{statement}");
         catalog
     }
 
@@ -6012,15 +6024,27 @@ ALTER TABLE ONLY public.orders
         let functions = "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
              CREATE FUNCTION g(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
              CREATE FUNCTION g(a text) RETURNS int LANGUAGE sql AS 'SELECT 1';";
-        let catalog = drop_statement_leaves(relations, "DROP TABLE b, a;");
+        let catalog = drop_statement_leaves(
+            relations,
+            "DROP TABLE b, a;",
+            "cannot drop table \"a\" because other objects depend on it: view \"v\"",
+        );
         assert_eq!(table_names(&catalog), ["a", "b", "v"], "a refused name stops the rest");
-        let catalog = drop_statement_leaves(relations, "DROP TABLE b, missing;");
+        let catalog = drop_statement_leaves(relations, "DROP TABLE b, missing;", "table \"missing\" does not exist");
         assert_eq!(table_names(&catalog), ["a", "b", "v"], "a missing name stops the rest");
-        let catalog = drop_statement_leaves(relations, "DROP VIEW v, a;");
+        let catalog = drop_statement_leaves(relations, "DROP VIEW v, a;", "\"a\" is not a view");
         assert_eq!(table_names(&catalog), ["a", "b", "v"], "a table is not a view");
-        let catalog = drop_statement_leaves(types, "DROP TYPE alpha, beta;");
+        let catalog = drop_statement_leaves(
+            types,
+            "DROP TYPE alpha, beta;",
+            "cannot drop type \"beta\" because other objects depend on it: view \"tv\"",
+        );
         assert!(catalog.enums.contains_key("alpha"), "a refused type stops the rest");
-        let catalog = drop_statement_leaves(functions, "DROP FUNCTION f(int), g;");
+        let catalog = drop_statement_leaves(
+            functions,
+            "DROP FUNCTION f(int), g;",
+            "function name \"g\" is not unique",
+        );
         assert_eq!(overload_count(&catalog, "f"), 1, "an ambiguous name stops the rest");
     }
 

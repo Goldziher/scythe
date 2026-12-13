@@ -8,37 +8,31 @@
 
 use crate::dialect::SqlDialect;
 
-/// Which string literals treat a backslash as an escape character.
+// Which string literals treat a backslash as an escape character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackslashEscapes {
-    /// No literal does (standard SQL, SQLite, SQL Server, Oracle, Snowflake).
+    // No literal does (standard SQL, SQLite, SQL Server, Oracle, Snowflake).
     Never,
-    /// Only `E'...'` literals do (PostgreSQL).
+    // Only `E'...'` literals do (PostgreSQL).
     EscapeStringsOnly,
-    /// Every `'...'` and `"..."` literal does (MySQL, MariaDB).
+    // Every `'...'` and `"..."` literal does (MySQL, MariaDB).
     AllStrings,
 }
 
-/// The dialect-dependent lexical rules [`sql_outside_mask`] applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LexOptions {
-    /// Whether `/* ... */` comments nest.
     pub nested_comments: bool,
-    /// Whether `$$ ... $$` and `$tag$ ... $tag$` quote a string.
     pub dollar_quotes: bool,
-    /// Which literals honour backslash escapes.
     pub backslash_escapes: BackslashEscapes,
 }
 
 impl LexOptions {
-    /// PostgreSQL's rules, also the ones used for PostgreSQL-only rewrites.
     pub(crate) const POSTGRESQL: Self = Self {
         nested_comments: true,
         dollar_quotes: true,
         backslash_escapes: BackslashEscapes::EscapeStringsOnly,
     };
 
-    /// The rules of `dialect`.
     pub(crate) fn for_dialect(dialect: &SqlDialect) -> Self {
         match dialect {
             SqlDialect::PostgreSQL => Self::POSTGRESQL,
@@ -66,28 +60,27 @@ impl LexOptions {
     }
 }
 
-/// Whether `byte` can be part of an unquoted identifier or keyword.
 pub(crate) fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// For every byte of `sql`, whether it is code (`true`) or inside a string
-/// literal, quoted identifier, comment or dollar-quoted body (`false`).
-/// Delimiters belong to the region they open and close.
-///
-/// Recognised regions (`options` selects the dialect-dependent ones):
-/// - `'...'` with `''` as the escape; with `\` escapes too when
-///   [`LexOptions::backslash_escapes`] says so (for PostgreSQL only after an
-///   `E` / `e` that is not the tail of a longer word, `E'...'`);
-/// - `"..."` with `""` as the escape (and `\` escapes for MySQL);
-/// - `-- ...` to the end of the line;
-/// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
-/// - `$$ ... $$` and `$tag$ ... $tag$` when [`LexOptions::dollar_quotes`].
-///
-/// A word is consumed whole before the next region is looked for, so a `$`
-/// inside an identifier (`c$1`, `a$$tag$`) never opens a dollar quote.
-///
-/// An unterminated region extends to the end of the input.
+// For every byte of `sql`, whether it is code (`true`) or inside a string
+// literal, quoted identifier, comment or dollar-quoted body (`false`).
+// Delimiters belong to the region they open and close.
+//
+// Recognised regions (`options` selects the dialect-dependent ones):
+// - `'...'` with `''` as the escape; with `\` escapes too when
+//   [`LexOptions::backslash_escapes`] says so (for PostgreSQL only after an
+//   `E` / `e` that is not the tail of a longer word, `E'...'`);
+// - `"..."` with `""` as the escape (and `\` escapes for MySQL);
+// - `-- ...` to the end of the line;
+// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
+// - `$$ ... $$` and `$tag$ ... $tag$` when [`LexOptions::dollar_quotes`].
+//
+// A word is consumed whole before the next region is looked for, so a `$`
+// inside an identifier (`c$1`, `a$$tag$`) never opens a dollar quote.
+//
+// An unterminated region extends to the end of the input.
 pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
     let bytes = sql.as_bytes();
     let mut outside = vec![true; bytes.len()];
@@ -103,18 +96,16 @@ pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
     outside
 }
 
-/// What a [`Token`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokenKind {
-    /// An unquoted identifier or keyword (or a number).
+    // An unquoted identifier or keyword (or a number).
     Word,
-    /// A string literal, quoted identifier or dollar-quoted body.
+    // A string literal, quoted identifier or dollar-quoted body.
     Quoted,
-    /// Any other single ASCII byte.
+    // Any other single ASCII byte.
     Symbol,
 }
 
-/// A lexical token of `sql`: its kind and byte range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Token {
     pub kind: TokenKind,
@@ -122,24 +113,21 @@ pub(crate) struct Token {
 }
 
 impl Token {
-    /// Whether this is the unquoted word `keyword`, ignoring ASCII case.
     pub(crate) fn is_keyword(&self, sql: &str, keyword: &str) -> bool {
         self.kind == TokenKind::Word && sql[self.span.clone()].eq_ignore_ascii_case(keyword)
     }
 
-    /// Whether this can name an object: an unquoted word or a quoted identifier.
     pub(crate) fn is_name(&self) -> bool {
         self.kind != TokenKind::Symbol
     }
 }
 
-/// The tokens of `sql` in order, without whitespace and comments.
 pub(crate) fn code_tokens(sql: &str, options: LexOptions) -> Vec<Token> {
     code_token_iter(sql, options).collect()
 }
 
-/// [`code_tokens`] one token at a time, so a caller that needs only the first
-/// few tokens lexes no further.
+// [`code_tokens`] one token at a time, so a caller that needs only the first
+// few tokens lexes no further.
 pub(crate) fn code_token_iter(sql: &str, options: LexOptions) -> impl Iterator<Item = Token> + '_ {
     let bytes = sql.as_bytes();
     let mut index = 0usize;
@@ -168,13 +156,13 @@ pub(crate) fn code_token_iter(sql: &str, options: LexOptions) -> impl Iterator<I
     })
 }
 
-/// Byte length of the opening `$tag$` (or `$$`) delimiter at the start of
-/// `value`, or `None` when `value` does not start with one.
-///
-/// A tag is empty or follows PostgreSQL's identifier rules without `$`: ASCII
-/// letters, any non-ASCII character, digits after the first character, and
-/// underscores. A tag never starts with a digit, so a positional placeholder
-/// (`$1`, `$1$2`) is never a delimiter.
+// Byte length of the opening `$tag$` (or `$$`) delimiter at the start of
+// `value`, or `None` when `value` does not start with one.
+//
+// A tag is empty or follows PostgreSQL's identifier rules without `$`: ASCII
+// letters, any non-ASCII character, digits after the first character, and
+// underscores. A tag never starts with a digit, so a positional placeholder
+// (`$1`, `$1$2`) is never a delimiter.
 fn dollar_quote_delimiter(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
     if bytes.first() != Some(&b'$') {
@@ -187,8 +175,6 @@ fn dollar_quote_delimiter(value: &str) -> Option<usize> {
     valid.then_some(closing + 1)
 }
 
-/// Byte offset just past the region that opens at `start`, or `None` when
-/// `start` does not open one.
 fn region_end(sql: &str, start: usize, options: LexOptions) -> Option<usize> {
     let bytes = sql.as_bytes();
     match bytes[start] {
@@ -212,7 +198,6 @@ fn region_end(sql: &str, start: usize, options: LexOptions) -> Option<usize> {
     }
 }
 
-/// Whether the quote at `quote` opens an `E'...'` string.
 fn is_escape_string(bytes: &[u8], quote: usize) -> bool {
     let Some(prefix) = quote.checked_sub(1) else {
         return false;
@@ -223,20 +208,19 @@ fn is_escape_string(bytes: &[u8], quote: usize) -> bool {
             .is_none_or(|before| !continues_word(bytes[before]))
 }
 
-/// Whether `byte` extends a word to its right, so that a `$` or `E` after it
-/// is part of that word rather than the start of a token. PostgreSQL allows
-/// `$` after the first character of an identifier.
+// Whether `byte` extends a word to its right, so that a `$` or `E` after it
+// is part of that word rather than the start of a token. PostgreSQL allows
+// `$` after the first character of an identifier.
 fn continues_word(byte: u8) -> bool {
     is_identifier_byte(byte) || byte == b'$' || !byte.is_ascii()
 }
 
-/// Whether `byte` can begin a word: a `$` cannot, it begins a placeholder or
-/// a dollar quote.
+// Whether `byte` can begin a word: a `$` cannot, it begins a placeholder or
+// a dollar quote.
 fn starts_word(byte: u8) -> bool {
     byte != b'$' && continues_word(byte)
 }
 
-/// End of the word that starts at `start`, or `start + 1` when no word does.
 fn word_end(bytes: &[u8], start: usize) -> usize {
     if !starts_word(bytes[start]) {
         return start + 1;
@@ -244,8 +228,6 @@ fn word_end(bytes: &[u8], start: usize) -> usize {
     start + bytes[start..].iter().take_while(|byte| continues_word(**byte)).count()
 }
 
-/// End of the quoted region opening at `start`; `backslash_escapes` makes
-/// `\x` skip the next byte.
 fn quoted_end(bytes: &[u8], start: usize, backslash_escapes: bool) -> usize {
     let quote = bytes[start];
     let mut index = start + 1;

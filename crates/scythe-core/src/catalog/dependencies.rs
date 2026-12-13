@@ -14,42 +14,37 @@ use crate::errors::ScytheError;
 use super::type_normalizer::object_name_to_key;
 use super::{Catalog, array_element_type, resolve_key};
 
-/// An object a view reads, by the key it is registered under.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Dependency {
-    /// A table or view.
     Relation(String),
-    /// An enum, composite type or domain.
     Type(String),
-    /// Every overload of a function: the view calls the name, and which
-    /// overload it resolves to is not recorded, as built-in functions and
-    /// overloads make resolving a bare name unreliable. A call counts only when
-    /// its name is qualified or the replay `search_path` holds the function: a
-    /// bare name never matches a function of some other schema, which may well
-    /// be a built-in of that name. It never refuses a drop; `CASCADE` removes
-    /// the view when the last overload of the name is dropped.
+    // Every overload of a function: the view calls the name, and which
+    // overload it resolves to is not recorded, as built-in functions and
+    // overloads make resolving a bare name unreliable. A call counts only when
+    // its name is qualified or the replay `search_path` holds the function: a
+    // bare name never matches a function of some other schema, which may well
+    // be a built-in of that name. It never refuses a drop; `CASCADE` removes
+    // the view when the last overload of the name is dropped.
     Function(String),
 }
 
-/// The names a query mentions, before they are resolved against the catalog.
 #[derive(Default)]
 struct References {
     relations: Vec<ObjectName>,
     functions: Vec<ObjectName>,
     types: Vec<ObjectName>,
-    /// The `WITH` clauses of the queries being visited, innermost last.
+    // The `WITH` clauses of the queries being visited, innermost last.
     scopes: Vec<CteScope>,
 }
 
-/// The `WITH` clause of one query being visited.
 struct CteScope {
-    /// Each alias in lowercase with the address of its query, in declaration
-    /// order.
+    // Each alias in lowercase with the address of its query, in declaration
+    // order.
     ctes: Vec<(String, usize)>,
     recursive: bool,
-    /// How many of `ctes` what is being visited can read: in a plain `WITH`
-    /// a query reads the aliases declared before it, and the body reads all of
-    /// them; in `WITH RECURSIVE` everything reads all of them.
+    // How many of `ctes` what is being visited can read: in a plain `WITH`
+    // a query reads the aliases declared before it, and the body reads all of
+    // them; in `WITH RECURSIVE` everything reads all of them.
     visible: usize,
 }
 
@@ -72,8 +67,8 @@ impl CteScope {
         self.ctes.iter().position(|(_, cte)| *cte == address(query))
     }
 
-    /// `query` is about to be visited: if it is one of the aliases' queries it
-    /// reads only the aliases before it.
+    // `query` is about to be visited: if it is one of the aliases' queries it
+    // reads only the aliases before it.
     fn enter(&mut self, query: &Query) {
         if let Some(index) = self.position_of(query)
             && !self.recursive
@@ -82,7 +77,7 @@ impl CteScope {
         }
     }
 
-    /// `query` has been visited: what follows it reads its alias too.
+    // `query` has been visited: what follows it reads its alias too.
     fn leave(&mut self, query: &Query) {
         if let Some(index) = self.position_of(query)
             && !self.recursive
@@ -96,13 +91,11 @@ impl CteScope {
     }
 }
 
-/// Where `query` lives, which tells a `WITH` alias's query from any other.
+// Where `query` lives, which tells a `WITH` alias's query from any other.
 fn address(query: &Query) -> usize {
     std::ptr::from_ref(query).addr()
 }
 
-/// The name of the user-defined type `data_type` is, or of the element type of
-/// an array of one.
 fn custom_type_name(data_type: &DataType) -> Option<&ObjectName> {
     match data_type {
         DataType::Custom(name, _) => Some(name),
@@ -112,9 +105,9 @@ fn custom_type_name(data_type: &DataType) -> Option<&ObjectName> {
 }
 
 impl References {
-    /// Whether `name` is a `WITH` alias a visited query can read rather than a
-    /// relation of the catalog. A CTE shadows a table of the same name, so
-    /// reading it is not reading the table.
+    // Whether `name` is a `WITH` alias a visited query can read rather than a
+    // relation of the catalog. A CTE shadows a table of the same name, so
+    // reading it is not reading the table.
     fn is_common_table_expression(&self, name: &ObjectName) -> bool {
         if name.0.len() != 1 {
             return false;
@@ -181,10 +174,10 @@ impl Visitor for References {
 }
 
 impl Catalog {
-    /// The tables, views, types and functions of the catalog that `query`
-    /// reads. Names that resolve to nothing (built-in functions and types,
-    /// `WITH` aliases, a bare function name that only another schema holds) are
-    /// not dependencies.
+    // The tables, views, types and functions of the catalog that `query`
+    // reads. Names that resolve to nothing (built-in functions and types,
+    // `WITH` aliases, a bare function name that only another schema holds) are
+    // not dependencies.
     pub(super) fn query_dependencies(&self, query: &Query) -> Vec<Dependency> {
         let mut references = References::default();
         // The visitor never breaks, so the traversal always completes.
@@ -213,15 +206,13 @@ impl Catalog {
             .collect()
     }
 
-    /// The enum, composite or domain of the catalog the type `column_type`
-    /// (an array suffix allowed) names.
     pub(super) fn column_type_dependency(&self, column_type: &str) -> Option<Dependency> {
         let element = column_type.split('[').next().unwrap_or(column_type);
         self.resolve_type(element).map(Dependency::Type)
     }
 
-    /// Every view that reads `object`, directly or through other views, by key
-    /// in sorted order.
+    // Every view that reads `object`, directly or through other views, by key
+    // in sorted order.
     fn dependent_views(&self, object: &Dependency) -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
         let mut pending = vec![object.clone()];
@@ -237,17 +228,17 @@ impl Catalog {
         found
     }
 
-    /// The views to remove along with `object`, which is about to be dropped.
-    /// With `cascade` they are the views that read it and the views over those;
-    /// without it they make the drop an error naming them. Nothing changes
-    /// either way: the caller removes the views once every name of its
-    /// statement has passed. `being_dropped` holds the other relations of the
-    /// same statement, which are not dependents to refuse or remove, as
-    /// `DROP VIEW v1, v2` drops both.
-    ///
-    /// Only PostgreSQL refuses to drop what a view reads (or drops the view);
-    /// MySQL and SQLite keep a view over a dropped table, so other dialects
-    /// are left alone.
+    // The views to remove along with `object`, which is about to be dropped.
+    // With `cascade` they are the views that read it and the views over those;
+    // without it they make the drop an error naming them. Nothing changes
+    // either way: the caller removes the views once every name of its
+    // statement has passed. `being_dropped` holds the other relations of the
+    // same statement, which are not dependents to refuse or remove, as
+    // `DROP VIEW v1, v2` drops both.
+    //
+    // Only PostgreSQL refuses to drop what a view reads (or drops the view);
+    // MySQL and SQLite keep a view over a dropped table, so other dialects
+    // are left alone.
     pub(super) fn views_to_drop(
         &self,
         object: &Dependency,
@@ -273,10 +264,10 @@ impl Catalog {
         )))
     }
 
-    /// The views to remove when the last overload of the function registered
-    /// as `function` is dropped with `cascade`. A function never refuses a
-    /// drop (see [`Dependency::Function`]), so without `cascade` there are
-    /// none.
+    // The views to remove when the last overload of the function registered
+    // as `function` is dropped with `cascade`. A function never refuses a
+    // drop (see [`Dependency::Function`]), so without `cascade` there are
+    // none.
     pub(super) fn views_calling(&self, function: &str, cascade: bool) -> Vec<String> {
         if !cascade || self.dialect != SqlDialect::PostgreSQL {
             return Vec::new();
@@ -284,15 +275,14 @@ impl Catalog {
         self.dependent_views(&Dependency::Function(function.to_string()))
     }
 
-    /// Remove the views `views_to_drop` or `views_calling` named.
     pub(super) fn remove_views(&mut self, views: &[String]) {
         for view in views {
             self.remove_relation(view);
         }
     }
 
-    /// Point every view that reads `old` at `new`, and carry the reads of the
-    /// relation itself over to its new key.
+    // Point every view that reads `old` at `new`, and carry the reads of the
+    // relation itself over to its new key.
     pub(super) fn rename_relation_dependencies(&mut self, old: &str, new: &str) {
         if let Some(own) = self.view_dependencies.remove(old) {
             self.view_dependencies.insert(new.to_string(), own);
@@ -303,7 +293,6 @@ impl Catalog {
         );
     }
 
-    /// Replace `old` with `new` among the reads of every view.
     pub(super) fn rename_dependency(&mut self, old: &Dependency, new: &Dependency) {
         for dependencies in self.view_dependencies.values_mut() {
             for dependency in dependencies.iter_mut().filter(|dependency| **dependency == *old) {

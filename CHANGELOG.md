@@ -31,10 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   views, types, domains and functions of the schema and the views elsewhere that read them, and without it a
   schema that holds any is an error (`cannot drop schema app because other objects depend on it`) that
   changes nothing. `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` empties `public`. The schema elements
-  of `CREATE SCHEMA app CREATE TABLE ... CREATE VIEW ...` are created in `app` (issue #366).
+  of `CREATE SCHEMA app CREATE TABLE ... CREATE VIEW ...` are created in `app`, resolving unqualified names with
+  `app` in front of the `search_path` in force (issue #366).
 - Temporary tables and views are registered under `pg_temp` whatever the `search_path`, even an empty one, and
   an unqualified name resolves to the `pg_temp` relation first (issue #366).
-- `Function::new` builds a `Function` from its arguments and return type.
 
 ### Changed
 
@@ -53,8 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by the same type identity as arguments, so `varchar(10)`, `varchar` and `character varying` are one return
   type. Other dialects (`CREATE OR ALTER`, `OR REPLACE`) replace the function whatever it now returns
   (issue #373).
-- `Function` is `#[non_exhaustive]` and its fields are private: build one with `Function::new` instead of a
-  struct literal, and read it through `Function::arguments()` and `Function::return_type()` (issue #373).
+- `Function` is `#[non_exhaustive]` and its fields are private, as it carries identities derived from them:
+  read it through `Function::arguments()` and `Function::return_type()` (issue #373).
 - `CREATE SCHEMA` elements (`CREATE SCHEMA app CREATE TABLE ...`) are replayed on PostgreSQL only; other
   dialects create the schema and do not replay the statements written inside it, and lex the statement by their
   own rules (issue #366).
@@ -96,6 +96,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the catalog does not define is identified by its last name part (`citext` is `public.citext`), a table row
   type by the key it resolves to, and `ALTER TYPE ... RENAME TO` renames the type in the functions declared
   over it.
+- `CREATE OR REPLACE FUNCTION` on PostgreSQL also refuses to rename an input argument that had a name
+  (`cannot change name of input parameter "a"`) and to remove parameter defaults (`cannot remove parameter
+  defaults from existing function`), as PostgreSQL does; naming an unnamed argument is still accepted.
+- `DROP ... CASCADE` follows the chain to its end: a view removed because it calls a dropped function (or reads a
+  dropped type) takes the functions declared over that view's row type with it.
 - A `BEGIN ATOMIC ... END` function body stays in its statement while a schema file is replayed, so its `END`
   is never read as a `COMMIT` (issue #366).
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
