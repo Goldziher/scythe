@@ -5747,7 +5747,7 @@ ALTER TABLE ONLY public.orders
         let setup = "CREATE SCHEMA app; SET search_path = app;
              CREATE TYPE mood AS ENUM ('ok'); CREATE TYPE other AS ENUM ('ok');
              CREATE TYPE pair AS (a int, b int); CREATE DOMAIN d AS text;";
-        let cases: [(&str, usize, &str); 8] = [
+        let cases: [(&str, usize, &str); 9] = [
             (
                 "CREATE FUNCTION f(m mood) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(app.mood);",
                 0,
@@ -5778,6 +5778,11 @@ ALTER TABLE ONLY public.orders
                 "CREATE FUNCTION f(m mood[]) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(app.mood[]);",
                 0,
                 "an array of an enum",
+            ),
+            (
+                "CREATE FUNCTION f(m mood[][]) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION f(app.mood[]);",
+                0,
+                "a multi-dimensional array of an enum has the identity of a one-dimensional one",
             ),
             (
                 "CREATE FUNCTION f(m mood) RETURNS int LANGUAGE sql AS 'SELECT 1'; \
@@ -5920,7 +5925,7 @@ ALTER TABLE ONLY public.orders
         let relation = |name: &str| Dependency::Relation(name.to_string());
         let function = |name: &str| Dependency::Function(name.to_string());
         let type_ = |name: &str| Dependency::Type(name.to_string());
-        let cases: [(&str, Vec<Dependency>); 11] = [
+        let cases: [(&str, Vec<Dependency>); 12] = [
             ("SELECT id FROM recent(5)", vec![function("recent")]),
             (
                 "SELECT o.id FROM orders o, recent(5)",
@@ -5929,6 +5934,7 @@ ALTER TABLE ONLY public.orders
             ("SELECT mood 'a'", vec![type_("mood")]),
             ("SELECT 'a'::mood[]", vec![type_("mood")]),
             ("SELECT ARRAY['a']::mood[]", vec![type_("mood")]),
+            ("SELECT ARRAY[ARRAY['a']]::mood[][]", vec![type_("mood")]),
             (
                 "SELECT id FROM (WITH orders AS (SELECT 1 AS id) SELECT id FROM orders) AS q, orders",
                 vec![relation("orders")],

@@ -11,8 +11,9 @@ use sqlparser::ast::{DataType, Expr, ObjectName, Query, TableFactor, Visit, Visi
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 
+use super::identity::custom_element;
 use super::type_normalizer::object_name_to_key;
-use super::{Catalog, array_element_type, resolve_key};
+use super::{Catalog, resolve_key};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Dependency {
@@ -96,14 +97,6 @@ fn address(query: &Query) -> usize {
     std::ptr::from_ref(query).addr()
 }
 
-fn custom_type_name(data_type: &DataType) -> Option<&ObjectName> {
-    match data_type {
-        DataType::Custom(name, _) => Some(name),
-        DataType::Array(element) => custom_type_name(array_element_type(element)?),
-        _ => None,
-    }
-}
-
 impl References {
     // Whether `name` is a `WITH` alias a visited query can read rather than a
     // relation of the catalog. A CTE shadows a table of the same name, so
@@ -117,7 +110,7 @@ impl References {
     }
 
     fn record_type(&mut self, data_type: &DataType) {
-        if let Some(name) = custom_type_name(data_type) {
+        if let Some((name, _)) = custom_element(data_type) {
             self.types.push(name.clone());
         }
     }

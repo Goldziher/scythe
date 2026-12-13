@@ -87,14 +87,12 @@ pub(super) fn split_dimensions(spelling: &str) -> (&str, &str) {
 }
 
 // The name of the user-defined type `data_type` is, or of the element of an
-// array of one, with the array suffix to put after what it resolves to.
+// array of one however many dimensions it has, with the array suffix to put
+// after what it resolves to.
 pub(super) fn custom_element(data_type: &DataType) -> Option<(&ObjectName, &'static str)> {
     match data_type {
         DataType::Custom(name, _) => Some((name, "")),
-        DataType::Array(element) => match array_element_type(element)? {
-            DataType::Custom(name, _) => Some((name, "[]")),
-            _ => None,
-        },
+        DataType::Array(element) => custom_element(array_element_type(element)?).map(|(name, _)| (name, "[]")),
         _ => None,
     }
 }
