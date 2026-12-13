@@ -15,17 +15,6 @@ use crate::config::{InspectConfig, PlpgsqlCheckConfig};
 use crate::error::InspectError;
 use crate::spec::CheckSpec;
 
-/// Every setting a check can list in `params`.
-const PARAM_NAMES: [&str; 7] = [
-    "api_schemas",
-    "unused_index_min_size_bytes",
-    "unused_index_min_stats_age_days",
-    "table_bloat_min_size_bytes",
-    "table_bloat_min_dead_percent",
-    "sensitive_column_patterns",
-    "unsupported_reg_types",
-];
-
 /// Smallest index, in bytes, `SC-INS15` reports as unused (1 MiB).
 pub const DEFAULT_UNUSED_INDEX_MIN_SIZE_BYTES: u64 = 1024 * 1024;
 /// Shortest statistics window, in days, over which `SC-INS15` trusts a zero
@@ -195,19 +184,19 @@ fn saturating_i64(value: u64) -> i64 {
 
 /// Whether `name` is a setting a check can list in `params`.
 pub fn is_known_param(name: &str) -> bool {
-    PARAM_NAMES.contains(&name)
+    InspectSettings::try_default().is_ok_and(|settings| settings.param(name).is_some())
 }
 
-/// The lists the default settings share with the static audit rules.
+// The lists the default settings share with the static audit rules.
 struct DefaultLists {
     sensitive_column_patterns: Vec<String>,
     unsupported_reg_types: Vec<String>,
 }
 
-/// The `(rule, key)` of the list that was missing, when loading failed.
+// The `(rule, key)` of the list that was missing, when loading failed.
 type MissingList = (&'static str, &'static str);
 
-/// The shared lists, read from the embedded audit rules once per process.
+// The shared lists, read from the embedded audit rules once per process.
 fn default_lists() -> Result<&'static DefaultLists, InspectError> {
     static LISTS: OnceLock<Result<DefaultLists, MissingList>> = OnceLock::new();
     LISTS
@@ -229,9 +218,9 @@ fn load_default_lists() -> Result<DefaultLists, MissingList> {
     })
 }
 
-/// A string list from a canonical audit rule's `matcher_args`, so a live check
-/// and its static twin share one list instead of two copies. `None` when the
-/// rule or the list is absent.
+// A string list from a canonical audit rule's `matcher_args`, so a live check
+// and its static twin share one list instead of two copies. `None` when the
+// rule or the list is absent.
 fn canonical_matcher_list(rule_id: &str, key: &str) -> Option<Vec<String>> {
     let spec = canonical_specs().into_iter().find(|spec| spec.id == rule_id)?;
     let values = spec.matcher_args.get(key)?.as_array()?;
@@ -258,6 +247,12 @@ mod tests {
         assert!(settings.sensitive_column_patterns.contains(&"api_key".to_string()));
         assert!(settings.unsupported_reg_types.contains(&"regproc".to_string()));
         assert!(!settings.unsupported_reg_types.contains(&"regclass".to_string()));
+        assert_eq!(
+            canonical_matcher_list("SC-MIG19", "disallowed"),
+            Some(settings.unsupported_reg_types)
+        );
+        assert_eq!(canonical_matcher_list("SC-MIG19", "no_such_key"), None);
+        assert_eq!(canonical_matcher_list("SC-NO-SUCH-RULE", "disallowed"), None);
     }
 
     #[test]
@@ -284,36 +279,14 @@ mod tests {
             }
         }
         assert!(listed > 0, "the canonical checks bind at least one parameter");
-        assert!(!is_known_param("no_such_setting"));
-    }
-
-    #[test]
-    fn every_known_param_name_resolves_and_nothing_else_does() {
-        let settings = defaults();
-        for name in PARAM_NAMES {
-            assert!(settings.param(name).is_some(), "{name} is listed but does not resolve");
-            assert!(is_known_param(name));
-        }
         for name in [
             "no_such_setting",
             "plpgsql_check_schemas",
             "plpgsql_check_extra_warnings",
         ] {
             assert!(settings.param(name).is_none(), "{name} must not resolve");
-            assert!(!is_known_param(name));
+            assert!(!is_known_param(name), "{name} must not be known");
         }
-    }
-
-    #[test]
-    fn try_default_loads_the_lists_the_static_rules_share() {
-        let settings = InspectSettings::try_default().expect("the embedded audit rules declare both lists");
-        assert!(settings.unsupported_reg_types.contains(&"regproc".to_string()));
-        assert_eq!(
-            canonical_matcher_list("SC-MIG19", "disallowed"),
-            Some(settings.unsupported_reg_types)
-        );
-        assert_eq!(canonical_matcher_list("SC-MIG19", "no_such_key"), None);
-        assert_eq!(canonical_matcher_list("SC-NO-SUCH-RULE", "disallowed"), None);
     }
 
     #[test]

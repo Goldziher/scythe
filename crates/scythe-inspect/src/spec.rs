@@ -137,6 +137,7 @@ pub struct CheckSpec {
     ///
     /// Names are the settings [`InspectSettings::param`](crate::postgres::InspectSettings::param) resolves. Thresholds and
     /// schema lists reach the query as bind parameters, never as spliced text.
+    /// Read by the PostgreSQL driver only.
     #[serde(default)]
     pub params: Vec<String>,
 
@@ -145,6 +146,7 @@ pub struct CheckSpec {
     /// The source runs once per inspection however many checks name it. Its rows
     /// reach the SQL as one more `text[]` bind parameter of JSON documents, bound
     /// after every entry of `params` (read it with `unnest($n::text[])`).
+    /// Read by the PostgreSQL driver only.
     #[serde(default)]
     pub source: Option<String>,
 
@@ -152,13 +154,14 @@ pub struct CheckSpec {
     ///
     /// The check runs only when `pg_extension` lists it. When it is absent the
     /// check is skipped silently — scythe never installs an extension — instead
-    /// of failing on the missing function.
+    /// of failing on the missing function. Read by the PostgreSQL driver only.
     #[serde(default)]
     pub requires_extension: Option<String>,
 
     /// Name of a row analyzer (`postgres::analyzers`) applied to each row the
     /// SQL returns. The SQL selects candidates; the analyzer keeps the rows
-    /// that are findings, and supplies the `{clause}` message binding.
+    /// that are findings, and supplies the `{clause}` message binding. Read by
+    /// the PostgreSQL driver only.
     #[serde(default)]
     pub analyzer: Option<String>,
 }
@@ -220,6 +223,13 @@ pub enum SpecValidationError {
         "check {check_id:?}: requires_extension {extension:?} is not an extension name (letters, digits, `_` and `-`)"
     )]
     InvalidExtensionName { check_id: String, extension: String },
+    /// A check that targets an engine other than PostgreSQL sets a key only the
+    /// PostgreSQL driver reads.
+    #[error(
+        "check {check_id:?}: `{key}` is read by the PostgreSQL driver only, so a check that lists any other engine \
+         cannot set it"
+    )]
+    PostgresOnlyKey { check_id: String, key: &'static str },
 }
 
 impl CheckSpec {
@@ -256,9 +266,19 @@ fn is_extension_name(name: &str) -> bool {
 ///
 /// Checked when the registry loads, because the failure it prevents surfaces
 /// only when a database is inspected: the check degrades to a "could not be
-/// executed" warning on every run. Checks that do not target PostgreSQL are
-/// skipped; these keys are features of that driver alone.
+/// executed" warning on every run. These keys are features of the PostgreSQL
+/// driver alone: a check that lists another engine may not set them, because
+/// that engine would run its SQL without the extension gate, the row source or
+/// the analyzer, and say nothing.
 pub fn validate_runtime_references(spec: &CheckSpec) -> Result<(), SpecValidationError> {
+    if spec.engines.iter().any(|engine| engine != "postgres")
+        && let Some(key) = postgres_only_key(spec)
+    {
+        return Err(SpecValidationError::PostgresOnlyKey {
+            check_id: spec.id.clone(),
+            key,
+        });
+    }
     if !spec.engines.iter().any(|engine| engine == "postgres") {
         return Ok(());
     }
@@ -299,6 +319,18 @@ pub fn validate_runtime_references(spec: &CheckSpec) -> Result<(), SpecValidatio
         });
     }
     Ok(())
+}
+
+/// The first key `spec` sets that only the PostgreSQL driver reads.
+fn postgres_only_key(spec: &CheckSpec) -> Option<&'static str> {
+    [
+        ("params", !spec.params.is_empty()),
+        ("source", spec.source.is_some()),
+        ("analyzer", spec.analyzer.is_some()),
+        ("requires_extension", spec.requires_extension.is_some()),
+    ]
+    .into_iter()
+    .find_map(|(key, set)| set.then_some(key))
 }
 
 /// Extract all `{var}` placeholder names from a message template string.
@@ -814,8 +846,31 @@ sql         = "SELECT 1 AS x"
 
         let mut mysql = make_spec("USER-INS-002", "msg {x}", "SELECT 1 AS x");
         mysql.engines = vec!["mysql".to_string()];
-        mysql.params = vec!["no_such_setting".to_string()];
         assert!(validate_runtime_references(&mysql).is_ok());
+    }
+
+    #[test]
+    fn validate_runtime_references_rejects_postgres_only_keys_on_other_engines() {
+        for engines in [vec!["mysql"], vec!["postgres", "mysql"]] {
+            for key in ["params", "source", "analyzer", "requires_extension"] {
+                let mut spec = make_spec("USER-INS-001", "msg {x}", "SELECT 1 AS x");
+                spec.engines = engines.iter().map(ToString::to_string).collect();
+                match key {
+                    "params" => spec.params = vec!["api_schemas".to_string()],
+                    "source" => spec.source = Some("policies".to_string()),
+                    "analyzer" => spec.analyzer = Some("rls_always_true".to_string()),
+                    _ => spec.requires_extension = Some("foo".to_string()),
+                }
+                let error = validate_runtime_references(&spec).expect_err(key);
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "check \"USER-INS-001\": `{key}` is read by the PostgreSQL driver only, so a check that lists any other engine cannot set it"
+                    ),
+                    "{engines:?} {key}"
+                );
+            }
+        }
     }
 
     #[test]

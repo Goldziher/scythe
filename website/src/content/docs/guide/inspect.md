@@ -87,8 +87,9 @@ a user-defined check.
   the mode back: a transaction's read-only mode cannot be raised once it has run a query.
 - **MySQL and MariaDB.** The session is set to `SET SESSION TRANSACTION READ ONLY`, and every check
   runs inside its own `START TRANSACTION READ ONLY`, rolled back when the check ends. The server
-  refuses a write with error 1792. A check that sends several statements in one query can end its
-  transaction with `COMMIT` and then write, so review a user-defined check before running it.
+  refuses a write with error 1792. A check's SQL runs as a prepared statement, which the server accepts
+  only as a single statement, so a user-defined check that chains several statements (for example
+  `COMMIT` and then a write) is rejected and reported as a check that could not be executed.
 
 That is all it guarantees. A function with an effect outside the transaction (for example
 `pg_terminate_backend()`, `pg_cancel_backend()` or `pg_advisory_lock()` on PostgreSQL, `GET_LOCK()` on
@@ -127,7 +128,9 @@ SC-INS16 compares btree indexes only. The shorter index must have the same opera
 collations and sort options on the shared key columns and the same partial-index predicate, and every
 `INCLUDE` column of it must be a key or `INCLUDE` column of the longer one. Expressions are compared
 as a whole list: `(lower(a))` is reported against `(lower(a), b)` but not against
-`(lower(a), upper(b))`. Indexes on a partitioned parent are skipped.
+`(lower(a), upper(b))`. Indexes on a partitioned parent are skipped, and so are the indexes its
+partitions inherited from them: PostgreSQL refuses to drop those on their own. SC-INS03, SC-INS14
+and SC-INS15 skip inherited partition indexes for the same reason.
 
 SC-INS15 reads `pg_stat_user_indexes.idx_scan` and has three caveats:
 
@@ -271,6 +274,8 @@ schemas              = ["app"]
 exclude_functions    = ["app.legacy_import"]
 extra_warnings       = true
 performance_warnings = false
+lock_timeout_ms      = 5000
+statement_timeout_ms = 60000
 
 [inspect.severity_overrides]
 "SC-INS10" = "error"
@@ -312,7 +317,11 @@ WHERE c.relkind = 'r' AND n.nspname = 'app'
 - `[inspect.plpgsql_check]` — how SC-INS20 and SC-INS21 run `plpgsql_check`: `enabled` (default `true`;
   `false` turns both checks off even when the extension is installed), `schemas` (check only these
   schemas; empty checks every user schema), `exclude_functions` (`name` or `schema.name`),
-  `extra_warnings` (default `true`) and `performance_warnings` (default `false`).
+  `extra_warnings` (default `true`), `performance_warnings` (default `false`), `lock_timeout_ms`
+  (default `5000`) and `statement_timeout_ms` (default `60000`). The two timeouts bound the call on
+  each function: `plpgsql_check` locks the tables a function uses, so without a limit a table with a
+  queued `ACCESS EXCLUSIVE` request would hold the inspection, and every query behind it. A function
+  that exceeds either limit is reported at level `not checked`. `0` removes the limit.
 - `extra_rules` — paths to additional check TOML files, resolved relative to
   `scythe.toml`.
 - `[inspect.severity_overrides]` — per-check severity override keyed by
@@ -326,8 +335,9 @@ WHERE c.relkind = 'r' AND n.nspname = 'app'
 - `[[inspect.check]]` — inline user-defined checks. IDs must be prefixed
   `USER-INS-`; every `{binding}` placeholder in `message` must exist as a
   column in the check's `sql`; `params`, `analyzer`, `source` and `requires_extension`, when used, must
-  name a setting, analyzer, row source and extension that exist. All are validated when `scythe.toml`
-  loads.
+  name a setting, analyzer, row source and extension that exist. Those four keys are read by the
+  PostgreSQL driver only, so a check that lists any other engine in `engines` may not set them. All
+  are validated when `scythe.toml` loads.
 
 Every table above rejects a key it does not define (`[inspect]`, `[inspect.plpgsql_check]`,
 `[[inspect.check]]` and the check files in `extra_rules`): the error names the key, so a misspelt

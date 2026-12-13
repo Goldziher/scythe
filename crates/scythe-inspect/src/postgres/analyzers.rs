@@ -12,7 +12,7 @@ use scythe_lint::audit::policy_expr::{
 };
 use sqlparser::parser::ParserError;
 
-/// The `(column, clause label)` pairs an analyzer examines, in report order.
+// The `(column, clause label)` pairs an analyzer examines, in report order.
 const POLICY_CLAUSES: [(&str, &str); 2] = [("using_expr", "USING"), ("with_check_expr", "WITH CHECK")];
 
 /// What an analyzer concluded about one row: the clause that fired, or `None`
@@ -32,12 +32,12 @@ pub fn lookup(name: &str) -> Option<Analyzer> {
     }
 }
 
-/// The first of `USING` / `WITH CHECK` whose expression text satisfies
-/// `predicate`. An absent or empty expression is skipped.
-///
-/// Both clauses are judged. One that cannot be parsed does not hide a finding in
-/// the other; it is an error only when no clause is a finding, because then the
-/// row is not known to be clean.
+// The first of `USING` / `WITH CHECK` whose expression text satisfies
+// `predicate`. An absent or empty expression is skipped.
+//
+// Both clauses are judged. One that cannot be parsed does not hide a finding in
+// the other; it is an error only when no clause is a finding, because then the
+// row is not known to be clean.
 fn first_clause(bindings: &HashMap<String, String>, predicate: impl Fn(&str) -> Result<bool, ParserError>) -> Verdict {
     let mut unparsed = None;
     for (column, label) in POLICY_CLAUSES {

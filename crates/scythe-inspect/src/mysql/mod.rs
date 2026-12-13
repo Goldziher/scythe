@@ -53,10 +53,11 @@
 //! runs every check inside its own `START TRANSACTION READ ONLY` transaction,
 //! rolled back when the check ends. A statement that writes, in a built-in or
 //! a user-defined check, is refused by the server (error 1792). This does not
-//! make every statement harmless: a check that sends several statements in
-//! one query can end its transaction with `COMMIT` and write afterwards, and
-//! functions with effects outside the transaction (`GET_LOCK`, `SLEEP`) are
-//! not blocked, so only run checks you trust.
+//! make every statement harmless: functions with effects outside the
+//! transaction (`GET_LOCK`, `SLEEP`) are not blocked, so only run checks you
+//! trust. A check's SQL runs as a prepared statement, which the server accepts
+//! only as a single statement, so a check cannot chain `COMMIT` and a write
+//! after its query to leave the transaction.
 
 pub mod runner;
 pub mod types;
@@ -518,7 +519,7 @@ mod tests {
     }
 
     /// The canonical registry carries both engines; `checks()` must only
-    /// surface the MySQL slice, not PostgreSQL's SC-INS01..13 alongside it.
+    /// surface the MySQL slice, not the PostgreSQL SC-INS checks alongside it.
     #[test]
     fn driver_catalog_excludes_postgres_checks() {
         let d = MySqlDriver::new();

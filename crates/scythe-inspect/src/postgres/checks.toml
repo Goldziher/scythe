@@ -107,7 +107,7 @@ schema_binding = "schema_name"
 min_pg_version = 12
 description = "two or more indexes on the same table have identical definitions modulo name — wasted writes and storage"
 message = "`{schema_name}.{table_name}` has duplicate indexes with identical definitions: {duplicate_indexes} — drop all but one"
-explanation = "When two indexes share the same effective definition PostgreSQL maintains both on every write. The planner will only use one, so the duplicate provides no query benefit while doubling the write amplification and storage cost."
+explanation = "When two indexes share the same effective definition PostgreSQL maintains both on every write. The planner will only use one, so the duplicate provides no query benefit while doubling the write amplification and storage cost. An index a partition inherited from a partitioned parent's index is not reported: it cannot be dropped on its own, so drop the parent index instead."
 remediation = "Identify which index name is referenced by constraints or used by the query planner (via `EXPLAIN`), keep that one, and `DROP INDEX CONCURRENTLY` the other."
 sql = """
 SELECT n.nspname AS schema_name,
@@ -120,6 +120,7 @@ JOIN pg_namespace n ON n.oid = t.relnamespace
 WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND t.relkind IN ('r', 'm', 'p')
   AND ic.relkind IN ('i', 'I')
+  AND NOT ic.relispartition
   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
 GROUP BY n.nspname, t.relname, x.indrelid, ic.relam,
          x.indkey::text, x.indclass::text, x.indcollation::text, x.indoption::text,
@@ -502,6 +503,7 @@ JOIN pg_class t     ON t.oid = x.indrelid
 JOIN pg_namespace n ON n.oid = t.relnamespace
 WHERE (NOT x.indisvalid OR NOT x.indisready)
   AND i.relkind = 'i'
+  AND NOT i.relispartition
   AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
   AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index pr WHERE pr.index_relid = x.indexrelid)
   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
@@ -520,7 +522,7 @@ min_pg_version = 12
 params = ["unused_index_min_size_bytes", "unused_index_min_stats_age_days"]
 description = "index with no recorded scans over a long enough statistics window — it only costs writes and storage"
 message = "index `{schema_name}.{index_name}` on `{schema_name}.{table_name}` ({index_size}) has not been scanned since at least {stats_since}, when statistics began — statistics are per node and reset by `pg_stat_reset()` and crash recovery, so check every replica before dropping it"
-explanation = "pg_stat_user_indexes.idx_scan counts the scans of an index since the statistics were last reset. An index that stays at zero over a long window serves no query but still costs every write. Unique, primary-key, exclusion, replica-identity and constraint-backing indexes are skipped because they enforce something even when no query scans them, and so is an index that covers a foreign key unless another valid index covers it too (the same covering rule as SC-INS01: valid, not partial, btree or hash, with the foreign-key columns as its first key columns in any order): dropping the last cover would turn every delete on the referenced table into a sequential scan. Another index counts as the cover only if SC-INS15 does not report it itself, so when several unscanned indexes cover the same foreign key none of them is reported; SC-INS03 and SC-INS16 name the redundant ones among them. An index can also be reported here and by SC-INS16 (a prefix of another index that is itself unused); drop one, then run the check again before dropping the other. Statistics are kept per server: an index unused on the primary may serve reads on a replica, and a recent reset or crash makes a zero count meaningless, which is why a minimum window (`unused_index_min_stats_age_days`) and a minimum size (`unused_index_min_size_bytes`) apply. When statistics were never reset the window starts at the postmaster start time."
+explanation = "pg_stat_user_indexes.idx_scan counts the scans of an index since the statistics were last reset. An index that stays at zero over a long window serves no query but still costs every write. Unique, primary-key, exclusion, replica-identity and constraint-backing indexes are skipped because they enforce something even when no query scans them, and so is an index that covers a foreign key unless another valid index covers it too (the same covering rule as SC-INS01: valid, not partial, btree or hash, with the foreign-key columns as its first key columns in any order): dropping the last cover would turn every delete on the referenced table into a sequential scan. Another index counts as the cover only if SC-INS15 does not report it itself, so when several unscanned indexes cover the same foreign key none of them is reported; SC-INS03 and SC-INS16 name the redundant ones among them. An index can also be reported here and by SC-INS16 (a prefix of another index that is itself unused); drop one, then run the check again before dropping the other. Statistics are kept per server: an index unused on the primary may serve reads on a replica, and a recent reset or crash makes a zero count meaningless, which is why a minimum window (`unused_index_min_stats_age_days`) and a minimum size (`unused_index_min_size_bytes`) apply. When statistics were never reset the window starts at the postmaster start time. An index a partition inherited from a partitioned parent's index is skipped, because PostgreSQL refuses to drop it on its own."
 remediation = "Confirm on every replica and across a full business cycle that the index is unused, then run `DROP INDEX CONCURRENTLY {qualified_index}`. Raise or lower the thresholds under `[inspect]` in scythe.toml."
 sql = """
 WITH unscanned AS (
@@ -532,6 +534,7 @@ WITH unscanned AS (
     JOIN pg_class xc ON xc.oid = x.indexrelid
     JOIN pg_am xam ON xam.oid = xc.relam
     WHERE s.idx_scan = 0
+      AND NOT xc.relispartition
       AND x.indisvalid
       AND NOT x.indisunique
       AND NOT x.indisexclusion
@@ -587,7 +590,7 @@ schema_binding = "schema_name"
 min_pg_version = 12
 description = "index whose key columns are a leading prefix of another index on the same table — the longer index serves the same lookups"
 message = "index `{schema_name}.{index_name}` on `{schema_name}.{table_name}` is a leading prefix of {covering_indexes} — the longer index serves the same lookups, so this one only adds write cost"
-explanation = "A btree index on (a) is redundant next to an index on (a, b): the planner can use the longer index for every lookup on a. Both indexes are maintained on every write. Only btree indexes are compared. An index counts as redundant only when the longer one has the same operator classes, collations and sort options on the shared leading key columns, the same partial-index predicate, every INCLUDE column of the shorter one among its own key or INCLUDE columns, and identical expressions: an expression list is compared as a whole, so an index on (lower(a)) is reported against one on (lower(a), b) but not against one on (lower(a), upper(b)). Unique, primary-key, exclusion and constraint-backing indexes are never reported, indexes on a partitioned parent are skipped, and identical definitions are SC-INS03's."
+explanation = "A btree index on (a) is redundant next to an index on (a, b): the planner can use the longer index for every lookup on a. Both indexes are maintained on every write. Only btree indexes are compared. An index counts as redundant only when the longer one has the same operator classes, collations and sort options on the shared leading key columns, the same partial-index predicate, every INCLUDE column of the shorter one among its own key or INCLUDE columns, and identical expressions: an expression list is compared as a whole, so an index on (lower(a)) is reported against one on (lower(a), b) but not against one on (lower(a), upper(b)). Unique, primary-key, exclusion and constraint-backing indexes are never reported, indexes on a partitioned parent and the indexes its partitions inherited from them are skipped, and identical definitions are SC-INS03's."
 remediation = "Run `DROP INDEX CONCURRENTLY {qualified_index}` after confirming that no query depends on its smaller size for index-only scans."
 sql = """
 SELECT n.nspname AS schema_name,
@@ -603,6 +606,7 @@ JOIN pg_namespace n ON n.oid = t.relnamespace
 JOIN pg_index ib    ON ib.indrelid = ia.indrelid AND ib.indexrelid <> ia.indexrelid
 JOIN pg_class b     ON b.oid = ib.indexrelid AND b.relkind = 'i'
 WHERE a.relam = b.relam
+  AND NOT a.relispartition
   AND ia.indisvalid
   AND ib.indisvalid
   AND NOT ia.indisunique

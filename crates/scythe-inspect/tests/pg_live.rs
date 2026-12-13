@@ -60,10 +60,11 @@
 
 #![cfg(feature = "live-tests")]
 
+mod common;
+
+use common::probe_check;
 use scythe_inspect::postgres::runner::{RunState, run_check_with_bindings};
-use scythe_inspect::{
-    CheckCategory, CheckRegistry, CheckSpec, DbDriver, InspectSettings, PostgresDriver, SkippedCheck,
-};
+use scythe_inspect::{CheckRegistry, CheckSpec, DbDriver, InspectSettings, PostgresDriver, SkippedCheck};
 use scythe_lint::reporters::Finding;
 use scythe_lint::types::Severity;
 use tokio_postgres::NoTls;
@@ -1527,6 +1528,49 @@ async fn sc_ins15_silent_below_the_size_and_stats_age_thresholds() {
     client.batch_execute("DROP SCHEMA sc_ins15_neg CASCADE").await.ok();
 }
 
+/// An index a partition inherited from a partitioned parent's index cannot be
+/// dropped on its own (`cannot drop index ... because index ... requires it`),
+/// so SC-INS03, SC-INS15 and SC-INS16 must not advise dropping it.
+#[tokio::test]
+async fn index_checks_skip_the_indexes_partitions_inherit_from_a_parent_index() {
+    let client = raw_client().await;
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_part_idx CASCADE;
+        CREATE SCHEMA sc_part_idx;
+        CREATE TABLE sc_part_idx.ev (id bigint, ts timestamptz, k int) PARTITION BY RANGE (ts);
+        CREATE TABLE sc_part_idx.ev_2026 PARTITION OF sc_part_idx.ev
+            FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+        CREATE INDEX ev_k_idx ON sc_part_idx.ev (k);
+        CREATE INDEX ev_k_dup ON sc_part_idx.ev (k);
+        CREATE INDEX ev_k_ts_idx ON sc_part_idx.ev (k, ts);
+        CREATE TABLE sc_part_idx.plain (id bigint, k int, ts timestamptz);
+        CREATE INDEX plain_k_idx ON sc_part_idx.plain (k);
+        CREATE INDEX plain_k_ts_idx ON sc_part_idx.plain (k, ts);
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let findings = run_all_findings_with(settings_reporting_every_unscanned_index()).await;
+
+    for rule in ["SC-INS03", "SC-INS15", "SC-INS16"] {
+        assert!(
+            hits(&findings, rule, "sc_part_idx.ev_2026").is_empty(),
+            "{rule} must not report an index the partition inherited, got {:?}",
+            hits(&findings, rule, "sc_part_idx.ev_2026")
+        );
+    }
+    assert_eq!(
+        hits(&findings, "SC-INS16", "`sc_part_idx.plain_k_idx`").len(),
+        1,
+        "an ordinary prefix index is still reported"
+    );
+
+    client.batch_execute("DROP SCHEMA sc_part_idx CASCADE").await.ok();
+}
+
 // ---------------------------------------------------------------------------
 // SC-INS16 — redundant prefix index
 // ---------------------------------------------------------------------------
@@ -1880,24 +1924,8 @@ async fn sc_ins20_honours_the_plpgsql_check_settings() {
 #[tokio::test]
 async fn a_check_requiring_a_missing_extension_is_skipped_without_a_finding() {
     let user_check = |id: &str, extension: &str, sql: &str| CheckSpec {
-        id: id.to_string(),
-        name: "extension-gated".to_string(),
-        category: CheckCategory::Schema,
-        severity: Severity::Warn,
-        engines: vec!["postgres".to_string()],
-        description: "test".to_string(),
-        message: "ran {marker}".to_string(),
-        sql: sql.to_string(),
-        cwe: Vec::new(),
-        explanation: None,
-        remediation: None,
-        min_pg_version: None,
-        object_binding: None,
-        schema_binding: None,
-        params: Vec::new(),
         requires_extension: Some(extension.to_string()),
-        analyzer: None,
-        source: None,
+        ..probe_check(id, "postgres", sql, "ran {marker}")
     };
     let registry = CheckRegistry::canonical().with_inline_checks(vec![
         // The SQL would fail outright if it ran: the function does not exist.
@@ -1948,24 +1976,8 @@ async fn a_check_needing_a_newer_server_is_skipped_with_its_reason() {
     let client = raw_client().await;
     let major = pg_major_version(&client).await;
     let version_check = |id: &str, min_major: u32| CheckSpec {
-        id: id.to_string(),
-        name: "version-gated".to_string(),
-        category: CheckCategory::Schema,
-        severity: Severity::Warn,
-        engines: vec!["postgres".to_string()],
-        description: "test".to_string(),
-        message: "ran {marker}".to_string(),
-        sql: "SELECT 'one' AS marker".to_string(),
-        cwe: Vec::new(),
-        explanation: None,
-        remediation: None,
         min_pg_version: Some(min_major),
-        object_binding: None,
-        schema_binding: None,
-        params: Vec::new(),
-        requires_extension: None,
-        analyzer: None,
-        source: None,
+        ..probe_check(id, "postgres", "SELECT 'one' AS marker", "ran {marker}")
     };
     let registry = CheckRegistry::canonical().with_inline_checks(vec![
         version_check("USER-INS-VER-FUTURE", 99),
@@ -2947,6 +2959,58 @@ async fn sc_ins20_keeps_reporting_the_other_functions_when_one_cannot_be_checked
     client.batch_execute("DROP SCHEMA sc_ins20_iso CASCADE").await.ok();
 }
 
+/// A trigger function's table that is ACCESS EXCLUSIVE locked by another
+/// session must cost one `not checked` finding after `lock_timeout_ms`, not hang
+/// the inspection behind the lock.
+#[tokio::test]
+async fn sc_ins21_reports_a_function_as_not_checked_when_its_table_stays_locked() {
+    let client = raw_client().await;
+    if !plpgsql_check_available(
+        &client,
+        "sc_ins21_reports_a_function_as_not_checked_when_its_table_stays_locked",
+    )
+    .await
+    {
+        return;
+    }
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_ins21_lock CASCADE;
+        CREATE SCHEMA sc_ins21_lock;
+        CREATE TABLE sc_ins21_lock.t (id int);
+        CREATE FUNCTION sc_ins21_lock.audit() RETURNS trigger LANGUAGE plpgsql
+            AS $$ BEGIN RETURN NEW; END $$;
+        CREATE TRIGGER t_audit BEFORE INSERT ON sc_ins21_lock.t
+            FOR EACH ROW EXECUTE FUNCTION sc_ins21_lock.audit();
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let holder = raw_client().await;
+    holder
+        .batch_execute("BEGIN; LOCK TABLE sc_ins21_lock.t IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("hold the lock");
+
+    let mut settings = default_settings();
+    settings.plpgsql_check.schemas = vec!["sc_ins21_lock".to_string()];
+    settings.plpgsql_check.lock_timeout_ms = 200;
+    let findings = run_all_findings_with(settings).await;
+    holder.batch_execute("ROLLBACK").await.expect("release the lock");
+
+    let not_checked = hits(&findings, "SC-INS21", "sc_ins21_lock.audit()");
+    assert_eq!(not_checked.len(), 1, "got {not_checked:?}");
+    assert!(
+        not_checked[0].message.contains("lock timeout"),
+        "the finding names the lock timeout, got {}",
+        not_checked[0].message
+    );
+
+    client.batch_execute("DROP SCHEMA sc_ins21_lock CASCADE").await.ok();
+}
+
 // ---------------------------------------------------------------------------
 // SC-INS20 — the statement its remediation suggests runs
 // ---------------------------------------------------------------------------
@@ -3208,26 +3272,7 @@ async fn a_check_cannot_switch_the_inspection_to_read_write() {
         .await
         .expect("setup");
 
-    let user_check = |id: &str, sql: &str, message: &str| CheckSpec {
-        id: id.to_string(),
-        name: "read-only-probe".to_string(),
-        category: CheckCategory::Schema,
-        severity: Severity::Warn,
-        engines: vec!["postgres".to_string()],
-        description: "test".to_string(),
-        message: message.to_string(),
-        sql: sql.to_string(),
-        cwe: Vec::new(),
-        explanation: None,
-        remediation: None,
-        min_pg_version: None,
-        object_binding: None,
-        schema_binding: None,
-        params: Vec::new(),
-        requires_extension: None,
-        analyzer: None,
-        source: None,
-    };
+    let user_check = |id: &str, sql: &str, message: &str| probe_check(id, "postgres", sql, message);
     let registry = CheckRegistry::canonical().with_inline_checks(vec![
         user_check(
             "USER-INS-RO-WRITE",

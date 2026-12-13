@@ -17,12 +17,29 @@ use scythe_lint::reporters::Finding;
 use crate::error::InspectError;
 use crate::spec::CheckSpec;
 
-/// Opens the transaction every check runs in. Read-only, so a check cannot
-/// write; the server refuses a write with error 1792.
+// Opens the transaction every check runs in. Read-only, so a check cannot
+// write; the server refuses a write with error 1792.
 const START_READ_ONLY: &str = "START TRANSACTION READ ONLY";
 
-/// Ends the check's transaction. Always a rollback: a check never commits.
+// Ends the check's transaction. Always a rollback: a check never commits.
 const END_TRANSACTION: &str = "ROLLBACK";
+
+/// The server's syntax-error code, which is what preparing a multi-statement
+/// string returns.
+const ER_PARSE_ERROR: u16 = 1064;
+
+/// Wraps the driver error of a check's query. A syntax error is also the
+/// server's answer to several statements in one query, so it names that cause.
+fn check_error(source: mysql_async::Error) -> Box<dyn std::error::Error + Send + Sync> {
+    match &source {
+        mysql_async::Error::Server(server) if server.code == ER_PARSE_ERROR => format!(
+            "{source} (a check must be a single statement: it runs as a prepared statement, \
+             which rejects several statements in one query)"
+        )
+        .into(),
+        _ => Box::new(source),
+    }
+}
 
 /// Compiled once on first use; `{var}` placeholder regex shared by every
 /// message render call.
@@ -139,7 +156,9 @@ fn render_message(template: &str, bindings: &RowBindings, check_id: &str) -> Res
 /// pair per result row.
 ///
 /// The check runs in its own `START TRANSACTION READ ONLY` transaction, rolled
-/// back when it ends, so it cannot write.
+/// back when it ends, so it cannot write. The SQL runs as a prepared statement,
+/// which accepts exactly one statement, so a check cannot chain `COMMIT` and a
+/// write after its query to leave the read-only transaction.
 ///
 /// `conn` is `&mut` — unlike `tokio_postgres::Client`, `mysql_async::Conn` is
 /// an exclusively-owned stream and every query needs mutable access to it.
@@ -160,10 +179,10 @@ pub async fn run_check_with_bindings(
     let query_error = |source: mysql_async::Error| InspectError::Query {
         engine: "mysql",
         check_id: spec.id.clone(),
-        source: Box::new(source),
+        source: check_error(source),
     };
     conn.query_drop(START_READ_ONLY).await.map_err(query_error)?;
-    let outcome: Result<Vec<Row>, mysql_async::Error> = conn.query(spec.sql.as_str()).await;
+    let outcome: Result<Vec<Row>, mysql_async::Error> = conn.exec(spec.sql.as_str(), ()).await;
     let end = conn.query_drop(END_TRANSACTION).await.map_err(query_error);
     let rows = outcome.map_err(query_error)?;
     end?;
@@ -198,6 +217,30 @@ pub async fn run_check_with_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn server_error(code: u16, message: &str) -> mysql_async::Error {
+        mysql_async::Error::Server(mysql_async::ServerError {
+            code,
+            message: message.to_string(),
+            state: "42000".to_string(),
+        })
+    }
+
+    #[test]
+    fn should_explain_a_syntax_error_as_the_single_statement_rule() {
+        let rendered = check_error(server_error(ER_PARSE_ERROR, "You have an error in your SQL syntax")).to_string();
+
+        assert!(rendered.contains("You have an error in your SQL syntax"), "{rendered}");
+        assert!(rendered.contains("a check must be a single statement"), "{rendered}");
+    }
+
+    #[test]
+    fn should_leave_other_server_errors_unexplained() {
+        let rendered = check_error(server_error(1142, "SELECT command denied")).to_string();
+
+        assert!(rendered.contains("SELECT command denied"), "{rendered}");
+        assert!(!rendered.contains("single statement"), "{rendered}");
+    }
 
     fn renderable(pairs: &[(&str, &str)]) -> RowBindings {
         RowBindings {

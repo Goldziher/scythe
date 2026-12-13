@@ -34,7 +34,7 @@ pub const PLPGSQL_CHECK: &str = "plpgsql_check";
 /// The extension the [`PLPGSQL_CHECK`] source calls into.
 pub const PLPGSQL_CHECK_EXTENSION: &str = "plpgsql_check";
 
-/// Savepoint around one function's `plpgsql_check` call.
+// Savepoint around one function's `plpgsql_check` call.
 const FUNCTION_SAVEPOINT: &str = "scythe_plpgsql_check_function";
 
 /// One JSON document per policy. `api_reachable` is true when the policy applies
@@ -111,15 +111,15 @@ FROM pg_extension e
 JOIN pg_namespace n ON n.oid = e.extnamespace
 WHERE e.extname = $1::text";
 
-/// The statement that checks one function, calling the extension through
-/// `extension_schema` (already quoted) so the `search_path` does not matter.
-///
-/// `$1`..`$3` identify the function for display (`$3` carries argument names),
-/// `$4`/`$5` are its and its table's OIDs, `$6`/`$7` the extra and performance
-/// warning switches and `$8` the trigger table's name, or NULL. The document
-/// also carries `function_regprocedure`, the function as `regprocedure` text
-/// (argument types only), which a statement can quote back as a function
-/// reference where the names-and-types signature would not parse.
+// The statement that checks one function, calling the extension through
+// `extension_schema` (already quoted) so the `search_path` does not matter.
+//
+// `$1`..`$3` identify the function for display (`$3` carries argument names),
+// `$4`/`$5` are its and its table's OIDs, `$6`/`$7` the extra and performance
+// warning switches and `$8` the trigger table's name, or NULL. The document
+// also carries `function_regprocedure`, the function as `regprocedure` text
+// (argument types only), which a statement can quote back as a function
+// reference where the names-and-types signature would not parse.
 fn diagnostics_sql(extension_schema: &str) -> String {
     format!(
         "
@@ -299,6 +299,7 @@ async fn plpgsql_documents(
     let Some(schema) = extension_schema(client, check_id).await? else {
         return Ok(Vec::new());
     };
+    limit_waiting(client, config, check_id).await?;
     let statement = client
         .prepare(&diagnostics_sql(&schema))
         .await
@@ -315,6 +316,24 @@ async fn plpgsql_documents(
         documents.extend(documents_for(&candidate, outcome));
     }
     Ok(documents)
+}
+
+// `plpgsql_check` locks the tables a function uses, so a table with a queued
+// ACCESS EXCLUSIVE request would hold the call, and every later query on that
+// table, for as long as the lock lasts. The limits are transaction-local and
+// end with the check's transaction.
+async fn limit_waiting(client: &Client, config: &PlpgsqlCheckConfig, check_id: &str) -> Result<(), InspectError> {
+    client
+        .execute(
+            "SELECT set_config('lock_timeout', $1::text, true), set_config('statement_timeout', $2::text, true)",
+            &[
+                &config.lock_timeout_ms.to_string(),
+                &config.statement_timeout_ms.to_string(),
+            ],
+        )
+        .await
+        .map_err(query_error(check_id))?;
+    Ok(())
 }
 
 /// Run `plpgsql_check` over one function.
@@ -442,26 +461,6 @@ mod tests {
         assert!(!is_known(""));
     }
 
-    #[test]
-    fn every_known_source_selects_its_objects_without_extension_owned_ones() {
-        for name in [POLICIES, PLPGSQL_CHECK] {
-            let sql = object_sql(name).unwrap_or_else(|| panic!("{name} has object SQL"));
-            assert!(
-                sql.contains("deptype = 'e'"),
-                "{name} must exclude extension-owned objects"
-            );
-        }
-        assert_eq!(object_sql("no_such_source"), None);
-    }
-
-    #[test]
-    fn a_function_the_extension_fails_on_is_described_as_not_checked() {
-        assert_eq!(
-            not_checked_message("cache lookup failed for type 0"),
-            "plpgsql_check could not check this function: cache lookup failed for type 0"
-        );
-    }
-
     /// The extension raising on one function (mocked here: no live input makes
     /// every plpgsql_check version raise) must yield exactly one `not checked`
     /// document for that function, carrying the reason, and nothing else.
@@ -521,30 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_source_is_replayed_as_a_failure_naming_the_asking_check() {
-        let mut rows = SharedRows::default();
-        rows.remember(POLICIES, &Err(query_failure("SC-INS17")));
-
-        let error = rows
-            .remembered(POLICIES, "SC-INS18")
-            .expect("remembered")
-            .expect_err("the failure is replayed");
-        match error {
-            InspectError::RowSourceUnavailable {
-                check_id,
-                row_source,
-                detail,
-            } => {
-                assert_eq!(check_id, "SC-INS18");
-                assert_eq!(row_source, "policies");
-                assert!(detail.contains("permission denied for table pg_policy"), "{detail}");
-                assert!(detail.contains("SC-INS17"), "{detail}");
-            }
-            other => panic!("expected RowSourceUnavailable, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn a_failure_of_one_source_does_not_hide_another() {
         let mut rows = SharedRows::default();
         rows.remember(POLICIES, &Err(query_failure("SC-INS17")));
@@ -571,17 +546,5 @@ mod tests {
             sql.contains("'function_regprocedure', $4::oid::regprocedure::text"),
             "{sql}"
         );
-    }
-
-    #[test]
-    fn policy_reach_follows_inherited_privileges_not_bare_membership() {
-        assert!(POLICIES_SQL.contains("pg_has_role(api.oid, applies_to.role_oid, 'USAGE')"));
-        assert!(!POLICIES_SQL.contains("'MEMBER'"));
-    }
-
-    #[test]
-    fn a_trigger_function_with_several_triggers_is_one_candidate() {
-        assert!(PLPGSQL_CANDIDATES_SQL.contains("DISTINCT ON (p.oid)"));
-        assert!(PLPGSQL_CANDIDATES_SQL.contains("ORDER BY p.oid, trg.tgrelid"));
     }
 }

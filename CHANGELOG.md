@@ -39,7 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extension is installed: `SC-INS20` for errors, `SC-INS21` for every other
   level. They are skipped when the extension is absent, without a finding and
   with a note on standard error; scythe never installs it. Configure with `[inspect.plpgsql_check]` (`enabled`, `schemas`,
-  `exclude_functions`, `extra_warnings`, `performance_warnings`) (issue #352).
+  `exclude_functions`, `extra_warnings`, `performance_warnings`,
+  `lock_timeout_ms`, `statement_timeout_ms`) (issue #352). The two timeouts
+  (defaults 5 s and 60 s) bound the call on each function, so a table with a
+  queued `ACCESS EXCLUSIVE` lock request cannot hang the inspection; a function
+  that exceeds one is reported as not checked.
   The extension runs once per function for both checks, and a function it fails
   on is reported as not checked instead of dropping the other functions'
   diagnostics. CI runs these tests against Debian PostgreSQL 16 and 17 with the
@@ -82,8 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`default_transaction_read_only = on`, `SET SESSION TRANSACTION READ ONLY`), so
   the server refuses a write from any check, built-in or user-defined. Functions
   with effects outside the transaction, such as `pg_terminate_backend()` or
-  `GET_LOCK()`, are not blocked, and on MySQL and MariaDB a check that sends
-  several statements in one query can `COMMIT` and then write (issue #352).
+  `GET_LOCK()`, are not blocked. On MySQL and MariaDB a check's SQL runs as a
+  prepared statement, which takes one statement, so a check that chains
+  `COMMIT` and a write after its query is rejected instead of leaving the
+  read-only transaction (issue #352).
 - `SC-INS01` counts an index as covering a foreign key only when it is valid, is
   not partial, is a btree or hash index, and the foreign-key columns are its
   first key columns, in any order: an index on `(b, a)` covers `(a, b)`, a
@@ -146,6 +152,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pg_stat_statements` creates, extension tables, functions and sequences were
   reported by `SC-INS07` and by the other checks that read user-owned objects
   (issue #347).
+- `scythe inspect` no longer reports an index a partition inherited from a
+  partitioned parent's index in `SC-INS03`, `SC-INS14`, `SC-INS15` and
+  `SC-INS16`: PostgreSQL refuses to drop it on its own, so the advice could not
+  be followed.
+- A user check that lists an engine other than `postgres` and sets `params`,
+  `source`, `analyzer` or `requires_extension` is rejected when the registry
+  loads; those keys are read by the PostgreSQL driver only and were ignored
+  without a word.
 - A check that could not run, or a row source that failed to load, reports the
   server's message once in its `could not be executed` or `could not be loaded`
   warning; it was repeated.

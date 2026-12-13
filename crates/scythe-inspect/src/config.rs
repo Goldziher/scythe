@@ -103,6 +103,12 @@ pub struct PlpgsqlCheckConfig {
     /// Ask `plpgsql_check` for its performance warnings (casts that prevent an
     /// index use, `IN (SELECT ...)` patterns).
     pub performance_warnings: bool,
+    /// Milliseconds the extension may wait for a lock on a table a function
+    /// uses before that function is reported as not checked. `0` waits forever.
+    pub lock_timeout_ms: u32,
+    /// Milliseconds the extension may spend on one function before that
+    /// function is reported as not checked. `0` has no limit.
+    pub statement_timeout_ms: u32,
 }
 
 impl Default for PlpgsqlCheckConfig {
@@ -113,6 +119,8 @@ impl Default for PlpgsqlCheckConfig {
             exclude_functions: Vec::new(),
             extra_warnings: true,
             performance_warnings: false,
+            lock_timeout_ms: 5_000,
+            statement_timeout_ms: 60_000,
         }
     }
 }
@@ -397,6 +405,8 @@ schemas              = ["app"]
 exclude_functions    = ["app.legacy", "scratch"]
 extra_warnings       = false
 performance_warnings = true
+lock_timeout_ms      = 250
+statement_timeout_ms = 9000
 "#;
         let (path, _f) = write_toml(toml);
         let cfg = parse_inspect_section(&path)
@@ -416,6 +426,8 @@ performance_warnings = true
                 exclude_functions: vec!["app.legacy".to_string(), "scratch".to_string()],
                 extra_warnings: false,
                 performance_warnings: true,
+                lock_timeout_ms: 250,
+                statement_timeout_ms: 9_000,
             }
         );
     }
@@ -430,6 +442,8 @@ performance_warnings = true
         assert!(cfg.plpgsql_check.enabled);
         assert!(cfg.plpgsql_check.extra_warnings);
         assert!(cfg.plpgsql_check.performance_warnings);
+        assert_eq!(cfg.plpgsql_check.lock_timeout_ms, 5_000);
+        assert_eq!(cfg.plpgsql_check.statement_timeout_ms, 60_000);
     }
 
     /// Each table that deserializes into a struct rejects a key it does not

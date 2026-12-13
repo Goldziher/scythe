@@ -17,14 +17,14 @@ use crate::driver::SkippedCheck;
 use crate::error::InspectError;
 use crate::spec::CheckSpec;
 
-/// Opens the transaction every check runs in. Read-only, so a check cannot
-/// write whatever its SQL says, and it cannot raise the mode once it has run a
-/// query.
+// Opens the transaction every check runs in. Read-only, so a check cannot
+// write whatever its SQL says, and it cannot raise the mode once it has run a
+// query.
 const BEGIN_READ_ONLY: &str = "BEGIN READ ONLY";
 
-/// Ends a check's transaction. A rollback, because a check never has anything to
-/// commit, and because it is also valid in a transaction a failed statement
-/// aborted.
+// Ends a check's transaction. A rollback, because a check never has anything to
+// commit, and because it is also valid in a transaction a failed statement
+// aborted.
 const END_TRANSACTION: &str = "ROLLBACK";
 
 /// Compiled once on first use; `{var}` placeholder regex shared by every
@@ -198,7 +198,7 @@ fn render_message(template: &str, bindings: &RowBindings, check_id: &str) -> Res
     Ok(output)
 }
 
-/// Whether the extension `name` is installed in the connected database.
+// Whether the extension `name` is installed in the connected database.
 async fn extension_installed(client: &Client, spec: &CheckSpec, name: &str) -> Result<bool, InspectError> {
     let row = client
         .query_one(
@@ -214,23 +214,23 @@ async fn extension_installed(client: &Client, spec: &CheckSpec, name: &str) -> R
     Ok(row.get(0))
 }
 
-/// The result of judging one row with the check's analyzer.
+// The result of judging one row with the check's analyzer.
 enum RowOutcome {
-    /// The row is a finding.
+    // The row is a finding.
     Report,
-    /// The row is not a finding.
+    // The row is not a finding.
     Skip,
-    /// The analyzer could not judge the row; the pair is a warning that says so.
+    // The analyzer could not judge the row; the pair is a warning that says so.
     Unanalysable(Box<(Finding, HashMap<String, String>)>),
 }
 
-/// Apply `analyzer` to a row, recording the clause it names in the row's
-/// bindings so the message can render it.
-///
-/// An analyzer failure never aborts the check or passes the row: it becomes a
-/// warning finding naming the row's policy, so one expression the parser does
-/// not understand costs one finding, not the whole check. Several checks parse
-/// the same policy, so only the first to fail on it reports; the others skip it.
+// Apply `analyzer` to a row, recording the clause it names in the row's
+// bindings so the message can render it.
+//
+// An analyzer failure never aborts the check or passes the row: it becomes a
+// warning finding naming the row's policy, so one expression the parser does
+// not understand costs one finding, not the whole check. Several checks parse
+// the same policy, so only the first to fail on it reports; the others skip it.
 fn analyze_row(spec: &CheckSpec, analyzer: Analyzer, bindings: &mut RowBindings, state: &mut RunState) -> RowOutcome {
     match analyzer(&bindings.values) {
         Ok(Some(clause)) => {
@@ -251,7 +251,7 @@ fn analyze_row(spec: &CheckSpec, analyzer: Analyzer, bindings: &mut RowBindings,
     }
 }
 
-/// The warning for a policy whose expression the parser rejected.
+// The warning for a policy whose expression the parser rejected.
 fn unanalysable_policy_finding(spec: &CheckSpec, policy: &str, table: &str, detail: &str) -> Finding {
     Finding {
         file: String::new(),
@@ -337,7 +337,7 @@ pub async fn run_check_with_bindings(
     Ok(pairs)
 }
 
-/// The body of [`run_check_with_bindings`], inside the transaction it opens.
+// The body of [`run_check_with_bindings`], inside the transaction it opens.
 async fn run_check_statements(
     client: &Client,
     spec: &CheckSpec,
@@ -348,10 +348,10 @@ async fn run_check_statements(
         && !extension_installed(client, spec, extension).await?
     {
         tracing::info!(check = %spec.id, extension, "skipping check: extension not installed");
-        state.skipped.push(SkippedCheck {
-            check_id: spec.id.clone(),
-            reason: format!("the `{extension}` extension is not installed in the inspected database"),
-        });
+        state.skip(
+            &spec.id,
+            format!("the `{extension}` extension is not installed in the inspected database"),
+        );
         return Ok(Vec::new());
     }
 
