@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:0d2797ba6fcee2e5650835d2b6ee31ec5356a28efe08bd4ecbcc34973c2c23cf
-Source-Hash: blake3:0deddf5be21b3976992b192e48e3d995e78ee4ba545b7fedf631287c480f11fd
+Content-Hash: blake3:5240b5ff39a1a9ff47e6593eee99e4ae205d34dae938f0e8529da3c0191e67ef
+Source-Hash: blake3:46c557911c3dd62a9eea1af52b84e4f9bfd1079e8a146b743b4baa31508d5f40
 Schema-Version: v1
 -->
 
@@ -35,7 +35,7 @@ unexamined). `SC-PARSE03` is different: it runs through the default registry (ca
 | `SC-S04` | warn | Declared parameter placeholders ($N) not all used |
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
-| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature |
+| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature. Backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
 
 ### Naming (SC-N)
 

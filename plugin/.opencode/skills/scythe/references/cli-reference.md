@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:d60b716272a112d5b4c25d0d0958c4160953b51db06476b13cb8305994e80659
-Source-Hash: blake3:0deddf5be21b3976992b192e48e3d995e78ee4ba545b7fedf631287c480f11fd
+Content-Hash: blake3:151ffbb4c93a2d55322aa2404a7ca19c284945780ebb25ac2439e18ae0b0385d
+Source-Hash: blake3:46c557911c3dd62a9eea1af52b84e4f9bfd1079e8a146b743b4baa31508d5f40
 Schema-Version: v1
 -->
 
@@ -18,7 +18,7 @@ scythe <command> [options]
 Generate code from SQL schema and queries.
 
 ```bash
-scythe generate [--config <path>] [--allow-output-escape] [--validate-output]
+scythe generate [--config <path>] [--allow-output-escape] [--validate-output] [--strict]
 ```
 
 | Flag | Default | Description |
@@ -26,6 +26,7 @@ scythe generate [--config <path>] [--allow-output-escape] [--validate-output]
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--allow-output-escape` | false | Allow a `[[sql.gen]]` `output` directory to resolve outside the project root (`../` traversal or an absolute path). Without it, such a path is rejected before anything is written |
 | `--validate-output` | false | Validate each target's generated output with the real compiler/linter for its language (`poly`, `tsc`, `javac`, `kotlinc`, `gofmt`, `ruby`, ...). Exits 2, not 1, if any target fails. Off by default -- it shells out to external toolchains that may not be installed |
+| `--strict` | false | Run the `check` query rules over every analyzed query of every `[[sql]]` block before anything is written, and exit 2 (writing nothing) if any reports an error-severity finding. Severities follow `[lint]` in `scythe.toml`. Also `strict = true` under `[scythe]` |
 
 ### check
 

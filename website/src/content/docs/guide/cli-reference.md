@@ -14,7 +14,7 @@ scythe <command> [options]
 Generate code from SQL schema and queries.
 
 ```bash
-scythe generate [--config <path>] [--allow-output-escape] [--validate-output]
+scythe generate [--config <path>] [--allow-output-escape] [--validate-output] [--strict]
 ```
 
 | Flag | Default | Description |
@@ -22,8 +22,43 @@ scythe generate [--config <path>] [--allow-output-escape] [--validate-output]
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--allow-output-escape` | false | Allow a `[[sql.gen]]` `output` directory to resolve outside the project root (via `../` traversal or an absolute path). Without it, such a path is rejected before anything is written |
 | `--validate-output` | false | Validate each target's generated output with the real compiler/linter for its language (`poly`, `tsc`, `javac`, `kotlinc`, `gofmt`, `ruby`, ...), reporting per target whether it was validated, skipped (no validator for that language, or the tool it needs is not installed), or failed. Exits 2, not 1, if any target fails. Off by default because it shells out to external toolchains that may not be installed |
+| `--strict` | false | Run the `check` query rules over every analyzed query of every `[[sql]]` block before anything is written, and exit 2 if any reports an error-severity finding. Nothing is written when it does. Rule severities follow `[lint]` in `scythe.toml`, exactly as in `scythe check`. Also settable as `strict = true` under `[scythe]` |
 
 Reads the config, parses schema and queries, runs type inference, and writes generated code to the configured output directory. If `scythe.toml` is not found, the command exits with an error.
+
+#### Unbound placeholders
+
+`generate` fails, with or without `--strict`, when a `$N` or `?` placeholder in a query is not bound
+to any generated parameter. The generated function would otherwise omit a parameter the SQL still
+references and fail at runtime with a bind-count mismatch. The error (`UNBOUND_PLACEHOLDER`) names
+the query and the placeholder; an explicit cast directly on the placeholder (`$1::text`) puts it in
+a position scythe can bind.
+
+A placeholder whose type nothing in the query determines (for example `WHERE $1 = $2`) fails with
+`UNRESOLVED_TYPE`, naming the query and the parameter and suggesting the cast to add. `scythe check`
+reports the same errors as analysis failures (`SC-PARSE02`).
+
+#### `--strict`
+
+`--strict` makes `generate` run the query rules of `scythe check` (the lint rules over each analyzed
+query), so CI that only runs `generate` cannot ship a query those rules reject. It does not run the
+catalog rules or the provenance verification that `scythe check` also performs:
+
+```bash
+scythe generate --strict
+```
+
+```toml
+[scythe]
+version = "1"
+strict = true
+```
+
+Every `[[sql]]` block is analyzed and checked before any output is written, and the findings of all
+blocks are reported together. Only error-severity findings fail the run, and the exit code is 2,
+the code `scythe check` uses for findings (exit 1 stays reserved for an operational failure). Set a
+rule's severity under `[lint.rules]` to choose what counts, for example `"SC-S01" = "warn"` to allow
+an `UPDATE` without `WHERE`.
 
 ### check
 
