@@ -37,7 +37,7 @@ that includes it, and the `fragments` files of a `[[sql]]` block are read. A que
 name that is a PII table, a `FOR UPDATE` lock) is not missed. A finding every combination produces is
 reported once; one that only some produce carries `(variant: <combination>)` in its message. A finding
 reports the line of the statement in the file as written. With explicit files (`scythe audit queries.sql fragments.sql`), fragments defined in any
-of the files are visible to all of them. An unknown fragment or a bad `-- @include` stops the audit with the
+of the files are visible to all of them; files of different `[[sql]]` blocks may define the same fragment name, as for `scythe lint`. An unknown fragment or a bad `-- @include` stops the audit with the
 file and line, because the query cannot be examined.
 
 ## Cluster-scope gate

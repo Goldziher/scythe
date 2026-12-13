@@ -98,10 +98,10 @@ pub async fn verify_queries(client: &Client, file: &str, queries: &[AnalyzedQuer
     findings
 }
 
-/// The statements to prepare for `query`, each with a ` (name = option, ...)`
-/// label naming the `@variants` combination it is (empty for an ordinary
-/// query, which is its own single statement). A variant query's SQL is a
-/// template the database cannot prepare, so each combination is prepared.
+// The statements to prepare for `query`, each with a ` (name = option, ...)`
+// label naming the `@variants` combination it is (empty for an ordinary
+// query, which is its own single statement). A variant query's SQL is a
+// template the database cannot prepare, so each combination is prepared.
 fn statements(query: &AnalyzedQuery) -> Vec<(String, String)> {
     if query.variants.is_empty() {
         return vec![(String::new(), query.sql.clone())];

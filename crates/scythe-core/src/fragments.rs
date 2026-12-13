@@ -59,12 +59,21 @@ pub struct FragmentLibrary {
     fragments: BTreeMap<String, ResolvedFragment>,
 }
 
+// A fragment whose resolved text exceeds this many bytes is rejected: nested
+// includes multiply, and a diamond of includes would otherwise grow without bound.
+const MAX_FRAGMENT_BYTES: usize = 256 * 1024;
+
+// A fragment that nests includes deeper than this is rejected.
+const MAX_INCLUDE_DEPTH: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedFragment {
     /// The fragment's SQL with nested includes expanded; parameters are still `@name`.
     text: String,
     /// Own declared parameters first, then those of included fragments, de-duplicated.
     params: Vec<String>,
+    /// Levels of includes below this fragment: 0 when it includes nothing.
+    depth: usize,
 }
 
 #[derive(Debug)]
@@ -175,13 +184,24 @@ impl FragmentLibrary {
         let mapping: Vec<(&str, i64)> = fragment
             .params
             .iter()
-            .map(|param| (param.as_str(), numbering.number_for(param)))
-            .collect();
+            .map(|param| {
+                numbering
+                    .number_for(param)
+                    .map(|number| (param.as_str(), number))
+                    .ok_or_else(|| {
+                        at(
+                            path,
+                            line,
+                            "placeholder number too large to number a fragment parameter".to_string(),
+                        )
+                    })
+            })
+            .collect::<Result<_, _>>()?;
         Ok(substitute_params(&fragment.text, &mapping))
     }
 }
 
-/// The operand of a live `-- @include <operand>` line, `None` for any other line.
+// The operand of a live `-- @include <operand>` line, `None` for any other line.
 fn include_operand<'a>(note: &Option<Annotation<'a>>) -> Option<&'a str> {
     match note {
         Some((keyword, value)) if keyword == "include" => Some(*value),
@@ -189,7 +209,7 @@ fn include_operand<'a>(note: &Option<Annotation<'a>>) -> Option<&'a str> {
     }
 }
 
-/// Allocates `$N` numbers for fragment parameters within one query.
+// Allocates `$N` numbers for fragment parameters within one query.
 struct Numbering {
     /// `-- @param $N name` lines the query already carries.
     bound: Vec<(String, i64)>,
@@ -220,13 +240,14 @@ impl Numbering {
         }
     }
 
-    fn number_for(&mut self, name: &str) -> i64 {
+    // `None` when the query already uses the largest placeholder number.
+    fn number_for(&mut self, name: &str) -> Option<i64> {
         if let Some((_, number)) = self.bound.iter().chain(&self.added).find(|(bound, _)| bound == name) {
-            return *number;
+            return Some(*number);
         }
-        self.highest += 1;
+        self.highest = self.highest.checked_add(1)?;
         self.added.push((name.to_string(), self.highest));
-        self.highest
+        Some(self.highest)
     }
 
     fn declarations(&self) -> Vec<String> {
@@ -237,7 +258,7 @@ impl Numbering {
     }
 }
 
-/// `$N name[: description]` -> `(name, N)`; `None` for any other `@param` form.
+// `$N name[: description]` -> `(name, N)`; `None` for any other `@param` form.
 fn positional_param(value: &str) -> Option<(String, i64)> {
     let (token, rest) = value.split_once(char::is_whitespace)?;
     let number: i64 = token.strip_prefix('$')?.parse().ok().filter(|number| *number > 0)?;
@@ -257,7 +278,14 @@ fn extract_definitions(
         let line_no = index + 1;
         let (next, keep_line) = match open.take() {
             Some(definition) => (
-                read_body_line(file.path, definition, note.as_ref(), line, line_no, definitions)?,
+                read_body_line(
+                    file.path,
+                    definition,
+                    note.as_ref(),
+                    line,
+                    line_no,
+                    (dialect, definitions),
+                )?,
                 false,
             ),
             None => start_definition(file.path, note.as_ref(), line_no)?,
@@ -278,8 +306,8 @@ fn extract_definitions(
     Ok(out.join("\n"))
 }
 
-/// Handle a line outside any definition: a `-- @fragment` header opens one
-/// (and is blanked), a stray `-- @end` is an error, anything else is kept.
+// Handle a line outside any definition: a `-- @fragment` header opens one
+// (and is blanked), a stray `-- @end` is an error, anything else is kept.
 fn start_definition(
     path: &str,
     note: Option<&Annotation<'_>>,
@@ -296,17 +324,17 @@ fn start_definition(
     }
 }
 
-/// Handle a line inside the open `definition`: `-- @end` closes and records it,
-/// an include or SQL line extends its body, and any other `-- @word` line is an
-/// error: after expansion it would be a live annotation of every including query.
-/// Returns the definition when it is still open.
+// Handle a line inside the open `definition`: `-- @end` closes and records it,
+// an include or SQL line extends its body, and any other `-- @word` line is an
+// error: after expansion it would be a live annotation of every including query.
+// Returns the definition when it is still open.
 fn read_body_line(
     path: &str,
     mut definition: Definition,
     note: Option<&Annotation<'_>>,
     line: &str,
     line_no: usize,
-    definitions: &mut BTreeMap<String, Definition>,
+    (dialect, definitions): (SqlDialect, &mut BTreeMap<String, Definition>),
 ) -> Result<Option<Definition>, ScytheError> {
     let Some((keyword, value)) = note else {
         definition.body.push(BodyLine::Sql(line.to_string()));
@@ -314,7 +342,7 @@ fn read_body_line(
     };
     match keyword.as_str() {
         "end" => {
-            insert_definition(definitions, finish(definition)?)?;
+            insert_definition(definitions, finish(definition, dialect)?)?;
             Ok(None)
         }
         "include" => {
@@ -362,7 +390,7 @@ fn insert_definition(
     Ok(())
 }
 
-/// `name` or `name(@a, @b)`.
+// `name` or `name(@a, @b)`.
 fn parse_header(path: &str, line: usize, value: &str) -> Result<Definition, ScytheError> {
     let shape = || {
         at(
@@ -415,8 +443,8 @@ fn parse_params(path: &str, line: usize, inner: &str) -> Result<Vec<String>, Scy
     Ok(params)
 }
 
-/// Validate a closed definition's body.
-fn finish(definition: Definition) -> Result<Definition, ScytheError> {
+// Validate a closed definition's body.
+fn finish(definition: Definition, dialect: SqlDialect) -> Result<Definition, ScytheError> {
     let sql: String = definition
         .body
         .iter()
@@ -437,7 +465,7 @@ fn finish(definition: Definition) -> Result<Definition, ScytheError> {
             format!("fragment \"{}\" has an empty body", definition.name),
         ));
     }
-    if let Some(number) = placeholder_numbers(&sql, SqlDialect::PostgreSQL).first() {
+    if let Some(number) = placeholder_numbers(&sql, dialect).first() {
         return Err(at(
             &definition.path,
             definition.line,
@@ -449,7 +477,7 @@ fn finish(definition: Definition) -> Result<Definition, ScytheError> {
             ),
         ));
     }
-    let used = named_references(&sql);
+    let used = named_references(&sql, dialect);
     if let Some(unused) = definition.params.iter().find(|param| !used.contains(param)) {
         return Err(at(
             &definition.path,
@@ -484,11 +512,18 @@ fn resolve(
     stack.push(name.to_string());
     let mut lines: Vec<String> = Vec::with_capacity(definition.body.len());
     let mut params = definition.params.clone();
+    let mut depth = 0;
+    let mut bytes = 0;
     for body_line in &definition.body {
         match body_line {
-            BodyLine::Sql(text) => lines.push(text.clone()),
+            BodyLine::Sql(text) => {
+                bytes += text.len() + 1;
+                lines.push(text.clone());
+            }
             BodyLine::Include { name: included, line } => {
                 let nested = resolve_include(definition, included, *line, definitions, resolved, stack)?;
+                depth = depth.max(nested.depth + 1);
+                bytes += nested.text.len() + 1;
                 lines.push(nested.text);
                 for param in nested.params {
                     if !params.contains(&param) {
@@ -497,6 +532,23 @@ fn resolve(
                 }
             }
         }
+        if bytes > MAX_FRAGMENT_BYTES {
+            return Err(at(
+                &definition.path,
+                definition.line,
+                format!(
+                    "fragment \"{name}\" expands to more than {MAX_FRAGMENT_BYTES} bytes; split it or remove \
+                     repeated includes"
+                ),
+            ));
+        }
+    }
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(at(
+            &definition.path,
+            definition.line,
+            format!("fragment \"{name}\" nests includes more than {MAX_INCLUDE_DEPTH} levels deep"),
+        ));
     }
     stack.pop();
     resolved.insert(
@@ -504,12 +556,13 @@ fn resolve(
         ResolvedFragment {
             text: lines.join("\n"),
             params,
+            depth,
         },
     );
     Ok(())
 }
 
-/// Resolve the fragment `definition` includes at `line` and return it.
+// Resolve the fragment `definition` includes at `line` and return it.
 fn resolve_include(
     definition: &Definition,
     included: &str,
@@ -523,8 +576,8 @@ fn resolve_include(
     Ok(resolved[included].clone())
 }
 
-/// Reject an include of `definition` whose operand is not a fragment name,
-/// names no fragment, or closes a cycle through the fragments in `stack`.
+// Reject an include of `definition` whose operand is not a fragment name,
+// names no fragment, or closes a cycle through the fragments in `stack`.
 fn check_include(
     definition: &Definition,
     included: &str,
@@ -599,7 +652,7 @@ pub(crate) fn live_annotations(text: &str, dialect: SqlDialect) -> Vec<Option<An
         .collect()
 }
 
-/// The live-SQL spans of `sql`.
+// The live-SQL spans of `sql`.
 fn code_spans(sql: &str, dialect: SqlDialect) -> Vec<String> {
     tokenize_sql(sql, dialect)
         .into_iter()
@@ -608,7 +661,7 @@ fn code_spans(sql: &str, dialect: SqlDialect) -> Vec<String> {
         .collect()
 }
 
-/// Every `$N` number in live SQL (never inside a string, identifier or comment).
+// Every `$N` number in live SQL (never inside a string, identifier or comment).
 fn placeholder_numbers(sql: &str, dialect: SqlDialect) -> Vec<i64> {
     let mut numbers = Vec::new();
     for code in code_spans(sql, dialect) {
@@ -626,11 +679,11 @@ fn placeholder_numbers(sql: &str, dialect: SqlDialect) -> Vec<i64> {
     numbers
 }
 
-/// `@name` references in a run of live SQL as `(start, end, name)` byte offsets.
-///
-/// An `@` only starts a reference when it is not glued to a preceding
-/// identifier character or `@` and an identifier follows, so `a@b`, `@@`
-/// and `@>` are left alone.
+// `@name` references in a run of live SQL as `(start, end, name)` byte offsets.
+//
+// An `@` only starts a reference when it is not glued to a preceding
+// identifier character or `@` and an identifier follows, so `a@b`, `@@`
+// and `@>` are left alone.
 fn references(code: &str) -> Vec<(usize, usize, &str)> {
     let mut found = Vec::new();
     for (start, _) in code.match_indices('@') {
@@ -648,14 +701,14 @@ fn references(code: &str) -> Vec<(usize, usize, &str)> {
     found
 }
 
-fn named_references(sql: &str) -> Vec<String> {
-    code_spans(sql, SqlDialect::PostgreSQL)
+fn named_references(sql: &str, dialect: SqlDialect) -> Vec<String> {
+    code_spans(sql, dialect)
         .iter()
         .flat_map(|code| references(code).into_iter().map(|(_, _, name)| name.to_string()))
         .collect()
 }
 
-/// Replace `@name` in live SQL with `$N` for each `(name, N)` in `mapping`.
+// Replace `@name` in live SQL with `$N` for each `(name, N)` in `mapping`.
 fn substitute_params(sql: &str, mapping: &[(&str, i64)]) -> String {
     let mut out = String::with_capacity(sql.len());
     for (kind, text) in tokenize_sql(sql, SqlDialect::PostgreSQL) {
@@ -1122,6 +1175,66 @@ mod tests {
                 .unwrap_err()
                 .message,
             "f.sql:4: `-- @end` without a matching `-- @fragment`"
+        );
+    }
+
+    #[test]
+    fn a_mysql_fragment_with_a_backslash_escaped_quote_is_lexed_as_mysql() {
+        let text = "-- @fragment note\nlabel = 'it\\'s $1 off'\n-- @end";
+        let (library, _) = FragmentLibrary::collect(&[file("f.sql", text)], SqlDialect::MySQL).unwrap();
+        let block = "-- @name Q\n-- @returns :one\n-- @include note\n";
+        assert_eq!(
+            expand(&library, block, SqlDialect::MySQL).unwrap(),
+            "-- @name Q\n-- @returns :one\nlabel = 'it\\'s $1 off'"
+        );
+    }
+
+    fn doubling_chain(length: usize) -> String {
+        let mut text = "-- @fragment f0\nx = 1\n-- @end\n".to_string();
+        for n in 1..length {
+            text.push_str(&format!(
+                "-- @fragment f{n}\n-- @include f{p}\n-- @include f{p}\n-- @end\n",
+                p = n - 1
+            ));
+        }
+        text
+    }
+
+    #[test]
+    fn a_doubling_chain_of_includes_is_rejected_once_it_exceeds_the_size_limit() {
+        let error = collect_error(&[file("f.sql", &doubling_chain(25))]);
+        assert!(
+            error.starts_with("f.sql:")
+                && error.ends_with(
+                    "fragment \"f16\" expands to more than 262144 bytes; split it or remove repeated includes"
+                ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn includes_nested_deeper_than_the_limit_are_rejected() {
+        let mut text = "-- @fragment f0\nx = 1\n-- @end\n".to_string();
+        for n in 1..=17 {
+            text.push_str(&format!("-- @fragment f{n}\n-- @include f{}\n-- @end\n", n - 1));
+        }
+        let error = collect_error(&[file("f.sql", &text)]);
+        assert!(
+            error.ends_with("fragment \"f17\" nests includes more than 16 levels deep"),
+            "{error}"
+        );
+        let within_limit = text.replace("-- @fragment f17\n-- @include f16\n-- @end\n", "");
+        assert!(FragmentLibrary::collect(&[file("f.sql", &within_limit)], PG).is_ok());
+    }
+
+    #[test]
+    fn a_parameter_cannot_be_numbered_past_the_largest_placeholder() {
+        let library = library(VISIBLE_TO);
+        let block = "-- @name Q\n-- @returns :many\n-- @param $9223372036854775807 other\nSELECT 1 WHERE\n\
+                     -- @include visible_to\n;";
+        assert_eq!(
+            expand(&library, block, PG).unwrap_err().message,
+            "q.sql:14: placeholder number too large to number a fragment parameter"
         );
     }
 }

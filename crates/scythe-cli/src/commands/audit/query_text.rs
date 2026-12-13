@@ -115,11 +115,11 @@ fn param_lines(text: &str) -> usize {
         .count()
 }
 
-/// Every combination of `block` as `(label, text)`: `block` with each
-/// `{{marker}}` replaced by one option of its variant, labelled with the
-/// options chosen. A block that uses no variants or does not parse (the
-/// unparsed marker then surfaces as an unparseable statement) is its only
-/// combination, unlabelled.
+// Every combination of `block` as `(label, text)`: `block` with each
+// `{{marker}}` replaced by one option of its variant, labelled with the
+// options chosen. A block that uses no variants or does not parse (the
+// unparsed marker then surfaces as an unparseable statement) is its only
+// combination, unlabelled.
 fn combinations(block: &str, dialect: SqlDialect) -> Vec<(Option<String>, String)> {
     let unchanged = || vec![(None, block.to_string())];
     if !uses_variants(block, dialect) {

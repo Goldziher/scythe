@@ -35,7 +35,7 @@ pub struct VariantSpec {
     pub options: Vec<String>,
 }
 
-/// A `{{name}}` marker found in live SQL, as byte offsets into the scanned text.
+// A `{{name}}` marker found in live SQL, as byte offsets into the scanned text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Marker<'a> {
     start: usize,
@@ -107,8 +107,8 @@ pub fn validate_spec(spec: &VariantSpec) -> Result<(), ScytheError> {
     Ok(())
 }
 
-/// An option is pasted into SQL and used as a lookup key, so only plain SQL
-/// words are accepted: `created_at`, `public.users`, `FOR NO KEY UPDATE`.
+// An option is pasted into SQL and used as a lookup key, so only plain SQL
+// words are accepted: `created_at`, `public.users`, `FOR NO KEY UPDATE`.
 fn validate_option(name: &str, option: &str) -> Result<(), ScytheError> {
     let is_word_run = !option.is_empty()
         && option
@@ -244,8 +244,8 @@ fn marker_names(sql: &str, dialect: SqlDialect) -> Vec<&str> {
         .collect()
 }
 
-/// The markers in the live (non-string, non-comment) spans of `sql`, with
-/// offsets and names relative to the whole of `sql`.
+// The markers in the live (non-string, non-comment) spans of `sql`, with
+// offsets and names relative to the whole of `sql`.
 fn live_markers(sql: &str, dialect: SqlDialect) -> Vec<Marker<'_>> {
     let mut found = Vec::new();
     let mut offset = 0;
@@ -265,7 +265,7 @@ fn live_markers(sql: &str, dialect: SqlDialect) -> Vec<Marker<'_>> {
     found
 }
 
-/// The byte ranges of the `{{name}}` markers inside one span of live SQL.
+// The byte ranges of the `{{name}}` markers inside one span of live SQL.
 fn marker_ranges(code: &str) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
     let mut from = 0;
@@ -438,12 +438,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_more_combinations_than_the_limit() {
-        let options: Vec<String> = (0..7).map(|i| format!("c{i}")).collect();
-        let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-        let specs = [spec("a", &refs), spec("b", &refs)];
-        let error = validate_markers("SELECT {{a}}, {{b}}", SqlDialect::PostgreSQL, &specs).unwrap_err();
-        assert!(error.message.contains("49 combinations, more than the limit of 32"));
+    fn accepts_exactly_the_limit_and_rejects_one_option_more() {
+        const FIRST_OPTIONS: usize = 4;
+        let options = |count: usize| (0..count).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        let validate = |second: usize| {
+            let first = options(FIRST_OPTIONS);
+            let second = options(second);
+            let first_refs: Vec<&str> = first.iter().map(String::as_str).collect();
+            let second_refs: Vec<&str> = second.iter().map(String::as_str).collect();
+            let specs = [spec("a", &first_refs), spec("b", &second_refs)];
+            validate_markers("SELECT {{a}}, {{b}}", SqlDialect::PostgreSQL, &specs)
+        };
+        let second_at_limit = MAX_VARIANT_COMBINATIONS / FIRST_OPTIONS;
+
+        assert!(validate(second_at_limit).is_ok());
+        let error = validate(second_at_limit + 1).unwrap_err();
+        assert_eq!(
+            error.message,
+            format!(
+                "@variants declare {} combinations, more than the limit of {MAX_VARIANT_COMBINATIONS}; every \
+                 combination is analyzed and generated, so reduce the options",
+                FIRST_OPTIONS * (second_at_limit + 1)
+            )
+        );
     }
 
     #[test]

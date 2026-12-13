@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `redshift` and `duckdb`). A `-- @fragment`, `-- @end` or
   `-- @include` line inside a block comment or a multi-line string is text. A file listed under both
   `queries` and `fragments` is read once, and a file only under `fragments` may not declare a query.
-  Errors in a definition (duplicate fragments, cycles, unused parameters, an unclosed body) stop
+  Errors in a definition (duplicate fragments, cycles, unused parameters, an unclosed body, a fragment that
+  expands to more than 256 KiB or nests includes more than 16 levels deep) stop
   `generate`, `lint` and `audit` with the file and line; `scythe check` reports one as an `SC-PARSE01`
   finding, skips that `[[sql]]` block (no "All queries valid." and no `--database-url` verification, even with
   `SC-PARSE01` downgraded to a warning) and goes on with the other blocks and the report. An
@@ -31,10 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shares the fragments of all the given files, as `scythe audit a.sql b.sql` does (issue #327). Files of different `[[sql]]` blocks may
   define the same fragment name: when sharing every file's fragments finds a duplicate, each file with
   queries sees its own fragments plus those of the files without queries, and only a name defined
-  twice within that view is an `SC-PARSE01` finding.
+  twice within that view is an `SC-PARSE01` finding. `scythe audit a.sql b.sql` resolves fragments the same way.
 - `-- @inlcude`, `-- @fragmnt` and `-- @varients` get the "did you mean" suggestion of a misspelled
   keyword, so a mistyped `@include` no longer disappears into a custom annotation unnoticed. The singular or plural of a
-  structural keyword (`@variant`, `@fragments`, `@includes`) is a custom annotation and is not flagged.
+  structural keyword (`@variant`, `@fragments`, `@includes`) and a name with another first letter (`@exclude`,
+  `@invariants`) are custom annotations and are not flagged.
 - `-- @variants name = a | b` with `{{name}}` markers selects an `ORDER BY` column, direction, lock mode
   or table name from an allowlist at run time. All combinations (at most 32) are analyzed and must
   return the same columns, parameter types, nullability and positions (parameter names may differ

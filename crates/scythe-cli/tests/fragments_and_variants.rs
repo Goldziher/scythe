@@ -606,6 +606,12 @@ SELECT id, '
     let text = output_text(&output);
     assert!(output.status.success(), "{text}");
     assert!(!text.contains("unknown fragment"), "{text}");
+    let code = generated(dir.path(), "queries.ts");
+    // The string keeps its text; the block comment is stripped like any other
+    // comment, without its include being expanded.
+    assert!(code.contains("'\n-- @include missing\n' AS note FROM posts"), "{code}");
+    assert!(code.contains("WHERE created_at > $1"), "{code}");
+    assert!(!code.contains("posts /*"), "{code}");
 }
 
 #[test]
@@ -1226,6 +1232,37 @@ fn audit_of_explicit_files_expands_fragments_defined_in_another_file() {
 
     assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(audit_findings(&output), expected_audit_findings());
+}
+
+#[test]
+fn audit_of_explicit_files_lets_unrelated_query_files_define_the_same_fragment() {
+    let dir = TempDir::new().unwrap();
+    let first = format!("{VISIBLE_TO}{LIST_POSTS}");
+    let second = format!("{VISIBLE_TO}{}", LIST_POSTS.replace("ListPosts", "ListMorePosts"));
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["a.sql"],
+        &[],
+        &[("a.sql", &first), ("b.sql", &second)],
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args([
+            "audit",
+            dir.path().join("a.sql").to_str().unwrap(),
+            dir.path().join("b.sql").to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run scythe audit");
+
+    let text = output_text(&output);
+    assert!(!text.contains("already defined"), "{text}");
+    assert_eq!(audit_findings(&output), Vec::<(String, u64, String)>::new(), "{text}");
 }
 
 #[test]

@@ -1396,8 +1396,8 @@ fn ts_variant_selectors(analyzed: &AnalyzedQuery, typed: bool) -> String {
     out
 }
 
-/// The signature arguments an `@variants` query adds ahead of its SQL
-/// parameters: one per variant, typed as the union of its keys.
+// The signature arguments an `@variants` query adds ahead of its SQL
+// parameters: one per variant, typed as the union of its keys.
 fn ts_variant_sig_params(analyzed: &AnalyzedQuery, naming: &NamingConfig) -> Vec<(String, String)> {
     analyzed
         .variants

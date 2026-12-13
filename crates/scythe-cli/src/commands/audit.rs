@@ -17,7 +17,7 @@ mod query_text;
 use scythe_core::analyzer::AnalyzedQuery;
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
-use scythe_core::fragments::{FragmentLibrary, SourceFile};
+use scythe_core::fragments::FragmentLibrary;
 use scythe_core::parser::Annotations;
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::{
@@ -28,8 +28,8 @@ use scythe_lint::{
 
 use self::query_text::{AuditText, expand_for_audit};
 use super::shared::{
-    BlockSources, CatalogLoadRequest, LoadedCatalog, ParseSeverities, QueryFileText, SchemaSource, config_dir,
-    load_block_sources, load_catalog, resolve_globs, validate_schema_source,
+    BlockSources, CatalogLoadRequest, LoadedCatalog, ParseSeverities, QueryFileText, SchemaSource,
+    collect_explicit_fragments, config_dir, load_block_sources, load_catalog, resolve_globs, validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -689,15 +689,7 @@ pub(crate) fn audit_explicit_files(
         .iter()
         .map(|path| std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e)))
         .collect::<Result<Vec<_>, _>>()?;
-    let sources: Vec<SourceFile<'_>> = files
-        .iter()
-        .zip(&contents)
-        .map(|(path, text)| SourceFile {
-            path: path.as_str(),
-            text: text.as_str(),
-        })
-        .collect();
-    let (library, stripped) = FragmentLibrary::collect(&sources, sql_dialect)?;
+    let fragments = collect_explicit_fragments(files, &contents, sql_dialect);
     let run = AuditRun {
         dialect: sql_dialect,
         catalog: &catalog,
@@ -705,7 +697,8 @@ pub(crate) fn audit_explicit_files(
         ignore_suppressions,
         parse_severity,
     };
-    for (path, content) in files.iter().zip(stripped) {
+    for (path, resolved) in files.iter().zip(fragments) {
+        let (library, content) = resolved?;
         let file = QueryFileText {
             path: path.clone(),
             content,
@@ -724,16 +717,16 @@ pub(crate) struct AuditRun<'a> {
     parse_severity: Severity,
 }
 
-/// Audit one query file after fragment and variant expansion (see
-/// [`expand_for_audit`]); findings carry the lines of the file as written.
-///
-/// Every combination of every `-- @variants` block is audited. A finding that
-/// every combination produces is reported once; one that only some produce
-/// carries ` (variant: <combination>)` in its message.
-///
-/// A bad `-- @include` is an error, as it is for `generate` and `check`: the
-/// block cannot be examined, and reporting a clean audit over it would hide
-/// that.
+// Audit one query file after fragment and variant expansion (see
+// [`expand_for_audit`]); findings carry the lines of the file as written.
+//
+// Every combination of every `-- @variants` block is audited. A finding that
+// every combination produces is reported once; one that only some produce
+// carries ` (variant: <combination>)` in its message.
+//
+// A bad `-- @include` is an error, as it is for `generate` and `check`: the
+// block cannot be examined, and reporting a clean audit over it would hide
+// that.
 fn audit_query_file(
     library: &FragmentLibrary,
     file: &QueryFileText,
@@ -751,10 +744,10 @@ fn audit_query_file(
     Ok(merge_text_findings(&per_text))
 }
 
-/// Fold the findings of the per-combination texts: a finding (same rule, line
-/// and message) every text produced is kept once, any other is kept once per
-/// distinct combination of the variant block it is in, with that combination
-/// named in its message.
+// Fold the findings of the per-combination texts: a finding (same rule, line
+// and message) every text produced is kept once, any other is kept once per
+// distinct combination of the variant block it is in, with that combination
+// named in its message.
 fn merge_text_findings(per_text: &[(&AuditText, Vec<Finding>)]) -> Vec<Finding> {
     let same = |a: &Finding, b: &Finding| a.rule_id == b.rule_id && a.line == b.line && a.message == b.message;
     let mut merged: Vec<Finding> = Vec::new();

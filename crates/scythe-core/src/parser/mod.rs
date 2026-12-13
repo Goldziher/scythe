@@ -142,12 +142,13 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "nullable_elements",
 ];
 
-/// Keywords read before the query parser runs (fragment expansion and `@variants`), so a
-/// misspelling of one is as silent as a misspelled native keyword. They are only typo
-/// candidates: [`is_known_annotation_keyword`] does not list them. `@end` is left out because
-/// it is short enough to be within edit distance 2 of unrelated custom names (`id`, `and`).
-/// The singular or plural of one (`@variant`, `@fragments`, `@includes`) is ordinary vocabulary
-/// for a custom annotation, so it is never suggested.
+// Keywords read before the query parser runs (fragment expansion and `@variants`), so a
+// misspelling of one is as silent as a misspelled native keyword. They are only typo
+// candidates: [`is_known_annotation_keyword`] does not list them. `@end` is left out because
+// it is short enough to be within edit distance 2 of unrelated custom names (`id`, `and`).
+// The singular or plural of one (`@variant`, `@fragments`, `@includes`) is ordinary vocabulary
+// for a custom annotation, so it is never suggested. Neither is a name with another first
+// letter (`@exclude`, `@invariants`): a typo rarely changes it, and these are common words.
 const STRUCTURAL_KEYWORD_TYPO_CANDIDATES: &[&str] = &["fragment", "include", "variants"];
 
 /// Whether `keyword` (lowercased, without the `@`) is one of the annotation keywords the
@@ -184,7 +185,7 @@ const ANNOTATION_TYPO_DISTANCE_THRESHOLD: usize = 2;
 fn suggest_known_keyword(name: &str) -> Option<&'static str> {
     let structural = STRUCTURAL_KEYWORD_TYPO_CANDIDATES
         .iter()
-        .filter(|&&candidate| !is_number_variant(name, candidate));
+        .filter(|&&candidate| !is_number_variant(name, candidate) && name.chars().next() == candidate.chars().next());
     KNOWN_ANNOTATION_KEYWORDS
         .iter()
         .chain(structural)
@@ -194,7 +195,7 @@ fn suggest_known_keyword(name: &str) -> Option<&'static str> {
         .map(|(candidate, _)| candidate)
 }
 
-/// Whether `name` and `candidate` differ only by a trailing `s` (`variant` / `variants`).
+// Whether `name` and `candidate` differ only by a trailing `s` (`variant` / `variants`).
 fn is_number_variant(name: &str, candidate: &str) -> bool {
     name.strip_suffix('s').unwrap_or(name) == candidate.strip_suffix('s').unwrap_or(candidate)
 }
@@ -425,9 +426,10 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
 
     let mut sql_lines = Vec::new();
 
+    let annotations = crate::fragments::live_annotations(query_sql, *dialect);
     for (line_idx, line) in query_sql.lines().enumerate() {
         let line_no = line_idx + 1;
-        if let Some((keyword, value)) = read_annotation(line) {
+        if let Some((keyword, value)) = annotations.get(line_idx).cloned().flatten() {
             match keyword.as_str() {
                 "name" => {
                     name = Some(value.to_string());
@@ -583,19 +585,19 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     })
 }
 
-/// A variant query's marker template together with its first combination.
+// A variant query's marker template together with its first combination.
 struct VariantParts {
     template: VariantTemplate,
     first_sql: String,
 }
 
-/// Validate a query's `@variants` against its SQL and build its template.
-///
-/// `:batch` and `:grouped` queries are rejected: a batch replays one statement
-/// per item and a grouped query folds rows by a fixed column set, and neither
-/// has a place to choose between statements. `@optional` is rejected too: it
-/// rewrites predicates of the one statement the analyzer sees, which a
-/// template whose text differs per combination has no single form of.
+// Validate a query's `@variants` against its SQL and build its template.
+//
+// `:batch` and `:grouped` queries are rejected: a batch replays one statement
+// per item and a grouped query folds rows by a fixed column set, and neither
+// has a place to choose between statements. `@optional` is rejected too: it
+// rewrites predicates of the one statement the analyzer sees, which a
+// template whose text differs per combination has no single form of.
 fn variant_template(
     query_name: &str,
     command: &QueryCommand,
@@ -1078,6 +1080,8 @@ mod tests {
             ("variant", None),
             ("fragments", None),
             ("includes", None),
+            ("exclude", None),
+            ("invariants", None),
         ];
         for (name, expected) in cases {
             assert_eq!(suggest_known_keyword(name), expected, "{name}");

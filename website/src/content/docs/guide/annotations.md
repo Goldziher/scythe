@@ -428,7 +428,8 @@ generated function takes `status` and `tenant`.
   may hold nothing but definitions: a query block in it is an error naming the file and line.
 - `scythe check` and `scythe lint` report an unknown fragment or a bad `-- @include` as an `SC-PARSE01`
   finding, naming the file and line once, and keep checking the remaining queries. An error in a
-  fragment definition (a duplicate name, a cycle, an unclosed fragment, an unused parameter) stops
+  fragment definition (a duplicate name, a cycle, an unclosed fragment, an unused parameter, a fragment that
+  expands to more than 256 KiB or nests includes more than 16 levels deep) stops
   `generate`, `lint` and `audit` with the file and line of the definition. `scythe check` reports it as
   an `SC-PARSE01` finding too, skips the queries of that `[[sql]]` block (none can be expanded) and
   carries on with the other blocks and the report, so `--output` still gets its file. The skipped block

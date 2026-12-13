@@ -60,16 +60,16 @@ fn analyze_combination(
     analyze_single(catalog, &combination).map_err(with_combination)
 }
 
-/// `error` as `query "name": variant (choice): message`, whether or not the
-/// analyzer already named the query.
+// `error` as `query "name": variant (choice): message`, whether or not the
+// analyzer already named the query.
 fn in_combination(error: ScytheError, query_name: &str, choice: &str) -> ScytheError {
     let prefix = format!("query \"{query_name}\": ");
     let message = error.message.strip_prefix(&prefix).unwrap_or(&error.message);
     ScytheError::new(error.code, format!("{prefix}variant ({choice}): {message}"))
 }
 
-/// The first way `other` differs from `first` in what generated code exposes,
-/// or `None` when the two have the same columns and parameters.
+// The first way `other` differs from `first` in what generated code exposes,
+// or `None` when the two have the same columns and parameters.
 fn shape_difference(first: &AnalyzedQuery, other: &AnalyzedQuery) -> Option<String> {
     let columns = |query: &AnalyzedQuery| -> Vec<(String, String, bool)> {
         query

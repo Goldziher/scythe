@@ -321,7 +321,52 @@ pub fn load_query_sources(
     Ok(QuerySources { library, files })
 }
 
-/// The `fragments` files that are not also query files, each once.
+/// The fragments each of `files` sees, with the file's text stripped of its
+/// fragment definitions, or the error that makes them unresolvable.
+///
+/// All the files share their fragments, which is what `scythe lint
+/// queries.sql fragments.sql` needs. Two files may still define the same name
+/// when they belong to different `[[sql]]` blocks, and only one of them is
+/// linted per run of a hook; so when sharing everything fails, each query file
+/// sees only the fragments of the files without queries plus its own, and a
+/// name defined twice is an error for the files that would see both
+/// definitions.
+pub(crate) fn collect_explicit_fragments(
+    files: &[String],
+    texts: &[String],
+    dialect: SqlDialect,
+) -> Vec<Result<(FragmentLibrary, String), String>> {
+    let source = |index: usize| SourceFile {
+        path: files[index].as_str(),
+        text: texts[index].as_str(),
+    };
+    let all: Vec<SourceFile<'_>> = (0..files.len()).map(source).collect();
+    if let Ok((library, stripped)) = FragmentLibrary::collect(&all, dialect) {
+        return stripped.into_iter().map(|text| Ok((library.clone(), text))).collect();
+    }
+    let shared: Vec<usize> = (0..files.len())
+        .filter(|&index| split_query_blocks(&texts[index]).is_empty())
+        .collect();
+    (0..files.len())
+        .map(|index| {
+            let visible: Vec<SourceFile<'_>> = shared
+                .iter()
+                .copied()
+                .chain((!shared.contains(&index)).then_some(index))
+                .map(source)
+                .collect();
+            let position = visible.iter().position(|file| file.path == files[index]);
+            FragmentLibrary::collect(&visible, dialect)
+                .map(|(library, mut stripped)| {
+                    let own = position.map_or_else(|| texts[index].clone(), |at| stripped.swap_remove(at));
+                    (library, own)
+                })
+                .map_err(|error| error.message)
+        })
+        .collect()
+}
+
+// The `fragments` files that are not also query files, each once.
 fn fragment_only_files<'a>(query_files: &[String], fragment_files: &'a [String]) -> Vec<&'a String> {
     let canonical = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let mut seen: Vec<PathBuf> = query_files.iter().map(|path| canonical(path)).collect();
@@ -429,9 +474,9 @@ pub fn query_rule_violations(
     Ok(merge_combination_violations(per_combination))
 }
 
-/// Fold per-combination findings: one finding that every combination produced
-/// is kept once, any other is kept per combination with ` (variant: <label>)`
-/// appended to its message.
+// Fold per-combination findings: one finding that every combination produced
+// is kept once, any other is kept per combination with ` (variant: <label>)`
+// appended to its message.
 fn merge_combination_violations(
     per_combination: Vec<(String, Vec<(Violation, Severity)>)>,
 ) -> Vec<(Violation, Severity)> {
