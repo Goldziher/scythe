@@ -88,9 +88,6 @@ fn select_hits(select: &Select) -> Vec<MatcherHit> {
     hits
 }
 
-/// Pushes one hit per unconstrained join of `twj`, descending into
-/// parenthesised join groups, and appends the names `twj` declares to
-/// `preceding`.
 fn scan_joins(twj: &TableWithJoins, preceding: &mut Vec<String>, hits: &mut Vec<MatcherHit>) {
     scan_nested_group(&twj.relation, preceding, hits);
     collect_names(&twj.relation, preceding);
@@ -103,9 +100,7 @@ fn scan_joins(twj: &TableWithJoins, preceding: &mut Vec<String>, hits: &mut Vec<
     }
 }
 
-/// Scans the joins inside a parenthesised group. The group sees the names
-/// declared before it; the names it declares do not leak out through this
-/// scan (`collect_names` decides what an unaliased group exposes).
+// The group sees the names declared before it; its own names stay local to the scan.
 fn scan_nested_group(factor: &TableFactor, preceding: &[String], hits: &mut Vec<MatcherHit>) {
     if let TableFactor::NestedJoin { table_with_joins, .. } = factor {
         let mut inner = preceding.to_vec();
@@ -113,9 +108,9 @@ fn scan_nested_group(factor: &TableFactor, preceding: &[String], hits: &mut Vec<
     }
 }
 
-/// An `APPLY` right side is correlated by any reference to a preceding item
-/// (a derived table needs no `LATERAL` keyword there); every other join needs
-/// a `LATERAL` item or table function.
+// An `APPLY` right side is correlated by any reference to a preceding item
+// (a derived table needs no `LATERAL` keyword there); every other join needs
+// a `LATERAL` item or table function.
 fn is_correlated_join(join: &Join, preceding: &[String]) -> bool {
     match join.join_operator {
         JoinOperator::CrossApply | JoinOperator::OuterApply => references_any(&join.relation, preceding),
@@ -123,7 +118,6 @@ fn is_correlated_join(join: &Join, preceding: &[String]) -> bool {
     }
 }
 
-/// Appends the names every item of `from` declares, joined items included.
 fn collect_from_names(from: &[TableWithJoins], names: &mut Vec<String>) {
     for twj in from {
         collect_names(&twj.relation, names);
@@ -265,8 +259,9 @@ impl Visitor for OuterReferences<'_> {
 
 fn join_is_unconstrained(op: &JoinOperator) -> bool {
     match op {
-        JoinOperator::CrossJoin(_) | JoinOperator::CrossApply | JoinOperator::OuterApply => true,
-        JoinOperator::Inner(c)
+        JoinOperator::CrossApply | JoinOperator::OuterApply => true,
+        JoinOperator::CrossJoin(c)
+        | JoinOperator::Inner(c)
         | JoinOperator::Left(c)
         | JoinOperator::LeftOuter(c)
         | JoinOperator::Right(c)
@@ -281,8 +276,8 @@ fn join_is_unconstrained(op: &JoinOperator) -> bool {
     }
 }
 
-/// `true`, or an equality of two equal numeric literals (`1 = 1`), possibly
-/// parenthesised.
+// `true`, or an equality of two equal numeric literals (`1 = 1`), possibly
+// parenthesised.
 fn is_constant_true(expr: &Expr) -> bool {
     match expr {
         Expr::Nested(inner) => is_constant_true(inner),
@@ -645,6 +640,20 @@ mod tests {
                 assert_eq!(got.len(), want, "{sql}");
                 assert!(got.iter().all(|m| m == MSG_UNCONSTRAINED_JOIN), "{sql}");
             }
+        }
+    }
+
+    #[test]
+    fn mysql_cross_join_is_unconstrained_unless_it_has_a_constraint() {
+        for (sql, want) in [
+            ("SELECT 1 FROM a CROSS JOIN b", 1),
+            ("SELECT 1 FROM a CROSS JOIN b ON a.id = b.id", 0),
+            ("SELECT 1 FROM a CROSS JOIN b USING (id)", 0),
+            ("SELECT 1 FROM a CROSS JOIN b ON 1 = 1", 1),
+        ] {
+            let got = msgs_with(&MySqlDialect {}, sql);
+            assert_eq!(got.len(), want, "{sql}");
+            assert!(got.iter().all(|m| m == MSG_UNCONSTRAINED_JOIN), "{sql}");
         }
     }
 
