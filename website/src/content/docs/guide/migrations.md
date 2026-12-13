@@ -196,7 +196,7 @@ different tables (for example one per `[[sql]]` block) do not wait for each othe
 A runner
 that cannot get the lock within `--lock-timeout` seconds exits 1. The lock is
 released when the run ends or the connection closes. `status`, `verify` and
-`--dry-run` for `apply` do not lock.
+`--dry-run` for `apply` and `baseline` do not lock.
 
 ## Adopting an existing database
 

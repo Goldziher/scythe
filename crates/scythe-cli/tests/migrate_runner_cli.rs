@@ -82,13 +82,18 @@ fn invalid_table_names_are_rejected() {
 #[test]
 fn a_missing_database_url_is_an_operational_failure() {
     let (_dir, config) = project("postgresql");
-    scythe()
+    let assert = scythe()
         .args(["migrate", "apply", "--dry-run", "--config", &config])
         .env_remove("DATABASE_URL")
         .env_remove("SCYTHE_DATABASE_URL")
         .assert()
         .failure()
         .code(1);
+    assert!(
+        stderr_of(&assert).contains("no database URL provided"),
+        "{}",
+        stderr_of(&assert)
+    );
 }
 
 #[test]

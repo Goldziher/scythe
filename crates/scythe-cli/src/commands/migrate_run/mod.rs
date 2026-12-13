@@ -88,7 +88,12 @@ pub enum MigrateAction {
         format: StatusFormat,
     },
     /// Record pending files (up to `through`, else all) without running them.
-    Baseline { through: Option<String>, dry_run: bool },
+    Baseline {
+        /// Last version to record; every pending file when `None`.
+        through: Option<String>,
+        /// Print the targets without recording them.
+        dry_run: bool,
+    },
     /// Compare applied checksums with the files on disk.
     Verify {
         /// Do not treat a pending file before the latest applied one as drift.
@@ -257,11 +262,15 @@ async fn execute(opts: &RunMigrateOpts, project: &Project) -> Result<Outcome, Bo
             let gate = Gate::new(*allow_out_of_order, *audit, &opts.config_path);
             with_lock(&session, lock_timeout, apply(&session, files, &gate)).await
         }
-        MigrateAction::Baseline { through, dry_run } => {
+        MigrateAction::Baseline { through, dry_run: true } => baseline(&session, files, through.as_deref(), true).await,
+        MigrateAction::Baseline {
+            through,
+            dry_run: false,
+        } => {
             with_lock(
                 &session,
                 lock_timeout,
-                baseline(&session, files, through.as_deref(), *dry_run),
+                baseline(&session, files, through.as_deref(), false),
             )
             .await
         }

@@ -917,3 +917,25 @@ pub(crate) fn run_security_rules_over_sql(
 
     findings
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_files_with_a_leading_byte_order_mark_are_audited_from_line_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("001_role.sql");
+        std::fs::write(&file, "\u{feff}CREATE ROLE r LOGIN PASSWORD 'x';").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let missing_config = dir.path().join("scythe.toml").to_string_lossy().into_owned();
+
+        let findings = audit_explicit_files(std::slice::from_ref(&path), "postgres", false, &missing_config).unwrap();
+
+        let found: Vec<(&str, &str, Option<usize>)> = findings
+            .iter()
+            .map(|finding| (finding.file.as_str(), finding.rule_id.as_str(), finding.line))
+            .collect();
+        assert_eq!(found, vec![(path.as_str(), "SC-SEC05", Some(1))]);
+    }
+}

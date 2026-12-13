@@ -336,6 +336,7 @@ scythe lint sql/                      # 24 correctness and performance rules
 scythe audit sql/ --format sarif      # 35 security and migration-safety rules
 scythe fmt sql/                       # format via sqruff
 scythe inspect $DATABASE_URL          # live-database health checks
+scythe migrate apply                  # run and track PostgreSQL migrations (status, baseline, verify)
 scythe migrate sqlc.yaml              # convert an sqlc config
 ```
 

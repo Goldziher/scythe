@@ -238,6 +238,12 @@ mod tests {
     }
 
     #[test]
+    fn an_unterminated_string_is_a_tokenizer_error() {
+        let error = split_statements("SELECT 'unterminated").unwrap_err();
+        assert!(error.starts_with("cannot tokenize SQL"), "{error}");
+    }
+
+    #[test]
     fn splits_on_semicolons_and_drops_trailing_comments() {
         assert_eq!(
             texts("CREATE TABLE a (id int);\n-- note\nINSERT INTO a VALUES (1);\n-- end\n"),

@@ -155,7 +155,7 @@ must not be mistaken for a clean run.
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
 | 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); applied-migration drift, out-of-order file or `--audit` findings (`migrate`) |
 
-`--exit-zero` collapses 2 to 0. It does not affect 1: an operational failure is
+`--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `migrate` has no such flag. It does not affect 1: an operational failure is
 still a failure.
 
 ## Examples

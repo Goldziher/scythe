@@ -318,14 +318,11 @@ fn non_transactional_file_runs_statement_by_statement() {
     );
 }
 
-#[test]
-fn a_held_lock_makes_the_runner_give_up() {
-    let fx = Fixture::new("lock");
+/// Hold the advisory lock of the fixture's history table on a separate
+/// connection. The runtime must outlive the holder: dropping it ends the
+/// connection task and with it the session-level lock.
+fn hold_lock(fx: &Fixture) -> (tokio::runtime::Runtime, tokio_postgres::Client, String) {
     let lock_name = format!("scythe migrate \"{}\".\"history\"", fx.schema);
-    fx.write("001_a.sql", "CREATE TABLE {s}.a (id int);");
-
-    // The runtime must outlive the holder: dropping it ends the connection
-    // task and with it the session-level lock.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -338,9 +335,10 @@ fn a_held_lock_makes_the_runner_give_up() {
             .expect("take lock");
         holder
     });
+    (runtime, holder, lock_name)
+}
 
-    let result = fx.run(&["apply"]).failure().code(1);
-
+fn release_lock(runtime: &tokio::runtime::Runtime, holder: &tokio_postgres::Client, lock_name: &str) {
     runtime.block_on(async {
         holder
             .query_one(
@@ -350,12 +348,56 @@ fn a_held_lock_makes_the_runner_give_up() {
             .await
             .expect("release lock");
     });
+}
+
+#[test]
+fn a_held_lock_makes_the_runner_give_up() {
+    let fx = Fixture::new("lock");
+    fx.write("001_a.sql", "CREATE TABLE {s}.a (id int);");
+    let (runtime, holder, lock_name) = hold_lock(&fx);
+
+    let result = fx.run(&["apply"]).failure().code(1);
+
+    release_lock(&runtime, &holder, &lock_name);
     assert!(
         stderr(&result).contains("another migration run holds the lock"),
         "{}",
         stderr(&result)
     );
     assert!(!fx.table_exists("a"));
+}
+
+#[test]
+fn dry_runs_do_not_wait_for_a_held_lock() {
+    let fx = Fixture::new("lock_dry");
+    fx.write("001_a.sql", "CREATE TABLE {s}.a (id int);");
+    let (runtime, holder, lock_name) = hold_lock(&fx);
+
+    let baseline = stdout(&fx.run(&["baseline", "--dry-run"]).success());
+    let apply = stdout(&fx.run(&["apply", "--dry-run"]).success());
+
+    release_lock(&runtime, &holder, &lock_name);
+    assert_eq!(baseline, "would baseline 001_a.sql\n");
+    assert!(apply.starts_with("would apply 1 migration(s):"), "{apply}");
+}
+
+#[test]
+fn standalone_file_leaving_a_transaction_open_is_refused_and_not_recorded() {
+    let fx = Fixture::new("notx_open");
+    fx.write(
+        "001_open.sql",
+        "-- scythe:no-transaction\nBEGIN;\nCREATE TABLE {s}.t (id int);\n",
+    );
+
+    let failure = fx.run(&["apply"]).failure().code(1);
+
+    let message = stderr(&failure);
+    assert!(
+        message.contains("001_open.sql: the file left a transaction open"),
+        "{message}"
+    );
+    assert!(!fx.table_exists("t"));
+    assert_eq!(fx.history_versions(), "");
 }
 
 #[test]

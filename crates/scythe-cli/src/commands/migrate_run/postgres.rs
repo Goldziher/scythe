@@ -27,9 +27,9 @@ const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// A connection to the target database plus the history table it uses.
 pub struct Session {
     client: Client,
-    /// Quoted, schema-qualified history table.
+    // Quoted, schema-qualified history table.
     table: String,
-    /// Text hashed into the advisory lock key.
+    // Text hashed into the advisory lock key.
     lock_name: String,
 }
 
@@ -55,9 +55,10 @@ impl Session {
         })
     }
 
-    /// Take the migration advisory lock, polling until `timeout` elapses.
+    /// Take the migration advisory lock, polling until `timeout` elapses. A
+    /// timeout too large to represent as a deadline waits indefinitely.
     pub async fn lock(&self, timeout: Duration) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = lock_deadline(timeout);
         loop {
             let row = self
                 .client
@@ -70,7 +71,7 @@ impl Session {
             if row.get::<_, bool>(0) {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(format!(
                     "another migration run holds the lock; gave up after {}s (--lock-timeout)",
                     timeout.as_secs()
@@ -151,9 +152,7 @@ impl Session {
     pub async fn apply(&self, prepared: &Prepared<'_>) -> Result<i64, String> {
         let elapsed_ms = match prepared.mode {
             TransactionMode::Transactional => self.apply_in_transaction(prepared).await?,
-            TransactionMode::Standalone(_) => self.run_and_record(prepared).await.map_err(|error| {
-                format!("{error}\n  the migration was not recorded; statements before the failure were not rolled back")
-            })?,
+            TransactionMode::Standalone(_) => self.apply_standalone(prepared).await?,
         };
         self.reset_session().await?;
         Ok(elapsed_ms)
@@ -187,7 +186,48 @@ impl Session {
         self.finish(result).await
     }
 
+    async fn apply_standalone(&self, prepared: &Prepared<'_>) -> Result<i64, String> {
+        let not_recorded = |error: String| {
+            format!("{error}\n  the migration was not recorded; statements before the failure were not rolled back")
+        };
+        let elapsed_ms = self.run_statements(prepared).await.map_err(not_recorded)?;
+        self.ensure_autocommit(prepared.file).await?;
+        self.record(prepared.file, elapsed_ms, false)
+            .await
+            .map_err(not_recorded)?;
+        Ok(elapsed_ms)
+    }
+
+    // A standalone file that opens a transaction with an explicit `BEGIN` and
+    // never closes it would have the history row and every later file run
+    // inside it, then lose them all when the connection closes. Inside a
+    // transaction `now()` is the transaction's start, so it differs from
+    // `statement_timestamp()`.
+    async fn ensure_autocommit(&self, file: &MigrationFile) -> Result<(), String> {
+        let autocommit = self
+            .client
+            .query_one("SELECT now() = statement_timestamp()", &[])
+            .await
+            .map_err(|error| format!("{}: failed to check the transaction state: {error}", file.version))?
+            .get::<_, bool>(0);
+        if autocommit {
+            return Ok(());
+        }
+        let _ = self.client.batch_execute("ROLLBACK").await;
+        Err(format!(
+            "{}: the file left a transaction open (a BEGIN without a COMMIT); it was rolled back and the \
+             migration was not recorded",
+            file.version
+        ))
+    }
+
     async fn run_and_record(&self, prepared: &Prepared<'_>) -> Result<i64, String> {
+        let elapsed_ms = self.run_statements(prepared).await?;
+        self.record(prepared.file, elapsed_ms, false).await?;
+        Ok(elapsed_ms)
+    }
+
+    async fn run_statements(&self, prepared: &Prepared<'_>) -> Result<i64, String> {
         let started = Instant::now();
         for statement in &prepared.statements {
             self.client
@@ -195,9 +235,7 @@ impl Session {
                 .await
                 .map_err(|error| statement_error(prepared.file, statement, &error))?;
         }
-        let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        self.record(prepared.file, elapsed_ms, false).await?;
-        Ok(elapsed_ms)
+        Ok(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX))
     }
 
     async fn record(&self, file: &MigrationFile, execution_ms: i64, baselined: bool) -> Result<(), String> {
@@ -256,6 +294,11 @@ async fn qualify_table(client: &Client, table: &str) -> Result<String, String> {
         }
     };
     Ok(format!("{}.{}", quote_ident(&schema), quote_ident(&name)))
+}
+
+// `None` when `timeout` is too large for an `Instant` to represent.
+fn lock_deadline(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
 }
 
 fn quote_ident(identifier: &str) -> String {
@@ -321,6 +364,12 @@ mod tests {
         ] {
             assert_eq!(reject_tls_request(url), Ok(()), "{url}");
         }
+    }
+
+    #[test]
+    fn an_unrepresentable_lock_timeout_has_no_deadline() {
+        assert!(lock_deadline(Duration::from_secs(30)).is_some());
+        assert!(lock_deadline(Duration::MAX).is_none());
     }
 
     #[test]

@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failing statement rolls the file back and is reported with file, line and statement. A
   session-level advisory lock, keyed by the history table, keeps concurrent runners apart
   (`--lock-timeout`). `baseline [VERSION]` records existing files without running them, and
-  `apply --dry-run` prints the plan. Other engines are rejected with a clear error.
+  `apply --dry-run` prints the plan; neither dry run takes the lock. A non-transactional file that
+  leaves an explicit `BEGIN` open is refused instead of being rolled back at disconnect. Other engines are rejected with a clear error.
   `scythe migrate [SQLC_CONFIG]` still converts a sqlc project.
   - The history table is resolved once to a schema-qualified name (the current schema when
     `--table` has none), and session settings a file changes (`search_path`, role, ...) are reset

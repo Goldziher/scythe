@@ -378,6 +378,8 @@ Exits with code 2 when any error-severity finding is present (unless `--exit-zer
 | 1 | Operational failure (unreadable config, parse error, I/O error), or a `scythe lint` / `scythe fmt --check` failure |
 | 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; applied-migration drift, an out-of-order file or `--audit` findings from `scythe migrate` |
 
+`--exit-zero` collapses 2 to 0 for `check`, `audit` and `inspect`; `scythe migrate` has no such flag.
+
 ## Examples
 
 ```bash

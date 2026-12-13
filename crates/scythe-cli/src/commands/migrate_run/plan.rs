@@ -20,7 +20,7 @@ pub struct MigrationFile {
     pub path: PathBuf,
     /// SHA-256 over the normalized content, lowercase hex.
     pub checksum: String,
-    /// Raw file content.
+    /// File content without a leading byte-order mark.
     pub sql: String,
 }
 
@@ -272,7 +272,7 @@ pub fn render_plan_json(plan: &Plan<'_>) -> serde_json::Value {
     serde_json::json!({ "migrations": migrations, "missing": missing })
 }
 
-/// Render a plan as one line per migration, for `status` and `--dry-run`.
+/// Render a plan as one line per migration, for `status`.
 pub fn render_plan(plan: &Plan<'_>) -> String {
     let mut lines: Vec<String> = plan
         .entries
@@ -432,6 +432,12 @@ mod tests {
         let plan = build_plan(&files, &[]);
         let error = baseline_targets(&plan, Some("009.sql")).unwrap_err();
         assert!(error.contains("009.sql"), "{error}");
+    }
+
+    #[test]
+    fn prepare_names_the_file_when_the_sql_cannot_be_tokenized() {
+        let error = prepare(&file("003_bad.sql", "SELECT 'unterminated")).unwrap_err();
+        assert!(error.starts_with("003_bad.sql: cannot tokenize SQL"), "{error}");
     }
 
     #[test]

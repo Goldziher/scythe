@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:d4bbfb04dc71549e3b9af868554ecf8f6cfde6f0f367a609898b406c4d3e4b61
-Source-Hash: blake3:c0c2c7b1379dd28945ff2076826242751a6eca164a2aef174b0a56a191e7a3f4
+Content-Hash: blake3:2ea36a50b42ccbe831dbc5bfdc5d0ce073a26bf9b6d82785448580458c89bbd7
+Source-Hash: blake3:d68f40ba9eeceeeaac694ca2b94371b0b55c9e707c2c87326bf1915972b13991
 Schema-Version: v1
 -->
 
@@ -162,7 +162,7 @@ must not be mistaken for a clean run.
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
 | 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); applied-migration drift, out-of-order file or `--audit` findings (`migrate`) |
 
-`--exit-zero` collapses 2 to 0. It does not affect 1: an operational failure is
+`--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `migrate` has no such flag. It does not affect 1: an operational failure is
 still a failure.
 
 ## Examples

@@ -145,13 +145,14 @@ jobs:
           cache-on-failure: true
 
       # Runs lint_live.rs (the three `[inspect]`-wiring scenarios split out of
-      # lint_integration.rs by #162) and check_mixed_engine_integration.rs's
-      # single live test. Both gate on the `live-tests` feature plus
-      # $SCYTHE_TEST_DATABASE_URL, so they compile away entirely wherever no
+      # lint_integration.rs by #162), check_mixed_engine_integration.rs's
+      # single live test and migrate_runner_live.rs (the `scythe migrate`
+      # runner: locking, rollback, non-transactional files, audit). All gate
+      # on the `live-tests` feature plus $SCYTHE_TEST_DATABASE_URL, so they compile away entirely wherever no
       # postgres service exists -- see `lint_integration.rs`'s
       # `lint_without_db_url_emits_zero_inspect_findings` for the DB-free
       # coverage that already ran without this job.
       - name: Run scythe-cli live tests
         env:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_cli_live_test
-        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration -- --test-threads=1
+        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live -- --test-threads=1
