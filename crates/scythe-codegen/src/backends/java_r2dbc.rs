@@ -1146,6 +1146,7 @@ impl CodegenBackend for JavaR2dbcBackend {
 
 #[cfg(test)]
 mod tests {
+    use crate::backends::test_support::id_param;
     use std::collections::HashMap;
 
     use scythe_core::analyzer::{
@@ -1303,7 +1304,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
