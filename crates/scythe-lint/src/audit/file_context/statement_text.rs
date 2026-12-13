@@ -33,14 +33,16 @@ impl<'a> Step<'a> {
     /// The step for the statement `view`, whose source text is `text`. The text
     /// of a statement the parser did not read is classified once, here, and
     /// only for PostgreSQL, whose statements the classification knows; another
-    /// dialect's unread statement changes nothing the audit tracks.
+    /// dialect's unread statement changes nothing the audit tracks, except
+    /// that it may have put rows into a table.
     pub(super) fn of(view: &StatementView<'a>, text: Option<&str>, postgres: bool) -> Self {
         match view {
             StatementView::Parsed(stmt) => Self::Parsed(stmt),
             StatementView::Maintenance(MaintenanceKind::Do) | StatementView::Unknown if postgres => {
                 Self::Unparsed(unparsed_effect(text))
             }
-            StatementView::Maintenance(_) | StatementView::Unknown => Self::Unparsed(UnparsedEffect::Neutral),
+            StatementView::Unknown => Self::Unparsed(rows_effect(text)),
+            StatementView::Maintenance(_) => Self::Unparsed(UnparsedEffect::Neutral),
         }
     }
 }
@@ -48,11 +50,17 @@ impl<'a> Step<'a> {
 /// What a statement the parser rejected may do to the state the audit tracks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UnparsedEffect {
-    /// Nothing the audit tracks: DDL, `COMMENT`, `GRANT`, a query or a
-    /// data-changing statement (which can only change the search path through
-    /// a `set_config` call the text shows), a `DO` block that names none of
-    /// `search_path`, `set_config`, `EXECUTE` and `RESET`, and the like.
+    /// Nothing the audit tracks: DDL, `COMMENT`, `GRANT`, a query, a `DELETE`
+    /// (which can only change the search path through a `set_config` call the
+    /// text shows), a `DO` block that names none of `search_path`,
+    /// `set_config`, `EXECUTE` and `RESET`, and the like.
     Neutral,
+    /// It may have put rows into any table the file created so far: an
+    /// `INSERT`, `UPDATE`, `MERGE` or `COPY ... FROM`, or a `WITH` query that
+    /// names one of them. The text does not say which table without parsing
+    /// it. A statement that may also change the search path is
+    /// [`UnparsedEffect::SearchPathMayChange`].
+    MayPopulateRows,
     /// It may have changed the search path: it sets a parameter or runs code
     /// the audit cannot read (`SET`, `RESET`, `DISCARD`, `CALL`, `EXECUTE`, a
     /// `DO` block that names `search_path`, `set_config`, `EXECUTE` or `RESET`), or its
@@ -89,6 +97,29 @@ const DO_BODY_KEYWORDS: [&str; 2] = ["EXECUTE", "RESET"];
 /// The words that are part of the syntax of `ALTER ... SET SCHEMA`, not names.
 const SET_SCHEMA_SYNTAX: [&str; 5] = ["IF", "EXISTS", "ONLY", "SET", "SCHEMA"];
 
+/// The keywords of a statement that put rows into a table.
+const ROW_WRITING_KEYWORDS: [&str; 3] = ["INSERT", "UPDATE", "MERGE"];
+
+/// The effect on the rows of a statement of a dialect other than PostgreSQL
+/// that the parser rejected, whose source text is `text`.
+fn rows_effect(text: Option<&str>) -> UnparsedEffect {
+    let Some(text) = text else {
+        return UnparsedEffect::Neutral;
+    };
+    let tokens = code_tokens_as_text(text);
+    if may_populate_rows(&first_statement_words(&tokens)) {
+        UnparsedEffect::MayPopulateRows
+    } else {
+        UnparsedEffect::Neutral
+    }
+}
+
+/// The code tokens of the first statement of `tokens`, up to its `;`.
+fn first_statement_words(tokens: &[String]) -> Vec<&str> {
+    let end = tokens.iter().position(|token| token == ";").unwrap_or(tokens.len());
+    tokens[..end].iter().map(String::as_str).collect()
+}
+
 /// The effect of the statement the parser rejected whose source text is
 /// `text`. A statement without text may have done anything.
 fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
@@ -96,15 +127,32 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
         return UnparsedEffect::SearchPathMayChange;
     };
     let tokens = code_tokens_as_text(text);
-    let end = tokens.iter().position(|token| token == ";").unwrap_or(tokens.len());
-    let words: Vec<&str> = tokens[..end].iter().map(String::as_str).collect();
+    let words = first_statement_words(&tokens);
     if let Some(moved) = moves_object(&words) {
         return moved;
     }
     if may_change_search_path(&words) {
         UnparsedEffect::SearchPathMayChange
+    } else if may_populate_rows(&words) {
+        UnparsedEffect::MayPopulateRows
     } else {
         UnparsedEffect::Neutral
+    }
+}
+
+/// Whether the statement `words` is a data-changing one: it starts with
+/// `INSERT`, `UPDATE`, `MERGE` or `COPY table ... FROM`, or it is a `WITH` query
+/// that names `INSERT`, `UPDATE` or `MERGE`.
+fn may_populate_rows(words: &[&str]) -> bool {
+    let mut words = words.iter().copied().skip_while(|word| *word == "(");
+    match words.next() {
+        Some("INSERT" | "UPDATE" | "MERGE") => true,
+        Some("COPY") => {
+            let rest: Vec<&str> = words.collect();
+            rest.first() != Some(&"(") && rest.contains(&"FROM")
+        }
+        Some("WITH") => words.any(|word| ROW_WRITING_KEYWORDS.contains(&word)),
+        _ => false,
     }
 }
 
@@ -517,12 +565,12 @@ mod tests {
             "SELECT 1 +",
             "WITH c AS (SELECT 1) SELECT * FROM c",
             "VALUES (1)",
-            "INSERT INTO t SELECT f()",
-            "UPDATE t SET c = f()",
             "DELETE FROM t WHERE f()",
-            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
             "EXPLAIN SELECT f()",
-            "COPY t FROM STDIN",
+            "COPY t TO STDOUT",
+            "COPY (SELECT 1) TO STDOUT",
+            "COPY (SELECT id FROM t) TO STDOUT",
+            "WITH c AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT * FROM c)",
             "\"SELECT\" 1",
             "",
             "-- SELECT 1",
@@ -531,6 +579,30 @@ mod tests {
         for text in cases {
             assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::Neutral, "{text}");
         }
+    }
+
+    #[test]
+    fn an_unparsed_statement_that_writes_rows_may_populate_any_table() {
+        let cases = [
+            "INSERT INTO t SELECT f()",
+            "insert into t select",
+            "UPDATE t SET c = f()",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "COPY t FROM STDIN",
+            "COPY t (id) FROM '/tmp/t.csv'",
+            "WITH ins AS (INSERT INTO t SELECT 1 RETURNING id) SELECT +",
+            "WITH c AS (SELECT 1) UPDATE t SET id = 1 WHERE",
+            "(INSERT INTO t SELECT 1",
+        ];
+        for text in cases {
+            assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::MayPopulateRows, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unparsed_statement_that_writes_rows_and_may_change_the_search_path_is_read_as_the_latter() {
+        let text = "INSERT INTO t SELECT set_config('search_path', n, false) FROM";
+        assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::SearchPathMayChange);
     }
 
     #[test]
@@ -605,6 +677,14 @@ mod tests {
         );
         assert_eq!(effect(StatementView::Unknown, set, false), UnparsedEffect::Neutral);
         assert_eq!(effect(StatementView::Unknown, None, false), UnparsedEffect::Neutral);
+        assert_eq!(
+            effect(StatementView::Unknown, Some("INSERT INTO t SELECT"), false),
+            UnparsedEffect::MayPopulateRows
+        );
+        assert_eq!(
+            effect(StatementView::Unknown, Some("DROP TABLE t"), false),
+            UnparsedEffect::Neutral
+        );
         let do_block = StatementView::Maintenance(MaintenanceKind::Do);
         assert_eq!(
             effect(do_block, Some("DO $$ BEGIN EXECUTE 'x'; END $$"), true),

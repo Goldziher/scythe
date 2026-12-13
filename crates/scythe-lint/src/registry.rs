@@ -180,9 +180,8 @@ pub fn default_registry() -> RuleRegistry {
 /// to offer. Putting them in the default registry would have
 /// `scythe audit --list-rules` (via `load_registry_for_discovery`) and
 /// `scythe lint` advertise eleven rules that neither command can ever emit,
-/// and would move the documented "62 built-in rules" figure (58 before
-/// `SC-PARSE03`, #152/#167) that appears across the README, the website, and
-/// the skills bundle.
+/// and would move the documented "62 built-in rules" figure that appears
+/// across the README, the website, and the skills bundle.
 ///
 /// A registry rather than a bare list because that is what makes them
 /// configurable: `scythe check` calls [`RuleRegistry::apply_config`] on this
@@ -374,7 +373,7 @@ mod tests {
         assert_eq!(
             all_ids.len(),
             62,
-            "the default registry now holds 62 built-in rules (58 + SC-PARSE03, #152/#167, + SC-MIG22/26/27)"
+            "the default registry holds 62 built-in rules (24 lint + 38 audit)"
         );
     }
 

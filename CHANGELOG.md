@@ -56,8 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SC-MIG03 also exempts an index on a materialized view created earlier in the file (it follows an
   `ALTER ... RENAME TO` or `SET SCHEMA` like a table), SC-MIG05 exempts a table created earlier in the
   file, and SC-MIG18 does while the table holds no rows: an `INSERT`, `COPY ... FROM`, `UPDATE` or
-  `MERGE` that targets the table after it is created, or `CREATE TABLE ... AS`, ends the exemption
-  (issue #332). `CREATE ... IF NOT EXISTS` is never exempt and SC-MIG08 is not exempt. SC-MIG22 reports
+  `MERGE` that targets the table after it is created (also inside a `WITH` clause, and when the parser
+  rejects the statement, which may have filled any table created so far), or `CREATE TABLE ... AS`, ends
+  the exemption (issue #332). `CREATE ... IF NOT EXISTS` is never exempt and SC-MIG08 is not exempt. SC-MIG22 reports
   `CREATE SUBSCRIPTION` only without `create_slot = false` / `connect = false`. Findings come in statement
   order. Statement text is read only for PostgreSQL files.
 - `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the

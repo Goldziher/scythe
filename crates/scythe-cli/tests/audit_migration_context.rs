@@ -9,28 +9,27 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-/// Run `scythe audit` on `sql` as `migration.sql`, with `config` as
-/// `scythe.toml` when given, and return the JSON findings.
-fn audit_json(sql: &str, config: Option<&str>) -> Vec<serde_json::Value> {
+/// Run `scythe audit` with `extra_args` on `sql` as `migration.sql`, with
+/// `config` as `scythe.toml`, and return the process output.
+fn run_audit(sql: &str, config: &str, extra_args: &[&str]) -> std::process::Output {
     let dir = TempDir::new().unwrap();
     let sql_path = dir.path().join("migration.sql");
     std::fs::write(&sql_path, sql).unwrap();
     let config_path = dir.path().join("scythe.toml");
-    std::fs::write(&config_path, config.unwrap_or("")).unwrap();
+    std::fs::write(&config_path, config).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
-        .args([
-            "audit",
-            "--config",
-            config_path.to_str().unwrap(),
-            "--format",
-            "json",
-            "--exit-zero",
-            sql_path.to_str().unwrap(),
-        ])
+    Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args(["audit", "--config", config_path.to_str().unwrap()])
+        .args(extra_args)
+        .arg(&sql_path)
         .output()
-        .expect("run scythe audit");
+        .expect("run scythe audit")
+}
 
+/// Run `scythe audit` on `sql` as `migration.sql`, with `config` as
+/// `scythe.toml` when given, and return the JSON findings.
+fn audit_json(sql: &str, config: Option<&str>) -> Vec<serde_json::Value> {
+    let output = run_audit(sql, config.unwrap_or(""), &["--format", "json", "--exit-zero"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     parsed.as_array().expect("array").clone()
@@ -39,21 +38,7 @@ fn audit_json(sql: &str, config: Option<&str>) -> Vec<serde_json::Value> {
 /// Run `scythe audit` on `sql` as `migration.sql`, with `config` as
 /// `scythe.toml`, and return the process output.
 fn audit_explicit_output(sql: &str, config: &str) -> std::process::Output {
-    let dir = TempDir::new().unwrap();
-    let sql_path = dir.path().join("migration.sql");
-    std::fs::write(&sql_path, sql).unwrap();
-    let config_path = dir.path().join("scythe.toml");
-    std::fs::write(&config_path, config).unwrap();
-
-    Command::new(env!("CARGO_BIN_EXE_scythe"))
-        .args([
-            "audit",
-            "--config",
-            config_path.to_str().unwrap(),
-            sql_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run scythe audit")
+    run_audit(sql, config, &[])
 }
 
 fn lines_of(findings: &[serde_json::Value], rule_id: &str) -> Vec<u64> {

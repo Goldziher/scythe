@@ -3,8 +3,8 @@
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, AlterView, AlterViewOperation,
-    CopySource, CreateTable, CreateTableLikeKind, DataType, Ident, ObjectName, ObjectType, RenameTableNameKind,
-    Statement, TableConstraint, TableFactor, TableObject,
+    CopySource, CreateTable, CreateTableLikeKind, DataType, Ident, ObjectName, ObjectType, Query, RenameTableNameKind,
+    SetExpr, Statement, TableConstraint, TableFactor, TableObject,
 };
 
 use super::TransactionState;
@@ -292,7 +292,10 @@ impl Facts {
             Statement::AlterType(alter) => self.record_alter_type(at, alter),
             Statement::AlterView(alter) if alter.materialized => self.record_alter_materialized_view(at, alter),
             _ => {
-                if let Some(table) = populated_table(stmt).and_then(ObjectKey::from_object_name) {
+                for table in populated_tables(stmt)
+                    .into_iter()
+                    .filter_map(ObjectKey::from_object_name)
+                {
                     self.note_populated(at, &table);
                 }
             }
@@ -309,6 +312,7 @@ impl Facts {
             }
             Step::Unparsed(UnparsedEffect::MovesType { name, schema }) => self.move_type_to_schema(at, name, schema),
             Step::Unparsed(UnparsedEffect::MovesUnknown { names }) => self.forget_names(at, names),
+            Step::Unparsed(UnparsedEffect::MayPopulateRows) => self.note_all_populated(at),
             Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
         }
     }
@@ -341,6 +345,18 @@ impl Facts {
             .find(|object| at.path.refers_to(key, &object.name))
             .map(|object| object.name.clone());
         if let Some(table) = created {
+            self.push_populated(at, table);
+        }
+    }
+
+    /// Remember that statement `at` may have put rows into any table the file
+    /// created, for a statement whose target the audit cannot read.
+    fn note_all_populated(&mut self, at: &At<'_>) {
+        let created: Vec<QualifiedName> = self
+            .live_objects(at, ObjectKind::Table)
+            .map(|object| object.name.clone())
+            .collect();
+        for table in created {
             self.push_populated(at, table);
         }
     }
@@ -1102,22 +1118,53 @@ fn is_unplaceable(at: &At<'_>, table: &ObjectKey) -> bool {
     table.schema().is_none() && !at.path.resolves_unqualified()
 }
 
-/// The table a statement that puts rows into one targets: `INSERT`, `UPDATE`,
-/// `MERGE` and `COPY ... FROM`.
-fn populated_table(stmt: &Statement) -> Option<&ObjectName> {
+/// The tables a statement that puts rows into one targets: `INSERT`, `UPDATE`,
+/// `MERGE` and `COPY ... FROM`, also when a query runs them in a `WITH` clause.
+fn populated_tables(stmt: &Statement) -> Vec<&ObjectName> {
+    let mut tables = Vec::new();
+    collect_populated(stmt, &mut tables);
+    tables
+}
+
+fn collect_populated<'a>(stmt: &'a Statement, tables: &mut Vec<&'a ObjectName>) {
     match stmt {
-        Statement::Insert(insert) => match &insert.table {
-            TableObject::TableName(name) => Some(name),
-            _ => None,
-        },
-        Statement::Update(update) => table_name(&update.table.relation),
-        Statement::Merge(merge) => table_name(&merge.table),
+        Statement::Insert(insert) => {
+            if let TableObject::TableName(name) = &insert.table {
+                tables.push(name);
+            }
+            if let Some(source) = &insert.source {
+                collect_populated_in_query(source, tables);
+            }
+        }
+        Statement::Update(update) => tables.extend(table_name(&update.table.relation)),
+        Statement::Merge(merge) => tables.extend(table_name(&merge.table)),
         Statement::Copy {
             source: CopySource::Table { table_name, .. },
             to: false,
             ..
-        } => Some(table_name),
-        _ => None,
+        } => tables.push(table_name),
+        Statement::Query(query) => collect_populated_in_query(query, tables),
+        _ => {}
+    }
+}
+
+fn collect_populated_in_query<'a>(query: &'a Query, tables: &mut Vec<&'a ObjectName>) {
+    let ctes = query.with.iter().flat_map(|with| &with.cte_tables);
+    for cte in ctes {
+        collect_populated_in_query(&cte.query, tables);
+    }
+    collect_populated_in_set_expr(&query.body, tables);
+}
+
+fn collect_populated_in_set_expr<'a>(body: &'a SetExpr, tables: &mut Vec<&'a ObjectName>) {
+    match body {
+        SetExpr::Insert(stmt) | SetExpr::Update(stmt) | SetExpr::Merge(stmt) => collect_populated(stmt, tables),
+        SetExpr::Query(query) => collect_populated_in_query(query, tables),
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_populated_in_set_expr(left, tables);
+            collect_populated_in_set_expr(right, tables);
+        }
+        _ => {}
     }
 }
 

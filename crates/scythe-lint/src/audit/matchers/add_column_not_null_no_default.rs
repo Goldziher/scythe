@@ -233,6 +233,9 @@ mod tests {
             "COPY users (id) FROM '/tmp/users.csv';",
             "UPDATE users SET id = id + 1;",
             "MERGE INTO users USING staging ON users.id = staging.id WHEN NOT MATCHED THEN INSERT (id) VALUES (staging.id);",
+            "WITH ins AS (INSERT INTO users (id) SELECT g FROM generate_series(1, 1000000) g RETURNING id) SELECT count(*) FROM ins;",
+            "WITH upd AS (UPDATE users SET id = id + 1 RETURNING id) SELECT count(*) FROM upd;",
+            "WITH a AS (SELECT 1), ins AS (INSERT INTO public.users (id) SELECT 1 RETURNING id) SELECT * FROM ins;",
         ];
         for filler in fillers {
             let hits = run_last_with_unparsed(
@@ -247,6 +250,29 @@ mod tests {
                 Some("email"),
                 "{filler}"
             );
+        }
+    }
+
+    #[test]
+    fn still_fires_once_a_statement_the_parser_rejects_may_have_put_rows_into_a_table() {
+        let fillers = [
+            "INSERT INTO users (id) SELECT g FROM",
+            "UPDATE users SET id = id + 1 WHERE",
+            "COPY users (id) FROM",
+            "WITH ins AS (INSERT INTO users (id) SELECT 1 RETURNING id) SELECT * FROM ins +",
+        ];
+        for filler in fillers {
+            assert!(
+                sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, filler).is_err(),
+                "the parser reads {filler}"
+            );
+            let hits = run_last_with_unparsed(
+                match_add_column_not_null_no_default,
+                &[CREATE_USERS, filler, ADD_COLUMN],
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert_eq!(hits.len(), 1, "{filler}");
         }
     }
 
