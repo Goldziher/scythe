@@ -414,6 +414,81 @@ non-array, and other expression shapes with no nameable result type -- for both 
 query parameters (e.g. a placeholder compared against a function whose result has no nameable type,
 such as `COALESCE($1, ROW(id, data))`).
 
+## Query parameters
+
+Every placeholder in a query becomes exactly one parameter, typed and named from the position it
+sits in. Parameters are bound in these positions, among others:
+
+| Position | Type | Name |
+|----------|------|------|
+| `col = $1`, `col < $1`, `col IS [NOT] DISTINCT FROM $1` | the column's type (`IS [NOT] DISTINCT FROM` accepts NULL) | the column |
+| `(a, b) < ($1, $2)`, `ROW(a, b) < ROW($1, $2)` and the other row comparisons | pairwise from `a` and `b` | `a`, `b` |
+| `col ~ $1`, `!~`, `~*`, `!~*`, `RLIKE`, `SIMILAR TO` | text | the column |
+| `json -> $1`, `json ->> $1` | none -- a key or an index is valid, so cast it (`$1::text`, `$1::int`) or declare it with `-- @type $1 = <type>` | `key` |
+| `json #>> $1`, `#>` | text array | `path` |
+| `INSERT INTO t (a, b) SELECT $1, $2` | the target columns, by position, up to the first `*`; an explicit cast on the projected placeholder wins, a cast on a reuse in `WHERE` does not | `a`, `b` |
+| `count(*) FILTER (WHERE col = $1)` (also inside a comparison such as `HAVING ... > 0`), `WITHIN GROUP`, window `PARTITION BY` / `ORDER BY` | as in any `WHERE` | as in any `WHERE` |
+| `make_interval(days => $1)` | the argument's declared type | the argument name |
+| `ORDER BY CASE WHEN col = $1 ...` | as in any `WHERE` | as in any `WHERE` |
+| `$1::boolean IS [NOT] TRUE / FALSE / UNKNOWN` | the cast type | `p1` |
+| `$1::text = 'x'` | the cast type | `p1` |
+| `lower($1::text) = email` | the cast type | the compared column |
+
+A parameter is named after the column it is compared with, in every position that names one
+(comparisons, `IN` lists, `= ANY(...)` / `<> ALL(...)`, `LIKE`, `CASE` operands). When there is no
+such column (a literal, an operator expression) the name is `p<N>`; a real column called `unknown`
+keeps that name. A type-preserving text function (`lower`, `upper`, `trim`, `btrim`, `ltrim`,
+`rtrim`, `unaccent`, `lcase`, `ucase`) on the compared side names the parameter after its only column
+argument, also through nested calls of them (`lower(email) = $1`, `$1 = lower(email)` and
+`lower(trim(email)) = $1` are `email`). Any other function (`length(email) = $1`) is `p<N>`, and so is
+a call with no column argument or several; an aggregate against a bound keeps its prefix
+(`count(*) > $1` is `min_count`). Repeated names are suffixed `_1`, `_2` in positional order, and `-- @param $N name`
+always wins over an inferred name.
+
+A placeholder reused in several positions is one parameter, nullable if any of its uses accepts
+NULL (for example `IS NOT DISTINCT FROM`), whichever use comes first -- unless one of its uses
+writes it to a `NOT NULL` column (`UPDATE users SET email = $1 WHERE name IS NOT DISTINCT FROM $1`),
+which keeps it non-nullable. The same holds for a placeholder nested in parentheses, casts,
+operators and ordinary functions (`SET email = lower($1)`, `SET email = $1 || '@x'`), because a NULL
+input makes the written value NULL. A construct that can turn a NULL into a value makes it nullable
+instead: `COALESCE`, `IFNULL`, `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `CONCAT_WS`, `FORMAT`, `GREATEST`,
+`LEAST`, `IF`, `IIF`, `DECODE`, `ARRAY_APPEND`, `ARRAY_PREPEND`, `ARRAY_CAT`, the `JSON_BUILD_OBJECT`,
+`JSON_BUILD_ARRAY`, `JSONB_BUILD_OBJECT` and `JSONB_BUILD_ARRAY` builders, `JSON_OBJECT`,
+`JSON_ARRAY`, `CASE`, `AND` / `OR`, the second argument of `NULLIF`, and a subquery
+(`SET email = COALESCE($1, email)`). A function is matched on the last part of its name
+(`pg_catalog.coalesce` too). The list is explicit, not exhaustive: any other function is taken to
+return NULL for a NULL argument, with PostgreSQL semantics in every dialect (a MySQL `CONCAT` that
+returns NULL for a NULL argument is not modelled). A placeholder in the condition of a `CASE`
+(`CASE WHEN $1::int > 0 THEN $2 ...`) is not the written value: it keeps its own name and type.
+
+A placeholder written to a nullable column (`INSERT` values, `UPDATE ... SET` and
+`ON CONFLICT DO UPDATE SET` alike) is nullable. It is bound at any nesting depth through `TRIM`,
+`SUBSTRING`, `CEIL`, `FLOOR`, casts, operators and function calls (`SET email = trim(lower($1))`)
+and takes its name and type from the target column.
+
+A column that a subquery does not have resolves against the query around it, so the placeholders of
+a correlated subquery (`EXISTS (SELECT 1 WHERE b.id = $1)`, in `WHERE` or a join `ON`) are typed by
+the outer column; the same holds for a correlated scalar subquery in a projection. Enclosing queries
+are searched innermost first and the subquery's own columns win. A qualifier that names one of the
+subquery's own sources ends the search, and so does an unqualified name when a source has columns
+scythe cannot type. A derived table sees the queries around it, and its `FROM` siblings only when it
+is `LATERAL`. An error inside a subquery is reported as such.
+
+A statement uses either `$N` or bare `?` placeholders, not both, and a spelling scythe cannot number
+(`?1`, `:name`, `$name`) is rejected wherever it appears, including in clauses such as `GROUP BY`,
+with `unsupported placeholder "<spelling>"`.
+
+Outside PostgreSQL `?` is always a placeholder, so `LIKE ?||'%'` and `c = ?-1` are a placeholder
+followed by an operator. PostgreSQL has no bare-`?` placeholder: `?|`, `?&`, `?-`, `?-|`, `?||` and
+`@?` are operators there. DuckDB and Redshift follow the PostgreSQL rules, so write their
+placeholders as `$N`. The code generators rewrite and count placeholders under the same dialect as
+the analyzer.
+
+If nothing in the query determines a parameter's type, analysis fails with `UNRESOLVED_TYPE` naming
+the query and the parameter, and suggests an explicit cast such as `$1::text` or a
+`-- @type $1 = <type>` annotation. `scythe check` and `scythe audit` report the failure as an
+analysis error (`SC-PARSE02`), the same as any other query that cannot be analyzed.
+
 ## Manual Overrides
 
 When the analyzer cannot determine nullability correctly, use annotations:
