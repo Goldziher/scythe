@@ -75,7 +75,7 @@ impl fmt::Display for MigrationFormat {
 }
 
 impl MigrationFormat {
-    /// The single-file section layout to extract the up section of, if any.
+    // The single-file section layout to extract the up section of, if any.
     fn section_format(self) -> Option<SectionFormat> {
         match self {
             Self::Dbmate => Some(SectionFormat::Dbmate),
@@ -226,7 +226,7 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
     })
 }
 
-/// Read one schema file and reduce it to the up part of its migration.
+// Read one schema file and reduce it to the up part of its migration.
 fn read_up_content(request: &CatalogLoadRequest<'_>, path: &str) -> Result<String, String> {
     let content = std::fs::read_to_string(path).map_err(|error| {
         format!(
@@ -630,16 +630,16 @@ pub fn resolve_globs(
     Ok(paths)
 }
 
-/// Resolve the `schema` patterns of a `[[sql]]` block into the ordered list of
-/// migration files to read.
-///
-/// The `schema` list is processed in list order. Each pattern is expanded and
-/// sorted on its own in natural order (see [`natural_path_cmp`]), so
-/// `2_init.sql` precedes `10_add.sql` and a list such as
-/// `["schema/external.sql", "migrations/*.sql", "schema/views.sql"]` reads the
-/// baseline, then the migrations, then the views. For
-/// [`MigrationFormat::UpDown`] the `*.down.sql` files are dropped, and a down
-/// file without its `*.up.sql` sibling is an error.
+// Resolve the `schema` patterns of a `[[sql]]` block into the ordered list of
+// migration files to read.
+//
+// The `schema` list is processed in list order. Each pattern is expanded and
+// sorted on its own in natural order (see [`natural_path_cmp`]), so
+// `2_init.sql` precedes `10_add.sql` and a list such as
+// `["schema/external.sql", "migrations/*.sql", "schema/views.sql"]` reads the
+// baseline, then the migrations, then the views. For
+// [`MigrationFormat::UpDown`] the `*.down.sql` files are dropped, and a down
+// file without its `*.up.sql` sibling is an error.
 fn resolve_schema_globs(
     patterns: &[String],
     base_dir: &Path,
@@ -660,8 +660,8 @@ fn resolve_schema_globs(
     Ok(paths)
 }
 
-/// Expand one glob pattern, treating a pattern that matches nothing as a hard
-/// configuration error.
+// Expand one glob pattern, treating a pattern that matches nothing as a hard
+// configuration error.
 fn expand_pattern(pattern: &str, base_dir: &Path, label: &str) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     let rebased = rebase_pattern(pattern, base_dir);
     let matches: Vec<_> = glob::glob(&rebased)?.collect::<Result<Vec<_>, _>>()?;
@@ -683,9 +683,9 @@ fn expand_pattern(pattern: &str, base_dir: &Path, label: &str) -> Result<Vec<Pat
 const DOWN_SUFFIX: &str = ".down.sql";
 const UP_SUFFIX: &str = ".up.sql";
 
-/// Drop the `*.down.sql` files of an up/down migration set, checking that each
-/// has its `*.up.sql` sibling. Files with neither suffix are not migrations of
-/// the pair layout and pass through.
+// Drop the `*.down.sql` files of an up/down migration set, checking that each
+// has its `*.up.sql` sibling. Files with neither suffix are not migrations of
+// the pair layout and pass through.
 fn select_up_files(
     matches: Vec<PathBuf>,
     pattern: &str,
@@ -718,16 +718,16 @@ fn select_up_files(
     Ok(up_files)
 }
 
-/// `name` without `suffix`, compared ignoring ASCII case.
+// `name` without `suffix`, compared ignoring ASCII case.
 fn strip_suffix_ignore_case<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     let split = name.len().checked_sub(suffix.len())?;
     let (stem, tail) = (name.get(..split)?, name.get(split..)?);
     tail.eq_ignore_ascii_case(suffix).then_some(stem)
 }
 
-/// Whether the directory of `down` holds `<stem>.up.sql`: the stem matches
-/// exactly, the suffix in any letter case. `up_stems` caches the stems found
-/// per directory, so each directory is read once.
+// Whether the directory of `down` holds `<stem>.up.sql`: the stem matches
+// exactly, the suffix in any letter case. `up_stems` caches the stems found
+// per directory, so each directory is read once.
 fn has_up_sibling(
     down: &Path,
     stem: &str,
@@ -741,7 +741,7 @@ fn has_up_sibling(
     Ok(up_stems[&directory].contains(stem))
 }
 
-/// The stems of the `*.up.sql` files in `directory`.
+// The stems of the `*.up.sql` files in `directory`.
 fn up_stems_in(directory: &Path) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
     let read_error = |error: std::io::Error| format!("failed to read directory '{}': {error}", directory.display());
     let mut stems = HashSet::new();
@@ -757,13 +757,13 @@ fn up_stems_in(directory: &Path) -> Result<HashSet<String>, Box<dyn std::error::
     Ok(stems)
 }
 
-/// Order two paths component by component, so that within a component runs of
-/// digits compare by numeric value and everything else compares bytewise:
-/// `2_init.sql` before `10_add.sql`, and `20240102_b.sql` before
-/// `20240101120000_a.sql`. Components are the platform's own (`\` separates
-/// them on Windows only). Components that compare equal that way (`01_a.sql`
-/// and `1_a.sql`) fall back to plain string order, which keeps the order total
-/// and deterministic.
+// Order two paths component by component, so that within a component runs of
+// digits compare by numeric value and everything else compares bytewise:
+// `2_init.sql` before `10_add.sql`, and `20240102_b.sql` before
+// `20240101120000_a.sql`. Components are the platform's own (`\` separates
+// them on Windows only). Components that compare equal that way (`01_a.sql`
+// and `1_a.sql`) fall back to plain string order, which keeps the order total
+// and deterministic.
 fn natural_path_cmp(left: &Path, right: &Path) -> Ordering {
     let name = |component: Component<'_>| component.as_os_str().to_string_lossy().into_owned();
     let mut right_components = right.components();

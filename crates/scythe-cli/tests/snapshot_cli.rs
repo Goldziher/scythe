@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-/// An address nothing listens on, so any attempt to connect fails fast.
+// An address nothing listens on, so any attempt to connect fails fast.
 const UNREACHABLE_URL: &str = "postgres://scythe:hunter2@127.0.0.1:1/shop";
 
 fn snapshot(dir: &TempDir, args: &[&str]) -> Output {

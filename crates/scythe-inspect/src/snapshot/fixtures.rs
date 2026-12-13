@@ -103,17 +103,5 @@ pub(crate) fn foreign_key(name: &str, target: Ref) -> Constraint {
 }
 
 pub(crate) fn dependency(from: Ref, to: Ref) -> Dependency {
-    Dependency {
-        from,
-        to,
-        uses_type: false,
-    }
-}
-
-pub(crate) fn type_dependency(from: Ref, to: Ref) -> Dependency {
-    Dependency {
-        from,
-        to,
-        uses_type: true,
-    }
+    Dependency { from, to }
 }

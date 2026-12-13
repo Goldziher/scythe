@@ -47,8 +47,8 @@ async fn connect() -> Client {
     client
 }
 
-/// Create `schema` fresh from `ddl` on a connection whose `search_path` is that
-/// schema alone.
+// Create `schema` fresh from `ddl` on a connection whose `search_path` is that
+// schema alone.
 async fn client_with_schema(schema: &str, ddl: &str) -> Client {
     let client = connect().await;
     client
@@ -63,13 +63,13 @@ async fn client_with_schema(schema: &str, ddl: &str) -> Client {
     client
 }
 
-/// The key of the advisory lock that serializes the whole suite: the tests
-/// share schema names, and extensions belong to the database, not to a schema,
-/// so two tests that run together would collide.
+// The key of the advisory lock that serializes the whole suite: the tests
+// share schema names, and extensions belong to the database, not to a schema,
+// so two tests that run together would collide.
 const SUITE_LOCK: i64 = 0x5C17_4E01;
 
-/// Take the suite lock for as long as the returned connection lives. Every test
-/// takes it first.
+// Take the suite lock for as long as the returned connection lives. Every test
+// takes it first.
 async fn suite_lock() -> Client {
     let client = connect().await;
     client
@@ -79,8 +79,8 @@ async fn suite_lock() -> Client {
     client
 }
 
-/// Drop `extensions` (with whatever uses them) and then `schemas`, so that a
-/// test leaves nothing in the database for the next one.
+// Drop `extensions` (with whatever uses them) and then `schemas`, so that a
+// test leaves nothing in the database for the next one.
 async fn drop_extensions_and_schemas(extensions: &[&str], schemas: &[&str]) {
     let client = connect().await;
     for extension in extensions {
@@ -123,8 +123,8 @@ async fn server_is_at_least(minimum: i32) -> bool {
     server_version(&connect().await).await >= minimum
 }
 
-/// Whether the server is too old for a fixture; says so when it is, so that a
-/// skipped test shows in the output.
+// Whether the server is too old for a fixture; says so when it is, so that a
+// skipped test shows in the output.
 async fn skip_below(minimum: i32, what: &str) -> bool {
     let skip = !server_is_at_least(minimum).await;
     if skip {
@@ -133,7 +133,7 @@ async fn skip_below(minimum: i32, what: &str) -> bool {
     skip
 }
 
-/// Assert that `first` is written before `second`, both exactly once.
+// Assert that `first` is written before `second`, both exactly once.
 fn assert_before(ddl: &str, first: &str, second: &str) {
     let position = |text: &str| {
         assert_eq!(ddl.matches(text).count(), 1, "`{text}` must appear once in:\n{ddl}");
@@ -163,8 +163,8 @@ fn declared_schemas(description: &SchemaDescription) -> Vec<String> {
     declared
 }
 
-/// Base tables by display name; views are left out because a live view's
-/// nullability is not comparable (PostgreSQL stores none for them).
+// Base tables by display name; views are left out because a live view's
+// nullability is not comparable (PostgreSQL stores none for them).
 fn base_table_columns(catalog: &Catalog) -> BTreeMap<String, BTreeMap<String, ColumnDescription>> {
     describe_catalog(catalog)
         .expect("describe catalog")
@@ -177,10 +177,10 @@ fn base_table_columns(catalog: &Catalog) -> BTreeMap<String, BTreeMap<String, Co
 
 const SCHEMA: &str = "snapshot_rt";
 
-/// The first server version with multirange types.
+// The first server version with multirange types.
 const MULTIRANGE_VERSION: i32 = 140_000;
 
-/// The first server version with virtual generated columns.
+// The first server version with virtual generated columns.
 const VIRTUAL_COLUMN_VERSION: i32 = 180_000;
 
 const FIXTURE: &str = "
@@ -361,8 +361,8 @@ async fn rejects_a_schema_the_database_does_not_have() {
     );
 }
 
-/// Apply `ddl` to a fresh `schema` and check that snapshotting the result gives
-/// the same bytes back.
+// Apply `ddl` to a fresh `schema` and check that snapshotting the result gives
+// the same bytes back.
 async fn assert_round_trips(client: &Client, options: &SnapshotOptions, drop: &[&str], ddl: &str) {
     for schema in drop {
         client

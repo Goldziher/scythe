@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:1f8b0d9a9f9236b17e8ee18bc9401ef875ec1c889aeb1df7d1003a9db2ee93d4
-Source-Hash: blake3:795650f92d4dab3c2247a36171f6c8cefb711c72d628015ee3677fc226d1d5a8
+Content-Hash: blake3:d6fbae0179c6d63a0d9d79b11229990334184fe7312f416085db00f8adf46ef1
+Source-Hash: blake3:ace8d55643733852873fbf0eea075d43bbf6750fab4edbd2b24ee95994db1e7e
 Schema-Version: v1
 -->
 
@@ -94,7 +94,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `files...` | lint, fmt, audit | Specific SQL files (if empty, uses config) |
 
 **Exit codes:** 0 clean, **2** on error-severity findings from `check`, `lint`,
-`audit` or `inspect`, 1 on operational failure (unreadable config or I/O error). Query parse and
+`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), 1 on operational failure (unreadable config or I/O error). Query parse and
 analysis findings from `check`, `lint` and `audit` use exit 2. `--exit-zero` collapses 2 to 0 and leaves 1 alone. Findings failures and
 "scythe could not run" are deliberately distinguishable, so CI never mistakes a
 crashed run for a clean one.

@@ -95,14 +95,10 @@ impl Ref {
 pub(crate) struct Dependency {
     pub from: Ref,
     pub to: Ref,
-    /// `to` is used as a type: a column's, an argument's, a cast's. Such an
-    /// object has to be in the snapshot for `from` to be replayable.
-    pub uses_type: bool,
 }
 
-/// What each object needs to exist before it does, and whether it needs it as a
-/// type.
-pub(crate) type Dependencies = HashMap<Ref, BTreeSet<(Ref, bool)>>;
+/// What each object needs to exist before it does.
+pub(crate) type Dependencies = HashMap<Ref, BTreeSet<Ref>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Schema {

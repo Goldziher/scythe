@@ -20,7 +20,7 @@ use super::generate::CheckConfig;
 use super::inspect::resolve_url;
 use super::shared::describe_connection;
 
-/// The config file read when `--config` is not given.
+// The config file read when `--config` is not given.
 const DEFAULT_CONFIG: &str = "scythe.toml";
 
 /// What a finished snapshot tells the caller to exit with.
@@ -58,6 +58,7 @@ struct SnapshotConfigFile {
     check: CheckConfig,
 }
 
+/// Read the schema of the database, then write, print or `--check` it as `opts` say.
 pub fn run_snapshot(opts: RunSnapshotOpts) -> Result<SnapshotOutcome, Box<dyn std::error::Error>> {
     let ignore = resolve_ignore(opts.config_path.as_deref(), &opts.exclude)?;
     let url = resolve_url(opts.database_url.as_deref(), None)?;
@@ -73,14 +74,20 @@ pub fn run_snapshot(opts: RunSnapshotOpts) -> Result<SnapshotOutcome, Box<dyn st
         eprintln!("warning: {warning}");
     }
 
-    match opts.output.as_deref() {
+    emit(opts.output.as_deref(), opts.check, &snapshot.ddl)
+}
+
+// Send `ddl` to stdout, write it to `output`, or with `check` compare it with
+// the file at `output`.
+fn emit(output: Option<&str>, check: bool, ddl: &str) -> Result<SnapshotOutcome, Box<dyn std::error::Error>> {
+    match output {
         None => {
-            std::io::stdout().write_all(snapshot.ddl.as_bytes())?;
+            std::io::stdout().write_all(ddl.as_bytes())?;
             Ok(SnapshotOutcome::Done)
         }
-        Some(path) if opts.check => check_snapshot(path, &snapshot.ddl),
+        Some(path) if check => check_snapshot(path, ddl),
         Some(path) => {
-            std::fs::write(path, &snapshot.ddl).map_err(|e| format!("failed to write snapshot '{path}': {e}"))?;
+            std::fs::write(path, ddl).map_err(|e| format!("failed to write snapshot '{path}': {e}"))?;
             eprintln!("Wrote {path}.");
             Ok(SnapshotOutcome::Done)
         }
@@ -106,10 +113,10 @@ fn read_snapshot(url: &str, options: &SnapshotOptions) -> Result<scythe_inspect:
     })
 }
 
-/// The objects to leave out: `[check] ignore_objects` of the config, then
-/// `--exclude`. An explicit `--config` must exist and be valid; the default
-/// `scythe.toml` is optional, because a snapshot needs no project, and one that
-/// cannot be read is reported and set aside rather than stopping the snapshot.
+// The objects to leave out: `[check] ignore_objects` of the config, then
+// `--exclude`. An explicit `--config` must exist and be valid; the default
+// `scythe.toml` is optional, because a snapshot needs no project, and one that
+// cannot be read is reported and set aside rather than stopping the snapshot.
 fn resolve_ignore(config_path: Option<&str>, exclude: &[String]) -> Result<IgnoreObjects, Box<dyn std::error::Error>> {
     let from_flags = IgnoreObjects::new(exclude).map_err(|error| format!("invalid --exclude: {error}"))?;
     let from_config = match config_path {
@@ -119,9 +126,9 @@ fn resolve_ignore(config_path: Option<&str>, exclude: &[String]) -> Result<Ignor
     Ok(from_config.merged(from_flags))
 }
 
-/// The globs of the default config: none when there is no file, and none, with
-/// a warning, when the file cannot be read or parsed. A glob that is not valid
-/// is an error all the same: the file is fine, and what it says is not.
+// The globs of the default config: none when there is no file, and none, with
+// a warning, when the file cannot be read or parsed. A glob that is not valid
+// is an error all the same: the file is fine, and what it says is not.
 fn default_config_ignore(path: &Path) -> Result<IgnoreObjects, Box<dyn std::error::Error>> {
     if !path.exists() {
         return Ok(IgnoreObjects::default());
@@ -140,10 +147,10 @@ fn read_config(path: &Path) -> Result<SnapshotConfigFile, String> {
     toml::from_str(&text).map_err(|e| format!("failed to parse config '{}': {e}", path.display()))
 }
 
-/// Compare the committed snapshot at `path` with `ddl`. A stale file is
-/// [`SnapshotOutcome::Stale`], which `main` exits 2 on, as `fmt --check` does for
-/// a file that needs formatting, so CI can tell a stale snapshot from an
-/// operational failure (exit 1).
+// Compare the committed snapshot at `path` with `ddl`. A stale file is
+// `SnapshotOutcome::Stale`, which `main` exits 2 on, as `fmt --check` does for
+// a file that needs formatting, so CI can tell a stale snapshot from an
+// operational failure (exit 1).
 fn check_snapshot(path: &str, ddl: &str) -> Result<SnapshotOutcome, Box<dyn std::error::Error>> {
     let committed = std::fs::read_to_string(path).map_err(|e| {
         format!("failed to read snapshot '{path}': {e} (create it with `scythe snapshot --output {path}`)")
@@ -160,22 +167,24 @@ fn check_snapshot(path: &str, ddl: &str) -> Result<SnapshotOutcome, Box<dyn std:
     }
 }
 
-/// The first line where the committed snapshot and the current one differ.
+// The first line where the committed snapshot and the current one differ.
 #[derive(Debug, PartialEq, Eq)]
 struct Difference {
-    /// 1-based.
+    // 1-based.
     line: usize,
-    /// The committed line, or `None` when the file ends before it.
+    // The committed line, or `None` when the file ends before it.
     committed: Option<String>,
-    /// The current line, or `None` when the snapshot ends before it.
+    // The current line, or `None` when the snapshot ends before it.
     current: Option<String>,
 }
 
-/// Where `committed` and `current` first differ, or `None` when they are the
-/// same text. Line endings do not count: a file that was checked out with CRLF
-/// is the same snapshot.
+// Where `committed` and `current` first differ, or `None` when they are the
+// same text. Line endings do not count, on either side: a file that was checked
+// out with CRLF is the same snapshot, and so is a database whose function body
+// or default was written with CRLF.
 fn first_difference(committed: &str, current: &str) -> Option<Difference> {
     let committed = committed.replace("\r\n", "\n");
+    let current = current.replace("\r\n", "\n");
     if committed == current {
         return None;
     }
@@ -238,8 +247,10 @@ mod tests {
     }
 
     #[test]
-    fn first_difference_ignores_windows_line_endings_in_the_committed_file() {
+    fn first_difference_ignores_windows_line_endings_on_both_sides() {
         assert_eq!(first_difference("a\r\nb\r\n", "a\nb\n"), None);
+        assert_eq!(first_difference("a\r\nb\r\n", "a\r\nb\n"), None);
+        assert_eq!(first_difference("a\nb\n", "a\r\nb\r\n"), None);
         assert_eq!(
             first_difference("a\r\nb\r\nc\r\n", "a\nx\nc\n"),
             difference(2, Some("b"), Some("x"))
@@ -298,6 +309,35 @@ mod tests {
         assert!(error.starts_with("failed to read snapshot '"), "{error}");
         assert!(
             error.ends_with(&format!("(create it with `scythe snapshot --output {path}`)")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn emit_writes_a_file_that_a_following_check_accepts_and_a_changed_one_is_stale() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("snapshot.sql").to_string_lossy().into_owned();
+
+        assert_eq!(emit(Some(&path), false, "a\nb\n").unwrap(), SnapshotOutcome::Done);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nb\n");
+        assert_eq!(emit(Some(&path), true, "a\nb\n").unwrap(), SnapshotOutcome::Done);
+        assert_eq!(emit(Some(&path), true, "a\nx\n").unwrap(), SnapshotOutcome::Stale);
+    }
+
+    #[test]
+    fn emit_reports_a_file_that_cannot_be_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir
+            .path()
+            .join("missing")
+            .join("snapshot.sql")
+            .to_string_lossy()
+            .into_owned();
+
+        let error = emit(Some(&path), false, "a\n").unwrap_err().to_string();
+
+        assert!(
+            error.starts_with(&format!("failed to write snapshot '{path}': ")),
             "{error}"
         );
     }

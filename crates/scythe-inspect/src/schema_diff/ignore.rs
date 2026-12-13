@@ -13,8 +13,8 @@ use glob::{MatchOptions, Pattern};
 
 use super::model::SchemaDescription;
 
-/// Object names compare case-insensitively, as unquoted identifiers do; the
-/// name is not a path, so `.` and a leading `.` carry no special meaning.
+// Object names compare case-insensitively, as unquoted identifiers do; the
+// name is not a path, so `.` and a leading `.` carry no special meaning.
 const MATCH_OPTIONS: MatchOptions = MatchOptions {
     case_sensitive: false,
     require_literal_separator: false,
@@ -127,12 +127,12 @@ impl IgnoreObjects {
         (Cow::Owned(kept), tables + enums + composites)
     }
 
-    /// Copy the entries of `source` that are not ignored into `kept`, and count
-    /// the distinct display names that were dropped. Aliased entries share a
-    /// display name, so an alias and its qualified entry count once.
-    ///
-    /// With `live` set, an entry whose name has no schema is matched under the
-    /// display name of the `live` entry sharing its key, when there is one.
+    // Copy the entries of `source` that are not ignored into `kept`, and count
+    // the distinct display names that were dropped. Aliased entries share a
+    // display name, so an alias and its qualified entry count once.
+    //
+    // With `live` set, an entry whose name has no schema is matched under the
+    // display name of the `live` entry sharing its key, when there is one.
     fn retain<T: Clone>(
         &self,
         source: &BTreeMap<String, T>,
@@ -157,8 +157,8 @@ impl IgnoreObjects {
     }
 }
 
-/// Compile one configured glob. A run of `*` is one `*`: object names have no
-/// path components for a recursive `**` to span, and `*` already crosses `.`.
+// Compile one configured glob. A run of `*` is one `*`: object names have no
+// path components for a recursive `**` to span, and `*` already crosses `.`.
 fn compile(glob: &str) -> Result<Pattern, InvalidGlob> {
     let mut collapsed = String::with_capacity(glob.len());
     for character in glob.chars() {
@@ -172,8 +172,8 @@ fn compile(glob: &str) -> Result<Pattern, InvalidGlob> {
     })
 }
 
-/// The part of `name` after its schema qualifier. The qualifier ends at the
-/// last `.` outside double quotes, so `app."a.b"` has the bare name `"a.b"`.
+// The part of `name` after its schema qualifier. The qualifier ends at the
+// last `.` outside double quotes, so `app."a.b"` has the bare name `"a.b"`.
 fn bare_name(name: &str) -> &str {
     let mut in_quotes = false;
     let mut bare_start = 0;

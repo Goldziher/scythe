@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:b591f46abbd36a86a871d64c6a8a83897d1b8f9bac6a683672434d75399ed794
-Source-Hash: blake3:795650f92d4dab3c2247a36171f6c8cefb711c72d628015ee3677fc226d1d5a8
+Content-Hash: blake3:e65cfad66858d11689d9fde082909411c9d3bd69400bf02d11cb7bb933cbb703
+Source-Hash: blake3:ace8d55643733852873fbf0eea075d43bbf6750fab4edbd2b24ee95994db1e7e
 Schema-Version: v1
 -->
 
@@ -63,7 +63,8 @@ style = "off"
 |-------|------|----------|-------------|
 | `name` | string | yes | Name for this SQL block. |
 | `engine` | string | yes | Database dialect. |
-| `schema` | string[] | yes | Glob patterns for schema DDL files. |
+| `migration_format` | string | no | How the schema files are laid out as migrations, so that only the up part is read: `plain` (default), `dbmate`, `goose`, `node-pg-migrate` or `updown`. |
+| `schema` | string[] | yes | Glob patterns for schema DDL files, processed in list order; the files one pattern matches are read in natural order (`2_init.sql` before `10_add.sql`). |
 | `queries` | string[] | yes | Glob patterns for annotated query files. |
 | `output` | string | no | **Legacy.** Default output directory for the legacy `[sql.gen.<lang>]` table form only -- ignored by `[[sql.gen]]` array entries, which each need their own `output` key. |
 | `gen` | array | no | Code generation backend configurations. |
@@ -111,6 +112,19 @@ Merge granularity:
 | `[naming]` | per field, whole value | rejected |
 
 Keys you omit keep their built-in values. `[types.docblock_containers]` covers the container names again for positions where the language accepts a type only in a comment (a PHPStan docblock); a container it omits falls back to `[types.containers]`, and only the PHP manifests declare it. There is no `[backend]` section — `name`, `language`, `file_extension`, and `engine` are identity, not configuration. An unknown key, an invalid mapping, or a missing file fails `scythe generate` with an error naming the backend, the resolved absolute path, and the offending key; nothing falls back to the built-in manifest silently.
+
+### `[check]`
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `ignore_objects` | string[] | no | Globs of live database objects that `scythe check --database-url` leaves out of the schema drift comparison, and that `scythe snapshot` leaves out of a snapshot. |
+
+A glob matches an object's qualified name (`schema.name`) or its bare `name`, ignoring case; `*` also matches the `.`. An invalid glob fails the run before any database is contacted.
+
+```toml
+[check]
+ignore_objects = ["other_tool_*", "queue.*"]
+```
 
 ### `[[sql.type_overrides]]`
 

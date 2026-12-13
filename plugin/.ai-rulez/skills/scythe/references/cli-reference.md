@@ -39,6 +39,9 @@ scythe check [--config <path>] [--database-url <url>] [--format <fmt>] [--output
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
 **Exits 2** -- not 1 -- on error-severity findings. See [Exit Codes](#exit-codes).
+`[check] ignore_objects` (globs matched against `schema.name` or the bare name)
+leaves live objects out of the drift comparison; `check` prints how many it
+matched, and zero means a glob matches nothing.
 
 ### lint
 
@@ -129,12 +132,13 @@ The URL resolves from `--database-url`, `$DATABASE_URL`, then
 Objects are written in dependency order (extensions after the ones they
 require; objects that wait for each other are written together, in name order,
 with a warning, and what waits for them follows).
-Foreign tables are written as ordinary tables. Also written: range types, domain
+Foreign tables are written as ordinary tables. Also written: functions and
+procedures, range types, domain
 collations and `NOT VALID` constraints, `OWNED BY`, identity options,
 partitions (`PARTITION BY` / `PARTITION OF`). A skipped foreign key,
-extension, base type, view, invalid index or exclusion constraint is a warning; a table, type or function that uses
-a type from an unselected schema, or a partition whose parent is not
-selected, is an error. No TLS (as `scythe inspect`).
+extension, base type, view, invalid index or exclusion constraint is a warning; a table, type, function, index or check constraint that
+needs a type, sequence, function or extension that is not selected or is
+excluded, or a partition whose parent is not selected, is an error. No TLS (as `scythe inspect`).
 Not written: triggers, rules, policies, grants, ownership, exclusion
 constraints, invalid indexes, storage parameters, base types.
 
@@ -174,7 +178,7 @@ Reads sqlc config (v1 or v2), converts annotations, generates `scythe.toml`.
 
 ## Exit Codes
 
-`check`, `lint`, `audit` and `inspect` separate "your SQL has problems" from "scythe
+`check`, `lint`, `audit`, `inspect` and `snapshot --check` separate "your SQL has problems" from "scythe
 could not run", because CI needs to tell them apart: a findings failure is the
 tool working, while an operational failure means the check never happened and
 must not be mistaken for a clean run.
@@ -183,9 +187,10 @@ must not be mistaken for a clean run.
 |------|---------|
 | 0 | Success -- no error-severity findings, or `--exit-zero` was passed |
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
-| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`) |
+| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`), or a stale file under `snapshot --check` |
 
-`--exit-zero` collapses 2 to 0. It does not affect 1: an operational failure is
+`--exit-zero` collapses 2 to 0 for the commands that have it; `snapshot` has no
+`--exit-zero`, so a stale `snapshot --check` always exits 2. It does not affect 1: an operational failure is
 still a failure.
 
 ## Examples

@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   catalog directly (no `pg_dump`) in one read-only `REPEATABLE READ` transaction and writes schemas,
   extensions, enum, domain (with collations and `NOT VALID` constraints), composite and range types,
   sequences (with `OWNED BY` and identity options), tables (defaults, generated and identity columns,
-  collations, constraints, partitioning as `PARTITION BY` / `PARTITION OF`), functions, views, materialized
+  collations, constraints, partitioning as `PARTITION BY` / `PARTITION OF`), functions and procedures, views, materialized
   views and indexes, optionally with comments. Objects are written in dependency order, so a check or
   default that calls a function, a type built on another type and a function that returns a view's rows
   all replay; a `LANGUAGE sql` function body over a view replays because function bodies are not checked
@@ -25,8 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requires. An index on a partitioned table is written once, on the table, and a partition whose parent is
   not selected is an error. `--schema`, `--exclude-schema`, `--exclude` and
   `[check] ignore_objects` choose the objects. Every foreign key, extension, base type, view, invalid index or exclusion constraint that is left
-  out is reported as a warning, a `CHECK` a partition inherits is not repeated, and a table, type or function that uses a type from a schema that is not
-  selected is an error naming both. `--check` ignores line-ending differences, shows the first differing
+  out is reported as a warning, a `CHECK` a partition inherits is not repeated, and a table, type, function, index or check constraint that needs a type, sequence, function or extension that is
+  not selected or is excluded is an error naming both. `--check` ignores line-ending differences, shows the first differing
   line (expected and actual) and exits 2 when the file is stale (issue #356).
 - `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
   only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose

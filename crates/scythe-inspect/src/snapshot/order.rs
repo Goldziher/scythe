@@ -52,8 +52,8 @@ impl Slot {
     }
 }
 
-/// What a snapshot writes, in the order of its statements when nothing orders
-/// them: the lower the earlier.
+// What a snapshot writes, in the order of its statements when nothing orders
+// them: the lower the earlier.
 mod rank {
     pub const SCHEMA: u8 = 0;
     pub const EXTENSION: u8 = 1;
@@ -146,8 +146,8 @@ fn type_nodes(objects: &Objects) -> impl Iterator<Item = Node> {
     })
 }
 
-/// A sequence, and the statement that ties a serial column's sequence to its
-/// column, which waits for the table.
+// A sequence, and the statement that ties a serial column's sequence to its
+// column, which waits for the table.
 fn sequence_nodes(objects: &Objects) -> Vec<Node> {
     let mut nodes = Vec::new();
     for (index, sequence) in objects.sequences.iter().enumerate() {
@@ -170,7 +170,7 @@ fn sequence_nodes(objects: &Objects) -> Vec<Node> {
     nodes
 }
 
-/// A table, and each constraint that follows the tables.
+// A table, and each constraint that follows the tables.
 fn table_nodes(objects: &Objects) -> Vec<Node> {
     let mut nodes = Vec::new();
     for (index, table) in objects.tables.iter().enumerate() {
@@ -242,8 +242,8 @@ fn in_schema(id: &ObjectId) -> Vec<Ref> {
     vec![Ref::Schema(id.schema.clone())]
 }
 
-/// What the `CREATE` of the object in `slot` names, besides what `pg_depend`
-/// reports.
+// What the `CREATE` of the object in `slot` names, besides what `pg_depend`
+// reports.
 fn named_targets(objects: &Objects, slot: Slot) -> Vec<Ref> {
     match slot {
         Slot::Schema(_) => Vec::new(),
@@ -286,7 +286,7 @@ fn named_targets(objects: &Objects, slot: Slot) -> Vec<Ref> {
     }
 }
 
-/// For each node, the nodes that have to be written before it.
+// For each node, the nodes that have to be written before it.
 fn earlier_nodes(objects: &Objects, dependencies: &Dependencies, nodes: &[Node]) -> Vec<BTreeSet<usize>> {
     let index_of: HashMap<&Ref, usize> = nodes
         .iter()
@@ -303,7 +303,7 @@ fn earlier_nodes(objects: &Objects, dependencies: &Dependencies, nodes: &[Node])
                 .and_then(|key| dependencies.get(key))
                 .into_iter()
                 .flatten()
-                .map(|(target, _)| target.clone());
+                .cloned();
             reported
                 .chain(named_targets(objects, node.slot))
                 .filter_map(|target| index_of.get(&target).copied())
@@ -313,9 +313,9 @@ fn earlier_nodes(objects: &Objects, dependencies: &Dependencies, nodes: &[Node])
         .collect()
 }
 
-/// Kahn's algorithm over the nodes, resumable: nodes that are ready are placed
-/// lowest sort key first, and a cycle can be placed by hand to free what waits
-/// for it.
+// Kahn's algorithm over the nodes, resumable: nodes that are ready are placed
+// lowest sort key first, and a cycle can be placed by hand to free what waits
+// for it.
 struct Placement<'a> {
     nodes: &'a [Node],
     missing: Vec<usize>,
@@ -355,14 +355,14 @@ impl<'a> Placement<'a> {
         (rank, name, detail, index)
     }
 
-    /// Place every node that is ready, and what that frees in turn.
+    // Place every node that is ready, and what that frees in turn.
     fn drain(&mut self) {
         while let Some((_, _, _, index)) = self.ready.pop_first() {
             self.place(&[index]);
         }
     }
 
-    /// Place `members` in the given order, then free what waited for them.
+    // Place `members` in the given order, then free what waited for them.
     fn place(&mut self, members: &[usize]) {
         for &member in members {
             self.placed[member] = true;
@@ -386,12 +386,12 @@ impl<'a> Placement<'a> {
     }
 }
 
-/// The nodes in an order where each follows what it waits for, the lowest sort
-/// key first among those that are ready, and the nodes that wait for each other,
-/// which have no such order. When only waiting nodes remain, the members of one
-/// cycle that waits for nothing else are placed, lowest sort key first, and the
-/// order resumes for the rest, so what waits for a cycle still follows what it
-/// needs.
+// The nodes in an order where each follows what it waits for, the lowest sort
+// key first among those that are ready, and the nodes that wait for each other,
+// which have no such order. When only waiting nodes remain, the members of one
+// cycle that waits for nothing else are placed, lowest sort key first, and the
+// order resumes for the rest, so what waits for a cycle still follows what it
+// needs.
 fn topological_order(nodes: &[Node], waits_for: &[BTreeSet<usize>]) -> (Vec<usize>, Vec<usize>) {
     let mut placement = Placement::new(nodes, waits_for);
     let mut cyclic: Vec<usize> = Vec::new();
@@ -414,11 +414,11 @@ fn topological_order(nodes: &[Node], waits_for: &[BTreeSet<usize>]) -> (Vec<usiz
     (placement.ordered, cyclic)
 }
 
-/// Tarjan's search, without recursion, for the nodes of `scope` that wait for
-/// each other: the first strongly connected component of more than one node
-/// that it completes, which waits for no other cycle. A node that only waits for
-/// such a component is not part of one. `roots` is the order the search starts
-/// from.
+// Tarjan's search, without recursion, for the nodes of `scope` that wait for
+// each other: the first strongly connected component of more than one node
+// that it completes, which waits for no other cycle. A node that only waits for
+// such a component is not part of one. `roots` is the order the search starts
+// from.
 struct Tarjan<'a> {
     waits_for: &'a [BTreeSet<usize>],
     scope: &'a HashSet<usize>,
@@ -492,8 +492,8 @@ impl<'a> Tarjan<'a> {
         }
     }
 
-    /// When `node` heads a component, pop it; it is a cycle when it has more
-    /// than one member.
+    // When `node` heads a component, pop it; it is a cycle when it has more
+    // than one member.
     fn close(&mut self, node: usize) -> Option<Vec<usize>> {
         if self.lowest[&node] != self.visited[&node] {
             return None;
@@ -549,7 +549,7 @@ mod tests {
     fn dependencies(edges: &[(Ref, Ref)]) -> Dependencies {
         let mut map = Dependencies::new();
         for (from, to) in edges {
-            map.entry(from.clone()).or_default().insert((to.clone(), false));
+            map.entry(from.clone()).or_default().insert(to.clone());
         }
         map
     }
@@ -712,7 +712,7 @@ mod tests {
             let mut map = Dependencies::new();
             map.entry(relation("app", "orders"))
                 .or_default()
-                .insert((relation("app", "orders"), true));
+                .insert(relation("app", "orders"));
             map
         };
 

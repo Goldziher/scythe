@@ -12,9 +12,10 @@
 //!   warning, and so is every view that reads that view;
 //! - a foreign key to a table outside the snapshot is left out, with a warning;
 //! - an index follows its table or materialized view;
-//! - a table, type, function or check constraint that uses a type outside the
-//!   snapshot is an error, because the snapshot could not be replayed, and so is
-//!   a partition whose parent is outside it.
+//! - a table, type, function, index or check constraint that needs a type,
+//!   sequence, function or extension outside the snapshot is an error, because
+//!   the snapshot could not be replayed, and so is a partition whose parent is
+//!   outside it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -64,8 +65,9 @@ pub(crate) struct Selection {
 ///
 /// - [`InspectError::SnapshotSchemaNotFound`] when a schema named in
 ///   `options.schemas` does not exist.
-/// - [`InspectError::SnapshotMissingDependency`] when a kept object uses a type
-///   that is not part of the snapshot, or is a partition of a table that is not.
+/// - [`InspectError::SnapshotMissingDependency`] when a kept object needs
+///   something that is not part of the snapshot, or is a partition of a table
+///   that is not.
 pub(crate) fn select(fetched: Fetched, options: &SnapshotOptions) -> Result<Selection, InspectError> {
     let Fetched {
         mut objects,
@@ -126,7 +128,7 @@ pub(crate) fn select(fetched: Fetched, options: &SnapshotOptions) -> Result<Sele
         "a snapshot cannot write an exclusion constraint",
     ));
     require_partition_parents(&objects, &present, &hints)?;
-    require_used_types(&objects, &present, &dependencies, &hints)?;
+    require_dependencies(&objects, &present, &dependencies, &hints)?;
 
     let (order, cycle_warnings) = emission_order(&objects, &dependencies);
     warnings.extend(cycle_warnings);
@@ -137,21 +139,19 @@ pub(crate) fn select(fetched: Fetched, options: &SnapshotOptions) -> Result<Sele
     })
 }
 
-/// What each object needs, without an object needing itself.
+// What each object needs, without an object needing itself.
 fn dependency_map(dependencies: Vec<Dependency>) -> Dependencies {
     let mut map = Dependencies::new();
     for dependency in dependencies
         .into_iter()
         .filter(|dependency| dependency.from != dependency.to)
     {
-        map.entry(dependency.from)
-            .or_default()
-            .insert((dependency.to, dependency.uses_type));
+        map.entry(dependency.from).or_default().insert(dependency.to);
     }
     map
 }
 
-/// Drop extensions of a schema or name that is left out, with a warning each.
+// Drop extensions of a schema or name that is left out, with a warning each.
 fn retain_extensions(objects: &mut Objects, options: &SnapshotOptions) -> Vec<String> {
     let mut warnings = Vec::new();
     objects.extensions.retain(|extension| {
@@ -195,8 +195,8 @@ fn retain_tables(objects: &mut Objects, options: &SnapshotOptions) {
     }
 }
 
-/// Keep a sequence unless it is an identity column's own or belongs to a table
-/// that is not part of the snapshot.
+// Keep a sequence unless it is an identity column's own or belongs to a table
+// that is not part of the snapshot.
 fn retain_sequences(objects: &mut Objects, options: &SnapshotOptions) {
     let tables: HashSet<&ObjectId> = objects.tables.iter().map(|table| &table.name.id).collect();
     objects.sequences.retain(|sequence| {
@@ -216,8 +216,8 @@ fn retain_functions(objects: &mut Objects, options: &SnapshotOptions) {
         .sort_by(|a, b| (&a.name.id, &a.arguments).cmp(&(&b.name.id, &b.arguments)));
 }
 
-/// What objects of the snapshot are called, besides views and indexes, which
-/// are decided last.
+// What objects of the snapshot are called, besides views and indexes, which
+// are decided last.
 fn present_refs(objects: &Objects) -> HashSet<Ref> {
     let relations = objects
         .tables
@@ -241,8 +241,8 @@ fn present_refs(objects: &Objects) -> HashSet<Ref> {
         .collect()
 }
 
-/// Drop each foreign key whose target is not part of the snapshot, with a
-/// warning naming it.
+// Drop each foreign key whose target is not part of the snapshot, with a
+// warning naming it.
 fn retain_foreign_keys(objects: &mut Objects, present: &HashSet<Ref>) -> Vec<String> {
     let mut warnings = Vec::new();
     for table in &mut objects.tables {
@@ -264,21 +264,20 @@ fn retain_foreign_keys(objects: &mut Objects, present: &HashSet<Ref>) -> Vec<Str
     warnings
 }
 
-/// The first thing `object` needs that is not in `present`.
+// The first thing `object` needs that is not in `present`.
 fn first_missing<'a>(object: &Ref, present: &HashSet<Ref>, dependencies: &'a Dependencies) -> Option<&'a Ref> {
     dependencies
         .get(object)?
         .iter()
-        .map(|(target, _)| target)
         .filter(|target| !present.contains(*target))
         .min()
 }
 
-/// Keep the views that read only what is part of the snapshot, ordered by name:
-/// replaying a view that reads a relation that is not in the file would fail.
-/// A view that was dropped is not part of the snapshot either, so the views
-/// that read it go next. A warning names each dropped view and the first thing
-/// it needs that is missing.
+// Keep the views that read only what is part of the snapshot, ordered by name:
+// replaying a view that reads a relation that is not in the file would fail.
+// A view that was dropped is not part of the snapshot either, so the views
+// that read it go next. A warning names each dropped view and the first thing
+// it needs that is missing.
 fn retain_readable_views(
     views: Vec<View>,
     present: &mut HashSet<Ref>,
@@ -320,8 +319,8 @@ fn retain_readable_views(
     (remaining.into_values().collect(), warnings)
 }
 
-/// Keep an index whose table or materialized view is part of the snapshot and
-/// that is not excluded by name.
+// Keep an index whose table or materialized view is part of the snapshot and
+// that is not excluded by name.
 fn retain_indexes(objects: &mut Objects, options: &SnapshotOptions, present: &HashSet<Ref>) {
     objects.indexes.retain(|index| {
         present.contains(&Ref::Relation(index.table.clone()))
@@ -334,8 +333,8 @@ fn retain_indexes(objects: &mut Objects, options: &SnapshotOptions, present: &Ha
         .sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
 }
 
-/// A warning for each member of a table of the snapshot that is not written,
-/// by table and name.
+// A warning for each member of a table of the snapshot that is not written,
+// by table and name.
 fn skipped_members(
     members: &[TableMember],
     present: &HashSet<Ref>,
@@ -364,8 +363,8 @@ fn skipped_members(
         .collect()
 }
 
-/// The objects that cannot be left out of a snapshot that is to replay: tables,
-/// types, functions and check constraints.
+// The objects that cannot be left out of a snapshot that is to replay: tables,
+// types, functions, indexes and check constraints.
 fn required_objects(objects: &Objects) -> Vec<Ref> {
     let tables = objects.tables.iter().flat_map(|table| {
         let constraints = table
@@ -378,14 +377,22 @@ fn required_objects(objects: &Objects) -> Vec<Ref> {
         .functions
         .iter()
         .map(|function| Ref::Function(function.name.id.clone(), function.arguments.clone()));
-    tables.chain(objects.type_refs()).chain(functions).collect()
+    let indexes = objects
+        .indexes
+        .iter()
+        .map(|index| Ref::Relation(ObjectId::new(&index.table.schema, &index.name)));
+    tables
+        .chain(objects.type_refs())
+        .chain(functions)
+        .chain(indexes)
+        .collect()
 }
 
-/// What the options and the extensions say about why an object is not part of
-/// the snapshot.
+// What the options and the extensions say about why an object is not part of
+// the snapshot.
 struct Hints<'a> {
     options: &'a SnapshotOptions,
-    /// The schema of each extension, by name, before any is left out.
+    // The schema of each extension, by name, before any is left out.
     extension_schemas: HashMap<String, String>,
 }
 
@@ -402,9 +409,9 @@ impl<'a> Hints<'a> {
         }
     }
 
-    /// How to bring `missing` into the snapshot, by what keeps it out: its
-    /// schema is not selected (`--schema`), its schema is excluded, or its name
-    /// or the extension's matches an `--exclude` pattern.
+    // How to bring `missing` into the snapshot, by what keeps it out: its
+    // schema is not selected (`--schema`), its schema is excluded, or its name
+    // or the extension's matches an `--exclude` pattern.
     fn hint(&self, missing: &Ref) -> String {
         let Some((schema, name, subject)) = self.whereabouts(missing) else {
             return "a snapshot does not write it; see the warnings".to_string();
@@ -426,8 +433,8 @@ impl<'a> Hints<'a> {
         steps.join(" and ")
     }
 
-    /// The schema, the name the exclude patterns are matched against, and how
-    /// to call the object in a hint.
+    // The schema, the name the exclude patterns are matched against, and how
+    // to call the object in a hint.
     fn whereabouts(&self, missing: &Ref) -> Option<(String, String, &'static str)> {
         match missing {
             Ref::Extension(name) => Some((self.extension_schemas.get(name)?.clone(), name.clone(), "the extension")),
@@ -447,29 +454,25 @@ impl<'a> Hints<'a> {
     }
 }
 
-/// Refuse a snapshot in which a table, type, function or check constraint uses
-/// a type the snapshot does not have.
-fn require_used_types(
+// Refuse a snapshot in which a table, type, function, index or check
+// constraint needs something the snapshot does not have: a type, a sequence a
+// default reads, a function a default or an index calls.
+fn require_dependencies(
     objects: &Objects,
     present: &HashSet<Ref>,
     dependencies: &Dependencies,
     hints: &Hints,
 ) -> Result<(), InspectError> {
     for object in required_objects(objects) {
-        let missing = dependencies.get(&object).and_then(|targets| {
-            targets
-                .iter()
-                .find(|(target, uses_type)| *uses_type && !present.contains(target))
-        });
-        if let Some((target, _)) = missing {
-            return Err(hints.missing_dependency(&object, target));
+        if let Some(missing) = first_missing(&object, present, dependencies) {
+            return Err(hints.missing_dependency(&object, missing));
         }
     }
     Ok(())
 }
 
-/// Refuse a snapshot that has a partition and not the table it is a partition
-/// of: `PARTITION OF` needs the parent to exist.
+// Refuse a snapshot that has a partition and not the table it is a partition
+// of: `PARTITION OF` needs the parent to exist.
 fn require_partition_parents(objects: &Objects, present: &HashSet<Ref>, hints: &Hints) -> Result<(), InspectError> {
     for table in &objects.tables {
         let Some(partition) = &table.partition_of else {
@@ -488,7 +491,7 @@ mod tests {
     use super::*;
     use crate::snapshot::fixtures::{
         constraint, dependency, enum_type, foreign_key, function, function_ref, id, relation, schema, sequence, table,
-        type_dependency, type_ref, view,
+        type_ref, view,
     };
     use crate::snapshot::model::{Domain, Extension, Index, Named, Partition};
 
@@ -926,7 +929,7 @@ mod tests {
             enums: vec![enum_type("shared", "status")],
             ..Objects::default()
         };
-        let needs = vec![type_dependency(relation("app", "orders"), type_ref("shared", "status"))];
+        let needs = vec![dependency(relation("app", "orders"), type_ref("shared", "status"))];
 
         let error = select(fetched(objects, needs), &options(&["app"], &[], &[])).unwrap_err();
 
@@ -976,7 +979,7 @@ mod tests {
             ),
         ];
         for (objects, from, label) in cases {
-            let needs = vec![type_dependency(from, type_ref("elsewhere", "kind"))];
+            let needs = vec![dependency(from, type_ref("elsewhere", "kind"))];
 
             let error = select(fetched(objects, needs), &SnapshotOptions::default()).unwrap_err();
 
@@ -998,7 +1001,7 @@ mod tests {
             extensions: vec![extension("citext", "ext")],
             ..Objects::default()
         };
-        let needs = vec![type_dependency(
+        let needs = vec![dependency(
             relation("app", "members"),
             Ref::Extension("citext".to_string()),
         )];
@@ -1040,19 +1043,70 @@ mod tests {
     }
 
     #[test]
-    fn should_not_refuse_an_object_that_merely_calls_something_outside_the_snapshot() {
+    fn should_refuse_an_object_that_needs_a_sequence_or_function_that_is_left_out() {
+        let objects = || Objects {
+            schemas: vec![schema("app")],
+            tables: vec![table("app", "t")],
+            sequences: vec![sequence("app", "ticket_seq", None)],
+            functions: vec![function("app", "next_n", "")],
+            indexes: vec![Index {
+                table: id("app", "t"),
+                name: "t_next_idx".to_string(),
+                definition: "CREATE INDEX t_next_idx ON app.t (app.next_n())".to_string(),
+            }],
+            ..Objects::default()
+        };
+        let cases = [
+            (
+                relation("app", "t"),
+                relation("app", "ticket_seq"),
+                "app.t",
+                "app.ticket_seq",
+            ),
+            (
+                relation("app", "t"),
+                function_ref("app", "next_n", ""),
+                "app.t",
+                "app.next_n()",
+            ),
+            (
+                relation("app", "t_next_idx"),
+                function_ref("app", "next_n", ""),
+                "app.t_next_idx",
+                "app.next_n()",
+            ),
+        ];
+        for (from, target, label, target_label) in cases {
+            let needs = vec![dependency(from, target)];
+
+            let error = select(fetched(objects(), needs), &options(&[], &[], &["*_seq", "next_n"])).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot snapshot {label}: it uses {target_label}, which is not part of the snapshot \
+                     (remove the --exclude pattern that matches it)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn should_keep_an_object_whose_sequence_and_function_are_part_of_the_snapshot() {
         let objects = Objects {
-            tables: vec![table("app", "orders")],
+            tables: vec![table("app", "t")],
+            sequences: vec![sequence("app", "ticket_seq", None)],
+            functions: vec![function("app", "next_n", "")],
             ..Objects::default()
         };
         let needs = vec![
-            dependency(relation("app", "orders"), function_ref("helpers", "next_id", "")),
-            dependency(relation("app", "orders"), relation("helpers", "ids_seq")),
+            dependency(relation("app", "t"), relation("app", "ticket_seq")),
+            dependency(relation("app", "t"), function_ref("app", "next_n", "")),
         ];
 
         let selected = select(fetched(objects, needs), &SnapshotOptions::default()).unwrap();
 
-        assert_eq!(table_names(&selected.objects), ["app.orders"]);
+        assert_eq!(table_names(&selected.objects), ["app.t"]);
     }
 
     #[test]
@@ -1116,7 +1170,7 @@ mod tests {
             ),
         ];
         for (options, target, hint) in cases {
-            let needs = vec![type_dependency(relation("app", "members"), target.clone())];
+            let needs = vec![dependency(relation("app", "members"), target.clone())];
 
             let error = select(fetched(objects(), needs), &options).unwrap_err();
 

@@ -29,32 +29,32 @@ use super::model::{
     Sequence, SequenceOwner, SequenceParams, Table, TableMember, View,
 };
 
-/// Label used for the `check_id` of any [`InspectError::Query`] raised here.
+// Label used for the `check_id` of any [`InspectError::Query`] raised here.
 const SNAPSHOT_CHECK_ID: &str = "snapshot";
 
-/// Restricts a query that joins `pg_namespace n` to schemas a user can own.
+// Restricts a query that joins `pg_namespace n` to schemas a user can own.
 const USER_SCHEMA: &str = "left(n.nspname::text, 3) <> 'pg_' AND n.nspname <> 'information_schema'";
 
-/// `schema`, `name` and `sql_name` of the relation `c` in schema `n`.
+// `schema`, `name` and `sql_name` of the relation `c` in schema `n`.
 const RELATION_NAME: &str = "n.nspname::text AS schema, c.relname::text AS name, \
      quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS sql_name";
 
-/// Relation kinds written as `CREATE TABLE`: ordinary, partitioned and foreign
-/// tables.
+// Relation kinds written as `CREATE TABLE`: ordinary, partitioned and foreign
+// tables.
 const TABLE_KINDS: &str = "'r', 'p', 'f'";
 
-/// The first server version with multirange types, and with them
-/// `pg_range.rngmultitypid`.
+// The first server version with multirange types, and with them
+// `pg_range.rngmultitypid`.
 const MULTIRANGE_VERSION: i32 = 140_000;
 
-/// Starts the transaction every query of a snapshot runs in.
+// Starts the transaction every query of a snapshot runs in.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog";
 
-/// The suffix `pg_get_constraintdef` gives a constraint that is not valid.
+// The suffix `pg_get_constraintdef` gives a constraint that is not valid.
 const NOT_VALID: &str = " NOT VALID";
 
-/// A clause that is true unless the object `oid` of system catalog `class` is a
-/// member of an extension.
+// A clause that is true unless the object `oid` of system catalog `class` is a
+// member of an extension.
 fn not_extension_member(class: &str, oid: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM pg_depend ext WHERE ext.classid = '{class}'::regclass \
@@ -62,13 +62,13 @@ fn not_extension_member(class: &str, oid: &str) -> String {
     )
 }
 
-/// `quote_ident(schema) || '.' || quote_ident(name)`.
+// `quote_ident(schema) || '.' || quote_ident(name)`.
 fn qualified_sql(schema: &str, name: &str) -> String {
     format!("quote_ident({schema}) || '.' || quote_ident({name})")
 }
 
-/// A scalar subquery for the collation `collation` as `schema.name`, or NULL
-/// when it is `default_collation`, the one the type brings with it.
+// A scalar subquery for the collation `collation` as `schema.name`, or NULL
+// when it is `default_collation`, the one the type brings with it.
 fn collation_name(collation: &str, default_collation: &str) -> String {
     format!(
         "(SELECT {} FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace \
@@ -77,8 +77,8 @@ fn collation_name(collation: &str, default_collation: &str) -> String {
     )
 }
 
-/// A scalar subquery for the function `function` as `schema.name`, or NULL
-/// when there is none.
+// A scalar subquery for the function `function` as `schema.name`, or NULL
+// when there is none.
 fn function_name(function: &str) -> String {
     format!(
         "(SELECT {} FROM pg_proc fp JOIN pg_namespace fns ON fns.oid = fp.pronamespace \
@@ -308,8 +308,8 @@ async fn fetch_composites(client: &Client) -> Result<Vec<Composite>, InspectErro
     Ok(composites.into_values().collect())
 }
 
-/// Range types. The multirange type PostgreSQL 14 and later creates with each
-/// is named explicitly, so replaying the snapshot there creates the same one.
+// Range types. The multirange type PostgreSQL 14 and later creates with each
+// is named explicitly, so replaying the snapshot there creates the same one.
 async fn fetch_ranges(client: &Client, multirange: bool) -> Result<Vec<RangeType>, InspectError> {
     let multirange_name = if multirange {
         "(SELECT quote_ident(m.typname) FROM pg_type m WHERE m.oid = r.rngmultitypid)"
@@ -349,8 +349,8 @@ async fn fetch_ranges(client: &Client, multirange: bool) -> Result<Vec<RangeType
         .collect())
 }
 
-/// User-defined base types, which have no `CREATE` PostgreSQL can deparse. An
-/// array type belongs to its element type and is not one of them.
+// User-defined base types, which have no `CREATE` PostgreSQL can deparse. An
+// array type belongs to its element type and is not one of them.
 async fn fetch_base_types(client: &Client) -> Result<Vec<ObjectId>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, t.typname::text AS name \
@@ -363,9 +363,9 @@ async fn fetch_base_types(client: &Client) -> Result<Vec<ObjectId>, InspectError
     Ok(rows.iter().map(object_id).collect())
 }
 
-/// The sequence parameters in the columns `{prefix}data_type`,
-/// `{prefix}start_value`, `{prefix}increment_by`, `{prefix}min_value`,
-/// `{prefix}max_value`, `{prefix}cache_size` and `{prefix}cycles` of `row`.
+// The sequence parameters in the columns `{prefix}data_type`,
+// `{prefix}start_value`, `{prefix}increment_by`, `{prefix}min_value`,
+// `{prefix}max_value`, `{prefix}cache_size` and `{prefix}cycles` of `row`.
 fn sequence_params(row: &Row, prefix: &str) -> SequenceParams {
     let text = |column: &str| row.get::<_, String>(format!("{prefix}{column}").as_str());
     SequenceParams {
@@ -554,20 +554,20 @@ fn column(row: &Row) -> Column {
     }
 }
 
-/// The options of an identity column's sequence, when they are not the
-/// defaults. A column without a readable sequence has none to write.
+// The options of an identity column's sequence, when they are not the
+// defaults. A column without a readable sequence has none to write.
 fn identity_options(row: &Row) -> Option<String> {
     row.get::<_, Option<String>>("seq_data_type")?;
     sequence_params(row, "seq_").identity_options()
 }
 
-/// Primary-key, unique, check and foreign-key constraints a table declares
-/// itself: the copies a partitioned table passes down to its partitions come
-/// back with `PARTITION OF`. A `CHECK` is inherited, not declared, where it is
-/// not local (`conislocal`); the other kinds are copies where `conparentid` is
-/// set. Exclusion constraints and constraint triggers have
-/// no `CREATE TABLE` form scythe's schema reader accepts and are not part of a
-/// snapshot.
+// Primary-key, unique, check and foreign-key constraints a table declares
+// itself: the copies a partitioned table passes down to its partitions come
+// back with `PARTITION OF`. A `CHECK` is inherited, not declared, where it is
+// not local (`conislocal`); the other kinds are copies where `conparentid` is
+// set. Exclusion constraints and constraint triggers have
+// no `CREATE TABLE` form scythe's schema reader accepts and are not part of a
+// snapshot.
 async fn fetch_constraint_rows(client: &Client) -> Result<Vec<Row>, InspectError> {
     let sql = format!(
         "SELECT {RELATION_NAME}, con.conname::text AS constraint_raw, \
@@ -618,11 +618,11 @@ fn constraint(row: &Row) -> Option<Constraint> {
     })
 }
 
-/// Indexes that no constraint owns (a constraint's index is recreated by the
-/// constraint), that are valid and that are not a partition's copy of its
-/// parent's index (creating the parent's index creates those). An index on a
-/// partitioned table is written on the table itself: `pg_get_indexdef` says
-/// `ON ONLY`, which creates an index that has no partitions yet.
+// Indexes that no constraint owns (a constraint's index is recreated by the
+// constraint), that are valid and that are not a partition's copy of its
+// parent's index (creating the parent's index creates those). An index on a
+// partitioned table is written on the table itself: `pg_get_indexdef` says
+// `ON ONLY`, which creates an index that has no partitions yet.
 async fn fetch_indexes(client: &Client) -> Result<Vec<Index>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, tc.relname::text AS name, ic.relname::text AS index_name, \
@@ -653,9 +653,9 @@ async fn fetch_indexes(client: &Client) -> Result<Vec<Index>, InspectError> {
         .collect())
 }
 
-/// Indexes that are not valid (a failed `CREATE INDEX CONCURRENTLY` leaves one),
-/// which a snapshot does not write. The same indexes `fetch_indexes` would
-/// otherwise write.
+// Indexes that are not valid (a failed `CREATE INDEX CONCURRENTLY` leaves one),
+// which a snapshot does not write. The same indexes `fetch_indexes` would
+// otherwise write.
 async fn fetch_invalid_indexes(client: &Client) -> Result<Vec<TableMember>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, tc.relname::text AS name, ic.relname::text AS member_name \
@@ -673,8 +673,8 @@ async fn fetch_invalid_indexes(client: &Client) -> Result<Vec<TableMember>, Insp
     Ok(table_members(&rows))
 }
 
-/// Exclusion constraints a table declares itself, which have no `CREATE TABLE`
-/// form scythe's schema reader accepts.
+// Exclusion constraints a table declares itself, which have no `CREATE TABLE`
+// form scythe's schema reader accepts.
 async fn fetch_exclusion_constraints(client: &Client) -> Result<Vec<TableMember>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, c.relname::text AS name, con.conname::text AS member_name \
@@ -698,7 +698,7 @@ fn table_members(rows: &[Row]) -> Vec<TableMember> {
         .collect()
 }
 
-/// `definition` without the `ONLY` of `CREATE INDEX name ON ONLY table`.
+// `definition` without the `ONLY` of `CREATE INDEX name ON ONLY table`.
 fn index_definition(definition: String, index_sql: &str, unique: bool) -> String {
     let unique = if unique { "UNIQUE " } else { "" };
     let with_only = format!("CREATE {unique}INDEX {index_sql} ON ONLY ");
@@ -708,9 +708,9 @@ fn index_definition(definition: String, index_sql: &str, unique: bool) -> String
     }
 }
 
-/// Views and materialized views. The query is deparsed without pretty
-/// printing, which parenthesizes every expression so the text does not depend
-/// on the server version's layout rules.
+// Views and materialized views. The query is deparsed without pretty
+// printing, which parenthesizes every expression so the text does not depend
+// on the server version's layout rules.
 async fn fetch_views(client: &Client) -> Result<Vec<View>, InspectError> {
     let sql = format!(
         "SELECT {RELATION_NAME}, c.relkind::text AS kind, pg_get_viewdef(c.oid, false) AS query, \
@@ -731,13 +731,13 @@ async fn fetch_views(client: &Client) -> Result<Vec<View>, InspectError> {
         .collect())
 }
 
-/// `pg_get_viewdef` ends its query with `;`, which the renderer adds back.
+// `pg_get_viewdef` ends its query with `;`, which the renderer adds back.
 fn view_query(definition: &str) -> String {
     definition.trim().trim_end_matches(';').trim_end().to_string()
 }
 
-/// Functions and procedures. Aggregates have no `CREATE` text PostgreSQL can
-/// deparse and are left out.
+// Functions and procedures. Aggregates have no `CREATE` text PostgreSQL can
+// deparse and are left out.
 async fn fetch_functions(client: &Client) -> Result<Vec<Function>, InspectError> {
     let sql = format!(
         "SELECT n.nspname::text AS schema, p.proname::text AS name, \
@@ -760,11 +760,11 @@ async fn fetch_functions(client: &Client) -> Result<Vec<Function>, InspectError>
         .collect())
 }
 
-/// The object a row `d` of `pg_depend` belongs to, as `kind`, `schema`, `name`
-/// and `args`. Only objects a snapshot writes have one: a column default is the
-/// table it is on, a check constraint the constraint (or the domain), a view's
-/// rewrite rule the view. System objects, and sequences, whose dependency on
-/// their owning table points the other way, have none.
+// The object a row `d` of `pg_depend` belongs to, as `kind`, `schema`, `name`
+// and `args`. Only objects a snapshot writes have one: a column default is the
+// table it is on, a check constraint the constraint (or the domain), a view's
+// rewrite rule the view. System objects, and sequences, whose dependency on
+// their owning table points the other way, have none.
 const DEPENDENT: &str = "\
 SELECT s.kind, s.schema, s.name, s.args FROM ( \
   SELECT CASE WHEN c.relkind = 'c' THEN 'type' ELSE 'relation' END AS kind, \
@@ -804,10 +804,10 @@ SELECT s.kind, s.schema, s.name, s.args FROM ( \
   WHERE d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid AND v.relkind IN ('v', 'm') \
 ) s WHERE left(s.schema, 3) <> 'pg_' AND s.schema <> 'information_schema'";
 
-/// The object a row `d` of `pg_depend` points at, as `kind`, `schema`, `name`
-/// and `args`, plus the catalog `rclass` and `roid` it is an object of, to find
-/// the extension that owns it. An array type is its element type, a multirange
-/// type its range type and the row type of a table the table.
+// The object a row `d` of `pg_depend` points at, as `kind`, `schema`, `name`
+// and `args`, plus the catalog `rclass` and `roid` it is an object of, to find
+// the extension that owns it. An array type is its element type, a multirange
+// type its range type and the row type of a table the table.
 fn depended_on(multirange: bool) -> String {
     let range_of = if multirange {
         "COALESCE((SELECT m.rngtypid FROM pg_range m WHERE m.rngmultitypid = e.oid), e.oid)"
@@ -843,17 +843,17 @@ fn depended_on(multirange: bool) -> String {
     )
 }
 
-/// The dependencies between user objects, from `pg_depend`, and between the
-/// extensions that require each other. A dependency on a member of an extension
-/// is a dependency on the extension.
+// The dependencies between user objects, from `pg_depend`, and between the
+// extensions that require each other. A dependency on a member of an extension
+// is a dependency on the extension.
 async fn fetch_dependencies(client: &Client, multirange: bool) -> Result<Vec<Dependency>, InspectError> {
     let mut dependencies = fetch_object_dependencies(client, multirange).await?;
     dependencies.extend(fetch_extension_requirements(client).await?);
     Ok(dependencies)
 }
 
-/// The extensions an extension requires (`CREATE EXTENSION ... CASCADE` installs
-/// them), so that a snapshot creates them first.
+// The extensions an extension requires (`CREATE EXTENSION ... CASCADE` installs
+// them), so that a snapshot creates them first.
 async fn fetch_extension_requirements(client: &Client) -> Result<Vec<Dependency>, InspectError> {
     let sql = "SELECT e.extname::text AS from_name, r.extname::text AS to_name \
                FROM pg_depend d \
@@ -867,7 +867,6 @@ async fn fetch_extension_requirements(client: &Client) -> Result<Vec<Dependency>
         .map(|row| Dependency {
             from: Ref::Extension(row.get("from_name")),
             to: Ref::Extension(row.get("to_name")),
-            uses_type: false,
         })
         .collect())
 }
@@ -878,8 +877,7 @@ async fn fetch_object_dependencies(client: &Client, multirange: bool) -> Result<
          CASE WHEN owner.name IS NULL THEN t.kind ELSE 'extension' END AS to_kind, \
          CASE WHEN owner.name IS NULL THEN t.schema ELSE '' END AS to_schema, \
          COALESCE(owner.name, t.name) AS to_name, \
-         CASE WHEN owner.name IS NULL THEN t.args ELSE '' END AS to_args, \
-         d.refclassid = 'pg_type'::regclass AS uses_type \
+         CASE WHEN owner.name IS NULL THEN t.args ELSE '' END AS to_args \
          FROM pg_depend d \
          CROSS JOIN LATERAL ({DEPENDENT}) f \
          CROSS JOIN LATERAL ({}) t \
@@ -911,7 +909,6 @@ fn dependency(row: &Row) -> Option<Dependency> {
     Some(Dependency {
         from: reference("from")?,
         to: reference("to")?,
-        uses_type: row.get("uses_type"),
     })
 }
 
