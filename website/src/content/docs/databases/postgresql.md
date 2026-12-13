@@ -147,9 +147,10 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   [MySQL](/scythe/databases/mysql/#schema-files) and [SQLite](/scythe/databases/sqlite/#schema-files)).
 - A single-file migration with both directions contributes only its "up" part: everything from a dbmate
   `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored (a line of that form
-  inside a block comment or string does not count), so the `DROP`
-  statements of the down section do not empty the catalog. Files with separate up and down files must
-  list only the up files under `schema`.
+  inside a block comment or string does not count), so the `DROP` statements of the down section do not
+  empty the catalog. Set `migration_format` on the `[[sql]]` block to read one layout strictly (`dbmate`,
+  `goose`, `node-pg-migrate`) or to skip the `*.down.sql` files of paired up/down migrations (`updown`); see
+  [Migration files](/scythe/guide/configuration/#migration-files).
 - Identity columns, inline or added with `ALTER TABLE ... ALTER COLUMN ... ADD GENERATED ... AS IDENTITY
   (SEQUENCE NAME ...)`, are `NOT NULL` and have a default. The sequence options are ignored.
   `ALTER COLUMN ... DROP IDENTITY` removes the default and keeps the column `NOT NULL`; with `IF EXISTS`

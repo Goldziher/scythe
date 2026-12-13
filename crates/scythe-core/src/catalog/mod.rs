@@ -3,6 +3,8 @@ mod fingerprint;
 pub(crate) mod type_normalizer;
 mod view_resolver;
 
+use std::borrow::Cow;
+
 use ahash::AHashMap;
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterTypeOperation, AlterView, AlterViewOperation, ArgMode,
@@ -13,6 +15,7 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
+use crate::migration::{strip_down_section, without_byte_order_mark};
 use crate::sql_scan::{LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask};
 
 use type_normalizer::{
@@ -197,11 +200,33 @@ fn input_signature(function: &Function) -> Vec<&str> {
 }
 
 impl Catalog {
+    /// [`Catalog::from_ddl_with_dialect`] for PostgreSQL.
     pub fn from_ddl(schema_sql: &[&str]) -> Result<Catalog, ScytheError> {
         Self::from_ddl_with_dialect(schema_sql, &SqlDialect::PostgreSQL)
     }
 
+    /// Build a catalog from schema files read as written, except that each file
+    /// stops at its first dbmate `-- migrate:down` or goose `-- +goose Down`
+    /// marker line, so the `DROP` statements of a down section do not empty it.
     pub fn from_ddl_with_dialect(schema_sql: &[&str], dialect: &SqlDialect) -> Result<Catalog, ScytheError> {
+        let options = LexOptions::for_dialect(dialect);
+        Self::from_prepared_ddl(schema_sql, dialect, |sql| strip_down_section(sql, options))
+    }
+
+    /// Build a catalog from schema files that hold only the up part of their
+    /// migrations already (see [`crate::migration::up_section`]), so no file is
+    /// scanned for down markers: with an explicit migration format, markers of
+    /// another tool are ordinary comments. A leading byte order mark is
+    /// blanked, as for every other reader.
+    pub fn from_up_ddl_with_dialect(schema_sql: &[&str], dialect: &SqlDialect) -> Result<Catalog, ScytheError> {
+        Self::from_prepared_ddl(schema_sql, dialect, without_byte_order_mark)
+    }
+
+    fn from_prepared_ddl(
+        schema_sql: &[&str],
+        dialect: &SqlDialect,
+        prepare: impl for<'s> Fn(&'s str) -> Cow<'s, str>,
+    ) -> Result<Catalog, ScytheError> {
         let mut catalog = Catalog {
             tables: AHashMap::new(),
             enums: AHashMap::new(),
@@ -224,13 +249,13 @@ impl Catalog {
 
         let parser_dialect = dialect.to_sqlparser_dialect();
 
-        for sql in schema_sql {
+        for &sql in schema_sql {
             // Client lines go first: an apostrophe in `\! echo don't` would
             // otherwise open a string in the mask and hide a real down marker.
-            let without_client_lines = Self::strip_psql_meta_commands(sql);
-            let filtered = strip_migration_down_section(&without_client_lines, LexOptions::for_dialect(dialect));
+            let without_client_lines = Self::strip_psql_meta_commands(&without_byte_order_mark(sql));
+            let filtered = prepare(&without_client_lines);
 
-            for chunk in Self::split_replay_chunks(filtered, dialect) {
+            for chunk in Self::split_replay_chunks(&filtered, dialect) {
                 match chunk {
                     ReplayChunk::CreateDomain(statement) => {
                         catalog.try_parse_create_domain(&statement, dialect);
@@ -390,11 +415,12 @@ impl Catalog {
     fn split_replay_chunks(sql: &str, dialect: &SqlDialect) -> Vec<ReplayChunk> {
         let mut chunks = Vec::new();
         let mut result = String::with_capacity(sql.len());
+        let options = LexOptions::for_dialect(dialect);
         let is_oracle_slash_script = *dialect == SqlDialect::Oracle && sql.lines().any(|line| line.trim() == "/");
         let raw_statements = if is_oracle_slash_script {
             Self::split_oracle_slash_statements(sql)
         } else {
-            Self::split_top_level_statements(sql, LexOptions::for_dialect(dialect))
+            Self::split_top_level_statements(sql, options)
         };
         for raw_stmt in raw_statements {
             let trimmed = raw_stmt.trim();
@@ -402,7 +428,7 @@ impl Catalog {
                 result.push_str(raw_stmt);
                 continue;
             }
-            let no_comments = Self::strip_leading_comments(trimmed);
+            let no_comments = Self::strip_leading_comments(trimmed, options.hash_comments);
             let upper = no_comments.to_uppercase();
             if upper.starts_with("CREATE DOMAIN") {
                 if !result.is_empty() {
@@ -459,7 +485,8 @@ impl Catalog {
         let mut result = String::with_capacity(sql.len());
         let mut cursor = 0;
         while let Some(keywords) = generated_identity_span(sql, &outside, cursor) {
-            let open = sql.len() - Self::strip_leading_comments(&sql[keywords.end..]).len();
+            let open = sql.len()
+                - Self::strip_leading_comments(&sql[keywords.end..], LexOptions::POSTGRESQL.hash_comments).len();
             let options_end = (outside.get(open) == Some(&true) && sql[open..].starts_with('('))
                 .then(|| matching_parenthesis(sql, &outside, open))
                 .flatten();
@@ -806,12 +833,13 @@ impl Catalog {
         out
     }
 
-    /// Strip leading SQL comments (-- and /* */) from a string.
-    fn strip_leading_comments(s: &str) -> &str {
+    /// Strip leading SQL comments (`--`, `/* */`, and `#` when `hash_comments`)
+    /// from a string.
+    fn strip_leading_comments(s: &str, hash_comments: bool) -> &str {
         let mut rest = s;
         loop {
             rest = rest.trim_start();
-            if rest.starts_with("--") {
+            if rest.starts_with("--") || (hash_comments && rest.starts_with('#')) {
                 if let Some(nl) = rest.find('\n') {
                     rest = &rest[nl + 1..];
                 } else {
@@ -1973,39 +2001,6 @@ fn pk_column_name(expr: &Expr) -> String {
     match expr {
         Expr::Identifier(ident) => ident_to_lower(ident),
         other => other.to_string().to_lowercase(),
-    }
-}
-
-/// The part of a single-file up/down migration that applies the change: `sql`
-/// up to the first dbmate `-- migrate:down` or goose `-- +goose Down` marker
-/// line. The "down" section undoes the change and must not feed the catalog.
-/// A file without a marker is returned whole. Only a line that starts as code
-/// is a directive: the same text inside a block comment, a string or a
-/// dollar-quoted body is not.
-fn strip_migration_down_section(sql: &str, options: LexOptions) -> &str {
-    let outside = sql_outside_mask(sql, options);
-    let mut offset = 0;
-    for line in sql.split_inclusive('\n') {
-        let starts_as_code = offset == 0 || outside[offset - 1];
-        if starts_as_code && is_migration_down_marker(line) {
-            return &sql[..offset];
-        }
-        offset += line.len();
-    }
-    sql
-}
-
-fn is_migration_down_marker(line: &str) -> bool {
-    let Some(directive) = line.trim().strip_prefix("--") else {
-        return false;
-    };
-    let mut words = directive.split_whitespace();
-    match words.next() {
-        Some(first) if first.eq_ignore_ascii_case("migrate:down") => true,
-        Some(first) if first.eq_ignore_ascii_case("+goose") => words
-            .next()
-            .is_some_and(|direction| direction.eq_ignore_ascii_case("down")),
-        _ => false,
     }
 }
 
@@ -3745,61 +3740,6 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
     }
 
     #[test]
-    fn should_skip_the_down_section_of_a_single_file_migration() {
-        let cases = [
-            (
-                "-- migrate:up\nCREATE TABLE t (id int);\n-- migrate:down\nDROP TABLE t;\n",
-                "-- migrate:up\nCREATE TABLE t (id int);\n",
-            ),
-            (
-                "-- migrate:up transaction:false\nSELECT 1;\n--migrate:down\nDROP TABLE t;",
-                "-- migrate:up transaction:false\nSELECT 1;\n",
-            ),
-            (
-                "-- +goose Up\nCREATE TABLE t (id int);\n-- +goose Down\nDROP TABLE t;\n",
-                "-- +goose Up\nCREATE TABLE t (id int);\n",
-            ),
-            (
-                "-- +goose Up\nSELECT 1;\n  -- +goose down\nDROP TABLE t;",
-                "-- +goose Up\nSELECT 1;\n",
-            ),
-            ("-- +goose Down\nDROP TABLE t;", ""),
-            (
-                "CREATE TABLE t (id int); -- migrate:down is not at line start\n",
-                "CREATE TABLE t (id int); -- migrate:down is not at line start\n",
-            ),
-            (
-                "-- +goose StatementBegin\nSELECT 1;\n-- +goose StatementEnd\n",
-                "-- +goose StatementBegin\nSELECT 1;\n-- +goose StatementEnd\n",
-            ),
-            (
-                "CREATE TABLE t (id int);\nDROP TABLE t;\n",
-                "CREATE TABLE t (id int);\nDROP TABLE t;\n",
-            ),
-            (
-                "/*\n-- migrate:down\n*/\nCREATE TABLE t (id int);\n",
-                "/*\n-- migrate:down\n*/\nCREATE TABLE t (id int);\n",
-            ),
-            (
-                "SELECT '\n-- +goose Down\n';\nCREATE TABLE t (id int);\n",
-                "SELECT '\n-- +goose Down\n';\nCREATE TABLE t (id int);\n",
-            ),
-            (
-                "SELECT $a$\n-- migrate:down\n$a$;\nCREATE TABLE t (id int);\n",
-                "SELECT $a$\n-- migrate:down\n$a$;\nCREATE TABLE t (id int);\n",
-            ),
-            ("/* a */\n-- migrate:down\nDROP TABLE t;\n", "/* a */\n"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(
-                strip_migration_down_section(input, LexOptions::POSTGRESQL),
-                expected,
-                "{input:?}"
-            );
-        }
-    }
-
-    #[test]
     fn should_keep_tables_that_a_down_section_would_drop() {
         let schemas = [
             "-- migrate:up\nCREATE TABLE users (id integer NOT NULL);\n-- migrate:down\nDROP TABLE users;\n",
@@ -3809,6 +3749,45 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
             let catalog = Catalog::from_ddl(&[schema]).unwrap_or_else(|e| panic!("{schema:?}: {e}"));
             assert!(catalog.get_table("users").is_some(), "{schema:?}");
         }
+    }
+
+    #[test]
+    fn should_not_scan_for_down_markers_when_the_input_is_already_the_up_part() {
+        let schema = "-- +goose Up\nCREATE TABLE users (id integer NOT NULL);\n-- migrate:down\n\
+                      CREATE TABLE orders (id integer NOT NULL);\n";
+
+        let lenient = Catalog::from_ddl(&[schema]).unwrap();
+        let up_only = Catalog::from_up_ddl_with_dialect(&[schema], &SqlDialect::PostgreSQL).unwrap();
+
+        assert!(lenient.get_table("orders").is_none());
+        assert!(up_only.get_table("users").is_some());
+        assert!(up_only.get_table("orders").is_some());
+    }
+
+    #[test]
+    fn should_blank_a_leading_byte_order_mark_of_an_input_that_is_already_the_up_part() {
+        let schema = "\u{FEFF}CREATE TABLE users (id integer NOT NULL);\n";
+
+        let catalog = Catalog::from_up_ddl_with_dialect(&[schema], &SqlDialect::PostgreSQL).unwrap();
+
+        assert!(catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn should_not_start_a_comment_inside_a_mysql_backtick_identifier() {
+        let schema = "CREATE TABLE `t#1` (id int);\nCREATE SCHEMA x;\nCREATE TABLE orders (id int);\n";
+
+        let catalog = Catalog::from_ddl_with_dialect(&[schema], &SqlDialect::MySQL).unwrap();
+
+        assert!(catalog.get_table("t#1").is_some());
+        assert!(catalog.get_table("orders").is_some());
+    }
+
+    #[test]
+    fn should_strip_leading_hash_comments_only_when_the_dialect_has_them() {
+        let sql = "# note\n-- other\nCREATE SCHEMA x";
+        assert_eq!(Catalog::strip_leading_comments(sql, true), "CREATE SCHEMA x");
+        assert_eq!(Catalog::strip_leading_comments(sql, false), sql);
     }
 
     #[test]
@@ -4637,7 +4616,7 @@ ALTER TABLE ONLY public.orders
     #[test]
     fn should_not_find_a_down_marker_inside_a_non_ascii_dollar_quote() {
         let sql = "SELECT $\u{e9}$\n-- migrate:down\n$\u{e9}$;\nCREATE TABLE t (id int);\n";
-        assert_eq!(strip_migration_down_section(sql, LexOptions::POSTGRESQL), sql);
+        assert_eq!(strip_down_section(sql, LexOptions::POSTGRESQL), sql);
     }
 
     #[test]
