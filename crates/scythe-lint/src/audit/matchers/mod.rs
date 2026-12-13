@@ -18,6 +18,7 @@ pub mod create_index_concurrency;
 pub mod data_change_mixed_with_ddl;
 pub mod drop_statement;
 pub mod enum_value_used_in_same_transaction;
+mod function_calls;
 pub mod function_name_in_set;
 pub mod function_search_path_mutable;
 pub mod grant_kind;
@@ -297,10 +298,20 @@ pub(crate) mod test_support {
         let list: toml::value::Array = strings.iter().map(|s| toml::Value::String((*s).to_string())).collect();
         let mut args = toml::Table::new();
         args.insert(key.to_string(), toml::Value::Array(list));
+        run_last_with_args(matcher, sql, &args, mode)
+    }
+
+    /// [`run_last`] with `args` as the rule's `matcher_args`.
+    pub(crate) fn run_last_with_args(
+        matcher: MatcherFn,
+        sql: &str,
+        args: &toml::Table,
+        mode: MigrationTransaction,
+    ) -> Vec<MatcherHit> {
         let (statements, _) = parse_with_starts(sql);
         let file = build_file(sql, mode);
         let index = statements.len() - 1;
-        run_matcher(matcher, sql, &statements[index], &[], file.scope(index), &args)
+        run_matcher(matcher, sql, &statements[index], &[], file.scope(index), args)
     }
 
     /// [`run_last`] with a catalog built from `schema`.

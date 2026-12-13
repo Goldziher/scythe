@@ -2,44 +2,52 @@
 //! data-change-mixed-with-ddl.
 //!
 //! Takes no `matcher_args`. Fires on an `UPDATE`, `DELETE`, `MERGE` or `INSERT
-//! ... SELECT` that runs in a transaction which already holds the lock of DDL
-//! on a table the file did not create: an `ALTER TABLE` (other than
-//! `VALIDATE CONSTRAINT`, `ATTACH PARTITION` and `SET` / `RESET (storage
+//! ... SELECT` that runs in a transaction which already holds a lock that
+//! blocks writers on a table the file did not create: an `ALTER TABLE` (other
+//! than `VALIDATE CONSTRAINT`, `ATTACH PARTITION` and `SET` / `RESET (storage
 //! parameter)`, whose locks do not block writers), a non-concurrent `CREATE
-//! INDEX` or a `DROP TABLE`. The transaction is an explicit `BEGIN` ...
-//! `COMMIT` block or the one the migration runner wraps the file in. Only the
-//! first data change after the DDL is reported. Emits a hit with bindings
-//! `statement` (the kind of data change), `lock` (the DDL statement whose lock
-//! is held) and `scope`.
+//! INDEX`, a `TRUNCATE`, or a `LOCK TABLE` in `SHARE` mode or a stronger one
+//! (`ACCESS EXCLUSIVE` when it names no mode). The transaction is an explicit
+//! `BEGIN` ... `COMMIT` block or the one the migration runner wraps the file
+//! in. Only the first data change after the lock is reported. Emits a hit with
+//! bindings `statement` (the kind of data change), `lock` (the statement whose
+//! lock is held) and `scope`.
 //!
-//! Migration-safety motivation: the DDL holds its lock (usually `ACCESS
+//! Migration-safety motivation: the statement holds its lock (usually `ACCESS
 //! EXCLUSIVE`) until the transaction commits, so a slow backfill in the same
 //! transaction extends the outage, and a failed backfill rolls the DDL back as
 //! well.
 //!
 //! Exempt: a data change whose target the file created (a seed `INSERT ...
-//! SELECT` into a new table), DDL on a table the file created, a plain `INSERT
-//! ... VALUES` (a few rows, not a backfill), and statements that run in
-//! autocommit, where each statement releases its lock when it ends.
+//! SELECT` into a new table), a lock on a table the file created, a plain
+//! `INSERT ... VALUES` (a few rows, not a backfill), and statements that run in
+//! autocommit, where each statement releases its lock when it ends. `DROP
+//! TABLE` is not a lock holder: the table is gone, so nothing later can change
+//! its rows. `DROP INDEX` is not tracked either.
+//!
+//! Not seen: the locks and the rows that a `DO` block, a `CALL` or a `SELECT`
+//! of a function takes and changes, the referenced table that `ADD FOREIGN
+//! KEY` locks, and the tables that `TRUNCATE ... CASCADE` truncates beyond the
+//! ones it names.
 
 use super::transaction_scope::{Remedy, scope_message};
-use crate::audit::file_context::{bulk_data_change_kind, bulk_data_change_target};
+use crate::audit::file_context::bulk_data_change;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 const REMEDY: Remedy<'static> = Remedy::separate("the data change");
 
 pub fn match_data_change_mixed_with_ddl(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
-    let (Some(target), Some(kind)) = (bulk_data_change_target(ctx.stmt), bulk_data_change_kind(ctx.stmt)) else {
+    let Some(change) = bulk_data_change(ctx.stmt) else {
         return Vec::new();
     };
-    if ctx.file.table_created_earlier(target) {
+    if ctx.file.table_created_earlier(change.table) {
         return Vec::new();
     }
     let (Some(origin), Some(lock)) = (ctx.file.transaction().origin(), ctx.file.lock_held()) else {
         return Vec::new();
     };
-    let mut hit = MatcherHit::with_binding("statement", kind);
+    let mut hit = MatcherHit::with_binding("statement", change.kind);
     hit.bindings.insert("lock".to_string(), lock.to_string());
     hit.bindings.insert("scope".to_string(), scope_message(origin, &REMEDY));
     vec![hit]
@@ -49,7 +57,9 @@ pub fn match_data_change_mixed_with_ddl(ctx: &LintContext<'_>, _args: &toml::Tab
 mod tests {
     use super::*;
     use crate::audit::file_context::{MigrationTransaction, TransactionOrigin};
-    use crate::audit::matchers::test_support::run_last;
+    use crate::audit::matchers::test_support::{run_last, run_last_with_unparsed};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
 
     const ALTER: &str = "ALTER TABLE accounts ADD COLUMN tier text;";
     const BACKFILL: &str = "UPDATE accounts SET tier = 'free';";
@@ -118,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn names_each_kind_of_ddl_that_holds_a_lock() {
+    fn names_each_kind_of_statement_that_holds_a_lock() {
         let cases = [
             ("ALTER TABLE accounts ADD COLUMN tier text;", "ALTER TABLE accounts"),
             (
@@ -129,7 +139,19 @@ mod tests {
                 "CREATE INDEX accounts_tier_idx ON accounts (tier);",
                 "CREATE INDEX ON accounts",
             ),
-            ("DROP TABLE legacy_accounts;", "DROP TABLE legacy_accounts"),
+            ("TRUNCATE orders;", "TRUNCATE orders"),
+            (
+                "TRUNCATE TABLE ONLY orders RESTART IDENTITY CASCADE;",
+                "TRUNCATE orders",
+            ),
+            ("TRUNCATE orders, invoices;", "TRUNCATE orders"),
+            ("LOCK TABLE orders;", "LOCK TABLE orders"),
+            ("LOCK orders;", "LOCK TABLE orders"),
+            ("LOCK TABLE ONLY orders IN ACCESS EXCLUSIVE MODE;", "LOCK TABLE orders"),
+            ("LOCK TABLE orders IN EXCLUSIVE MODE NOWAIT;", "LOCK TABLE orders"),
+            ("LOCK TABLE orders IN SHARE ROW EXCLUSIVE MODE;", "LOCK TABLE orders"),
+            ("LOCK TABLE orders IN SHARE MODE;", "LOCK TABLE orders"),
+            ("LOCK TABLE invoices, orders IN SHARE MODE;", "LOCK TABLE invoices"),
         ];
         for (ddl, lock) in cases {
             let found = found(&format!("BEGIN;\n{ddl}\n{BACKFILL}"), MigrationTransaction::Disabled);
@@ -196,12 +218,66 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_that_does_not_block_writers_leaves_the_earlier_one_in_charge() {
+        let sql = format!("BEGIN;\n{ALTER}\nLOCK TABLE orders IN ROW EXCLUSIVE MODE;\n{BACKFILL}");
+        assert_eq!(found(&sql, MigrationTransaction::Disabled)[0].1, "ALTER TABLE accounts");
+    }
+
+    #[test]
+    fn silent_for_a_drop_table_that_precedes_the_data_change() {
+        let sql = format!("BEGIN;\nDROP TABLE legacy_accounts;\n{BACKFILL}");
+        assert!(found(&sql, MigrationTransaction::Disabled).is_empty());
+    }
+
+    #[test]
+    fn silent_for_a_lock_on_a_table_the_file_created() {
+        for lock in ["TRUNCATE tier_log;", "LOCK TABLE tier_log;"] {
+            let sql = format!("BEGIN;\nCREATE TABLE tier_log (account_id bigint);\n{lock}\n{BACKFILL}");
+            assert!(found(&sql, MigrationTransaction::Disabled).is_empty(), "{lock}");
+        }
+    }
+
+    #[test]
+    fn silent_for_a_lock_taken_in_autocommit() {
+        for lock in ["TRUNCATE orders;", "LOCK TABLE orders;"] {
+            let sql = format!("{lock}\n{BACKFILL}");
+            assert!(found(&sql, MigrationTransaction::Disabled).is_empty(), "{lock}");
+        }
+    }
+
+    #[test]
+    fn silent_for_alter_table_forms_the_parser_does_not_read() {
+        let unparsed = [
+            "ALTER TABLE accounts ALTER COLUMN tier SET STATISTICS 500;",
+            "ALTER TABLE accounts CLUSTER ON accounts_tier_idx;",
+            "ALTER TABLE accounts SET WITHOUT CLUSTER;",
+        ];
+        for ddl in unparsed {
+            assert!(
+                Parser::parse_sql(&PostgreSqlDialect {}, ddl).is_err(),
+                "the parser reads {ddl}"
+            );
+            let hits = run_last_with_unparsed(
+                match_data_change_mixed_with_ddl,
+                &["BEGIN;", ddl, BACKFILL],
+                &[],
+                MigrationTransaction::Disabled,
+            );
+            assert!(hits.is_empty(), "{ddl}");
+        }
+    }
+
+    #[test]
     fn silent_for_ddl_that_does_not_block_writers() {
         let cases = [
             "ALTER TABLE accounts VALIDATE CONSTRAINT accounts_tier_check;",
             "ALTER TABLE accounts SET (autovacuum_enabled = false);",
             "ALTER TABLE accounts RESET (autovacuum_enabled);",
             "CREATE INDEX CONCURRENTLY accounts_tier_idx ON accounts (tier);",
+            "LOCK TABLE accounts IN ACCESS SHARE MODE;",
+            "LOCK TABLE accounts IN ROW SHARE MODE;",
+            "LOCK TABLE accounts IN ROW EXCLUSIVE MODE;",
+            "LOCK TABLE accounts IN SHARE UPDATE EXCLUSIVE MODE;",
         ];
         for ddl in cases {
             assert!(

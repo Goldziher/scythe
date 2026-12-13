@@ -104,13 +104,56 @@ mod tests {
     use spec::CANONICAL_RULE_IDS;
 
     #[test]
-    fn canonical_specs_returns_forty_two() {
+    fn canonical_specs_returns_forty_three() {
         let specs = canonical_specs();
         assert_eq!(
             specs.len(),
-            42,
-            "expected exactly 42 canonical specs (12 SC-SEC* + 3 SC-RLS* + 26 SC-MIG* + 1 SC-CHK*)"
+            43,
+            "expected exactly 43 canonical specs (12 SC-SEC* + 3 SC-RLS* + 27 SC-MIG* + 1 SC-CHK*)"
         );
+    }
+
+    /// The function names a canonical rule lists under `key` in its
+    /// `matcher_args`.
+    fn listed(id: &str, key: &str) -> Vec<String> {
+        let specs = canonical_specs();
+        let spec = specs.iter().find(|spec| spec.id == id).expect("a canonical rule");
+        spec.matcher_args
+            .get(key)
+            .and_then(|value| value.as_array())
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// SC-MIG39 reports a function that is not in either list; its `functions`
+    /// must be SC-MIG25's, or it would report what SC-MIG25 already does.
+    #[test]
+    fn the_unknown_volatility_rule_excludes_what_the_volatile_default_rule_reports() {
+        let volatile = listed("SC-MIG25", "functions");
+        assert!(volatile.len() > 10, "{volatile:?}");
+        assert_eq!(listed("SC-MIG39", "functions"), volatile);
+    }
+
+    #[test]
+    fn the_non_volatile_functions_are_not_volatile_ones() {
+        let non_volatile = listed("SC-MIG39", "non_volatile_functions");
+        assert!(non_volatile.contains(&"now".to_string()), "{non_volatile:?}");
+        assert!(
+            non_volatile.contains(&"current_timestamp".to_string()),
+            "{non_volatile:?}"
+        );
+        for volatile in listed("SC-MIG25", "functions") {
+            assert!(
+                !non_volatile.contains(&volatile),
+                "{volatile} is listed as non-volatile"
+            );
+        }
+        assert!(listed("SC-MIG25", "non_volatile_functions").is_empty());
     }
 
     #[test]

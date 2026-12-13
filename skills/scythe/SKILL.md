@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:a397cad915089844b525149aa965b125ebac7d2a26bd010b4a4fc9b99ba7174d
-Source-Hash: blake3:52eacc2ffd9e00a06fbe9d963c5ea48f5ad67b64e95e1f5f4ac671141922bf50
+Content-Hash: blake3:1f5c049b7436c365859e5ad639f643f26f672e8091aa5b4ca00e1bec5fa18c70
+Source-Hash: blake3:4bf969686f3baa9a5677bdbb03d876bded2400cc8c05d81bb506a1a862a22553
 Schema-Version: v1
 -->
 
@@ -303,7 +303,7 @@ Common PostgreSQL extension mappings:
 
 ## Linting
 
-24 built-in scythe lint rules + 42 audit rules = 66 built-in, plus sqruff's 69 style rules via integration.
+24 built-in scythe lint rules + 43 audit rules = 67 built-in, plus sqruff's 69 style rules via integration.
 
 The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of the 62. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.

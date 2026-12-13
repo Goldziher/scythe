@@ -1,13 +1,20 @@
 //! Matcher `"volatile_default_table_rewrite"` — SC-MIG25
-//! volatile-default-table-rewrite.
+//! volatile-default-table-rewrite and SC-MIG39 default-of-unknown-volatility.
 //!
-//! `matcher_args.functions` (array of strings, case-insensitive) lists the
-//! volatile functions: a default expression that calls one of them, at any
-//! depth, rewrites the table. Walks `ALTER TABLE ... ADD COLUMN ...` and emits
-//! one hit per column that makes PostgreSQL rewrite the table, with bindings
-//! `table`, `column` and `reason`:
+//! Walks `ALTER TABLE ... ADD COLUMN ...`. `matcher_args` holds:
 //!
-//! - a `DEFAULT` that calls a listed function (`clock_timestamp()`,
+//! - `mode` (string, required): `"volatile"` or `"unknown_volatility"`, which
+//!   decides what the matcher reports;
+//! - `functions` (array of strings, case-insensitive): the functions known to
+//!   be `VOLATILE`;
+//! - `non_volatile_functions` (array of strings, case-insensitive, read in the
+//!   `"unknown_volatility"` mode): the functions known to be `STABLE` or
+//!   `IMMUTABLE`.
+//!
+//! Mode `"volatile"` emits one hit per column that makes PostgreSQL rewrite the
+//! table, with bindings `table`, `column` and `reason`:
+//!
+//! - a `DEFAULT` that calls a listed volatile function (`clock_timestamp()`,
 //!   `random()`, `gen_random_uuid()`, `nextval(...)`), also inside a cast or an
 //!   operator (`DEFAULT md5(random()::text)`);
 //! - a stored generated column (`GENERATED ALWAYS AS (...) STORED`);
@@ -15,37 +22,91 @@
 //! - a `serial`, `smallserial` or `bigserial` column, whose default is
 //!   `nextval(...)`.
 //!
-//! A constant default, and a default that calls a stable or immutable function
-//! such as `now()`, `current_timestamp` or `lower(...)`, is evaluated once and
-//! stored in the catalog from PostgreSQL 11 on: no rewrite. A function that is
-//! neither listed nor known (a user function whose volatility is not declared
-//! in the statement) is not reported. A column added to a table created
-//! earlier in the same file that holds no rows is exempt.
+//! Mode `"unknown_volatility"` emits one hit per column whose `DEFAULT` calls a
+//! function that is neither listed as volatile nor as non-volatile, with
+//! bindings `table`, `column` and `function`. PostgreSQL treats a function
+//! created without `IMMUTABLE` or `STABLE` as `VOLATILE`, so such a default
+//! rewrites the table, but only the function's declaration says so. A function
+//! the file created earlier and declared `IMMUTABLE` or `STABLE` is known to be
+//! non-volatile; under `scythe lint` there is no file context, so it is not
+//! known. A default that also calls a listed volatile function is left to the
+//! `"volatile"` mode.
+//!
+//! A constant default, a column without one, and a default that calls only
+//! non-volatile functions (`now()`, `current_timestamp`, `lower(...)`) is
+//! evaluated once and stored in the catalog from PostgreSQL 11 on: no rewrite.
+//! A virtual generated column (PostgreSQL 18) never rewrites. A column added to
+//! a table created earlier in the same file that holds no rows is exempt.
 //!
 //! Migration-safety motivation: the PostgreSQL documentation for `ALTER TABLE`
 //! states that adding a column with a volatile `DEFAULT`, a stored generated
 //! column or an identity column rewrites the entire table and its indexes
 //! under an `ACCESS EXCLUSIVE` lock.
 
-use std::ops::ControlFlow;
-
 use sqlparser::ast::{
-    AlterTableOperation, ColumnDef, ColumnOption, Expr, GeneratedAs, GeneratedExpressionMode, ObjectName, Statement,
-    Visit, Visitor,
+    AlterTableOperation, ColumnDef, ColumnOption, Expr, GeneratedAs, GeneratedExpressionMode, Statement,
 };
 
+use super::function_calls::{Call, first_call_in, function_list};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 /// The types whose columns get a `nextval(...)` default.
 const SERIAL_TYPES: [&str; 6] = ["serial", "serial2", "serial4", "serial8", "smallserial", "bigserial"];
 
+/// The values of `matcher_args.mode`.
+pub const MODES: &[&str] = &[VOLATILE_MODE, UNKNOWN_VOLATILITY_MODE];
+
+const VOLATILE_MODE: &str = "volatile";
+const UNKNOWN_VOLATILITY_MODE: &str = "unknown_volatility";
+
+/// What the matcher reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A column that rewrites the table for a reason the statement states.
+    Volatile,
+    /// A default whose function has no declared volatility the audit knows.
+    UnknownVolatility,
+}
+
+impl Mode {
+    fn from_args(args: &toml::Table) -> Option<Self> {
+        match args.get("mode")?.as_str()? {
+            VOLATILE_MODE => Some(Self::Volatile),
+            UNKNOWN_VOLATILITY_MODE => Some(Self::UnknownVolatility),
+            _ => None,
+        }
+    }
+}
+
+/// The function names `matcher_args` classifies, lowercased.
+struct Functions {
+    volatile: Vec<String>,
+    non_volatile: Vec<String>,
+}
+
+impl Functions {
+    fn from_args(args: &toml::Table) -> Self {
+        Self {
+            volatile: function_list(args, "functions"),
+            non_volatile: function_list(args, "non_volatile_functions"),
+        }
+    }
+
+    fn is_volatile(&self, call: &Call) -> bool {
+        self.volatile.contains(&call.name)
+    }
+}
+
 pub fn match_volatile_default_table_rewrite(ctx: &LintContext<'_>, args: &toml::Table) -> Vec<MatcherHit> {
     let Statement::AlterTable(alter) = ctx.stmt else {
         return Vec::new();
     };
-    let volatile = volatile_functions(args);
-    if volatile.is_empty() || ctx.file.empty_table_created_earlier(&alter.name) {
+    let Some(mode) = Mode::from_args(args) else {
+        return Vec::new();
+    };
+    let functions = Functions::from_args(args);
+    if functions.volatile.is_empty() || ctx.file.empty_table_created_earlier(&alter.name) {
         return Vec::new();
     }
     let table = alter.name.to_string();
@@ -53,40 +114,40 @@ pub fn match_volatile_default_table_rewrite(ctx: &LintContext<'_>, args: &toml::
         .operations
         .iter()
         .filter_map(|operation| match operation {
-            AlterTableOperation::AddColumn { column_def, .. } => {
-                rewrite_reason(column_def, &volatile).map(|reason| (column_def.name.value.clone(), reason))
-            }
+            AlterTableOperation::AddColumn { column_def, .. } => Some(column_def),
             _ => None,
         })
-        .map(|(column, reason)| {
+        .filter_map(|column| finding(ctx, mode, &functions, column).map(|finding| (column, finding)))
+        .map(|(column, (key, value))| {
             let mut hit = MatcherHit::with_binding("table", table.clone());
-            hit.bindings.insert("column".to_string(), column);
-            hit.bindings.insert("reason".to_string(), reason);
+            hit.bindings.insert("column".to_string(), column.name.value.clone());
+            hit.bindings.insert(key.to_string(), value);
             hit
         })
         .collect()
 }
 
-/// The lowercased names of `matcher_args.functions`.
-fn volatile_functions(args: &toml::Table) -> Vec<String> {
-    args.get("functions")
-        .and_then(|value| value.as_array())
-        .map(|names| {
-            names
-                .iter()
-                .filter_map(|name| name.as_str().map(str::to_ascii_lowercase))
-                .collect()
-        })
-        .unwrap_or_default()
+/// The binding (`reason` or `function`) that says why `column` is reported in
+/// `mode`, or `None` when it is not.
+fn finding(
+    ctx: &LintContext<'_>,
+    mode: Mode,
+    functions: &Functions,
+    column: &ColumnDef,
+) -> Option<(&'static str, String)> {
+    match mode {
+        Mode::Volatile => rewrite_reason(column, functions).map(|reason| ("reason", reason)),
+        Mode::UnknownVolatility => unknown_volatility_call(ctx, column, functions).map(|name| ("function", name)),
+    }
 }
 
 /// Why adding `column` rewrites the table, or `None` when it does not.
-fn rewrite_reason(column: &ColumnDef, volatile: &[String]) -> Option<String> {
-    if let Some(function) = column.options.iter().find_map(|option| match &option.option {
-        ColumnOption::Default(expr) => volatile_call(expr, volatile),
-        _ => None,
-    }) {
-        return Some(format!("has a DEFAULT that calls the volatile function `{function}()`"));
+fn rewrite_reason(column: &ColumnDef, functions: &Functions) -> Option<String> {
+    if let Some(call) = default_of(column).and_then(|expr| first_call_in(expr, |call| functions.is_volatile(call))) {
+        return Some(format!(
+            "has a DEFAULT that calls the volatile function `{}()`",
+            call.name
+        ));
     }
     if column.options.iter().any(|option| is_stored_generated(&option.option)) {
         return Some("is a stored generated column".to_string());
@@ -98,6 +159,28 @@ fn rewrite_reason(column: &ColumnDef, volatile: &[String]) -> Option<String> {
     SERIAL_TYPES
         .contains(&data_type.as_str())
         .then(|| format!("is a `{data_type}` column, whose DEFAULT is nextval(...)"))
+}
+
+/// The first function the `DEFAULT` of `column` calls whose volatility is
+/// unknown, lowercased; `None` when the default calls no such function or
+/// calls a listed volatile one.
+fn unknown_volatility_call(ctx: &LintContext<'_>, column: &ColumnDef, functions: &Functions) -> Option<String> {
+    let default = default_of(column)?;
+    if first_call_in(default, |call| functions.is_volatile(call)).is_some() {
+        return None;
+    }
+    first_call_in(default, |call| !is_known_non_volatile(ctx, functions, call)).map(|call| call.name)
+}
+
+fn is_known_non_volatile(ctx: &LintContext<'_>, functions: &Functions, call: &Call) -> bool {
+    functions.non_volatile.contains(&call.name) || ctx.file.non_volatile_function_created_earlier(&call.written)
+}
+
+fn default_of(column: &ColumnDef) -> Option<&Expr> {
+    column.options.iter().find_map(|option| match &option.option {
+        ColumnOption::Default(expr) => Some(expr),
+        _ => None,
+    })
 }
 
 fn is_stored_generated(option: &ColumnOption) -> bool {
@@ -123,45 +206,13 @@ fn is_identity(option: &ColumnOption) -> bool {
     )
 }
 
-/// The first call to a function of `volatile` in `expr`, lowercased.
-fn volatile_call(expr: &Expr, volatile: &[String]) -> Option<String> {
-    let mut finder = CallFinder { volatile, found: None };
-    let _ = expr.visit(&mut finder);
-    finder.found
-}
-
-struct CallFinder<'a> {
-    volatile: &'a [String],
-    found: Option<String>,
-}
-
-impl Visitor for CallFinder<'_> {
-    type Break = ();
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Function(function) = expr
-            && let Some(name) = last_segment(&function.name)
-            && self.volatile.contains(&name)
-        {
-            self.found = Some(name);
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-fn last_segment(name: &ObjectName) -> Option<String> {
-    name.0
-        .last()
-        .and_then(|part| part.as_ident())
-        .map(|ident| ident.value.to_ascii_lowercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::run_last_listing;
+    use crate::audit::matchers::test_support::run_last_with_args;
+    use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
+    use sqlparser::parser::Parser;
 
     const VOLATILE: [&str; 6] = [
         "clock_timestamp",
@@ -172,23 +223,57 @@ mod tests {
         "timeofday",
     ];
 
-    fn found_with(sql: &str, functions: &[&str]) -> Vec<(String, String, String)> {
-        run_last_listing(
+    const NON_VOLATILE: [&str; 11] = [
+        "now",
+        "current_timestamp",
+        "current_date",
+        "current_time",
+        "localtime",
+        "localtimestamp",
+        "statement_timestamp",
+        "transaction_timestamp",
+        "current_user",
+        "lower",
+        "coalesce",
+    ];
+
+    fn strings(names: &[&str]) -> toml::Value {
+        toml::Value::Array(
+            names
+                .iter()
+                .map(|name| toml::Value::String((*name).to_string()))
+                .collect(),
+        )
+    }
+
+    fn args(mode: &str, volatile: &[&str], non_volatile: &[&str]) -> toml::Table {
+        let mut args = toml::Table::new();
+        args.insert("mode".to_string(), toml::Value::String(mode.to_string()));
+        args.insert("functions".to_string(), strings(volatile));
+        args.insert("non_volatile_functions".to_string(), strings(non_volatile));
+        args
+    }
+
+    fn run(sql: &str, args: &toml::Table) -> Vec<MatcherHit> {
+        run_last_with_args(
             match_volatile_default_table_rewrite,
             sql,
-            "functions",
-            functions,
+            args,
             MigrationTransaction::Disabled,
         )
-        .into_iter()
-        .map(|hit| {
-            (
-                hit.bindings["table"].clone(),
-                hit.bindings["column"].clone(),
-                hit.bindings["reason"].clone(),
-            )
-        })
-        .collect()
+    }
+
+    fn found_with(sql: &str, functions: &[&str]) -> Vec<(String, String, String)> {
+        run(sql, &args(VOLATILE_MODE, functions, &[]))
+            .into_iter()
+            .map(|hit| {
+                (
+                    hit.bindings["table"].clone(),
+                    hit.bindings["column"].clone(),
+                    hit.bindings["reason"].clone(),
+                )
+            })
+            .collect()
     }
 
     fn found(sql: &str) -> Vec<(String, String, String)> {
@@ -197,6 +282,30 @@ mod tests {
 
     fn rewrite(table: &str, column: &str, reason: &str) -> Vec<(String, String, String)> {
         vec![(table.to_string(), column.to_string(), reason.to_string())]
+    }
+
+    /// The `(table, column, function)` of each hit of the unknown-volatility
+    /// mode with the volatile and non-volatile lists given.
+    fn unknown_in(sql: &str, volatile: &[&str], non_volatile: &[&str]) -> Vec<(String, String, String)> {
+        run(sql, &args(UNKNOWN_VOLATILITY_MODE, volatile, non_volatile))
+            .into_iter()
+            .map(|hit| {
+                assert!(!hit.bindings.contains_key("reason"), "{:?}", hit.bindings);
+                (
+                    hit.bindings["table"].clone(),
+                    hit.bindings["column"].clone(),
+                    hit.bindings["function"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn unknown(sql: &str) -> Vec<(String, String, String)> {
+        unknown_in(sql, &VOLATILE, &NON_VOLATILE)
+    }
+
+    fn unknown_call(table: &str, column: &str, function: &str) -> Vec<(String, String, String)> {
+        vec![(table.to_string(), column.to_string(), function.to_string())]
     }
 
     #[test]
@@ -317,10 +426,31 @@ mod tests {
     }
 
     #[test]
-    fn silent_for_a_function_that_is_not_listed() {
+    fn the_volatile_mode_is_silent_for_a_function_that_is_not_listed() {
         let sql = "ALTER TABLE events ADD COLUMN external_id uuid DEFAULT make_ref()";
         assert!(found(sql).is_empty());
         assert_eq!(found_with(sql, &["make_ref"]).len(), 1);
+    }
+
+    #[test]
+    fn silent_for_a_virtual_generated_column() {
+        let virtual_column =
+            "ALTER TABLE events ADD COLUMN total bigint GENERATED ALWAYS AS (price * quantity) VIRTUAL";
+        let stored_column = "ALTER TABLE events ADD COLUMN total bigint GENERATED ALWAYS AS (price * quantity) STORED";
+        let functions = Functions::from_args(&args(VOLATILE_MODE, &VOLATILE, &[]));
+        // The parser's PostgreSQL dialect rejects the PostgreSQL 18 `VIRTUAL`
+        // keyword, so the generic dialect builds the column.
+        let reason = |sql: &str| {
+            let Statement::AlterTable(alter) = Parser::parse_sql(&GenericDialect {}, sql).unwrap().remove(0) else {
+                panic!("not an ALTER TABLE: {sql}");
+            };
+            let AlterTableOperation::AddColumn { column_def, .. } = &alter.operations[0] else {
+                panic!("not an ADD COLUMN: {sql}");
+            };
+            rewrite_reason(column_def, &functions)
+        };
+        assert_eq!(reason(stored_column), Some("is a stored generated column".to_string()));
+        assert_eq!(reason(virtual_column), None);
     }
 
     #[test]
@@ -341,6 +471,17 @@ mod tests {
     }
 
     #[test]
+    fn silent_without_a_recognised_mode() {
+        let sql = "ALTER TABLE events ADD COLUMN external_id uuid DEFAULT gen_random_uuid()";
+        for mode in ["", "unknown", "Volatile"] {
+            assert!(run(sql, &args(mode, &VOLATILE, &NON_VOLATILE)).is_empty(), "{mode:?}");
+        }
+        let mut no_mode = args(VOLATILE_MODE, &VOLATILE, &NON_VOLATILE);
+        no_mode.remove("mode");
+        assert!(run(sql, &no_mode).is_empty());
+    }
+
+    #[test]
     fn silent_on_a_table_created_earlier_in_the_file() {
         let sql = "CREATE TABLE events (id bigint);\nALTER TABLE events ADD COLUMN external_id uuid DEFAULT gen_random_uuid();";
         assert!(found(sql).is_empty());
@@ -350,5 +491,195 @@ mod tests {
     fn fires_on_a_table_created_earlier_in_the_file_that_was_filled() {
         let sql = "CREATE TABLE events (id bigint);\nINSERT INTO events SELECT id FROM staging;\nALTER TABLE events ADD COLUMN external_id uuid DEFAULT gen_random_uuid();";
         assert_eq!(found(sql).len(), 1);
+    }
+
+    #[test]
+    fn unknown_volatility_fires_on_a_default_that_calls_an_unlisted_function() {
+        let cases = [
+            ("DEFAULT make_ref()", "make_ref"),
+            ("DEFAULT public.make_ref()", "make_ref"),
+            ("DEFAULT MAKE_REF()", "make_ref"),
+            ("NOT NULL DEFAULT make_ref('x', 1)", "make_ref"),
+            ("DEFAULT coalesce(make_ref(), 'none')", "make_ref"),
+            ("DEFAULT lower(make_ref()::text)", "make_ref"),
+            ("DEFAULT now() + make_interval_for(1)", "make_interval_for"),
+        ];
+        for (default, function) in cases {
+            let sql = format!("ALTER TABLE events ADD COLUMN external_id text {default}");
+            assert_eq!(unknown(&sql), unknown_call("events", "external_id", function), "{sql}");
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_reports_the_first_unknown_call_of_each_column() {
+        let sql = "ALTER TABLE events ADD COLUMN a text DEFAULT first_ref() || second_ref(), ADD COLUMN b text, ADD COLUMN c text DEFAULT third_ref()";
+        let reported: Vec<(String, String)> = unknown(sql)
+            .into_iter()
+            .map(|(_, column, function)| (column, function))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                ("a".to_string(), "first_ref".to_string()),
+                ("c".to_string(), "third_ref".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_volatility_is_silent_for_the_known_non_volatile_functions() {
+        let cases = [
+            "DEFAULT now()",
+            "DEFAULT NOW()",
+            "DEFAULT pg_catalog.now()",
+            "DEFAULT current_timestamp",
+            "DEFAULT current_date",
+            "DEFAULT current_time",
+            "DEFAULT localtime",
+            "DEFAULT localtimestamp",
+            "DEFAULT statement_timestamp()",
+            "DEFAULT transaction_timestamp()",
+            "DEFAULT current_user",
+            "DEFAULT lower('X')",
+            "DEFAULT coalesce(NULL, 'none')",
+        ];
+        for default in cases {
+            let sql = format!("ALTER TABLE events ADD COLUMN stamp text {default}");
+            assert!(unknown(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_is_silent_without_a_function_call() {
+        let cases = [
+            "ADD COLUMN seen boolean NOT NULL DEFAULT false",
+            "ADD COLUMN size integer DEFAULT 1 + 2",
+            "ADD COLUMN kind text DEFAULT 'a'::text",
+            "ADD COLUMN tags text[] DEFAULT ARRAY['a']::text[]",
+            "ADD COLUMN payload jsonb DEFAULT '{}'::jsonb",
+            "ADD COLUMN note text",
+            "ADD COLUMN total bigint GENERATED ALWAYS AS (price * quantity) STORED",
+            "ADD COLUMN id bigserial",
+            "ADD COLUMN id bigint GENERATED ALWAYS AS IDENTITY",
+        ];
+        for column in cases {
+            let sql = format!("ALTER TABLE events {column}");
+            assert!(unknown(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_leaves_a_listed_volatile_function_to_the_volatile_mode() {
+        for default in [
+            "DEFAULT gen_random_uuid()",
+            "DEFAULT md5(random()::text)",
+            "DEFAULT make_ref(random())",
+            "DEFAULT make_ref() || clock_timestamp()::text",
+        ] {
+            let sql = format!("ALTER TABLE events ADD COLUMN token text {default}");
+            assert!(unknown(&sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_follows_the_lists_it_is_given() {
+        let sql = "ALTER TABLE events ADD COLUMN external_id text DEFAULT make_ref()";
+        assert!(unknown_in(sql, &VOLATILE, &["make_ref"]).is_empty());
+        assert!(unknown_in(sql, &["make_ref"], &[]).is_empty());
+        assert_eq!(unknown_in(sql, &VOLATILE, &[]).len(), 1);
+        assert_eq!(
+            unknown_in(sql, &VOLATILE, &["MAKE_REF_TOO"]),
+            unknown_call("events", "external_id", "make_ref")
+        );
+    }
+
+    #[test]
+    fn unknown_volatility_is_silent_for_statements_that_add_no_column() {
+        for sql in [
+            "ALTER TABLE events ALTER COLUMN created_at SET DEFAULT make_ref()",
+            "SELECT make_ref()",
+        ] {
+            assert!(unknown(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_is_silent_on_a_table_created_earlier_in_the_file() {
+        let sql =
+            "CREATE TABLE events (id bigint);\nALTER TABLE events ADD COLUMN external_id text DEFAULT make_ref();";
+        assert!(unknown(sql).is_empty());
+        let filled = "CREATE TABLE events (id bigint);\nINSERT INTO events SELECT id FROM staging;\nALTER TABLE events ADD COLUMN external_id text DEFAULT make_ref();";
+        assert_eq!(unknown(filled).len(), 1);
+    }
+
+    /// `CREATE FUNCTION make_ref() ...` and the `ALTER TABLE` that uses it, as
+    /// one file.
+    fn with_function(create: &str) -> String {
+        format!("{create}\nALTER TABLE events ADD COLUMN external_id text DEFAULT make_ref();")
+    }
+
+    #[test]
+    fn unknown_volatility_is_silent_for_a_function_the_file_created_immutable_or_stable() {
+        for behavior in ["IMMUTABLE", "STABLE"] {
+            let sql = with_function(&format!(
+                "CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql {behavior} AS $$ SELECT 'ref' $$;"
+            ));
+            assert!(unknown(&sql).is_empty(), "{behavior}");
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_fires_for_a_function_the_file_created_volatile_or_without_a_volatility() {
+        for behavior in ["VOLATILE", ""] {
+            let sql = with_function(&format!(
+                "CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql {behavior} AS $$ SELECT 'ref' $$;"
+            ));
+            assert_eq!(
+                unknown(&sql),
+                unknown_call("events", "external_id", "make_ref"),
+                "{behavior:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_fires_for_a_function_the_file_did_not_create() {
+        let sql = "CREATE FUNCTION other_ref() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref' $$;\nALTER TABLE events ADD COLUMN external_id text DEFAULT make_ref();";
+        assert_eq!(unknown(sql).len(), 1);
+    }
+
+    #[test]
+    fn unknown_volatility_follows_the_schema_a_function_was_created_in() {
+        let create = "CREATE FUNCTION billing.make_ref() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref' $$;";
+        let alter = "ALTER TABLE events ADD COLUMN external_id text DEFAULT";
+        assert!(unknown(&format!("{create}\n{alter} billing.make_ref();")).is_empty());
+        assert_eq!(unknown(&format!("{create}\n{alter} other.make_ref();")).len(), 1);
+        assert_eq!(unknown(&format!("{create}\n{alter} make_ref();")).len(), 1);
+    }
+
+    #[test]
+    fn unknown_volatility_fires_again_when_the_function_was_replaced_or_dropped() {
+        let create = "CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref' $$;";
+        let replaced = format!(
+            "{create}\nCREATE OR REPLACE FUNCTION make_ref() RETURNS text LANGUAGE sql VOLATILE AS $$ SELECT 'ref' $$;"
+        );
+        assert_eq!(unknown(&with_function(&replaced)).len(), 1);
+        let dropped = format!("{create}\nDROP FUNCTION make_ref();");
+        assert_eq!(unknown(&with_function(&dropped)).len(), 1);
+    }
+
+    #[test]
+    fn unknown_volatility_does_not_know_a_function_whose_creation_was_rolled_back() {
+        let create = "CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref' $$;";
+        let sql = with_function(&format!("BEGIN;\nSAVEPOINT s;\n{create}\nROLLBACK TO s;"));
+        assert_eq!(unknown(&sql).len(), 1);
+    }
+
+    #[test]
+    fn the_function_snippets_parse() {
+        for behavior in ["IMMUTABLE", "STABLE", "VOLATILE", ""] {
+            let sql = format!("CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql {behavior} AS $$ SELECT 'ref' $$;");
+            assert!(Parser::parse_sql(&PostgreSqlDialect {}, &sql).is_ok(), "{behavior}");
+        }
     }
 }

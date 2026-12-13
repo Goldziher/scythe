@@ -1,0 +1,15 @@
+{
+  "name": "default_of_unknown_volatility_clean",
+  "description": "ADD COLUMN with a DEFAULT that calls a function known to be STABLE is catalog-only on PostgreSQL 11+ and should not trigger SC-MIG39 or SC-MIG25",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "default-of-unknown-volatility"],
+  "schema_sql": ["CREATE TABLE events (id bigint PRIMARY KEY)"],
+  "query_sql": "-- @name UpdateEventsAddNotedAt\n-- @returns :exec\nALTER TABLE events ADD COLUMN noted_at timestamptz DEFAULT now()",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

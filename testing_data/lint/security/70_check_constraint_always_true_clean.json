@@ -4,7 +4,7 @@
   "category": "lint/security",
   "tags": ["lint", "antipattern", "check-constraint-always-true"],
   "schema_sql": [],
-  "query_sql": "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint CONSTRAINT accounts_pk PRIMARY KEY, balance numeric CONSTRAINT accounts_balance_nonneg CHECK (balance >= 0))",
+  "query_sql": "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint PRIMARY KEY, balance numeric CONSTRAINT accounts_balance_nonneg CHECK (balance >= 0))",
   "expected": {
     "success": true,
     "lint": {

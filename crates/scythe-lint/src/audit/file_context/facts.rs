@@ -3,14 +3,14 @@
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, AlterView, AlterViewOperation,
-    BinaryOperator, CheckConstraint, CopySource, CreateTable, CreateTableLikeKind, DataType, Expr, Ident, ObjectName,
-    ObjectType, RenameTableNameKind, Statement, TableConstraint, TableFactor, TableObject,
+    BinaryOperator, CheckConstraint, CreateFunction, CreateTable, CreateTableLikeKind, DataType, DropFunction, Expr,
+    FunctionBehavior, Ident, ObjectName, ObjectType, RenameTableNameKind, Statement, TableConstraint,
 };
 
 use super::TransactionState;
 use super::names::{ObjectKey, QualifiedName, SearchPath};
 use super::statement_text::{Step, UnparsedEffect};
-use super::transaction_events::{self, TransactionEvent};
+use super::transaction_events::{self, TransactionEvent, populated_table};
 
 /// Where a statement runs: its place in the file and the search path it
 /// resolves unqualified names with.
@@ -243,6 +243,33 @@ pub(super) struct NotNullCheck {
     pub(super) life: Lifetime,
 }
 
+impl NotNullCheck {
+    /// The check once the column `from` it proves non-null is named `to`, holding
+    /// from `life`.
+    fn with_renamed_column(&self, from: &str, to: &str, life: Lifetime) -> Self {
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| if column == from { to.to_string() } else { column.clone() })
+            .collect();
+        Self {
+            columns,
+            life,
+            ..self.clone()
+        }
+    }
+}
+
+/// A function created by a statement of the file.
+#[derive(Debug, Clone)]
+struct CreatedFunction {
+    name: QualifiedName,
+    /// The statement declared the function `IMMUTABLE` or `STABLE`. A function
+    /// created without a volatility is `VOLATILE`.
+    non_volatile: bool,
+    life: Lifetime,
+}
+
 /// A value added with `ALTER TYPE ... ADD VALUE`.
 #[derive(Debug, Clone)]
 pub struct AddedEnumValue {
@@ -264,6 +291,7 @@ pub(super) struct Facts {
     type_renames: Vec<TypeRename>,
     pub(super) not_valid_constraints: Vec<NotValidConstraint>,
     not_null_checks: Vec<NotNullCheck>,
+    functions: Vec<CreatedFunction>,
     pub(super) enum_values: Vec<AddedEnumValue>,
     events: Vec<TransactionEvent>,
 }
@@ -279,6 +307,7 @@ impl Facts {
             type_renames: Vec::new(),
             not_valid_constraints: Vec::new(),
             not_null_checks: Vec::new(),
+            functions: Vec::new(),
             enum_values: Vec::new(),
             events: Vec::new(),
         }
@@ -310,6 +339,8 @@ impl Facts {
                     }
                 }
             }
+            Statement::CreateFunction(create) => self.record_create_function(at, create),
+            Statement::DropFunction(dropped) => self.drop_functions(at, dropped),
             Statement::AlterType(alter) => self.record_alter_type(at, alter),
             Statement::AlterView(alter) if alter.materialized => self.record_alter_materialized_view(at, alter),
             _ => {
@@ -387,6 +418,7 @@ impl Facts {
             .chain(self.type_renames.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_valid_constraints.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_null_checks.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.functions.iter_mut().map(|fact| &mut fact.life))
             .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life))
             .chain(self.events.iter_mut().map(|fact| fact.life_mut()));
         for life in lifetimes {
@@ -746,6 +778,52 @@ impl Facts {
         })
     }
 
+    /// `CREATE [OR REPLACE] FUNCTION`: remember the function and whether the
+    /// statement declared it `IMMUTABLE` or `STABLE`. A name the search path
+    /// cannot place is not recorded.
+    fn record_create_function(&mut self, at: &At<'_>, create: &CreateFunction) {
+        let Some(name) = ObjectKey::from_object_name(&create.name).and_then(|key| at.path.resolve(&key)) else {
+            return;
+        };
+        self.functions.push(CreatedFunction {
+            name,
+            non_volatile: matches!(
+                create.behavior,
+                Some(FunctionBehavior::Immutable | FunctionBehavior::Stable)
+            ),
+            life: Lifetime::new(at),
+        });
+    }
+
+    /// `DROP FUNCTION`: every function of the dropped name goes, whichever
+    /// argument types the statement names.
+    fn drop_functions(&mut self, at: &At<'_>, dropped: &DropFunction) {
+        for key in dropped
+            .func_desc
+            .iter()
+            .filter_map(|function| ObjectKey::from_object_name(&function.name))
+        {
+            for function in &mut self.functions {
+                if function.life.visible_at(at.index, at.section) && at.path.refers_to(&key, &function.name) {
+                    function.life.remove(at.index);
+                }
+            }
+        }
+    }
+
+    /// Whether the file created a function that `key` refers to, which still
+    /// holds at `at`, and declared every one of that name `IMMUTABLE` or
+    /// `STABLE`. A function of an overloaded name that is not declared so makes
+    /// the name unknown.
+    pub(super) fn creates_non_volatile_function(&self, at: &At<'_>, key: &ObjectKey) -> bool {
+        let mut created = self
+            .functions
+            .iter()
+            .filter(|function| function.life.visible_at(at.index, at.section) && at.path.refers_to(key, &function.name))
+            .peekable();
+        created.peek().is_some() && created.all(|function| function.non_volatile)
+    }
+
     /// Record the lock a statement holds to the end of its transaction, or the
     /// bulk data change it makes, unless it is on a table the file created.
     fn record_event(&mut self, at: &At<'_>, stmt: &Statement) {
@@ -837,6 +915,7 @@ impl Facts {
             }
         }
         self.columns.extend(changed);
+        self.change_not_null_checks(at, table, name, &change);
         match self.existing_or_resolved(at, ObjectKind::Table, table) {
             Some(table) => self.column_edits.push(ColumnEdit {
                 table,
@@ -846,6 +925,29 @@ impl Facts {
             }),
             None => self.note_unplaced(at, table.name()),
         }
+    }
+
+    /// PostgreSQL drops the table constraints that involve a dropped column, so a
+    /// `CHECK` that proved `name` of `table` non-null no longer does; a renamed
+    /// column keeps the check under its new name.
+    fn change_not_null_checks(&mut self, at: &At<'_>, table: &ObjectKey, name: &ObjectKey, change: &ColumnChange) {
+        let mut renamed = Vec::new();
+        for check in &mut self.not_null_checks {
+            let proves_column = check.columns.iter().any(|column| column == name.name());
+            if !proves_column || !check.life.visible_at(at.index, at.section) || !at.path.refers_to(table, &check.table)
+            {
+                continue;
+            }
+            match change {
+                ColumnChange::Drop => check.life.remove(at.index),
+                ColumnChange::Rename(new_name) => {
+                    check.life.remove(at.index);
+                    renamed.push(check.with_renamed_column(name.name(), new_name, Lifetime::new(at)));
+                }
+                ColumnChange::Retype(_) => {}
+            }
+        }
+        self.not_null_checks.extend(renamed);
     }
 
     /// The columns of `table` at statement `at`, in table order, or `None` when
@@ -1235,32 +1337,6 @@ impl CreatedObject {
 /// lists no schema to put it in.
 fn is_unplaceable(at: &At<'_>, table: &ObjectKey) -> bool {
     table.schema().is_none() && !at.path.resolves_unqualified()
-}
-
-/// The table a statement that puts rows into one targets: `INSERT`, `UPDATE`,
-/// `MERGE` and `COPY ... FROM`.
-fn populated_table(stmt: &Statement) -> Option<&ObjectName> {
-    match stmt {
-        Statement::Insert(insert) => match &insert.table {
-            TableObject::TableName(name) => Some(name),
-            _ => None,
-        },
-        Statement::Update(update) => table_name(&update.table.relation),
-        Statement::Merge(merge) => table_name(&merge.table),
-        Statement::Copy {
-            source: CopySource::Table { table_name, .. },
-            to: false,
-            ..
-        } => Some(table_name),
-        _ => None,
-    }
-}
-
-fn table_name(factor: &TableFactor) -> Option<&ObjectName> {
-    match factor {
-        TableFactor::Table { name, .. } => Some(name),
-        _ => None,
-    }
 }
 
 /// The columns `expr` is false for when they are `NULL`: those of an `IS NOT

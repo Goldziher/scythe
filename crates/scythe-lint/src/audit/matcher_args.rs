@@ -57,6 +57,8 @@ impl Shape {
 
 /// What a matcher needs before it can fire.
 enum Requirement {
+    /// Every requirement holds.
+    All(&'static [Requirement]),
     /// Every named key must hold a non-empty array of strings. The matcher
     /// bails out when any one of them reads as empty.
     AllNonEmptyLists(&'static [&'static str]),
@@ -141,7 +143,14 @@ const REQUIREMENTS: &[(&str, Requirement)] = &[
     ),
     (
         "volatile_default_table_rewrite",
-        Requirement::AllNonEmptyLists(&["functions"]),
+        Requirement::All(&[
+            Requirement::AllNonEmptyLists(&["functions"]),
+            Requirement::AnyKeyIntersects {
+                keys: &[("mode", Shape::Scalar)],
+                allowed: super::matchers::volatile_default_table_rewrite::MODES,
+                case_insensitive: false,
+            },
+        ]),
     ),
     (
         "role_with_attribute",
@@ -161,76 +170,83 @@ pub fn validate_matcher_args(matcher: &str, args: &toml::Table) -> Result<(), Ma
     let Some((_, requirement)) = REQUIREMENTS.iter().find(|(name, _)| *name == matcher) else {
         return Ok(());
     };
-
-    let fail = |reason: String| {
-        Err(MatcherArgsError {
+    match unmet(requirement, args) {
+        None => Ok(()),
+        Some(reason) => Err(MatcherArgsError {
             matcher: matcher.to_string(),
             reason,
-        })
-    };
+        }),
+    }
+}
 
+/// Why `args` cannot satisfy `requirement`, or `None` when they can.
+fn unmet(requirement: &Requirement, args: &toml::Table) -> Option<String> {
     match requirement {
-        Requirement::AllNonEmptyLists(keys) => {
-            for key in *keys {
-                match string_values(args, key, Shape::List) {
-                    None => {
-                        return fail(format!(
-                            "'{key}' is required and must be {} (it is {})",
-                            Shape::List.describe(),
-                            describe(args, key)
-                        ));
-                    }
-                    Some(values) if values.is_empty() => {
-                        return fail(format!("'{key}' is empty, so the matcher has nothing to look for"));
-                    }
-                    Some(_) => {}
-                }
-            }
-            Ok(())
-        }
+        Requirement::All(requirements) => requirements.iter().find_map(|requirement| unmet(requirement, args)),
+        Requirement::AllNonEmptyLists(keys) => keys.iter().find_map(|key| unmet_list(args, key)),
         Requirement::AnyKeyIntersects {
             keys,
             allowed,
             case_insensitive,
-        } => {
-            let allowed_set: AHashSet<&str> = allowed.iter().copied().collect();
-            let matches = |value: &str| {
-                if *case_insensitive {
-                    allowed_set.contains(value.to_ascii_lowercase().as_str())
-                } else {
-                    allowed_set.contains(value)
-                }
-            };
-
-            let any_usable = keys
-                .iter()
-                .filter_map(|(key, shape)| string_values(args, key, *shape))
-                .any(|values| values.iter().any(|v| matches(v)));
-
-            if any_usable {
-                return Ok(());
-            }
-
-            let key_list = keys
-                .iter()
-                .map(|(key, shape)| format!("'{key}' ({})", shape.describe()))
-                .collect::<Vec<_>>()
-                .join(" or ");
-            let allowed_list = allowed
-                .iter()
-                .map(|v| format!("\"{v}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let found = keys
-                .iter()
-                .map(|(key, _)| format!("{key} = {}", describe(args, key)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            fail(format!(
-                "{key_list} must name at least one of [{allowed_list}] (found {found})"
-            ))
-        }
+        } => unmet_intersection(args, keys, allowed, *case_insensitive),
     }
+}
+
+/// Why `key` is not a non-empty array of strings in `args`.
+fn unmet_list(args: &toml::Table, key: &str) -> Option<String> {
+    match string_values(args, key, Shape::List) {
+        None => Some(format!(
+            "'{key}' is required and must be {} (it is {})",
+            Shape::List.describe(),
+            describe(args, key)
+        )),
+        Some(values) if values.is_empty() => Some(format!("'{key}' is empty, so the matcher has nothing to look for")),
+        Some(_) => None,
+    }
+}
+
+/// Why none of `keys` in `args` names an entry of `allowed`.
+fn unmet_intersection(
+    args: &toml::Table,
+    keys: &[(&str, Shape)],
+    allowed: &[&str],
+    case_insensitive: bool,
+) -> Option<String> {
+    let allowed_set: AHashSet<&str> = allowed.iter().copied().collect();
+    let matches = |value: &str| {
+        if case_insensitive {
+            allowed_set.contains(value.to_ascii_lowercase().as_str())
+        } else {
+            allowed_set.contains(value)
+        }
+    };
+
+    let any_usable = keys
+        .iter()
+        .filter_map(|(key, shape)| string_values(args, key, *shape))
+        .any(|values| values.iter().any(|v| matches(v)));
+    if any_usable {
+        return None;
+    }
+
+    let key_list = keys
+        .iter()
+        .map(|(key, shape)| format!("'{key}' ({})", shape.describe()))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let allowed_list = allowed
+        .iter()
+        .map(|v| format!("\"{v}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let found = keys
+        .iter()
+        .map(|(key, _)| format!("{key} = {}", describe(args, key)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "{key_list} must name at least one of [{allowed_list}] (found {found})"
+    ))
 }
 
 /// The string values under `key`, read in the `shape` its matcher reads it
@@ -476,13 +492,45 @@ attribute = "superuser"
     }
 
     #[test]
-    fn volatile_default_needs_a_function_list() {
-        assert_eq!(
-            validate_matcher_args("volatile_default_table_rewrite", &table(r#"functions = ["random"]"#)),
-            Ok(())
+    fn volatile_default_needs_a_function_list_and_a_mode() {
+        let matcher = "volatile_default_table_rewrite";
+        for mode in ["volatile", "unknown_volatility"] {
+            let args = table(&format!("mode = \"{mode}\"\nfunctions = [\"random\"]"));
+            assert_eq!(validate_matcher_args(matcher, &args), Ok(()), "{mode}");
+        }
+
+        let no_functions = validate_matcher_args(matcher, &table(r#"mode = "volatile""#))
+            .expect_err("the volatile functions are required");
+        assert!(
+            no_functions.reason.contains("'functions'"),
+            "reason: {}",
+            no_functions.reason
         );
-        assert!(validate_matcher_args("volatile_default_table_rewrite", &table("functions = []")).is_err());
-        assert!(validate_matcher_args("volatile_default_table_rewrite", &toml::Table::new()).is_err());
+        let empty_functions = validate_matcher_args(matcher, &table("mode = \"volatile\"\nfunctions = []"))
+            .expect_err("an empty list has nothing to look for");
+        assert!(
+            empty_functions.reason.contains("is empty"),
+            "reason: {}",
+            empty_functions.reason
+        );
+        assert!(validate_matcher_args(matcher, &toml::Table::new()).is_err());
+    }
+
+    #[test]
+    fn volatile_default_mode_must_be_one_the_matcher_has() {
+        let matcher = "volatile_default_table_rewrite";
+        let missing = validate_matcher_args(matcher, &table(r#"functions = ["random"]"#))
+            .expect_err("a rule without a mode reports nothing");
+        assert!(missing.reason.contains("'mode'"), "reason: {}", missing.reason);
+        assert!(
+            missing.reason.contains("\"unknown_volatility\""),
+            "reason: {}",
+            missing.reason
+        );
+        for mode in [r#"mode = "unknown""#, r#"mode = "Volatile""#, r#"mode = ["volatile"]"#] {
+            let args = table(&format!("{mode}\nfunctions = [\"random\"]"));
+            assert!(validate_matcher_args(matcher, &args).is_err(), "{mode}");
+        }
     }
 
     #[test]

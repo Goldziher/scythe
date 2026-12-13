@@ -4,7 +4,7 @@
   "category": "lint/security",
   "tags": ["lint", "migration", "prefer-bigint-over-int"],
   "schema_sql": [],
-  "query_sql": "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint CONSTRAINT accounts_pk PRIMARY KEY, name text)",
+  "query_sql": "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint PRIMARY KEY, name text)",
   "expected": {
     "success": true,
     "lint": {

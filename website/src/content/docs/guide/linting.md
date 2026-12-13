@@ -4,8 +4,8 @@ description: Scythe's 24 built-in lint rules plus sqruff integration for SQL sty
 ---
 
 Scythe includes 24 built-in lint rules plus sqruff integration for SQL style and formatting. The same
-`default_registry()` also carries the 42 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`,
-`SC-CHK01`), so `scythe lint` runs all 66 built-in rules together -- see [Audit](/scythe/guide/audit/)
+`default_registry()` also carries the 43 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`,
+`SC-CHK01`), so `scythe lint` runs all 67 built-in rules together -- see [Audit](/scythe/guide/audit/)
 for the audit-only catalog.
 
 The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of that 62. They
@@ -137,7 +137,7 @@ performance = "off"     # Disable all performance rules
 | `provenance` | `SC-PRV` | Check-time only: generated artifact vs. current schema/engine/backend/version. Not reachable from `scythe lint`. |
 | `drift` | `SC-DRF` | Check-time only: committed DDL vs. a live database. Not reachable from `scythe lint`. |
 
-`security` and `migration` between them cover 41 of the 66 built-in rules. `provenance` (11 rules) and
+`security` and `migration` between them cover 42 of the 67 built-in rules. `provenance` (11 rules) and
 `drift` (13 rules) are counted separately and only fire from `scythe check`; see the
 [lint rules reference](/scythe/reference/lint-rules/).
 

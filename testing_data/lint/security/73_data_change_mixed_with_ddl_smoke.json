@@ -1,6 +1,6 @@
 {
-  "name": "data_change_mixed_with_ddl_clean",
-  "description": "A lone ALTER TABLE ADD COLUMN should not trigger SC-MIG23 (the rule needs the per-file context of scythe audit and never fires under scythe lint)",
+  "name": "data_change_mixed_with_ddl_smoke",
+  "description": "Smoke fixture: SC-MIG23 needs the per-file context of scythe audit and never fires under scythe lint, so a lone ALTER TABLE ADD COLUMN reports nothing here; the rule is covered by the scythe-lint matcher tests and the scythe audit tests",
   "category": "lint/security",
   "tags": ["lint", "migration", "data-change-mixed-with-ddl"],
   "schema_sql": ["CREATE TABLE accounts (id bigint PRIMARY KEY)"],

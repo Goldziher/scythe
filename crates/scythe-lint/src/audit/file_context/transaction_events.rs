@@ -2,7 +2,8 @@
 //! changes that run after them.
 
 use sqlparser::ast::{
-    AlterTableOperation, FromTable, ObjectName, ObjectType, SetExpr, Statement, TableFactor, TableObject,
+    AlterTableOperation, CopySource, FromTable, Insert, LockTableMode, ObjectName, SetExpr, Statement, TableFactor,
+    TableObject,
 };
 
 use super::TransactionState;
@@ -11,7 +12,7 @@ use super::facts::{At, Lifetime};
 /// What a statement does to the transaction it runs in.
 #[derive(Debug, Clone)]
 pub(super) enum EventShape<'a> {
-    /// DDL on `table` that takes a lock which conflicts with writes, held until
+    /// DDL or a table lock on `table` that conflicts with writes, held until
     /// the transaction ends. `statement` names it for a message.
     Lock { table: &'a ObjectName, statement: String },
     /// An `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT` on `table`: it can
@@ -25,72 +26,144 @@ impl<'a> EventShape<'a> {
             Self::Lock { table, .. } | Self::DataChange { table } => table,
         }
     }
+
+    fn lock(table: &'a ObjectName, statement: String) -> Self {
+        Self::Lock { table, statement }
+    }
 }
 
 /// The locks `stmt` takes and the data change it makes, in the order they
 /// happen.
+///
+/// Only the table a statement names is followed. The referenced table that
+/// `ADD FOREIGN KEY` locks, the tables that `TRUNCATE ... CASCADE` truncates
+/// along with the named one, and the data a `DO` block, a `CALL` or a `SELECT`
+/// of a function changes are not seen.
 pub(super) fn shapes(stmt: &Statement) -> Vec<EventShape<'_>> {
     match stmt {
-        Statement::AlterTable(alter) if alter.operations.iter().any(blocks_writes) => vec![EventShape::Lock {
-            table: &alter.name,
-            statement: format!("ALTER TABLE {}", alter.name),
-        }],
-        Statement::CreateIndex(index) if !index.concurrently => vec![EventShape::Lock {
-            table: &index.table_name,
-            statement: format!("CREATE INDEX ON {}", index.table_name),
-        }],
-        Statement::Drop {
-            object_type: ObjectType::Table,
-            names,
-            ..
-        } => names
+        Statement::AlterTable(alter) if alter.operations.iter().any(blocks_writes) => {
+            vec![EventShape::lock(&alter.name, format!("ALTER TABLE {}", alter.name))]
+        }
+        Statement::CreateIndex(index) if !index.concurrently => vec![EventShape::lock(
+            &index.table_name,
+            format!("CREATE INDEX ON {}", index.table_name),
+        )],
+        Statement::Truncate(truncate) => truncate
+            .table_names
             .iter()
-            .map(|table| EventShape::Lock {
-                table,
-                statement: format!("DROP TABLE {table}"),
-            })
+            .map(|target| EventShape::lock(&target.name, format!("TRUNCATE {}", target.name)))
             .collect(),
-        _ => bulk_data_change_target(stmt)
-            .map(|table| EventShape::DataChange { table })
+        Statement::Lock(lock) if lock_blocks_writes(lock.lock_mode.as_ref()) => lock
+            .tables
+            .iter()
+            .map(|target| EventShape::lock(&target.name, format!("LOCK TABLE {}", target.name)))
+            .collect(),
+        _ => bulk_data_change(stmt)
+            .map(|change| EventShape::DataChange { table: change.table })
             .into_iter()
             .collect(),
     }
 }
 
-/// The table an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT` changes. A
-/// plain `INSERT ... VALUES` is not one: it is a few rows, not a backfill.
-pub fn bulk_data_change_target(stmt: &Statement) -> Option<&ObjectName> {
+/// What a statement does to the rows of the table it targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowWrite {
+    Update,
+    Delete,
+    Merge,
+    /// `INSERT` of the rows of a query that is not `VALUES`.
+    InsertSelect,
+    /// `INSERT ... VALUES` and `INSERT ... DEFAULT VALUES`: a few rows, not a
+    /// backfill.
+    InsertValues,
+}
+
+impl RowWrite {
+    /// The name of a write that can run for as long as the table is large;
+    /// `None` for a few rows.
+    fn bulk_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Update => Some("UPDATE"),
+            Self::Delete => Some("DELETE"),
+            Self::Merge => Some("MERGE"),
+            Self::InsertSelect => Some("INSERT ... SELECT"),
+            Self::InsertValues => None,
+        }
+    }
+
+    /// Whether the write can leave rows in the table.
+    fn puts_rows(self) -> bool {
+        self != Self::Delete
+    }
+}
+
+/// The table `stmt` inserts rows into, updates, merges into or deletes from,
+/// and which of them it does.
+fn row_write(stmt: &Statement) -> Option<(&ObjectName, RowWrite)> {
     match stmt {
-        Statement::Update(update) => relation_name(&update.table.relation),
-        Statement::Merge(merge) => relation_name(&merge.table),
+        Statement::Update(update) => table_factor_name(&update.table.relation).map(|table| (table, RowWrite::Update)),
+        Statement::Merge(merge) => table_factor_name(&merge.table).map(|table| (table, RowWrite::Merge)),
         Statement::Delete(delete) => match &delete.from {
-            FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
-                tables.first().and_then(|table| relation_name(&table.relation))
-            }
+            FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables
+                .first()
+                .and_then(|table| table_factor_name(&table.relation))
+                .map(|table| (table, RowWrite::Delete)),
         },
-        Statement::Insert(insert) => match (&insert.table, &insert.source) {
-            (TableObject::TableName(name), Some(source)) if !matches!(*source.body, SetExpr::Values(_)) => Some(name),
+        Statement::Insert(insert) => match &insert.table {
+            TableObject::TableName(name) => Some((name, insert_write(insert))),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// What kind of bulk data change `stmt` is, for a message.
-pub fn bulk_data_change_kind(stmt: &Statement) -> Option<&'static str> {
-    match stmt {
-        Statement::Update(_) => Some("UPDATE"),
-        Statement::Delete(_) => Some("DELETE"),
-        Statement::Merge(_) => Some("MERGE"),
-        Statement::Insert(_) => Some("INSERT ... SELECT"),
+fn insert_write(insert: &Insert) -> RowWrite {
+    match &insert.source {
+        Some(source) if !matches!(*source.body, SetExpr::Values(_)) => RowWrite::InsertSelect,
+        _ => RowWrite::InsertValues,
+    }
+}
+
+fn table_factor_name(factor: &TableFactor) -> Option<&ObjectName> {
+    match factor {
+        TableFactor::Table { name, .. } => Some(name),
         _ => None,
     }
 }
 
-fn relation_name(factor: &TableFactor) -> Option<&ObjectName> {
-    match factor {
-        TableFactor::Table { name, .. } => Some(name),
-        _ => None,
+/// An `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT`: the table it changes
+/// and which kind of change it is. A plain `INSERT ... VALUES` is not one: it
+/// is a few rows, not a backfill.
+#[derive(Debug, Clone, Copy)]
+pub struct BulkDataChange<'a> {
+    /// The table the statement changes.
+    pub table: &'a ObjectName,
+    /// `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT`, for a message.
+    pub kind: &'static str,
+}
+
+/// The bulk data change `stmt` is, when it is one.
+pub fn bulk_data_change(stmt: &Statement) -> Option<BulkDataChange<'_>> {
+    let (table, write) = row_write(stmt)?;
+    Some(BulkDataChange {
+        table,
+        kind: write.bulk_kind()?,
+    })
+}
+
+/// The table a statement that puts rows into one targets: `INSERT`, `UPDATE`,
+/// `MERGE` and `COPY ... FROM`.
+pub(super) fn populated_table(stmt: &Statement) -> Option<&ObjectName> {
+    match row_write(stmt) {
+        Some((table, write)) => write.puts_rows().then_some(table),
+        None => match stmt {
+            Statement::Copy {
+                source: CopySource::Table { table_name, .. },
+                to: false,
+                ..
+            } => Some(table_name),
+            _ => None,
+        },
     }
 }
 
@@ -98,7 +171,10 @@ fn relation_name(factor: &TableFactor) -> Option<&ObjectName> {
 /// takes `ACCESS EXCLUSIVE` unless its documentation says otherwise: `ADD
 /// FOREIGN KEY` takes `SHARE ROW EXCLUSIVE`, which still blocks writers;
 /// `VALIDATE CONSTRAINT`, `ATTACH PARTITION` and `SET` / `RESET (storage
-/// parameter)` take `SHARE UPDATE EXCLUSIVE`, which does not.
+/// parameter)` take `SHARE UPDATE EXCLUSIVE`, which does not. `ALTER COLUMN ...
+/// SET STATISTICS`, `CLUSTER ON` and `SET WITHOUT CLUSTER` take it too; the
+/// parser reads none of the three, so a statement that holds one is never a
+/// lock here.
 fn blocks_writes(operation: &AlterTableOperation) -> bool {
     !matches!(
         operation,
@@ -108,6 +184,22 @@ fn blocks_writes(operation: &AlterTableOperation) -> bool {
             | AlterTableOperation::SetOptionsParens { .. }
             | AlterTableOperation::ResetOptions { .. }
     )
+}
+
+/// Whether `LOCK TABLE` in `mode` conflicts with the `ROW EXCLUSIVE` lock that
+/// `INSERT`, `UPDATE` and `DELETE` take: `SHARE` and the modes above it do,
+/// `ACCESS SHARE`, `ROW SHARE`, `ROW EXCLUSIVE` and `SHARE UPDATE EXCLUSIVE` do
+/// not. Without a mode the lock is `ACCESS EXCLUSIVE`.
+fn lock_blocks_writes(mode: Option<&LockTableMode>) -> bool {
+    mode.is_none_or(|mode| {
+        matches!(
+            mode,
+            LockTableMode::Share
+                | LockTableMode::ShareRowExclusive
+                | LockTableMode::Exclusive
+                | LockTableMode::AccessExclusive
+        )
+    })
 }
 
 /// An event of a transaction: a lock it took, or a data change it made.

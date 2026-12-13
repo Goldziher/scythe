@@ -16,6 +16,10 @@
 //! `ALTER TABLE` statement (PostgreSQL then still scans). A check that is
 //! `NOT VALID` and not yet validated does not count. A column added to a table
 //! that already existed is not exempt: its rows are scanned all the same.
+//!
+//! PostgreSQL drops the table constraints that involve a column when it drops
+//! the column, so a check on a dropped column proves nothing about a column
+//! added later under the same name; a renamed column keeps its check.
 
 use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Ident, Statement};
 
@@ -221,6 +225,61 @@ mod tests {
             "{ADD_CHECK}\n{VALIDATE}\nALTER TABLE accounts RENAME TO members;\nALTER TABLE members ALTER COLUMN email SET NOT NULL;"
         );
         assert!(found(&sql).is_empty());
+    }
+
+    #[test]
+    fn fires_when_the_proved_column_was_dropped_and_added_again() {
+        let sql = format!(
+            "{ADD_CHECK}\n{VALIDATE}\nALTER TABLE accounts DROP COLUMN email;\nALTER TABLE accounts ADD COLUMN email text;\n{SET_NOT_NULL}"
+        );
+        assert_eq!(found(&sql), email_of_accounts());
+    }
+
+    #[test]
+    fn fires_when_a_column_the_check_joins_with_and_was_dropped() {
+        let sql = "ALTER TABLE accounts ADD CONSTRAINT accounts_ok CHECK (email IS NOT NULL AND name IS NOT NULL) NOT VALID;\n\
+                   ALTER TABLE accounts VALIDATE CONSTRAINT accounts_ok;\n\
+                   ALTER TABLE accounts DROP COLUMN name;\n\
+                   ALTER TABLE accounts ALTER COLUMN email SET NOT NULL;";
+        assert_eq!(found(sql), email_of_accounts());
+    }
+
+    #[test]
+    fn silent_when_another_column_was_dropped() {
+        let sql = format!("{ADD_CHECK}\n{VALIDATE}\nALTER TABLE accounts DROP COLUMN name;\n{SET_NOT_NULL}");
+        assert!(found(&sql).is_empty());
+    }
+
+    #[test]
+    fn silent_when_the_drop_of_the_proved_column_was_rolled_back() {
+        let sql = format!(
+            "{ADD_CHECK}\n{VALIDATE}\nBEGIN;\nSAVEPOINT s;\nALTER TABLE accounts DROP COLUMN email;\nROLLBACK TO s;\n{SET_NOT_NULL}"
+        );
+        assert!(found(&sql).is_empty());
+    }
+
+    #[test]
+    fn silent_for_a_renamed_column_that_keeps_its_check() {
+        let sql = format!(
+            "{ADD_CHECK}\n{VALIDATE}\nALTER TABLE accounts RENAME COLUMN email TO contact;\nALTER TABLE accounts ALTER COLUMN contact SET NOT NULL;"
+        );
+        assert!(found(&sql).is_empty());
+    }
+
+    #[test]
+    fn fires_for_a_column_added_under_the_old_name_of_a_renamed_one() {
+        let sql = format!(
+            "{ADD_CHECK}\n{VALIDATE}\nALTER TABLE accounts RENAME COLUMN email TO contact;\nALTER TABLE accounts ADD COLUMN email text;\n{SET_NOT_NULL}"
+        );
+        assert_eq!(found(&sql), email_of_accounts());
+    }
+
+    #[test]
+    fn fires_for_a_renamed_column_whose_check_was_never_validated() {
+        let sql = format!(
+            "{ADD_CHECK}\nALTER TABLE accounts RENAME COLUMN email TO contact;\nALTER TABLE accounts ALTER COLUMN contact SET NOT NULL;"
+        );
+        assert_eq!(found(&sql), vec![("accounts".to_string(), "contact".to_string())]);
     }
 
     #[test]

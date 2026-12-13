@@ -75,10 +75,10 @@ impl RuleRegistry {
     /// apply to `dialect`.
     ///
     /// This is the count `scythe audit` needs to stop reporting a clean bill
-    /// of health it did not earn (#167): 35 of the 42 canonical audit rules
+    /// of health it did not earn (#167): 36 of the 43 canonical audit rules
     /// declare `dialects = ["postgres"]`, so an audit of a MySQL project runs
     /// 7 rules, finds nothing, and prints "No findings" — indistinguishable,
-    /// to the reader, from 42 rules running and finding nothing.
+    /// to the reader, from 43 rules running and finding nothing.
     ///
     /// Derived from [`LintRule::is_applicable_to`], the same predicate the
     /// rules gate themselves on, so what is counted here and what is skipped
@@ -180,7 +180,7 @@ pub fn default_registry() -> RuleRegistry {
 /// to offer. Putting them in the default registry would have
 /// `scythe audit --list-rules` (via `load_registry_for_discovery`) and
 /// `scythe lint` advertise eleven rules that neither command can ever emit,
-/// and would move the documented "66 built-in rules" figure (58 before
+/// and would move the documented "67 built-in rules" figure (58 before
 /// `SC-PARSE03`, #152/#167) that appears across the README, the website, and
 /// the skills bundle.
 ///
@@ -338,13 +338,13 @@ mod tests {
         assert_eq!(reg.active_rules().len(), 1);
     }
 
-    /// 24 SQL lint rules (23 plus `SC-PARSE03`) + 42 canonical audit rules: the
-    /// "66 built-in rules" figure quoted across the README and the website. It
+    /// 24 SQL lint rules (23 plus `SC-PARSE03`) + 43 canonical audit rules: the
+    /// "67 built-in rules" figure quoted across the README and the website. It
     /// moves only when a rule a user can actually trigger is added or removed.
     #[test]
-    fn default_registry_has_66_rules() {
+    fn default_registry_has_67_rules() {
         let reg = default_registry();
-        assert_eq!(reg.rules.len(), 66);
+        assert_eq!(reg.rules.len(), 67);
     }
 
     /// `all_rules` is the source `scythe audit --list-rules` and `--explain`
@@ -373,8 +373,8 @@ mod tests {
         );
         assert_eq!(
             all_ids.len(),
-            66,
-            "the default registry now holds 66 built-in rules (58 + SC-PARSE03, #152/#167, + SC-MIG21..27)"
+            67,
+            "the default registry now holds 67 built-in rules (58 + SC-PARSE03, #152/#167, + SC-MIG21..27 + SC-MIG39)"
         );
     }
 
@@ -823,28 +823,28 @@ mod tests {
     /// gaining or losing a `dialects` restriction must be a deliberate,
     /// visible change.
     #[test]
-    fn canonical_rules_gated_to_postgres_is_35_of_66() {
+    fn canonical_rules_gated_to_postgres_is_36_of_67() {
         let reg = default_registry();
 
         let skipped_on_mysql = reg.rules_inapplicable_to(SqlDialect::MySQL);
         assert_eq!(
             skipped_on_mysql.len(),
-            35,
-            "35 canonical audit rules declare dialects = [\"postgres\"]"
+            36,
+            "36 canonical audit rules declare dialects = [\"postgres\"]"
         );
         assert!(
             reg.rules_inapplicable_to(SqlDialect::PostgreSQL).is_empty(),
             "no rule is gated away from PostgreSQL"
         );
 
-        // ~keep 66 registered, of which 64 are on by default (SC-A02 and SC-C01
+        // ~keep 67 registered, of which 65 are on by default (SC-A02 and SC-C01
         // default to `Off`; SC-PARSE03 defaults to `Warn`, so it counts as
-        // on), of which 35 are PostgreSQL-gated.
-        assert_eq!(reg.active_rules().len(), 64);
+        // on), of which 36 are PostgreSQL-gated.
+        assert_eq!(reg.active_rules().len(), 65);
         let active_on_mysql = reg.active_rules().len() - skipped_on_mysql.len();
         assert_eq!(
             active_on_mysql, 29,
-            "a MySQL audit runs 29 of the 64 on-by-default rules; that gap is what the summary must disclose"
+            "a MySQL audit runs 29 of the 65 on-by-default rules; that gap is what the summary must disclose"
         );
     }
 

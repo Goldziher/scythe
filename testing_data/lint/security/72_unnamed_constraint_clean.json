@@ -1,6 +1,6 @@
 {
   "name": "unnamed_constraint_clean",
-  "description": "A named CHECK constraint added NOT VALID should not trigger SC-MIG21",
+  "description": "A CHECK constraint that carries a CONSTRAINT name should not trigger SC-MIG21",
   "category": "lint/security",
   "tags": ["lint", "migration", "unnamed-constraint"],
   "schema_sql": ["CREATE TABLE accounts (id bigint PRIMARY KEY, balance bigint)"],

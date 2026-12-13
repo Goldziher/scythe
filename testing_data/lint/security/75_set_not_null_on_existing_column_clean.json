@@ -1,6 +1,6 @@
 {
   "name": "set_not_null_on_existing_column_clean",
-  "description": "Adding the NOT VALID check that starts the safe sequence should not trigger SC-MIG24",
+  "description": "Adding the NOT VALID check that is the first step of the safe sequence is not a SET NOT NULL and should not trigger SC-MIG24; the validated-check exemption needs the per-file context of scythe audit and is covered by the scythe-lint matcher tests",
   "category": "lint/security",
   "tags": ["lint", "migration", "set-not-null-on-existing-column"],
   "schema_sql": ["CREATE TABLE accounts (id bigint PRIMARY KEY, email text)"],

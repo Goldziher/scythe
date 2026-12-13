@@ -16,9 +16,12 @@
 //!   earlier statements of the file created, found under the schema an
 //!   unqualified name resolves to;
 //! - the validated `CHECK (col IS NOT NULL)` constraints the file added, which
-//!   let `SET NOT NULL` skip its scan, and the locks that DDL on tables the
-//!   file did not create holds in the transaction until its bulk data changes
-//!   run ([`FileContext::lock_held_before`]).
+//!   let `SET NOT NULL` skip its scan, and the locks that an `ALTER TABLE`, a
+//!   `CREATE INDEX`, a `TRUNCATE` or a `LOCK TABLE` on a table the file did not
+//!   create holds in the transaction until its bulk data changes run
+//!   ([`FileContext::lock_held_before`]);
+//! - the functions the file created, and whether it declared them `IMMUTABLE`
+//!   or `STABLE` ([`FileContext::non_volatile_function_created_before`]).
 //!
 //! A migration file with a dbmate (`-- migrate:up`, `-- migrate:down`), goose
 //! (`-- +goose Up`, `-- +goose Down`), sql-migrate (`-- +migrate Up`,
@@ -67,7 +70,7 @@ use sqlparser::ast::{Ident, ObjectName};
 pub use facts::{AddedEnumValue, TableColumn};
 pub use markers::MigrationTransaction;
 pub use names::{ObjectKey, QualifiedName, SearchPath};
-pub use transaction_events::{bulk_data_change_kind, bulk_data_change_target};
+pub use transaction_events::{BulkDataChange, bulk_data_change};
 
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
@@ -343,10 +346,22 @@ impl FileContext {
         self.facts.proves_not_null(&state.at(index), &key, column, dropped)
     }
 
+    /// Whether a function named `name` was created before statement `index`
+    /// (by `CREATE FUNCTION`, not dropped or rolled back since) and every
+    /// function of that name the file created is declared `IMMUTABLE` or
+    /// `STABLE`. A function created without a volatility is `VOLATILE`.
+    pub fn non_volatile_function_created_before(&self, name: &ObjectName, index: usize) -> bool {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+            return false;
+        };
+        self.facts.creates_non_volatile_function(&state.at(index), &key)
+    }
+
     /// The statement whose lock the transaction of statement `index` holds
     /// since before it, with no bulk data change between them: an `ALTER
-    /// TABLE`, `CREATE INDEX` or `DROP TABLE` on a table the file did not
-    /// create. `None` outside a transaction.
+    /// TABLE`, `CREATE INDEX`, `TRUNCATE` or `LOCK TABLE` on a table the file
+    /// did not create, whose lock conflicts with writes. `None` outside a
+    /// transaction.
     pub fn lock_held_before(&self, index: usize) -> Option<&str> {
         let state = self.state(index)?;
         self.facts.held_lock(&state.at(index))
@@ -453,6 +468,12 @@ impl<'a> StatementScope<'a> {
     /// scan ([`FileContext::check_proves_not_null`]).
     pub fn check_proves_not_null(&self, table: &ObjectName, column: &Ident, dropped: &[Ident]) -> bool {
         self.file.check_proves_not_null(table, column, dropped, self.index)
+    }
+
+    /// Whether the file created a function named `name` earlier and declared it
+    /// `IMMUTABLE` or `STABLE` ([`FileContext::non_volatile_function_created_before`]).
+    pub fn non_volatile_function_created_earlier(&self, name: &ObjectName) -> bool {
+        self.file.non_volatile_function_created_before(name, self.index)
     }
 
     /// The statement whose lock this statement's transaction holds
