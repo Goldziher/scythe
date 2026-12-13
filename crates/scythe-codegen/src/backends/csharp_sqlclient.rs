@@ -123,8 +123,9 @@ impl CodegenBackend for CsharpSqlClientBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_pg_placeholders(
+        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_placeholders(
             &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
         let mut out = String::new();
@@ -339,8 +340,9 @@ impl CodegenBackend for CsharpSqlClientBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_pg_placeholders(
+        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_placeholders(
             &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
 

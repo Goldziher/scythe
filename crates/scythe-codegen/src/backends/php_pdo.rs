@@ -319,8 +319,10 @@ impl CodegenBackend for PhpPdoBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let cleaned_sql =
             super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
-        let sql =
-            crate::sql_literal::escape_php_single_quoted(&super::rewrite_pg_placeholders(&cleaned_sql, |position| {
+        let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
+            &cleaned_sql,
+            self.sql_dialect(),
+            |position| {
                 let placeholder = format!(":p{position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
                 if self.manifest.backend.engine == "postgresql" {
@@ -333,7 +335,8 @@ impl CodegenBackend for PhpPdoBackend {
                 } else {
                     placeholder
                 }
-            }));
+            },
+        ));
         let mut out = String::new();
 
         if matches!(analyzed.command, QueryCommand::Batch) {
@@ -545,8 +548,10 @@ impl CodegenBackend for PhpPdoBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let cleaned_sql =
             super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
-        let sql =
-            crate::sql_literal::escape_php_single_quoted(&super::rewrite_pg_placeholders(&cleaned_sql, |position| {
+        let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
+            &cleaned_sql,
+            self.sql_dialect(),
+            |position| {
                 let placeholder = format!(":p{position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
                 param
@@ -555,7 +560,8 @@ impl CodegenBackend for PhpPdoBackend {
                     .map_or(placeholder.clone(), |sql_type| {
                         format!("{placeholder}::text::{sql_type}")
                     })
-            }));
+            },
+        ));
         let mut out = String::new();
 
         let param_list = params

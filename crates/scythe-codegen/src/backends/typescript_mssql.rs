@@ -198,8 +198,9 @@ impl CodegenBackend for TypescriptMssqlBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(
             &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
 
@@ -489,7 +490,9 @@ impl CodegenBackend for TypescriptMssqlBackend {
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(&sql_clean, |n| format!("@p{n}")));
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
+            format!("@p{n}")
+        }));
 
         let param_list = params
             .iter()
@@ -656,8 +659,9 @@ impl TypescriptMssqlBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(
             &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
 
@@ -883,7 +887,9 @@ impl TypescriptMssqlBackend {
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
-        let sql = escape_ts_template_literal(&super::rewrite_pg_placeholders(&sql_clean, |n| format!("@p{n}")));
+        let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
+            format!("@p{n}")
+        }));
 
         let sig_params: Vec<(String, String)> = std::iter::once(("pool".to_string(), POOL_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
@@ -958,6 +964,7 @@ impl TypescriptMssqlBackend {
 mod tests {
     use super::TypescriptMssqlBackend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::id_param;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1074,7 +1081,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1551,7 +1558,7 @@ mod tests {
             "`:one` must not be nullable; got:\n{one_fn}"
         );
         assert!(
-            one_fn.contains("export async function getSession(pool) {"),
+            one_fn.contains("export async function getSession(pool, id) {"),
             "got:\n{one_fn}"
         );
         assert!(one_fn.contains("const row = result.recordset[0];"), "got:\n{one_fn}");

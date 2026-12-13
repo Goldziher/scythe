@@ -1008,6 +1008,7 @@ impl TypescriptDuckdbBackend {
 mod tests {
     use super::{TypescriptDuckdbBackend, resolve_type};
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::id_param;
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1124,7 +1125,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1659,7 +1660,7 @@ mod tests {
             "`:one` must not be nullable; got:\n{query_fn}"
         );
         assert!(
-            query_fn.contains("export async function getSession(conn) {"),
+            query_fn.contains("export async function getSession(conn, id) {"),
             "got:\n{query_fn}"
         );
         assert!(

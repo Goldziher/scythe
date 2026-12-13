@@ -27,7 +27,7 @@ these docs refers to the 58; the two check-time families are always stated separ
 | `SC-S04` | `unused-params` | Declared parameter placeholders ($N) not all used | Warn |
 | `SC-S05` | `missing-returning` | DML with :one/:many command should have a RETURNING clause (`:opt` does not trigger this rule) | Warn |
 | `SC-S06` | `ambiguous-column-in-join` | SELECT with JOIN has unqualified column references | Warn |
-| `SC-S07` | `unbound-sql-param` | SQL placeholder $N present in query body but absent from the generated parameter signature | Error |
+| `SC-S07` | `unbound-sql-param` | SQL placeholder $N present in query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed | Error |
 
 ### Codegen
 
