@@ -176,7 +176,7 @@ The `SC-PARSE*` rules report SQL scythe could not parse or analyse. Each fires f
 | `SC-PARSE04` | `unanalysed-statement` | `scythe audit` only | A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading keywords and not examined by any rule | Warn |
 
 `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` are not produced through `check_query`, so they live in their
-own registry (category `parse`) and are not part of the 62. `SC-PARSE03` inspects a query that parsed and
+own registry (category `parse`) and are not part of the 67. `SC-PARSE03` inspects a query that parsed and
 analysed, so it sits in the default registry like every other query rule (category `codegen`).
 `scythe audit --list-rules` and `--explain` list `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, but not
 `SC-PARSE02`: audit never runs the analyzer. `scythe audit` itself fires only `SC-PARSE01` and `SC-PARSE04`.

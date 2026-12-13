@@ -104,9 +104,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or a `LOCK TABLE` in a mode that blocks writers (`SHARE` and stronger; no mode means `ACCESS EXCLUSIVE`)
   on a table the file did not create (issue #336). Only the first data change after the DDL is
   reported, and the message names the DDL statement. `ALTER TABLE` forms that take only `SHARE UPDATE
-  EXCLUSIVE` (`VALIDATE CONSTRAINT`, `ATTACH PARTITION`, `SET` / `RESET (storage parameter)`,
+  EXCLUSIVE` (`VALIDATE CONSTRAINT`, `ATTACH PARTITION` on the parent, `SET` / `RESET (storage parameter)`,
   `ALTER COLUMN ... SET STATISTICS`, `CLUSTER ON`, `SET WITHOUT CLUSTER`), a `DROP TABLE`, a `LOCK TABLE` in a
-  weaker mode, tables the file created, seed `INSERT ... VALUES` and autocommit statements are exempt. Not
+  weaker mode, tables the file created, seed `INSERT ... VALUES` or constant `INSERT ... SELECT` without a
+  `FROM` clause, and autocommit statements are exempt. `ATTACH PARTITION` also takes `ACCESS EXCLUSIVE` on the
+  attached table, which a later data change on it hits. Not
   seen: a `DROP INDEX` lock, data changes made by `DO`, `CALL` or `SELECT fn()`, and tables locked only
   through a foreign key or `CASCADE`.
 - SC-MIG24 set-not-null-on-existing-column (warn): `ALTER COLUMN ... SET NOT NULL`, which scans the table
@@ -123,7 +125,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listed volatile function (`clock_timestamp()`, `random()`, `gen_random_uuid()`, `nextval(...)`, also
   nested in a cast or operator), a stored generated column, an identity column or a `serial` column, each of
   which rewrites the table (issue #338). Constant and stable defaults (`false`, `now()`,
-  `current_timestamp`) are catalog-only on PostgreSQL 11 and later and are not reported. The volatile
+  `current_timestamp`) are catalog-only on PostgreSQL 11 and later and are not reported. A column of a domain
+  type with constraints (`CREATE DOMAIN ... CHECK` / `NOT NULL` in the file; a domain the file did not create
+  counts as constrained) is reported, since it scans or rewrites the table. A column added to an empty table
+  the file created is exempt. The volatile
   functions are the rule's `functions` list; the matcher takes a required `mode = "volatile"`.
 - SC-MIG39 default-of-unknown-volatility (warn, postgres): `ADD COLUMN` whose `DEFAULT` calls a function
   that is not on SC-MIG25's volatile list, not on the rule's `non_volatile_functions` list (`now()`,
@@ -133,17 +138,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scythe lint` there is no file context, so a function created in the file counts as unknown. Functions
   the file created are tracked by schema and signature: a call is judged by the overload its argument count
   selects (defaults and `VARIADIC` counted), overloads of one arity are told apart by explicit casts
-  (`f(x::int)`), and when the call does not settle it (a named argument, an untyped literal) every
-  overload that could take it must be `IMMUTABLE` or `STABLE`. `CREATE OR REPLACE` replaces only the
+  (`f(x::int)`), and when the call does not settle it (an untyped literal) every
+  overload that could take it must be `IMMUTABLE` or `STABLE`, and a call with a named argument is not
+  matched to a signature, so every overload of the name must be. A column added to an empty table the file
+  created is exempt. `CREATE OR REPLACE` replaces only the
   overload of the same input types, `ALTER FUNCTION ... IMMUTABLE | STABLE | VOLATILE`, `RENAME TO` and
   `SET SCHEMA` and `DROP FUNCTION f(types)` follow the overload they name, and an `ALTER` or `DROP` of a
   function or routine the parser cannot read (`ALTER ROUTINE`, `DROP ROUTINE`) makes the file forget every
   function of the names it mentions. A qualified call (`billing.f()`) is judged only by functions of that
   schema. Not followed: `ALTER ... DEPENDS ON EXTENSION`, ownership changes, implicit argument
   conversions between overloads of one arity, and `pg_catalog` functions the file shadows.
-- `FileContext` also tracks the validated `CHECK (col IS NOT NULL)` constraints, the functions the file
-  created and the locks and bulk data changes of a transaction (`FileContext::check_proves_not_null`,
-  `FileContext::lock_held_before`, `FileContext::non_volatile_function_created_before`, and the
+- `FileContext` also tracks the validated `CHECK (col IS NOT NULL)` constraints, the functions and the
+  domains with constraints the file created and the locks and bulk data changes of a transaction (`FileContext::check_proves_not_null`,
+  `FileContext::lock_held_before`, `FileContext::non_volatile_function_created_before`,
+  `FileContext::constrained_domain_created_before`, and the
   `StatementScope` forms), and `scythe_lint::audit::file_context::bulk_data_change` names the table and
   kind (`BulkDataChange`) of an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT`.
 

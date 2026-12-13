@@ -1,17 +1,20 @@
 //! Objects, columns and constraints that earlier statements of the file
 //! created, and the statement spans a rollback undoes.
 
-use std::ops::ControlFlow;
+mod domains;
+mod functions;
+mod not_null_checks;
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterFunction, AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation,
-    AlterTableOperation, AlterType, AlterTypeOperation, AlterView, AlterViewOperation, BinaryOperator, CheckConstraint,
-    CreateFunction, CreateTable, CreateTableLikeKind, DataType, DropFunction, Expr, FunctionBehavior, FunctionDesc,
-    Ident, ObjectName, ObjectType, RenameTableNameKind, Statement, TableConstraint, Visit, Visitor,
+    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, AlterView, AlterViewOperation,
+    CreateTable, CreateTableLikeKind, DataType, Ident, ObjectName, ObjectType, RenameTableNameKind, Statement,
+    TableConstraint,
 };
 
+use self::domains::CreatedDomain;
+use self::functions::CreatedFunction;
+use self::not_null_checks::NotNullCheck;
 use super::TransactionState;
-use super::functions::{CallArgs, Candidate, FunctionSignature, is_non_volatile_call};
 use super::names::{ObjectKey, QualifiedName, SearchPath};
 use super::statement_text::{Step, UnparsedEffect};
 use super::transaction_events::{self, TransactionEvent, populated_table};
@@ -232,55 +235,6 @@ pub(super) struct NotValidConstraint {
     pub(super) life: Lifetime,
 }
 
-/// A `CHECK` constraint whose expression is false for a row where one of
-/// `columns` is `NULL`, which lets `SET NOT NULL` skip its table scan once the
-/// constraint is validated (PostgreSQL 12 and later).
-#[derive(Debug, Clone)]
-pub(super) struct NotNullCheck {
-    pub(super) table: QualifiedName,
-    /// The constraint's name, case-folded; `None` for an unnamed one.
-    name: Option<String>,
-    /// The case-folded names of the columns the check proves non-null.
-    columns: Vec<String>,
-    /// The case-folded names of every column the expression refers to (the
-    /// columns it proves non-null included). PostgreSQL drops the constraint
-    /// when any of them is dropped.
-    referenced: Vec<String>,
-    /// The constraint was added valid or has been validated since.
-    validated: bool,
-    pub(super) life: Lifetime,
-}
-
-impl NotNullCheck {
-    /// The check once its column `from` is named `to`, holding from `life`.
-    fn with_renamed_column(&self, from: &str, to: &str, life: Lifetime) -> Self {
-        let rename = |names: &[String]| -> Vec<String> {
-            names
-                .iter()
-                .map(|column| if column == from { to.to_string() } else { column.clone() })
-                .collect()
-        };
-        Self {
-            columns: rename(&self.columns),
-            referenced: rename(&self.referenced),
-            life,
-            ..self.clone()
-        }
-    }
-}
-
-/// A function created by a statement of the file, one overload of its name.
-#[derive(Debug, Clone)]
-struct CreatedFunction {
-    name: QualifiedName,
-    signature: FunctionSignature,
-    /// The function is `IMMUTABLE` or `STABLE`: its `CREATE` declared it so, or
-    /// an `ALTER FUNCTION` since made it. A function created without a
-    /// volatility is `VOLATILE`.
-    non_volatile: bool,
-    life: Lifetime,
-}
-
 /// A value added with `ALTER TYPE ... ADD VALUE`.
 #[derive(Debug, Clone)]
 pub struct AddedEnumValue {
@@ -303,6 +257,7 @@ pub(super) struct Facts {
     pub(super) not_valid_constraints: Vec<NotValidConstraint>,
     not_null_checks: Vec<NotNullCheck>,
     functions: Vec<CreatedFunction>,
+    domains: Vec<CreatedDomain>,
     pub(super) enum_values: Vec<AddedEnumValue>,
     events: Vec<TransactionEvent>,
 }
@@ -319,6 +274,7 @@ impl Facts {
             not_valid_constraints: Vec::new(),
             not_null_checks: Vec::new(),
             functions: Vec::new(),
+            domains: Vec::new(),
             enum_values: Vec::new(),
             events: Vec::new(),
         }
@@ -350,6 +306,8 @@ impl Facts {
                     }
                 }
             }
+            Statement::CreateDomain(create) => self.record_create_domain(at, create),
+            Statement::DropDomain(dropped) => self.drop_domain(at, dropped),
             Statement::CreateFunction(create) => self.record_create_function(at, create),
             Statement::DropFunction(dropped) => self.drop_functions(at, dropped),
             Statement::AlterFunction(alter) => self.alter_function(at, alter),
@@ -374,6 +332,7 @@ impl Facts {
             Step::Unparsed(UnparsedEffect::MovesType { name, schema }) => self.move_type_to_schema(at, name, schema),
             Step::Unparsed(UnparsedEffect::MovesUnknown { names }) => self.forget_names(at, names),
             Step::Unparsed(UnparsedEffect::ChangesFunctions { names }) => self.forget_functions_named(at, names),
+            Step::Unparsed(UnparsedEffect::CreatesDomain { name }) => self.record_unparsed_domain(at, name),
             Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
         }
     }
@@ -432,6 +391,7 @@ impl Facts {
             .chain(self.not_valid_constraints.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_null_checks.iter_mut().map(|fact| &mut fact.life))
             .chain(self.functions.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.domains.iter_mut().map(|fact| &mut fact.life))
             .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life))
             .chain(self.events.iter_mut().map(|fact| fact.life_mut()));
         for life in lifetimes {
@@ -725,185 +685,6 @@ impl Facts {
         }
     }
 
-    fn push_not_null_check(&mut self, at: &At<'_>, table: QualifiedName, check: &CheckConstraint, not_valid: bool) {
-        let columns = not_null_columns(&check.expr);
-        if columns.is_empty() {
-            return;
-        }
-        self.not_null_checks.push(NotNullCheck {
-            table,
-            name: check
-                .name
-                .as_ref()
-                .map(|name| ObjectKey::from_ident(name).name().to_string()),
-            columns,
-            referenced: referenced_columns(&check.expr),
-            validated: !not_valid && check.enforced != Some(false),
-            life: Lifetime::new(at),
-        });
-    }
-
-    /// `VALIDATE CONSTRAINT name`: the check of that name is a validated one from
-    /// the next statement on.
-    fn validate_not_null_check(&mut self, at: &At<'_>, table: &ObjectKey, name: &Ident) {
-        let name = ObjectKey::from_ident(name);
-        let validated: Vec<NotNullCheck> = self
-            .not_null_checks
-            .iter()
-            .filter(|check| {
-                !check.validated
-                    && check.name.as_deref() == Some(name.name())
-                    && check.life.visible_at(at.index, at.section)
-                    && at.path.refers_to(table, &check.table)
-            })
-            .map(|check| NotNullCheck {
-                validated: true,
-                life: Lifetime::new(at),
-                ..check.clone()
-            })
-            .collect();
-        self.not_null_checks.extend(validated);
-    }
-
-    /// `DROP CONSTRAINT name`: the check of that name no longer proves anything.
-    fn drop_not_null_check(&mut self, at: &At<'_>, table: &ObjectKey, name: &Ident) {
-        let name = ObjectKey::from_ident(name);
-        for check in &mut self.not_null_checks {
-            if check.name.as_deref() == Some(name.name())
-                && check.life.visible_at(at.index, at.section)
-                && at.path.refers_to(table, &check.table)
-            {
-                check.life.remove(at.index);
-            }
-        }
-    }
-
-    /// Whether a validated check, that the same statement does not drop (the
-    /// names in `dropped`), proves `column` of `table` is never `NULL` at `at`.
-    pub(super) fn proves_not_null(&self, at: &At<'_>, table: &ObjectKey, column: &Ident, dropped: &[Ident]) -> bool {
-        let column = ObjectKey::from_ident(column);
-        let dropped: Vec<ObjectKey> = dropped.iter().map(ObjectKey::from_ident).collect();
-        self.not_null_checks.iter().any(|check| {
-            check.validated
-                && check.life.visible_at(at.index, at.section)
-                && at.path.refers_to(table, &check.table)
-                && check.columns.iter().any(|name| name == column.name())
-                && !dropped.iter().any(|name| check.name.as_deref() == Some(name.name()))
-        })
-    }
-
-    /// `CREATE [OR REPLACE] FUNCTION`: remember the function, its signature and
-    /// whether the statement declared it `IMMUTABLE` or `STABLE`. A function of
-    /// the same name and input argument types that the file created before is
-    /// replaced. A name the search path cannot place is not recorded.
-    fn record_create_function(&mut self, at: &At<'_>, create: &CreateFunction) {
-        let Some(name) = ObjectKey::from_object_name(&create.name).and_then(|key| at.path.resolve(&key)) else {
-            return;
-        };
-        let signature = FunctionSignature::from_args(create.args.as_deref());
-        for function in &mut self.functions {
-            if function.name == name
-                && function.signature.same_identity(&signature)
-                && function.life.visible_at(at.index, at.section)
-            {
-                function.life.remove(at.index);
-            }
-        }
-        self.functions.push(CreatedFunction {
-            name,
-            signature,
-            non_volatile: matches!(
-                create.behavior,
-                Some(FunctionBehavior::Immutable | FunctionBehavior::Stable)
-            ),
-            life: Lifetime::new(at),
-        });
-    }
-
-    /// `DROP FUNCTION`: the functions of each dropped name go; with an argument
-    /// list, only the one with those input argument types.
-    fn drop_functions(&mut self, at: &At<'_>, dropped: &DropFunction) {
-        for described in &dropped.func_desc {
-            for index in self.described_functions(at, described) {
-                self.functions[index].life.remove(at.index);
-            }
-        }
-    }
-
-    /// `ALTER FUNCTION`: a rename, a move to another schema or a new volatility
-    /// applies to the function the statement describes (every overload of the
-    /// name without an argument list), from the next statement on. An aggregate
-    /// and the other operations (owner, extension dependency, other actions)
-    /// change nothing the file tracks.
-    fn alter_function(&mut self, at: &At<'_>, alter: &AlterFunction) {
-        if !matches!(alter.kind, AlterFunctionKind::Function) {
-            return;
-        }
-        for index in self.described_functions(at, &alter.function) {
-            let Some(altered) = altered_function(&self.functions[index], &alter.operation) else {
-                continue;
-            };
-            self.functions[index].life.remove(at.index);
-            self.functions.push(CreatedFunction {
-                life: Lifetime::new(at),
-                ..altered
-            });
-        }
-    }
-
-    /// The indexes of the functions the file created that `described` names and
-    /// that hold at `at`.
-    fn described_functions(&self, at: &At<'_>, described: &FunctionDesc) -> Vec<usize> {
-        let Some(key) = ObjectKey::from_object_name(&described.name) else {
-            return Vec::new();
-        };
-        let signature = described
-            .args
-            .as_deref()
-            .map(|args| FunctionSignature::from_args(Some(args)));
-        self.functions
-            .iter()
-            .enumerate()
-            .filter(|(_, function)| {
-                function.life.visible_at(at.index, at.section)
-                    && at.path.refers_to(&key, &function.name)
-                    && signature
-                        .as_ref()
-                        .is_none_or(|signature| signature.same_identity(&function.signature))
-            })
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    /// A statement the parser rejected that may have changed any function of
-    /// one of `names`: the file stops knowing those functions.
-    fn forget_functions_named(&mut self, at: &At<'_>, names: &[String]) {
-        for function in &mut self.functions {
-            if function.life.visible_at(at.index, at.section) && names.iter().any(|name| name == function.name.name()) {
-                function.life.remove(at.index);
-            }
-        }
-    }
-
-    /// Whether the file created the function a call to `key` means, which still
-    /// holds at `at`, and it is `IMMUTABLE` or `STABLE`. The functions of that
-    /// name (in the schema a qualified `key` names, in a schema of the search
-    /// path otherwise) are judged by the call's arguments when they are known
-    /// (`args`): the overload they select decides; when several overloads take
-    /// them, all must be non-volatile.
-    pub(super) fn creates_non_volatile_function(&self, at: &At<'_>, key: &ObjectKey, args: Option<&CallArgs>) -> bool {
-        let candidates: Vec<Candidate<'_>> = self
-            .functions
-            .iter()
-            .filter(|function| function.life.visible_at(at.index, at.section) && at.path.refers_to(key, &function.name))
-            .map(|function| Candidate {
-                signature: &function.signature,
-                non_volatile: function.non_volatile,
-            })
-            .collect();
-        is_non_volatile_call(&candidates, args)
-    }
-
     /// Record the lock a statement holds to the end of its transaction, or the
     /// bulk data change it makes, unless it is on a table the file created.
     fn record_event(&mut self, at: &At<'_>, stmt: &Statement) {
@@ -1005,32 +786,6 @@ impl Facts {
             }),
             None => self.note_unplaced(at, table.name()),
         }
-    }
-
-    /// PostgreSQL drops the table constraints that involve a dropped column, so a
-    /// `CHECK` that refers to `name` of `table` (whether or not it is the column
-    /// the check proves non-null) no longer holds; a renamed column keeps the
-    /// check under its new name.
-    fn change_not_null_checks(&mut self, at: &At<'_>, table: &ObjectKey, name: &ObjectKey, change: &ColumnChange) {
-        let mut renamed = Vec::new();
-        for check in &mut self.not_null_checks {
-            let refers_to_column = check.referenced.iter().any(|column| column == name.name());
-            if !refers_to_column
-                || !check.life.visible_at(at.index, at.section)
-                || !at.path.refers_to(table, &check.table)
-            {
-                continue;
-            }
-            match change {
-                ColumnChange::Drop => check.life.remove(at.index),
-                ColumnChange::Rename(new_name) => {
-                    check.life.remove(at.index);
-                    renamed.push(check.with_renamed_column(name.name(), new_name, Lifetime::new(at)));
-                }
-                ColumnChange::Retype(_) => {}
-            }
-        }
-        self.not_null_checks.extend(renamed);
     }
 
     /// The columns of `table` at statement `at`, in table order, or `None` when
@@ -1420,93 +1175,6 @@ impl CreatedObject {
 /// lists no schema to put it in.
 fn is_unplaceable(at: &At<'_>, table: &ObjectKey) -> bool {
     table.schema().is_none() && !at.path.resolves_unqualified()
-}
-
-/// The columns `expr` is false for when they are `NULL`: those of an `IS NOT
-/// NULL` test, also under parentheses and as an operand of `AND`.
-fn not_null_columns(expr: &Expr) -> Vec<String> {
-    match expr {
-        Expr::Nested(inner) => not_null_columns(inner),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And,
-            right,
-        } => {
-            let mut columns = not_null_columns(left);
-            columns.extend(not_null_columns(right));
-            columns
-        }
-        Expr::IsNotNull(inner) => match unparenthesized(inner) {
-            Expr::Identifier(column) => vec![ObjectKey::from_ident(column).name().to_string()],
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
-}
-
-/// The case-folded names of the columns `expr` refers to, in source order,
-/// without repeats. A qualified reference (`t.col`) counts by its last part.
-fn referenced_columns(expr: &Expr) -> Vec<String> {
-    struct Columns(Vec<String>);
-
-    impl Visitor for Columns {
-        type Break = ();
-
-        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-            let column = match expr {
-                Expr::Identifier(column) => Some(column),
-                Expr::CompoundIdentifier(parts) => parts.last(),
-                _ => None,
-            };
-            if let Some(column) = column {
-                let name = ObjectKey::from_ident(column).name().to_string();
-                if !self.0.contains(&name) {
-                    self.0.push(name);
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
-
-    let mut columns = Columns(Vec::new());
-    let _ = expr.visit(&mut columns);
-    columns.0
-}
-
-fn unparenthesized(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Nested(inner) => unparenthesized(inner),
-        other => other,
-    }
-}
-
-/// The function `function` becomes under `operation`, or `None` when the
-/// operation changes nothing the file tracks about it.
-fn altered_function(function: &CreatedFunction, operation: &AlterFunctionOperation) -> Option<CreatedFunction> {
-    match operation {
-        AlterFunctionOperation::RenameTo { new_name } => Some(CreatedFunction {
-            name: function.name.renamed(ObjectKey::from_ident(new_name).name()),
-            ..function.clone()
-        }),
-        AlterFunctionOperation::SetSchema { schema_name } => {
-            let schema = ObjectKey::from_object_name(schema_name)?;
-            Some(CreatedFunction {
-                name: function.name.in_schema(schema.name()),
-                ..function.clone()
-            })
-        }
-        AlterFunctionOperation::Actions { actions, .. } => {
-            let behavior = actions.iter().rev().find_map(|action| match action {
-                AlterFunctionAction::Behavior(behavior) => Some(behavior),
-                _ => None,
-            })?;
-            Some(CreatedFunction {
-                non_volatile: matches!(behavior, FunctionBehavior::Immutable | FunctionBehavior::Stable),
-                ..function.clone()
-            })
-        }
-        AlterFunctionOperation::OwnerTo(_) | AlterFunctionOperation::DependsOnExtension { .. } => None,
-    }
 }
 
 /// Where the columns of the table `create` creates come from.

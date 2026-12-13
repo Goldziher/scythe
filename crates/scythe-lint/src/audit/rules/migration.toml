@@ -286,7 +286,7 @@ category = "migration"
 severity = "warn"
 dialects = ["postgres"]
 cwe = []
-description = "an UPDATE, DELETE, MERGE or INSERT ... SELECT in the transaction that holds the lock of an ALTER TABLE, CREATE INDEX, TRUNCATE or LOCK TABLE on an existing table keeps that lock (usually ACCESS EXCLUSIVE) for the whole data change, and a failed data change rolls the DDL back too. ALTER TABLE forms that take only SHARE UPDATE EXCLUSIVE, a LOCK TABLE mode that does not block writers (below SHARE), a table the file creates, DROP TABLE and a seed INSERT ... VALUES are exempt. The locks and data changes of a DO block, a CALL or a SELECT of a function are not seen. Fires under `scythe audit` only"
+description = "an UPDATE, DELETE, MERGE or INSERT ... SELECT in the transaction that holds the lock of an ALTER TABLE, CREATE INDEX, TRUNCATE or LOCK TABLE on an existing table keeps that lock (usually ACCESS EXCLUSIVE) for the whole data change, and a failed data change rolls the DDL back too. ALTER TABLE forms that take only SHARE UPDATE EXCLUSIVE (ATTACH PARTITION takes it on the parent only: the attached table is locked ACCESS EXCLUSIVE, so a data change on it is reported), a LOCK TABLE mode that does not block writers (below SHARE), a table the file creates, DROP TABLE, a seed INSERT ... VALUES and an INSERT ... SELECT without a FROM clause are exempt. The locks and data changes of a DO block, a CALL or a SELECT of a function are not seen. Fires under `scythe audit` only"
 message = "{statement} runs in the transaction that still holds the lock of `{lock}` — the lock is held until the transaction commits, so a slow data change extends the outage and a failure rolls the DDL back: {scope}"
 matcher = "data_change_mixed_with_ddl"
 
@@ -308,7 +308,7 @@ category = "migration"
 severity = "error"
 dialects = ["postgres"]
 cwe = []
-description = "ADD COLUMN with a volatile DEFAULT (clock_timestamp(), random(), gen_random_uuid(), nextval(...)), a stored generated column, an identity column or a serial column rewrites the whole table and its indexes under ACCESS EXCLUSIVE; a constant or non-volatile default (now(), current_timestamp) is catalog-only on PostgreSQL 11 and later, and a virtual generated column never rewrites. Only the listed functions count as volatile here: a function that is listed neither as volatile nor as non-volatile is reported by SC-MIG39"
+description = "ADD COLUMN with a volatile DEFAULT (clock_timestamp(), random(), gen_random_uuid(), nextval(...)), a stored generated column, an identity column, a serial column or a column of a domain the file created with a CHECK or NOT NULL constraint rewrites or scans the whole table under ACCESS EXCLUSIVE; a column added to an empty table the file created is exempt; a constant or non-volatile default (now(), current_timestamp) is catalog-only on PostgreSQL 11 and later, and a virtual generated column never rewrites. Only the listed functions count as volatile here: a function that is listed neither as volatile nor as non-volatile is reported by SC-MIG39"
 message = "ADD COLUMN `{table}.{column}` {reason} — PostgreSQL rewrites the whole table and its indexes under ACCESS EXCLUSIVE; add the column without it, backfill in batches, then set the default for new rows"
 matcher = "volatile_default_table_rewrite"
 
@@ -369,6 +369,7 @@ matcher = "volatile_default_table_rewrite"
 
 [rule.matcher_args]
 mode = "unknown_volatility"
+# Keep `functions` equal to SC-MIG25's list: a test in audit/mod.rs fails on drift.
 functions = [
   "clock_timestamp",
   "timeofday",

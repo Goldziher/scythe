@@ -343,6 +343,17 @@ pub(crate) mod test_support {
         schema: &[&str],
         mode: MigrationTransaction,
     ) -> Vec<MatcherHit> {
+        run_last_with_unparsed_args(matcher, snippets, schema, &toml::Table::new(), mode)
+    }
+
+    /// [`run_last_with_unparsed`] with `args` as the rule's `matcher_args`.
+    pub(crate) fn run_last_with_unparsed_args(
+        matcher: MatcherFn,
+        snippets: &[&str],
+        schema: &[&str],
+        args: &toml::Table,
+        mode: MigrationTransaction,
+    ) -> Vec<MatcherHit> {
         let (sql, starts) = join_snippets(snippets);
         let parsed = parse_snippets(snippets);
         let options = FileOptions {
@@ -352,7 +363,7 @@ pub(crate) mod test_support {
         let file = file_of_snippets(&sql, &starts, &parsed, options);
         let index = parsed.len() - 1;
         let stmt = parsed[index].as_ref().expect("the last snippet parses");
-        run_matcher(matcher, &sql, stmt, schema, file.scope(index), &toml::Table::new())
+        run_matcher(matcher, &sql, stmt, schema, file.scope(index), args)
     }
 
     fn run_matcher(

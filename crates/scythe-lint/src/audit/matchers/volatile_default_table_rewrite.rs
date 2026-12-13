@@ -20,7 +20,11 @@
 //! - a stored generated column (`GENERATED ALWAYS AS (...) STORED`);
 //! - an identity column (`GENERATED ... AS IDENTITY`);
 //! - a `serial`, `smallserial` or `bigserial` column, whose default is
-//!   `nextval(...)`.
+//!   `nextval(...)`;
+//! - a column of a domain the file created with a `CHECK` or `NOT NULL`
+//!   constraint (`CREATE DOMAIN ... CHECK (...)`), whose constraints PostgreSQL
+//!   checks against every existing row. A domain the file did not create is not
+//!   known and is not reported.
 //!
 //! Mode `"unknown_volatility"` emits one hit per column whose `DEFAULT` calls a
 //! function that is neither listed as volatile nor as non-volatile, with
@@ -44,7 +48,7 @@
 //! under an `ACCESS EXCLUSIVE` lock.
 
 use sqlparser::ast::{
-    AlterTableOperation, ColumnDef, ColumnOption, Expr, GeneratedAs, GeneratedExpressionMode, Statement,
+    AlterTableOperation, ColumnDef, ColumnOption, DataType, Expr, GeneratedAs, GeneratedExpressionMode, Statement,
 };
 
 use super::function_calls::{Call, first_call_in, function_list};
@@ -136,13 +140,23 @@ fn finding(
     column: &ColumnDef,
 ) -> Option<(&'static str, String)> {
     match mode {
-        Mode::Volatile => rewrite_reason(column, functions).map(|reason| ("reason", reason)),
+        Mode::Volatile => rewrite_reason(ctx, column, functions).map(|reason| ("reason", reason)),
         Mode::UnknownVolatility => unknown_volatility_call(ctx, column, functions).map(|name| ("function", name)),
     }
 }
 
 /// Why adding `column` rewrites the table, or `None` when it does not.
-fn rewrite_reason(column: &ColumnDef, functions: &Functions) -> Option<String> {
+fn rewrite_reason(ctx: &LintContext<'_>, column: &ColumnDef, functions: &Functions) -> Option<String> {
+    column_rewrite_reason(column, functions).or_else(|| {
+        constrained_domain(ctx, &column.data_type).map(|domain| {
+            format!("is of the domain `{domain}`, whose constraints PostgreSQL checks against every existing row")
+        })
+    })
+}
+
+/// Why the definition of `column` alone rewrites the table, whatever the
+/// file created before it.
+fn column_rewrite_reason(column: &ColumnDef, functions: &Functions) -> Option<String> {
     if let Some(call) = default_of(column).and_then(|expr| first_call_in(expr, |call| functions.is_volatile(call))) {
         return Some(format!(
             "has a DEFAULT that calls the volatile function `{}()`",
@@ -156,9 +170,19 @@ fn rewrite_reason(column: &ColumnDef, functions: &Functions) -> Option<String> {
         return Some("is an identity column".to_string());
     }
     let data_type = column.data_type.to_string().to_ascii_lowercase();
-    SERIAL_TYPES
-        .contains(&data_type.as_str())
-        .then(|| format!("is a `{data_type}` column, whose DEFAULT is nextval(...)"))
+    if SERIAL_TYPES.contains(&data_type.as_str()) {
+        return Some(format!("is a `{data_type}` column, whose DEFAULT is nextval(...)"));
+    }
+    None
+}
+
+/// The name of the domain `data_type` is, when the file created it with
+/// constraints.
+fn constrained_domain(ctx: &LintContext<'_>, data_type: &DataType) -> Option<String> {
+    match data_type {
+        DataType::Custom(name, _) if ctx.file.constrained_domain_created_earlier(name) => Some(name.to_string()),
+        _ => None,
+    }
 }
 
 /// The first function the `DEFAULT` of `column` calls whose volatility is
@@ -213,7 +237,7 @@ fn is_identity(option: &ColumnOption) -> bool {
 mod tests {
     use super::*;
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::run_last_with_args;
+    use crate::audit::matchers::test_support::{run_last_with_args, run_last_with_unparsed_args};
     use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
     use sqlparser::parser::Parser;
 
@@ -267,8 +291,12 @@ mod tests {
     }
 
     fn found_with(sql: &str, functions: &[&str]) -> Vec<(String, String, String)> {
-        run(sql, &args(VOLATILE_MODE, functions, &[]))
-            .into_iter()
+        reasons(run(sql, &args(VOLATILE_MODE, functions, &[])))
+    }
+
+    /// The `(table, column, reason)` of each of `hits`.
+    fn reasons(hits: Vec<MatcherHit>) -> Vec<(String, String, String)> {
+        hits.into_iter()
             .map(|hit| {
                 (
                     hit.bindings["table"].clone(),
@@ -388,6 +416,50 @@ mod tests {
     }
 
     #[test]
+    fn fires_on_a_column_of_a_domain_the_file_created_with_constraints() {
+        let cases = [
+            "CREATE DOMAIN positive AS int CHECK (VALUE > 0);",
+            "CREATE DOMAIN positive AS int CONSTRAINT p CHECK (VALUE > 0);",
+            "CREATE DOMAIN positive AS int NOT NULL DEFAULT 1;",
+            "CREATE DOMAIN positive AS int NOT NULL;",
+        ];
+        for create in cases {
+            let snippets = [create, "ALTER TABLE events ADD COLUMN amount positive"];
+            let hits = reasons(run_last_with_unparsed_args(
+                match_volatile_default_table_rewrite,
+                &snippets,
+                &[],
+                &args(VOLATILE_MODE, &VOLATILE, &[]),
+                MigrationTransaction::Disabled,
+            ));
+            assert_eq!(
+                hits,
+                rewrite(
+                    "events",
+                    "amount",
+                    "is of the domain `positive`, whose constraints PostgreSQL checks against every existing row"
+                ),
+                "{create}"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_for_a_domain_without_constraints_or_unknown_to_the_file() {
+        let cases = [
+            "CREATE DOMAIN positive AS int;\nALTER TABLE events ADD COLUMN amount positive",
+            "CREATE DOMAIN positive AS int DEFAULT 1;\nALTER TABLE events ADD COLUMN amount positive",
+            "CREATE DOMAIN positive AS int CHECK (VALUE > 0);\nDROP DOMAIN positive;\nALTER TABLE events ADD COLUMN amount positive",
+            "CREATE DOMAIN other AS int CHECK (VALUE > 0);\nALTER TABLE events ADD COLUMN amount positive",
+            "ALTER TABLE events ADD COLUMN amount positive",
+            "CREATE DOMAIN positive AS int CHECK (VALUE > 0);\nCREATE TABLE events (id int);\nALTER TABLE events ADD COLUMN amount positive",
+        ];
+        for sql in cases {
+            assert_eq!(found(sql), Vec::new(), "{sql}");
+        }
+    }
+
+    #[test]
     fn fires_on_a_serial_column() {
         for serial in ["serial", "bigserial", "smallserial"] {
             assert_eq!(
@@ -450,7 +522,7 @@ mod tests {
             let AlterTableOperation::AddColumn { column_def, .. } = &alter.operations[0] else {
                 panic!("not an ADD COLUMN: {sql}");
             };
-            rewrite_reason(column_def, &functions)
+            column_rewrite_reason(column_def, &functions)
         };
         assert_eq!(reason(stored_column), Some("is a stored generated column".to_string()));
         assert_eq!(reason(virtual_column), None);

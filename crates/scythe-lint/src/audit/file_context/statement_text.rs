@@ -73,6 +73,10 @@ pub(super) enum UnparsedEffect {
     /// of any function of one of `names`, the bare names the statement
     /// mentions. The search path is untouched.
     ChangesFunctions { names: Vec<String> },
+    /// `CREATE DOMAIN name ...` the parser did not read (a `NOT NULL` domain is
+    /// one). The domain is assumed to carry constraints. The search path is
+    /// untouched.
+    CreatesDomain { name: ObjectKey },
 }
 
 /// The leading keywords of a statement that sets a session parameter or runs
@@ -109,6 +113,9 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
     }
     if let Some(changed) = changes_functions(&words) {
         return changed;
+    }
+    if let Some(created) = creates_domain(&words) {
+        return created;
     }
     if may_change_search_path(&words) {
         UnparsedEffect::SearchPathMayChange
@@ -196,6 +203,15 @@ fn changes_functions(words: &[&str]) -> Option<UnparsedEffect> {
     Some(UnparsedEffect::ChangesFunctions {
         names: mentioned_names(rest),
     })
+}
+
+/// `CREATE DOMAIN name ...`: the domain it creates.
+fn creates_domain(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["CREATE", "DOMAIN", rest @ ..] = words else {
+        return None;
+    };
+    let name = ObjectKey::from_text(&rest[..qualified_name_len(rest)].concat())?;
+    Some(UnparsedEffect::CreatesDomain { name })
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema` and `ALTER TYPE name
@@ -684,6 +700,23 @@ mod tests {
                 unparsed_effect(Some(text)),
                 UnparsedEffect::ChangesFunctions {
                     names: names.into_iter().map(str::to_string).collect()
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_domain_is_read_for_the_domain_it_creates() {
+        let cases = [
+            ("CREATE DOMAIN positive AS int NOT NULL", "positive"),
+            ("create domain billing.Amount as numeric not null;", "billing.amount"),
+        ];
+        for (text, name) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::CreatesDomain {
+                    name: ObjectKey::from_text(name).unwrap()
                 },
                 "{text}"
             );

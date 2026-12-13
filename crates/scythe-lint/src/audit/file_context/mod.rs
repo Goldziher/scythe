@@ -277,6 +277,16 @@ impl FileContext {
         self.facts.creates_relation(&state.at(index), &key)
     }
 
+    /// Whether a domain named `name` with constraints (`CHECK`, `NOT NULL`) was
+    /// created before statement `index` and not dropped or rolled back since. A
+    /// `CREATE DOMAIN` the parser could not read counts as constrained.
+    pub fn constrained_domain_created_before(&self, name: &ObjectName, index: usize) -> bool {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+            return false;
+        };
+        self.facts.creates_constrained_domain(&state.at(index), &key)
+    }
+
     /// Whether a table named `name` was created before statement `index` by
     /// `CREATE TABLE` (without `IF NOT EXISTS`), is not dropped, renamed away or
     /// rolled back since, and holds no rows: nothing was inserted into, copied
@@ -468,6 +478,12 @@ impl<'a> StatementScope<'a> {
     /// the file ([`FileContext::table_created_before`]).
     pub fn table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.table_created_before(name, self.index)
+    }
+
+    /// Whether a domain with constraints named `name` was created earlier in
+    /// the file ([`FileContext::constrained_domain_created_before`]).
+    pub fn constrained_domain_created_earlier(&self, name: &ObjectName) -> bool {
+        self.file.constrained_domain_created_before(name, self.index)
     }
 
     /// Whether a table named `name` was created earlier in the file and holds

@@ -4,8 +4,9 @@
 //! Takes no `matcher_args`. Fires on an `UPDATE`, `DELETE`, `MERGE` or `INSERT
 //! ... SELECT` that runs in a transaction which already holds a lock that
 //! blocks writers on a table the file did not create: an `ALTER TABLE` (other
-//! than `VALIDATE CONSTRAINT`, `ATTACH PARTITION` and `SET` / `RESET (storage
-//! parameter)`, whose locks do not block writers), a non-concurrent `CREATE
+//! than `VALIDATE CONSTRAINT`, `ATTACH PARTITION` (on the parent) and `SET` /
+//! `RESET (storage parameter)`, whose locks do not block writers; `ATTACH
+//! PARTITION` also locks the attached table `ACCESS EXCLUSIVE`, which counts), a non-concurrent `CREATE
 //! INDEX`, a `TRUNCATE`, or a `LOCK TABLE` in `SHARE` mode or a stronger one
 //! (`ACCESS EXCLUSIVE` when it names no mode). The transaction is an explicit
 //! `BEGIN` ... `COMMIT` block or the one the migration runner wraps the file
@@ -20,7 +21,8 @@
 //!
 //! Exempt: a data change whose target the file created (a seed `INSERT ...
 //! SELECT` into a new table), a lock on a table the file created, a plain
-//! `INSERT ... VALUES` (a few rows, not a backfill), and statements that run in
+//! `INSERT ... VALUES` or `INSERT ... SELECT` without a `FROM` clause (a few
+//! rows, not a backfill), and statements that run in
 //! autocommit, where each statement releases its lock when it ends. `DROP
 //! TABLE` is not a lock holder: the table is gone, so nothing later can change
 //! its rows. `DROP INDEX` is not tracked either.
@@ -285,6 +287,23 @@ mod tests {
                 "{ddl}"
             );
         }
+    }
+
+    #[test]
+    fn fires_for_a_data_change_after_a_partition_is_attached() {
+        let sql = "BEGIN;\nALTER TABLE events ATTACH PARTITION events_2023 FOR VALUES FROM ('2023-01-01') TO ('2024-01-01');\nUPDATE events_2023 SET kind = 'x';";
+        let found = found(sql, MigrationTransaction::Disabled);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "UPDATE");
+        assert_eq!(found[0].1, "ALTER TABLE events ATTACH PARTITION events_2023");
+    }
+
+    #[test]
+    fn silent_for_a_seed_insert_select_without_from() {
+        let sql = format!(
+            "{ALTER}\nINSERT INTO accounts (k, v) SELECT 'a', 'b' WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE k = 'a');"
+        );
+        assert!(found(&sql, MigrationTransaction::PerFile).is_empty());
     }
 
     #[test]
