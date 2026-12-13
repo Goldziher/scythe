@@ -1,0 +1,35 @@
+{
+  "category": "annotations/json_param",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@type $N = json_typed<T> is not in conflict with a jsonb cast on the placeholder",
+  "expected": {
+    "query": {
+      "columns": [],
+      "command": "exec",
+      "name": "CreateEvent",
+      "params": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "payload",
+          "nullable": false,
+          "type": "json_typed<EventPayload>"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "type_override_json_typed_with_jsonb_cast",
+  "query_sql": "-- @name CreateEvent\n-- @returns :exec\n-- @type $2 = json_typed<EventPayload>\nINSERT INTO events (id, payload) VALUES ($1, $2::jsonb);",
+  "schema_sql": ["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"],
+  "source": "original",
+  "tags": ["annotation", "type", "json", "cast"]
+}

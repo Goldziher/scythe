@@ -173,8 +173,9 @@ impl CodegenBackend for TypescriptBetterSqlite3Backend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));
@@ -455,8 +456,9 @@ impl CodegenBackend for TypescriptBetterSqlite3Backend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));
@@ -630,8 +632,9 @@ impl TypescriptBetterSqlite3Backend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));
@@ -889,8 +892,9 @@ impl TypescriptBetterSqlite3Backend {
         const DB_TYPE: &str = "import(\"better-sqlite3\").Database";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));

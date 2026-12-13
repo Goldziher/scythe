@@ -17,13 +17,14 @@ fn test_mariadb_insert_returning() {
     // "MariaDB INSERT ... RETURNING support"
     let schema_sql = &["CREATE TABLE users (id UUID DEFAULT UUID() PRIMARY KEY, name VARCHAR(255) NOT NULL);"];
 
-    let query_sql = "-- @name InsertUser\n-- @returns :one\nINSERT INTO users (name) VALUES ($1) RETURNING id, name;";
+    let query_sql = "-- @name InsertUser\n-- @returns :one\nINSERT INTO users (name) VALUES (?) RETURNING id, name;";
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)
             .unwrap()
             .with_engine("mariadb");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "InsertUser", "query name");
@@ -187,7 +188,8 @@ fn test_mariadb_uuid_type() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)
             .unwrap()
             .with_engine("mariadb");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetUsers", "query name");
@@ -349,7 +351,8 @@ fn test_mssql_basic_types() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MsSql)
             .unwrap()
             .with_engine("mssql");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MsSql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetUsers", "query name");
@@ -519,7 +522,8 @@ fn test_mssql_datetime_types() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MsSql)
             .unwrap()
             .with_engine("mssql");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MsSql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetEvents", "query name");
@@ -695,7 +699,8 @@ fn test_oracle_number_types() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Oracle)
             .unwrap()
             .with_engine("oracle");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Oracle).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetProducts", "query name");
@@ -857,7 +862,8 @@ fn test_oracle_varchar2_clob() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Oracle)
             .unwrap()
             .with_engine("oracle");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Oracle).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetArticles", "query name");
@@ -1515,7 +1521,8 @@ fn test_snowflake_timestamp_variants() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Snowflake)
             .unwrap()
             .with_engine("snowflake");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Snowflake).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetAuditLog", "query name");
@@ -1671,7 +1678,8 @@ fn test_snowflake_variant_type() {
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Snowflake)
             .unwrap()
             .with_engine("snowflake");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Snowflake).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetEvents", "query name");

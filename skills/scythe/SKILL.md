@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:01cfa7c28492617dc7c97ee7cd873ee98ff326c1c253ab4750e3c70f4ece1eab
-Source-Hash: blake3:1a1c24851e470ced7f5675e4da7698a174f5ef4c68e920e2457663a5a6ff9fd6
+Content-Hash: blake3:b29cbad5039764a7809abee4d7c3f1b5e75360123fc6dbb8ab1a99b2ad8685ed
+Source-Hash: blake3:38486ef8cf2323d7e3963fb6532b91b277654f81b4113f5128ad0c0c6d640dc4
 Schema-Version: v1
 -->
 
@@ -112,9 +112,10 @@ All annotations use `-- @` prefix in SQL comments.
 | `@group_by table.column` | With `:grouped` | Specifies parent table for grouped results |
 | `@optional param` | No | Makes a parameter optional (SQL rewritten to skip filter when NULL) |
 | `@param name: desc` | No | Documents a parameter |
-| `@nullable col1, col2` | No | Forces columns to be nullable |
-| `@nonnull col1, col2` | No | Forces columns to be non-nullable |
-| `@json col = TypeName` | No | Maps column to typed JSON struct |
+| `@nullable col1, param, $N` | No | Forces columns or parameters to be nullable (SQL unchanged) |
+| `@nullable_elements param, $N` | No | Allows NULL elements in an array parameter |
+| `@nonnull col1, param, $N` | No | Forces columns or parameters to be non-nullable |
+| `@json col = TypeName` | No | Maps column (or `$N` / parameter) to typed JSON struct |
 | `@deprecated message` | No | Marks query as deprecated |
 
 ### @returns values
@@ -303,9 +304,9 @@ Common PostgreSQL extension mappings:
 
 ## Linting
 
-24 built-in scythe lint rules + 37 audit rules = 61 built-in, plus sqruff's 69 style rules via integration.
+24 built-in scythe lint rules + 35 audit rules = 59 built-in, plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of the 61. They
+The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of the 59. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 ### Rule categories

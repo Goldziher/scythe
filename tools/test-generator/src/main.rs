@@ -297,7 +297,7 @@ fn generate_query_test(fixture: &Fixture, file_path: &str) -> String {
     let _ = writeln!(out, "    let query_sql = {:?};\n", query_sql);
 
     out.push_str(&catalog_expr(fixture));
-    out.push_str("    let query = scythe_core::parser::parse_query(query_sql).unwrap();\n");
+    let _ = writeln!(out, "    let query = {}.unwrap();", fixture_build_calls(fixture).1);
     out.push_str("    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();\n\n");
 
     if let Some(ref catalog) = fixture.expected.catalog {
@@ -664,6 +664,33 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
     out
 }
 
+/// The fallible catalog build and query parse of a fixture test, honouring the
+/// fixture's declared engine the way [`catalog_expr`] does. A fixture that
+/// declares no engine, or PostgreSQL, keeps the plain `from_ddl` and
+/// `parse_query` calls.
+fn fixture_build_calls(fixture: &Fixture) -> (String, String) {
+    let plain_catalog = "scythe_core::catalog::Catalog::from_ddl(schema_sql)".to_string();
+    let plain_parse = "scythe_core::parser::parse_query(query_sql)".to_string();
+    let Some(engine) = fixture.config.as_ref().and_then(|c| c.engine) else {
+        return (plain_catalog, plain_parse);
+    };
+    if matches!(engine, fixture::Engine::Postgresql) {
+        return (plain_catalog, plain_parse);
+    }
+    let with_engine = format!(".map(|catalog| catalog.with_engine({:?}))", engine.as_str());
+    match engine.dialect_path() {
+        Some(dialect) => (
+            format!(
+                "scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::{dialect}){with_engine}"
+            ),
+            format!(
+                "scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::{dialect})"
+            ),
+        ),
+        None => (format!("{plain_catalog}{with_engine}"), plain_parse),
+    }
+}
+
 fn generate_error_test(fixture: &Fixture, file_path: &str) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("#[test]\n");
@@ -674,13 +701,14 @@ fn generate_error_test(fixture: &Fixture, file_path: &str) -> String {
     out.push_str(&format_schema_sql(&fixture.schema_sql));
 
     let has_query = fixture.query_sql.is_some();
+    let (catalog_call, parse_call) = fixture_build_calls(fixture);
 
     if has_query {
         let query_sql = fixture.query_sql.as_deref().unwrap_or("");
         let _ = writeln!(out, "    let query_sql = {:?};\n", query_sql);
-        out.push_str("    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);\n");
+        let _ = writeln!(out, "    let catalog_result = {catalog_call};");
         out.push_str("    if let Ok(catalog) = catalog_result {\n");
-        out.push_str("        let query_result = scythe_core::parser::parse_query(query_sql);\n");
+        let _ = writeln!(out, "        let query_result = {parse_call};");
         out.push_str("        if let Ok(query) = query_result {\n");
         out.push_str("            let result = scythe_core::analyzer::analyze(&catalog, &query);\n");
         out.push_str("            assert!(result.is_err(), \"expected analysis to fail\");\n");
@@ -706,7 +734,7 @@ fn generate_error_test(fixture: &Fixture, file_path: &str) -> String {
 
         out.push_str("    }\n");
     } else {
-        out.push_str("    let result = scythe_core::catalog::Catalog::from_ddl(schema_sql);\n");
+        let _ = writeln!(out, "    let result = {catalog_call};");
         out.push_str("    assert!(result.is_err(), \"expected DDL processing to fail\");\n");
 
         if let Some(ref error) = fixture.expected.error {

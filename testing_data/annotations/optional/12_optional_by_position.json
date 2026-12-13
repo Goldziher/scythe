@@ -1,0 +1,38 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional $N selects the numbered parameter",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "FindByEmail",
+      "params": [
+        {
+          "name": "email",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_by_position",
+  "query_sql": "-- @name FindByEmail\n-- @returns :many\n-- @optional $1\nSELECT id FROM users WHERE email = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "position"]
+}

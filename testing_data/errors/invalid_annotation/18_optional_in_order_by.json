@@ -1,0 +1,24 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional is rejected when one occurrence is a comparison in ORDER BY, which is a value and not a filter",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@optional cannot be applied to parameter 'email'"
+    },
+    "success": false
+  },
+  "name": "optional_in_order_by",
+  "query_sql": "-- @name GetUser\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = $1 ORDER BY (email = $1);",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "optional"]
+}

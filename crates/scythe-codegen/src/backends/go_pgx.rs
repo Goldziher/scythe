@@ -667,8 +667,12 @@ impl CodegenBackend for GoPgxBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let (rewritten_sql, _) =
             super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
                 let placeholder = format!("${position}");
@@ -968,8 +972,12 @@ impl CodegenBackend for GoPgxBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let (rewritten_sql, _) =
             super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
                 let placeholder = format!("${position}");

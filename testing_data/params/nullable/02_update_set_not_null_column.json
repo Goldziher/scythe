@@ -1,0 +1,37 @@
+{
+  "category": "params/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "UPDATE SET of a NOT NULL column keeps the parameter non-null",
+  "expected": {
+    "query": {
+      "columns": [],
+      "command": "exec",
+      "name": "UpdateEmail",
+      "params": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "email",
+          "nullable": false,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "update_set_not_null_column",
+  "query_sql": "-- @name UpdateEmail\n-- @returns :exec\nUPDATE users SET email = $2 WHERE id = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["param", "nullable", "update", "set"]
+}

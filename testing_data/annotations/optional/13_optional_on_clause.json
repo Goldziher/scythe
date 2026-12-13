@@ -1,0 +1,38 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional guards a predicate in a JOIN ... ON clause",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "ListByCreator",
+      "params": [
+        {
+          "name": "creator",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_on_clause",
+  "query_sql": "-- @name ListByCreator\n-- @returns :many\n-- @param $1 creator\n-- @optional creator\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "join"]
+}

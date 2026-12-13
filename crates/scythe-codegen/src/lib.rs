@@ -396,6 +396,8 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     overrides: &[TypeOverride],
     nested_composite_names: &AHashSet<String>,
 ) -> Result<GeneratedCode, ScytheError> {
+    backends::reject_unbindable_optional(analyzed, backend)?;
+
     let manifest = backend.manifest();
     let source_table = analyzed.source_table.as_deref().unwrap_or("");
 
@@ -720,8 +722,8 @@ pub(crate) fn unwrap_containers(neutral: &str) -> &str {
     loop {
         if let Some(inner) = current.strip_prefix("array<").and_then(|r| r.strip_suffix('>')) {
             current = inner.trim();
-        } else if let Some(inner) = current.strip_prefix("nullable<").and_then(|r| r.strip_suffix('>')) {
-            current = inner.trim();
+        } else if let Some(inner) = scythe_core::analyzer::strip_nullable(current) {
+            current = inner;
         } else {
             return current;
         }
@@ -953,7 +955,7 @@ pub(crate) fn nested_struct_shape(neutral_type: &str) -> Option<NestedColumnShap
             name: inner,
         });
     };
-    match element.strip_prefix("nullable<").and_then(|r| r.strip_suffix('>')) {
+    match scythe_core::analyzer::strip_nullable(element) {
         Some(name) => Some(NestedColumnShape {
             is_array: true,
             element_nullable: true,

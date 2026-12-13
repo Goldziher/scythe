@@ -442,7 +442,12 @@ impl CodegenBackend for RustSibylBackend {
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let positional_sql = super::rewrite_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
             |n| format!(":{n}"),
         );
@@ -714,7 +719,12 @@ impl CodegenBackend for RustSibylBackend {
         let mut out = String::new();
 
         let positional_sql = super::rewrite_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
             |n| format!(":{n}"),
         );

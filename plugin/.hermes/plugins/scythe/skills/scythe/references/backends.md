@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:763365f8f483c3e346f4c6a065c11c6899de1b1541322a0ef1bdc9c350ec7d46
-Source-Hash: blake3:1a1c24851e470ced7f5675e4da7698a174f5ef4c68e920e2457663a5a6ff9fd6
+Content-Hash: blake3:4ef9c3e89aae4bddf58986dc989fd386d4b17af9645df6765d2706b64b027200
+Source-Hash: blake3:38486ef8cf2323d7e3963fb6532b91b277654f81b4113f5128ad0c0c6d640dc4
 Schema-Version: v1
 -->
 
@@ -115,6 +115,22 @@ backend = "typescript-pg"
 output = "src/generated/types"
 row_type = "zod"
 structs_only = "true"
+```
+
+## TypeScript Options
+
+- `bigint` (`typescript-pg`, `javascript-pg`): `string` (default), `number` or `bigint`. For `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up, or `int8` values stay strings.
+- `zod_parse` (`typescript-pg` only): `"true"` returns `Schema.parse(row)`; requires `row_type = "zod"`.
+- `output_layout` (TypeScript backends, not `javascript-*`): `single` (default) or `per_file`, one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to, and `scythe generate` deletes such stale modules (only files with a matching scythe provenance header).
+
+```toml
+[[sql.gen]]
+backend = "typescript-pg"
+output = "src/generated"
+row_type = "zod"
+zod_parse = "true"
+bigint = "number"
+output_layout = "per_file"
 ```
 
 ## Type Resolution

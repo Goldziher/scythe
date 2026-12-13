@@ -438,6 +438,92 @@ fn dollar_quote_end(sql: &str, start: usize) -> Option<usize> {
     Some(sql[body..].find(tag).map_or(sql.len(), |close| body + close + tag_len))
 }
 
+/// A classified span of SQL text produced by [`tokenize_sql`].
+///
+/// One lexer pass drives both comment-stripping (`clean_sql_dialect`,
+/// `clean_sql_oneline_dialect`) and placeholder-rewriting (`rewrite_placeholders`)
+/// -- see #186 and board #148, where two independent character scanners each got
+/// string/comment handling wrong in a different way. `Code` spans are the
+/// only spans either consumer may rewrite; every other span is opaque SQL
+/// text that must be reproduced byte-for-byte (module the caller's own
+/// whitespace joining).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlSpanKind {
+    /// Ordinary SQL: identifiers, keywords, operators, placeholders.
+    Code,
+    /// A `'...'` string literal, with `''` as the escape for an embedded quote.
+    /// A backslash also escapes the next character in a MySQL/MariaDB or
+    /// Snowflake literal and in a PostgreSQL `E'...'` literal.
+    SingleQuoted,
+    /// A `"..."` quoted identifier, with `""` as the escape for an embedded quote.
+    /// Under MySQL/MariaDB it is a string, and a backslash also escapes the
+    /// next character.
+    DoubleQuoted,
+    /// A PostgreSQL `$$...$$` or `$tag$...$tag$` dollar-quoted string.
+    DollarQuoted,
+    /// A MySQL/MariaDB `` `...` `` quoted identifier, with `` `` `` as the
+    /// escape for an embedded backtick. Only ever produced when the caller's
+    /// dialect is [`SqlDialect::MySQL`] (board #148 item 2).
+    Backtick,
+    /// An MSSQL `[...]` delimited identifier, with `]]` as the escape for an
+    /// embedded `]`. Only ever produced when the caller's dialect is
+    /// [`SqlDialect::MsSql`] (board #148 item 4) -- gating on dialect is what keeps
+    /// this from misreading PostgreSQL array-subscript syntax (`arr[1]`).
+    Bracketed,
+    /// A `-- ...` comment, running to end of line (the newline itself is not
+    /// part of the span).
+    LineComment,
+    /// A `/* ... */` comment. PostgreSQL and MSSQL nest these (see
+    /// [`LexOptions::nested_comments`]); every other dialect ends the comment at the
+    /// first `*/`. An unterminated comment consumes to end of input.
+    BlockComment,
+}
+
+/// Tokenize `sql` into a sequence of classified spans whose text
+/// concatenates back to exactly `sql`.
+///
+/// The spans are the regions [`sql_regions`] finds under the lexical rules of
+/// `dialect` ([`LexOptions::for_dialect`]), with the code between them as
+/// [`SqlSpanKind::Code`]; this is the single definition of "is this character
+/// part of a string, identifier or comment, or is it live SQL".
+pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)> {
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    for region in sql_regions(sql, LexOptions::for_dialect(&dialect)) {
+        if region.start > cursor {
+            spans.push((SqlSpanKind::Code, sql[cursor..region.start].to_string()));
+        }
+        spans.push((region_kind(&sql[region.clone()]), sql[region.clone()].to_string()));
+        cursor = region.end;
+    }
+    if cursor < sql.len() {
+        spans.push((SqlSpanKind::Code, sql[cursor..].to_string()));
+    }
+    spans
+}
+
+/// The [`SqlSpanKind`] of a region, from the delimiter that opens it.
+fn region_kind(region: &str) -> SqlSpanKind {
+    match region.as_bytes()[0] {
+        b'\'' => SqlSpanKind::SingleQuoted,
+        b'"' => SqlSpanKind::DoubleQuoted,
+        b'`' => SqlSpanKind::Backtick,
+        b'[' => SqlSpanKind::Bracketed,
+        b'$' => SqlSpanKind::DollarQuoted,
+        b'/' if region.starts_with("/*") => SqlSpanKind::BlockComment,
+        _ => SqlSpanKind::LineComment,
+    }
+}
+
+/// The [`SqlSpanKind`] of every character of `sql`, indexed by `char` position
+/// so it lines up with a `Vec<char>` of the same text.
+pub fn char_kinds(sql: &str, dialect: SqlDialect) -> Vec<SqlSpanKind> {
+    tokenize_sql(sql, dialect)
+        .into_iter()
+        .flat_map(|(kind, text)| std::iter::repeat_n(kind, text.chars().count()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +924,102 @@ mod tests {
         assert!(tokens[0].is_keyword(sql, "DROP"));
         assert!(!tokens[1].is_keyword(sql, "DROP"));
         assert!(tokens[0].is_name() && tokens[1].is_name() && !tokens[2].is_name());
+    }
+
+    fn opaque(sql: &str, dialect: SqlDialect) -> String {
+        sql.chars()
+            .zip(char_kinds(sql, dialect))
+            .map(|(c, kind)| if kind == SqlSpanKind::Code { '.' } else { c })
+            .collect()
+    }
+
+    #[test]
+    fn kinds_cover_every_character() {
+        let sql = "SELECT 'a' -- c\n, \"q\" /* b */ FROM t";
+        assert_eq!(char_kinds(sql, SqlDialect::PostgreSQL).len(), sql.chars().count());
+    }
+
+    #[test]
+    fn kinds_hide_strings_identifiers_dollar_bodies_and_comments() {
+        assert_eq!(
+            opaque("a = 'x' AND \"b\" = $$y$$ -- z", SqlDialect::PostgreSQL),
+            "....'x'.....\"b\"...$$y$$.-- z"
+        );
+    }
+
+    #[test]
+    fn mysql_hides_backticks_and_hash_comments() {
+        assert_eq!(opaque("`a` = 1 # c", SqlDialect::MySQL), "`a`.....# c");
+        assert_eq!(opaque("`a` = 1", SqlDialect::PostgreSQL), ".......");
+    }
+
+    #[test]
+    fn mysql_backslash_escapes_a_quote_inside_a_literal() {
+        assert_eq!(
+            opaque(r"a = 'it\'s' AND b = 1", SqlDialect::MySQL),
+            r"....'it\'s'.........."
+        );
+        assert_eq!(opaque(r"a = 'x\\' AND b", SqlDialect::MySQL), r"....'x\\'......");
+    }
+
+    #[test]
+    fn postgres_backslash_escapes_only_in_escape_strings() {
+        assert_eq!(
+            opaque(r"a = E'it\'s' AND b = 1", SqlDialect::PostgreSQL),
+            r".....'it\'s'.........."
+        );
+        assert_eq!(
+            opaque(r"a = e'it\'s' AND b", SqlDialect::PostgreSQL),
+            r".....'it\'s'......"
+        );
+        // A plain literal ends at the quote after the backslash.
+        assert_eq!(opaque(r"a = 'x\' AND b", SqlDialect::PostgreSQL), r"....'x\'......");
+        // An `e` that ends a longer word is not an escape-string prefix.
+        assert_eq!(opaque(r"SELECT name'x\' ", SqlDialect::PostgreSQL), r"...........'x\'.");
+    }
+
+    #[test]
+    fn backslash_escapes_a_quote_in_a_double_quoted_mysql_string_only() {
+        let sql = r#"c = "a\"b -- c\"d" AND e = 1"#;
+        assert_eq!(opaque(sql, SqlDialect::MySQL), r#"...."a\"b -- c\"d".........."#);
+        // Elsewhere `"..."` is an identifier and a backslash is an ordinary character.
+        assert_eq!(opaque(sql, SqlDialect::PostgreSQL), r#"...."a\"..-- c\"d" AND e = 1"#);
+    }
+
+    #[test]
+    fn backslash_escapes_a_quote_inside_a_snowflake_literal() {
+        let sql = r"a = 'it\'s' AND b = 1";
+        assert_eq!(opaque(sql, SqlDialect::Snowflake), r"....'it\'s'..........");
+        for dialect in [SqlDialect::SQLite, SqlDialect::MsSql, SqlDialect::Oracle] {
+            assert_eq!(opaque(sql, dialect), r"....'it\'.' AND b = 1", "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn an_unterminated_escape_does_not_overrun_the_text() {
+        let sql = r"a = 'x\";
+        assert_eq!(char_kinds(sql, SqlDialect::MySQL).len(), sql.chars().count());
+    }
+
+    #[test]
+    fn block_comments_nest_only_in_postgresql_and_mssql() {
+        let sql = "/* a /* b */ SELECT 1";
+        let nested_unterminated = sql;
+        let ended_at_first_close = "/* a /* b */.........";
+        for (dialect, expected) in [
+            (SqlDialect::PostgreSQL, nested_unterminated),
+            (SqlDialect::MsSql, nested_unterminated),
+            (SqlDialect::MySQL, ended_at_first_close),
+            (SqlDialect::SQLite, ended_at_first_close),
+            (SqlDialect::Oracle, ended_at_first_close),
+            (SqlDialect::Snowflake, ended_at_first_close),
+        ] {
+            assert_eq!(opaque(sql, dialect), expected, "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn mssql_hides_bracketed_identifiers() {
+        assert_eq!(opaque("[a b] = 1", SqlDialect::MsSql), "[a b]....");
     }
 }

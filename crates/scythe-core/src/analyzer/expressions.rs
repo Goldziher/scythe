@@ -1701,9 +1701,7 @@ fn catalog_has_nested_aggregates(catalog: &crate::catalog::Catalog) -> bool {
     if catalog.dialect() != SqlDialect::PostgreSQL {
         return false;
     }
-    catalog
-        .engine()
-        .is_none_or(|engine| matches!(engine, "postgresql" | "postgres" | "pg" | "cockroachdb" | "crdb"))
+    catalog.engine().is_none_or(crate::dialect::is_postgresql_engine)
 }
 
 /// The string value of a `key` argument in `json_build_object('key', ...)`,

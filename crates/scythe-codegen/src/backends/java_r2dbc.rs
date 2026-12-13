@@ -8,13 +8,17 @@ use scythe_backend::naming::{
 
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
-use crate::backends::jvm_common;
+use crate::backends::jvm_common::{self, box_primitive, java_array_element_type};
+
+/// The Java collection type array parameters are declared with.
+const PARAM_LIST_TYPE: &str = "java.util.List";
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/java-r2dbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/java-r2dbc.mysql.toml");
@@ -46,33 +50,6 @@ impl JavaR2dbcBackend {
     }
 }
 
-/// Convert PostgreSQL `$1, $2, ...` placeholders for R2DBC drivers.
-/// PostgreSQL R2DBC uses `$1, $2, ...` natively (no conversion needed).
-/// MySQL/SQLite R2DBC drivers use `?` placeholders. A `$N` inside a string,
-/// comment or dollar-quoted body, or after an identifier character (`c$1`),
-/// is not a placeholder and is left alone.
-fn pg_to_r2dbc_params(sql: &str, is_pg: bool) -> String {
-    if is_pg {
-        return sql.to_string();
-    }
-    super::rewrite_pg_placeholders(sql, |_| "?".to_string())
-}
-
-/// Convert a Java primitive type to its boxed equivalent for nullable usage.
-fn box_primitive(java_type: &str) -> &str {
-    match java_type {
-        "boolean" => "Boolean",
-        "byte" => "Byte",
-        "short" => "Short",
-        "int" => "Integer",
-        "long" => "Long",
-        "float" => "Float",
-        "double" => "Double",
-        "char" => "Character",
-        _ => java_type,
-    }
-}
-
 /// The class literal to hand `Row.get(name, Class<T>)` for a column.
 ///
 /// `Row.get` is generic in its class argument, so the only class that produces
@@ -89,16 +66,6 @@ fn box_primitive(java_type: &str) -> &str {
 /// Class<T>)` the way the boxed form does).
 fn r2dbc_row_class(java_type: &str) -> String {
     jvm_common::java_class_literal(box_primitive(java_type))
-}
-
-/// The boxed Java element type for an array column's `List<{T}>`. See
-/// `java_jdbc.rs`'s `java_array_element_type` for the full reasoning --
-/// duplicated here rather than shared because the two backends have no other
-/// coupling and this is a five-line wrapper around `resolve_type`.
-fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
-    resolve_type(element_neutral, manifest, false)
-        .map(|t| box_primitive(&t).to_string())
-        .unwrap_or_else(|_| "Object".to_string())
 }
 
 /// The Java type an array column is declared *and* cast as: `List<{T}>` with
@@ -334,35 +301,6 @@ fn r2dbc_cast_type(col: &ResolvedColumn, manifest: &BackendManifest) -> String {
     box_primitive(&col.lang_type).to_string()
 }
 
-/// Resolve the display type for a Java param, boxing primitives when nullable.
-fn java_param_type(param: &ResolvedParam) -> String {
-    if param.nullable {
-        box_primitive(&param.lang_type).to_string()
-    } else {
-        param.full_type.clone()
-    }
-}
-
-/// Check whether a Java type is a primitive (not a reference type).
-fn is_java_primitive(java_type: &str) -> bool {
-    matches!(
-        java_type,
-        "boolean" | "byte" | "short" | "int" | "long" | "float" | "double" | "char"
-    )
-}
-
-/// Format a Java parameter with nullability annotation.
-fn java_annotated_param(param: &ResolvedParam) -> String {
-    let param_type = java_param_type(param);
-    if param.nullable {
-        format!("@Nullable {} {}", param_type, param.field_name)
-    } else if !is_java_primitive(&param.lang_type) {
-        format!("@Nonnull {} {}", param_type, param.field_name)
-    } else {
-        format!("{} {}", param_type, param.field_name)
-    }
-}
-
 /// ~keep The expression bound at an R2DBC placeholder for `param`.
 ///
 /// An enum parameter must be bound as its SQL spelling, not as the Java enum object:
@@ -500,6 +438,10 @@ impl CodegenBackend for JavaR2dbcBackend {
         &["postgresql", "mysql", "mariadb", "sqlite"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        matches!(self.sql_dialect(), SqlDialect::MySQL | SqlDialect::SQLite)
+    }
+
     /// The header ends by opening `public class Queries {`, matching
     /// `java-jdbc`.
     ///
@@ -581,17 +523,29 @@ impl CodegenBackend for JavaR2dbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_java_string(&pg_to_r2dbc_params(
+        let (sql, binds) = jvm_common::r2dbc_statement(
             &add_pg_enum_casts(
-                &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+                &super::clean_sql_oneline_with_optional_dialect(
+                    &analyzed.sql,
+                    self.sql_dialect(),
+                    &analyzed.optional_params,
+                    &analyzed.params,
+                ),
                 &analyzed.params,
                 params,
                 self.is_pg,
             ),
-            self.is_pg,
-        ));
+            self.sql_dialect(),
+            &analyzed.params,
+            params,
+        );
+        let sql = crate::sql_literal::escape_java_string(&sql);
 
-        let param_list = params.iter().map(java_annotated_param).collect::<Vec<_>>().join(", ");
+        let param_list = params
+            .iter()
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
         let mut out = String::new();
@@ -602,8 +556,8 @@ impl CodegenBackend for JavaR2dbcBackend {
             // off here means `write_r2dbc_bind` gets pure indentation without touching any of
             // those call sites.
             let indent = prefix.strip_suffix("stmt").unwrap_or(prefix);
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(out, indent, i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(out, indent, *index, param);
             }
         };
 
@@ -730,7 +684,13 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let params_record_name = format!("{}BatchParams", to_pascal_case(&analyzed.name));
                     let record_fields = params
                         .iter()
-                        .map(|p| format!("{} {}", java_param_type(p), p.field_name))
+                        .map(|p| {
+                            format!(
+                                "{} {}",
+                                jvm_common::java_param_type(p, &self.manifest, PARAM_LIST_TYPE),
+                                p.field_name
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _ = writeln!(out, "public record {}({}) {{}}", params_record_name, record_fields);
@@ -748,9 +708,9 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let _ = writeln!(out, "                    boolean first = true;");
                     let _ = writeln!(out, "                    for (var item : items) {{");
                     let _ = writeln!(out, "                        if (!first) stmt.add();");
-                    for (i, param) in params.iter().enumerate() {
+                    for (index, param) in &binds {
                         let receiver = format!("item.{}()", param.field_name);
-                        write_r2dbc_bind_for(&mut out, "                        ", i, param, &receiver);
+                        write_r2dbc_bind_for(&mut out, "                        ", *index, param, &receiver);
                     }
                     let _ = writeln!(out, "                        first = false;");
                     let _ = writeln!(out, "                    }}");
@@ -773,7 +733,7 @@ impl CodegenBackend for JavaR2dbcBackend {
                         out,
                         "public static Mono<Void> {}(ConnectionFactory cf, java.util.List<{}> items) {{",
                         batch_fn_name,
-                        java_param_type(param)
+                        jvm_common::java_param_type(param, &self.manifest, PARAM_LIST_TYPE)
                     );
                     let _ = writeln!(out, "    return Mono.from(cf.create())");
                     let _ = writeln!(out, "        .flatMap(conn -> {{");
@@ -783,7 +743,9 @@ impl CodegenBackend for JavaR2dbcBackend {
                     let _ = writeln!(out, "                    boolean first = true;");
                     let _ = writeln!(out, "                    for (var item : items) {{");
                     let _ = writeln!(out, "                        if (!first) stmt.add();");
-                    write_r2dbc_bind_for(&mut out, "                        ", 0, param, "item");
+                    for (index, param) in &binds {
+                        write_r2dbc_bind_for(&mut out, "                        ", *index, param, "item");
+                    }
                     let _ = writeln!(out, "                        first = false;");
                     let _ = writeln!(out, "                    }}");
                     let _ = writeln!(out, "                    return Flux.from(stmt.execute()).then();");
@@ -1043,17 +1005,29 @@ impl CodegenBackend for JavaR2dbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_java_string(&pg_to_r2dbc_params(
+        let (sql, binds) = jvm_common::r2dbc_statement(
             &add_pg_enum_casts(
-                &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+                &super::clean_sql_oneline_with_optional_dialect(
+                    &analyzed.sql,
+                    self.sql_dialect(),
+                    &analyzed.optional_params,
+                    &analyzed.params,
+                ),
                 &analyzed.params,
                 params,
                 self.is_pg,
             ),
-            self.is_pg,
-        ));
+            self.sql_dialect(),
+            &analyzed.params,
+            params,
+        );
+        let sql = crate::sql_literal::escape_java_string(&sql);
 
-        let param_list = params.iter().map(java_annotated_param).collect::<Vec<_>>().join(", ");
+        let param_list = params
+            .iter()
+            .map(|p| jvm_common::java_annotated_param(p, &self.manifest, PARAM_LIST_TYPE))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sep = if param_list.is_empty() { "" } else { ", " };
 
         let key_col = parent_columns
@@ -1071,8 +1045,8 @@ impl CodegenBackend for JavaR2dbcBackend {
         let _ = writeln!(out, "        cf.create(),");
         let _ = writeln!(out, "        conn -> {{");
         let _ = writeln!(out, "            var stmt = conn.createStatement(\"{sql}\");");
-        for (i, param) in params.iter().enumerate() {
-            write_r2dbc_bind(&mut out, "            ", i, param);
+        for (index, param) in &binds {
+            write_r2dbc_bind(&mut out, "            ", *index, param);
         }
         let _ = writeln!(out, "            return Flux.from(stmt.execute())");
         let _ = writeln!(
@@ -1154,31 +1128,8 @@ mod tests {
     };
     use scythe_core::parser::QueryCommand;
 
-    use super::{JavaR2dbcBackend, pg_to_r2dbc_params, write_r2dbc_bind, write_r2dbc_bind_for};
+    use super::{JavaR2dbcBackend, write_r2dbc_bind, write_r2dbc_bind_for};
     use crate::backend_trait::{CodegenBackend, ResolvedParam};
-
-    #[test]
-    fn test_pg_to_r2dbc_params_rewrites_only_placeholders() {
-        let cases = [
-            ("SELECT c$1 FROM t WHERE id = $1", "SELECT c$1 FROM t WHERE id = ?"),
-            (
-                "SELECT a$$tag$ FROM t WHERE id = $2",
-                "SELECT a$$tag$ FROM t WHERE id = ?",
-            ),
-            (
-                "SELECT '$1' FROM t WHERE id = $1 -- $2",
-                "SELECT '$1' FROM t WHERE id = ? -- $2",
-            ),
-            (
-                "UPDATE t SET a = $1, b = $2 WHERE id = $10",
-                "UPDATE t SET a = ?, b = ? WHERE id = ?",
-            ),
-        ];
-        for (sql, expected) in cases {
-            assert_eq!(pg_to_r2dbc_params(sql, false), expected, "{sql}");
-            assert_eq!(pg_to_r2dbc_params(sql, true), sql, "{sql}");
-        }
-    }
 
     fn make_grouped_query() -> AnalyzedQuery {
         let parent_cols = vec![

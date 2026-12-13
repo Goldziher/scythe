@@ -1,0 +1,24 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional naming a position the query does not have is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@optional references unknown parameter '$9'"
+    },
+    "success": false
+  },
+  "name": "optional_unknown_position",
+  "query_sql": "-- @name GetUser\n-- @returns :many\n-- @optional $9\nSELECT id FROM users WHERE email = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "optional"]
+}

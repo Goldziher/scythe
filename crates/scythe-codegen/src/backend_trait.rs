@@ -130,12 +130,30 @@ pub trait CodegenBackend: Send + Sync {
     /// turns that into a compile error.
     fn manifest_mut(&mut self) -> &mut scythe_backend::manifest::BackendManifest;
 
-    /// The SQL dialect of the engine this backend was built for, read from its
-    /// manifest. The code generators lex the query text under it, so it decides
-    /// what counts as a bare `?` placeholder. An engine scythe has no dialect
-    /// for lexes as PostgreSQL.
+    /// The SQL dialect of the engine this backend was built for, from its
+    /// manifest.
+    ///
+    /// The one place a backend learns its dialect, so cleaning and rewriting
+    /// the query text reads the same backticks, brackets and comments the
+    /// analysis read (`catalog.dialect()`), and it decides what counts as a
+    /// bare `?` placeholder. An engine scythe has no dialect for lexes as
+    /// PostgreSQL.
     fn sql_dialect(&self) -> SqlDialect {
         SqlDialect::from_str(&self.manifest().backend.engine).unwrap_or_default()
+    }
+
+    /// Whether the generated call binds each declared parameter once, though
+    /// the SQL writes the parameter's placeholder anonymously (`?`, `%s`) or as
+    /// `$N` on an engine without that placeholder (MySQL, MariaDB), or repeats
+    /// a named placeholder the driver cannot rebind.
+    ///
+    /// `@optional` writes a parameter's placeholder twice (`$1 IS NULL OR col =
+    /// $1`), so on such a backend the call would pass too few values and
+    /// generation rejects the query. Backends that bind every placeholder
+    /// occurrence, or whose placeholders are numbered or named, keep the
+    /// default. Answers for the engine the backend was built for.
+    fn binds_each_placeholder_once(&self) -> bool {
+        false
     }
 
     /// The file extension for this backend's generated output, without a

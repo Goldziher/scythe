@@ -1,0 +1,43 @@
+{
+  "category": "annotations/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "A bare @nullable name keeps meaning the output column when one has that name; the parameter of the same name stays non-null",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "email",
+          "nullable": true,
+          "type": "string"
+        }
+      ],
+      "command": "one",
+      "name": "FindByEmail",
+      "params": [
+        {
+          "name": "email",
+          "nullable": false,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "nullable_output_column_wins",
+  "query_sql": "-- @name FindByEmail\n-- @returns :one\n-- @nullable email\nSELECT id, email FROM users WHERE email = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "nullable", "column"]
+}

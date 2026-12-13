@@ -1,0 +1,22 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@json naming neither an output column nor a parameter is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@json references unknown output column or parameter 'paylaod'"
+    },
+    "success": false
+  },
+  "name": "json_unknown_target",
+  "query_sql": "-- @name CreateEvent\n-- @returns :exec\n-- @json paylaod = EventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2);",
+  "schema_sql": ["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"],
+  "source": "original",
+  "tags": ["error", "annotation", "json"]
+}

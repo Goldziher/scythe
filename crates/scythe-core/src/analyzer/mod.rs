@@ -1,8 +1,12 @@
 mod expressions;
 mod helpers;
 mod naming;
+mod optional_rewrite;
+mod param_annotations;
 #[cfg(test)]
 mod param_binding_tests;
+#[cfg(test)]
+mod param_nullability_tests;
 mod params;
 mod placeholders;
 mod query_fingerprint;
@@ -11,7 +15,8 @@ mod statements;
 mod type_conversion;
 mod types;
 
-pub use helpers::neutral_to_sql_label;
+pub use helpers::{neutral_to_sql_label, strip_nullable};
+pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
 pub use placeholders::numbered_placeholders;
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
@@ -34,6 +39,8 @@ use helpers::{
     detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
     reject_unresolved_params, reject_untyped_params,
 };
+use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
+use param_annotations::resolve_optional_positions;
 use placeholders::{cast_placeholders, reject_unbound_placeholders, statement_placeholders};
 use type_conversion::datatype_to_neutral;
 use types::Analyzer;
@@ -113,7 +120,10 @@ fn param_type_overrides(
         }
         for (_, data_type) in casts.iter().filter(|(cast_position, _)| *cast_position == position) {
             let cast_type = datatype_to_neutral(data_type, catalog);
-            if cast_type != neutral_type {
+            // A `json`/`jsonb` cast carries no type of its own: `$1::jsonb` with
+            // `json_typed<Payload>` is the cast and the type the caller works with.
+            let types_json = cast_type == "json" && neutral_type.starts_with("json_typed<");
+            if cast_type != neutral_type && !types_json {
                 return Err(ScytheError::invalid_annotation(format!(
                     "@type ${position} = {neutral_type} conflicts with the explicit cast to {cast_type} on ${position}"
                 )));
@@ -125,8 +135,8 @@ fn param_type_overrides(
 }
 
 /// Analyze a parsed query against the catalog: infer its output columns and
-/// parameters, apply the `@type`, `@param`, `@optional`, `@nullable` and
-/// `@json` annotations, and collect the enums, composites and nested structs
+/// parameters, apply the `@type`, `@param`, `@optional`, `@nullable`,
+/// `@nullable_elements` and `@json` annotations, and collect the enums, composites and nested structs
 /// the generated code must define.
 ///
 /// A column literally named `$1` cannot take a `@type` override, because
@@ -285,27 +295,51 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
     reject_unresolved_params(&params)?;
     reject_untyped_params(&query.name, &params, placeholders.has_positional(), catalog.dialect())?;
 
-    for opt_name in &query.annotations.optional_params {
-        for p in &mut params {
-            if p.name == *opt_name {
-                p.nullable = true;
-            }
+    let in_query = |error: ScytheError| error.in_query(&query.name);
+    param_annotations::apply_nullability_overrides(&query.annotations, &columns, &mut params).map_err(in_query)?;
+    param_annotations::apply_json_param_mappings(&query.annotations.json_mappings, &columns, &mut params)
+        .map_err(in_query)?;
+    param_annotations::apply_nullable_elements(&query.annotations, &mut params).map_err(in_query)?;
+
+    if !query.annotations.optional_params.is_empty() {
+        reject_unsupported_dialect(catalog.engine(), catalog.dialect()).map_err(in_query)?;
+    }
+
+    // ~keep `@optional` names resolve to positions here, before duplicate names are
+    // renamed below: a bare `id` selects every parameter called `id`, and codegen
+    // looks the renamed ones up by their final, unique names.
+    let optional_positions =
+        resolve_optional_positions(&query.annotations.optional_params, &params).map_err(in_query)?;
+    param_annotations::reject_nonnull_optional(
+        &query.annotations.nonnull_overrides,
+        &columns,
+        &params,
+        &optional_positions,
+    )
+    .map_err(in_query)?;
+    for param in &mut params {
+        if optional_positions.contains(&param.position) {
+            param.nullable = true;
         }
     }
 
-    for opt_name in &query.annotations.optional_params {
-        if !params.iter().any(|p| p.name == *opt_name) {
-            return Err(ScytheError::invalid_annotation(format!(
-                "@optional references unknown parameter '{}'",
-                opt_name
-            )));
-        }
-    }
+    // ~keep Codegen rewrites the SQL for every `@optional` parameter; one the
+    // rewrite cannot reach would be typed nullable with its SQL unchanged, so
+    // a caller's NULL would silently match nothing (#319).
+    check_optional_params(
+        &query.sql,
+        catalog.dialect(),
+        &optional_positions,
+        &params,
+        engine_accepts_null_limit(catalog.engine(), catalog.dialect()),
+    )
+    .map_err(in_query)?;
 
     // Shared with the result-column path in `analyze_select` /
     // `analyze_returning` -- one rule for every identifier scythe generates
     // from a user-supplied name (#175).
     disambiguate_duplicate_names(params.iter_mut().map(|p| &mut p.name));
+    let optional_params = names_at(&optional_positions, &params);
 
     let source_table = detect_select_star_source(&query.stmt);
 
@@ -485,7 +519,7 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         source_table,
         composites,
         enums,
-        optional_params: query.annotations.optional_params.clone(),
+        optional_params,
         group_by,
         custom: query.annotations.custom.clone(),
         nested_structs,
@@ -509,8 +543,8 @@ fn unwrap_neutral_containers(neutral: &str) -> &str {
     loop {
         if let Some(inner) = current.strip_prefix("array<").and_then(|r| r.strip_suffix('>')) {
             current = inner.trim();
-        } else if let Some(inner) = current.strip_prefix("nullable<").and_then(|r| r.strip_suffix('>')) {
-            current = inner.trim();
+        } else if let Some(inner) = strip_nullable(current) {
+            current = inner;
         } else {
             return current;
         }

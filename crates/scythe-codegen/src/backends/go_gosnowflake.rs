@@ -53,6 +53,10 @@ impl CodegenBackend for GoGosnowflakeBackend {
         &["snowflake"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn file_header(&self) -> String {
         go_file_header(
             GOSNOWFLAKE_HEADER_PREAMBLE,
@@ -99,7 +103,12 @@ impl CodegenBackend for GoGosnowflakeBackend {
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = crate::sql_literal::escape_go_interpreted_string(&super::rewrite_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
             |_| "?".to_string(),
         ));
@@ -352,7 +361,12 @@ impl CodegenBackend for GoGosnowflakeBackend {
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = crate::sql_literal::escape_go_interpreted_string(&super::rewrite_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
             |_| "?".to_string(),
         ));

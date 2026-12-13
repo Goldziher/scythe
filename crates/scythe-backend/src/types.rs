@@ -170,10 +170,35 @@ fn try_resolve_container(
 
     let inner = inner.trim();
 
-    let resolved_inner = resolve_base_type_at(inner, manifest, position)?;
+    let resolved_inner = if container_name == JSON_TYPED_CONTAINER {
+        resolve_json_typed_inner(inner, manifest, position)?
+    } else {
+        resolve_base_type_at(inner, manifest, position)?
+    };
 
     let result = pattern.replace("{T}", &resolved_inner);
     Ok(Some(result))
+}
+
+/// The container a `@json` mapping produces: its argument is a type the user
+/// wrote, not a neutral type.
+const JSON_TYPED_CONTAINER: &str = "json_typed";
+
+/// Resolve the argument of `json_typed<...>`.
+///
+/// A neutral type name (`string`, `enum::status`) resolves as everywhere else.
+/// Anything else is the user's own type, spelled in the target language
+/// (`Vec<Item>`, `models.Payload`, `crate::models::Payload`, `[]Item`), and is
+/// emitted as written.
+fn resolve_json_typed_inner<'a>(
+    inner: &str,
+    manifest: &'a BackendManifest,
+    position: TypePosition,
+) -> Result<Cow<'a, str>, BackendError> {
+    match resolve_base_type_at(inner, manifest, position) {
+        Err(BackendError::UnknownType(_) | BackendError::UnknownContainer(_)) => Ok(Cow::Owned(inner.to_string())),
+        resolved => resolved,
+    }
 }
 
 /// Wrap a resolved type in the nullable container pattern.
@@ -353,6 +378,30 @@ mod tests {
         assert_eq!(
             resolve_type("json_typed<EventData>", &m, false).unwrap(),
             "sqlx::types::Json<EventData>"
+        );
+    }
+
+    #[test]
+    fn test_json_typed_container_emits_a_user_written_type_as_written() {
+        let m = test_manifest();
+        for written in [
+            "Vec<Item>",
+            "Option<Vec<Item>>",
+            "HashMap<String, Item>",
+            "models.Payload",
+            "crate::models::Payload",
+            "Item[]",
+            "[]Item",
+        ] {
+            assert_eq!(
+                resolve_type(&format!("json_typed<{written}>"), &m, false).unwrap(),
+                format!("sqlx::types::Json<{written}>"),
+                "{written}"
+            );
+        }
+        assert_eq!(
+            resolve_type("array<json_typed<Vec<Item>>>", &m, false).unwrap(),
+            "Vec<sqlx::types::Json<Vec<Item>>>"
         );
     }
 

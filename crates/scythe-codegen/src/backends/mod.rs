@@ -63,6 +63,7 @@ use scythe_backend::naming::NamingConfig;
 use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedParam, AnalyzedQuery};
 use scythe_core::errors::{ErrorCode, ScytheError};
+use scythe_core::sql_scan::{SqlSpanKind, tokenize_sql};
 
 use crate::backend_trait::{CodegenBackend, ResolvedParam};
 
@@ -157,226 +158,6 @@ pub(crate) fn csharp_typed_reader_method(lang_type: &str) -> String {
     format!("GetFieldValue<{lang_type}>")
 }
 
-/// A classified span of SQL text produced by [`tokenize_sql`].
-///
-/// One lexer pass drives both comment-stripping (`clean_sql`,
-/// `clean_sql_oneline`) and placeholder-rewriting (`rewrite_pg_placeholders`)
-/// -- see #186 and board #148, where two independent character scanners each got
-/// string/comment handling wrong in a different way. `Code` spans are the
-/// only spans either consumer may rewrite; every other span is opaque SQL
-/// text that must be reproduced byte-for-byte (module the caller's own
-/// whitespace joining).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SqlSpanKind {
-    /// Ordinary SQL: identifiers, keywords, operators, placeholders.
-    Code,
-    /// A `'...'` string literal, with `''` as the escape for an embedded quote.
-    SingleQuoted,
-    /// A `"..."` quoted identifier, with `""` as the escape for an embedded quote.
-    DoubleQuoted,
-    /// A PostgreSQL `$$...$$` or `$tag$...$tag$` dollar-quoted string.
-    DollarQuoted,
-    /// A MySQL/MariaDB `` `...` `` quoted identifier, with `` `` `` as the
-    /// escape for an embedded backtick. Only ever produced when the caller's
-    /// dialect is [`SqlDialect::MySQL`] (board #148 item 2).
-    Backtick,
-    /// An MSSQL `[...]` delimited identifier, with `]]` as the escape for an
-    /// embedded `]`. Only ever produced when the caller's dialect is
-    /// [`SqlDialect::MsSql`] (board #148 item 4) -- gating on dialect is what keeps
-    /// this from misreading PostgreSQL array-subscript syntax (`arr[1]`).
-    Bracketed,
-    /// A `-- ...` comment, running to end of line (the newline itself is not
-    /// part of the span).
-    LineComment,
-    /// A `/* ... */` comment. PostgreSQL nests these, so this tracks nesting
-    /// depth; an unterminated comment consumes to end of input.
-    BlockComment,
-}
-
-/// Tokenize `sql` into a sequence of classified spans whose text
-/// concatenates back to exactly `sql`.
-///
-/// This is the single source of truth for "is this character part of a
-/// string/identifier/comment, or is it live SQL". `dialect` gates the lexical
-/// forms that cannot be told apart from the text alone without knowing the
-/// target engine: MySQL/MariaDB backtick identifiers and `#` line comments
-/// (only under [`SqlDialect::MySQL`]), and MSSQL `[bracketed]` identifiers
-/// (only under [`SqlDialect::MsSql`]) -- `#` in particular collides with
-/// PostgreSQL's `#>`/`#>>` JSON operators, and `[`/`]` collide with
-/// PostgreSQL array-subscript syntax, so neither can be recognized
-/// dialect-blind (board #148). PostgreSQL `E'...'` strings also take a backslash escape, so
-/// `E'it\'s'` is one span.
-fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)> {
-    let chars: Vec<char> = sql.chars().collect();
-    let len = chars.len();
-    let mut spans: Vec<(SqlSpanKind, String)> = Vec::new();
-    let mut code_buf = String::new();
-    let mut i = 0;
-
-    while i < len {
-        let c = chars[i];
-
-        if c == '-' && i + 1 < len && chars[i + 1] == '-' {
-            flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            i += 2;
-            while i < len && chars[i] != '\n' {
-                i += 1;
-            }
-            spans.push((SqlSpanKind::LineComment, chars[start..i].iter().collect()));
-            continue;
-        }
-
-        if c == '/' && i + 1 < len && chars[i + 1] == '*' {
-            flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            i += 2;
-            let mut depth = 1u32;
-            while i < len && depth > 0 {
-                if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            spans.push((SqlSpanKind::BlockComment, chars[start..i].iter().collect()));
-            continue;
-        }
-
-        if c == '\'' {
-            flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            let backslash_escapes = dialect == SqlDialect::PostgreSQL && is_escape_string(&chars, i);
-            i += 1;
-            while i < len {
-                if backslash_escapes && chars[i] == '\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if chars[i] == '\'' {
-                    if i + 1 < len && chars[i + 1] == '\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push((SqlSpanKind::SingleQuoted, chars[start..i].iter().collect()));
-            continue;
-        }
-
-        if c == '"' {
-            flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            i += 1;
-            while i < len {
-                if chars[i] == '"' {
-                    if i + 1 < len && chars[i + 1] == '"' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push((SqlSpanKind::DoubleQuoted, chars[start..i].iter().collect()));
-            continue;
-        }
-
-        if c == '`' && dialect == SqlDialect::MySQL {
-            flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            i += 1;
-            while i < len {
-                if chars[i] == '`' {
-                    if i + 1 < len && chars[i + 1] == '`' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push((SqlSpanKind::Backtick, chars[start..i].iter().collect()));
-            continue;
-        }
-
-        if c == '#' && dialect == SqlDialect::MySQL {
-            flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            while i < len && chars[i] != '\n' {
-                i += 1;
-            }
-            spans.push((SqlSpanKind::LineComment, chars[start..i].iter().collect()));
-            continue;
-        }
-
-        if c == '[' && dialect == SqlDialect::MsSql {
-            flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            i += 1;
-            while i < len {
-                if chars[i] == ']' {
-                    if i + 1 < len && chars[i + 1] == ']' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push((SqlSpanKind::Bracketed, chars[start..i].iter().collect()));
-            continue;
-        }
-
-        if c == '$'
-            && !follows_word(&chars, i)
-            && let Some(open_end) = match_dollar_quote_open(&chars, i)
-        {
-            flush_code_buf(&mut code_buf, &mut spans);
-            let start = i;
-            let delim: Vec<char> = chars[i..open_end].to_vec();
-            let mut j = open_end;
-            let mut found = false;
-            while j < len {
-                if chars[j] == '$' && j + delim.len() <= len && chars[j..j + delim.len()] == delim[..] {
-                    j += delim.len();
-                    found = true;
-                    break;
-                }
-                j += 1;
-            }
-            if !found {
-                j = len;
-            }
-            spans.push((SqlSpanKind::DollarQuoted, chars[start..j].iter().collect()));
-            i = j;
-            continue;
-        }
-
-        code_buf.push(c);
-        i += 1;
-    }
-
-    flush_code_buf(&mut code_buf, &mut spans);
-    spans
-}
-
-fn flush_code_buf(code_buf: &mut String, spans: &mut Vec<(SqlSpanKind, String)>) {
-    if !code_buf.is_empty() {
-        spans.push((SqlSpanKind::Code, std::mem::take(code_buf)));
-    }
-}
-
 /// Whether the character before `chars[i]` continues an identifier, which
 /// makes a `$` at `i` part of that identifier (`c$1`, `a$$tag$`; PostgreSQL
 /// allows `$` after the first character of one) instead of the start of a
@@ -389,81 +170,14 @@ fn follows_word(chars: &[char], i: usize) -> bool {
     }
 }
 
-// Whether the single quote at `chars[i]` opens a PostgreSQL escape string (`E'...'`), whose
-// backslash escapes the next character, quote included.
-fn is_escape_string(chars: &[char], i: usize) -> bool {
-    let is_prefix = i > 0 && matches!(chars[i - 1], 'e' | 'E');
-    let is_standalone = i < 2 || !(chars[i - 2].is_alphanumeric() || matches!(chars[i - 2], '_' | '$'));
-    is_prefix && is_standalone
-}
-
 /// Whether `chars[i]` is the `$` of a `$N` placeholder.
 fn is_dollar_placeholder_start(chars: &[char], i: usize) -> bool {
     chars[i] == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) && !follows_word(chars, i)
 }
 
-/// If `chars[i]` (a `$`) opens a dollar-quote delimiter (`$$` or `$tag$`),
-/// return the index just past the opening delimiter. A tag follows SQL
-/// identifier rules (must not start with a digit), which is exactly what
-/// keeps this from misfiring on a `$1`-style placeholder.
-fn match_dollar_quote_open(chars: &[char], i: usize) -> Option<usize> {
-    let mut j = i + 1;
-    if j < chars.len() && chars[j] == '$' {
-        return Some(j + 1);
-    }
-    let tag_start = j;
-    while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
-        j += 1;
-    }
-    if j > tag_start && j < chars.len() && chars[j] == '$' && !chars[tag_start].is_ascii_digit() {
-        return Some(j + 1);
-    }
-    None
-}
-
-/// Strip SQL comments, trailing semicolons, and excess whitespace.
-/// Preserves newlines between lines.
-///
-/// Dialect-blind: kept for the call sites this multi-agent change did not
-/// reach (see [`clean_sql_dialect`] for the dialect-aware replacement, which
-/// every owned call site now uses). Passing `SqlDialect::PostgreSQL` into
-/// [`tokenize_sql`] here gates off the MySQL backtick/`#` and MSSQL bracket
-/// handling, reproducing this function's pre-board #148 behaviour exactly.
-pub(crate) fn clean_sql(sql: &str) -> String {
-    clean_sql_lines(sql, SqlDialect::PostgreSQL)
-        .join("\n")
-        .trim()
-        .trim_end_matches(';')
-        .trim()
-        .to_string()
-}
-
-/// Like clean_sql but joins lines with spaces (for languages that embed SQL inline).
-/// Dialect-blind; see [`clean_sql`]'s doc comment.
-pub(crate) fn clean_sql_oneline(sql: &str) -> String {
-    clean_sql_lines(sql, SqlDialect::PostgreSQL)
-        .join(" ")
-        .trim()
-        .trim_end_matches(';')
-        .trim()
-        .to_string()
-}
-
-/// Dialect-aware [`clean_sql`]: recognizes MySQL backtick identifiers/`#`
-/// comments and MSSQL `[bracketed]` identifiers per `dialect` (board #148).
-///
-/// ~keep No production caller yet: the four backends migrated to the
-/// dialect-aware pipeline all embed SQL as a single line and so reach for
-/// [`clean_sql_oneline_dialect`]. The multiline form is what the ~44
-/// still-unmigrated backends will need, and its tests below pin the MySQL
-/// backtick / `#`-comment and MSSQL bracket behaviour that only this
-/// signature exercises. `expect`, not `allow`, deliberately: it becomes a
-/// hard error the moment a caller appears, so the attribute cannot outlive
-/// the reason for it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged board #148 migration; see doc comment")
-)]
+/// Strip SQL comments, trailing semicolons, and excess whitespace, preserving
+/// newlines; recognizes MySQL backtick identifiers/`#` comments and MSSQL
+/// `[bracketed]` identifiers per `dialect`.
 pub(crate) fn clean_sql_dialect(sql: &str, dialect: SqlDialect) -> String {
     clean_sql_lines(sql, dialect)
         .join("\n")
@@ -473,7 +187,7 @@ pub(crate) fn clean_sql_dialect(sql: &str, dialect: SqlDialect) -> String {
         .to_string()
 }
 
-/// Dialect-aware [`clean_sql_oneline`]; see [`clean_sql_dialect`].
+/// [`clean_sql_dialect`] with the lines joined by spaces, for languages that embed SQL inline.
 pub(crate) fn clean_sql_oneline_dialect(sql: &str, dialect: SqlDialect) -> String {
     clean_sql_lines(sql, dialect)
         .join(" ")
@@ -526,337 +240,34 @@ fn clean_sql_lines(sql: &str, dialect: SqlDialect) -> Vec<String> {
         .collect()
 }
 
-/// Rewrite SQL for optional parameters.
+/// The `@optional` rewrite lives in `scythe-core` next to the analysis that
+/// rejects an annotation it cannot apply, so both agree on which predicates
+/// are rewritable (#319).
+pub(crate) use scythe_core::analyzer::{rewrite_optional_params, rewrite_optional_params_pg};
+
+/// Clean SQL under `dialect` and apply optional parameter rewriting.
 ///
-/// For each optional param, finds `column = $N` (or `column <> $N`, `column != $N`)
-/// and rewrites to `($N IS NULL OR column = $N)`. This allows callers to pass NULL
-/// to skip a filter condition at runtime.
-///
-/// This operates on the raw SQL before any backend-specific placeholder rewriting.
-pub(crate) fn rewrite_optional_params(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
-    if optional_params.is_empty() {
-        return sql.to_string();
-    }
-
-    let mut result = sql.to_string();
-
-    for opt_name in optional_params {
-        let Some(param) = params.iter().find(|p| p.name == *opt_name) else {
-            continue;
-        };
-        let placeholder = format!("${}", param.position);
-
-        for op in &[
-            ">=",
-            "<=",
-            "<>",
-            "!=",
-            ">",
-            "<",
-            "=",
-            "NOT ILIKE",
-            "not ilike",
-            "NOT LIKE",
-            "not like",
-            "ILIKE",
-            "ilike",
-            "LIKE",
-            "like",
-        ] {
-            result = rewrite_comparison(&result, &placeholder, op);
-        }
-    }
-
-    result
-}
-
-/// The PostgreSQL cast suffix for an optional parameter's neutral type.
-///
-/// `@optional` rewrites `col = $1` to `($1 IS NULL OR col = $1)`. The `IS
-/// NULL` arm gives the placeholder no type context, so PostgreSQL rejects the
-/// query with `could not determine data type of parameter $1`. Typing the
-/// first occurrence (`$1::text`) types the parameter for the whole statement.
-/// Returns `None` for a neutral type with no safe spelling, in which case the
-/// untyped rewrite is left as-is (#298).
-fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
-    use scythe_core::analyzer::neutral_to_sql_label;
-
-    if let Some(enum_name) = neutral_type.strip_prefix("enum::") {
-        return Some(enum_name.to_string());
-    }
-    if let Some(composite_name) = neutral_type.strip_prefix("composite::") {
-        // Composite parameters are bound as their text form (`encode{Name}`).
-        return Some(format!("text::{composite_name}"));
-    }
-    if neutral_type.starts_with("json_typed<") {
-        return Some("jsonb".to_string());
-    }
-    if let Some(inner) = neutral_type
-        .strip_prefix("array<")
-        .and_then(|rest| rest.strip_suffix('>'))
-    {
-        let element = match inner {
-            "json" | "json_array" => "jsonb".to_string(),
-            other => neutral_to_sql_label(other).to_string(),
-        };
-        return Some(format!("{element}[]"));
-    }
-    match neutral_type {
-        "json" => Some("jsonb".to_string()),
-        "json_array" => Some("jsonb[]".to_string()),
-        "bool" | "int16" | "int32" | "int64" | "float32" | "float64" | "string" | "bytes" | "uuid" | "decimal"
-        | "date" | "time" | "time_tz" | "datetime" | "datetime_tz" | "interval" | "inet" => {
-            Some(neutral_to_sql_label(neutral_type).to_string())
-        }
-        _ => None,
-    }
-}
-
-/// PostgreSQL variant of [`rewrite_optional_params`] that types the placeholder
-/// it introduces: `($1::text IS NULL OR col = $1)` (#298).
-pub(crate) fn rewrite_optional_params_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
-    if optional_params.is_empty() {
-        return sql.to_string();
-    }
-
-    let mut result = sql.to_string();
-
-    for opt_name in optional_params {
-        let Some(param) = params.iter().find(|p| p.name == *opt_name) else {
-            continue;
-        };
-        let placeholder = format!("${}", param.position);
-        let cast = pg_cast_suffix(&param.neutral_type);
-
-        for op in &[
-            ">=",
-            "<=",
-            "<>",
-            "!=",
-            ">",
-            "<",
-            "=",
-            "NOT ILIKE",
-            "not ilike",
-            "NOT LIKE",
-            "not like",
-            "ILIKE",
-            "ilike",
-            "LIKE",
-            "like",
-        ] {
-            result = rewrite_comparison_typed(&result, &placeholder, op, cast.as_deref());
-        }
-    }
-
-    result
-}
-
-/// Rewrite a single `column <op> $N` pattern to `($N IS NULL OR column <op> $N)`.
-/// Handles both `column <op> $N` and `$N <op> column` orderings.
-fn rewrite_comparison(sql: &str, placeholder: &str, op: &str) -> String {
-    rewrite_comparison_typed(sql, placeholder, op, None)
-}
-
-/// [`rewrite_comparison`] with an optional cast on the `IS NULL` occurrence of
-/// the placeholder.
-fn rewrite_comparison_typed(sql: &str, placeholder: &str, op: &str, cast: Option<&str>) -> String {
-    let typed_placeholder = match cast {
-        Some(cast) => format!("{placeholder}::{cast}"),
-        None => placeholder.to_string(),
-    };
-    let mut result = String::with_capacity(sql.len() + 32);
-    let chars: Vec<char> = sql.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-
-    while i < len {
-        if let Some((_start, col, end)) = try_match_col_op_ph(&chars, i, op, placeholder) {
-            result.push_str(&format!("({typed_placeholder} IS NULL OR {col} {op} {placeholder})"));
-            i = end;
-            continue;
-        }
-
-        if let Some((end, col)) = try_match_ph_op_col(&chars, i, op, placeholder) {
-            result.push_str(&format!("({typed_placeholder} IS NULL OR {col} {op} {placeholder})"));
-            i = end;
-            continue;
-        }
-
-        result.push(chars[i]);
-        i += 1;
-    }
-
-    result
-}
-
-/// Keywords that `is_ident_char` would happily scan as a column name but
-/// that can never actually be one in this position. Without this check, a
-/// compound operator like `NOT LIKE` gets misread: the scanner captures
-/// `NOT` as "the column" and matches `LIKE` as "the operator", producing
-/// `col NOT ($N IS NULL OR LIKE $N)` -- invalid SQL that silently drops the
-/// real column (#186 item 3). This also guards against a second rewrite
-/// pass (e.g. plain `LIKE` running after `NOT LIKE` already matched) seeing
-/// the literal word `NOT` it just emitted and matching on that.
-fn is_reserved_non_column_keyword(ident: &str) -> bool {
-    matches!(
-        ident.to_ascii_uppercase().as_str(),
-        "NOT" | "AND" | "OR" | "IS" | "NULL"
-    )
-}
-
-/// Match `op`, split on whitespace, against `chars` starting at `j`,
-/// tolerating any amount of whitespace between words of a compound operator
-/// (`NOT LIKE`, `NOT ILIKE`). Single-word operators degenerate to an exact
-/// literal match, same as before. Returns the index just past the match.
-fn match_op_tokens(chars: &[char], mut j: usize, op: &str) -> Option<usize> {
-    for (idx, word) in op.split_whitespace().enumerate() {
-        if idx > 0 {
-            let ws_start = j;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if j == ws_start {
-                return None;
-            }
-        }
-        let word_chars: Vec<char> = word.chars().collect();
-        if j + word_chars.len() > chars.len() {
-            return None;
-        }
-        for (k, wc) in word_chars.iter().enumerate() {
-            if chars[j + k] != *wc {
-                return None;
-            }
-        }
-        j += word_chars.len();
-    }
-    Some(j)
-}
-
-/// Try to match `identifier <ws>* <op> <ws>* placeholder` starting at position `i`.
-/// Returns `(match_start, column_name, match_end)` if found.
-fn try_match_col_op_ph(chars: &[char], i: usize, op: &str, placeholder: &str) -> Option<(usize, String, usize)> {
-    if !is_ident_char(chars[i]) {
-        return None;
-    }
-    if i > 0 && is_ident_char(chars[i - 1]) {
-        return None;
-    }
-
-    let ident_start = i;
-    let mut j = i;
-    while j < chars.len() && is_ident_char(chars[j]) {
-        j += 1;
-    }
-    let ident: String = chars[ident_start..j].iter().collect();
-    if is_reserved_non_column_keyword(&ident) {
-        return None;
-    }
-
-    while j < chars.len() && chars[j].is_whitespace() {
-        j += 1;
-    }
-
-    j = match_op_tokens(chars, j, op)?;
-
-    while j < chars.len() && chars[j].is_whitespace() {
-        j += 1;
-    }
-
-    let ph_chars: Vec<char> = placeholder.chars().collect();
-    if j + ph_chars.len() > chars.len() {
-        return None;
-    }
-    for (k, pc) in ph_chars.iter().enumerate() {
-        if chars[j + k] != *pc {
-            return None;
-        }
-    }
-    j += ph_chars.len();
-
-    if j < chars.len() && chars[j].is_ascii_digit() {
-        return None;
-    }
-
-    Some((i, ident, j))
-}
-
-/// Try to match `placeholder <ws>* <op> <ws>* identifier` starting at position `i`.
-/// Returns `(match_end, column_name)` if found.
-fn try_match_ph_op_col(chars: &[char], i: usize, op: &str, placeholder: &str) -> Option<(usize, String)> {
-    let ph_chars: Vec<char> = placeholder.chars().collect();
-    if i + ph_chars.len() > chars.len() {
-        return None;
-    }
-
-    if i > 0 && (chars[i - 1] == '$' || chars[i - 1].is_ascii_digit()) {
-        return None;
-    }
-
-    for (k, pc) in ph_chars.iter().enumerate() {
-        if chars[i + k] != *pc {
-            return None;
-        }
-    }
-    let mut j = i + ph_chars.len();
-
-    if j < chars.len() && chars[j].is_ascii_digit() {
-        return None;
-    }
-
-    while j < chars.len() && chars[j].is_whitespace() {
-        j += 1;
-    }
-
-    j = match_op_tokens(chars, j, op)?;
-
-    while j < chars.len() && chars[j].is_whitespace() {
-        j += 1;
-    }
-
-    if j >= chars.len() || !is_ident_char(chars[j]) {
-        return None;
-    }
-    let ident_start = j;
-    while j < chars.len() && is_ident_char(chars[j]) {
-        j += 1;
-    }
-    let ident: String = chars[ident_start..j].iter().collect();
-
-    if is_reserved_non_column_keyword(&ident) {
-        return None;
-    }
-
-    Some((j, ident))
-}
-
-/// Clean SQL and apply optional parameter rewriting.
-/// Dialect-blind; see [`clean_sql`]'s doc comment.
-pub(crate) fn clean_sql_with_optional(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
-    let cleaned = clean_sql(sql);
-    rewrite_optional_params(&cleaned, optional_params, params)
-}
-
-/// PostgreSQL [`clean_sql_with_optional`]: types the placeholder it
-/// introduces so `IS NULL` does not leave it untyped (#298).
-pub(crate) fn clean_sql_with_optional_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
-    let cleaned = clean_sql(sql);
-    rewrite_optional_params_pg(&cleaned, optional_params, params)
-}
-
-/// Clean SQL (oneline) and apply optional parameter rewriting.
-/// Dialect-blind; see [`clean_sql`]'s doc comment.
-pub(crate) fn clean_sql_oneline_with_optional(
+/// The same `dialect` the analysis used (`catalog.dialect()`), so the cleaning
+/// and the rewrite agree with it on backticks, brackets and `#` comments.
+pub(crate) fn clean_sql_with_optional_dialect(
     sql: &str,
+    dialect: SqlDialect,
     optional_params: &[String],
     params: &[AnalyzedParam],
 ) -> String {
-    let cleaned = clean_sql_oneline(sql);
-    rewrite_optional_params(&cleaned, optional_params, params)
+    let cleaned = clean_sql_dialect(sql, dialect);
+    rewrite_optional_params(&cleaned, dialect, optional_params, params)
 }
 
-/// Dialect-aware [`clean_sql_oneline_with_optional`]; see [`clean_sql_dialect`].
+/// PostgreSQL [`clean_sql_with_optional_dialect`]: types the placeholder it
+/// introduces so `IS NULL` does not leave it untyped (#298).
+pub(crate) fn clean_sql_with_optional_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
+    let cleaned = clean_sql_dialect(sql, SqlDialect::PostgreSQL);
+    rewrite_optional_params_pg(&cleaned, optional_params, params)
+}
+
+/// [`clean_sql_with_optional_dialect`] with the lines joined by spaces, for
+/// languages that embed SQL inline.
 pub(crate) fn clean_sql_oneline_with_optional_dialect(
     sql: &str,
     dialect: SqlDialect,
@@ -864,39 +275,27 @@ pub(crate) fn clean_sql_oneline_with_optional_dialect(
     params: &[AnalyzedParam],
 ) -> String {
     let cleaned = clean_sql_oneline_dialect(sql, dialect);
-    rewrite_optional_params(&cleaned, optional_params, params)
+    rewrite_optional_params(&cleaned, dialect, optional_params, params)
 }
 
-fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '.'
-}
-
-/// Rewrite SQL placeholders (`$N` or `?`) to a target format.
-///
-/// Skips placeholders inside single-/double-quoted and dollar-quoted spans,
-/// and inside comments (see [`tokenize_sql`]). The `formatter` closure
-/// receives the parameter number (1-based) and returns the replacement.
-///
-/// Dialect-blind: whether a bare `?` is a placeholder is decided by scanning
-/// the code spans for a `$`-followed-by-digit occurrence, and treating a bare
-/// `?` as a placeholder only when none exists. For the backends whose engine
-/// lexes as PostgreSQL (PostgreSQL, Redshift, DuckDB) that is the whole story;
-/// every backend that can target another engine calls [`rewrite_placeholders`]
-/// with its own dialect instead, so the rewrite agrees with
-/// [`check_positional_placeholder_count`].
-///
-/// `?|`, `?&`, `?-`, `?-|`, `?||`, and `@?` are multi-character PostgreSQL
-/// operators (JSONB key/path existence, geometric comparisons), so
-/// [`scan_code_span`] skips them here -- independent of the
-/// `$N` heuristic above, and correct even for a zero-placeholder query that
-/// has no `$N` to anchor that heuristic on.
-pub(crate) fn rewrite_pg_placeholders(sql: &str, formatter: impl Fn(u32) -> String) -> String {
-    let spans = tokenize_sql(sql, SqlDialect::PostgreSQL);
-    let rules = PlaceholderRules {
-        bare_question_is_placeholder: !spans_have_dollar_number(&spans),
-        pg_operators: true,
-    };
-    rewrite_spans(sql, &spans, rules, formatter).sql
+/// Reject a query with `@optional` parameters on a backend that binds each
+/// declared parameter once; see [`CodegenBackend::binds_each_placeholder_once`].
+pub(crate) fn reject_unbindable_optional(
+    analyzed: &AnalyzedQuery,
+    backend: &dyn CodegenBackend,
+) -> Result<(), ScytheError> {
+    if analyzed.optional_params.is_empty() || !backend.binds_each_placeholder_once() {
+        return Ok(());
+    }
+    let name = backend.name();
+    let engine = backend.manifest().backend.engine.as_str();
+    Err(ScytheError::invalid_annotation(format!(
+        "@optional is not supported by backend '{name}' on engine '{engine}': it binds each parameter once, but the \
+         rewrite writes the parameter's placeholder twice (`$1 IS NULL OR col = $1`), so the generated call would \
+         pass too few values. Use a backend that binds every occurrence of a placeholder, or one whose engine \
+         numbers or names its placeholders; the @optional section of the annotations guide lists them"
+    ))
+    .in_query(&analyzed.name))
 }
 
 /// Dialect-aware rewrite of SQL placeholders (`$N` or bare `?`) to a target
@@ -943,8 +342,7 @@ struct SpanRewrite {
 }
 
 /// Rewrite the placeholders of every `Code` span of `spans` (the tokenized
-/// `sql`) and copy the other spans through. The one loop behind
-/// [`rewrite_pg_placeholders`] and [`rewrite_placeholders_indexed`].
+/// `sql`) and copy the other spans through, for [`rewrite_placeholders_indexed`].
 fn rewrite_spans(
     sql: &str,
     spans: &[(SqlSpanKind, String)],
@@ -974,8 +372,7 @@ fn rewrite_spans(
 }
 
 /// Whether a bare `?` can ever be a placeholder under `dialect`, decided from
-/// the dialect alone -- replacing the `$N`-occurrence heuristic in
-/// [`rewrite_pg_placeholders`] (board #148 item 1, #186).
+/// the dialect alone, never from whether the query also contains a `$N`.
 ///
 /// Verified against sqlparser 0.62's own tokenizer (`src/tokenizer.rs`,
 /// the `'?' if self.dialect.supports_geometric_types()` arm, with the
@@ -1000,8 +397,7 @@ fn dialect_allows_bare_question_mark_placeholder(dialect: SqlDialect) -> bool {
 /// textual order, including repeats), the `$N`/`?N` position number it
 /// resolved to.
 ///
-/// Unlike [`rewrite_pg_placeholders`], whether a bare `?` is a placeholder is
-/// decided from `dialect` alone via
+/// Whether a bare `?` is a placeholder is decided from `dialect` alone via
 /// [`dialect_allows_bare_question_mark_placeholder`], never from whether the
 /// query happens to also contain a `$N`.
 ///
@@ -1215,11 +611,6 @@ fn scan_code_span<'c>(chars: &'c [char], rules: PlaceholderRules, mut emit: impl
 /// rewritten occurrence's resolved position (in output order) into
 /// `occurrences`.
 ///
-/// Shared by [`rewrite_pg_placeholders`] (which computes the rules from the
-/// `$N`-occurrence heuristic and discards `occurrences`) and
-/// [`rewrite_placeholders_indexed`] (which computes them from the dialect and
-/// returns `occurrences`) -- the actual rewriting is one implementation; only
-/// how the callers decide what a `?` means differs.
 fn rewrite_code_span_placeholders(
     text: &str,
     rules: PlaceholderRules,
@@ -1377,7 +768,7 @@ pub fn get_backend(name: &str, engine: &str) -> Result<Box<dyn CodegenBackend>, 
 /// before attempting live-database verification.
 pub fn normalize_engine(engine: &str) -> &str {
     match engine {
-        "postgresql" | "postgres" | "pg" | "cockroachdb" | "crdb" => "postgresql",
+        name if scythe_core::dialect::is_postgresql_engine(name) => "postgresql",
         "mysql" => "mysql",
         "mariadb" => "mariadb",
         "sqlite" | "sqlite3" => "sqlite",
@@ -1390,10 +781,9 @@ pub fn normalize_engine(engine: &str) -> &str {
     }
 }
 
-/// Exact-value characterization tests for `clean_sql`, `clean_sql_oneline`,
-/// and `rewrite_pg_placeholders`, kept in their own file so the pinned
-/// behaviour is readable as a specification for the planned dialect-aware
-/// tokenizer.
+/// Exact-value characterization tests for `clean_sql_dialect`,
+/// `clean_sql_oneline_dialect` and `rewrite_placeholders`, kept in their own
+/// file so the pinned behaviour is readable as a specification.
 #[cfg(test)]
 mod sql_text_characterization_tests;
 
@@ -1510,7 +900,7 @@ mod tests {
     type LexCase<'a> = (&'a str, SqlDialect, Vec<(SqlSpanKind, &'a str)>);
 
     #[test]
-    fn tokenize_sql_reads_a_backslash_escape_only_in_a_postgresql_escape_string() {
+    fn tokenize_sql_reads_a_backslash_escape_in_a_postgresql_escape_string_and_every_mysql_string() {
         let cases: [LexCase<'_>; 3] = [
             (
                 "x = E'a\\' $1' $2",
@@ -1536,9 +926,8 @@ mod tests {
                 SqlDialect::MySQL,
                 vec![
                     (SqlSpanKind::Code, "x = E"),
-                    (SqlSpanKind::SingleQuoted, "'a\\'"),
-                    (SqlSpanKind::Code, " $1"),
-                    (SqlSpanKind::SingleQuoted, "' $2"),
+                    (SqlSpanKind::SingleQuoted, "'a\\' $1'"),
+                    (SqlSpanKind::Code, " $2"),
                 ],
             ),
         ];
@@ -1781,155 +1170,43 @@ mod tests {
         assert!(result.is_err(), "rust-sqlx should reject duckdb engine");
     }
 
+    /// The rewrite itself is covered in `scythe-core`; this pins the cleaning
+    /// step in front of it.
     #[test]
-    fn test_rewrite_simple_equality() {
-        let sql = "SELECT * FROM users WHERE status = $1";
+    fn test_clean_sql_with_optional_cleans_then_rewrites() {
+        let sql = "-- @optional status\nSELECT * FROM users WHERE status = $1;";
         let params = vec![param("status", 1)];
-        let result = rewrite_optional_params(sql, &["status".to_string()], &params);
-        assert_eq!(result, "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)");
-    }
-
-    /// #298: PostgreSQL cannot infer a parameter's type from `IS NULL`, so the
-    /// rewrite types its first occurrence.
-    #[test]
-    fn test_rewrite_pg_simple_equality_casts_the_placeholder() {
-        let sql = "SELECT * FROM users WHERE status = $1";
-        let params = vec![param("status", 1)];
-        let result = rewrite_optional_params_pg(sql, &["status".to_string()], &params);
-        assert_eq!(result, "SELECT * FROM users WHERE ($1::text IS NULL OR status = $1)");
-    }
-
-    #[test]
-    fn test_rewrite_pg_casts_enum_array_and_json_but_not_unknown() {
-        let mut enum_param = param("status", 1);
-        enum_param.neutral_type = "enum::user_status".to_string();
+        let optional = ["status".to_string()];
+        for dialect in [SqlDialect::PostgreSQL, SqlDialect::MySQL, SqlDialect::MsSql] {
+            assert_eq!(
+                clean_sql_with_optional_dialect(sql, dialect, &optional, &params),
+                "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)",
+                "{dialect:?}"
+            );
+            assert_eq!(
+                clean_sql_oneline_with_optional_dialect(sql, dialect, &optional, &params),
+                "SELECT * FROM users WHERE ($1 IS NULL OR status = $1)",
+                "{dialect:?}"
+            );
+        }
         assert_eq!(
-            rewrite_optional_params_pg(
-                "SELECT * FROM users WHERE status = $1",
-                &["status".to_string()],
-                &[enum_param]
-            ),
-            "SELECT * FROM users WHERE ($1::user_status IS NULL OR status = $1)"
-        );
-
-        let mut array_param = param("ids", 1);
-        array_param.neutral_type = "array<int32>".to_string();
-        assert_eq!(
-            rewrite_optional_params_pg(
-                "SELECT * FROM users WHERE id = $1",
-                &["ids".to_string()],
-                &[array_param]
-            ),
-            "SELECT * FROM users WHERE ($1::integer[] IS NULL OR id = $1)"
-        );
-
-        let mut json_param = param("doc", 1);
-        json_param.neutral_type = "json".to_string();
-        assert_eq!(
-            rewrite_optional_params_pg(
-                "SELECT * FROM users WHERE doc = $1",
-                &["doc".to_string()],
-                &[json_param]
-            ),
-            "SELECT * FROM users WHERE ($1::jsonb IS NULL OR doc = $1)"
-        );
-
-        let mut unknown_param = param("mystery", 1);
-        unknown_param.neutral_type = "unknown".to_string();
-        assert_eq!(
-            rewrite_optional_params_pg(
-                "SELECT * FROM users WHERE mystery = $1",
-                &["mystery".to_string()],
-                &[unknown_param]
-            ),
-            "SELECT * FROM users WHERE ($1 IS NULL OR mystery = $1)"
+            clean_sql_with_optional_pg(sql, &optional, &params),
+            "SELECT * FROM users WHERE ($1::text IS NULL OR status = $1)"
         );
     }
 
+    /// The cleaning and the rewrite read the same dialect: a MySQL `#` comment is
+    /// stripped and never rewritten, a backtick identifier holding `--` survives
+    /// and is wrapped whole.
     #[test]
-    fn test_rewrite_qualified_column() {
-        let sql = "SELECT * FROM users u WHERE u.status = $1";
+    fn test_clean_sql_with_optional_dialect_reads_mysql_comments_and_identifiers() {
         let params = vec![param("status", 1)];
-        let result = rewrite_optional_params(sql, &["status".to_string()], &params);
-        assert_eq!(result, "SELECT * FROM users u WHERE ($1 IS NULL OR u.status = $1)");
-    }
-
-    #[test]
-    fn test_rewrite_multiple_optional() {
-        let sql = "SELECT * FROM users WHERE status = $1 AND name = $2";
-        let params = vec![param("status", 1), param("name", 2)];
-        let result = rewrite_optional_params(sql, &["status".to_string(), "name".to_string()], &params);
+        let optional = ["status".to_string()];
+        let sql = "SELECT `a -- b` FROM users WHERE `status` = $1 # AND status = $1\n";
         assert_eq!(
-            result,
-            "SELECT * FROM users WHERE ($1 IS NULL OR status = $1) AND ($2 IS NULL OR name = $2)"
+            clean_sql_with_optional_dialect(sql, SqlDialect::MySQL, &optional, &params),
+            "SELECT `a -- b` FROM users WHERE ($1 IS NULL OR `status` = $1)"
         );
-    }
-
-    #[test]
-    fn test_rewrite_mixed_optional_required() {
-        let sql = "SELECT * FROM users WHERE id = $1 AND status = $2";
-        let params = vec![param("id", 1), param("status", 2)];
-        let result = rewrite_optional_params(sql, &["status".to_string()], &params);
-        assert_eq!(
-            result,
-            "SELECT * FROM users WHERE id = $1 AND ($2 IS NULL OR status = $2)"
-        );
-    }
-
-    #[test]
-    fn test_rewrite_like_operator() {
-        let sql = "SELECT * FROM users WHERE name LIKE $1";
-        let params = vec![param("name", 1)];
-        let result = rewrite_optional_params(sql, &["name".to_string()], &params);
-        assert_eq!(result, "SELECT * FROM users WHERE ($1 IS NULL OR name LIKE $1)");
-    }
-
-    #[test]
-    fn test_rewrite_ilike_operator() {
-        let sql = "SELECT * FROM users WHERE name ILIKE $1";
-        let params = vec![param("name", 1)];
-        let result = rewrite_optional_params(sql, &["name".to_string()], &params);
-        assert_eq!(result, "SELECT * FROM users WHERE ($1 IS NULL OR name ILIKE $1)");
-    }
-
-    #[test]
-    fn test_rewrite_comparison_operators() {
-        let sql = "SELECT * FROM users WHERE age >= $1";
-        let params = vec![param("age", 1)];
-        let result = rewrite_optional_params(sql, &["age".to_string()], &params);
-        assert_eq!(result, "SELECT * FROM users WHERE ($1 IS NULL OR age >= $1)");
-    }
-
-    #[test]
-    fn test_rewrite_less_than() {
-        let sql = "SELECT * FROM users WHERE age < $1";
-        let params = vec![param("age", 1)];
-        let result = rewrite_optional_params(sql, &["age".to_string()], &params);
-        assert_eq!(result, "SELECT * FROM users WHERE ($1 IS NULL OR age < $1)");
-    }
-
-    #[test]
-    fn test_no_rewrite_without_optional() {
-        let sql = "SELECT * FROM users WHERE status = $1";
-        let params = vec![param("status", 1)];
-        let result = rewrite_optional_params(sql, &[], &params);
-        assert_eq!(result, sql);
-    }
-
-    #[test]
-    fn test_rewrite_not_equal() {
-        let sql = "SELECT * FROM users WHERE status <> $1";
-        let params = vec![param("status", 1)];
-        let result = rewrite_optional_params(sql, &["status".to_string()], &params);
-        assert_eq!(result, "SELECT * FROM users WHERE ($1 IS NULL OR status <> $1)");
-    }
-
-    #[test]
-    fn test_rewrite_does_not_match_similar_placeholder() {
-        let sql = "SELECT * FROM users WHERE status = $10";
-        let params = vec![param("status", 1)];
-        let result = rewrite_optional_params(sql, &["status".to_string()], &params);
-        assert_eq!(result, sql);
     }
 
     #[test]
@@ -1967,18 +1244,17 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // SQL lexer / rewriting tests (board #148, #186, #149-adjacent).
+    // SQL lexer / rewriting tests.
     //
-    // These pin down the behaviour of `clean_sql`, `clean_sql_oneline`, and
-    // `rewrite_pg_placeholders` against a real SQL lexer instead of the
-    // character-scanning implementation these functions previously had.
-    // Written before the lexer existed, to prove each defect is real.
+    // These pin down the behaviour of `clean_sql_dialect`,
+    // `clean_sql_oneline_dialect` and `rewrite_placeholders` against the
+    // dialect-aware lexer.
     // -----------------------------------------------------------------
 
     #[test]
     fn test_clean_sql_oneline_strips_mid_line_comment_but_keeps_rest_of_query() {
         let sql = "SELECT id, name\nFROM users\nWHERE id > $1 -- skip low ids\n  AND name IS NOT NULL;";
-        let result = clean_sql_oneline(sql);
+        let result = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
         assert!(
             result.contains("AND name IS NOT NULL"),
             "mid-line comment must not swallow the rest of the query, got: {result:?}"
@@ -1992,7 +1268,7 @@ mod tests {
     #[test]
     fn test_clean_sql_strips_mid_line_comment_but_keeps_rest_of_query() {
         let sql = "SELECT id\nFROM users\nWHERE id > $1 -- skip low ids\nAND active = true;";
-        let result = clean_sql(sql);
+        let result = clean_sql_dialect(sql, SqlDialect::PostgreSQL);
         assert!(result.contains("AND active = true"), "got: {result:?}");
         assert!(!result.contains("--"), "got: {result:?}");
     }
@@ -2000,7 +1276,7 @@ mod tests {
     #[test]
     fn test_clean_sql_preserves_double_dash_inside_single_quoted_string() {
         let sql = "SELECT * FROM t WHERE label = 'a -- not a comment' AND id = $1;";
-        let result = clean_sql_oneline(sql);
+        let result = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
         assert!(result.contains("'a -- not a comment'"), "got: {result:?}");
         assert!(result.contains("id = $1"), "got: {result:?}");
     }
@@ -2008,21 +1284,21 @@ mod tests {
     #[test]
     fn test_clean_sql_preserves_double_dash_inside_double_quoted_identifier() {
         let sql = "SELECT \"weird--col\" FROM t WHERE id = $1;";
-        let result = clean_sql_oneline(sql);
+        let result = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
         assert!(result.contains("\"weird--col\""), "got: {result:?}");
     }
 
     #[test]
     fn test_clean_sql_preserves_double_dash_inside_dollar_quoted_string() {
         let sql = "SELECT $$has -- inside$$ AS x FROM t WHERE id = $1;";
-        let result = clean_sql_oneline(sql);
+        let result = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
         assert!(result.contains("$$has -- inside$$"), "got: {result:?}");
     }
 
     #[test]
     fn test_clean_sql_does_not_open_a_dollar_quote_inside_an_identifier() {
         let sql = "SELECT a$$tag$ FROM t -- trailing note\nWHERE id = $1;";
-        let result = clean_sql_oneline(sql);
+        let result = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
         assert!(
             !result.contains("note"),
             "the comment must be stripped, got: {result:?}"
@@ -2034,7 +1310,7 @@ mod tests {
     #[test]
     fn test_clean_sql_strips_nested_block_comments() {
         let sql = "SELECT id /* outer /* inner */ still outer */ FROM t WHERE id = $1;";
-        let result = clean_sql_oneline(sql);
+        let result = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
         assert!(!result.contains("outer"), "got: {result:?}");
         assert!(!result.contains("inner"), "got: {result:?}");
         assert!(result.contains("SELECT id"), "got: {result:?}");
@@ -2044,7 +1320,7 @@ mod tests {
     #[test]
     fn test_clean_sql_unterminated_block_comment_consumes_to_end_without_panicking() {
         let sql = "SELECT id FROM t /* oops forgot to close";
-        let result = clean_sql_oneline(sql);
+        let result = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
         assert_eq!(result, "SELECT id FROM t");
     }
 
@@ -2054,15 +1330,15 @@ mod tests {
         // deleted entirely, not replaced by a blank line -- every generated
         // fixture depends on this.
         let sql = "-- @name Foo\n-- @returns :many\nSELECT id FROM t WHERE id = $1;";
-        let result = clean_sql(sql);
+        let result = clean_sql_dialect(sql, SqlDialect::PostgreSQL);
         assert_eq!(result, "SELECT id FROM t WHERE id = $1");
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_preserves_dollar_quoted_body() {
+    fn test_rewrite_placeholders_preserves_dollar_quoted_body() {
         let sql =
             "SELECT id FROM t WHERE body = $$literal -- not comment, ' quote, $1 not a placeholder$$ AND id = $2;";
-        let result = rewrite_pg_placeholders(sql, |n| format!("@p{n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| format!("@p{n}"));
         assert!(
             result.contains("$$literal -- not comment, ' quote, $1 not a placeholder$$"),
             "dollar-quoted body must survive untouched, got: {result:?}"
@@ -2071,35 +1347,30 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_handles_escaped_single_quotes() {
+    fn test_rewrite_placeholders_handles_escaped_single_quotes() {
         let sql = "SELECT id FROM t WHERE label = 'it''s $1 not a placeholder' AND id = $2;";
-        let result = rewrite_pg_placeholders(sql, |n| format!("@p{n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| format!("@p{n}"));
         assert!(result.contains("'it''s $1 not a placeholder'"), "got: {result:?}");
         assert!(result.contains("id = @p2"), "got: {result:?}");
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_preserves_jsonb_operators() {
+    fn test_rewrite_placeholders_preserves_jsonb_operators() {
         let sql = "SELECT id FROM docs WHERE data ? 'mykey' AND tags ?| array['a','b'] AND tags ?& array['a','b'] AND id = $1;";
-        let result = rewrite_pg_placeholders(sql, |n| format!("@p{n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| format!("@p{n}"));
         assert!(result.contains("data ? 'mykey'"), "got: {result:?}");
         assert!(result.contains("tags ?| array"), "got: {result:?}");
         assert!(result.contains("tags ?& array"), "got: {result:?}");
         assert!(result.contains("id = @p1"), "got: {result:?}");
     }
 
-    /// Coordinator repro: a JSONB query with *zero* `$N` placeholders, so the
-    /// `uses_dollar_placeholders` heuristic has nothing to anchor on. `?|`
-    /// and `?&` are PostgreSQL operators, so they must survive regardless of
-    /// that heuristic. The bare `?` (`data ? 'active'`) is genuinely ambiguous
-    /// without dialect information and is intentionally still rewritten by the
-    /// dialect-blind `rewrite_pg_placeholders`.
+    /// A JSONB query with *zero* `$N` placeholders: `?`, `?|` and `?&` all
+    /// survive under PostgreSQL.
     #[test]
-    fn test_rewrite_pg_placeholders_preserves_jsonb_multi_char_operators_with_zero_dollar_placeholders() {
+    fn test_rewrite_placeholders_preserves_jsonb_multi_char_operators_with_zero_dollar_placeholders() {
         let sql = "SELECT * FROM docs WHERE data ? 'active' AND tags ?| ARRAY['a'] AND meta ?& ARRAY['b']";
-        let result = rewrite_pg_placeholders(sql, |n| format!("${n}"));
-        assert!(result.contains("tags ?| ARRAY['a']"), "got: {result:?}");
-        assert!(result.contains("meta ?& ARRAY['b']"), "got: {result:?}");
+        let result = rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| format!("${n}"));
+        assert_eq!(result, sql);
     }
 
     #[test]
@@ -2174,9 +1445,9 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_preserves_geometry_operators() {
+    fn test_rewrite_placeholders_preserves_geometry_operators() {
         let sql = "SELECT id FROM shapes WHERE line1 ?- line2 AND line1 ?-| line2 AND line1 ?|| line2 AND id = $1;";
-        let result = rewrite_pg_placeholders(sql, |n| format!("@p{n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| format!("@p{n}"));
         assert!(result.contains("line1 ?- line2"), "got: {result:?}");
         assert!(result.contains("line1 ?-| line2"), "got: {result:?}");
         assert!(result.contains("line1 ?|| line2"), "got: {result:?}");
@@ -2184,39 +1455,39 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_preserves_operators_mixed_with_dollar_placeholder() {
+    fn test_rewrite_placeholders_preserves_operators_mixed_with_dollar_placeholder() {
         let sql = "SELECT id FROM docs WHERE tags ?| ARRAY['a'] AND doc @? '$.a' AND id = $1;";
-        let result = rewrite_pg_placeholders(sql, |n| format!("@p{n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| format!("@p{n}"));
         assert!(result.contains("tags ?| ARRAY['a']"), "got: {result:?}");
         assert!(result.contains("doc @? '$.a'"), "got: {result:?}");
         assert!(result.contains("id = @p1"), "got: {result:?}");
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_leaves_a_dollar_inside_an_identifier_alone() {
+    fn test_rewrite_placeholders_leaves_a_dollar_inside_an_identifier_alone() {
         let sql = "SELECT c$1, a$$tag$ FROM t WHERE id = $1 AND b = $2";
-        let result = rewrite_pg_placeholders(sql, |n| format!("P{n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| format!("P{n}"));
         assert_eq!(result, "SELECT c$1, a$$tag$ FROM t WHERE id = P1 AND b = P2");
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_ignores_an_identifier_dollar_number_when_deciding_on_bare_question_marks() {
+    fn test_rewrite_placeholders_ignores_an_identifier_dollar_number_when_deciding_on_bare_question_marks() {
         let sql = "SELECT c$1 FROM t WHERE ? = 1";
-        let result = rewrite_pg_placeholders(sql, |n| format!("P{n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::MySQL, |n| format!("P{n}"));
         assert_eq!(result, "SELECT c$1 FROM t WHERE P1 = 1");
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_number_boundary() {
+    fn test_rewrite_placeholders_number_boundary() {
         let sql = "SELECT $1, $10, $1x";
-        let result = rewrite_pg_placeholders(sql, |n| format!("P{n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::PostgreSQL, |n| format!("P{n}"));
         assert_eq!(result, "SELECT P1, P10, P1x");
     }
 
     #[test]
-    fn test_rewrite_pg_placeholders_ignores_question_mark_inside_string_literal() {
+    fn test_rewrite_placeholders_ignores_question_mark_inside_string_literal() {
         let sql = "SELECT id FROM t WHERE note = 'is this a question?' AND age > ?;";
-        let result = rewrite_pg_placeholders(sql, |n| format!("${n}"));
+        let result = rewrite_placeholders(sql, SqlDialect::SQLite, |n| format!("${n}"));
         assert!(result.contains("'is this a question?'"), "got: {result:?}");
         assert!(result.contains("age > $1"), "got: {result:?}");
     }
@@ -2224,7 +1495,7 @@ mod tests {
     #[test]
     fn test_clean_sql_handles_non_ascii_in_comment_and_string() {
         let sql = "SELECT name -- 名前を取得 comment\nFROM t WHERE label = 'héllo wörld' AND id = $1;";
-        let result = clean_sql_oneline(sql);
+        let result = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
         assert!(!result.contains('名'), "got: {result:?}");
         assert!(result.contains("'héllo wörld'"), "got: {result:?}");
         assert!(result.contains("id = $1"), "got: {result:?}");
@@ -2233,49 +1504,26 @@ mod tests {
     #[test]
     fn test_clean_sql_handles_crlf_line_endings() {
         let sql = "SELECT id\r\nFROM users\r\n-- a comment\r\nWHERE id = $1;";
-        let result = clean_sql(sql);
+        let result = clean_sql_dialect(sql, SqlDialect::PostgreSQL);
         assert!(!result.contains('\r'), "got: {result:?}");
         assert!(!result.contains("-- a comment"), "got: {result:?}");
         assert_eq!(result, "SELECT id\nFROM users\nWHERE id = $1");
     }
 
-    #[test]
-    fn test_rewrite_optional_params_handles_not_like() {
-        let sql = "SELECT id FROM t WHERE name NOT LIKE $1";
-        let params = vec![param("name", 1)];
-        let result = rewrite_optional_params(sql, &["name".to_string()], &params);
-        assert_eq!(result, "SELECT id FROM t WHERE ($1 IS NULL OR name NOT LIKE $1)");
-    }
-
     // -----------------------------------------------------------------
     // Dialect-aware tokenizer / placeholder tests (board #148, GH #149).
     //
-    // These exercise `rewrite_placeholders_indexed` and `clean_sql_dialect`/
-    // `clean_sql_oneline_dialect` directly -- the dialect-driven replacements
-    // the backends that target a non-PostgreSQL engine call instead of the
-    // heuristic-based `rewrite_pg_placeholders`/`clean_sql`/`clean_sql_oneline`. Each test states, in its doc comment or
-    // inline, what the OLD (heuristic-based, dialect-blind) code produced for
-    // the same input.
+    // These exercise `rewrite_placeholders_indexed`, `clean_sql_dialect` and
+    // `clean_sql_oneline_dialect` directly, the dialect-driven entry points
+    // every backend uses.
     // -----------------------------------------------------------------
 
-    /// The headline board #148 defect, reproduced against both the OLD heuristic
-    /// entry point and the NEW dialect-driven one on the exact same input.
-    /// `rewrite_pg_placeholders` (the heuristic the PostgreSQL-lexed backends
-    /// keep) has no `$N` to anchor its heuristic on, so it guesses "no
-    /// dollar placeholders exist -> bare `?` is positional" and corrupts the
-    /// JSONB key-existence operator into a placeholder reference:
-    /// `WHERE data $1 'active'`. `rewrite_placeholders_indexed` under
-    /// `SqlDialect::PostgreSQL` is told the dialect directly and never
-    /// rewrites it, with zero occurrences recorded.
+    /// Under `SqlDialect::PostgreSQL` a bare `?` is the JSONB key-existence
+    /// operator, never a placeholder, even in a query with no `$N` at all: the
+    /// text is left untouched and no occurrence is recorded.
     #[test]
     fn test_bare_question_mark_is_never_a_placeholder_under_postgresql_even_with_zero_dollar_placeholders() {
         let sql = "SELECT * FROM docs WHERE data ? 'active'";
-
-        let old_result = rewrite_pg_placeholders(sql, |n| format!("${n}"));
-        assert_eq!(
-            old_result, "SELECT * FROM docs WHERE data $1 'active'",
-            "pins the OLD heuristic's corruption of the JSONB operator"
-        );
 
         let (new_result, occurrences) = rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |n| format!("${n}"));
         assert_eq!(
@@ -2297,6 +1545,86 @@ mod tests {
         let (result, occurrences) = rewrite_placeholders_indexed(sql, SqlDialect::MySQL, |n| format!("${n}"));
         assert_eq!(result, "SELECT * FROM docs WHERE data $1 'active'");
         assert_eq!(occurrences, vec![1]);
+    }
+
+    const BARE_QUESTION_DIALECTS: [SqlDialect; 5] = [
+        SqlDialect::MySQL,
+        SqlDialect::SQLite,
+        SqlDialect::MsSql,
+        SqlDialect::Oracle,
+        SqlDialect::Snowflake,
+    ];
+
+    /// Where bare `?` is the placeholder syntax, `?-1`, `?||'x'`, `?|`, `?&`
+    /// and `LIMIT ?` are a placeholder next to an ordinary operator or
+    /// keyword; the PostgreSQL operator reading does not exist there.
+    #[test]
+    fn test_question_mark_before_operator_characters_is_a_placeholder_where_bare_question_mark_is_one() {
+        let cases = [
+            ("SELECT id FROM t WHERE a = ?-1", "SELECT id FROM t WHERE a = $1-1"),
+            (
+                "SELECT id FROM t WHERE name = ?||'x'",
+                "SELECT id FROM t WHERE name = $1||'x'",
+            ),
+            ("SELECT id FROM t WHERE a = ?| b", "SELECT id FROM t WHERE a = $1| b"),
+            ("SELECT id FROM t WHERE a = ?& b", "SELECT id FROM t WHERE a = $1& b"),
+            ("SELECT id FROM t LIMIT ?", "SELECT id FROM t LIMIT $1"),
+        ];
+        for dialect in BARE_QUESTION_DIALECTS {
+            for (sql, expected) in cases {
+                let (result, occurrences) = rewrite_placeholders_indexed(sql, dialect, |n| format!("${n}"));
+                assert_eq!(result, expected, "{dialect:?}: {sql}");
+                assert_eq!(occurrences, vec![1], "{dialect:?}: {sql}");
+            }
+        }
+    }
+
+    /// The same text under PostgreSQL is the JSONB/geometric operator, left
+    /// byte-for-byte with no occurrence recorded.
+    #[test]
+    fn test_question_mark_operators_are_left_untouched_under_postgresql() {
+        for sql in [
+            "SELECT id FROM t WHERE a = ?-1",
+            "SELECT id FROM t WHERE name = ?||'x'",
+            "SELECT id FROM t WHERE a ?| b AND c ?& d AND e ?-| f AND g @? h",
+        ] {
+            let (result, occurrences) = rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |n| format!("${n}"));
+            assert_eq!(result, sql);
+            assert_eq!(occurrences, Vec::<u32>::new(), "{sql}");
+        }
+    }
+
+    /// A numbered `?1` is not a bare placeholder: codegen cannot number it
+    /// consistently with `$N`, so it is copied verbatim and every later `?`
+    /// keeps its own count. The analyzer rejects such a query before any
+    /// backend renders it (`analyzer::placeholders`).
+    #[test]
+    fn test_question_mark_with_a_digit_is_not_rewritten_as_a_bare_placeholder() {
+        for dialect in BARE_QUESTION_DIALECTS {
+            let (result, occurrences) =
+                rewrite_placeholders_indexed("WHERE a = ?1 AND b = ?", dialect, |n| format!("${n}"));
+            assert_eq!(result, "WHERE a = ?1 AND b = $1", "{dialect:?}");
+            assert_eq!(occurrences, vec![1], "{dialect:?}");
+        }
+    }
+
+    /// `/* a /* b */ SELECT 1`: PostgreSQL and MSSQL nest block comments, so
+    /// the comment never closes; everywhere else it ends at the first `*/`
+    /// and `SELECT 1` is live SQL.
+    #[test]
+    fn test_clean_sql_block_comment_nesting_follows_the_dialect() {
+        let sql = "/* a /* b */ SELECT 1";
+        for (dialect, expected) in [
+            (SqlDialect::PostgreSQL, ""),
+            (SqlDialect::MsSql, ""),
+            (SqlDialect::MySQL, "SELECT 1"),
+            (SqlDialect::SQLite, "SELECT 1"),
+            (SqlDialect::Oracle, "SELECT 1"),
+            (SqlDialect::Snowflake, "SELECT 1"),
+        ] {
+            assert_eq!(clean_sql_oneline_dialect(sql, dialect), expected, "{dialect:?}");
+            assert_eq!(clean_sql_dialect(sql, dialect), expected, "{dialect:?}");
+        }
     }
 
     /// GH #149: `$2` declared before `$1` in the SQL text must report its
@@ -2322,12 +1650,9 @@ mod tests {
         assert_eq!(occurrences, vec![1, 1]);
     }
 
-    /// board #148 item 2/#186: a MySQL backtick-quoted identifier containing a bare
-    /// `?` must not have the `?` inside it rewritten, and the identifier's own
-    /// characters must not desynchronize the *later* placeholder's number.
-    /// Matches the `WRONG:`-documented expectation in
-    /// `sql_text_characterization_tests.rs`'s
-    /// `question_mark_inside_a_mysql_backtick_identifier_is_rewritten_as_a_placeholder`.
+    /// A MySQL backtick-quoted identifier containing a bare `?` must not have
+    /// the `?` inside it rewritten, and the identifier's own characters must not
+    /// desynchronize the *later* placeholder's number.
     #[test]
     fn test_mysql_backtick_identifier_is_not_corrupted_by_bare_question_mark() {
         let sql = "SELECT `a?b` FROM t WHERE c = ?";
@@ -2336,7 +1661,7 @@ mod tests {
         assert_eq!(occurrences, vec![1]);
     }
 
-    /// board #148 item 4: same as above for an MSSQL `[bracketed]` identifier.
+    /// The same for an MSSQL `[bracketed]` identifier.
     #[test]
     fn test_mssql_bracket_identifier_is_not_corrupted_by_bare_question_mark() {
         let sql = "SELECT [a?b] FROM t WHERE c = ?";
@@ -2345,66 +1670,38 @@ mod tests {
         assert_eq!(occurrences, vec![1]);
     }
 
-    /// board #148 item 2: a MySQL backtick identifier containing `-- ` must not be
-    /// read as opening a line comment. Matches the `clean_sql_dialect`
-    /// counterpart of the `WRONG:`-documented
-    /// `clean_sql_treats_a_double_dash_inside_a_mysql_backtick_identifier_as_a_comment`
-    /// characterization test (which pins the OLD, dialect-blind `clean_sql`'s
-    /// corruption of the same input to `"SELECT \`a"`).
+    /// A MySQL backtick identifier containing `-- ` must not be read as opening
+    /// a line comment.
     #[test]
     fn test_clean_sql_dialect_mysql_backtick_preserves_double_dash_inside() {
         let sql = "SELECT `a -- b` FROM t";
-        assert_eq!(
-            clean_sql(sql),
-            "SELECT `a",
-            "pins the OLD dialect-blind clean_sql's corruption"
-        );
         assert_eq!(clean_sql_dialect(sql, SqlDialect::MySQL), sql);
     }
 
-    /// board #148 item 4: same as above for an MSSQL `[bracketed]` identifier.
+    /// The same for an MSSQL `[bracketed]` identifier.
     #[test]
     fn test_clean_sql_dialect_mssql_bracket_preserves_double_dash_inside() {
         let sql = "SELECT [a -- b] FROM t";
-        assert_eq!(
-            clean_sql(sql),
-            "SELECT [a",
-            "pins the OLD dialect-blind clean_sql's corruption"
-        );
         assert_eq!(clean_sql_dialect(sql, SqlDialect::MsSql), sql);
     }
 
-    /// board #148 item 3: MySQL `#` line comments were deliberately unrecognized
-    /// dialect-blind (`#` collides with PostgreSQL's `#>`/`#>>` JSON
-    /// operators), so the OLD `clean_sql` leaves the whole comment in the
-    /// output. Under `SqlDialect::MySQL` it must be stripped like `--`.
+    /// Under `SqlDialect::MySQL` a `#` line comment is stripped like `--`.
     #[test]
     fn test_clean_sql_dialect_mysql_hash_comment_is_stripped() {
         let sql = "SELECT 1 # note\nFROM t";
-        assert_eq!(
-            clean_sql(sql),
-            "SELECT 1 # note\nFROM t",
-            "pins the OLD dialect-blind clean_sql leaving the # comment in place"
-        );
-        // WRONG-adjacent (matches the pre-existing `--` wart pinned by
-        // `clean_sql_strips_a_trailing_line_comment_but_leaves_the_space_before_it`
-        // in sql_text_characterization_tests.rs): stripping a trailing
-        // comment does not also strip the space that preceded it.
+        // Stripping a trailing comment keeps the space that preceded it.
         assert_eq!(clean_sql_dialect(sql, SqlDialect::MySQL), "SELECT 1 \nFROM t");
     }
 
-    /// The oneline variant of the `#` test above, since every owned backend
-    /// calls `clean_sql_oneline_dialect` (or its `_with_optional` wrapper),
-    /// never `clean_sql_dialect`, to flatten SQL into one embedded literal.
+    /// The oneline variant of the `#` test above.
     #[test]
     fn test_clean_sql_oneline_dialect_mysql_hash_comment_is_stripped() {
         let sql = "SELECT 1 # note\nFROM t";
         assert_eq!(clean_sql_oneline_dialect(sql, SqlDialect::MySQL), "SELECT 1  FROM t");
     }
 
-    /// PostgreSQL's `#>`/`#>>` JSON operators are exactly why `#` cannot be
-    /// treated as a comment dialect-blind -- confirm they still survive
-    /// untouched under `SqlDialect::PostgreSQL`.
+    /// PostgreSQL's `#>`/`#>>` JSON operators survive untouched under
+    /// `SqlDialect::PostgreSQL`, where `#` is not a comment.
     #[test]
     fn test_clean_sql_dialect_postgresql_hash_is_not_a_comment() {
         let sql = "SELECT data #> '{a,b}' AS x FROM t";

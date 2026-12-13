@@ -5,7 +5,7 @@ pub mod errors;
 pub mod maintenance;
 pub mod migration;
 pub mod parser;
-mod sql_scan;
+pub mod sql_scan;
 
 pub use dialect::SqlDialect;
 pub use sql_scan::code_byte_mask;

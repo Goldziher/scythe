@@ -114,6 +114,10 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         &["snowflake"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn file_header(&self) -> String {
         // ~keep See the `js_mode` field doc: unlike every other `javascript-*`
         // backend's `file_header` (which returns `String::new()` -- see
@@ -190,7 +194,12 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         let mut out = String::new();
 
         let sql = escape_ts_template_literal(&super::rewrite_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
             |_| "?".to_string(),
         ));
@@ -463,7 +472,12 @@ impl CodegenBackend for TypescriptSnowflakeBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |_n| {
             "?".to_string()
         }));
@@ -672,7 +686,12 @@ impl TypescriptSnowflakeBackend {
         let mut out = String::new();
 
         let sql = escape_ts_template_literal(&super::rewrite_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
             |_| "?".to_string(),
         ));
@@ -903,7 +922,12 @@ impl TypescriptSnowflakeBackend {
         const BINDS_TYPE: &str = "import(\"snowflake-sdk\").Binds";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |_n| {
             "?".to_string()
         }));

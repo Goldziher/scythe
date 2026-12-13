@@ -1,0 +1,24 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@nullable_elements on a parameter that is not an array is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "applies to array parameters"
+    },
+    "success": false
+  },
+  "name": "nullable_elements_not_an_array",
+  "query_sql": "-- @name FindById\n-- @returns :one\n-- @nullable_elements $1\nSELECT id FROM users WHERE id = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "nullable_elements"]
+}

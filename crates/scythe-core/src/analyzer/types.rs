@@ -27,7 +27,9 @@ pub struct AnalyzedQuery {
     pub composites: Vec<CompositeInfo>,
     /// Enum type definitions needed by this query
     pub enums: Vec<EnumInfo>,
-    /// Parameter names marked @optional — triggers SQL rewriting in codegen
+    /// Names of the parameters marked @optional, as they appear in `params` (after
+    /// duplicate names are renamed, so each names exactly one parameter) — triggers
+    /// SQL rewriting in codegen
     pub optional_params: Vec<String>,
     /// Grouping configuration for :grouped queries
     pub group_by: Option<GroupByConfig>,

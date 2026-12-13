@@ -59,6 +59,10 @@ impl CodegenBackend for PythonAiomysqlBackend {
         &["mysql", "mariadb"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn apply_options(&mut self, options: &HashMap<String, String>) -> Result<(), ScytheError> {
         reject_unknown_options(&["row_type"], options)?;
 
@@ -145,12 +149,17 @@ impl CodegenBackend for PythonAiomysqlBackend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let cleaned = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
-        // %-doubling MUST run before `rewrite_pg_placeholders` emits `%s` placeholders below
+        let cleaned = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
+        // %-doubling MUST run before `rewrite_placeholders` emits `%s` placeholders below
         // -- doubling after would corrupt every placeholder into `%%s`. At this point
         // `cleaned` still uses bare `?` placeholders (never `%`), so every `%` found here is
         // unambiguously literal SQL text (#201). The trailing `.replace('?', "%s")` that used
-        // to run here is gone: `rewrite_pg_placeholders` already rewrites every real `?`
+        // to run here is gone: `rewrite_placeholders` already rewrites every real `?`
         // placeholder (mysql SQL has no `$N`, so its span-aware bare-`?` branch fires), and a
         // second blind `.replace` afterwards is span-blind -- it rewrote a literal `?` inside
         // a string, e.g. `'really?'` became `'really%s'` (#153 item 2).
@@ -403,9 +412,14 @@ impl CodegenBackend for PythonAiomysqlBackend {
             .join(", ");
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
-        let cleaned = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         // See the comment on the identical pattern in `generate_query_fn` above: %-doubling
-        // must run before `rewrite_pg_placeholders`, and the old trailing `.replace('?',
+        // must run before `rewrite_placeholders`, and the old trailing `.replace('?',
         // "%s")` is gone because it was span-blind and corrupted `?` inside string literals
         // (#153 item 2).
         // Gated on a non-empty parameter list: PyMySQL only reaches its `query % args`

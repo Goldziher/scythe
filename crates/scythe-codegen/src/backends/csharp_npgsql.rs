@@ -382,7 +382,12 @@ impl CodegenBackend for CsharpNpgsqlBackend {
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let (sql, _) = super::rewrite_pg_typed_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             &analyzed.params,
             params,
             true,
@@ -615,7 +620,12 @@ impl CodegenBackend for CsharpNpgsqlBackend {
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let (sql, _) = super::rewrite_pg_typed_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             &analyzed.params,
             params,
             true,

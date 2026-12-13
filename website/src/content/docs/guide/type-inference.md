@@ -446,9 +446,18 @@ a call with no column argument or several; an aggregate against a bound keeps it
 always wins over an inferred name.
 
 A placeholder reused in several positions is one parameter, nullable if any of its uses accepts
-NULL (for example `IS NOT DISTINCT FROM`), whichever use comes first -- unless one of its uses
-writes it to a `NOT NULL` column (`UPDATE users SET email = $1 WHERE name IS NOT DISTINCT FROM $1`),
-which keeps it non-nullable. The same holds for a placeholder nested in parentheses, casts,
+NULL, whichever use comes first -- unless one of its uses writes it to a `NOT NULL` column
+(`UPDATE users SET email = $1 WHERE name IS NOT DISTINCT FROM $1`), which keeps it non-nullable.
+These uses accept NULL:
+
+- `col IS [NOT] DISTINCT FROM $1`;
+- `$1 IS NULL` and `$1 IS NOT NULL` (so a hand-written `($1::text IS NULL OR email = $1::text)` filter
+  needs no annotation);
+- a `SET col = $1`, `INSERT ... VALUES ($1)` or `ON CONFLICT ... DO UPDATE SET col = $1` whose target
+  column is nullable, so the column can be set to NULL;
+- `COALESCE($1, col)`.
+
+A `NOT NULL` target holds for a placeholder nested in parentheses, casts,
 operators and ordinary functions (`SET email = lower($1)`, `SET email = $1 || '@x'`), because a NULL
 input makes the written value NULL. A construct that can turn a NULL into a value makes it nullable
 instead: `COALESCE`, `IFNULL`, `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `CONCAT_WS`, `FORMAT`, `GREATEST`,
@@ -465,6 +474,9 @@ A placeholder written to a nullable column (`INSERT` values, `UPDATE ... SET` an
 `ON CONFLICT DO UPDATE SET` alike) is nullable. It is bound at any nesting depth through `TRIM`,
 `SUBSTRING`, `CEIL`, `FLOOR`, casts, operators and function calls (`SET email = trim(lower($1))`)
 and takes its name and type from the target column.
+
+`-- @nullable <param>` and `-- @optional <param>` cover the rest; see
+[Annotations](/scythe/guide/annotations/).
 
 A column that a subquery does not have resolves against the query around it, so the placeholders of
 a correlated subquery (`EXISTS (SELECT 1 WHERE b.id = $1)`, in `WHERE` or a join `ON`) are typed by

@@ -85,7 +85,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
-| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` |
+| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json` |
 | `-o, --output` | check, lint, audit, inspect | Write findings to a file instead of stdout |
 | `--severity` | audit, inspect | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | check, lint, audit, inspect | Exit 0 even when error-severity findings are present |
@@ -111,10 +111,10 @@ All annotations use `-- @` prefix in SQL comments.
 | `@group_by table.column` | With `:grouped` | Specifies parent table for grouped results |
 | `@optional param` | No | Makes a parameter optional (SQL rewritten to skip filter when NULL) |
 | `@param name: desc` | No | Documents a parameter |
-| `@nullable col1, col2` | No | Forces columns to be nullable |
-| `@nonnull col1, col2` | No | Forces columns to be non-nullable |
-| `@json col = TypeName` | No | Maps column to typed JSON struct |
-| `@row Name` | No | Names the row type a query returns so queries can share one declaration (TypeScript backends; needs `:one`, `:opt` or `:many`; once per query) |
+| `@nullable col1, param, $N` | No | Forces columns or parameters to be nullable (SQL unchanged) |
+| `@nullable_elements param, $N` | No | Allows NULL elements in an array parameter |
+| `@nonnull col1, param, $N` | No | Forces columns or parameters to be non-nullable |
+| `@json col = TypeName` | No | Maps column (or `$N` / parameter) to typed JSON struct |
 | `@deprecated message` | No | Marks query as deprecated |
 
 ### @returns values
@@ -235,12 +235,6 @@ naming = "warn"
 | Python | `dataclass` (default), `pydantic`, `msgspec` |
 | TypeScript | `interface` (default), `zod` |
 
-### TypeScript options
-
-- `bigint = "string"` (default), `"number"` or `"bigint"` (`typescript-pg`, `javascript-pg`): for `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up (import it from `_common` with `output_layout = "per_file"`), or `int8` values stay strings.
-- `zod_parse = "true"` (`typescript-pg` only): returns `Schema.parse(row)`; needs `row_type = "zod"`.
-- `output_layout = "per_file"` (not `javascript-*`): one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to; `scythe generate` deletes stale modules that carry a matching scythe provenance header. Switching back to `single` does not delete per-file modules.
-
 ### structs_only option
 
 `structs_only = "true"` emits only row types (interfaces/Zod schemas, enums, composites) and suppresses query functions and the driver import. Supported by `rust-sqlx` and every TypeScript backend (`typescript-postgres`, `typescript-pg`, `typescript-mysql2`, `typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`, `typescript-duckdb`, `typescript-mssql`, `typescript-oracledb`, `typescript-snowflake`, `typescript-kysely`). Combine with `row_type = "zod"` for a types-only package with no driver dependency:
@@ -309,9 +303,9 @@ Common PostgreSQL extension mappings:
 
 ## Linting
 
-24 built-in scythe lint rules + 37 audit rules = 61 built-in, plus sqruff's 69 style rules via integration.
+24 built-in scythe lint rules + 35 audit rules = 59 built-in, plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of the 61. They
+The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of the 59. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 ### Rule categories

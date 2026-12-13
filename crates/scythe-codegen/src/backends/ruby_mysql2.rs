@@ -71,6 +71,10 @@ impl CodegenBackend for RubyMysql2Backend {
         &["mysql", "mariadb"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn generate_rbs_file(&self, context: &RbsGenerationContext) -> Option<String> {
         Some(super::ruby_rbs::generate_rbs_content(
             context,
@@ -128,8 +132,9 @@ impl CodegenBackend for RubyMysql2Backend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));
@@ -301,8 +306,9 @@ impl CodegenBackend for RubyMysql2Backend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::escape_ruby_double_quoted(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
         ));

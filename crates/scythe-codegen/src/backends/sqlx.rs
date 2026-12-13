@@ -4,6 +4,7 @@ use scythe_backend::naming::{
 };
 use std::fmt::Write;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -164,6 +165,10 @@ impl CodegenBackend for SqlxBackend {
         &["postgresql", "mysql", "mariadb", "sqlite", "redshift"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        self.sql_dialect() == SqlDialect::MySQL
+    }
+
     fn file_header(&self) -> String {
         "#![allow(dead_code, unused_imports, clippy::needless_question_mark, clippy::redundant_closure)]".to_string()
     }
@@ -228,7 +233,12 @@ impl CodegenBackend for SqlxBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql_raw = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_raw = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql =
             crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(&sql_raw, columns, &self.manifest));
 
@@ -512,7 +522,12 @@ impl CodegenBackend for SqlxBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql_raw = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_raw = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         let sql = crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(
             &sql_raw,
             parent_columns.iter().chain(child_columns.iter()),

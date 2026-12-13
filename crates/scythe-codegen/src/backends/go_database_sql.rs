@@ -4,6 +4,7 @@ use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::{composite_type_name, enum_type_name, enum_variant_name, fn_name, to_pascal_case};
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -85,6 +86,10 @@ impl CodegenBackend for GoDatabaseSqlBackend {
         &["mysql", "mariadb", "mssql", "sqlite", "duckdb"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        self.sql_dialect() == SqlDialect::MySQL
+    }
+
     fn file_header(&self) -> String {
         let header = go_file_header(
             "package queries",
@@ -132,8 +137,12 @@ impl CodegenBackend for GoDatabaseSqlBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let mut sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         if self.engine == "mssql" {
             sql = super::rewrite_placeholders(&sql, self.sql_dialect(), |n| format!("@p{n}"));
         }
@@ -389,8 +398,12 @@ impl CodegenBackend for GoDatabaseSqlBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let mut sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        );
         if self.engine == "mssql" {
             sql = super::rewrite_placeholders(&sql, self.sql_dialect(), |n| format!("@p{n}"));
         }

@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:d9037899df70cdcc8128e7e4a63d14da1fe018b131aca4c4c719f354f58bf2d9
-Source-Hash: blake3:1a1c24851e470ced7f5675e4da7698a174f5ef4c68e920e2457663a5a6ff9fd6
+Content-Hash: blake3:c365fc5ca90274df9e086058c12fc8c96a7de7e2f7c0c2d7e58615cdc135baa6
+Source-Hash: blake3:38486ef8cf2323d7e3963fb6532b91b277654f81b4113f5128ad0c0c6d640dc4
 Schema-Version: v1
 -->
 
@@ -60,7 +60,28 @@ SELECT id, name FROM users WHERE status = $1 AND name ILIKE $2;
 
 Rewritten: `WHERE ($1 IS NULL OR status = $1) AND ($2 IS NULL OR name ILIKE $2)`
 
-Supported operators: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`
+Supported placements: `col <op> $N` or `$N <op> col` with `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`,
+`[NOT] LIKE`, `[NOT] ILIKE`; `col = ANY($N::int[])` (also `ALL`, `SOME`); a row value
+`(a, b) < ($N, $M)`; and `LIMIT $N` / `OFFSET $N` on PostgreSQL and CockroachDB, where NULL means no
+limit and the SQL is left as written. A cast written on the placeholder (`$N::timestamptz`) stays
+inside the predicate. The right side may be a `||` concatenation containing the placeholder
+(`name ILIKE '%' || $1 || '%'`), and an operand may be quoted (`"a"`, `` `a` ``, `[a]`). A predicate already
+inside a hand-written `$N IS NULL OR ...` arm is left as written (`($1::text IS NULL OR email = $1::text)`
+needs no `@optional`); `$N IS NOT NULL` guards nothing, so the predicates beside it are still wrapped.
+Every occurrence of the parameter must be covered: one that is not in a supported placement (`BETWEEN`,
+`IN (...)`, an expression, a predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN` or `IN`, or a
+`?` placeholder) is an `INVALID_ANNOTATION` error instead of a nullable type over unchanged SQL. SQL Server
+`@pN` and Oracle `:N` placeholders are converted to `$N` before the rewrite, so `WHERE email = @p1` works
+like `WHERE email = $1`.
+
+Engines: `@optional` works on PostgreSQL, CockroachDB, DuckDB, Redshift, SQLite, SQL Server and Oracle.
+MySQL and MariaDB have no numbered placeholders, so `@optional` there is an `INVALID_ANNOTATION` error.
+
+Backends: the rewrite writes the placeholder twice, so a backend that binds one value per declared
+parameter rejects an `@optional` query with an `INVALID_ANNOTATION` error naming the backend and engine
+(for example python-aiosqlite, python-aiomysql, python-duckdb, typescript-mysql2, the Snowflake backends,
+ruby-mysql2, elixir-myxql). Backends that bind a repeated numbered placeholder once (typescript-pg,
+go-pgx, rust-sqlx on PostgreSQL, csharp-sqlclient) or every occurrence (java-jdbc, kotlin-jdbc) accept it.
 
 Parameter names are validated against the query -- typos cause errors.
 
@@ -76,19 +97,32 @@ Documents a query parameter. The docs-only form `-- @param <name>: <description>
 
 ## @nullable
 
-Forces columns to be nullable in generated code.
+Forces columns or parameters to be nullable in generated code.
 
 ```sql
 -- @nullable bio, avatar_url
 ```
 
+A bare name is an output column when the query has one of that name and a parameter otherwise; `$N`
+always names the parameter; a name that matches neither is an `INVALID_ANNOTATION` error. A nullable
+parameter changes only the generated type, not the SQL (unlike `@optional`). A parameter is nullable
+on its own when it is the whole value of `SET col = $N` / `INSERT ... VALUES ($N)` for a nullable
+column, is tested with `$N IS [NOT] NULL`, or is compared with `IS [NOT] DISTINCT FROM`.
+
 ## @nonnull
 
-Forces columns to be non-nullable in generated code.
+Forces columns or parameters to be non-nullable in generated code.
 
 ```sql
 -- @nonnull status
 ```
+
+`-- @nonnull $N` and `-- @nonnull <param>` override a parameter's inferred nullability, so a placeholder
+typed nullable (for example `col = $1 OR $1 IS NULL`) becomes a required argument. A bare name is an
+output column when the query has one of that name and a parameter otherwise. A name that matches neither
+is an `INVALID_ANNOTATION` error, and so is `@nonnull` combined with `@optional` on the same parameter
+(an optional parameter accepts NULL). When a parameter has both `@nullable` and `@nonnull`, `@nonnull`
+wins.
 
 ## @json
 
@@ -99,6 +133,28 @@ Maps a column to a typed JSON struct.
 ```
 
 Generates `Json<EventData>` (Rust), typed wrapper in other languages.
+
+`-- @json <parameter> = <TypeName>` and `-- @json $N = <TypeName>` type a `json`/`jsonb` parameter the
+same way (`-- @json $2 = EventPayload`). A bare name is an output column when the query has one of that
+name and a parameter otherwise. A type name is identifiers joined by `.` or `::` (`Payload`,
+`models.Payload`, `crate::models::Payload`), optionally with generic arguments (`Vec<Item>`) and `[]`
+array markers (`Item[]`, `[]Item`). `Foo Bar`, `Foo<`, `Foo<>`, `Foo-Bar`, an empty name and a missing
+`= <Type>` are `INVALID_ANNOTATION` errors, as are an unknown `$N` and a parameter that is not json.
+
+## @nullable_elements
+
+`-- @nullable_elements <parameter or $N>[, ...]` allows NULL elements in an array parameter:
+`array<int32>` becomes `array<nullable<int32>>` (`Array<number | null>` in TypeScript,
+`Vec<Option<i32>>` in Rust, `list[int | None]` in Python). The array itself stays non-null. A
+parameter that is not an array is an `INVALID_ANNOTATION` error.
+
+```sql
+-- @name ByPins
+-- @returns :many
+-- @param $1 pins
+-- @nullable_elements pins
+SELECT id FROM users WHERE pin = ANY($1::int[]);
+```
 
 ## @type
 
@@ -119,6 +175,36 @@ literally named `$1` cannot take a `@type` override.
 -- @type $1 = string
 SELECT id FROM users WHERE attrs -> $1 IS NOT NULL;
 ```
+
+## @row
+
+Names the row type a query returns, so several queries can share one declaration.
+
+```sql
+-- @name GetUser
+-- @returns :one
+-- @row UserRow
+SELECT id, email FROM users WHERE id = $1;
+
+-- @name CreateUser
+-- @returns :one
+-- @row UserRow
+INSERT INTO users (id, email) VALUES ($1, $2) RETURNING id, email;
+```
+
+The TypeScript backends emit `UserRow` once and use it as the return type of both functions. The
+name is used verbatim and must be an identifier that TypeScript can declare a type under: a reserved
+word such as `class`, a contextual keyword such as `async` or `type`, a predefined type such as
+`string` or a global type the generated signatures use (`Promise`, `Array`, `Record`, `Date`, `Buffer`,
+`Map`, `Pick`, `Uint8Array`) is rejected, and so is a name the generated
+module already imports or declares (`PoolClient` with `typescript-pg`, `Database` with
+`typescript-better-sqlite3`, `z` with `row_type = "zod"`). A name that matches a composite type the
+generated code declares (`@row Address` next to a composite `address`) or a query function is
+rejected too, with an error naming both declarations. `@row` needs `@returns :one`, `:opt` or `:many`
+(it is rejected on `:exec`, `:grouped` and the other commands) and may appear once per query. Two
+queries that declare the same name with different columns fail generation with an error naming
+both queries. Backends other than the TypeScript ones ignore `@row` and keep the per-query
+`<QueryName>Row` type.
 
 ## @deprecated
 

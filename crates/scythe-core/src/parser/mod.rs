@@ -86,10 +86,11 @@ pub struct JsonMapping {
 /// A custom (non-native) annotation captured verbatim from the SQL source.
 ///
 /// Scythe parses its known annotations (`@name`, `@returns`, `@param`, `@nullable`,
-/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`, `@row`) into typed
-/// fields. `@type` and `@row` are captured here as custom annotations and applied by the
-/// analyzer, rather than adding a field every downstream `Annotations { .. }` literal would
-/// have to spell out; [`Annotations::row_name`] reads the validated `@row` value.
+/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`, `@row`,
+/// `@nullable_elements`) into typed fields. `@type`, `@row` and `@nullable_elements` are
+/// captured here as custom annotations and applied by the analyzer, rather than adding fields
+/// every downstream `Annotations { .. }` literal would have to spell out; [`Annotations::row_name`]
+/// reads the validated `@row` value.
 /// Any other `-- @<name> <value>` line is captured here as an opaque triple and
 /// exposed to crate consumers, who can layer their own annotation vocabulary on
 /// top of scythe without coupling scythe to their domain.
@@ -139,6 +140,7 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "optional",
     "type",
     "row",
+    "nullable_elements",
 ];
 
 /// Maximum Levenshtein edit distance at which an unrecognised annotation name is flagged as a
@@ -149,8 +151,11 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
 const ANNOTATION_TYPO_DISTANCE_THRESHOLD: usize = 2;
 
 /// Suggest a known annotation keyword for an unrecognised annotation `name`, if one is within
-/// [`ANNOTATION_TYPO_DISTANCE_THRESHOLD`] edits. A name that is itself a known keyword (such as
-/// `@row`, which is kept as a custom annotation but is not a typo) gets no suggestion.
+/// [`ANNOTATION_TYPO_DISTANCE_THRESHOLD`] edits.
+///
+/// An exact match is never a typo: `@type`, `@row` and `@nullable_elements` are known keywords
+/// kept as custom annotations (read by the analyzer), so they must not be flagged as
+/// misspellings of themselves.
 fn suggest_known_keyword(name: &str) -> Option<&'static str> {
     if KNOWN_ANNOTATION_KEYWORDS.contains(&name) {
         return None;
@@ -158,7 +163,7 @@ fn suggest_known_keyword(name: &str) -> Option<&'static str> {
     KNOWN_ANNOTATION_KEYWORDS
         .iter()
         .map(|&candidate| (candidate, annotation_levenshtein_distance(name, candidate)))
-        .filter(|&(_, distance)| distance <= ANNOTATION_TYPO_DISTANCE_THRESHOLD)
+        .filter(|&(_, distance)| (1..=ANNOTATION_TYPO_DISTANCE_THRESHOLD).contains(&distance))
         .min_by_key(|&(_, distance)| distance)
         .map(|(candidate, _)| candidate)
 }
@@ -303,6 +308,97 @@ fn validate_row_annotations(custom: &[CustomAnnotation], command: &QueryCommand)
     Ok(())
 }
 
+/// Parse the value of `@json <target> = <Type>`.
+///
+/// Fails when the value has no `=`, when either side is empty, or when the type
+/// is not a type name (see [`validate_json_type_name`]). The type is checked
+/// here, once, so it is a name whatever the target is: a parameter or an
+/// output column.
+fn parse_json_mapping(value: &str) -> Result<JsonMapping, ScytheError> {
+    let shape_error = || ScytheError::invalid_annotation(format!("@json {value}: expected `@json <target> = <Type>`"));
+    let (column, rust_type) = value.split_once('=').ok_or_else(shape_error)?;
+    let (column, rust_type) = (column.trim(), rust_type.trim());
+    if column.is_empty() || rust_type.is_empty() {
+        return Err(shape_error());
+    }
+    validate_json_type_name(column, rust_type)?;
+    Ok(JsonMapping {
+        column: column.to_string(),
+        rust_type: rust_type.to_string(),
+    })
+}
+
+/// A `@json` type is written the way the target language spells a type, and
+/// pasted into generated code as written, so only that spelling is accepted:
+/// identifiers joined by `.` or `::` (`Payload`, `models.Payload`,
+/// `crate::models::Payload`), optionally with generic arguments (`Vec<Item>`,
+/// `Map<String, Item>`) and `[]` array markers on either side (`Item[]`,
+/// `[]Item`). Whitespace other than after a generic argument's comma, and
+/// every other punctuation, is rejected.
+fn validate_json_type_name(target: &str, type_name: &str) -> Result<(), ScytheError> {
+    if type_expression_rest(type_name) == Some("") {
+        return Ok(());
+    }
+    Err(ScytheError::invalid_annotation(format!(
+        "@json {target} = {type_name}: the type must be a type name (identifiers joined by `.` or `::`, with \
+         optional generic arguments and `[]` array markers, e.g. `Payload`, `models.Payload`, \
+         `crate::models::Payload`, `Vec<Item>`, `Item[]` or `[]Item`)"
+    )))
+}
+
+/// Consume one type expression from the front of `s` and return what follows
+/// it, or `None` when `s` does not start with one:
+/// `[]* path [ '<' type { ',' ' '* type } '>' ] []*`.
+fn type_expression_rest(s: &str) -> Option<&str> {
+    let mut rest = s;
+    while let Some(after) = rest.strip_prefix("[]") {
+        rest = after;
+    }
+    rest = type_path_rest(rest)?;
+    if let Some(args) = rest.strip_prefix('<') {
+        rest = type_arguments_rest(args)?;
+    }
+    while let Some(after) = rest.strip_prefix("[]") {
+        rest = after;
+    }
+    Some(rest)
+}
+
+/// Consume `ident { ('.' | '::') ident }`.
+fn type_path_rest(s: &str) -> Option<&str> {
+    let mut rest = identifier_rest(s)?;
+    while let Some(after) = rest.strip_prefix("::").or_else(|| rest.strip_prefix('.')) {
+        rest = identifier_rest(after)?;
+    }
+    Some(rest)
+}
+
+/// Consume `type { ',' ' '* type } '>'`, the inside of a generic argument list
+/// and its closing bracket.
+fn type_arguments_rest(s: &str) -> Option<&str> {
+    let mut rest = s;
+    loop {
+        rest = type_expression_rest(rest)?;
+        if let Some(after) = rest.strip_prefix('>') {
+            return Some(after);
+        }
+        rest = rest.strip_prefix(',')?.trim_start_matches(' ');
+    }
+}
+
+/// Consume `[A-Za-z_][A-Za-z0-9_]*`.
+fn identifier_rest(s: &str) -> Option<&str> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return None;
+    }
+    let end = chars
+        .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '_')
+        .map_or(s.len(), |(index, _)| index);
+    Some(&s[end..])
+}
+
 /// Parse a single annotated SQL query into a `Query` using the PostgreSQL dialect.
 pub fn parse_query(query_sql: &str) -> Result<Query, ScytheError> {
     parse_query_with_dialect(query_sql, &SqlDialect::PostgreSQL)
@@ -319,6 +415,7 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     let mut json_mappings = Vec::new();
     let mut deprecated: Option<String> = None;
     let mut optional_params = Vec::new();
+    let mut json_errors: Vec<ScytheError> = Vec::new();
     let mut group_by: Option<String> = None;
     let mut custom: Vec<CustomAnnotation> = Vec::new();
 
@@ -409,13 +506,10 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
                         }
                     }
                 }
-                "json" => {
-                    if let Some(eq_pos) = value.find('=') {
-                        let column = value[..eq_pos].trim().to_string();
-                        let rust_type = value[eq_pos + 1..].trim().to_string();
-                        json_mappings.push(JsonMapping { column, rust_type });
-                    }
-                }
+                "json" => match parse_json_mapping(value) {
+                    Ok(mapping) => json_mappings.push(mapping),
+                    Err(error) => json_errors.push(error),
+                },
                 "deprecated" => {
                     deprecated = Some(value.to_string());
                 }
@@ -448,6 +542,10 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     validate_query_name(&name)?;
     let command = command.ok_or_else(|| ScytheError::missing_annotation("returns"))?;
     validate_row_annotations(&custom, &command)?;
+
+    if let Some(error) = json_errors.into_iter().next() {
+        return Err(error.in_query(&name));
+    }
 
     if command == QueryCommand::Grouped && group_by.is_none() {
         return Err(ScytheError::invalid_annotation(
@@ -1182,6 +1280,128 @@ SELECT id FROM users WHERE id = $1";
                 "{:?} must not be flagged as a typo of a known keyword",
                 annotation.name
             );
+        }
+    }
+
+    /// `@type` and `@nullable_elements` are read from the custom-annotation list, so they are
+    /// known keywords that never reach a native match arm. They must not be flagged as a
+    /// misspelling of themselves, while a near miss still is.
+    #[test]
+    fn test_known_custom_keywords_are_not_flagged_as_typos() {
+        let input = "-- @name GetUser
+-- @returns :one
+-- @type id = int64
+-- @nullable_elements ids
+-- @nullable_element ids
+-- @types id = int64
+SELECT id FROM users WHERE id = $1";
+        let q = parse(input).unwrap();
+        let suggestions: Vec<(&str, Option<&str>)> = q
+            .annotations
+            .custom
+            .iter()
+            .map(|annotation| (annotation.name.as_str(), annotation.suggested_keyword.as_deref()))
+            .collect();
+        assert_eq!(
+            suggestions,
+            vec![
+                ("type", None),
+                ("nullable_elements", None),
+                ("nullable_element", Some("nullable_elements")),
+                ("types", Some("type")),
+            ]
+        );
+    }
+
+    /// `@json` without `<target> = <Type>` used to be dropped silently.
+    #[test]
+    fn test_malformed_json_annotation_is_rejected() {
+        for value in ["", "data", "data =", "= EventData", " = "] {
+            let input = format!("-- @name Foo\n-- @returns :one\n-- @json {value}\nSELECT 1");
+            let error = parse(&input).expect_err(value);
+            assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{value:?}: {error}");
+            assert!(
+                error.to_string().contains("query \"Foo\": @json")
+                    && error.to_string().contains("expected `@json <target> = <Type>`"),
+                "{value:?}: {error}"
+            );
+        }
+    }
+
+    /// The type of `@json` is checked once, at parse time, whatever the target
+    /// is: an output column (`data`) or a parameter (`$1`).
+    #[test]
+    fn test_json_type_that_is_not_a_type_name_is_rejected_for_every_target() {
+        for target in ["data", "$1"] {
+            for invalid in [
+                "Foo Bar",
+                "Foo<",
+                "Foo<>",
+                "Foo<Bar",
+                "Foo>",
+                "Foo<Bar>>",
+                "Foo<Bar Baz>",
+                "Foo<,Bar>",
+                "Foo<Bar,>",
+                "Foo); drop(",
+                "2Foo",
+                "Foo.",
+                ".Foo",
+                "Foo..Bar",
+                "Foo::",
+                "Foo:Bar",
+                "Foo-Bar",
+                "Foo[",
+                "Foo[]]",
+                "Foo[0]",
+                "Foo<Bar>Baz",
+                "Foo'Bar",
+                "Fo\u{f6}",
+            ] {
+                let input = format!("-- @name Foo\n-- @returns :one\n-- @json {target} = {invalid}\nSELECT 1");
+                let error = parse(&input).expect_err(&input);
+                assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{input:?}: {error}");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "INVALID_ANNOTATION: query \"Foo\": @json {target} = {invalid}: the type must be a type \
+                         name (identifiers joined by `.` or `::`, with optional generic arguments and `[]` array \
+                         markers, e.g. `Payload`, `models.Payload`, `crate::models::Payload`, `Vec<Item>`, \
+                         `Item[]` or `[]Item`)"
+                    ),
+                    "{input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_json_type_that_is_a_type_name_is_accepted() {
+        for valid in [
+            "Payload",
+            "payload",
+            "_Payload",
+            "Payload2",
+            "models.Payload",
+            "a.b.C",
+            "crate::models::Payload",
+            "Vec<Item>",
+            "Option<Vec<Item>>",
+            "HashMap<String, Item>",
+            "HashMap<String,Item>",
+            "Map<string, models.Item>",
+            "std::collections::HashMap<String, Vec<Item>>",
+            "Item[]",
+            "Item[][]",
+            "[]Item",
+            "[][]Item",
+            "[]models.Item",
+            "Array<Item>[]",
+        ] {
+            let input = format!("-- @name Foo\n-- @returns :one\n-- @json data = {valid}\nSELECT 1");
+            let q = parse(&input).expect(valid);
+            assert_eq!(q.annotations.json_mappings.len(), 1, "{valid}");
+            assert_eq!(q.annotations.json_mappings[0].rust_type, valid);
         }
     }
 

@@ -94,6 +94,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unterminated string, quoted identifier or comment, or a body that is not a
   string literal), so an unread body is neither an injection error nor a
   silent pass (issue #346).
+- `-- @nullable <name>` and `-- @nullable $N` mark a parameter nullable with no SQL rewrite. A bare name
+  still means the output column when the query has one of that name; a name that matches neither a
+  column nor a parameter is an `INVALID_ANNOTATION` error (issue #320).
+- `-- @nullable_elements <param>[, ...]` allows NULL elements in an array parameter: `array<int32>`
+  becomes `array<nullable<int32>>`, rendered per backend as `Array<number | null>`, `Vec<Option<i32>>`,
+  `list[int | None]`, `[]*int32`, `List<Int?>`, `List<int?>`, and so on (issue #321).
+- `-- @json <param> = <Type>` and `-- @json $N = <Type>` type a `json`/`jsonb` parameter. A
+  `-- @type $N = json_typed<Type>` override no longer conflicts with a `$N::jsonb` cast (issue #322).
+- New public API: `scythe_core::analyzer::rewrite_optional_params(sql, dialect, names, params)` and
+  `rewrite_optional_params_pg` (the `@optional` rewrite, moved out of `scythe-codegen`),
+  `scythe_core::analyzer::strip_nullable`, `scythe_core::dialect::is_postgresql_engine`, and
+  `scythe_core::sql_scan` (the dialect-aware SQL lexer `scythe-codegen` already used, moved into core
+  so the rewrite and the backends share it).
 
 ### Changed
 
@@ -268,6 +281,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behind. Every target of every block is also resolved, and every destination claimed, before the
   first file is written, so a destination clash or a misconfigured target in a later block writes
   nothing either.
+- `-- @nonnull $N` and `-- @nonnull <param>` now apply to parameters as well as output columns,
+  overriding the inferred parameter nullability (the opt-out for a placeholder scythe types nullable).
+  A `@nonnull` target that matches no output column or parameter is an `INVALID_ANNOTATION` error;
+  it was silently ignored.
+- `@optional` rewrites a predicate only in a `WHERE`, `ON` or `HAVING` clause (or a `WHEN` inside
+  one). A predicate under `NOT`, in a select list, `ORDER BY` or `GROUP BY` is rejected with
+  `INVALID_ANNOTATION` instead of being wrapped into a different expression. An `IS DISTINCT FROM`
+  or a finished `CASE ... END` earlier in the same `WHERE` does not hide the clause: `WHERE a IS
+  DISTINCT FROM c AND b = $1` and `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wrap
+  `b = $1`.
+- `@optional` is rejected on MySQL and MariaDB with `INVALID_ANNOTATION` (`@optional is not supported on
+  mysql: its rewrite needs numbered $N placeholders, which this engine does not have`), whichever
+  placeholder style the query uses: the engine has no numbered placeholders, and reads `$1` as an
+  identifier, so the rewrite had nothing to wrap.
+- Code generation rejects `@optional`, naming the backend and the engine, on backends that bind one
+  value per declared parameter and so cannot pass the repeated placeholder: python-aiomysql,
+  python-aiosqlite, python-duckdb, python-pyodbc, the Snowflake backends, typescript/javascript-mysql2,
+  ruby-mysql2, ruby-trilogy, elixir-myxql, and on MySQL and MariaDB (plus SQLite for the R2DBC pair)
+  rust-sqlx, go-database-sql, php-pdo, java-r2dbc and kotlin-r2dbc. It works on backends with
+  numbered placeholders and on those that bind every occurrence. A query on MySQL or MariaDB never
+  reaches that check from `scythe generate`, because analysis rejects `@optional` there first; the
+  backend error is what a caller of the code generation library sees. Each backend states this through
+  `CodegenBackend::binds_each_placeholder_once`.
+- `LIMIT NULL` is treated as "no limit" for `@optional` on PostgreSQL, CockroachDB and DuckDB; every
+  other engine is not confirmed to do so and still rejects `@optional` on `LIMIT` and `OFFSET`.
+- Annotation errors (`@optional`, `@nullable`, `@nonnull`, `@json`, `@nullable_elements`) name the
+  query: `query "Name": ...`.
+- SQL for MySQL and SQL Server backends is cleaned with the engine's lexer, so MySQL `#` comments are
+  stripped and a backslash escapes a quote inside a MySQL literal.
+- The generated SQL of every backend that rewrites placeholders (MySQL, SQL Server, Oracle, SQLite,
+  DuckDB and Snowflake backends, and the PostgreSQL ones) is rewritten with the same lexer, so a `?`
+  inside a MySQL backtick identifier, a SQL Server `[bracketed]` identifier, or a string with a
+  backslash-escaped quote (`'it\'s ?'`) is no longer taken for a placeholder, which shifted every later
+  parameter. `scythe_codegen`'s dialect-blind `rewrite_pg_placeholders` is replaced by
+  `rewrite_placeholders(sql, dialect, formatter)`.
+- A backslash also escapes a quote inside a Snowflake string literal and inside a MySQL/MariaDB
+  `"..."` string, so neither ends the literal early.
+- `-- @optional $N` selects a parameter by position, like `@nullable $N`.
+- `-- @json` without `= <Type>` is an `INVALID_ANNOTATION` error, and a `@json` type that is not a
+  type name (`Foo Bar`, `Foo<`, `Foo<>`, empty) is rejected, for an output column and for a parameter alike,
+  when the annotation is parsed, instead of reaching the generated code. A type name is written as the
+  target language spells it and emitted as written: identifiers joined by `.` or `::`, optional generic
+  arguments and `[]` array markers (`Payload`, `models.Payload`, `crate::models::Payload`, `Vec<Item>`,
+  `Item[]`, `[]Item`); `json_typed<...>` resolves such a name verbatim instead of failing as an unknown type.
+- `-- @nonnull` and `-- @optional` on the same parameter is an `INVALID_ANNOTATION` error; `@optional`
+  used to win silently.
+- `@optional` wraps a cast written with several words or arguments (`double precision`,
+  `timestamp(3) with time zone`, `varchar(20)`, `int[]`) as a whole, and types the `IS NULL` guard
+  of an array parameter by its element type.
+- A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT`,
+  clause keyword, `WHERE`, `JOIN` or `ON`, so a later `WHERE b = $1` or `JOIN ... ON c = $1` is still
+  wrapped.
+- A backslash escapes a quote inside a PostgreSQL `E'...'` literal, so the scanner no longer ends
+  the literal early.
+- A parameter is now inferred nullable, with no annotation, when it is the whole value of
+  `SET col = $N` or `ON CONFLICT ... DO UPDATE SET col = $N` for a nullable column, so the column can be
+  set to NULL, and when the query tests it with `$N IS NULL` or `$N IS NOT NULL`, including the
+  hand-written `($1::text IS NULL OR email = $1::text)` filter (issue #320). This changes the generated
+  signature of such queries (`string` becomes `string | null`, `String` becomes `Option<String>`, and so
+  on): regenerate your code and update the call sites that pass these parameters.
+- `@optional` is validated at analysis time. A parameter with no occurrence in a placement scythe can
+  rewrite (`col <op> $N`, `col <op> ANY($N)`, a row value `(a, b) <op> ($N, ...)`, an existing
+  `$N IS NULL OR ...` guard, or `LIMIT` / `OFFSET` on PostgreSQL and CockroachDB) is an
+  `INVALID_ANNOTATION` error instead of a nullable parameter over unchanged SQL, and so is any single
+  occurrence of an `@optional` parameter that none of those covers (`WHERE a > $1 AND b BETWEEN $1 AND
+  now()`). This now rejects `@optional` on `BETWEEN`, `IN (...)`, expressions, `SET` assignments, a
+  predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, and `?`
+  placeholders, and on `LIMIT` / `OFFSET` for engines where `LIMIT NULL` does not mean "no limit"
+  (issue #319). SQL Server `@pN` and Oracle `:N` placeholders are converted to `$N` when the query
+  is parsed, so `@optional` applies to them.
+- `@optional` now also guards `col = ANY($N::int[])` (and `ALL`, `SOME`), row-value comparisons, and
+  `[NOT] LIKE` / `[NOT] ILIKE` regardless of case (including `name ILIKE '%' || $1 || '%'`), and matches
+  operands that are qualified, function calls or cast, with or without spaces around `::`
+  (`lower(email) = $1`, `created_at :: date = $1`), and quoted as `"a"` everywhere, `` `a` `` and
+  `[a]` (issue #319). Only a `$N IS NULL OR ...` disjunction counts as a hand-written guard, and only for
+  its own arm: `$N IS NOT NULL` guards nothing, so `($1 IS NULL OR a = $1) AND b = $1` still wraps
+  `b = $1`. The rewrite reads SQL through the shared dialect-aware lexer, so string literals,
+  dollar-quoted bodies and comments (`#` on MySQL) are never read as predicates.
+- `@nullable` or `@json` with a name that is neither an output column nor a parameter is an
+  `INVALID_ANNOTATION` error; it was silently ignored.
+- `@json` on a parameter that is not `json`/`jsonb` is an `INVALID_ANNOTATION` error.
+- `AnalyzedQuery.optional_params` lists the final parameter names, so a duplicated name selected by
+  `@optional` (`id` for `a.id = $1 OR b.id = $2`) appears as `id_1`, `id_2`.
 
 ### Fixed
 
@@ -465,6 +561,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation rule counts, the `README` audit rule count (37) and the lint
   rules reference now agree: 13 schema drift rules, 11 provenance rules, and
   a Parse section for `SC-PARSE03`.
+- DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare
+  `?` is neither typed nor bound and reaches the generated SQL unchanged. This is now documented on the
+  DuckDB page.
+- `java-r2dbc` and `kotlin-r2dbc` on MySQL, MariaDB and SQLite bind once per placeholder occurrence in
+  the statement text, as the JDBC backends do: `$2 ... $1` no longer swaps the two values and a
+  repeated `$1` is bound at each of its `?` slots.
+- `csharp-microsoft-sqlite` no longer appends a number to a `?` inside a quoted identifier or string
+  (`"what?"` was rewritten to `"what?1"`).
+- The error for `@optional` on a backend that binds each parameter once points at the annotations
+  guide instead of naming backends.
+- On MySQL, SQLite, MSSQL, Oracle and Snowflake, `?` followed by `-`, `|`, `||` or `&` (`a = ?-1`,
+  `name = ?||'x'`) is a placeholder and is rewritten; only PostgreSQL reads those as JSONB and
+  geometric operators.
+- A `/* ... */` comment nests only on PostgreSQL and MSSQL. On MySQL, SQLite, Oracle and Snowflake it
+  ends at the first `*/`, so SQL after `/* a /* b */` is no longer swallowed by the comment.
+- A placeholder in a `JOIN ... ON` condition was dropped from the generated signature, or rejected
+  with `UNBOUND_PLACEHOLDER`. It is now bound, named and typed like the same predicate in `WHERE`,
+  against the relations joined up to that join. This covers inner, outer, `STRAIGHT_JOIN`, nested
+  and parenthesised joins in `SELECT`, in `UPDATE ... FROM` and in `DELETE ... USING`, including
+  joins inside subqueries and CTEs. Join conditions are only searched for placeholders: comparing
+  columns of different types in `ON` (`a.code = b.a_code` over text and int) is not a type error, as
+  before. Not covered, and still failing with `UNBOUND_PLACEHOLDER` when they hold a placeholder: the
+  `match_condition` of an `ASOF JOIN`, the operand of `CROSS APPLY` and `OUTER APPLY`, a MySQL
+  multi-table `UPDATE a JOIN b ON ... SET`, and `DELETE t1 FROM t1 JOIN t2 ON ...`, whose joined
+  tables are the statement's targets.
+- `@optional` on a predicate whose placeholder carries a cast (`created_at > $1::timestamptz`) left the
+  cast outside the guarded predicate, producing `(...)::timestamptz` and invalid SQL. The cast now
+  stays inside the predicate and is reused by the `IS NULL` test (issue #312).
+- `@optional` on a query that already guards a predicate with `$N IS NULL OR ...` no longer wraps that
+  predicate a second time; the SQL is emitted as written (issue #312).
+- `@optional` on a name shared by several parameters (`id` for `a.id = $1 OR b.id = $2`, renamed
+  `id_1` / `id_2`) rewrote none of them; a bare name now selects every one, and the renamed name
+  selects one.
+- `java-jdbc` and `java-r2dbc` declared array parameters with a primitive element (`List<int>`,
+  `List<@Nullable int>`), which is not valid Java; elements are now boxed (`List<Integer>`), which
+  also accepts a `null` element.
+- A `@type` or other known custom annotation (`@type`, `@nullable_elements`) is no longer reported by
+  lint rule `SC-PARSE03` as a misspelling of itself.
 
 ### Breaking
 

@@ -104,6 +104,10 @@ impl CodegenBackend for CsharpSnowflakeBackend {
         &["snowflake"]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        true
+    }
+
     fn file_header(&self) -> String {
         "#nullable enable\n\nusing System.Data;\nusing Snowflake.Data.Client;\n\npublic static class Queries {"
             .to_string()
@@ -139,7 +143,12 @@ impl CodegenBackend for CsharpSnowflakeBackend {
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
             |_| "?".to_string(),
         ));
@@ -356,7 +365,12 @@ impl CodegenBackend for CsharpSnowflakeBackend {
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            ),
             self.sql_dialect(),
             |_| "?".to_string(),
         ));

@@ -23,7 +23,7 @@
 //!
 //! One function per **host literal form** lives here, not one per backend, because the
 //! literal form -- not the driver -- determines what needs escaping. Every function takes
-//! the already-cleaned SQL text (post `clean_sql`/`clean_sql_oneline`/placeholder rewriting)
+//! the already-cleaned SQL text (post `clean_sql_dialect`/`clean_sql_oneline_dialect`/placeholder rewriting)
 //! and returns text safe to splice verbatim between that host form's delimiters. None of
 //! them touch delimiters themselves except [`rust_raw_string_literal`], which must choose
 //! its own delimiter width.
@@ -122,7 +122,7 @@ pub fn escape_php_single_quoted(sql: &str) -> String {
 ///
 /// Java string literals do not interpolate, but a raw newline, backslash, or double quote
 /// each either fails to compile or changes what the database receives. Used by `java-jdbc`
-/// and `java-r2dbc`, both of which pre-flatten SQL to one line via `clean_sql_oneline`, but
+/// and `java-r2dbc`, both of which pre-flatten SQL to one line via `clean_sql_oneline_dialect`, but
 /// the newline/tab/carriage-return escapes here make the function correct independent of
 /// that upstream choice.
 pub fn escape_java_string(sql: &str) -> String {
@@ -194,8 +194,8 @@ pub fn escape_python_triple_double(sql: &str) -> String {
 /// #201). Doubling `%` to `%%` is the driver's own escape for a literal percent, identical
 /// to Python's own `%` operator.
 ///
-/// Callers MUST run this over the *raw* SQL text -- after `clean_sql`/
-/// `clean_sql_with_optional`, before [`crate::backends::rewrite_pg_placeholders`] rewrites
+/// Callers MUST run this over the *raw* SQL text -- after `clean_sql_dialect`/
+/// `clean_sql_with_optional_dialect`, before [`crate::backends::rewrite_placeholders`] rewrites
 /// placeholders to their `%`-paramstyle form. Doing it in the other order would double the
 /// `%` in every placeholder this function's caller is about to emit (`%(id)s` becomes
 /// `%%(id)s`, which the driver then reads as a literal percent followed by literal text

@@ -10,6 +10,16 @@ pub enum SqlDialect {
     Snowflake,
 }
 
+/// Engine names that are PostgreSQL or speak its wire protocol and SQL
+/// (CockroachDB). `duckdb` and `redshift` parse as PostgreSQL but are not here:
+/// they lack PostgreSQL features such as `json_agg`.
+const POSTGRESQL_ENGINES: [&str; 5] = ["postgresql", "postgres", "pg", "cockroachdb", "crdb"];
+
+/// Whether `engine` is PostgreSQL proper or a wire-compatible engine.
+pub fn is_postgresql_engine(engine: &str) -> bool {
+    POSTGRESQL_ENGINES.contains(&engine)
+}
+
 impl SqlDialect {
     /// Convert to a boxed sqlparser dialect for use with the parser.
     pub fn to_sqlparser_dialect(&self) -> Box<dyn sqlparser::dialect::Dialect> {
@@ -28,7 +38,7 @@ impl SqlDialect {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
-            "postgresql" | "postgres" | "pg" | "cockroachdb" | "crdb" => Some(Self::PostgreSQL),
+            name if is_postgresql_engine(name) => Some(Self::PostgreSQL),
             "mysql" | "mariadb" => Some(Self::MySQL),
             "sqlite" | "sqlite3" => Some(Self::SQLite),
             "duckdb" | "redshift" => Some(Self::PostgreSQL),

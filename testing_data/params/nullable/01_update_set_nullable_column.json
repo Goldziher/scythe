@@ -1,0 +1,37 @@
+{
+  "category": "params/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "UPDATE SET of a nullable column types the parameter nullable, so the column can be set to NULL",
+  "expected": {
+    "query": {
+      "columns": [],
+      "command": "exec",
+      "name": "UpdateName",
+      "params": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "name",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "update_set_nullable_column",
+  "query_sql": "-- @name UpdateName\n-- @returns :exec\nUPDATE users SET name = $2 WHERE id = $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["param", "nullable", "update", "set"]
+}
