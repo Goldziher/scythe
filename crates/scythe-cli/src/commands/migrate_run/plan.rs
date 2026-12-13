@@ -1,0 +1,394 @@
+//! Pure migration planning: loading and checksumming files, comparing them
+//! with the recorded history and choosing what to run or baseline.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use super::split::{SqlStatement, TransactionMode, split_statements, transaction_mode};
+
+/// Leading characters of a checksum shown in human output.
+const SHORT_CHECKSUM_LEN: usize = 12;
+
+/// A migration file on disk. Its version is the file name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationFile {
+    /// File name, the key in the history table.
+    pub version: String,
+    /// Path the file was read from.
+    pub path: PathBuf,
+    /// SHA-256 over the normalized content, lowercase hex.
+    pub checksum: String,
+    /// Raw file content.
+    pub sql: String,
+}
+
+/// A row of the history table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedMigration {
+    pub version: String,
+    pub checksum: String,
+    pub applied_at: String,
+    pub execution_ms: i64,
+    pub baselined: bool,
+}
+
+/// Where one configured migration file stands against the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationState {
+    Applied {
+        applied_at: String,
+        baselined: bool,
+    },
+    Pending,
+    /// Recorded under the same version with a different checksum.
+    Changed {
+        recorded: String,
+    },
+}
+
+/// A configured migration file and its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanEntry<'a> {
+    pub file: &'a MigrationFile,
+    pub state: MigrationState,
+}
+
+/// Configured files in order, plus recorded versions with no file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan<'a> {
+    pub entries: Vec<PlanEntry<'a>>,
+    pub missing: Vec<&'a AppliedMigration>,
+}
+
+impl<'a> Plan<'a> {
+    /// Files not yet recorded, in apply order.
+    pub fn pending(&self) -> Vec<&'a MigrationFile> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.state == MigrationState::Pending)
+            .map(|entry| entry.file)
+            .collect()
+    }
+
+    /// Entries whose recorded checksum differs from the file on disk.
+    pub fn changed(&self) -> Vec<&PlanEntry<'a>> {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.state, MigrationState::Changed { .. }))
+            .collect()
+    }
+}
+
+/// A pending migration with its statements and execution mode resolved.
+#[derive(Debug, Clone)]
+pub struct Prepared<'a> {
+    pub file: &'a MigrationFile,
+    pub statements: Vec<SqlStatement>,
+    pub mode: TransactionMode,
+}
+
+/// First characters of a checksum, for display.
+pub fn short_checksum(checksum: &str) -> &str {
+    checksum.get(..SHORT_CHECKSUM_LEN).unwrap_or(checksum)
+}
+
+/// Checksum of a migration's content: SHA-256 over the text with a leading
+/// byte-order mark removed, line endings normalized to `\n` and trailing
+/// whitespace trimmed, so those edits do not count as changes.
+pub fn checksum(content: &str) -> String {
+    let normalized = content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n");
+    Sha256::digest(normalized.trim_end().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Read migration files in the given order (the order the schema globs
+/// resolved to). A path listed twice is read once; two different paths with
+/// the same file name are an error, since the name is the history key.
+pub fn load_migrations(paths: &[String]) -> Result<Vec<MigrationFile>, String> {
+    let mut files: Vec<MigrationFile> = Vec::new();
+    let mut seen_paths: HashSet<&str> = HashSet::new();
+    for path in paths {
+        if !seen_paths.insert(path.as_str()) {
+            continue;
+        }
+        let file = read_migration(Path::new(path))?;
+        if let Some(existing) = files.iter().find(|other| other.version == file.version) {
+            return Err(format!(
+                "migration file name `{}` is used by both {} and {}; file names are the migration versions and must be unique",
+                file.version,
+                existing.path.display(),
+                file.path.display()
+            ));
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+fn read_migration(path: &Path) -> Result<MigrationFile, String> {
+    let version = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("migration path `{}` has no file name", path.display()))?;
+    let sql = std::fs::read_to_string(path)
+        .map_err(|error| format!("failed to read migration file `{}`: {error}", path.display()))?;
+    Ok(MigrationFile {
+        version,
+        path: path.to_path_buf(),
+        checksum: checksum(&sql),
+        sql,
+    })
+}
+
+/// Compare configured files with the recorded history.
+pub fn build_plan<'a>(files: &'a [MigrationFile], applied: &'a [AppliedMigration]) -> Plan<'a> {
+    let recorded: HashMap<&str, &AppliedMigration> = applied.iter().map(|row| (row.version.as_str(), row)).collect();
+    let configured: HashSet<&str> = files.iter().map(|file| file.version.as_str()).collect();
+
+    let entries = files
+        .iter()
+        .map(|file| {
+            let state = match recorded.get(file.version.as_str()) {
+                None => MigrationState::Pending,
+                Some(row) if row.checksum == file.checksum => MigrationState::Applied {
+                    applied_at: row.applied_at.clone(),
+                    baselined: row.baselined,
+                },
+                Some(row) => MigrationState::Changed {
+                    recorded: row.checksum.clone(),
+                },
+            };
+            PlanEntry { file, state }
+        })
+        .collect();
+    let missing = applied
+        .iter()
+        .filter(|row| !configured.contains(row.version.as_str()))
+        .collect();
+    Plan { entries, missing }
+}
+
+/// Pending files a baseline records: every pending file up to and including
+/// `through`, or all of them when no version is given.
+pub fn baseline_targets<'a>(plan: &Plan<'a>, through: Option<&str>) -> Result<Vec<&'a MigrationFile>, String> {
+    if let Some(version) = through
+        && !plan.entries.iter().any(|entry| entry.file.version == version)
+    {
+        return Err(format!(
+            "baseline version `{version}` is not one of the configured migration files"
+        ));
+    }
+    let mut targets = Vec::new();
+    for entry in &plan.entries {
+        if entry.state == MigrationState::Pending {
+            targets.push(entry.file);
+        }
+        if through == Some(entry.file.version.as_str()) {
+            break;
+        }
+    }
+    Ok(targets)
+}
+
+/// Split a file into statements and resolve how it runs.
+pub fn prepare(file: &MigrationFile) -> Result<Prepared<'_>, String> {
+    let statements = split_statements(&file.sql).map_err(|error| format!("{}: {error}", file.version))?;
+    let mode = transaction_mode(&file.sql, &statements);
+    Ok(Prepared { file, statements, mode })
+}
+
+/// Render a plan as one line per migration, for `status` and `--dry-run`.
+pub fn render_plan(plan: &Plan<'_>) -> String {
+    let mut lines: Vec<String> = plan
+        .entries
+        .iter()
+        .map(|entry| match &entry.state {
+            MigrationState::Applied { applied_at, baselined } => {
+                let kind = if *baselined { "baselined" } else { "applied" };
+                format!("  {kind:<9} {}  {applied_at}", entry.file.version)
+            }
+            MigrationState::Pending => format!("  pending   {}", entry.file.version),
+            MigrationState::Changed { recorded } => format!(
+                "  changed   {}  (recorded {}, now {})",
+                entry.file.version,
+                short_checksum(recorded),
+                short_checksum(&entry.file.checksum)
+            ),
+        })
+        .collect();
+    lines.extend(
+        plan.missing
+            .iter()
+            .map(|row| format!("  missing   {}  (recorded as applied, no matching file)", row.version)),
+    );
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(version: &str, sql: &str) -> MigrationFile {
+        MigrationFile {
+            version: version.to_string(),
+            path: PathBuf::from(version),
+            checksum: checksum(sql),
+            sql: sql.to_string(),
+        }
+    }
+
+    fn row(version: &str, sql: &str) -> AppliedMigration {
+        AppliedMigration {
+            version: version.to_string(),
+            checksum: checksum(sql),
+            applied_at: "2026-01-01 00:00:00+00".to_string(),
+            execution_ms: 3,
+            baselined: false,
+        }
+    }
+
+    #[test]
+    fn checksum_is_a_known_sha256() {
+        assert_eq!(
+            checksum("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn checksum_ignores_line_endings_bom_and_trailing_whitespace() {
+        let base = checksum("CREATE TABLE a (id int);\nSELECT 1;");
+        assert_eq!(checksum("CREATE TABLE a (id int);\r\nSELECT 1;\r\n"), base);
+        assert_eq!(checksum("\u{feff}CREATE TABLE a (id int);\nSELECT 1;\n\n"), base);
+        assert_ne!(checksum("CREATE TABLE a (id bigint);\nSELECT 1;"), base);
+    }
+
+    #[test]
+    fn load_keeps_the_given_order_and_reads_each_path_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["010_b.sql", "002_a.sql", "100_c.sql"];
+        for name in names {
+            std::fs::write(dir.path().join(name), format!("-- {name}\n")).unwrap();
+        }
+        let paths: Vec<String> = names
+            .iter()
+            .chain(&names[..1])
+            .map(|name| dir.path().join(name).display().to_string())
+            .collect();
+
+        let files = load_migrations(&paths).unwrap();
+
+        assert_eq!(
+            files.iter().map(|f| f.version.as_str()).collect::<Vec<_>>(),
+            names.to_vec()
+        );
+        assert_eq!(files[0].checksum, checksum("-- 010_b.sql\n"));
+    }
+
+    #[test]
+    fn load_rejects_duplicate_file_names_in_different_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<String> = ["one", "two"]
+            .iter()
+            .map(|sub| {
+                let sub_dir = dir.path().join(sub);
+                std::fs::create_dir(&sub_dir).unwrap();
+                let path = sub_dir.join("001_init.sql");
+                std::fs::write(&path, "SELECT 1;").unwrap();
+                path.display().to_string()
+            })
+            .collect();
+
+        let error = load_migrations(&paths).unwrap_err();
+
+        assert!(error.contains("001_init.sql") && error.contains("unique"), "{error}");
+    }
+
+    #[test]
+    fn load_reports_an_unreadable_file() {
+        let error = load_migrations(&["/nonexistent/001_init.sql".to_string()]).unwrap_err();
+        assert!(error.contains("failed to read migration file"), "{error}");
+    }
+
+    #[test]
+    fn plan_classifies_pending_applied_changed_and_missing() {
+        let files = vec![
+            file("001.sql", "SELECT 1;"),
+            file("002.sql", "SELECT 2;"),
+            file("003.sql", "SELECT 3;"),
+        ];
+        let applied = vec![
+            row("001.sql", "SELECT 1;"),
+            row("002.sql", "SELECT 20;"),
+            row("000.sql", "x"),
+        ];
+
+        let plan = build_plan(&files, &applied);
+
+        assert!(matches!(plan.entries[0].state, MigrationState::Applied { .. }));
+        assert_eq!(
+            plan.entries[1].state,
+            MigrationState::Changed {
+                recorded: checksum("SELECT 20;")
+            }
+        );
+        assert_eq!(plan.entries[2].state, MigrationState::Pending);
+        assert_eq!(plan.pending(), vec![&files[2]]);
+        assert_eq!(plan.changed().len(), 1);
+        assert_eq!(plan.missing, vec![&applied[2]]);
+    }
+
+    #[test]
+    fn baseline_targets_stop_at_the_requested_version() {
+        let files = vec![file("001.sql", "a"), file("002.sql", "b"), file("003.sql", "c")];
+        let applied = vec![row("001.sql", "a")];
+        let plan = build_plan(&files, &applied);
+
+        let through = baseline_targets(&plan, Some("002.sql")).unwrap();
+        let all = baseline_targets(&plan, None).unwrap();
+
+        assert_eq!(through, vec![&files[1]]);
+        assert_eq!(all, vec![&files[1], &files[2]]);
+    }
+
+    #[test]
+    fn baseline_rejects_an_unknown_version() {
+        let files = vec![file("001.sql", "a")];
+        let plan = build_plan(&files, &[]);
+        let error = baseline_targets(&plan, Some("009.sql")).unwrap_err();
+        assert!(error.contains("009.sql"), "{error}");
+    }
+
+    #[test]
+    fn prepare_resolves_the_transaction_mode() {
+        let plain = file("001.sql", "CREATE TABLE a (id int);");
+        let concurrent = file("002.sql", "CREATE INDEX CONCURRENTLY a_idx ON a (id);");
+
+        assert_eq!(prepare(&plain).unwrap().mode, TransactionMode::Transactional);
+        assert!(matches!(
+            prepare(&concurrent).unwrap().mode,
+            TransactionMode::Standalone(_)
+        ));
+    }
+
+    #[test]
+    fn render_plan_lists_every_state() {
+        let files = vec![file("001.sql", "a"), file("002.sql", "b"), file("003.sql", "c")];
+        let applied = vec![row("001.sql", "a"), row("002.sql", "changed"), row("000.sql", "z")];
+        let plan = build_plan(&files, &applied);
+
+        let rendered = render_plan(&plan);
+
+        assert!(rendered.contains("applied   001.sql"), "{rendered}");
+        assert!(rendered.contains("changed   002.sql"), "{rendered}");
+        assert!(rendered.contains("pending   003.sql"), "{rendered}");
+        assert!(rendered.contains("missing   000.sql"), "{rendered}");
+    }
+}

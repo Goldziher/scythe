@@ -73,16 +73,18 @@ scythe lint [--config <path>] [--fix] [files]  # Lint SQL files
 scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
 scythe fmt [--config <path>] [--check] [files] # Format SQL files
+scythe migrate apply|status|baseline|verify    # Run and track PostgreSQL migrations
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```
 
 | Flag | Commands | Description |
 |------|----------|-------------|
-| `-c, --config` | all except migrate | Path to config file (default: `scythe.toml`) |
+| `-c, --config` | all except `migrate [sqlc_config]` | Path to config file (default: `scythe.toml`) |
 | `--fix` | lint | Auto-fix violations |
 | `--check` | fmt | Check without modifying (exit 1 if changes needed) |
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL only) |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
 | `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json` |

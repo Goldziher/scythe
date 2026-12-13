@@ -131,6 +131,7 @@ export default defineConfig({
             { label: "Linting", slug: "guide/linting" },
             { label: "Audit", slug: "guide/audit" },
             { label: "Inspect", slug: "guide/inspect" },
+            { label: "Migrations", slug: "guide/migrations" },
             { label: "Formatting", slug: "guide/formatting" },
             { label: "Pre-commit Hooks", slug: "guide/pre-commit-hooks" },
             { label: "CLI Reference", slug: "guide/cli-reference" },

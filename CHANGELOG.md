@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `scythe migrate apply | status | baseline | verify` runs the migration files of a `[[sql]]` block
+  (its `schema` globs, in their resolved order) against PostgreSQL (issue #360). Applied files are
+  recorded in a history table (`scythe_schema_migrations`, `--table` to change it) with a SHA-256
+  checksum, the apply time and the execution time; `apply` refuses, and `verify` exits 2, when an
+  applied file changed or went missing. Each file runs in one transaction together with its history
+  row, except files with a `-- scythe:no-transaction` header or a statement PostgreSQL cannot run in
+  a transaction (`CREATE INDEX CONCURRENTLY`, `VACUUM`, ...), which run statement by statement. A
+  failing statement rolls the file back and is reported with file, line and statement. A
+  session-level advisory lock keeps concurrent runners apart (`--lock-timeout`). `baseline [VERSION]`
+  records existing files without running them, and `apply --dry-run` prints the plan. Other engines
+  are rejected with a clear error. `scythe migrate [SQLC_CONFIG]` still converts a sqlc project.
 - `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
   over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
   finding writes nothing, reports the findings of all blocks together and exits 2, the code

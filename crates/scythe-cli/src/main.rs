@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 mod commands;
 
@@ -45,8 +45,13 @@ enum Commands {
         #[arg(long)]
         strict: bool,
     },
-    /// Migrate from sqlc to scythe format
+    /// Apply and track database migrations (`apply`, `status`, `baseline`,
+    /// `verify`), or convert a sqlc project: `scythe migrate [SQLC_CONFIG]`
+    /// migrates from sqlc to scythe format.
+    #[command(args_conflicts_with_subcommands = true)]
     Migrate {
+        #[command(subcommand)]
+        command: Option<MigrateCommand>,
         /// Path to sqlc config file
         #[arg(default_value = "sqlc.yaml")]
         sqlc_config: String,
@@ -223,6 +228,99 @@ enum Commands {
     },
 }
 
+/// Options shared by every `scythe migrate` runner subcommand.
+#[derive(Args)]
+struct MigrateTarget {
+    /// Path to config file
+    #[arg(short, long, default_value = "scythe.toml")]
+    config: String,
+    /// Name of the `[[sql]]` block whose `schema` files are the migrations
+    /// (required when the config has several blocks)
+    #[arg(long)]
+    name: Option<String>,
+    /// Database URL. Falls back to $DATABASE_URL, then $SCYTHE_DATABASE_URL,
+    /// then [inspect].database_url in scythe.toml
+    #[arg(long)]
+    database_url: Option<String>,
+    /// History table, optionally schema-qualified
+    #[arg(long, default_value = commands::migrate_run::DEFAULT_TABLE)]
+    table: String,
+    /// Seconds to wait for the migration lock held by another runner
+    #[arg(long, default_value_t = commands::migrate_run::DEFAULT_LOCK_TIMEOUT_SECS)]
+    lock_timeout: u64,
+}
+
+impl MigrateTarget {
+    fn into_opts(self, action: commands::migrate_run::MigrateAction) -> commands::migrate_run::RunMigrateOpts {
+        commands::migrate_run::RunMigrateOpts {
+            config_path: self.config,
+            block: self.name,
+            database_url: self.database_url,
+            table: self.table,
+            lock_timeout_secs: self.lock_timeout,
+            action,
+        }
+    }
+}
+
+/// Database migration runner. PostgreSQL only. Migration files are the
+/// `schema` globs of a `[[sql]]` block; each file's name is its version.
+/// Exits 2 when an applied file changed after it was applied.
+#[derive(Subcommand)]
+enum MigrateCommand {
+    /// Run pending migration files, one transaction per file. A file with a
+    /// statement that cannot run in a transaction (CREATE INDEX CONCURRENTLY)
+    /// or a `-- scythe:no-transaction` header runs statement by statement.
+    Apply {
+        #[command(flatten)]
+        target: MigrateTarget,
+        /// Print the migrations that would run without running them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List every migration file as applied, pending, changed or missing
+    Status {
+        #[command(flatten)]
+        target: MigrateTarget,
+    },
+    /// Record existing migration files as applied without running them, for a
+    /// database already migrated by another tool
+    Baseline {
+        #[command(flatten)]
+        target: MigrateTarget,
+        /// Last migration file name to record (default: every pending file)
+        version: Option<String>,
+        /// Print what would be recorded without recording it
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Compare the checksums of applied migrations with the files on disk.
+    /// Exits 2 if one changed or no longer has a file.
+    Verify {
+        #[command(flatten)]
+        target: MigrateTarget,
+    },
+}
+
+fn run_migrate_command(command: MigrateCommand) -> Result<(), Box<dyn std::error::Error>> {
+    use commands::migrate_run::{MigrateAction, run_migrate_runner};
+
+    let opts = match command {
+        MigrateCommand::Apply { target, dry_run } => target.into_opts(MigrateAction::Apply { dry_run }),
+        MigrateCommand::Status { target } => target.into_opts(MigrateAction::Status),
+        MigrateCommand::Baseline {
+            target,
+            version,
+            dry_run,
+        } => target.into_opts(MigrateAction::Baseline {
+            through: version,
+            dry_run,
+        }),
+        MigrateCommand::Verify { target } => target.into_opts(MigrateAction::Verify),
+    };
+    run_migrate_runner(opts)
+}
+
 fn main() {
     let cli = Cli::parse();
 
@@ -233,7 +331,13 @@ fn main() {
             validate_output,
             strict,
         } => commands::generate::run_generate(&config, allow_output_escape, validate_output, strict),
-        Commands::Migrate { sqlc_config } => commands::migrate::run_migrate(std::path::Path::new(&sqlc_config))
+        Commands::Migrate {
+            command: Some(command), ..
+        } => run_migrate_command(command),
+        Commands::Migrate {
+            command: None,
+            sqlc_config,
+        } => commands::migrate::run_migrate(std::path::Path::new(&sqlc_config))
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
         Commands::Check {
             config,

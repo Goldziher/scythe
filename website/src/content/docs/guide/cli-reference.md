@@ -290,17 +290,32 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
 
 ### migrate
 
-Convert a sqlc project to scythe format.
+Apply and track database migrations, or convert a sqlc project.
 
 ```bash
+scythe migrate apply [OPTIONS]
+scythe migrate status [OPTIONS]
+scythe migrate baseline [OPTIONS] [VERSION]
+scythe migrate verify [OPTIONS]
 scythe migrate [sqlc_config]
 ```
 
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `sqlc_config` | `sqlc.yaml` | Path to sqlc config file (v1 or v2) |
+The runner subcommands work on the `schema` files of one `[[sql]]` block, in the order the other commands read them. PostgreSQL only. See the [Migrations guide](/scythe/guide/migrations/) for the history table, transactions and locking.
 
-Reads the sqlc config, converts query annotations from sqlc format to scythe format, and generates a `scythe.toml`.
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-c, --config` | `scythe.toml` | Path to config file |
+| `--name <NAME>` | (the only block) | `[[sql]]` block to use; required when the config has several |
+| `--database-url <URL>` | (from env) | Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then `[inspect].database_url` |
+| `--table <NAME>` | `scythe_schema_migrations` | History table, optionally schema-qualified |
+| `--lock-timeout <SECS>` | `30` | How long to wait for the lock held by another runner |
+| `--dry-run` | false | `apply` and `baseline` only: print the plan, change nothing |
+| `VERSION` | (every pending file) | `baseline` only: last migration file name to record |
+
+- `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
+- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`) or has no file any more (`verify`). A failed migration exits 1.
+
+`scythe migrate [sqlc_config]` (default `sqlc.yaml`, v1 or v2) converts query annotations from sqlc format to scythe format and generates a `scythe.toml`.
 
 ### audit
 
@@ -357,7 +372,7 @@ Exits with code 2 when any error-severity finding is present (unless `--exit-zer
 |------|---------|
 | 0 | Success |
 | 1 | Operational failure (unreadable config, parse error, I/O error), or a `scythe lint` / `scythe fmt --check` failure |
-| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check` |
+| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; applied-migration drift from `scythe migrate` |
 
 ## Examples
 
@@ -382,6 +397,10 @@ scythe fmt --check
 
 # Preview formatting changes
 scythe fmt --diff
+
+# Apply pending migrations, then verify the history
+scythe migrate apply --database-url "$DATABASE_URL"
+scythe migrate verify
 
 # Migrate from sqlc
 scythe migrate sqlc.yaml

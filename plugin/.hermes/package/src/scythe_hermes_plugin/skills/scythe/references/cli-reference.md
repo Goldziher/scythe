@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:493fa0c9d728d8bc54ef51d9ac1bbf978f62b68dd0bb79eee7a86c27a45a647e
-Source-Hash: blake3:ea0709be5fc74c80a5921d8e7995f07187ac8e05e13ee41f502cf3b2c36c415d
+Content-Hash: blake3:d04b36f9477e9cd8340fc7ae44d3195d868de075d45f66a20fd5492ea0223e95
+Source-Hash: blake3:282305fef26f9e52548367e54c8c0c81bd2499884b50a824acec62a5e1b41ad1
 Schema-Version: v1
 -->
 
@@ -137,17 +137,21 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
 
 ### migrate
 
-Convert a sqlc project to scythe format.
+Apply and track database migrations (PostgreSQL), or convert a sqlc project.
 
 ```bash
-scythe migrate [sqlc_config]
+scythe migrate apply [--dry-run]        # Run pending files
+scythe migrate status                   # applied / baselined / pending / changed / missing
+scythe migrate baseline [VERSION]       # Record files as applied without running them
+scythe migrate verify                   # Checksums of applied files vs files on disk
+scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Reads sqlc config (v1 or v2), converts annotations, generates `scythe.toml`.
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. Exit 2 when an applied file changed or went missing; exit 1 for a failed migration.
 
 ## Exit Codes
 
-`check`, `lint`, `audit` and `inspect` separate "your SQL has problems" from "scythe
+`check`, `lint`, `audit`, `inspect` and `migrate` separate "your SQL has problems" from "scythe
 could not run", because CI needs to tell them apart: a findings failure is the
 tool working, while an operational failure means the check never happened and
 must not be mistaken for a clean run.
@@ -156,7 +160,7 @@ must not be mistaken for a clean run.
 |------|---------|
 | 0 | Success -- no error-severity findings, or `--exit-zero` was passed |
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
-| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`) |
+| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); applied-migration drift (`migrate`) |
 
 `--exit-zero` collapses 2 to 0. It does not affect 1: an operational failure is
 still a failure.
@@ -175,6 +179,8 @@ scythe audit --explain SC-SEC01          # Why a rule exists, and its CWE refs
 scythe inspect "$DB_URL"                 # Operational health of a live database
 scythe fmt --check                       # CI formatting check
 scythe fmt --diff                        # Preview formatting changes
+scythe migrate apply --dry-run           # Preview pending migrations
+scythe migrate verify                    # Detect edited applied migrations
 scythe migrate sqlc.yaml                 # Migrate from sqlc
 ```
 
