@@ -40,10 +40,10 @@ Use ai-rulez 5.7.0 from reviewed source revision
 Run `task plugin:generate` after source edits and `task plugin:verify` to verify
 source provenance, runtime contracts, version alignment and public export bytes.
 
-The manually dispatched plugin-artifacts workflow verifies the selected checkout
-against an existing release tag and runs three distribution jobs: a deterministic
-GitHub archive, the npm OpenCode/Pi package and the PyPI Hermes wheel. It does not
-create a product tag. Configure the required registry trusted publishers before
+The publish workflow verifies the plugins against the release tag once the GitHub
+release is complete and runs three distribution jobs: a deterministic GitHub
+archive, the npm OpenCode/Pi package and the PyPI Hermes wheel. Dispatch it with an
+existing tag to publish missing plugin versions. Configure the required registry trusted publishers before
 dispatching; see [plugin publishing](https://github.com/Goldziher/scythe/blob/main/.github/PLUGIN-PUBLISHING.md).
 
 Gemini context loading follows the [official extension manifest contract](https://geminicli.com/docs/extensions/reference/).

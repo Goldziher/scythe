@@ -1,6 +1,6 @@
 {
   "schema_version": "v1",
-  "source_hash": "blake3:ea0709be5fc74c80a5921d8e7995f07187ac8e05e13ee41f502cf3b2c36c415d",
+  "source_hash": "blake3:5f090027729d8c3b0e9c935317232370d7df628ca4deb487704fe9a86056f777",
   "outputs": {
     ".claude-plugin/marketplace.json": {
       "content_hash": "blake3:6e85d8d6122cd11d3456ceb57a033ea063bdc925b9f2ca36351479b02dc1dac5",
@@ -211,7 +211,7 @@
       "mode": "0644"
     },
     "assets/README.md": {
-      "content_hash": "blake3:9ded81b297804de8f45c40f2ab85ab6567170d5aa338a13a86062fd57a6ff846",
+      "content_hash": "blake3:40a89e8eee15b61af559df5a131d6bc819bae5abbb954587862bc9cf0e9fd569",
       "mode": "0644"
     },
     "gemini-extension.json": {
