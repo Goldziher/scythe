@@ -505,18 +505,11 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
         return Err(ScytheError::syntax("empty SQL body"));
     }
 
-    let (sql, parse_sql) = if *dialect == SqlDialect::Oracle {
-        let processed = preprocess_oracle_sql(&sql);
-        (processed.clone(), processed)
-    } else if *dialect == SqlDialect::MsSql {
-        let codegen_sql = convert_mssql_placeholders(&sql);
-        let parse_sql = preprocess_mssql_sql(&sql);
-        (codegen_sql, parse_sql)
-    } else if *dialect == SqlDialect::PostgreSQL {
-        let parse_sql = preprocess_postgres_sql(&sql);
-        (sql.clone(), parse_sql)
-    } else {
-        (sql.clone(), sql)
+    let parse_sql = preprocess_for_parse(&sql, dialect);
+    let sql = match dialect {
+        SqlDialect::Oracle => parse_sql.clone(),
+        SqlDialect::MsSql => convert_mssql_placeholders(&sql),
+        _ => sql,
     };
 
     let stmt = parse_single_statement(&parse_sql, dialect)?;
@@ -566,13 +559,19 @@ fn parse_single_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::
 /// after it has stripped the annotations: the dialect's placeholder and
 /// statement preprocessing first, then the parser.
 pub(crate) fn parse_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::ast::Statement, ScytheError> {
-    let parse_sql = match dialect {
+    let parse_sql = preprocess_for_parse(sql, dialect);
+    parse_single_statement(&parse_sql, dialect)
+}
+
+// The text handed to the parser: the dialect's placeholder and statement
+// preprocessing applied to `sql`.
+fn preprocess_for_parse(sql: &str, dialect: &SqlDialect) -> String {
+    match dialect {
         SqlDialect::Oracle => preprocess_oracle_sql(sql),
         SqlDialect::MsSql => preprocess_mssql_sql(sql),
         SqlDialect::PostgreSQL => preprocess_postgres_sql(sql),
         _ => sql.to_string(),
-    };
-    parse_single_statement(&parse_sql, dialect)
+    }
 }
 
 /// Strip the `WHERE …` predicate that PostgreSQL allows between

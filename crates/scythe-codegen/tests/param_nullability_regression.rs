@@ -292,22 +292,22 @@ fn optional_row_value_binds_the_guard_per_occurrence_on_question_mark_engines() 
     let query_sql = "-- @name Page\n-- @returns :many\n-- @param $1 cursor_label\n-- @param $2 cursor_id\n\
                      -- @type $1 = string\n-- @optional cursor_label\n\
                      SELECT id FROM pins WHERE (label, id) < ($1, $2);";
-    for engine in ["mysql", "oracle"] {
-        for (backend_name, query_fn) in query_fns(query_sql, engine, &["java-jdbc"]) {
+    // MySQL and MariaDB reject `@optional`, so Oracle is the `?`-binding engine here.
+    let engine = "oracle";
+    for (backend_name, query_fn) in query_fns(query_sql, engine, &["java-jdbc"]) {
+        assert!(
+            query_fn.contains("(? IS NULL OR (label, id) < (?, ?))"),
+            "{backend_name} {engine}: {query_fn}"
+        );
+        for (index, receiver) in [(1, "cursor_label"), (2, "cursor_label")] {
             assert!(
-                query_fn.contains("(? IS NULL OR (label, id) < (?, ?))"),
-                "{backend_name} {engine}: {query_fn}"
-            );
-            for (index, receiver) in [(1, "cursor_label"), (2, "cursor_label")] {
-                assert!(
-                    query_fn.contains(&format!("ps.setString({index}, {receiver});")),
-                    "{backend_name} {engine}: {query_fn}"
-                );
-            }
-            assert!(
-                query_fn.contains("ps.setInt(3, cursor_id);"),
+                query_fn.contains(&format!("ps.setString({index}, {receiver});")),
                 "{backend_name} {engine}: {query_fn}"
             );
         }
+        assert!(
+            query_fn.contains("ps.setInt(3, cursor_id);"),
+            "{backend_name} {engine}: {query_fn}"
+        );
     }
 }

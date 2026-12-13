@@ -107,7 +107,7 @@ pub fn numbered_placeholders(stmt: &Statement) -> Vec<i64> {
     statement_placeholders(stmt).numbered.into_iter().collect()
 }
 
-/// Finds the first unquoted identifier spelled like a numbered placeholder.
+// Finds the first unquoted identifier spelled like a numbered placeholder.
 struct NumberedIdentifierFinder {
     found: Option<Ident>,
 }
@@ -126,7 +126,6 @@ impl Visitor for NumberedIdentifierFinder {
     }
 }
 
-/// Whether `ident` is an unquoted `$` followed only by digits.
 fn is_numbered_placeholder_spelling(ident: &Ident) -> bool {
     ident.quote_style.is_none()
         && ident

@@ -94,8 +94,8 @@ const OTHER_STATEMENT_PART: &str = "inside a clause that is not a filter conditi
 const OTHER_QUERY_PART: &str = "inside a clause the rewrite cannot guard";
 const OTHER_POSITION: &str = "in a position that is not a WHERE or HAVING condition";
 
-/// A placement decision: the number of accepted occurrences of the parameter,
-/// or the kind of placement that rejects it.
+// A placement decision: the number of accepted occurrences of the parameter,
+// or the kind of placement that rejects it.
 type Placed = Result<usize, &'static str>;
 
 /// Reject an `@optional` parameter placed where a NULL argument cannot be read
@@ -141,11 +141,11 @@ fn rejection(param: &AnalyzedParam, kind: &str) -> ScytheError {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Level {
-    /// The statement's own query: skipping a filter there is what the caller asked for.
+    // The statement's own query: skipping a filter there is what the caller asked for.
     Top,
-    /// A subquery under `IN` or `ANY`, whose rows the outer filter reads.
+    // A subquery under `IN` or `ANY`, whose rows the outer filter reads.
     Nested,
-    /// A subquery under `EXISTS`, which only the existence of a row matters to.
+    // A subquery under `EXISTS`, which only the existence of a row matters to.
     Exists,
 }
 
@@ -155,12 +155,12 @@ impl Level {
     }
 }
 
-/// Whether `expr` is the placeholder `$position`.
+// Whether `expr` is the placeholder `$position`.
 fn is_placeholder(expr: &Expr, position: i64) -> bool {
     matches!(expr, Expr::Value(value) if value_is_placeholder(value).and_then(parse_placeholder) == Some(position))
 }
 
-/// Whether `expr` is `$position`, possibly parenthesised or cast.
+// Whether `expr` is `$position`, possibly parenthesised or cast.
 fn is_bare_placeholder(expr: &Expr, position: i64) -> bool {
     match expr {
         Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => is_bare_placeholder(inner, position),
@@ -168,7 +168,7 @@ fn is_bare_placeholder(expr: &Expr, position: i64) -> bool {
     }
 }
 
-/// Counts the occurrences of one placeholder.
+// Counts the occurrences of one placeholder.
 struct Counter {
     position: i64,
     count: usize,
@@ -185,16 +185,16 @@ impl Visitor for Counter {
     }
 }
 
-/// How an expression passes a placeholder below it on to the predicate it sits in.
+// How an expression passes a placeholder below it on to the predicate it sits in.
 #[derive(Clone, Copy)]
 enum Role {
-    /// Part of a value: arithmetic, a cast, a tuple, a column.
+    // Part of a value: arithmetic, a cast, a tuple, a column.
     Value,
-    /// A predicate the rewrite wraps whole; at most one may enclose the placeholder.
+    // A predicate the rewrite wraps whole; at most one may enclose the placeholder.
     Predicate,
-    /// A function call: a value below a predicate, a predicate-as-value above one.
+    // A function call: a value below a predicate, a predicate-as-value above one.
     Call,
-    /// Turns the predicate into a value or inverts it.
+    // Turns the predicate into a value or inverts it.
     Blocked(&'static str),
 }
 
@@ -276,7 +276,7 @@ fn binary_role(op: &BinaryOperator) -> Role {
     }
 }
 
-/// The subquery of a quantified comparison's right side (`ANY (SELECT ...)`).
+// The subquery of a quantified comparison's right side (`ANY (SELECT ...)`).
 fn subquery_of(right: &Expr) -> Option<&Query> {
     match right {
         Expr::Nested(inner) => subquery_of(inner),
@@ -285,9 +285,9 @@ fn subquery_of(right: &Expr) -> Option<&Query> {
     }
 }
 
-/// Reads the placeholders of one predicate, checking the path from the
-/// predicate's root to each: at most one predicate on it, no value-producing
-/// or inverting expression, no subquery.
+// Reads the placeholders of one predicate, checking the path from the
+// predicate's root to each: at most one predicate on it, no value-producing
+// or inverting expression, no subquery.
 struct Leaf {
     position: i64,
     ancestors: Vec<Role>,
@@ -296,7 +296,7 @@ struct Leaf {
 }
 
 impl Leaf {
-    /// The first reason the path to a placeholder below `self.ancestors` cannot be guarded.
+    // The first reason the path to a placeholder below `self.ancestors` cannot be guarded.
     fn verdict(&self) -> Option<&'static str> {
         let mut predicates = 0;
         for role in &self.ancestors {
@@ -337,8 +337,8 @@ impl Visitor for Leaf {
     }
 }
 
-/// Finds a function call: it may be an aggregate, a window or a custom
-/// aggregate, whatever its name or schema.
+// Finds a function call: it may be an aggregate, a window or a custom
+// aggregate, whatever its name or schema.
 struct CallFinder {
     found: bool,
 }
@@ -374,7 +374,7 @@ fn set_operand_kind(operator: &SetOperator) -> &'static str {
     }
 }
 
-/// The placement rules for one parameter.
+// The placement rules for one parameter.
 struct Gate {
     position: i64,
 }
@@ -389,7 +389,7 @@ impl Gate {
         counter.count
     }
 
-    /// Fail with `kind` when `node` holds the placeholder.
+    // Fail with `kind` when `node` holds the placeholder.
     fn forbid(&self, node: &impl Visit, kind: &'static str) -> Result<(), &'static str> {
         if self.count(node) > 0 { Err(kind) } else { Ok(()) }
     }
@@ -429,8 +429,8 @@ impl Gate {
         Ok(body + limit)
     }
 
-    /// The top-level `LIMIT` / `OFFSET` operand is the bare parameter: the
-    /// rewrite check decides whether the engine reads NULL as "no limit".
+    // The top-level `LIMIT` / `OFFSET` operand is the bare parameter: the
+    // rewrite check decides whether the engine reads NULL as "no limit".
     fn limit(&self, query: &Query, level: Level) -> Placed {
         let operands: Vec<Option<&Expr>> = match &query.limit_clause {
             None => return Ok(0),
@@ -491,9 +491,9 @@ impl Gate {
         Ok(accepted)
     }
 
-    /// A subquery whose rows an outer filter reads must return more rows, never
-    /// different ones, when its own filter is skipped. `EXISTS` reads only whether
-    /// a row exists, so a function call in its select list does not matter.
+    // A subquery whose rows an outer filter reads must return more rows, never
+    // different ones, when its own filter is skipped. `EXISTS` reads only whether
+    // a row exists, so a function call in its select list does not matter.
     fn require_monotone_subquery(&self, select: &Select, level: Level) -> Result<(), &'static str> {
         if select.having.is_some() {
             return Err(SUBQUERY_HAVING);
@@ -522,7 +522,7 @@ impl Gate {
         Ok(accepted)
     }
 
-    /// `later` are the joins that follow this one in the same `FROM` item.
+    // `later` are the joins that follow this one in the same `FROM` item.
     fn join(&self, operator: &JoinOperator, later: &[Join], level: Level) -> Placed {
         match operator {
             JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
@@ -537,8 +537,8 @@ impl Gate {
         }
     }
 
-    /// An inner join's `ON` is monotone, unless a later `RIGHT` or `FULL` join
-    /// keeps the rows it would have dropped.
+    // An inner join's `ON` is monotone, unless a later `RIGHT` or `FULL` join
+    // keeps the rows it would have dropped.
     fn inner_join(&self, constraint: &JoinConstraint, later: &[Join], level: Level) -> Placed {
         let JoinConstraint::On(condition) = constraint else {
             return self.forbid(constraint, SUBQUERY_JOIN).map(|()| 0);
@@ -556,9 +556,9 @@ impl Gate {
         condition.map_or(Ok(0), |condition| self.predicate(condition))
     }
 
-    /// A condition at a monotone position: its conjuncts and disjuncts are
-    /// walked, a subquery under `EXISTS`, `IN` or `ANY` is entered, and
-    /// anything else is a predicate to read whole.
+    // A condition at a monotone position: its conjuncts and disjuncts are
+    // walked, a subquery under `EXISTS`, `IN` or `ANY` is entered, and
+    // anything else is a predicate to read whole.
     fn predicate(&self, condition: &Expr) -> Placed {
         match condition {
             Expr::Nested(inner) => self.predicate(inner),
@@ -585,8 +585,8 @@ impl Gate {
         }
     }
 
-    /// `EXISTS`, `IN` and quantified comparisons over a subquery: positive
-    /// forms are entered, `NOT EXISTS`, `NOT IN` and `ALL` are rejected.
+    // `EXISTS`, `IN` and quantified comparisons over a subquery: positive
+    // forms are entered, `NOT EXISTS`, `NOT IN` and `ALL` are rejected.
     fn subquery_predicate(&self, condition: &Expr) -> Placed {
         match condition {
             Expr::Exists { subquery, negated } => {
@@ -617,8 +617,8 @@ impl Gate {
         }
     }
 
-    /// `NOT x` inverts `x`; `NOT NOT x` does not, and neither does `NOT` over a
-    /// `NOT EXISTS` or `NOT IN`, which the parser reads as one negated node.
+    // `NOT x` inverts `x`; `NOT NOT x` does not, and neither does `NOT` over a
+    // `NOT EXISTS` or `NOT IN`, which the parser reads as one negated node.
     fn negation(&self, operand: &Expr) -> Placed {
         match operand {
             Expr::Nested(inner) => self.negation(inner),
@@ -640,8 +640,8 @@ impl Gate {
         }
     }
 
-    /// An `OR` with a `$N IS NULL` arm is a hand-written guard: with a NULL
-    /// argument it is true whatever its other arms say, so they need no check.
+    // An `OR` with a `$N IS NULL` arm is a hand-written guard: with a NULL
+    // argument it is true whatever its other arms say, so they need no check.
     fn disjunction(&self, condition: &Expr) -> Placed {
         let mut arms = Vec::new();
         collect_disjuncts(condition, &mut arms);
@@ -660,12 +660,12 @@ impl Gate {
         }
     }
 
-    /// A predicate the rewrite wraps whole.
+    // A predicate the rewrite wraps whole.
     fn leaf(&self, predicate: &Expr) -> Placed {
         self.read(predicate, Vec::new())
     }
 
-    /// The left side of `IN` or `ANY`: a value inside the predicate that holds it.
+    // The left side of `IN` or `ANY`: a value inside the predicate that holds it.
     fn operand(&self, operand: &Expr) -> Placed {
         self.read(operand, vec![Role::Predicate])
     }
@@ -696,8 +696,8 @@ fn collect_disjuncts<'a>(condition: &'a Expr, arms: &mut Vec<&'a Expr>) {
     }
 }
 
-/// Whether skipping the filter of a join before this one could add rows only:
-/// not when this join keeps the rows the earlier one drops.
+// Whether skipping the filter of a join before this one could add rows only:
+// not when this join keeps the rows the earlier one drops.
 fn preserves_rows(operator: &JoinOperator) -> bool {
     matches!(
         operator,
@@ -709,9 +709,9 @@ fn preserves_rows(operator: &JoinOperator) -> bool {
     )
 }
 
-/// Whether the rows of a subquery stay the rows the outer filter reads when its
-/// own filter is skipped: it has no `LIMIT`, `OFFSET` or `FETCH`, or it is an
-/// `EXISTS` subquery whose only limit is a positive integer literal.
+// Whether the rows of a subquery stay the rows the outer filter reads when its
+// own filter is skipped: it has no `LIMIT`, `OFFSET` or `FETCH`, or it is an
+// `EXISTS` subquery whose only limit is a positive integer literal.
 fn keeps_rows(query: &Query, level: Level) -> bool {
     let unlimited = query.limit_clause.is_none() && query.fetch.is_none();
     unlimited || (level == Level::Exists && has_only_a_positive_limit(query))
@@ -870,8 +870,8 @@ mod tests {
         assert_eq!(check("SELECT id FROM posts WHERE tag = 'x'"), Ok(()));
     }
 
-    /// Every placement the old token heuristics accepted or mis-rejected, and the
-    /// kind the error names.
+    // Each placement where a NULL argument does not only add rows is rejected
+    // and names its kind.
     #[test]
     fn rejects_a_placement_where_a_null_argument_does_not_only_add_rows() {
         for (sql, kind) in [
@@ -1130,7 +1130,6 @@ mod tests {
             ),
         ] {
             let error = check(sql).expect_err(sql);
-            assert!(error.starts_with(PREFIX), "{sql}: {error}");
             assert!(
                 error.starts_with(&format!("{PREFIX}{kind}, where a NULL argument")),
                 "{sql}: expected `{kind}`, got: {error}"

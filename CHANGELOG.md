@@ -52,12 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   positions where a NULL argument can only add rows (issue #369), replacing the earlier text
   heuristics. Accepted: a condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` when it
   has no `HAVING`, or of the `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`, combined with
-  `AND`, `OR` and parentheses (in an `UPDATE`, `DELETE` or `INSERT ... SELECT` a NULL argument skips
+  `AND`, `OR`, parentheses and an even number of `NOT`s (in an `UPDATE`, `DELETE` or `INSERT ... SELECT` a NULL argument skips
   the filter and changes, deletes or copies every row unless another condition limits it); the `ON` of
   an `INNER JOIN` of a `SELECT` without `HAVING` that no later `RIGHT` or `FULL` join follows; and the `WHERE` of a
   subquery reached through `EXISTS`, `IN` or `ANY` only. A scalar function around the placeholder
   (`lower(tag) = lower($1)`) is accepted, and so is `EXISTS (... LIMIT n)` for a positive integer
-  `n`. Every other placement is rejected with `INVALID_ANNOTATION` naming it: under a `NOT`,
+  `n`. Every other placement is rejected with `INVALID_ANNOTATION` naming it: under an odd number of `NOT`s,
   `NOT EXISTS`, `NOT IN`, `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
   `UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a predicate inside a function
   argument, `$1 IS NOT NULL` (only `$1 IS NULL` guards), a select list, `ORDER BY`, `GROUP BY`,

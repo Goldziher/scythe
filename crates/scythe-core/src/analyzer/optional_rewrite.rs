@@ -267,7 +267,8 @@ impl Usage {
 /// The SQL is parsed and each optional parameter's placement checked first,
 /// with the check [`analyze`](super::analyze) runs, so a position where a NULL
 /// argument would remove rows or change a value is an error here too, never a
-/// silently wrong rewrite.
+/// silently wrong rewrite. MySQL and MariaDB are rejected, as in `analyze`:
+/// they have no `$N` placeholders to check or rewrite.
 ///
 /// `optional_params` names parameters exactly as `params` does; a name
 /// shared by several parameters selects all of them.
@@ -301,6 +302,9 @@ fn rewrite_checked(
     params: &[AnalyzedParam],
     typed: bool,
 ) -> Result<String, ScytheError> {
+    if !optional_params.is_empty() {
+        reject_unsupported_dialect(None, dialect)?;
+    }
     let positions = resolve_targets(params, optional_params);
     if positions.is_empty() {
         return Ok(sql.to_string());
@@ -1051,6 +1055,19 @@ mod tests {
             &[param(name, 1, neutral_type)],
             false,
         )
+    }
+
+    #[test]
+    fn rewrite_optional_params_rejects_mysql() {
+        let params = [param("status", 1, "string")];
+        let error = rewrite_optional_params(
+            "SELECT id FROM users WHERE NOT (status = $1)",
+            SqlDialect::MySQL,
+            &["status".to_string()],
+            &params,
+        )
+        .expect_err("MySQL has no $N placeholders");
+        assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
     }
 
     fn rewrite(sql: &str, name: &str, neutral_type: &str) -> String {
