@@ -1588,13 +1588,14 @@ fn test_nonnull_param_by_name() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name SetName\n-- @returns :exec\n-- @nonnull name\nUPDATE users SET name = $2 WHERE id = $1;";
+    let query_sql =
+        "-- @name UpdateName\n-- @returns :exec\n-- @nonnull name\nUPDATE users SET name = $2 WHERE id = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "SetName", "query name");
+    assert_eq!(analyzed.name, "UpdateName", "query name");
     assert_eq!(analyzed.command.to_string(), "exec", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "id", "param name");
@@ -1748,13 +1749,13 @@ fn test_nonnull_param_by_position() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name SetName\n-- @returns :exec\n-- @nonnull $2\nUPDATE users SET name = $2 WHERE id = $1;";
+    let query_sql = "-- @name UpdateName\n-- @returns :exec\n-- @nonnull $2\nUPDATE users SET name = $2 WHERE id = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "SetName", "query name");
+    assert_eq!(analyzed.name, "UpdateName", "query name");
     assert_eq!(analyzed.command.to_string(), "exec", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "id", "param name");
@@ -1909,13 +1910,13 @@ fn test_nullable_output_column_wins() {
     ];
 
     let query_sql =
-        "-- @name ByEmail\n-- @returns :one\n-- @nullable email\nSELECT id, email FROM users WHERE email = $1;";
+        "-- @name FindByEmail\n-- @returns :one\n-- @nullable email\nSELECT id, email FROM users WHERE email = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByEmail", "query name");
+    assert_eq!(analyzed.name, "FindByEmail", "query name");
     assert_eq!(analyzed.command.to_string(), "one", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "email", "param name");
@@ -2086,13 +2087,13 @@ fn test_nullable_param_by_name() {
     ];
 
     let query_sql =
-        "-- @name SetEmail\n-- @returns :exec\n-- @nullable email\nUPDATE users SET email = $2 WHERE id = $1;";
+        "-- @name UpdateEmail\n-- @returns :exec\n-- @nullable email\nUPDATE users SET email = $2 WHERE id = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "SetEmail", "query name");
+    assert_eq!(analyzed.name, "UpdateEmail", "query name");
     assert_eq!(analyzed.command.to_string(), "exec", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "id", "param name");
@@ -2249,13 +2250,13 @@ fn test_nullable_param_by_position() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ByEmail\n-- @returns :many\n-- @nullable $1\nSELECT id FROM users WHERE email = $1;";
+    let query_sql = "-- @name FindByEmail\n-- @returns :many\n-- @nullable $1\nSELECT id FROM users WHERE email = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByEmail", "query name");
+    assert_eq!(analyzed.name, "FindByEmail", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "email", "param name");
@@ -2419,13 +2420,13 @@ fn test_nullable_elements_any_array() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ByPins\n-- @returns :many\n-- @param $1 pins\n-- @nullable_elements pins\nSELECT id FROM users WHERE id = ANY($1::int[]);";
+    let query_sql = "-- @name FindByPins\n-- @returns :many\n-- @param $1 pins\n-- @nullable_elements pins\nSELECT id FROM users WHERE id = ANY($1::int[]);";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByPins", "query name");
+    assert_eq!(analyzed.name, "FindByPins", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "pins", "param name");
@@ -2589,13 +2590,13 @@ fn test_nullable_elements_only_named_array() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ByIdsAndAuthors\n-- @returns :many\n-- @param $1 ids\n-- @param $2 authors\n-- @nullable_elements authors\nSELECT id FROM users WHERE id = ANY($1::int[]) AND created_by = ANY($2::text[]);";
+    let query_sql = "-- @name ListByIdsAndAuthors\n-- @returns :many\n-- @param $1 ids\n-- @param $2 authors\n-- @nullable_elements authors\nSELECT id FROM users WHERE id = ANY($1::int[]) AND created_by = ANY($2::text[]);";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByIdsAndAuthors", "query name");
+    assert_eq!(analyzed.name, "ListByIdsAndAuthors", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "ids", "param name");
@@ -2765,13 +2766,13 @@ fn test_optional_any_array() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ByIds\n-- @returns :many\n-- @param $1 ids\n-- @optional ids\nSELECT id FROM users WHERE id = ANY($1::int[]);";
+    let query_sql = "-- @name ListByIds\n-- @returns :many\n-- @param $1 ids\n-- @optional ids\nSELECT id FROM users WHERE id = ANY($1::int[]);";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByIds", "query name");
+    assert_eq!(analyzed.name, "ListByIds", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "ids", "param name");
@@ -2935,13 +2936,13 @@ fn test_optional_by_position() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ByEmail\n-- @returns :many\n-- @optional $1\nSELECT id FROM users WHERE email = $1;";
+    let query_sql = "-- @name FindByEmail\n-- @returns :many\n-- @optional $1\nSELECT id FROM users WHERE email = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByEmail", "query name");
+    assert_eq!(analyzed.name, "FindByEmail", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "email", "param name");
@@ -3105,13 +3106,13 @@ fn test_optional_cast_inside_predicate() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Since\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE created_at > $1::timestamptz;";
+    let query_sql = "-- @name ListSince\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE created_at > $1::timestamptz;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "Since", "query name");
+    assert_eq!(analyzed.name, "ListSince", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "since", "param name");
@@ -3446,13 +3447,13 @@ fn test_optional_duplicate_names() {
     ];
 
     let query_sql =
-        "-- @name EitherId\n-- @returns :many\n-- @optional id\nSELECT id FROM users WHERE id = $1 OR id = $2;";
+        "-- @name FindEitherId\n-- @returns :many\n-- @optional id\nSELECT id FROM users WHERE id = $1 OR id = $2;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "EitherId", "query name");
+    assert_eq!(analyzed.name, "FindEitherId", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "id_1", "param name");
@@ -3616,13 +3617,13 @@ fn test_optional_existing_guard() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Since\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE ($1::timestamptz IS NULL OR created_at > $1::timestamptz);";
+    let query_sql = "-- @name ListSince\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE ($1::timestamptz IS NULL OR created_at > $1::timestamptz);";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "Since", "query name");
+    assert_eq!(analyzed.name, "ListSince", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "since", "param name");
@@ -3786,13 +3787,13 @@ fn test_optional_is_not_null_is_not_a_guard() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Since\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE $1::timestamptz IS NOT NULL AND created_at > $1::timestamptz;";
+    let query_sql = "-- @name ListSince\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE $1::timestamptz IS NOT NULL AND created_at > $1::timestamptz;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "Since", "query name");
+    assert_eq!(analyzed.name, "ListSince", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "since", "param name");
@@ -3956,13 +3957,13 @@ fn test_optional_limit() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Page\n-- @returns :many\n-- @param $1 page_size\n-- @optional page_size\nSELECT id FROM users ORDER BY id LIMIT $1;";
+    let query_sql = "-- @name ListPage\n-- @returns :many\n-- @param $1 page_size\n-- @optional page_size\nSELECT id FROM users ORDER BY id LIMIT $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "Page", "query name");
+    assert_eq!(analyzed.name, "ListPage", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "page_size", "param name");
@@ -4124,7 +4125,8 @@ fn test_optional_mssql_placeholder() {
     // "@optional applies to an MSSQL `@pN` placeholder, which is converted to `$N` before the rewrite"
     let schema_sql = &["CREATE TABLE users (id INT NOT NULL, email NVARCHAR(255) NOT NULL);"];
 
-    let query_sql = "-- @name ByEmail\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = @p1;";
+    let query_sql =
+        "-- @name FindByEmail\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = @p1;";
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MsSql)
@@ -4134,7 +4136,7 @@ fn test_optional_mssql_placeholder() {
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MsSql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByEmail", "query name");
+    assert_eq!(analyzed.name, "FindByEmail", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "email", "param name");
@@ -4467,13 +4469,13 @@ fn test_optional_on_clause() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ByCreator\n-- @returns :many\n-- @param $1 creator\n-- @optional creator\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;";
+    let query_sql = "-- @name ListByCreator\n-- @returns :many\n-- @param $1 creator\n-- @optional creator\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByCreator", "query name");
+    assert_eq!(analyzed.name, "ListByCreator", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "creator", "param name");
@@ -4635,7 +4637,8 @@ fn test_optional_oracle_placeholder() {
     // "@optional applies to an Oracle `:N` placeholder, which is converted to `$N` before the rewrite"
     let schema_sql = &["CREATE TABLE users (id NUMBER NOT NULL, email VARCHAR2(255) NOT NULL);"];
 
-    let query_sql = "-- @name ByEmail\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = :1;";
+    let query_sql =
+        "-- @name FindByEmail\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = :1;";
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Oracle)
@@ -4645,7 +4648,7 @@ fn test_optional_oracle_placeholder() {
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Oracle).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByEmail", "query name");
+    assert_eq!(analyzed.name, "FindByEmail", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "email", "param name");
@@ -4789,13 +4792,13 @@ fn test_optional_row_value() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Page\n-- @returns :many\n-- @param $1 cursor_at\n-- @param $2 cursor_id\n-- @optional cursor_at\n-- @optional cursor_id\nSELECT id FROM users WHERE (created_at, id) < ($1::timestamptz, $2);";
+    let query_sql = "-- @name ListPage\n-- @returns :many\n-- @param $1 cursor_at\n-- @param $2 cursor_id\n-- @optional cursor_at\n-- @optional cursor_id\nSELECT id FROM users WHERE (created_at, id) < ($1::timestamptz, $2);";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "Page", "query name");
+    assert_eq!(analyzed.name, "ListPage", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "cursor_at", "param name");

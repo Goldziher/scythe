@@ -15,7 +15,7 @@
     "success": false
   },
   "name": "optional_under_not",
-  "query_sql": "-- @name Q\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE NOT (email = $1);",
+  "query_sql": "-- @name GetUser\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE NOT (email = $1);",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:827666cedaea7631e4fd957952889b0f7de06c9ffd5cc4ceebf34127eb261c40
-Source-Hash: blake3:ac7acf25fb19e0f78c82e4cf5f58db1e912c6c22aa641be3085eecd97659bb72
+Content-Hash: blake3:b29cbad5039764a7809abee4d7c3f1b5e75360123fc6dbb8ab1a99b2ad8685ed
+Source-Hash: blake3:ef1267b126642aa2387e20927f91c28c81c2cf73b858e4801a8d605775157a84
 Schema-Version: v1
 -->
 
@@ -114,7 +114,7 @@ All annotations use `-- @` prefix in SQL comments.
 | `@param name: desc` | No | Documents a parameter |
 | `@nullable col1, param, $N` | No | Forces columns or parameters to be nullable (SQL unchanged) |
 | `@nullable_elements param, $N` | No | Allows NULL elements in an array parameter |
-| `@nonnull col1, col2` | No | Forces columns to be non-nullable |
+| `@nonnull col1, param, $N` | No | Forces columns or parameters to be non-nullable |
 | `@json col = TypeName` | No | Maps column (or `$N` / parameter) to typed JSON struct |
 | `@deprecated message` | No | Marks query as deprecated |
 

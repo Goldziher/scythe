@@ -17,7 +17,7 @@
         }
       ],
       "command": "many",
-      "name": "ByIds",
+      "name": "ListByIds",
       "params": [
         {
           "name": "ids",
@@ -29,7 +29,7 @@
     "success": true
   },
   "name": "optional_any_array",
-  "query_sql": "-- @name ByIds\n-- @returns :many\n-- @param $1 ids\n-- @optional ids\nSELECT id FROM users WHERE id = ANY($1::int[]);",
+  "query_sql": "-- @name ListByIds\n-- @returns :many\n-- @param $1 ids\n-- @optional ids\nSELECT id FROM users WHERE id = ANY($1::int[]);",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

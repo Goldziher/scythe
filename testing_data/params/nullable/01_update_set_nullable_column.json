@@ -11,7 +11,7 @@
     "query": {
       "columns": [],
       "command": "exec",
-      "name": "SetName",
+      "name": "UpdateName",
       "params": [
         {
           "name": "id",
@@ -28,7 +28,7 @@
     "success": true
   },
   "name": "update_set_nullable_column",
-  "query_sql": "-- @name SetName\n-- @returns :exec\nUPDATE users SET name = $2 WHERE id = $1;",
+  "query_sql": "-- @name UpdateName\n-- @returns :exec\nUPDATE users SET name = $2 WHERE id = $1;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

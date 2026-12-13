@@ -15,7 +15,7 @@
     "success": false
   },
   "name": "nullable_unknown_target",
-  "query_sql": "-- @name ById\n-- @returns :one\n-- @nullable nope\nSELECT id FROM users WHERE id = $1;",
+  "query_sql": "-- @name FindById\n-- @returns :one\n-- @nullable nope\nSELECT id FROM users WHERE id = $1;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

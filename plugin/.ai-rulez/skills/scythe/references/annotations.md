@@ -63,8 +63,18 @@ inside a hand-written `$N IS NULL OR ...` arm is left as written (`($1::text IS 
 needs no `@optional`); `$N IS NOT NULL` guards nothing, so the predicates beside it are still wrapped.
 Every occurrence of the parameter must be covered: one that is not in a supported placement (`BETWEEN`,
 `IN (...)`, an expression, a predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN` or `IN`, or a
-`?`, `:N` or `@pN` placeholder) is an `INVALID_ANNOTATION` error instead of a nullable type over unchanged
-SQL. Write placeholders as `$1`, `$2`, ... for `@optional`.
+`?` placeholder) is an `INVALID_ANNOTATION` error instead of a nullable type over unchanged SQL. SQL Server
+`@pN` and Oracle `:N` placeholders are converted to `$N` before the rewrite, so `WHERE email = @p1` works
+like `WHERE email = $1`.
+
+Engines: `@optional` works on PostgreSQL, CockroachDB, DuckDB, Redshift, SQLite, SQL Server and Oracle.
+MySQL and MariaDB have no numbered placeholders, so `@optional` there is an `INVALID_ANNOTATION` error.
+
+Backends: the rewrite writes the placeholder twice, so a backend that binds one value per declared
+parameter rejects an `@optional` query with an `INVALID_ANNOTATION` error naming the backend and engine
+(for example python-aiosqlite, python-aiomysql, python-duckdb, typescript-mysql2, the Snowflake backends,
+ruby-mysql2, elixir-myxql). Backends that bind a repeated numbered placeholder once (typescript-pg,
+go-pgx, rust-sqlx on PostgreSQL, csharp-sqlclient) or every occurrence (java-jdbc, kotlin-jdbc) accept it.
 
 Parameter names are validated against the query -- typos cause errors.
 
@@ -93,11 +103,18 @@ column, is tested with `$N IS [NOT] NULL`, or is compared with `IS [NOT] DISTINC
 
 ## @nonnull
 
-Forces columns to be non-nullable in generated code.
+Forces columns or parameters to be non-nullable in generated code.
 
 ```sql
 -- @nonnull status
 ```
+
+`-- @nonnull $N` and `-- @nonnull <param>` override a parameter's inferred nullability, so a placeholder
+typed nullable (for example `col = $1 OR $1 IS NULL`) becomes a required argument. A bare name is an
+output column when the query has one of that name and a parameter otherwise. A name that matches neither
+is an `INVALID_ANNOTATION` error, and so is `@nonnull` combined with `@optional` on the same parameter
+(an optional parameter accepts NULL). When a parameter has both `@nullable` and `@nonnull`, `@nonnull`
+wins.
 
 ## @json
 
@@ -111,8 +128,10 @@ Generates `Json<EventData>` (Rust), typed wrapper in other languages.
 
 `-- @json <parameter> = <TypeName>` and `-- @json $N = <TypeName>` type a `json`/`jsonb` parameter the
 same way (`-- @json $2 = EventPayload`). A bare name is an output column when the query has one of that
-name and a parameter otherwise. An unknown `$N`, a parameter that is not json, and a type name that
-does not start with an uppercase letter are `INVALID_ANNOTATION` errors.
+name and a parameter otherwise. A type name is identifiers joined by `.` or `::` (`Payload`,
+`models.Payload`, `crate::models::Payload`), optionally with generic arguments (`Vec<Item>`) and `[]`
+array markers (`Item[]`, `[]Item`). `Foo Bar`, `Foo<`, `Foo<>`, `Foo-Bar`, an empty name and a missing
+`= <Type>` are `INVALID_ANNOTATION` errors, as are an unknown `$N` and a parameter that is not json.
 
 ## @nullable_elements
 

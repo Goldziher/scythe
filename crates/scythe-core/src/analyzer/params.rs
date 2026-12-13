@@ -10,9 +10,9 @@ use super::helpers::*;
 use super::type_conversion::datatype_to_neutral;
 use super::types::*;
 
-/// The sources a join predicate can see: the first `base` sources of `scope`
-/// and the join's own `range`. `scope` itself when that is every source, which
-/// is the common case and needs no copy.
+// The sources a join predicate can see: the first `base` sources of `scope`
+// and the join's own `range`. `scope` itself when that is every source, which
+// is the common case and needs no copy.
 fn visible_to_join<'s>(scope: &'s Scope, base: usize, range: &Range<usize>) -> Cow<'s, Scope> {
     let (start, end) = (base + range.start, base + range.end);
     if start == base && end == scope.sources.len() {
@@ -130,8 +130,8 @@ impl<'a> Analyzer<'a> {
         self.report_operator_mismatch = report_mismatch;
     }
 
-    /// Record the "operator does not exist" error for a comparison whose two
-    /// sides have known, incomparable types.
+    // Record the "operator does not exist" error for a comparison whose two
+    // sides have known, incomparable types.
     fn report_operator_type_mismatch(&mut self, op: &BinaryOperator, left: &TypeInfo, right: &TypeInfo) {
         let known = |ti: &TypeInfo| ti.neutral_type != "unknown" && !ti.neutral_type.starts_with("__");
         if !self.report_operator_mismatch
@@ -328,11 +328,11 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// `$1 IS NULL` and `$1 IS NOT NULL` ask whether the caller passed NULL, so
-    /// the parameter accepts it (#320): the hand-written
-    /// `($1::text IS NULL OR email = $1::text)` filter needs no `@optional`.
-    /// Only a placeholder, or a cast of one, is such a test; `coalesce($1, x) IS
-    /// NULL` tests the result of an expression.
+    // `$1 IS NULL` and `$1 IS NOT NULL` ask whether the caller passed NULL, so
+    // the parameter accepts it (#320): the hand-written
+    // `($1::text IS NULL OR email = $1::text)` filter needs no `@optional`.
+    // Only a placeholder, or a cast of one, is such a test; `coalesce($1, x) IS
+    // NULL` tests the result of an expression.
     fn register_null_tested_param(&mut self, operand: &Expr) {
         let (placeholder, neutral_type) = match strip_nesting(operand) {
             Expr::Cast { expr, data_type, .. } => {
@@ -417,11 +417,11 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// Name the placeholders that are direct arguments of a function call
-    /// (`lower($1::text) = email`) after the column the call's result is
-    /// compared with. Without this they fall back to `p<N>` even though the
-    /// column says what the value is for (#323). A function is never used as the
-    /// name itself, and a non-column operand gives no name.
+    // Name the placeholders that are direct arguments of a function call
+    // (`lower($1::text) = email`) after the column the call's result is
+    // compared with. Without this they fall back to `p<N>` even though the
+    // column says what the value is for (#323). A function is never used as the
+    // name itself, and a non-column operand gives no name.
     fn name_function_wrapped_params(&mut self, wrapper: &Expr, other: &Expr) {
         let Some(name) = column_name_of(other) else {
             return;
@@ -434,21 +434,21 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// Walk into a comparison operand that is itself an operator expression
-    /// (`to_jsonb(t) ->> $1 = $2`, `email ~ $1 = true`), whose placeholders the
-    /// comparison binding above does not reach.
+    // Walk into a comparison operand that is itself an operator expression
+    // (`to_jsonb(t) ->> $1 = $2`, `email ~ $1 = true`), whose placeholders the
+    // comparison binding above does not reach.
     fn collect_operator_operand_params(&mut self, operand: &Expr, scope: &Scope) {
         if matches!(strip_nesting(operand), Expr::BinaryOp { .. }) {
             self.collect_params_from_where(operand, scope);
         }
     }
 
-    /// Type the pattern operand of a regular-expression match as text.
-    ///
-    /// Covers `col ~ $1` and its `!~`, `~*`, `!~*` forms, MySQL `RLIKE` and
-    /// `SIMILAR TO`. The operator is symmetric in what it accepts, so a
-    /// placeholder on either side is text; the parameter is named after the
-    /// other operand when that is a column.
+    // Type the pattern operand of a regular-expression match as text.
+    //
+    // Covers `col ~ $1` and its `!~`, `~*`, `!~*` forms, MySQL `RLIKE` and
+    // `SIMILAR TO`. The operator is symmetric in what it accepts, so a
+    // placeholder on either side is text; the parameter is named after the
+    // other operand when that is a column.
     fn collect_pattern_operand_params(&mut self, left: &Expr, right: &Expr, scope: &Scope) {
         let pattern_name = column_name_of(left).unwrap_or_else(|| "pattern".to_string());
         self.collect_param_from_expr_with_type(right, "string", &pattern_name);
@@ -458,13 +458,13 @@ impl<'a> Analyzer<'a> {
         self.collect_params_from_where(right, scope);
     }
 
-    /// Type the key operand of a JSON accessor.
-    ///
-    /// `->` and `->>` take a text key or an integer index; `#>` and `#>>` take a
-    /// text-array path. A `json`/`jsonb` left side accepts either a key or an
-    /// index, and any other left side has no known accessor semantics, so the
-    /// placeholder stays untyped (and `UNRESOLVED_TYPE` asks for a cast) rather
-    /// than guessing text.
+    // Type the key operand of a JSON accessor.
+    //
+    // `->` and `->>` take a text key or an integer index; `#>` and `#>>` take a
+    // text-array path. A `json`/`jsonb` left side accepts either a key or an
+    // index, and any other left side has no known accessor semantics, so the
+    // placeholder stays untyped (and `UNRESOLVED_TYPE` asks for a cast) rather
+    // than guessing text.
     fn collect_json_accessor_params(&mut self, left: &Expr, right: &Expr, op: &BinaryOperator, scope: &Scope) {
         let (neutral_type, name) = match op {
             BinaryOperator::HashArrow | BinaryOperator::HashLongArrow => (Some("array<string>"), "path"),
@@ -498,10 +498,10 @@ impl<'a> Analyzer<'a> {
         self.collect_param_from_any(right, &left_ti, expr_name(left).as_deref());
     }
 
-    /// Walk the clauses a function call carries besides its arguments: the
-    /// aggregate `FILTER (WHERE ...)`, `WITHIN GROUP (ORDER BY ...)` and the
-    /// `PARTITION BY` / `ORDER BY` of an inline window. A placeholder in any of
-    /// them used to vanish from the signature (#310).
+    // Walk the clauses a function call carries besides its arguments: the
+    // aggregate `FILTER (WHERE ...)`, `WITHIN GROUP (ORDER BY ...)` and the
+    // `PARTITION BY` / `ORDER BY` of an inline window. A placeholder in any of
+    // them used to vanish from the signature (#310).
     fn collect_function_clause_params(&mut self, func: &ast::Function, scope: &Scope) {
         if let Some(filter) = &func.filter {
             self.collect_params_from_where(filter, scope);

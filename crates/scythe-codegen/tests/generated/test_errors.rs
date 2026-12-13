@@ -863,7 +863,7 @@ fn test_nonnull_unknown_target() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ById\n-- @returns :one\n-- @nonnull nope\nSELECT id FROM users WHERE id = $1;";
+    let query_sql = "-- @name FindById\n-- @returns :one\n-- @nonnull nope\nSELECT id FROM users WHERE id = $1;";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {
@@ -929,7 +929,8 @@ fn test_nullable_elements_not_an_array() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ById\n-- @returns :one\n-- @nullable_elements $1\nSELECT id FROM users WHERE id = $1;";
+    let query_sql =
+        "-- @name FindById\n-- @returns :one\n-- @nullable_elements $1\nSELECT id FROM users WHERE id = $1;";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {
@@ -995,7 +996,7 @@ fn test_nullable_unknown_target() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ById\n-- @returns :one\n-- @nullable nope\nSELECT id FROM users WHERE id = $1;";
+    let query_sql = "-- @name FindById\n-- @returns :one\n-- @nullable nope\nSELECT id FROM users WHERE id = $1;";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {
@@ -1061,7 +1062,7 @@ fn test_optional_in_list_not_rewritable() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ByTwo\n-- @returns :many\n-- @param $1 first_id\n-- @optional first_id\nSELECT id FROM users WHERE id IN ($1, $2);";
+    let query_sql = "-- @name FindByTwo\n-- @returns :many\n-- @param $1 first_id\n-- @optional first_id\nSELECT id FROM users WHERE id IN ($1, $2);";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {
@@ -1127,7 +1128,7 @@ fn test_optional_in_order_by() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Q\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = $1 ORDER BY (email = $1);";
+    let query_sql = "-- @name GetUser\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = $1 ORDER BY (email = $1);";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {
@@ -1193,7 +1194,7 @@ fn test_optional_occurrence_not_covered() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Q\n-- @returns :many\n-- @param $1 label\n-- @optional label\nSELECT id FROM users WHERE name > $1 AND email BETWEEN $1 AND 'z';";
+    let query_sql = "-- @name GetUser\n-- @returns :many\n-- @param $1 label\n-- @optional label\nSELECT id FROM users WHERE name > $1 AND email BETWEEN $1 AND 'z';";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {
@@ -1312,7 +1313,7 @@ fn test_optional_placement_not_rewritable() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name InRange\n-- @returns :many\n-- @optional start\nSELECT id FROM users WHERE created_at BETWEEN $1 AND $2;";
+    let query_sql = "-- @name FindInRange\n-- @returns :many\n-- @optional start\nSELECT id FROM users WHERE created_at BETWEEN $1 AND $2;";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {
@@ -1378,7 +1379,8 @@ fn test_optional_under_not() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Q\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE NOT (email = $1);";
+    let query_sql =
+        "-- @name GetUser\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE NOT (email = $1);";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {
@@ -1444,7 +1446,7 @@ fn test_optional_unknown_position() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name Q\n-- @returns :many\n-- @optional $9\nSELECT id FROM users WHERE email = $1;";
+    let query_sql = "-- @name GetUser\n-- @returns :many\n-- @optional $9\nSELECT id FROM users WHERE email = $1;";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {

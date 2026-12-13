@@ -17,7 +17,7 @@
         }
       ],
       "command": "many",
-      "name": "Since",
+      "name": "ListSince",
       "params": [
         {
           "name": "since",
@@ -29,7 +29,7 @@
     "success": true
   },
   "name": "optional_cast_inside_predicate",
-  "query_sql": "-- @name Since\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE created_at > $1::timestamptz;",
+  "query_sql": "-- @name ListSince\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE created_at > $1::timestamptz;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

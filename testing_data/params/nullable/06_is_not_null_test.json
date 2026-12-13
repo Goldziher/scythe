@@ -17,7 +17,7 @@
         }
       ],
       "command": "many",
-      "name": "ById",
+      "name": "FindById",
       "params": [
         {
           "name": "id",
@@ -29,7 +29,7 @@
     "success": true
   },
   "name": "is_not_null_test_makes_param_nullable",
-  "query_sql": "-- @name ById\n-- @returns :many\nSELECT id FROM users WHERE $1::int IS NOT NULL AND id = $1;",
+  "query_sql": "-- @name FindById\n-- @returns :many\nSELECT id FROM users WHERE $1::int IS NOT NULL AND id = $1;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

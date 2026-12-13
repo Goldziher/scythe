@@ -17,7 +17,7 @@
         }
       ],
       "command": "many",
-      "name": "ByPins",
+      "name": "FindByPins",
       "params": [
         {
           "name": "pins",
@@ -29,7 +29,7 @@
     "success": true
   },
   "name": "nullable_elements_any_array",
-  "query_sql": "-- @name ByPins\n-- @returns :many\n-- @param $1 pins\n-- @nullable_elements pins\nSELECT id FROM users WHERE id = ANY($1::int[]);",
+  "query_sql": "-- @name FindByPins\n-- @returns :many\n-- @param $1 pins\n-- @nullable_elements pins\nSELECT id FROM users WHERE id = ANY($1::int[]);",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

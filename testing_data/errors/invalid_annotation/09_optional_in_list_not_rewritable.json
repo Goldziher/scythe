@@ -15,7 +15,7 @@
     "success": false
   },
   "name": "optional_in_list_not_rewritable",
-  "query_sql": "-- @name ByTwo\n-- @returns :many\n-- @param $1 first_id\n-- @optional first_id\nSELECT id FROM users WHERE id IN ($1, $2);",
+  "query_sql": "-- @name FindByTwo\n-- @returns :many\n-- @param $1 first_id\n-- @optional first_id\nSELECT id FROM users WHERE id IN ($1, $2);",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

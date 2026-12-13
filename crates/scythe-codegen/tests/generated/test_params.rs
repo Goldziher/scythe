@@ -2552,13 +2552,13 @@ fn test_param_in_inner_join_on() {
     // "A placeholder in an INNER JOIN ON condition is bound like the same predicate in WHERE: named after the compared column and typed from it"
     let schema_sql = &["CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT);"];
 
-    let query_sql = "-- @name ByCreator\n-- @returns :many\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;";
+    let query_sql = "-- @name ListByCreator\n-- @returns :many\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ByCreator", "query name");
+    assert_eq!(analyzed.name, "ListByCreator", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "name", "param name");
@@ -2721,13 +2721,13 @@ fn test_param_in_left_join_on() {
         "CREATE TABLE posts (id INT PRIMARY KEY, user_id INT NOT NULL, created_at TIMESTAMPTZ NOT NULL);",
     ];
 
-    let query_sql = "-- @name UsersWithRecentPosts\n-- @returns :many\nSELECT u.id, p.id AS post_id FROM users u LEFT JOIN posts p ON p.user_id = u.id AND p.created_at > $1;";
+    let query_sql = "-- @name ListUsersWithRecentPosts\n-- @returns :many\nSELECT u.id, p.id AS post_id FROM users u LEFT JOIN posts p ON p.user_id = u.id AND p.created_at > $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "UsersWithRecentPosts", "query name");
+    assert_eq!(analyzed.name, "ListUsersWithRecentPosts", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "created_at", "param name");
@@ -2898,13 +2898,13 @@ fn test_is_not_null_test_makes_param_nullable() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name ById\n-- @returns :many\nSELECT id FROM users WHERE $1::int IS NOT NULL AND id = $1;";
+    let query_sql = "-- @name FindById\n-- @returns :many\nSELECT id FROM users WHERE $1::int IS NOT NULL AND id = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "ById", "query name");
+    assert_eq!(analyzed.name, "FindById", "query name");
     assert_eq!(analyzed.command.to_string(), "many", "query command");
     assert_eq!(analyzed.params.len(), 1, "param count");
     assert_eq!(analyzed.params[0].name, "id", "param name");
@@ -3236,13 +3236,13 @@ fn test_update_set_expression_stays_non_null() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name SetLowerName\n-- @returns :exec\nUPDATE users SET name = lower($2) WHERE id = $1;";
+    let query_sql = "-- @name UpdateLowerName\n-- @returns :exec\nUPDATE users SET name = lower($2) WHERE id = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "SetLowerName", "query name");
+    assert_eq!(analyzed.name, "UpdateLowerName", "query name");
     assert_eq!(analyzed.command.to_string(), "exec", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "id", "param name");
@@ -3396,13 +3396,13 @@ fn test_update_set_not_null_column() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name SetEmail\n-- @returns :exec\nUPDATE users SET email = $2 WHERE id = $1;";
+    let query_sql = "-- @name UpdateEmail\n-- @returns :exec\nUPDATE users SET email = $2 WHERE id = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "SetEmail", "query name");
+    assert_eq!(analyzed.name, "UpdateEmail", "query name");
     assert_eq!(analyzed.command.to_string(), "exec", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "id", "param name");
@@ -3559,13 +3559,13 @@ fn test_update_set_nullable_column() {
         "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
     ];
 
-    let query_sql = "-- @name SetName\n-- @returns :exec\nUPDATE users SET name = $2 WHERE id = $1;";
+    let query_sql = "-- @name UpdateName\n-- @returns :exec\nUPDATE users SET name = $2 WHERE id = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
-    assert_eq!(analyzed.name, "SetName", "query name");
+    assert_eq!(analyzed.name, "UpdateName", "query name");
     assert_eq!(analyzed.command.to_string(), "exec", "query command");
     assert_eq!(analyzed.params.len(), 2, "param count");
     assert_eq!(analyzed.params[0].name, "id", "param name");

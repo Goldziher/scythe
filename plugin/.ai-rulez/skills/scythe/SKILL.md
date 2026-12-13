@@ -113,7 +113,7 @@ All annotations use `-- @` prefix in SQL comments.
 | `@param name: desc` | No | Documents a parameter |
 | `@nullable col1, param, $N` | No | Forces columns or parameters to be nullable (SQL unchanged) |
 | `@nullable_elements param, $N` | No | Allows NULL elements in an array parameter |
-| `@nonnull col1, col2` | No | Forces columns to be non-nullable |
+| `@nonnull col1, param, $N` | No | Forces columns or parameters to be non-nullable |
 | `@json col = TypeName` | No | Maps column (or `$N` / parameter) to typed JSON struct |
 | `@deprecated message` | No | Marks query as deprecated |
 

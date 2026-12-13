@@ -92,8 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `@optional` wraps a cast written with several words or arguments (`double precision`,
   `timestamp(3) with time zone`, `varchar(20)`, `int[]`) as a whole, and types the `IS NULL` guard
   of an array parameter by its element type.
-- A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT` or
-  clause keyword, so a later `WHERE b = $1` is still wrapped.
+- A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT`,
+  clause keyword, `WHERE`, `JOIN` or `ON`, so a later `WHERE b = $1` or `JOIN ... ON c = $1` is still
+  wrapped.
 - A backslash escapes a quote inside a PostgreSQL `E'...'` literal, so the scanner no longer ends
   the literal early.
 - `scythe generate` reads, analyzes and (under `--strict`) lints every `[[sql]]` block before it

@@ -17,7 +17,7 @@
         }
       ],
       "command": "many",
-      "name": "ByCreator",
+      "name": "ListByCreator",
       "params": [
         {
           "name": "creator",
@@ -29,7 +29,7 @@
     "success": true
   },
   "name": "optional_on_clause",
-  "query_sql": "-- @name ByCreator\n-- @returns :many\n-- @param $1 creator\n-- @optional creator\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;",
+  "query_sql": "-- @name ListByCreator\n-- @returns :many\n-- @param $1 creator\n-- @optional creator\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

@@ -47,20 +47,20 @@ use crate::sql_scan::{SqlSpanKind, char_kinds};
 const COMPARISON_OPERATORS: [&str; 7] = [">=", "<=", "<>", "!=", ">", "<", "="];
 const PATTERN_OPERATORS: [&str; 4] = ["not ilike", "not like", "ilike", "like"];
 const QUANTIFIERS: [&str; 3] = ["any", "all", "some"];
-/// Words that can precede `=`-style punctuation but never name an operand.
+// Words that can precede `=`-style punctuation but never name an operand.
 const RESERVED_OPERAND_WORDS: [&str; 8] = ["not", "and", "or", "is", "null", "where", "on", "when"];
-/// Keywords after which an opening parenthesis starts a row value, not a call.
+// Keywords after which an opening parenthesis starts a row value, not a call.
 const ROW_VALUE_CONTEXT_WORDS: [&str; 8] = ["where", "and", "or", "on", "when", "then", "else", "having"];
-/// Keywords after which `$N IS NULL OR ...` starts a disjunction of its own
-/// rather than the tail of a conjunction (`a AND $N IS NULL OR b` reads as
-/// `(a AND $N IS NULL) OR b`).
+// Keywords after which `$N IS NULL OR ...` starts a disjunction of its own
+// rather than the tail of a conjunction (`a AND $N IS NULL OR b` reads as
+// `(a AND $N IS NULL) OR b`).
 const GUARD_CONTEXT_WORDS: [&str; 4] = ["where", "on", "having", "when"];
-/// Symbols after which the matched text continues as a larger expression the
-/// rewrite cannot wrap one side of: arithmetic, concatenation and comparison
-/// (`a = $1 * 2`, `a = $1 = b`).
+// Symbols after which the matched text continues as a larger expression the
+// rewrite cannot wrap one side of: arithmetic, concatenation and comparison
+// (`a = $1 * 2`, `a = $1 = b`).
 const TRAILING_SYMBOLS: &str = "+-*/%|^&~<>=!";
-/// Keywords after which the matched text continues as a larger expression:
-/// wrapping would give `(...) AT TIME ZONE`, `(...) COLLATE`, `(...) IS NULL`.
+// Keywords after which the matched text continues as a larger expression:
+// wrapping would give `(...) AT TIME ZONE`, `(...) COLLATE`, `(...) IS NULL`.
 const TRAILING_KEYWORDS: [&str; 9] = [
     "escape",
     "at time zone",
@@ -72,14 +72,14 @@ const TRAILING_KEYWORDS: [&str; 9] = [
     "like",
     "ilike",
 ];
-/// Symbols after which an operand is not the start of a predicate: it belongs
-/// to the expression before it (`a = b = $1`, `x::int = $1`) or to a list
-/// (`SET a = $1, b = $2`).
+// Symbols after which an operand is not the start of a predicate: it belongs
+// to the expression before it (`a = b = $1`, `x::int = $1`) or to a list
+// (`SET a = $1, b = $2`).
 const PRECEDING_BLOCKERS: &str = "+-*/%|^&~<>=!,:";
-/// Words after which an operand is not the start of a predicate: `NOT a = $1`
-/// would invert the guard, and `SET a = $1` is an assignment, not a filter.
+// Words after which an operand is not the start of a predicate: `NOT a = $1`
+// would invert the guard, and `SET a = $1` is an assignment, not a filter.
 const BLOCKING_WORDS: [&str; 2] = ["not", "set"];
-/// Interval fields and field ranges that follow `interval`, longest first.
+// Interval fields and field ranges that follow `interval`, longest first.
 const INTERVAL_FIELDS: [&str; 13] = [
     "year to month",
     "day to hour",
@@ -95,7 +95,7 @@ const INTERVAL_FIELDS: [&str; 13] = [
     "minute",
     "second",
 ];
-/// Type names that continue in further words, and the words that may follow.
+// Type names that continue in further words, and the words that may follow.
 const MULTI_WORD_TYPE_TAILS: [(&str, &[&str]); 7] = [
     ("double", &["precision"]),
     ("character", &["varying"]),
@@ -105,11 +105,11 @@ const MULTI_WORD_TYPE_TAILS: [(&str, &[&str]); 7] = [
     ("time", &["with time zone", "without time zone"]),
     ("interval", &INTERVAL_FIELDS),
 ];
-/// Clause keywords whose expression is a filter condition: a predicate after
-/// one is a row filter the rewrite can skip.
+// Clause keywords whose expression is a filter condition: a predicate after
+// one is a row filter the rewrite can skip.
 const FILTER_CLAUSE_WORDS: [&str; 3] = ["where", "on", "having"];
-/// Keywords after which an expression is a value or a list, not a condition:
-/// wrapping a predicate there changes the value, not the rows kept.
+// Keywords after which an expression is a value or a list, not a condition:
+// wrapping a predicate there changes the value, not the rows kept.
 const VALUE_CLAUSE_WORDS: [&str; 12] = [
     "select",
     "from",
@@ -124,9 +124,10 @@ const VALUE_CLAUSE_WORDS: [&str; 12] = [
     "then",
     "else",
 ];
-/// Keywords that end a guard's arm at its own nesting level: a set operator
-/// starts another query, a clause keyword starts another clause.
-const ARM_TERMINATORS: [&str; 10] = [
+// Keywords that end a guard's arm at its own nesting level: a set operator
+// starts another query, a clause or join keyword starts another clause. `from`
+// is absent: it also follows `IS DISTINCT` inside an arm.
+const ARM_TERMINATORS: [&str; 13] = [
     "union",
     "intersect",
     "except",
@@ -137,14 +138,17 @@ const ARM_TERMINATORS: [&str; 10] = [
     "having",
     "window",
     "returning",
+    "where",
+    "join",
+    "on",
 ];
-/// Characters of context shown on each side of an occurrence in an error.
+// Characters of context shown on each side of an occurrence in an error.
 const SNIPPET_CONTEXT: usize = 20;
 
-/// Engines besides the PostgreSQL family that read `LIMIT NULL` as "no limit"
-/// and `OFFSET NULL` as "no offset": DuckDB, whose `LIMIT` operator
-/// (`PhysicalLimit::ComputeOffset`) maps a NULL limit to the maximum limit and a
-/// NULL offset to zero.
+// Engines besides the PostgreSQL family that read `LIMIT NULL` as "no limit"
+// and `OFFSET NULL` as "no offset": DuckDB, whose `LIMIT` operator
+// (`PhysicalLimit::ComputeOffset`) maps a NULL limit to the maximum limit and a
+// NULL offset to zero.
 const NULL_LIMIT_ENGINES: [&str; 1] = ["duckdb"];
 
 /// Whether `LIMIT $N` with a `NULL` parameter means "no limit" on a query's
@@ -180,7 +184,7 @@ pub(crate) fn reject_unsupported_dialect(engine: Option<&str>, dialect: SqlDiale
     )))
 }
 
-/// SQL text with every character classified as live SQL, literal or comment.
+// SQL text with every character classified as live SQL, literal or comment.
 struct Scan {
     chars: Vec<char>,
     kinds: Vec<SqlSpanKind>,
@@ -194,8 +198,8 @@ impl Scan {
         }
     }
 
-    /// Whether the character at `i` is inside a string literal, quoted
-    /// identifier, dollar-quoted body or comment.
+    // Whether the character at `i` is inside a string literal, quoted
+    // identifier, dollar-quoted body or comment.
     fn is_opaque(&self, i: usize) -> bool {
         self.kinds.get(i) != Some(&SqlSpanKind::Code)
     }
@@ -207,8 +211,8 @@ impl Scan {
         )
     }
 
-    /// The end of the string literal, quoted identifier, dollar-quoted body or
-    /// comment starting at `i`; `None` for live SQL.
+    // The end of the string literal, quoted identifier, dollar-quoted body or
+    // comment starting at `i`; `None` for live SQL.
     fn opaque_end(&self, i: usize) -> Option<usize> {
         if self.kinds.get(i) == Some(&SqlSpanKind::Code) {
             return None;
@@ -233,16 +237,16 @@ impl Deref for Scan {
     }
 }
 
-/// A predicate the rewrite can wrap.
+// A predicate the rewrite can wrap.
 struct Match {
     end: usize,
-    /// The cast the matched text wrote on the placeholder (`::timestamptz`),
-    /// reused on the `IS NULL` side so the guard types the placeholder the
-    /// same way.
+    // The cast the matched text wrote on the placeholder (`::timestamptz`),
+    // reused on the `IS NULL` side so the guard types the placeholder the
+    // same way.
     placeholder_cast: Option<String>,
 }
 
-/// A parsed `$N` with its trailing cast chain.
+// A parsed `$N` with its trailing cast chain.
 struct PlaceholderToken {
     position: i64,
     start: usize,
@@ -250,21 +254,21 @@ struct PlaceholderToken {
     cast: Option<String>,
 }
 
-/// How one optional parameter's placeholders are used in the SQL.
+// How one optional parameter's placeholders are used in the SQL.
 #[derive(Debug, Default)]
 struct Usage {
     name: String,
-    /// Every occurrence of the placeholder outside literals and comments.
+    // Every occurrence of the placeholder outside literals and comments.
     total: usize,
-    /// Occurrences nothing guards, as a snippet of surrounding SQL.
+    // Occurrences nothing guards, as a snippet of surrounding SQL.
     unhandled: Vec<String>,
-    /// Occurrences that are the operand of `LIMIT` or `OFFSET`, as snippets.
+    // Occurrences that are the operand of `LIMIT` or `OFFSET`, as snippets.
     limit_offset: Vec<String>,
 }
 
 impl Usage {
-    /// The first occurrence the rewrite leaves unguarded, as
-    /// `(snippet, is_limit_offset)`.
+    // The first occurrence the rewrite leaves unguarded, as
+    // `(snippet, is_limit_offset)`.
     fn first_unguarded(&self, null_limit: bool) -> Option<(&str, bool)> {
         self.unhandled
             .first()
@@ -360,8 +364,8 @@ pub(crate) fn check_optional_params(
     Ok(())
 }
 
-/// Apply every optional parameter's rewrite in turn, returning the final SQL
-/// and each parameter's usage.
+// Apply every optional parameter's rewrite in turn, returning the final SQL
+// and each parameter's usage.
 fn plan(
     sql: &str,
     dialect: SqlDialect,
@@ -392,9 +396,9 @@ fn plan(
     (result, usages)
 }
 
-/// Classify every occurrence (`tokens`) of `param`'s placeholder in `scan`;
-/// `guards` are the arms of hand-written guards and `wrapped` the ranges the
-/// rewrite wrapped.
+// Classify every occurrence (`tokens`) of `param`'s placeholder in `scan`;
+// `guards` are the arms of hand-written guards and `wrapped` the ranges the
+// rewrite wrapped.
 fn usage_of(
     scan: &Scan,
     param: &AnalyzedParam,
@@ -424,17 +428,17 @@ fn usage_of(
     usage
 }
 
-/// The SQL around an occurrence, whitespace collapsed, for an error message.
+// The SQL around an occurrence, whitespace collapsed, for an error message.
 fn snippet_around(scan: &Scan, token: &PlaceholderToken) -> String {
     let from = token.start.saturating_sub(SNIPPET_CONTEXT);
     let to = (token.end + SNIPPET_CONTEXT).min(scan.len());
     scan.text(from..to).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The PostgreSQL cast suffix for an optional parameter's neutral type.
-///
-/// Returns `None` for a neutral type with no safe spelling, in which case the
-/// untyped rewrite is left as-is (#298).
+// The PostgreSQL cast suffix for an optional parameter's neutral type.
+//
+// Returns `None` for a neutral type with no safe spelling, in which case the
+// untyped rewrite is left as-is (#298).
 fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
     if let Some(enum_name) = neutral_type.strip_prefix("enum::") {
         return Some(enum_name.to_string());
@@ -469,8 +473,8 @@ fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
     }
 }
 
-/// Wrap every predicate that tests `$position` and no guard already covers;
-/// returns the SQL and the ranges (in the input) that were wrapped.
+// Wrap every predicate that tests `$position` and no guard already covers;
+// returns the SQL and the ranges (in the input) that were wrapped.
 fn rewrite_param(
     scan: &Scan,
     position: i64,
@@ -506,7 +510,7 @@ fn rewrite_param(
     (out, wrapped)
 }
 
-/// Try every predicate shape at `i`.
+// Try every predicate shape at `i`.
 fn match_predicate(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     if !at_predicate_boundary(scan, i) {
         return None;
@@ -518,14 +522,14 @@ fn match_predicate(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     (!continues_expression(scan, found.end) && in_filter_clause(scan, i)).then_some(found)
 }
 
-/// Whether the text at `i` is a row filter: the nearest clause keyword before
-/// it is `WHERE`, `ON` or `HAVING` (the condition of a `WHEN` belongs to the
-/// clause its `CASE` sits in), and no group between them is negated.
-///
-/// A select list, `ORDER BY`, `GROUP BY` and the like hold values, and wrapping
-/// a comparison in `$N IS NULL OR ...` there changes the value; under a `NOT`
-/// it inverts the filter for NULL. A `CASE ... END` that closes before `i` is
-/// skipped whole, so its `THEN`/`ELSE` do not count as the clause of `i`.
+// Whether the text at `i` is a row filter: the nearest clause keyword before
+// it is `WHERE`, `ON` or `HAVING` (the condition of a `WHEN` belongs to the
+// clause its `CASE` sits in), and no group between them is negated.
+//
+// A select list, `ORDER BY`, `GROUP BY` and the like hold values, and wrapping
+// a comparison in `$N IS NULL OR ...` there changes the value; under a `NOT`
+// it inverts the filter for NULL. A `CASE ... END` that closes before `i` is
+// skipped whole, so its `THEN`/`ELSE` do not count as the clause of `i`.
 fn in_filter_clause(scan: &Scan, i: usize) -> bool {
     let mut depth = 0usize;
     let mut closed_cases = 0usize;
@@ -556,16 +560,16 @@ fn in_filter_clause(scan: &Scan, i: usize) -> bool {
     false
 }
 
-/// Whether the character at `j` is the last of a word.
+// Whether the character at `j` is the last of a word.
 fn ends_word(scan: &Scan, j: usize) -> bool {
     is_ident_char(scan[j]) && !scan.get(j + 1).is_some_and(|next| is_ident_char(*next))
 }
 
-/// Whether the lowercase `word`, ending at `end`, opens a filter clause
-/// (`Some(true)`), a value clause (`Some(false)`), or neither (`None`).
-///
-/// `ON` after `DISTINCT` and `FROM` after `DISTINCT` (`IS DISTINCT FROM`) are
-/// not clauses.
+// Whether the lowercase `word`, ending at `end`, opens a filter clause
+// (`Some(true)`), a value clause (`Some(false)`), or neither (`None`).
+//
+// `ON` after `DISTINCT` and `FROM` after `DISTINCT` (`IS DISTINCT FROM`) are
+// not clauses.
 fn clause_kind(scan: &Scan, end: usize, word: &str) -> Option<bool> {
     let after_distinct = || follows_distinct(scan, end - word.chars().count());
     if FILTER_CLAUSE_WORDS.contains(&word) {
@@ -577,23 +581,23 @@ fn clause_kind(scan: &Scan, end: usize, word: &str) -> Option<bool> {
     VALUE_CLAUSE_WORDS.contains(&word).then_some(false)
 }
 
-/// Whether the word starting at `word_start` comes right after `DISTINCT`, as
-/// the `ON` of `DISTINCT ON (...)` and the `FROM` of `IS DISTINCT FROM` do.
+// Whether the word starting at `word_start` comes right after `DISTINCT`, as
+// the `ON` of `DISTINCT ON (...)` and the `FROM` of `IS DISTINCT FROM` do.
 fn follows_distinct(scan: &Scan, word_start: usize) -> bool {
     word_ending_at(scan, skip_whitespace_back(scan, word_start)).eq_ignore_ascii_case("distinct")
 }
 
-/// Whether the group opened at `open` is negated, or is an operand of a larger
-/// expression: it follows `NOT`, or a comparison or `IS` test follows it.
+// Whether the group opened at `open` is negated, or is an operand of a larger
+// expression: it follows `NOT`, or a comparison or `IS` test follows it.
 fn negates_group(scan: &Scan, open: usize) -> bool {
     let k = skip_whitespace_back(scan, open);
     let after_not = k > 0 && is_ident_char(scan[k - 1]) && word_ending_at(scan, k).eq_ignore_ascii_case("not");
     after_not || end_of_parentheses(scan, open).is_some_and(|end| continues_expression(scan, end))
 }
 
-/// A predicate starts at a token boundary that no other operator governs: not
-/// mid-identifier, not after a cast, and not as an operand of `NOT`, of an
-/// arithmetic or comparison operator, or of a `SET` assignment list.
+// A predicate starts at a token boundary that no other operator governs: not
+// mid-identifier, not after a cast, and not as an operand of `NOT`, of an
+// arithmetic or comparison operator, or of a `SET` assignment list.
 fn at_predicate_boundary(scan: &Scan, i: usize) -> bool {
     if i > 0 {
         let previous = scan[i - 1];
@@ -618,9 +622,9 @@ fn at_predicate_boundary(scan: &Scan, i: usize) -> bool {
         .any(|blocking| word.eq_ignore_ascii_case(blocking))
 }
 
-/// Whether the text after a predicate extends it into a larger expression the
-/// rewrite cannot wrap (`a = $1 + 1`, `a = $1 AT TIME ZONE 'UTC'`,
-/// `name LIKE $1 ESCAPE '\'`).
+// Whether the text after a predicate extends it into a larger expression the
+// rewrite cannot wrap (`a = $1 + 1`, `a = $1 AT TIME ZONE 'UTC'`,
+// `name LIKE $1 ESCAPE '\'`).
 fn continues_expression(scan: &Scan, end: usize) -> bool {
     let next = skip_whitespace(scan, end);
     scan.get(next).is_some_and(|symbol| TRAILING_SYMBOLS.contains(*symbol))
@@ -629,7 +633,7 @@ fn continues_expression(scan: &Scan, end: usize) -> bool {
             .any(|keyword| match_keyword(scan, next, keyword).is_some())
 }
 
-/// `operand <op> operand-or-concatenation`, where the right side holds `$N`.
+// `operand <op> operand-or-concatenation`, where the right side holds `$N`.
 fn match_operand_op_operand(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     let after_operand = parse_column_operand(scan, i)?;
     let after_operator = parse_operator(scan, skip_whitespace(scan, after_operand), true)?;
@@ -641,7 +645,7 @@ fn match_operand_op_operand(scan: &Scan, i: usize, position: i64) -> Option<Matc
     })
 }
 
-/// `$N <op> operand`
+// `$N <op> operand`
 fn match_placeholder_op_operand(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     let token = parse_placeholder(scan, i).filter(|token| token.position == position)?;
     let after_operator = parse_operator(scan, skip_whitespace(scan, token.end), true)?;
@@ -652,7 +656,7 @@ fn match_placeholder_op_operand(scan: &Scan, i: usize, position: i64) -> Option<
     })
 }
 
-/// `operand <op> ANY|ALL|SOME ($N)`
+// `operand <op> ANY|ALL|SOME ($N)`
 fn match_quantified(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     let after_operand = parse_column_operand(scan, i)?;
     let after_operator = parse_operator(scan, skip_whitespace(scan, after_operand), true)?;
@@ -673,7 +677,7 @@ fn match_quantified(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     })
 }
 
-/// `(a, b) <op> ($N, $M)` in either orientation.
+// `(a, b) <op> ($N, $M)` in either orientation.
 fn match_row_value(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     if scan.get(i) != Some(&'(') || opens_call(scan, i) {
         return None;
@@ -694,8 +698,8 @@ fn match_row_value(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     })
 }
 
-/// Whether the `(` at `i` opens a function call or `IN (...)` list rather than a
-/// row value: it directly follows a word that is not a clause keyword.
+// Whether the `(` at `i` opens a function call or `IN (...)` list rather than a
+// row value: it directly follows a word that is not a clause keyword.
 fn opens_call(scan: &Scan, i: usize) -> bool {
     let k = skip_whitespace_back(scan, i);
     if k == 0 || !is_ident_char(scan[k - 1]) {
@@ -707,8 +711,8 @@ fn opens_call(scan: &Scan, i: usize) -> bool {
         .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
-/// Parse `( item, item, ... )`; each item is a placeholder (`Some`) or any other
-/// operand or literal (`None`).
+// Parse `( item, item, ... )`; each item is a placeholder (`Some`) or any other
+// operand or literal (`None`).
 fn parse_tuple(scan: &Scan, start: usize) -> Option<(Vec<Option<PlaceholderToken>>, usize)> {
     if scan.get(start) != Some(&'(') {
         return None;
@@ -727,8 +731,8 @@ fn parse_tuple(scan: &Scan, start: usize) -> Option<(Vec<Option<PlaceholderToken
     }
 }
 
-/// Parse a `||` chain of items, returning the placeholders in it. A single
-/// item is the degenerate chain.
+// Parse a `||` chain of items, returning the placeholders in it. A single
+// item is the degenerate chain.
 fn parse_concatenation(scan: &Scan, start: usize) -> Option<(Vec<PlaceholderToken>, usize)> {
     let mut tokens = Vec::new();
     let mut j = start;
@@ -744,8 +748,8 @@ fn parse_concatenation(scan: &Scan, start: usize) -> Option<(Vec<PlaceholderToke
     }
 }
 
-/// One operand: a placeholder (`Some`), a string literal or a column-like
-/// operand (`None`), with the index after it.
+// One operand: a placeholder (`Some`), a string literal or a column-like
+// operand (`None`), with the index after it.
 fn parse_item(scan: &Scan, start: usize) -> Option<(Option<PlaceholderToken>, usize)> {
     if let Some(token) = parse_placeholder(scan, start) {
         let end = token.end;
@@ -755,12 +759,12 @@ fn parse_item(scan: &Scan, start: usize) -> Option<(Option<PlaceholderToken>, us
     Some((None, end))
 }
 
-/// A string literal with an optional cast chain.
+// A string literal with an optional cast chain.
 fn parse_literal(scan: &Scan, start: usize) -> Option<usize> {
     (scan.get(start) == Some(&'\'')).then(|| skip_casts(scan, scan.opaque_end(start).unwrap_or(scan.len())))
 }
 
-/// Parse a comparison operator at `j`; `allow_patterns` adds `[NOT] LIKE|ILIKE`.
+// Parse a comparison operator at `j`; `allow_patterns` adds `[NOT] LIKE|ILIKE`.
 fn parse_operator(scan: &Scan, j: usize, allow_patterns: bool) -> Option<usize> {
     let symbolic = COMPARISON_OPERATORS.iter().find_map(|operator| {
         let end = j + operator.len();
@@ -774,12 +778,12 @@ fn parse_operator(scan: &Scan, j: usize, allow_patterns: bool) -> Option<usize> 
     PATTERN_OPERATORS.iter().find_map(|word| match_keyword(scan, j, word))
 }
 
-/// A column-like operand: a (qualified, possibly quoted) name, an optional call
-/// and an optional cast chain. A reserved word is not an operand.
-///
-/// A name part is an identifier, `"quoted"`, `` `quoted` `` or `[quoted]`; a
-/// bracket opens a name only where a name starts (`[t].[c]`), never after one
-/// (`arr[1]`).
+// A column-like operand: a (qualified, possibly quoted) name, an optional call
+// and an optional cast chain. A reserved word is not an operand.
+//
+// A name part is an identifier, `"quoted"`, `` `quoted` `` or `[quoted]`; a
+// bracket opens a name only where a name starts (`[t].[c]`), never after one
+// (`arr[1]`).
 fn parse_column_operand(scan: &Scan, start: usize) -> Option<usize> {
     let mut j = start;
     while j < scan.len() {
@@ -807,7 +811,7 @@ fn parse_column_operand(scan: &Scan, start: usize) -> Option<usize> {
     Some(skip_casts(scan, j))
 }
 
-/// Parse `$N` and the cast chain after it.
+// Parse `$N` and the cast chain after it.
 fn parse_placeholder(scan: &Scan, start: usize) -> Option<PlaceholderToken> {
     if scan.get(start) != Some(&'$') {
         return None;
@@ -830,14 +834,14 @@ fn parse_placeholder(scan: &Scan, start: usize) -> Option<PlaceholderToken> {
     })
 }
 
-/// A cast chain as written, without the whitespace around its `::`
-/// (`$1 :: date` guards as `$1::date`).
+// A cast chain as written, without the whitespace around its `::`
+// (`$1 :: date` guards as `$1::date`).
 fn normalize_cast(written: &str) -> String {
     written.split("::").map(str::trim_start).collect::<Vec<_>>().join("::")
 }
 
-/// Skip any number of `::type` casts starting at `j`, with optional whitespace
-/// around each `::`.
+// Skip any number of `::type` casts starting at `j`, with optional whitespace
+// around each `::`.
 fn skip_casts(scan: &Scan, mut j: usize) -> usize {
     loop {
         let colons = skip_whitespace(scan, j);
@@ -851,13 +855,13 @@ fn skip_casts(scan: &Scan, mut j: usize) -> usize {
     }
 }
 
-/// End of a type name: `ident [(args)] [multi-word tail] [(args)] [[]...]`.
-///
-/// The identifier may be dotted or quoted. The tail is what follows a head word
-/// in a multi-word type name (`double precision`, `character varying`,
-/// `timestamp with time zone`, `interval day to second`); the arguments may
-/// come before it (`timestamp(3) with time zone`) or after it
-/// (`character varying(10)`, `interval day to second(3)`).
+// End of a type name: `ident [(args)] [multi-word tail] [(args)] [[]...]`.
+//
+// The identifier may be dotted or quoted. The tail is what follows a head word
+// in a multi-word type name (`double precision`, `character varying`,
+// `timestamp with time zone`, `interval day to second`); the arguments may
+// come before it (`timestamp(3) with time zone`) or after it
+// (`character varying(10)`, `interval day to second(3)`).
 fn end_of_type_name(scan: &Scan, start: usize) -> Option<usize> {
     let mut j = start;
     if scan.get(j) == Some(&'"') {
@@ -880,7 +884,7 @@ fn end_of_type_name(scan: &Scan, start: usize) -> Option<usize> {
     Some(j)
 }
 
-/// The index after the `(args)` that directly follows `j`, or `j` without them.
+// The index after the `(args)` that directly follows `j`, or `j` without them.
 fn end_of_type_arguments(scan: &Scan, j: usize) -> Option<usize> {
     if scan.get(j) == Some(&'(') {
         end_of_parentheses(scan, j)
@@ -889,8 +893,8 @@ fn end_of_type_arguments(scan: &Scan, j: usize) -> Option<usize> {
     }
 }
 
-/// The index after the multi-word tail of the type named `head` (`precision`
-/// for `double`), when the text after `j` spells one.
+// The index after the multi-word tail of the type named `head` (`precision`
+// for `double`), when the text after `j` spells one.
 fn end_of_type_tail(scan: &Scan, head: &str, j: usize) -> Option<usize> {
     let (_, tails) = MULTI_WORD_TYPE_TAILS
         .iter()
@@ -902,7 +906,7 @@ fn end_of_type_tail(scan: &Scan, head: &str, j: usize) -> Option<usize> {
     tails.iter().find_map(|tail| match_keyword(scan, after, tail))
 }
 
-/// The `$N IS [NOT] NULL` test on `token`, as whether it negates and where it ends.
+// The `$N IS [NOT] NULL` test on `token`, as whether it negates and where it ends.
 fn null_test(scan: &Scan, token: &PlaceholderToken) -> Option<NullTest> {
     let after_is = match_keyword(scan, skip_whitespace(scan, token.end), "is")?;
     let j = skip_whitespace(scan, after_is);
@@ -919,11 +923,11 @@ struct NullTest {
     end: usize,
 }
 
-/// The arms of every hand-written `$N IS NULL OR <arm>` guard: from after the
-/// `OR` to the end of the enclosing parenthesised group.
-///
-/// Only an `IS NULL` test that opens its own disjunction (after `(` or a
-/// clause keyword) guards its arm; `IS NOT NULL` guards nothing.
+// The arms of every hand-written `$N IS NULL OR <arm>` guard: from after the
+// `OR` to the end of the enclosing parenthesised group.
+//
+// Only an `IS NULL` test that opens its own disjunction (after `(` or a
+// clause keyword) guards its arm; `IS NOT NULL` guards nothing.
 fn guard_regions(scan: &Scan, tokens: &[PlaceholderToken]) -> Vec<Range<usize>> {
     tokens
         .iter()
@@ -936,8 +940,8 @@ fn guard_regions(scan: &Scan, tokens: &[PlaceholderToken]) -> Vec<Range<usize>> 
         .collect()
 }
 
-/// Whether the text at `start` begins a disjunction: it follows `(`, a clause
-/// keyword, or nothing.
+// Whether the text at `start` begins a disjunction: it follows `(`, a clause
+// keyword, or nothing.
 fn opens_disjunction(scan: &Scan, start: usize) -> bool {
     let k = skip_whitespace_back(scan, start);
     if k == 0 {
@@ -954,9 +958,9 @@ fn opens_disjunction(scan: &Scan, start: usize) -> bool {
     }
 }
 
-/// The end of the guard arm starting at `start`: the `)` closing the group that
-/// holds it, a set operator or clause keyword at its own nesting level, or the
-/// end of the SQL.
+// The end of the guard arm starting at `start`: the `)` closing the group that
+// holds it, a set operator or clause keyword at its own nesting level, or the
+// end of the SQL.
 fn end_of_group(scan: &Scan, start: usize) -> usize {
     let mut depth = 0usize;
     let mut j = start;
@@ -977,7 +981,7 @@ fn end_of_group(scan: &Scan, start: usize) -> usize {
     scan.len()
 }
 
-/// Whether a set operator or clause keyword starts at `j`.
+// Whether a set operator or clause keyword starts at `j`.
 fn starts_arm_terminator(scan: &Scan, j: usize) -> bool {
     let starts_word = scan[j].is_alphabetic() && (j == 0 || !is_ident_char(scan[j - 1]));
     starts_word
@@ -986,7 +990,7 @@ fn starts_arm_terminator(scan: &Scan, j: usize) -> bool {
             .any(|keyword| match_keyword(scan, j, keyword).is_some())
 }
 
-/// Whether `token` is the operand of `LIMIT` or `OFFSET`.
+// Whether `token` is the operand of `LIMIT` or `OFFSET`.
 fn follows_limit_or_offset(scan: &Scan, token: &PlaceholderToken) -> bool {
     let k = skip_whitespace_back(scan, token.start);
     k > 0 && {
@@ -995,7 +999,7 @@ fn follows_limit_or_offset(scan: &Scan, token: &PlaceholderToken) -> bool {
     }
 }
 
-/// Every `$position` outside string literals, quoted identifiers and comments.
+// Every `$position` outside string literals, quoted identifiers and comments.
 fn placeholder_occurrences(scan: &Scan, position: i64) -> Vec<PlaceholderToken> {
     let mut found = Vec::new();
     let mut i = 0;
@@ -1014,9 +1018,9 @@ fn placeholder_occurrences(scan: &Scan, position: i64) -> Vec<PlaceholderToken> 
     found
 }
 
-/// Index just past the closing delimiter of the `"..."`, `` `...` `` or
-/// `[...]` identifier starting at `start`; a doubled closing delimiter is an
-/// escape.
+// Index just past the closing delimiter of the `"..."`, `` `...` `` or
+// `[...]` identifier starting at `start`; a doubled closing delimiter is an
+// escape.
 fn end_of_delimited_identifier(scan: &Scan, start: usize) -> Option<usize> {
     let close = match scan[start] {
         '[' => ']',
@@ -1036,7 +1040,7 @@ fn end_of_delimited_identifier(scan: &Scan, start: usize) -> Option<usize> {
     None
 }
 
-/// Index just past the `)` matching the `(` at `start`.
+// Index just past the `)` matching the `(` at `start`.
 fn end_of_parentheses(scan: &Scan, start: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = start;
@@ -1060,8 +1064,8 @@ fn end_of_parentheses(scan: &Scan, start: usize) -> Option<usize> {
     None
 }
 
-/// Match the keyword or multi-word phrase `phrase` (lowercase, single spaces)
-/// at `j`, case-insensitively and ending on a word boundary.
+// Match the keyword or multi-word phrase `phrase` (lowercase, single spaces)
+// at `j`, case-insensitively and ending on a word boundary.
 fn match_keyword(scan: &Scan, mut j: usize, phrase: &str) -> Option<usize> {
     for (index, word) in phrase.split(' ').enumerate() {
         if index > 0 {
@@ -1081,7 +1085,7 @@ fn match_keyword(scan: &Scan, mut j: usize, phrase: &str) -> Option<usize> {
     (!scan.get(j).is_some_and(|c| is_ident_char(*c))).then_some(j)
 }
 
-/// The identifier ending just before index `end`.
+// The identifier ending just before index `end`.
 fn word_ending_at(scan: &Scan, end: usize) -> String {
     let mut start = end;
     while start > 0 && is_ident_char(scan[start - 1]) {
@@ -1090,7 +1094,7 @@ fn word_ending_at(scan: &Scan, end: usize) -> String {
     scan.text(start..end)
 }
 
-/// The first index at or after `j` that is neither whitespace nor a comment.
+// The first index at or after `j` that is neither whitespace nor a comment.
 fn skip_whitespace(scan: &Scan, mut j: usize) -> usize {
     while j < scan.len() && (scan[j].is_whitespace() || scan.is_comment(j)) {
         j += 1;
@@ -1098,8 +1102,8 @@ fn skip_whitespace(scan: &Scan, mut j: usize) -> usize {
     j
 }
 
-/// The index just after the last character before `k` that is neither
-/// whitespace nor a comment.
+// The index just after the last character before `k` that is neither
+// whitespace nor a comment.
 fn skip_whitespace_back(scan: &Scan, mut k: usize) -> usize {
     while k > 0 && (scan[k - 1].is_whitespace() || scan.is_comment(k - 1)) {
         k -= 1;
@@ -1592,6 +1596,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_guard_arm_in_a_join_condition_ends_at_the_next_clause_or_join() {
+        assert_eq!(
+            rewrite(
+                "SELECT a.id FROM a JOIN b ON $1 IS NULL OR b.x = $1 WHERE a.y = $1",
+                "p",
+                "int32"
+            ),
+            "SELECT a.id FROM a JOIN b ON $1 IS NULL OR b.x = $1 WHERE ($1 IS NULL OR a.y = $1)"
+        );
+        assert_eq!(
+            rewrite(
+                "SELECT a.id FROM a JOIN b ON $1 IS NULL OR b.x = $1 LEFT JOIN c ON c.y = $1",
+                "p",
+                "int32"
+            ),
+            "SELECT a.id FROM a JOIN b ON $1 IS NULL OR b.x = $1 LEFT JOIN c ON ($1 IS NULL OR c.y = $1)"
+        );
+    }
+
     /// A guard arm ends at a set operator or clause keyword of its own query.
     #[test]
     fn a_guard_arm_stops_at_a_set_operator_or_clause_keyword() {
@@ -1615,6 +1639,9 @@ mod tests {
             "HAVING",
             "WINDOW",
             "RETURNING",
+            "WHERE",
+            "JOIN",
+            "LEFT JOIN",
         ] {
             let sql = format!("SELECT id FROM a WHERE $1 IS NULL OR x = 1 {terminator} SELECT $1::int");
             let error = check_error(&sql);

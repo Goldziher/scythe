@@ -17,7 +17,7 @@
         }
       ],
       "command": "many",
-      "name": "EitherId",
+      "name": "FindEitherId",
       "params": [
         {
           "name": "id_1",
@@ -34,7 +34,7 @@
     "success": true
   },
   "name": "optional_duplicate_names",
-  "query_sql": "-- @name EitherId\n-- @returns :many\n-- @optional id\nSELECT id FROM users WHERE id = $1 OR id = $2;",
+  "query_sql": "-- @name FindEitherId\n-- @returns :many\n-- @optional id\nSELECT id FROM users WHERE id = $1 OR id = $2;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

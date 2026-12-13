@@ -15,7 +15,7 @@
     "success": false
   },
   "name": "optional_placement_not_rewritable",
-  "query_sql": "-- @name InRange\n-- @returns :many\n-- @optional start\nSELECT id FROM users WHERE created_at BETWEEN $1 AND $2;",
+  "query_sql": "-- @name FindInRange\n-- @returns :many\n-- @optional start\nSELECT id FROM users WHERE created_at BETWEEN $1 AND $2;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

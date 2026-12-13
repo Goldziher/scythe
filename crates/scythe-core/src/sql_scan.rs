@@ -188,19 +188,19 @@ pub fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)
     spans
 }
 
-/// Whether a `/* ... */` comment may contain another one under `dialect`, so
-/// that `/* a /* b */ c */` is one comment. True for PostgreSQL and MSSQL (as
-/// in sqlparser's `Dialect::supports_nested_comments`); MySQL, SQLite, Oracle
-/// and Snowflake end the comment at the first `*/`, so what follows it is live
-/// SQL.
+// Whether a `/* ... */` comment may contain another one under `dialect`, so
+// that `/* a /* b */ c */` is one comment. True for PostgreSQL and MSSQL (as
+// in sqlparser's `Dialect::supports_nested_comments`); MySQL, SQLite, Oracle
+// and Snowflake end the comment at the first `*/`, so what follows it is live
+// SQL.
 fn block_comments_nest(dialect: SqlDialect) -> bool {
     matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::MsSql)
 }
 
-/// The index just past the quoted run that opens at `chars[open]`: the next
-/// unescaped occurrence of the same quote character, or the end of the text
-/// when the run is unterminated. A doubled quote is an escaped quote, and a
-/// backslash also escapes the next character when `backslash` is set.
+// The index just past the quoted run that opens at `chars[open]`: the next
+// unescaped occurrence of the same quote character, or the end of the text
+// when the run is unterminated. A doubled quote is an escaped quote, and a
+// backslash also escapes the next character when `backslash` is set.
 fn quoted_end(chars: &[char], open: usize, backslash: bool) -> usize {
     let quote = chars[open];
     let len = chars.len();
@@ -219,9 +219,9 @@ fn quoted_end(chars: &[char], open: usize, backslash: bool) -> usize {
     len
 }
 
-/// Whether a backslash escapes the next character inside the string literal
-/// whose opening quote is `chars[quote]`: every MySQL/MariaDB and Snowflake
-/// literal, and a PostgreSQL escape-string literal (`E'...'`).
+// Whether a backslash escapes the next character inside the string literal
+// whose opening quote is `chars[quote]`: every MySQL/MariaDB and Snowflake
+// literal, and a PostgreSQL escape-string literal (`E'...'`).
 fn backslash_escapes(chars: &[char], quote: usize, dialect: SqlDialect) -> bool {
     match dialect {
         SqlDialect::MySQL | SqlDialect::Snowflake => true,
@@ -234,9 +234,9 @@ fn backslash_escapes(chars: &[char], quote: usize, dialect: SqlDialect) -> bool 
     }
 }
 
-/// Whether a backslash escapes the next character inside a `"..."` run. Only
-/// MySQL/MariaDB: under their default `sql_mode` a double-quoted run is a
-/// string, not an identifier, so it takes the same escapes as a `'...'` one.
+// Whether a backslash escapes the next character inside a `"..."` run. Only
+// MySQL/MariaDB: under their default `sql_mode` a double-quoted run is a
+// string, not an identifier, so it takes the same escapes as a `'...'` one.
 fn double_quote_backslash_escapes(dialect: SqlDialect) -> bool {
     dialect == SqlDialect::MySQL
 }
@@ -247,10 +247,10 @@ fn flush_code_buf(code_buf: &mut String, spans: &mut Vec<(SqlSpanKind, String)>)
     }
 }
 
-/// If `chars[i]` (a `$`) opens a dollar-quote delimiter (`$$` or `$tag$`),
-/// return the index just past the opening delimiter. A tag follows SQL
-/// identifier rules (must not start with a digit), which is exactly what
-/// keeps this from misfiring on a `$1`-style placeholder.
+// If `chars[i]` (a `$`) opens a dollar-quote delimiter (`$$` or `$tag$`),
+// return the index just past the opening delimiter. A tag follows SQL
+// identifier rules (must not start with a digit), which is exactly what
+// keeps this from misfiring on a `$1`-style placeholder.
 fn match_dollar_quote_open(chars: &[char], i: usize) -> Option<usize> {
     let mut j = i + 1;
     if j < chars.len() && chars[j] == '$' {

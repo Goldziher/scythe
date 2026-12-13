@@ -22,7 +22,7 @@
         }
       ],
       "command": "one",
-      "name": "ByEmail",
+      "name": "FindByEmail",
       "params": [
         {
           "name": "email",
@@ -34,7 +34,7 @@
     "success": true
   },
   "name": "nullable_output_column_wins",
-  "query_sql": "-- @name ByEmail\n-- @returns :one\n-- @nullable email\nSELECT id, email FROM users WHERE email = $1;",
+  "query_sql": "-- @name FindByEmail\n-- @returns :one\n-- @nullable email\nSELECT id, email FROM users WHERE email = $1;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

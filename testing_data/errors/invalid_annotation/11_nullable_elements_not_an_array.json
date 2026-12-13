@@ -15,7 +15,7 @@
     "success": false
   },
   "name": "nullable_elements_not_an_array",
-  "query_sql": "-- @name ById\n-- @returns :one\n-- @nullable_elements $1\nSELECT id FROM users WHERE id = $1;",
+  "query_sql": "-- @name FindById\n-- @returns :one\n-- @nullable_elements $1\nSELECT id FROM users WHERE id = $1;",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

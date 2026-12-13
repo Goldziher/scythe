@@ -14,13 +14,13 @@ use crate::parser::{Annotations, JsonMapping};
 use super::helpers::{disambiguate_duplicate_names, parse_placeholder, strip_nullable};
 use super::types::{AnalyzedColumn, AnalyzedParam};
 
-/// The custom annotation that makes array parameter elements nullable.
+// The custom annotation that makes array parameter elements nullable.
 const NULLABLE_ELEMENTS_KEYWORD: &str = "nullable_elements";
 
-/// The neutral type a parameter must have for `@json` to type it.
+// The neutral type a parameter must have for `@json` to type it.
 const JSON_NEUTRAL_TYPE: &str = "json";
 
-/// What a target of `@nullable`, `@nonnull` and `@json` may name.
+// What a target of `@nullable`, `@nonnull` and `@json` may name.
 const COLUMN_OR_PARAMETER: &str = "output column or parameter";
 
 /// The positions of the parameters `target` selects, in parameter order; empty
@@ -55,8 +55,8 @@ pub(super) fn resolve_targets<'a>(params: &[AnalyzedParam], targets: impl IntoIt
     positions
 }
 
-/// [`resolve_target`], but a target that selects nothing is an error naming
-/// the annotation and what it may target.
+// [`resolve_target`], but a target that selects nothing is an error naming
+// the annotation and what it may target.
 fn require_target(
     params: &[AnalyzedParam],
     target: &str,
@@ -72,14 +72,14 @@ fn require_target(
     Ok(positions)
 }
 
-/// The parameters at `positions`.
+// The parameters at `positions`.
 fn params_at<'a>(params: &'a mut [AnalyzedParam], positions: &'a [i64]) -> impl Iterator<Item = &'a mut AnalyzedParam> {
     params
         .iter_mut()
         .filter(move |param| positions.contains(&param.position))
 }
 
-/// Whether a bare `target` names an output column, which then takes it.
+// Whether a bare `target` names an output column, which then takes it.
 fn names_output_column(columns: &[AnalyzedColumn], target: &str) -> bool {
     parse_placeholder(target).is_none() && columns.iter().any(|column| column.name == target)
 }
@@ -228,8 +228,8 @@ pub(super) fn apply_nullable_elements(
     Ok(())
 }
 
-/// `array<T>` -> `array<nullable<T>>`; `None` for a type that is not an array.
-/// An element that is already nullable is left as it is.
+// `array<T>` -> `array<nullable<T>>`; `None` for a type that is not an array.
+// An element that is already nullable is left as it is.
 fn nullable_elements(neutral_type: &str) -> Option<String> {
     let element = neutral_type.strip_prefix("array<")?.strip_suffix('>')?.trim();
     if strip_nullable(element).is_some() {

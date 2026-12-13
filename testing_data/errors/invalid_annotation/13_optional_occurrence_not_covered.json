@@ -15,7 +15,7 @@
     "success": false
   },
   "name": "optional_occurrence_not_covered",
-  "query_sql": "-- @name Q\n-- @returns :many\n-- @param $1 label\n-- @optional label\nSELECT id FROM users WHERE name > $1 AND email BETWEEN $1 AND 'z';",
+  "query_sql": "-- @name GetUser\n-- @returns :many\n-- @param $1 label\n-- @optional label\nSELECT id FROM users WHERE name > $1 AND email BETWEEN $1 AND 'z';",
   "schema_sql": [
     "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
   ],

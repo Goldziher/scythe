@@ -128,8 +128,9 @@ A parameter the query already guards by hand, `($1::text IS NULL OR email = $1::
 second time. Only a `$1 IS NULL OR ...` disjunction guards, and only its own arm, up to the closing
 parenthesis: in `($1 IS NULL OR a = $1) AND b = $1` the predicate `b = $1` is still wrapped, and
 `$1 IS NOT NULL` guards nothing. The arm also ends at the next set operator or clause keyword at its
-own level (`UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY`, `GROUP BY`, `LIMIT`, `OFFSET`, `HAVING`), so
-in `WHERE $1 IS NULL OR a = 1 UNION SELECT ... WHERE b = $1` the second `b = $1` is still wrapped.
+own level (`UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY`, `GROUP BY`, `LIMIT`, `OFFSET`, `HAVING`, `WHERE`, `JOIN`, `ON`), so
+in `WHERE $1 IS NULL OR a = 1 UNION SELECT ... WHERE b = $1` the second `b = $1` is still wrapped, and
+so is the `WHERE` after `JOIN b ON $1 IS NULL OR b.x = $1`.
 
 Every occurrence of the parameter must be covered. An occurrence in none of these placements is an
 `INVALID_ANNOTATION` error naming it: `BETWEEN`, an `IN (...)` list, `@>`, a parameter inside an
