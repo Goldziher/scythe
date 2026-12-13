@@ -387,7 +387,7 @@ fn cluster_without_table(rest: &[&str]) -> bool {
 fn option_enabled(options: &[&str], name: &str) -> bool {
     options.split(|word| *word == ",").any(|option| match option {
         [word] => *word == name,
-        [word, value] => *word == name && !is_false(value),
+        [word, value] => *word == name && !is_false(&value.trim_matches('\'').to_ascii_uppercase()),
         _ => false,
     })
 }
@@ -1006,6 +1006,7 @@ mod tests {
             "VACUUM (ANALYZE) orders",
             "VACUUM (FULL false) orders",
             "VACUUM (FULL off, VERBOSE) orders",
+            "VACUUM (FULL 'off') orders",
             "VACUUM ANALYZE orders",
         ];
         for text in cases {
@@ -1039,6 +1040,10 @@ mod tests {
             ),
             (
                 "REINDEX (CONCURRENTLY false) TABLE orders",
+                reindex(plain, false, "orders"),
+            ),
+            (
+                "REINDEX (CONCURRENTLY 'false') TABLE orders",
                 reindex(plain, false, "orders"),
             ),
             ("REINDEX SCHEMA public", reindex(plain, false, "schema public")),

@@ -487,6 +487,8 @@ fn audit_reports_table_rewriting_maintenance_from_the_statement_text() {
         ("VACUUM (FULL, ANALYZE) users;", true),
         ("VACUUM users;", false),
         ("VACUUM (ANALYZE) users;", false),
+        ("ALTER TABLE users SET TABLESPACE fast;", true),
+        ("ALTER TABLE ALL IN TABLESPACE slow SET TABLESPACE fast;", true),
         (
             "CREATE TABLE users (id bigint);\nCLUSTER users USING users_pkey;",
             false,
@@ -498,6 +500,16 @@ fn audit_reports_table_rewriting_maintenance_from_the_statement_text() {
         let reported = lines_of(&findings, "SC-MIG32");
         assert_eq!(!reported.is_empty(), fires, "{body}: {findings:?}");
     }
+}
+
+/// `ALTER TABLE ... SET TABLESPACE` is a maintenance statement under audit, so
+/// SC-MIG20 and SC-MIG32 read it from its text instead of SC-PARSE01 reporting it.
+#[test]
+fn audit_reports_set_tablespace_from_the_statement_text() {
+    let (_, findings) = audit_json("ALTER TABLE users SET TABLESPACE fast;\n", "postgres");
+    let mut rules = rule_ids(&findings);
+    rules.sort_unstable();
+    assert_eq!(rules, ["SC-MIG20", "SC-MIG32", "SC-PARSE04"], "{findings:?}");
 }
 
 /// SC-MIG20 on a statement the parser has no grammar for is suppressed like any

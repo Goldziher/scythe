@@ -98,8 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other `ALTER TABLE` action `ACCESS EXCLUSIVE`, and whether the request waits (`LOCK TABLE ... NOWAIT`
   does not). The rules below read it, and their messages name the lock and what it blocks (issue #344).
   SC-MIG03 and SC-MIG05 name the lock the table gives: `SHARE` for a plain `CREATE INDEX` (writes wait,
-  reads run), `ACCESS EXCLUSIVE` for a `CHECK` and `SHARE ROW EXCLUSIVE` for a `FOREIGN KEY`. The
-  `--explain-locks` flag and a `lock_mode` property in the JSON and SARIF output are not part of it.
+  reads run), `ACCESS EXCLUSIVE` for a `CHECK` and `SHARE ROW EXCLUSIVE` for a `FOREIGN KEY`.
 - SC-MIG20 require-lock-timeout: a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on a
   table the file did not create, with no `lock_timeout` in effect. `SET`, `SET LOCAL`, `set_config`,
   `RESET`, a rollback and `0` (no timeout) are followed per statement through the migration context;

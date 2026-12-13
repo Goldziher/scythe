@@ -79,11 +79,11 @@ fn hits(scope: StatementScope<'_>) -> Vec<MatcherHit> {
         return Vec::new();
     };
     let file = scope.file();
-    let reported_earlier = (0..scope.index()).any(|earlier| {
-        file.shares_lock_scope(earlier, scope.index())
-            && !file.is_suppressed(RULE_ID, earlier)
-            && unguarded_lock(file.scope(earlier)).is_some()
-    });
+    let reported_earlier = file
+        .first_lock_timeout_report(scope.index(), |position| {
+            !file.is_suppressed(RULE_ID, position) && unguarded_lock(file.scope(position)).is_some()
+        })
+        .is_some_and(|first| first < scope.index());
     if reported_earlier {
         return Vec::new();
     }

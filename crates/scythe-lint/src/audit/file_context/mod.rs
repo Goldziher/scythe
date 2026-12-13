@@ -56,6 +56,9 @@ mod names;
 mod settings;
 mod statement_text;
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use scythe_core::dialect::SqlDialect;
 use scythe_core::maintenance::MaintenanceKind;
 use sqlparser::ast::{Ident, ObjectName};
@@ -213,12 +216,16 @@ pub struct FileContext {
     /// The inline suppressions the audit honours, for the rules that report
     /// once per span and must not let a suppressed statement hide the next.
     suppressions: Option<SuppressionSet>,
+    /// The first statement of each lock scope that
+    /// [`Self::first_lock_timeout_report`] found to report, built on first use.
+    lock_timeout_reports: OnceLock<HashMap<(usize, Option<TransactionId>), usize>>,
 }
 
 static NO_FILE: FileContext = FileContext {
     statements: Vec::new(),
     facts: Facts::new(),
     suppressions: None,
+    lock_timeout_reports: OnceLock::new(),
 };
 
 impl FileContext {
@@ -274,6 +281,7 @@ impl FileContext {
             statements: states,
             facts,
             suppressions: None,
+            lock_timeout_reports: OnceLock::new(),
         }
     }
 
@@ -285,6 +293,7 @@ impl FileContext {
     pub fn with_suppressions(self, suppressions: SuppressionSet) -> Self {
         Self {
             suppressions: Some(suppressions),
+            lock_timeout_reports: OnceLock::new(),
             ..self
         }
     }
@@ -295,6 +304,29 @@ impl FileContext {
         self.suppressions
             .as_ref()
             .is_some_and(|suppressions| suppressions.is_suppressed(rule_id, index))
+    }
+
+    /// The first statement in the lock scope of statement `index`
+    /// ([`Self::shares_lock_scope`]) for which `reports` holds, or `None` when
+    /// the scope has none.
+    ///
+    /// The first call scans the file once and keeps the answer for every scope,
+    /// so `reports` must be the same predicate on every call: it serves the
+    /// rule that reports once per scope (SC-MIG20).
+    pub fn first_lock_timeout_report(&self, index: usize, reports: impl Fn(usize) -> bool) -> Option<usize> {
+        let scope = self.state(index)?.lock_scope();
+        self.lock_timeout_reports
+            .get_or_init(|| {
+                let mut first = HashMap::new();
+                for (position, state) in self.statements.iter().enumerate() {
+                    if reports(position) {
+                        first.entry(state.lock_scope()).or_insert(position);
+                    }
+                }
+                first
+            })
+            .get(&scope)
+            .copied()
     }
 
     /// The state at statement `index`.
@@ -1118,6 +1150,10 @@ mod tests {
             MaintenanceKind::CreatePublication,
             MaintenanceKind::DropIndexConcurrently,
             MaintenanceKind::Vacuum,
+            MaintenanceKind::CreateTablespace,
+            MaintenanceKind::DropTablespace,
+            MaintenanceKind::AlterTableSetTablespace,
+            MaintenanceKind::AlterDatabaseSetTablespace,
         ] {
             let file = build_with_views(sql, &[(2, StatementView::Maintenance(kind))]);
             assert_eq!(created(&file, 3, &["posts", "public.posts"]), [true, true], "{kind:?}");
