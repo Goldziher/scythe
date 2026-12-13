@@ -10,12 +10,17 @@
 pub mod matcher_args;
 pub mod matcher_rule;
 pub mod matchers;
+pub mod plpgsql_assignments;
+pub mod plpgsql_procedure;
+pub mod plpgsql_routine;
+pub mod plpgsql_scan;
 pub mod registry;
 pub mod spec;
 pub mod suppression;
 
 pub use matcher_args::{MatcherArgsError, validate_matcher_args};
 pub use matcher_rule::{MatcherRule, render_template};
+pub use plpgsql_routine::recover_plpgsql_procedure;
 pub use registry::{MatcherFn, MatcherHit, MatcherRegistry};
 pub use spec::{
     AuditConfigError, CANONICAL_RULE_IDS, RuleFile, RuleSpec, SCHEMA_VERSION, SpecValidationError,
@@ -100,12 +105,12 @@ mod tests {
     use spec::CANONICAL_RULE_IDS;
 
     #[test]
-    fn canonical_specs_returns_thirty_five() {
+    fn canonical_specs_returns_thirty_seven() {
         let specs = canonical_specs();
         assert_eq!(
             specs.len(),
-            35,
-            "expected exactly 35 canonical specs (12 SC-SEC* + 3 SC-RLS* + 19 SC-MIG* + 1 SC-CHK*)"
+            37,
+            "expected exactly 37 canonical specs (14 SC-SEC* + 3 SC-RLS* + 19 SC-MIG* + 1 SC-CHK*)"
         );
     }
 

@@ -73,6 +73,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lexically before matching, unknown keys under `[fmt]` are an error in both
   modes, and `[fmt] exclude` applies to `scythe fmt` only, not `scythe lint`
   (issue #316).
+- `SC-SEC13` (`plpgsql-dynamic-sql-injection`, error, CWE-89, Postgres only)
+  reports `EXECUTE` statements in `LANGUAGE plpgsql` function and procedure
+  bodies that build the command string from a function parameter or variable
+  with `||`, `concat` or `format('%s')` instead of `quote_ident` /
+  `quote_literal` / `quote_nullable` (unqualified or `pg_catalog.`-qualified),
+  `%I` / `%L` or `USING`. A variable is tainted when it receives a tainted
+  value by `:=`, `=`, `DECLARE v text DEFAULT`, `v ALIAS FOR $n`,
+  `SELECT ... INTO`, `FOR v IN SELECT ...` or `FOREACH v IN ARRAY ...`; the
+  value flows through every function except the sanitizers and `length`,
+  `strpos` and similar, and comparisons do not carry it. Only a cast of the
+  whole operand to a safe type (`::int`, `CAST(x AS bigint)`) sanitizes it,
+  and a parameter reassigned only through sanitizers (`tbl :=
+  quote_ident(tbl)`) is clean afterwards. `$n` counts every declared
+  parameter, `OUT` ones included. The finding notes when the routine is
+  `SECURITY DEFINER`. The rule uses a hand-written scanner and a single
+  severity (issue #346).
+- `SC-SEC14` (`plpgsql-body-not-inspected`, warn, CWE-89, Postgres only)
+  reports a PL/pgSQL routine whose body the `SC-SEC13` scanner cannot read (an
+  unterminated string, quoted identifier or comment, or a body that is not a
+  string literal), so an unread body is neither an injection error nor a
+  silent pass (issue #346).
 
 ### Changed
 
@@ -391,6 +412,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overwriting each other on a case-insensitive file system.
 - The TypeScript backends read `E'...'` strings the way the shared SQL lexer does, so a backslash-escaped
   quote inside one no longer shifts placeholder rewriting and `LIMIT`/`OFFSET` parameter typing apart.
+- `SC-SEC08` no longer reports `CROSS JOIN LATERAL` or `JOIN LATERAL ... ON
+  true` when the lateral subquery or table function references a column of a
+  preceding `FROM` item, nor a table function without `LATERAL`
+  (`FROM t, unnest(t.arr)`, `CROSS JOIN jsonb_array_elements(t.data)`) that
+  does. A table alias declared inside the lateral subquery shadows the outer
+  one. A `LATERAL` item that does not reference the outer row is still
+  reported (issue #313).
+- `SC-P01` no longer warns about an `ORDER BY` without `LIMIT` when every row
+  source of the query is a CTE or derived table bounded by `LIMIT` /
+  `FETCH FIRST` (or an aggregate without `GROUP BY`). `LIMIT NULL` and a bare
+  `OFFSET` count as no limit, like `LIMIT ALL` (issue #315).
+- `scythe audit` inspects PostgreSQL `CREATE PROCEDURE ... LANGUAGE plpgsql`
+  statements. `sqlparser` implements the T-SQL grammar and rejects them, so
+  the audit read nothing from a procedure and reported it as an unparseable
+  statement (`SC-PARSE01`). The procedure's name, parameters, language,
+  security mode and body are now read from its tokens and checked by
+  `SC-SEC13` and `SC-SEC14`; a recovered procedure is no longer reported as
+  unparseable (issue #346).
+- `SC-SEC08` no longer reports a correlated `TABLE(...)` collection unnesting
+  (Oracle `FROM dept d, TABLE(d.employees) e`, Snowflake
+  `TABLE(FLATTEN(input => t.col))`), and its message for an unconstrained join
+  names every shape it reports (no join condition, a constant-true `ON`,
+  `CROSS JOIN`, `APPLY`).
+- `SC-SEC13` inspects the arguments of `format()` when the template is not a
+  single string literal (a variable or a concatenation), treating each as
+  consumed by `%s`, and keeps `format` argument positions intact when an
+  argument contains an `ARRAY[...]` constructor or a subscript.
+- `SC-P01` treats a T-SQL `SELECT TOP n` (without `PERCENT`) as a row limit,
+  in a CTE, a derived table or the top-level query.
+- `SC-SEC08` knows the alias of every `FROM` item (`UNNEST`, table functions,
+  `JSON_TABLE`, pivots) when it decides whether a `LATERAL` item is
+  correlated, and a name declared in a nested `EXISTS` subquery no longer
+  hides an outer reference (issue #313).
+- `SC-SEC08` reports a plain `LEFT JOIN` / `RIGHT JOIN ... ON true`, treats a
+  bare identifier argument of a table function or `UNNEST`
+  (`FROM posts, unnest(tags)`) as a reference to a preceding `FROM` item,
+  reads `JSON_TABLE`, `XMLTABLE` and `OPENJSON` as correlatable, and checks
+  every `SELECT` of the statement (CTE bodies, derived tables, subqueries,
+  `INSERT ... SELECT`) instead of only the top-level query (issue #313). It
+  also scans parenthesised join groups (`FROM (a CROSS JOIN b) JOIN c ON ...`),
+  and reports a join with no `ON`/`USING` (`FROM a JOIN b` in MySQL and
+  SQLite), a constant-true `ON` (`ON 1 = 1`), and an uncorrelated T-SQL
+  `CROSS APPLY` / `OUTER APPLY`. A MySQL `CROSS JOIN b ON ...` is an inner
+  join and stays silent.
+- `SC-SEC13` keeps a parameter sanitised in place clean in later assignments
+  (`tbl := quote_ident(tbl); v := tbl;`), no longer treats a comparison inside
+  a parenthesised subquery as making the selected value harmless, and treats
+  `numeric(10,2)`, `char(10)` and `timestamp(3) with time zone` as unnamed
+  procedure parameter types. A procedure keeps the spelling of its name in the
+  finding message (issue #346).
+- Documentation rule counts, the `README` audit rule count (37) and the lint
+  rules reference now agree: 13 schema drift rules, 11 provenance rules, and
+  a Parse section for `SC-PARSE03`.
 
 ### Breaking
 

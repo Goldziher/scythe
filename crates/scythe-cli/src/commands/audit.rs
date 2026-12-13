@@ -748,6 +748,13 @@ enum StatementBody {
         // truncated `VACUUM` parses without error).
         parse_error: Option<String>,
     },
+    // A PostgreSQL `CREATE PROCEDURE ... LANGUAGE plpgsql` sqlparser rejects,
+    // rebuilt from its tokens. The rules read `source`, the statement's own
+    // text, instead of the whole file.
+    Recovered {
+        statement: Box<sqlparser::ast::Statement>,
+        source: String,
+    },
 }
 
 struct LenientParse {
@@ -776,6 +783,12 @@ struct LenientParse {
 /// [`classify_maintenance_statement`]) is returned as
 /// [`StatementBody::Unparsed`] instead of a failure: it is valid SQL that the
 /// parser lacks a grammar for, and no rule examines it. See issue #343.
+///
+/// A PostgreSQL `CREATE PROCEDURE ... LANGUAGE plpgsql` is a parse error for
+/// `sqlparser` (it implements the T-SQL grammar). Such a statement is
+/// recovered from its tokens ([`scythe_lint::recover_plpgsql_procedure`]) and
+/// returned as [`StatementBody::Recovered`] with its own text, so the PL/pgSQL
+/// rules can inspect it, and it is not reported as a failure.
 ///
 /// Each statement carries its 1-based starting line and its index among all
 /// statements, parsed or not, both found via the token span at the point
@@ -864,19 +877,20 @@ fn parse_statements_lenient(dialect: &SqlDialect, sql: &str) -> LenientParse {
         };
         let text = sql[start_offset..end].trim_end();
         // A truncated `VACUUM` (no error) is a maintenance statement by
-        // construction; anything else is one only if its leading keywords say so.
-        let recovered = match &error {
-            None => Ok(MaintenanceKind::Vacuum),
-            Some(message) => maintenance_kind(dialect, text).ok_or_else(|| message.clone()),
+        // construction; anything else is a procedure or a maintenance
+        // statement only if its text says so.
+        let recovered = match error {
+            None => Ok(StatementBody::Unparsed {
+                kind: MaintenanceKind::Vacuum,
+                parse_error: None,
+            }),
+            Some(message) => recover_unparsed(dialect, text, message),
         };
         match recovered {
-            Ok(kind) => statements.push(AuditStatement {
+            Ok(body) => statements.push(AuditStatement {
                 index,
                 line: start_line,
-                body: StatementBody::Unparsed {
-                    kind,
-                    parse_error: error,
-                },
+                body,
             }),
             Err(message) => failures.push(StatementParseFailure {
                 line: start_line,
@@ -954,6 +968,25 @@ fn statement_ends_here(parser: &sqlparser::parser::Parser) -> bool {
     matches!(parser.peek_token_ref().token, Token::EOF | Token::SemiColon)
 }
 
+/// What the statement `text`, which the parser rejected with `message`, is:
+/// a PL/pgSQL procedure rebuilt from its tokens, or a maintenance statement
+/// recognised by its leading keywords; the parser's `message` when it is
+/// neither.
+fn recover_unparsed(dialect: &SqlDialect, text: &str, message: String) -> Result<StatementBody, String> {
+    if let Some(statement) = scythe_lint::recover_plpgsql_procedure(text) {
+        return Ok(StatementBody::Recovered {
+            statement: Box::new(statement),
+            source: text.to_string(),
+        });
+    }
+    maintenance_kind(dialect, text)
+        .map(|kind| StatementBody::Unparsed {
+            kind,
+            parse_error: Some(message.clone()),
+        })
+        .ok_or(message)
+}
+
 /// The maintenance kind of `text`, for dialects whose maintenance statements
 /// the audit recognises (PostgreSQL only).
 fn maintenance_kind(dialect: &SqlDialect, text: &str) -> Option<MaintenanceKind> {
@@ -1026,7 +1059,9 @@ impl<'a> LineIndex<'a> {
 /// discarding every statement already parsed. See #208. `parse_severities` is
 /// resolved by the caller from [`scythe_lint::parse_registry`] (see
 /// [`load_parse_registry`]) rather than hardcoded here, so `[lint.rules]
-/// "SC-PARSE01" = "warn"` reaches this finding too.
+/// "SC-PARSE01" = "warn"` reaches this finding too. A PostgreSQL `CREATE PROCEDURE ... LANGUAGE plpgsql` that `sqlparser`
+/// rejects is not a failure: it is recovered from its tokens and audited, and
+/// the rules read its own text instead of the whole file.
 ///
 /// # Rule set
 ///
@@ -1104,8 +1139,9 @@ pub(crate) fn run_security_rules_over_sql(
         let idx = statement.index;
         let stmt_line = statement.line;
 
-        let stmt = match &statement.body {
-            StatementBody::Parsed(stmt) => stmt,
+        let (stmt, rule_sql) = match &statement.body {
+            StatementBody::Parsed(stmt) => (stmt, sql),
+            StatementBody::Recovered { statement, source } => (statement, source.as_str()),
             StatementBody::Unparsed { kind, parse_error } => {
                 if parse_severities.unanalysed != Severity::Off
                     && !is_suppressed(&suppressions, UNANALYSED_RULE_ID, idx, ignore_suppressions)
@@ -1124,7 +1160,7 @@ pub(crate) fn run_security_rules_over_sql(
 
         for (rule, severity) in rules {
             let violations = rule.check_query(&LintContext {
-                sql,
+                sql: rule_sql,
                 stmt,
                 analyzed: &empty_analyzed,
                 catalog,

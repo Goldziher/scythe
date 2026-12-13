@@ -1,20 +1,14 @@
 # Lint Rules Reference
 
-Scythe has 24 built-in lint rules and 35 audit rules (59 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 24 built-in lint rules and 37 audit rules (61 built-in), plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 59. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 61. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
-`SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
-did not examine a PostgreSQL maintenance statement) are also not counted in the 59: they are not produced
-through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
-instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
-`SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
-`check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
-suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` and run with `--ignore-suppressions` when a `DO` body must not go
-unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
-`check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
-`SC-PARSE02`.
+`SC-PARSE01` (query fails to parse) and `SC-PARSE02` (query fails analysis) are also not counted in the
+61: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
+so they live in their own `parse_registry()` (category `parse`) instead of the default one. They are
+configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
 
 ## Scythe Rules
 
@@ -51,7 +45,7 @@ unexamined). `SC-PARSE03` is different: it runs through the default registry (ca
 
 | Rule | Default | Description |
 |------|---------|-------------|
-| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets |
+| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets; silent when every row source is a bounded CTE or derived table |
 | `SC-P02` | warn | LIKE pattern starting with % prevents index usage |
 | `SC-P03` | warn | NOT IN (SELECT ...) has unexpected NULL behavior -- prefer NOT EXISTS |
 
@@ -89,7 +83,7 @@ backend and scythe version. Runs on every `scythe check`, no flag required.
 | `SC-PRV05` | warn | Generated artifact has no provenance header, so it cannot be checked for schema drift |
 | `SC-PRV06` | warn | Generated artifact's provenance header is missing one or more required fields |
 | `SC-PRV07` | warn | Generation target could not be verified: backend construction or artifact read failed |
-| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
+| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set |
 | `SC-PRV09` | error | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root |
 | `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
 | `SC-PRV11` | error | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |

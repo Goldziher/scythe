@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:fa1ce6049714a859a2bf42ce32a384967127c0498fc4004eb7cdb92e3e2646f8
-Source-Hash: blake3:de4d509483d6b907860ea83e0d9f1505b3e5ef56ebce99b8555692cd5a7f607c
+Content-Hash: blake3:01cfa7c28492617dc7c97ee7cd873ee98ff326c1c253ab4750e3c70f4ece1eab
+Source-Hash: blake3:1a1c24851e470ced7f5675e4da7698a174f5ef4c68e920e2457663a5a6ff9fd6
 Schema-Version: v1
 -->
 
@@ -86,7 +86,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
-| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` |
+| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json` |
 | `-o, --output` | check, lint, audit, inspect | Write findings to a file instead of stdout |
 | `--severity` | audit, inspect | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | check, lint, audit, inspect | Exit 0 even when error-severity findings are present |
@@ -303,9 +303,9 @@ Common PostgreSQL extension mappings:
 
 ## Linting
 
-24 built-in scythe lint rules + 35 audit rules = 59 built-in, plus sqruff's 69 style rules via integration.
+24 built-in scythe lint rules + 37 audit rules = 61 built-in, plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of the 59. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of the 61. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 ### Rule categories

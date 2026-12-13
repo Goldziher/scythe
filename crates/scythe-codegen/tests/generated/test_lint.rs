@@ -686,6 +686,38 @@ fn test_not_in_subquery_fires() {
 }
 
 #[test]
+fn test_order_with_cte_limit_clean() {
+    // From: testing_data/lint/performance/07_order_with_cte_limit_clean.json
+    // "ORDER BY over a CTE bounded by LIMIT should not trigger SC-P01"
+    let schema_sql = &["CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT);"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ListRecentUsers\n-- @returns :many\nWITH recent AS (SELECT id, email FROM users ORDER BY name DESC LIMIT 10) SELECT id, email FROM recent ORDER BY email;";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
 fn test_order_with_limit_clean() {
     // From: testing_data/lint/performance/02_order_with_limit_clean.json
     // "ORDER BY with LIMIT should not trigger SC-P01"
@@ -714,6 +746,41 @@ fn test_order_with_limit_clean() {
         _violations.is_empty(),
         "expected no lint violations but got {}",
         _violations.len()
+    );
+}
+
+#[test]
+fn test_order_with_unbounded_cte_fires() {
+    // From: testing_data/lint/performance/08_order_with_unbounded_cte_fires.json
+    // "ORDER BY over a CTE without LIMIT should trigger SC-P01"
+    let schema_sql = &["CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT);"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ListUsersViaCte\n-- @returns :many\nWITH everyone AS (SELECT id, email FROM users) SELECT id, email FROM everyone ORDER BY email;";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for order_with_unbounded_cte_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-P01")),
+        "expected violation SC-P01"
     );
 }
 
@@ -1807,6 +1874,40 @@ fn test_cartesian_join_clean() {
 }
 
 #[test]
+fn test_cartesian_join_correlated_lateral_clean() {
+    // From: testing_data/lint/security/71_cartesian_join_correlated_lateral_clean.json
+    // "CROSS JOIN LATERAL over a subquery that references the outer row should not trigger SC-SEC08"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ListLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT max(created_at) AS at FROM users x WHERE x.id = u.id) l;";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
 fn test_cartesian_join_fires() {
     // From: testing_data/lint/security/07_cartesian_join_fires.json
     // "Comma-separated FROM with no WHERE should trigger SC-SEC08"
@@ -1837,6 +1938,80 @@ fn test_cartesian_join_fires() {
     assert!(
         !_violations.is_empty(),
         "expected lint violations for cartesian_join_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC08")),
+        "expected violation SC-SEC08"
+    );
+}
+
+#[test]
+fn test_cartesian_join_left_join_lateral_on_true_fires() {
+    // From: testing_data/lint/security/78_cartesian_join_left_join_lateral_on_true_fires.json
+    // "LEFT JOIN LATERAL over a subquery that does not reference the outer row, joined ON true, should trigger SC-SEC08"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ListWithLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u LEFT JOIN LATERAL (SELECT max(created_at) AS at FROM users x) l ON true;";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for cartesian_join_left_join_lateral_on_true_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC08")),
+        "expected violation SC-SEC08"
+    );
+}
+
+#[test]
+fn test_cartesian_join_uncorrelated_lateral_fires() {
+    // From: testing_data/lint/security/72_cartesian_join_uncorrelated_lateral_fires.json
+    // "CROSS JOIN LATERAL over a subquery that does not reference the outer row should still trigger SC-SEC08"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ListWithLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT max(created_at) AS at FROM users x) l;";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for cartesian_join_uncorrelated_lateral_fires"
     );
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC08")),
@@ -2374,6 +2549,242 @@ fn test_literal_password_fires() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC05")),
         "expected violation SC-SEC05"
+    );
+}
+
+#[test]
+fn test_plpgsql_body_not_inspected_fires() {
+    // From: testing_data/lint/security/75_plpgsql_body_not_inspected_fires.json
+    // "A PL/pgSQL body with an unterminated block comment is reported as not inspected by SC-SEC14, not as an injection by SC-SEC13"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || tbl; /* unterminated END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for plpgsql_body_not_inspected_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC14")),
+        "expected violation SC-SEC14"
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_injection_clean() {
+    // From: testing_data/lint/security/74_plpgsql_dynamic_sql_injection_clean.json
+    // "EXECUTE with quote_ident and quote_literal should not trigger SC-SEC13"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text, name text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || quote_ident(tbl) || ' WHERE name = ' || quote_literal(name); END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_injection_fires() {
+    // From: testing_data/lint/security/73_plpgsql_dynamic_sql_injection_fires.json
+    // "EXECUTE concatenating function parameters into the command should trigger SC-SEC13"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text, name text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || tbl || ' WHERE name = ''' || name || ''''; END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for plpgsql_dynamic_sql_injection_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC13")),
+        "expected violation SC-SEC13"
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_sanitized_in_place_clean() {
+    // From: testing_data/lint/security/77_plpgsql_dynamic_sql_sanitized_in_place_clean.json
+    // "A parameter reassigned through quote_ident before every EXECUTE is clean, so SC-SEC13 does not fire"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN tbl := quote_ident(tbl); EXECUTE 'DROP TABLE ' || tbl; END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_sanitized_then_copied_clean() {
+    // From: testing_data/lint/security/79_plpgsql_dynamic_sql_sanitized_then_copied_clean.json
+    // "A parameter sanitised in place and then copied into a local variable keeps the copy clean, so SC-SEC13 does not fire"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ DECLARE target text; BEGIN tbl := quote_ident(tbl); target := tbl; EXECUTE 'DROP TABLE ' || target; END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_subquery_predicate_fires() {
+    // From: testing_data/lint/security/80_plpgsql_dynamic_sql_subquery_predicate_fires.json
+    // "A comparison inside a parenthesised subquery does not make the selected parameter harmless, so SC-SEC13 fires"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || (SELECT tbl WHERE tbl <> ''); END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for plpgsql_dynamic_sql_subquery_predicate_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC13")),
+        "expected violation SC-SEC13"
+    );
+}
+
+#[test]
+fn test_plpgsql_dynamic_sql_wrapper_fires() {
+    // From: testing_data/lint/security/76_plpgsql_dynamic_sql_wrapper_fires.json
+    // "A variable assigned from a function call over a parameter carries the taint into EXECUTE, so SC-SEC13 fires"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ DECLARE target text; BEGIN target := coalesce(tbl, 'events'); EXECUTE 'DROP TABLE ' || target; END $$";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext {
+        sql: &query.sql,
+        stmt: &query.stmt,
+        analyzed: &analyzed,
+        catalog: &catalog,
+        annotations: &query.annotations,
+        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
+    };
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for plpgsql_dynamic_sql_wrapper_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC13")),
+        "expected violation SC-SEC13"
     );
 }
 

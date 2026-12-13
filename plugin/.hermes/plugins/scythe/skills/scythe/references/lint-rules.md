@@ -1,19 +1,19 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:2bdd152f708297e18af21947fb5d71c1e4492cb3ae53ac0c53af74ddd4e33582
-Source-Hash: blake3:de4d509483d6b907860ea83e0d9f1505b3e5ef56ebce99b8555692cd5a7f607c
+Content-Hash: blake3:a07c15038cc053acda5f7e71f57aac1c261cb0f773aaa7a4fca59e47c1b8505d
+Source-Hash: blake3:1a1c24851e470ced7f5675e4da7698a174f5ef4c68e920e2457663a5a6ff9fd6
 Schema-Version: v1
 -->
 
 # Lint Rules Reference
 
-Scythe has 24 built-in lint rules and 35 audit rules (59 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 24 built-in lint rules and 37 audit rules (61 built-in), plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 59. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 61. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse) and `SC-PARSE02` (query fails analysis) are also not counted in the
-59: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
+61: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
 so they live in their own `parse_registry()` (category `parse`) instead of the default one. They are
 configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
 
@@ -52,7 +52,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 
 | Rule | Default | Description |
 |------|---------|-------------|
-| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets |
+| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets; silent when every row source is a bounded CTE or derived table |
 | `SC-P02` | warn | LIKE pattern starting with % prevents index usage |
 | `SC-P03` | warn | NOT IN (SELECT ...) has unexpected NULL behavior -- prefer NOT EXISTS |
 

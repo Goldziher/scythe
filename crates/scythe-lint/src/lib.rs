@@ -9,7 +9,8 @@ pub mod types;
 
 pub use audit::{
     AuditConfigError, MatcherArgsError, MatcherFn, MatcherHit, MatcherRegistry, MatcherRule, RuleSpec, SuppressionSet,
-    canonical_specs, load_rules_from_file, parse_rule_file, register_user_rules, validate_matcher_args,
+    canonical_specs, load_rules_from_file, parse_rule_file, recover_plpgsql_procedure, register_user_rules,
+    validate_matcher_args,
 };
 pub use engine::{LintEngine, LintReport, QueryViolation};
 pub use registry::{
