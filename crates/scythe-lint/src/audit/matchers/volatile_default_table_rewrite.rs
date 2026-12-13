@@ -173,7 +173,10 @@ fn unknown_volatility_call(ctx: &LintContext<'_>, column: &ColumnDef, functions:
 }
 
 fn is_known_non_volatile(ctx: &LintContext<'_>, functions: &Functions, call: &Call) -> bool {
-    functions.non_volatile.contains(&call.name) || ctx.file.non_volatile_function_created_earlier(&call.written)
+    functions.non_volatile.contains(&call.name)
+        || ctx
+            .file
+            .non_volatile_function_created_earlier(&call.written, call.args.as_ref())
 }
 
 fn default_of(column: &ColumnDef) -> Option<&Expr> {
@@ -673,6 +676,240 @@ mod tests {
         let create = "CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref' $$;";
         let sql = with_function(&format!("BEGIN;\nSAVEPOINT s;\n{create}\nROLLBACK TO s;"));
         assert_eq!(unknown(&sql).len(), 1);
+    }
+
+    fn create(signature: &str, behavior: &str) -> String {
+        format!("CREATE FUNCTION {signature} RETURNS text LANGUAGE sql {behavior} AS $$ SELECT 'ref' $$;")
+    }
+
+    /// The functions called by the unknown-volatility findings of the `ALTER
+    /// TABLE` that gives a column the default `call()`, after the `setup`
+    /// statements.
+    fn reported_calls(setup: &[String], call: &str) -> Vec<String> {
+        let sql = format!(
+            "{}\nALTER TABLE events ADD COLUMN external_id text DEFAULT {call};",
+            setup.join("\n")
+        );
+        unknown(&sql).into_iter().map(|(_, _, function)| function).collect()
+    }
+
+    /// Check each `(setup, call, reported)`: the default `call` is reported as
+    /// being of unknown volatility exactly when `reported`.
+    fn assert_reported(cases: &[(Vec<String>, &str, bool)]) {
+        for (setup, call, reported) in cases {
+            let expected: Vec<String> = if *reported {
+                vec![call.split('(').next().unwrap().rsplit('.').next().unwrap().to_string()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(reported_calls(setup, call), expected, "{setup:?} then {call}");
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_judges_an_overloaded_function_by_the_argument_count() {
+        let mixed = vec![create("make_ref()", "IMMUTABLE"), create("make_ref(a int)", "VOLATILE")];
+        let stable = vec![create("make_ref()", "STABLE"), create("make_ref(a int)", "IMMUTABLE")];
+        assert_reported(&[
+            (mixed.clone(), "make_ref()", false),
+            (mixed.clone(), "make_ref(1)", true),
+            (mixed.clone(), "make_ref(1, 2)", true),
+            (mixed.clone(), "make_ref(seed => 1)", true),
+            (stable.clone(), "make_ref()", false),
+            (stable.clone(), "make_ref(1)", false),
+            (stable, "make_ref(seed => 1)", false),
+        ]);
+    }
+
+    #[test]
+    fn unknown_volatility_tells_overloads_of_one_arity_apart_by_the_cast_types() {
+        let mixed = vec![
+            create("make_ref(a int)", "STABLE"),
+            create("make_ref(a text)", "VOLATILE"),
+        ];
+        let stable = vec![
+            create("make_ref(a int)", "STABLE"),
+            create("make_ref(a text)", "IMMUTABLE"),
+        ];
+        assert_reported(&[
+            (mixed.clone(), "make_ref(1::int)", false),
+            (mixed.clone(), "make_ref(CAST(1 AS integer))", false),
+            (mixed.clone(), "make_ref('a'::text)", true),
+            (mixed.clone(), "make_ref('a'::varchar)", true),
+            (mixed.clone(), "make_ref(1)", true),
+            (mixed, "make_ref('a')", true),
+            (stable.clone(), "make_ref(1)", false),
+            (stable, "make_ref('a'::text)", false),
+        ]);
+    }
+
+    #[test]
+    fn unknown_volatility_counts_default_and_variadic_arguments() {
+        let defaults = vec![
+            create("make_ref(a int, b text DEFAULT 'x')", "STABLE"),
+            create("make_ref(a int, b text, c text)", "VOLATILE"),
+        ];
+        let variadic = vec![create("make_ref(VARIADIC parts text[])", "IMMUTABLE")];
+        assert_reported(&[
+            (defaults.clone(), "make_ref(1)", false),
+            (defaults.clone(), "make_ref(1, 'x')", false),
+            (defaults.clone(), "make_ref(1, 'x', 'y')", true),
+            (defaults, "make_ref()", true),
+            (variadic.clone(), "make_ref()", false),
+            (variadic, "make_ref('a', 'b', 'c')", false),
+        ]);
+    }
+
+    #[test]
+    fn unknown_volatility_follows_alter_function_volatility() {
+        let volatile = create("make_ref()", "VOLATILE");
+        let immutable = create("make_ref()", "IMMUTABLE");
+        let alter = |action: &str| format!("ALTER FUNCTION make_ref() {action};");
+        assert_reported(&[
+            (vec![volatile.clone(), alter("IMMUTABLE")], "make_ref()", false),
+            (vec![volatile.clone(), alter("STABLE")], "make_ref()", false),
+            (vec![volatile.clone(), alter("STABLE STRICT")], "make_ref()", false),
+            (vec![volatile, alter("STRICT")], "make_ref()", true),
+            (vec![immutable.clone(), alter("VOLATILE")], "make_ref()", true),
+            (vec![immutable.clone(), alter("VOLATILE STRICT")], "make_ref()", true),
+            (vec![immutable.clone(), alter("STRICT")], "make_ref()", false),
+            (vec![immutable.clone(), alter("SECURITY DEFINER")], "make_ref()", false),
+            (
+                vec![immutable, "ALTER FUNCTION make_ref() OWNER TO app;".to_string()],
+                "make_ref()",
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn unknown_volatility_applies_alter_function_to_the_overload_it_names() {
+        let overloads = [create("make_ref()", "VOLATILE"), create("make_ref(a int)", "VOLATILE")];
+        for signature in ["int", "a integer", "int4", "OUT x text, INOUT a int"] {
+            let mut setup = overloads.to_vec();
+            setup.push(format!("ALTER FUNCTION make_ref({signature}) STABLE;"));
+            assert_reported(&[(setup.clone(), "make_ref(1)", false), (setup, "make_ref()", true)]);
+        }
+    }
+
+    #[test]
+    fn unknown_volatility_does_not_know_a_function_altered_but_not_created_by_the_file() {
+        assert_reported(&[(
+            vec!["ALTER FUNCTION make_ref() IMMUTABLE;".to_string()],
+            "make_ref()",
+            true,
+        )]);
+    }
+
+    #[test]
+    fn unknown_volatility_takes_back_an_alter_function_that_was_rolled_back() {
+        let setup = vec![
+            create("make_ref()", "VOLATILE"),
+            "BEGIN;\nSAVEPOINT s;\nALTER FUNCTION make_ref() IMMUTABLE;\nROLLBACK TO s;".to_string(),
+        ];
+        assert_reported(&[(setup, "make_ref()", true)]);
+    }
+
+    #[test]
+    fn unknown_volatility_follows_alter_function_rename() {
+        let immutable = create("make_ref()", "IMMUTABLE");
+        let overloaded = vec![
+            immutable.clone(),
+            create("make_ref(a int)", "VOLATILE"),
+            "ALTER FUNCTION make_ref(int) RENAME TO other_ref;".to_string(),
+        ];
+        assert_reported(&[
+            (
+                vec![
+                    immutable.clone(),
+                    "ALTER FUNCTION make_ref() RENAME TO other_ref;".to_string(),
+                ],
+                "make_ref()",
+                true,
+            ),
+            (
+                vec![immutable, "ALTER FUNCTION make_ref() RENAME TO other_ref;".to_string()],
+                "other_ref()",
+                false,
+            ),
+            (overloaded.clone(), "make_ref()", false),
+            (overloaded.clone(), "make_ref(1)", true),
+            (overloaded, "other_ref(1)", true),
+        ]);
+    }
+
+    #[test]
+    fn unknown_volatility_follows_alter_function_set_schema() {
+        let setup = vec![
+            create("make_ref()", "IMMUTABLE"),
+            "ALTER FUNCTION make_ref() SET SCHEMA billing;".to_string(),
+        ];
+        assert_reported(&[
+            (setup.clone(), "make_ref()", true),
+            (setup.clone(), "public.make_ref()", true),
+            (setup.clone(), "other.make_ref()", true),
+            (setup, "billing.make_ref()", false),
+        ]);
+    }
+
+    #[test]
+    fn unknown_volatility_drops_only_the_overload_a_drop_function_names() {
+        let both = [
+            create("make_ref()", "IMMUTABLE"),
+            create("make_ref(a int)", "IMMUTABLE"),
+        ];
+        for signature in ["int", "a integer"] {
+            let mut setup = both.to_vec();
+            setup.push(format!("DROP FUNCTION make_ref({signature});"));
+            assert_reported(&[(setup.clone(), "make_ref(1)", true), (setup, "make_ref()", false)]);
+        }
+        let mut dropped_all = both.to_vec();
+        dropped_all.push("DROP FUNCTION make_ref();\nDROP FUNCTION make_ref(int);".to_string());
+        assert_reported(&[
+            (dropped_all.clone(), "make_ref(1)", true),
+            (dropped_all, "make_ref()", true),
+        ]);
+    }
+
+    #[test]
+    fn unknown_volatility_replaces_only_the_overload_a_create_or_replace_names() {
+        let replace = |behavior: &str| {
+            format!("CREATE OR REPLACE FUNCTION make_ref() RETURNS text LANGUAGE sql {behavior} AS $$ SELECT 'ref' $$;")
+        };
+        let overloads =
+            |behavior: &str, other: &str| vec![create("make_ref()", behavior), create("make_ref(a int)", other)];
+        let mut now_stable = overloads("VOLATILE", "IMMUTABLE");
+        now_stable.push(replace("IMMUTABLE"));
+        let mut now_volatile = overloads("IMMUTABLE", "IMMUTABLE");
+        now_volatile.push(replace("VOLATILE"));
+        assert_reported(&[
+            (now_stable.clone(), "make_ref()", false),
+            (now_stable, "make_ref(1)", false),
+            (now_volatile.clone(), "make_ref()", true),
+            (now_volatile, "make_ref(1)", false),
+        ]);
+    }
+
+    #[test]
+    fn unknown_volatility_respects_the_schema_of_a_qualified_call() {
+        let billing_stable = vec![
+            create("billing.make_ref()", "IMMUTABLE"),
+            create("make_ref()", "VOLATILE"),
+        ];
+        let billing_volatile = vec![
+            create("billing.make_ref()", "VOLATILE"),
+            create("make_ref()", "IMMUTABLE"),
+        ];
+        assert_reported(&[
+            (billing_stable.clone(), "billing.make_ref()", false),
+            (billing_stable.clone(), "make_ref()", true),
+            (billing_stable.clone(), "public.make_ref()", true),
+            (billing_stable, "other.make_ref()", true),
+            (billing_volatile.clone(), "billing.make_ref()", true),
+            (billing_volatile.clone(), "make_ref()", false),
+            (billing_volatile.clone(), "public.make_ref()", false),
+            (billing_volatile, "other.make_ref()", true),
+        ]);
     }
 
     #[test]

@@ -20,8 +20,9 @@
 //!   `CREATE INDEX`, a `TRUNCATE` or a `LOCK TABLE` on a table the file did not
 //!   create holds in the transaction until its bulk data changes run
 //!   ([`FileContext::lock_held_before`]);
-//! - the functions the file created, and whether it declared them `IMMUTABLE`
-//!   or `STABLE` ([`FileContext::non_volatile_function_created_before`]).
+//! - the functions the file created, by name and signature, and whether they
+//!   are `IMMUTABLE` or `STABLE`, as `CREATE FUNCTION` declared them and `ALTER
+//!   FUNCTION` changed them ([`FileContext::non_volatile_function_created_before`]).
 //!
 //! A migration file with a dbmate (`-- migrate:up`, `-- migrate:down`), goose
 //! (`-- +goose Up`, `-- +goose Down`), sql-migrate (`-- +migrate Up`,
@@ -56,6 +57,7 @@
 //! answered from its first two tokens unless it can be such a statement.
 
 mod facts;
+mod functions;
 mod machine;
 mod markers;
 mod names;
@@ -68,6 +70,7 @@ use scythe_core::maintenance::MaintenanceKind;
 use sqlparser::ast::{Ident, ObjectName};
 
 pub use facts::{AddedEnumValue, TableColumn};
+pub use functions::CallArgs;
 pub use markers::MigrationTransaction;
 pub use names::{ObjectKey, QualifiedName, SearchPath};
 pub use transaction_events::{BulkDataChange, bulk_data_change};
@@ -346,15 +349,25 @@ impl FileContext {
         self.facts.proves_not_null(&state.at(index), &key, column, dropped)
     }
 
-    /// Whether a function named `name` was created before statement `index`
-    /// (by `CREATE FUNCTION`, not dropped or rolled back since) and every
-    /// function of that name the file created is declared `IMMUTABLE` or
-    /// `STABLE`. A function created without a volatility is `VOLATILE`.
-    pub fn non_volatile_function_created_before(&self, name: &ObjectName, index: usize) -> bool {
+    /// Whether a call at statement `index` to the function `name` is to one the
+    /// file created before (by `CREATE FUNCTION`, not dropped, replaced or
+    /// rolled back since) that is `IMMUTABLE` or `STABLE`, whether declared so
+    /// by its `CREATE` or made so by an `ALTER FUNCTION`. A function created
+    /// without a volatility is `VOLATILE`. `args` are the call's arguments when
+    /// they are known: the overload they select is the one judged, and when
+    /// several overloads take them every one must be non-volatile. Without
+    /// `args` every overload of the name must be. A qualified `name` is judged
+    /// by the functions of that schema only.
+    pub fn non_volatile_function_created_before(
+        &self,
+        name: &ObjectName,
+        args: Option<&CallArgs>,
+        index: usize,
+    ) -> bool {
         let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
             return false;
         };
-        self.facts.creates_non_volatile_function(&state.at(index), &key)
+        self.facts.creates_non_volatile_function(&state.at(index), &key, args)
     }
 
     /// The statement whose lock the transaction of statement `index` holds
@@ -470,10 +483,11 @@ impl<'a> StatementScope<'a> {
         self.file.check_proves_not_null(table, column, dropped, self.index)
     }
 
-    /// Whether the file created a function named `name` earlier and declared it
-    /// `IMMUTABLE` or `STABLE` ([`FileContext::non_volatile_function_created_before`]).
-    pub fn non_volatile_function_created_earlier(&self, name: &ObjectName) -> bool {
-        self.file.non_volatile_function_created_before(name, self.index)
+    /// Whether a call to the function `name` with arguments `args` is to one
+    /// the file created earlier that is `IMMUTABLE` or `STABLE`
+    /// ([`FileContext::non_volatile_function_created_before`]).
+    pub fn non_volatile_function_created_earlier(&self, name: &ObjectName, args: Option<&CallArgs>) -> bool {
+        self.file.non_volatile_function_created_before(name, args, self.index)
     }
 
     /// The statement whose lock this statement's transaction holds
@@ -1998,6 +2012,30 @@ mod tests {
             names_of(file.columns_at(&name("diary"), 2, &catalog)),
             strings(&["id", "n"])
         );
+    }
+
+    const CREATE_IMMUTABLE: &str =
+        "CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref' $$";
+
+    #[test]
+    fn an_unread_alter_or_drop_of_a_function_makes_the_file_forget_it() {
+        let cases = [
+            ("ALTER ROUTINE make_ref() RENAME TO other_ref", false),
+            ("ALTER ROUTINE make_ref() VOLATILE", false),
+            ("DROP ROUTINE make_ref()", false),
+            ("DROP ROUTINE IF EXISTS billing.make_ref()", false),
+            ("ALTER ROUTINE other_ref() VOLATILE", true),
+            ("DROP ROUTINE other_ref()", true),
+        ];
+        for (unread, known) in cases {
+            assert_unparsed(unread);
+            let file = build_file_with_unparsed(&[CREATE_IMMUTABLE, unread, "SELECT 1"], PLAIN);
+            assert_eq!(
+                file.non_volatile_function_created_before(&name("make_ref"), None, 2),
+                known,
+                "{unread}"
+            );
+        }
     }
 
     #[test]

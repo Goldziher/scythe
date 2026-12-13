@@ -1,13 +1,17 @@
 //! Objects, columns and constraints that earlier statements of the file
 //! created, and the statement spans a rollback undoes.
 
+use std::ops::ControlFlow;
+
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, AlterType, AlterTypeOperation, AlterView, AlterViewOperation,
-    BinaryOperator, CheckConstraint, CreateFunction, CreateTable, CreateTableLikeKind, DataType, DropFunction, Expr,
-    FunctionBehavior, Ident, ObjectName, ObjectType, RenameTableNameKind, Statement, TableConstraint,
+    AlterColumnOperation, AlterFunction, AlterFunctionAction, AlterFunctionKind, AlterFunctionOperation,
+    AlterTableOperation, AlterType, AlterTypeOperation, AlterView, AlterViewOperation, BinaryOperator, CheckConstraint,
+    CreateFunction, CreateTable, CreateTableLikeKind, DataType, DropFunction, Expr, FunctionBehavior, FunctionDesc,
+    Ident, ObjectName, ObjectType, RenameTableNameKind, Statement, TableConstraint, Visit, Visitor,
 };
 
 use super::TransactionState;
+use super::functions::{CallArgs, Candidate, FunctionSignature, is_non_volatile_call};
 use super::names::{ObjectKey, QualifiedName, SearchPath};
 use super::statement_text::{Step, UnparsedEffect};
 use super::transaction_events::{self, TransactionEvent, populated_table};
@@ -238,34 +242,41 @@ pub(super) struct NotNullCheck {
     name: Option<String>,
     /// The case-folded names of the columns the check proves non-null.
     columns: Vec<String>,
+    /// The case-folded names of every column the expression refers to (the
+    /// columns it proves non-null included). PostgreSQL drops the constraint
+    /// when any of them is dropped.
+    referenced: Vec<String>,
     /// The constraint was added valid or has been validated since.
     validated: bool,
     pub(super) life: Lifetime,
 }
 
 impl NotNullCheck {
-    /// The check once the column `from` it proves non-null is named `to`, holding
-    /// from `life`.
+    /// The check once its column `from` is named `to`, holding from `life`.
     fn with_renamed_column(&self, from: &str, to: &str, life: Lifetime) -> Self {
-        let columns = self
-            .columns
-            .iter()
-            .map(|column| if column == from { to.to_string() } else { column.clone() })
-            .collect();
+        let rename = |names: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .map(|column| if column == from { to.to_string() } else { column.clone() })
+                .collect()
+        };
         Self {
-            columns,
+            columns: rename(&self.columns),
+            referenced: rename(&self.referenced),
             life,
             ..self.clone()
         }
     }
 }
 
-/// A function created by a statement of the file.
+/// A function created by a statement of the file, one overload of its name.
 #[derive(Debug, Clone)]
 struct CreatedFunction {
     name: QualifiedName,
-    /// The statement declared the function `IMMUTABLE` or `STABLE`. A function
-    /// created without a volatility is `VOLATILE`.
+    signature: FunctionSignature,
+    /// The function is `IMMUTABLE` or `STABLE`: its `CREATE` declared it so, or
+    /// an `ALTER FUNCTION` since made it. A function created without a
+    /// volatility is `VOLATILE`.
     non_volatile: bool,
     life: Lifetime,
 }
@@ -341,6 +352,7 @@ impl Facts {
             }
             Statement::CreateFunction(create) => self.record_create_function(at, create),
             Statement::DropFunction(dropped) => self.drop_functions(at, dropped),
+            Statement::AlterFunction(alter) => self.alter_function(at, alter),
             Statement::AlterType(alter) => self.record_alter_type(at, alter),
             Statement::AlterView(alter) if alter.materialized => self.record_alter_materialized_view(at, alter),
             _ => {
@@ -361,6 +373,7 @@ impl Facts {
             }
             Step::Unparsed(UnparsedEffect::MovesType { name, schema }) => self.move_type_to_schema(at, name, schema),
             Step::Unparsed(UnparsedEffect::MovesUnknown { names }) => self.forget_names(at, names),
+            Step::Unparsed(UnparsedEffect::ChangesFunctions { names }) => self.forget_functions_named(at, names),
             Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
         }
     }
@@ -724,6 +737,7 @@ impl Facts {
                 .as_ref()
                 .map(|name| ObjectKey::from_ident(name).name().to_string()),
             columns,
+            referenced: referenced_columns(&check.expr),
             validated: !not_valid && check.enforced != Some(false),
             life: Lifetime::new(at),
         });
@@ -778,15 +792,26 @@ impl Facts {
         })
     }
 
-    /// `CREATE [OR REPLACE] FUNCTION`: remember the function and whether the
-    /// statement declared it `IMMUTABLE` or `STABLE`. A name the search path
-    /// cannot place is not recorded.
+    /// `CREATE [OR REPLACE] FUNCTION`: remember the function, its signature and
+    /// whether the statement declared it `IMMUTABLE` or `STABLE`. A function of
+    /// the same name and input argument types that the file created before is
+    /// replaced. A name the search path cannot place is not recorded.
     fn record_create_function(&mut self, at: &At<'_>, create: &CreateFunction) {
         let Some(name) = ObjectKey::from_object_name(&create.name).and_then(|key| at.path.resolve(&key)) else {
             return;
         };
+        let signature = FunctionSignature::from_args(create.args.as_deref());
+        for function in &mut self.functions {
+            if function.name == name
+                && function.signature.same_identity(&signature)
+                && function.life.visible_at(at.index, at.section)
+            {
+                function.life.remove(at.index);
+            }
+        }
         self.functions.push(CreatedFunction {
             name,
+            signature,
             non_volatile: matches!(
                 create.behavior,
                 Some(FunctionBehavior::Immutable | FunctionBehavior::Stable)
@@ -795,33 +820,88 @@ impl Facts {
         });
     }
 
-    /// `DROP FUNCTION`: every function of the dropped name goes, whichever
-    /// argument types the statement names.
+    /// `DROP FUNCTION`: the functions of each dropped name go; with an argument
+    /// list, only the one with those input argument types.
     fn drop_functions(&mut self, at: &At<'_>, dropped: &DropFunction) {
-        for key in dropped
-            .func_desc
-            .iter()
-            .filter_map(|function| ObjectKey::from_object_name(&function.name))
-        {
-            for function in &mut self.functions {
-                if function.life.visible_at(at.index, at.section) && at.path.refers_to(&key, &function.name) {
-                    function.life.remove(at.index);
-                }
+        for described in &dropped.func_desc {
+            for index in self.described_functions(at, described) {
+                self.functions[index].life.remove(at.index);
             }
         }
     }
 
-    /// Whether the file created a function that `key` refers to, which still
-    /// holds at `at`, and declared every one of that name `IMMUTABLE` or
-    /// `STABLE`. A function of an overloaded name that is not declared so makes
-    /// the name unknown.
-    pub(super) fn creates_non_volatile_function(&self, at: &At<'_>, key: &ObjectKey) -> bool {
-        let mut created = self
+    /// `ALTER FUNCTION`: a rename, a move to another schema or a new volatility
+    /// applies to the function the statement describes (every overload of the
+    /// name without an argument list), from the next statement on. An aggregate
+    /// and the other operations (owner, extension dependency, other actions)
+    /// change nothing the file tracks.
+    fn alter_function(&mut self, at: &At<'_>, alter: &AlterFunction) {
+        if !matches!(alter.kind, AlterFunctionKind::Function) {
+            return;
+        }
+        for index in self.described_functions(at, &alter.function) {
+            let Some(altered) = altered_function(&self.functions[index], &alter.operation) else {
+                continue;
+            };
+            self.functions[index].life.remove(at.index);
+            self.functions.push(CreatedFunction {
+                life: Lifetime::new(at),
+                ..altered
+            });
+        }
+    }
+
+    /// The indexes of the functions the file created that `described` names and
+    /// that hold at `at`.
+    fn described_functions(&self, at: &At<'_>, described: &FunctionDesc) -> Vec<usize> {
+        let Some(key) = ObjectKey::from_object_name(&described.name) else {
+            return Vec::new();
+        };
+        let signature = described
+            .args
+            .as_deref()
+            .map(|args| FunctionSignature::from_args(Some(args)));
+        self.functions
+            .iter()
+            .enumerate()
+            .filter(|(_, function)| {
+                function.life.visible_at(at.index, at.section)
+                    && at.path.refers_to(&key, &function.name)
+                    && signature
+                        .as_ref()
+                        .is_none_or(|signature| signature.same_identity(&function.signature))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// A statement the parser rejected that may have changed any function of
+    /// one of `names`: the file stops knowing those functions.
+    fn forget_functions_named(&mut self, at: &At<'_>, names: &[String]) {
+        for function in &mut self.functions {
+            if function.life.visible_at(at.index, at.section) && names.iter().any(|name| name == function.name.name()) {
+                function.life.remove(at.index);
+            }
+        }
+    }
+
+    /// Whether the file created the function a call to `key` means, which still
+    /// holds at `at`, and it is `IMMUTABLE` or `STABLE`. The functions of that
+    /// name (in the schema a qualified `key` names, in a schema of the search
+    /// path otherwise) are judged by the call's arguments when they are known
+    /// (`args`): the overload they select decides; when several overloads take
+    /// them, all must be non-volatile.
+    pub(super) fn creates_non_volatile_function(&self, at: &At<'_>, key: &ObjectKey, args: Option<&CallArgs>) -> bool {
+        let candidates: Vec<Candidate<'_>> = self
             .functions
             .iter()
             .filter(|function| function.life.visible_at(at.index, at.section) && at.path.refers_to(key, &function.name))
-            .peekable();
-        created.peek().is_some() && created.all(|function| function.non_volatile)
+            .map(|function| Candidate {
+                signature: &function.signature,
+                non_volatile: function.non_volatile,
+            })
+            .collect();
+        is_non_volatile_call(&candidates, args)
     }
 
     /// Record the lock a statement holds to the end of its transaction, or the
@@ -928,13 +1008,16 @@ impl Facts {
     }
 
     /// PostgreSQL drops the table constraints that involve a dropped column, so a
-    /// `CHECK` that proved `name` of `table` non-null no longer does; a renamed
-    /// column keeps the check under its new name.
+    /// `CHECK` that refers to `name` of `table` (whether or not it is the column
+    /// the check proves non-null) no longer holds; a renamed column keeps the
+    /// check under its new name.
     fn change_not_null_checks(&mut self, at: &At<'_>, table: &ObjectKey, name: &ObjectKey, change: &ColumnChange) {
         let mut renamed = Vec::new();
         for check in &mut self.not_null_checks {
-            let proves_column = check.columns.iter().any(|column| column == name.name());
-            if !proves_column || !check.life.visible_at(at.index, at.section) || !at.path.refers_to(table, &check.table)
+            let refers_to_column = check.referenced.iter().any(|column| column == name.name());
+            if !refers_to_column
+                || !check.life.visible_at(at.index, at.section)
+                || !at.path.refers_to(table, &check.table)
             {
                 continue;
             }
@@ -1361,10 +1444,68 @@ fn not_null_columns(expr: &Expr) -> Vec<String> {
     }
 }
 
+/// The case-folded names of the columns `expr` refers to, in source order,
+/// without repeats. A qualified reference (`t.col`) counts by its last part.
+fn referenced_columns(expr: &Expr) -> Vec<String> {
+    struct Columns(Vec<String>);
+
+    impl Visitor for Columns {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            let column = match expr {
+                Expr::Identifier(column) => Some(column),
+                Expr::CompoundIdentifier(parts) => parts.last(),
+                _ => None,
+            };
+            if let Some(column) = column {
+                let name = ObjectKey::from_ident(column).name().to_string();
+                if !self.0.contains(&name) {
+                    self.0.push(name);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut columns = Columns(Vec::new());
+    let _ = expr.visit(&mut columns);
+    columns.0
+}
+
 fn unparenthesized(expr: &Expr) -> &Expr {
     match expr {
         Expr::Nested(inner) => unparenthesized(inner),
         other => other,
+    }
+}
+
+/// The function `function` becomes under `operation`, or `None` when the
+/// operation changes nothing the file tracks about it.
+fn altered_function(function: &CreatedFunction, operation: &AlterFunctionOperation) -> Option<CreatedFunction> {
+    match operation {
+        AlterFunctionOperation::RenameTo { new_name } => Some(CreatedFunction {
+            name: function.name.renamed(ObjectKey::from_ident(new_name).name()),
+            ..function.clone()
+        }),
+        AlterFunctionOperation::SetSchema { schema_name } => {
+            let schema = ObjectKey::from_object_name(schema_name)?;
+            Some(CreatedFunction {
+                name: function.name.in_schema(schema.name()),
+                ..function.clone()
+            })
+        }
+        AlterFunctionOperation::Actions { actions, .. } => {
+            let behavior = actions.iter().rev().find_map(|action| match action {
+                AlterFunctionAction::Behavior(behavior) => Some(behavior),
+                _ => None,
+            })?;
+            Some(CreatedFunction {
+                non_volatile: matches!(behavior, FunctionBehavior::Immutable | FunctionBehavior::Stable),
+                ..function.clone()
+            })
+        }
+        AlterFunctionOperation::OwnerTo(_) | AlterFunctionOperation::DependsOnExtension { .. } => None,
     }
 }
 

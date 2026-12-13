@@ -4,7 +4,11 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, ObjectName, Visit, Visitor};
+use sqlparser::ast::{
+    DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Visit, Visitor,
+};
+
+use crate::audit::file_context::CallArgs;
 
 /// `matcher_args.<key>` as a list of lowercased strings; empty when the key is
 /// absent or is not an array of strings.
@@ -36,6 +40,37 @@ pub(super) struct Call {
     pub(super) name: String,
     /// The function's name as written, with its schema when it has one.
     pub(super) written: ObjectName,
+    /// The call's arguments, when its text states them all by position; `None`
+    /// for a call with a named argument, `*` or a subquery in place of a list.
+    pub(super) args: Option<CallArgs>,
+}
+
+/// The arguments of the call `function`, or `None` when they are not a plain
+/// positional list.
+fn call_args(function: &Function) -> Option<CallArgs> {
+    let list = match &function.args {
+        FunctionArguments::None => return Some(CallArgs::new([])),
+        FunctionArguments::List(list) => list,
+        FunctionArguments::Subquery(_) => return None,
+    };
+    let stated: Vec<Option<&DataType>> = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(stated_type(expr)),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    Some(CallArgs::new(stated))
+}
+
+/// The type an argument expression states: the target of an explicit cast.
+fn stated_type(expr: &Expr) -> Option<&DataType> {
+    match expr {
+        Expr::Cast { data_type, .. } => Some(data_type),
+        Expr::Nested(inner) => stated_type(inner),
+        _ => None,
+    }
 }
 
 /// The first call, at any depth of `expr` (inside a cast, an operator or
@@ -61,6 +96,7 @@ impl<F: Fn(&Call) -> bool> Visitor for CallFinder<F> {
             let call = Call {
                 name: name.to_ascii_lowercase(),
                 written: function.name.clone(),
+                args: call_args(function),
             };
             if (self.wanted)(&call) {
                 self.found = Some(call);
@@ -136,6 +172,37 @@ mod tests {
         let call = first_call_in(&expr("Public.Random()"), is_random).expect("a call");
         assert_eq!(call.name, "random");
         assert_eq!(call.written.to_string(), "Public.Random");
+    }
+
+    #[test]
+    fn first_call_in_reads_the_arguments_of_a_call() {
+        let args = |sql: &str| first_call_in(&expr(sql), is_random).expect("a call").args;
+        let data_type = |text: &str| {
+            Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(text)
+                .unwrap()
+                .parse_data_type()
+                .unwrap()
+        };
+        let known = |types: &[Option<&str>]| {
+            let parsed: Vec<Option<DataType>> = types.iter().map(|ty| ty.map(data_type)).collect();
+            Some(CallArgs::new(parsed.iter().map(Option::as_ref)))
+        };
+        assert_eq!(args("random()"), known(&[]));
+        assert_eq!(args("random(1, 'a')"), known(&[None, None]));
+        assert_eq!(
+            args("random(1::int, (x)::text, CAST(y AS bigint))"),
+            known(&[Some("int"), Some("text"), Some("bigint")])
+        );
+        assert_eq!(args("random(1::int, 2)"), known(&[Some("int"), None]));
+    }
+
+    #[test]
+    fn first_call_in_has_no_arguments_for_a_call_that_does_not_list_them_by_position() {
+        for sql in ["random(seed => 1)", "random(1, seed => 2)", "random(*)"] {
+            let call = first_call_in(&expr(sql), is_random).expect("a call");
+            assert_eq!(call.args, None, "{sql}");
+        }
     }
 
     #[test]

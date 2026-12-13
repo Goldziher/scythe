@@ -19,7 +19,10 @@
 //!
 //! PostgreSQL drops the table constraints that involve a column when it drops
 //! the column, so a check on a dropped column proves nothing about a column
-//! added later under the same name; a renamed column keeps its check.
+//! added later under the same name; this holds for every column the check's
+//! expression reads, not only the one it proves non-null (`CHECK (email IS NOT
+//! NULL AND length(name) > 3)` is gone once `name` is dropped). A renamed
+//! column keeps its check, whichever column of it was renamed.
 
 use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Ident, Statement};
 
@@ -242,6 +245,68 @@ mod tests {
                    ALTER TABLE accounts DROP COLUMN name;\n\
                    ALTER TABLE accounts ALTER COLUMN email SET NOT NULL;";
         assert_eq!(found(sql), email_of_accounts());
+    }
+
+    /// A validated check that proves `email` non-null and also reads `name`
+    /// (without proving it non-null), then `follow_up`, then `SET NOT NULL`.
+    fn found_after_check_reading_name(expression: &str, follow_up: &str) -> Vec<(String, String)> {
+        found(&format!(
+            "ALTER TABLE accounts ADD CONSTRAINT accounts_ok CHECK ({expression}) NOT VALID;\n\
+             ALTER TABLE accounts VALIDATE CONSTRAINT accounts_ok;\n\
+             {follow_up}\n\
+             {SET_NOT_NULL}"
+        ))
+    }
+
+    #[test]
+    fn fires_when_a_column_the_check_only_reads_was_dropped() {
+        for expression in [
+            "email IS NOT NULL AND length(name) > 3",
+            "email IS NOT NULL AND name <> ''",
+            "email IS NOT NULL AND (name IS NULL OR id > 0)",
+            "email IS NOT NULL AND accounts.name <> ''",
+            "email IS NOT NULL AND coalesce(name, 'x') <> 'y'",
+        ] {
+            assert_eq!(
+                found_after_check_reading_name(expression, "ALTER TABLE accounts DROP COLUMN name;"),
+                email_of_accounts(),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_when_a_column_the_check_does_not_read_was_dropped() {
+        for expression in ["email IS NOT NULL AND length(name) > 3", "email IS NOT NULL AND id > 0"] {
+            assert!(
+                found_after_check_reading_name(expression, "ALTER TABLE accounts DROP COLUMN phone;").is_empty(),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_when_a_column_the_check_only_reads_was_renamed() {
+        let found = found_after_check_reading_name(
+            "email IS NOT NULL AND length(name) > 3",
+            "ALTER TABLE accounts RENAME COLUMN name TO label;",
+        );
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn fires_when_a_renamed_column_the_check_reads_was_dropped_under_its_new_name() {
+        let follow_up = "ALTER TABLE accounts RENAME COLUMN name TO label;\nALTER TABLE accounts DROP COLUMN label;";
+        assert_eq!(
+            found_after_check_reading_name("email IS NOT NULL AND length(name) > 3", follow_up),
+            email_of_accounts()
+        );
+    }
+
+    #[test]
+    fn silent_when_the_drop_of_a_column_the_check_reads_was_rolled_back() {
+        let follow_up = "BEGIN;\nSAVEPOINT s;\nALTER TABLE accounts DROP COLUMN name;\nROLLBACK TO s;";
+        assert!(found_after_check_reading_name("email IS NOT NULL AND length(name) > 3", follow_up).is_empty());
     }
 
     #[test]

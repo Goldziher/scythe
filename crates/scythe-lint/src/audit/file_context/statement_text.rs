@@ -67,6 +67,12 @@ pub(super) enum UnparsedEffect {
     /// `names`, the bare names the statement mentions, to a schema the audit
     /// does not know. The search path is untouched.
     MovesUnknown { names: Vec<String> },
+    /// An `ALTER` or `DROP` of a function or routine the parser did not read
+    /// (`ALTER ROUTINE`, `DROP ROUTINE`, or a form of `ALTER FUNCTION` it
+    /// rejects). It may have renamed, moved, dropped or changed the volatility
+    /// of any function of one of `names`, the bare names the statement
+    /// mentions. The search path is untouched.
+    ChangesFunctions { names: Vec<String> },
 }
 
 /// The leading keywords of a statement that sets a session parameter or runs
@@ -100,6 +106,9 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
     let words: Vec<&str> = tokens[..end].iter().map(String::as_str).collect();
     if let Some(moved) = moves_object(&words) {
         return moved;
+    }
+    if let Some(changed) = changes_functions(&words) {
+        return changed;
     }
     if may_change_search_path(&words) {
         UnparsedEffect::SearchPathMayChange
@@ -175,6 +184,18 @@ fn moves_object(words: &[&str]) -> Option<UnparsedEffect> {
     Some(moves_exactly(words).unwrap_or_else(|| UnparsedEffect::MovesUnknown {
         names: mentioned_names(rest),
     }))
+}
+
+/// `ALTER | DROP FUNCTION | ROUTINE ...`: the functions it may change, every
+/// name it mentions. A parsed `ALTER FUNCTION` and `DROP FUNCTION` are read
+/// exactly instead, so this is the text of what the parser rejected.
+fn changes_functions(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["ALTER" | "DROP", "FUNCTION" | "ROUTINE", rest @ ..] = words else {
+        return None;
+    };
+    Some(UnparsedEffect::ChangesFunctions {
+        names: mentioned_names(rest),
+    })
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema` and `ALTER TYPE name
@@ -501,7 +522,6 @@ mod tests {
             "ALTER DATABASE reports SET search_path = archive",
             "ALTER DATABASE reports RENAME TO archive",
             "ALTER SYSTEM SET work_mem = '64MB'",
-            "ALTER FUNCTION f() SET SCHEMA archive",
             "ALTER SEQUENCE s SET SCHEMA archive",
             "ALTER VIEW v SET SCHEMA archive",
             "COMMENT ON TABLE t IS 'SELECT 1'",
@@ -639,6 +659,30 @@ mod tests {
             assert_eq!(
                 unparsed_effect(Some(text)),
                 UnparsedEffect::MovesUnknown {
+                    names: names.into_iter().map(str::to_string).collect()
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unread_alter_or_drop_of_a_function_may_change_every_name_it_mentions() {
+        let cases = [
+            (
+                "ALTER ROUTINE make_ref(int) IMMUTABLE",
+                vec!["make_ref", "int", "immutable"],
+            ),
+            ("DROP ROUTINE IF EXISTS billing.make_ref", vec!["billing", "make_ref"]),
+            (
+                "alter function \"Make_Ref\" rename to other",
+                vec!["Make_Ref", "rename", "to", "other"],
+            ),
+        ];
+        for (text, names) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::ChangesFunctions {
                     names: names.into_iter().map(str::to_string).collect()
                 },
                 "{text}"

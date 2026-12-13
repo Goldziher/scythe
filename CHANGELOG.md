@@ -113,8 +113,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under `ACCESS EXCLUSIVE` (issue #337). Not reported on a table the file created while it holds no
   rows, nor after the file added and validated a `CHECK (col IS NOT NULL)` constraint (alone or joined by
   `AND`), which PostgreSQL 12 and later use to skip the scan; a check that is still `NOT VALID`, was
-  dropped or rolled back, or is dropped by the same statement does not count. `DROP COLUMN` of the column
-  ends the check and `RENAME COLUMN` carries it to the new name. The message offers a one-statement
+  dropped or rolled back, or is dropped by the same statement does not count. `DROP COLUMN` of any column
+  the check's expression reads (not only the one it proves non-null: `CHECK (email IS NOT NULL AND
+  length(name) > 3)` is gone once `name` is dropped, as PostgreSQL drops it) ends the check, and
+  `RENAME COLUMN` of any of them carries it to the new name. The message offers a one-statement
   `ADD COLUMN ... NOT NULL DEFAULT <constant>` for a new column and the PostgreSQL 18 `NOT NULL ... NOT
   VALID` route. Fires under `scythe lint` too, where the file is not known.
 - SC-MIG25 volatile-default-table-rewrite (error): `ALTER TABLE ... ADD COLUMN` with a `DEFAULT` that calls a
@@ -128,7 +130,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lower()`, `md5()`, `to_jsonb()`, ...) and not created earlier in the file as `IMMUTABLE` or `STABLE`
   (issue #338). PostgreSQL treats a user function as `VOLATILE` unless declared otherwise, and a volatile
   default rewrites the table. It is the same matcher as SC-MIG25 with `mode = "unknown_volatility"`. Under
-  `scythe lint` there is no file context, so a function created in the file counts as unknown.
+  `scythe lint` there is no file context, so a function created in the file counts as unknown. Functions
+  the file created are tracked by schema and signature: a call is judged by the overload its argument count
+  selects (defaults and `VARIADIC` counted), overloads of one arity are told apart by explicit casts
+  (`f(x::int)`), and when the call does not settle it (a named argument, an untyped literal) every
+  overload that could take it must be `IMMUTABLE` or `STABLE`. `CREATE OR REPLACE` replaces only the
+  overload of the same input types, `ALTER FUNCTION ... IMMUTABLE | STABLE | VOLATILE`, `RENAME TO` and
+  `SET SCHEMA` and `DROP FUNCTION f(types)` follow the overload they name, and an `ALTER` or `DROP` of a
+  function or routine the parser cannot read (`ALTER ROUTINE`, `DROP ROUTINE`) makes the file forget every
+  function of the names it mentions. A qualified call (`billing.f()`) is judged only by functions of that
+  schema. Not followed: `ALTER ... DEPENDS ON EXTENSION`, ownership changes, implicit argument
+  conversions between overloads of one arity, and `pg_catalog` functions the file shadows.
 - `FileContext` also tracks the validated `CHECK (col IS NOT NULL)` constraints, the functions the file
   created and the locks and bulk data changes of a transaction (`FileContext::check_proves_not_null`,
   `FileContext::lock_held_before`, `FileContext::non_volatile_function_created_before`, and the
