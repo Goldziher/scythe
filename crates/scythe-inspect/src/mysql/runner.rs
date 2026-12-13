@@ -17,6 +17,13 @@ use scythe_lint::reporters::Finding;
 use crate::error::InspectError;
 use crate::spec::CheckSpec;
 
+/// Opens the transaction every check runs in. Read-only, so a check cannot
+/// write; the server refuses a write with error 1792.
+const START_READ_ONLY: &str = "START TRANSACTION READ ONLY";
+
+/// Ends the check's transaction. Always a rollback: a check never commits.
+const END_TRANSACTION: &str = "ROLLBACK";
+
 /// Compiled once on first use; `{var}` placeholder regex shared by every
 /// message render call.
 fn placeholder_regex() -> &'static Regex {
@@ -131,6 +138,9 @@ fn render_message(template: &str, bindings: &RowBindings, check_id: &str) -> Res
 /// Execute `spec.sql` against `conn` and return one `(Finding, bindings)`
 /// pair per result row.
 ///
+/// The check runs in its own `START TRANSACTION READ ONLY` transaction, rolled
+/// back when it ends, so it cannot write.
+///
 /// `conn` is `&mut` — unlike `tokio_postgres::Client`, `mysql_async::Conn` is
 /// an exclusively-owned stream and every query needs mutable access to it.
 ///
@@ -147,11 +157,16 @@ pub async fn run_check_with_bindings(
     conn: &mut Conn,
     spec: &CheckSpec,
 ) -> Result<Vec<(Finding, HashMap<String, String>)>, InspectError> {
-    let rows: Vec<Row> = conn.query(spec.sql.as_str()).await.map_err(|e| InspectError::Query {
+    let query_error = |source: mysql_async::Error| InspectError::Query {
         engine: "mysql",
         check_id: spec.id.clone(),
-        source: Box::new(e),
-    })?;
+        source: Box::new(source),
+    };
+    conn.query_drop(START_READ_ONLY).await.map_err(query_error)?;
+    let outcome: Result<Vec<Row>, mysql_async::Error> = conn.query(spec.sql.as_str()).await;
+    let end = conn.query_drop(END_TRANSACTION).await.map_err(query_error);
+    let rows = outcome.map_err(query_error)?;
+    end?;
 
     let mut pairs = Vec::with_capacity(rows.len());
 

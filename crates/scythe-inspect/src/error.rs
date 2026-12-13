@@ -34,8 +34,10 @@ impl std::fmt::Display for SchemaExecutionErrorCategory {
 /// Render an error together with its full `source()` chain.
 ///
 /// `tokio_postgres::Error` displays as a bare `"db error"` — the SQLSTATE and
-/// the server's message live further down the chain, so anything user-facing
-/// must walk it or the report says nothing actionable.
+/// the server's message live further down the chain. For a raw driver error,
+/// walk it with this function. An [`InspectError::Connect`] or
+/// [`InspectError::Query`] already does so in its `Display`, so its
+/// `to_string()` is complete and must not be passed through here again.
 pub fn error_chain(error: &dyn std::error::Error) -> String {
     let mut rendered = error.to_string();
     let mut cause = error.source();

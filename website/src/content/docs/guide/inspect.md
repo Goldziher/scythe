@@ -40,9 +40,9 @@ Scythe ships 27 PostgreSQL checks across three categories (`performance`, `secur
 
 | ID | Name | Category | Severity | Detection |
 |---|---|---|---|---|
-| SC-INS01 | missing-fk-index | performance | warn | Foreign-key columns with no covering index (valid, not partial, btree or hash, leading with the foreign-key columns) — every join through the constraint forces a sequential scan. |
+| SC-INS01 | missing-fk-index | performance | warn | Foreign-key columns with no covering index (valid, not partial, btree or hash, leading with the foreign-key columns; a partitioned table is reported once, not once per partition) — every join through the constraint forces a sequential scan. |
 | SC-INS02 | policy-exists-rls-disabled | security | error | Table has `CREATE POLICY` definitions but `ROW LEVEL SECURITY` is disabled — policies never apply. |
-| SC-INS03 | duplicate-index | performance | warn | Two or more indexes on the same table have identical definitions modulo name — wasted writes and storage. |
+| SC-INS03 | duplicate-index | performance | warn | Two or more indexes on the same table have identical definitions modulo name (same columns, operator classes, collations, sort options, expressions, predicate, `INCLUDE` columns and storage options) — wasted writes and storage. |
 | SC-INS04 | no-primary-key | reliability | warn | Ordinary table with no `PRIMARY KEY` — breaks logical replication and index-based joins. |
 | SC-INS05 | rls-enabled-no-policy | security | warn | `ROW LEVEL SECURITY` is on but no policies exist — table is unreadable to non-owners (default-deny). |
 | SC-INS06 | multiple-permissive-policies | performance | warn | Two or more `PERMISSIVE` policies for the same table/role/command — each adds an OR to every row filter. |
@@ -51,7 +51,7 @@ Scythe ships 27 PostgreSQL checks across three categories (`performance`, `secur
 | SC-INS09 | extension-in-public | security | warn | Extension installed in the `public` schema — widens search_path attack surface. |
 | SC-INS10 | rls-disabled-in-public | security | warn | Table in an API-exposed schema (`api_schemas`, default `public`) with RLS disabled — any role with SELECT reads every row. A partitioned table is reported once, as the parent. |
 | SC-INS11 | unlogged-table-in-prod | reliability | warn | `UNLOGGED` table — all data is discarded on crash or unclean shutdown. |
-| SC-INS12 | partition-without-default | reliability | warn | Partitioned table has no `DEFAULT` partition — out-of-range inserts fail at runtime. |
+| SC-INS12 | partition-without-default | reliability | warn | Range- or list-partitioned table has no `DEFAULT` partition — out-of-range inserts fail at runtime. Hash-partitioned tables are not reported: PostgreSQL does not allow a default partition on one. |
 | SC-INS13 | sequence-overflow-risk | reliability | warn | Sequence has consumed over 70% of its range — approaching overflow. |
 | SC-INS14 | invalid-index | reliability | error | Index left invalid or not ready by a failed `CREATE INDEX CONCURRENTLY` — costs writes, serves no reads. An index a build is still creating is skipped. |
 | SC-INS15 | unused-index | performance | warn | Index with no recorded scan over a long enough statistics window, excluding unique, primary-key, exclusion and constraint-backing indexes and the last index covering a foreign key. |
@@ -71,28 +71,38 @@ Scythe ships 27 PostgreSQL checks across three categories (`performance`, `secur
 Many of these checks follow detection ideas from the lint catalog of the splinter project; each is a
 clean-room reimplementation, and none copies its source. See `ATTRIBUTIONS.md`.
 
-Where a message or a remediation shows SQL, the objects in it are quoted the way PostgreSQL needs
+Where a message shows SQL, the objects in it are quoted the way PostgreSQL needs
 (`"Order Items"`, `"open write"`, `"uuid-ossp"`), so the statement can be pasted and run as it stands.
+A check's remediation is written for the rule, not for one finding: `scythe inspect --explain <ID>`
+prints it with its `{placeholders}` unfilled, and findings (human, JSON and SARIF) carry the message only.
 
 ### Read-only session
 
-`scythe inspect` guarantees that it writes nothing. It runs every check inside its own
-`BEGIN READ ONLY` transaction, rolled back when the check ends, and also sets
-`default_transaction_read_only = on` for the session. No startup parameter is sent, so connection
-poolers that reject unknown startup parameters still work. The server refuses any statement that
-would write, in a built-in or a user-defined check, and a check cannot switch the mode back: a
-transaction's read-only mode cannot be raised once it has run a query.
+`scythe inspect` writes nothing: the server refuses any statement that would write, in a built-in or
+a user-defined check.
+
+- **PostgreSQL.** Every check runs inside its own `BEGIN READ ONLY` transaction, rolled back when the
+  check ends, and the session also sets `default_transaction_read_only = on`. No startup parameter is
+  sent, so connection poolers that reject unknown startup parameters still work. A check cannot switch
+  the mode back: a transaction's read-only mode cannot be raised once it has run a query.
+- **MySQL and MariaDB.** The session is set to `SET SESSION TRANSACTION READ ONLY`, and every check
+  runs inside its own `START TRANSACTION READ ONLY`, rolled back when the check ends. The server
+  refuses a write with error 1792. A check that sends several statements in one query can end its
+  transaction with `COMMIT` and then write, so review a user-defined check before running it.
 
 That is all it guarantees. A function with an effect outside the transaction (for example
-`pg_terminate_backend()`, `pg_cancel_backend()` or `pg_advisory_lock()`) is not blocked, so review a
-user-defined check before running it.
+`pg_terminate_backend()`, `pg_cancel_backend()` or `pg_advisory_lock()` on PostgreSQL, `GET_LOCK()` on
+MySQL and MariaDB) is not blocked, so review a user-defined check before running it.
 
 ### Skipped checks
 
-A check that needs an extension the inspected database lacks (SC-INS20 and SC-INS21 need
-`plpgsql_check`) is skipped without a finding or a warning, and `scythe inspect` prints one note per
-reason on standard error, for example ``scythe-inspect: note: SC-INS20, SC-INS21 skipped: the
-`plpgsql_check` extension is not installed in the inspected database``. A clean report from a run that
+A check that cannot run against the inspected database is skipped without a finding or a warning, and
+`scythe inspect` prints one note per reason on standard error. Two things skip a check: an extension
+the database lacks (SC-INS20 and SC-INS21 need `plpgsql_check`) and a server older than the check
+needs (SC-INS07 needs PostgreSQL 15). For example ``scythe-inspect: note: SC-INS20, SC-INS21 skipped: the
+`plpgsql_check` extension is not installed in the inspected database`` or ``scythe-inspect: note: SC-INS07
+skipped: it needs PostgreSQL 15 or later, and the server is PostgreSQL 14``. `scythe lint` prints the same
+notes with a `scythe lint: note:` prefix. A check you turned off under `[inspect]` is not noted. A clean report from a run that
 skipped a check did not look at what the check covers. The note is on standard error because the
 `--format json` and `--format sarif` documents carry findings only; adding a skipped-checks entry to
 them would change their shape for every consumer.
@@ -170,7 +180,7 @@ role that can read the functions' tables. Configure it under `[inspect.plpgsql_c
 The extension is called once per function, shared by both checks. A function it fails on is reported by
 SC-INS21 at level `not checked`, with the reason, and does not hide the diagnostics of any other function.
 A trigger function used by several triggers is checked once, against one of its tables, and its findings
-name that table. The remediation of SC-INS20 re-runs the check with the function written as
+name that table. The remediation of SC-INS20 (shown by `--explain`) re-runs the check with the function written as
 `'schema.name(argument types)'::regprocedure`, the form PostgreSQL accepts (argument names are not part of
 it).
 
@@ -327,7 +337,8 @@ warning on standard error and skips the live inspection for that run, without co
 
 `scythe inspect --explain <CHECK_ID>` prints a check's full rationale
 without connecting to a database, for both canonical `SC-INS*` and
-user-defined `USER-INS-*` checks.
+user-defined `USER-INS-*` checks. The remediation is printed as written, with its `{placeholders}`
+(such as `{qualified_table}`) unfilled, because `--explain` describes the rule and no finding.
 
 ## CI integration
 

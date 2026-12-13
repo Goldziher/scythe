@@ -349,11 +349,13 @@ async fn check_function(
             ],
         )
         .await;
-    let release = match &diagnostics {
+    // A rollback leaves the savepoint defined: release it too, or the next
+    // function's savepoint nests under it.
+    let end = match &diagnostics {
         Ok(_) => format!("RELEASE SAVEPOINT {FUNCTION_SAVEPOINT}"),
-        Err(_) => format!("ROLLBACK TO SAVEPOINT {FUNCTION_SAVEPOINT}"),
+        Err(_) => format!("ROLLBACK TO SAVEPOINT {FUNCTION_SAVEPOINT}; RELEASE SAVEPOINT {FUNCTION_SAVEPOINT}"),
     };
-    client.batch_execute(&release).await.map_err(query_error(check_id))?;
+    client.batch_execute(&end).await.map_err(query_error(check_id))?;
     Ok(diagnostics
         .map(|rows| first_column(&rows))
         .map_err(|error| failure_detail(&error)))

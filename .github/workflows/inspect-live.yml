@@ -8,6 +8,8 @@ on:
       # Drift-rule default severities live here, and the live drift suite
       # asserts them.
       - "crates/scythe-lint/src/rules/drift.rs"
+      # The policy-expression analysis that decides the SC-INS17..19 verdicts.
+      - "crates/scythe-lint/src/audit/**"
       # `scythe lint`/`scythe check`'s own wiring of `[inspect]` -- config
       # parsing, `DATABASE_URL` fallback, mixed-engine block skipping -- lives
       # here and is exercised by the `live-cli` job below, not by anything in
@@ -22,6 +24,7 @@ on:
     paths:
       - "crates/scythe-inspect/**"
       - "crates/scythe-lint/src/rules/drift.rs"
+      - "crates/scythe-lint/src/audit/**"
       - "crates/scythe-cli/src/commands/lint_cmd.rs"
       - "crates/scythe-cli/src/commands/generate.rs"
       - "crates/scythe-cli/src/commands/inspect.rs"
@@ -66,7 +69,7 @@ jobs:
           --health-retries 5
       # mysql_live.rs sits beside the PostgreSQL live tests and gates on the
       # same `live-tests` feature, so this job compiles and runs it too. With
-      # no MySQL service its four env-requiring tests panic on a missing
+      # no MySQL service its env-requiring tests panic on a missing
       # SCYTHE_TEST_MYSQL_DATABASE_URL. Making them skip instead would be the
       # worse fix: an inspection that reports nothing because it never ran is
       # indistinguishable from a clean database, which is precisely what
@@ -109,10 +112,11 @@ jobs:
   # SC-INS20/SC-INS21 tests skip there. This job runs them for real: a Debian
   # `postgres` image already carries the PGDG apt repository, so the extension
   # installs from it into the running server. `--no-upgrade` leaves the package
-  # alone if the image already carries it, instead of replacing it. SCYTHE_REQUIRE_PLPGSQL_CHECK turns
-  # a missing extension into a failure instead of a skip, so this job cannot
-  # pass without having exercised the extension. Only pg_live.rs runs: the other
-  # live suites gain nothing from a second server.
+  # alone if the image already carries it, instead of replacing it.
+  # SCYTHE_REQUIRE_PLPGSQL_CHECK turns a missing extension into a failure
+  # instead of a skip, so this job cannot pass without having exercised the
+  # extension. Only pg_live.rs runs: the other live suites gain nothing from a
+  # second server.
   live-pg-plpgsql-check:
     name: live-pg-plpgsql-check-${{ matrix.postgres }}
     runs-on: ubuntu-latest

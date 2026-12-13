@@ -49,6 +49,14 @@ pub struct RunState {
 }
 
 impl RunState {
+    /// Record that `check_id` did not run, and why.
+    pub(super) fn skip(&mut self, check_id: &str, reason: String) {
+        self.skipped.push(SkippedCheck {
+            check_id: check_id.to_string(),
+            reason,
+        });
+    }
+
     /// The checks skipped so far, with the reason.
     pub fn into_skipped(self) -> Vec<SkippedCheck> {
         self.skipped
@@ -188,29 +196,6 @@ fn render_message(template: &str, bindings: &RowBindings, check_id: &str) -> Res
 
     output.push_str(&template[last_end..]);
     Ok(output)
-}
-
-/// Render the check's remediation text against the `bindings` of one of its
-/// findings, so the statement it suggests names that finding's objects, quoted.
-///
-/// `None` when the check has no remediation.
-///
-/// # Errors
-///
-/// [`InspectError::MessageBindingMissing`] if the remediation names a column the
-/// finding's bindings do not carry.
-pub fn render_remediation(
-    spec: &CheckSpec,
-    bindings: &HashMap<String, String>,
-) -> Result<Option<String>, InspectError> {
-    let bindings = RowBindings {
-        values: bindings.clone(),
-        unrenderable: HashMap::new(),
-    };
-    spec.remediation
-        .as_deref()
-        .map(|template| render_message(template, &bindings, &spec.id))
-        .transpose()
 }
 
 /// Whether the extension `name` is installed in the connected database.
@@ -506,48 +491,9 @@ mod tests {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
-    /// A policy with a space and a table with capitals read as the statement
-    /// that works, not as one that fails or names another object.
+    /// The message of SC-INS24 quotes a hyphenated extension name where it shows SQL.
     #[test]
-    fn remediation_renders_quoted_identifiers_exactly() {
-        let remediation = render_remediation(
-            &spec("SC-INS17"),
-            &bindings_of(&[
-                ("quoted_policy_name", "\"open write\""),
-                ("qualified_table", "app.\"Order Items\""),
-            ]),
-        )
-        .expect("renders")
-        .expect("SC-INS17 has a remediation");
-        assert_eq!(
-            remediation,
-            "Replace the tautology with a predicate that ties the row to the caller, for example \
-             `ALTER POLICY \"open write\" ON app.\"Order Items\" USING (owner_id = (select auth.uid()))`, \
-             or drop the policy."
-        );
-    }
-
-    #[test]
-    fn remediation_quotes_a_hyphenated_extension_name() {
-        let bindings = bindings_of(&[
-            ("quoted_extension_name", "\"uuid-ossp\""),
-            ("extension_name", "uuid-ossp"),
-        ]);
-        let remediation = render_remediation(&spec("SC-INS09"), &bindings)
-            .expect("renders")
-            .expect("SC-INS09 has a remediation");
-        assert!(
-            remediation.contains("DROP EXTENSION \"uuid-ossp\"; CREATE EXTENSION \"uuid-ossp\" SCHEMA extensions;"),
-            "{remediation}"
-        );
-
-        let update = render_remediation(&spec("SC-INS24"), &bindings)
-            .expect("renders")
-            .expect("SC-INS24 has a remediation");
-        assert!(
-            update.starts_with("Run `ALTER EXTENSION \"uuid-ossp\" UPDATE`"),
-            "{update}"
-        );
+    fn a_message_quotes_a_hyphenated_extension_name() {
         let message = render_message(
             &spec("SC-INS24").message,
             &RowBindings {
@@ -566,23 +512,6 @@ mod tests {
             message.ends_with("run `ALTER EXTENSION \"uuid-ossp\" UPDATE`"),
             "{message}"
         );
-    }
-
-    #[test]
-    fn remediation_errors_on_a_binding_the_finding_lacks() {
-        let error =
-            render_remediation(&spec("SC-INS17"), &bindings_of(&[("qualified_table", "app.notes")])).unwrap_err();
-        assert!(
-            matches!(&error, InspectError::MessageBindingMissing { binding, .. } if binding == "quoted_policy_name"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_check_without_remediation_renders_none() {
-        let mut check = spec("SC-INS17");
-        check.remediation = None;
-        assert_eq!(render_remediation(&check, &HashMap::new()).expect("renders"), None);
     }
 
     #[test]

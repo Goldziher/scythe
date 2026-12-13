@@ -248,6 +248,13 @@ impl DbDriver for PostgresDriver {
             if let Some(min_major) = spec.min_pg_version
                 && pg_version < min_major.saturating_mul(10_000)
             {
+                state.skip(
+                    &spec.id,
+                    format!(
+                        "it needs PostgreSQL {min_major} or later, and the server is PostgreSQL {}",
+                        pg_version / 10_000
+                    ),
+                );
                 continue;
             }
 
@@ -505,9 +512,8 @@ mod tests {
         );
     }
 
-    /// A remediation is printed by `--explain` and rendered against a finding by
-    /// [`runner::render_remediation`]: a placeholder no column supplies would
-    /// render as an error for every finding of the check.
+    /// A remediation is printed by `--explain` as written, and its placeholders
+    /// name the columns the check projects: one no column supplies is a typo.
     #[test]
     fn every_remediation_placeholder_is_a_column_the_check_projects() {
         let registry = CheckRegistry::canonical();

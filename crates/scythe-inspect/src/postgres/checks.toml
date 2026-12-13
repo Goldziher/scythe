@@ -51,6 +51,7 @@ JOIN pg_attribute att
        ON att.attrelid = c.conrelid
       AND att.attnum   = u.attnum
 WHERE c.contype = 'f'
+  AND c.conparentid = 0
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = cl.oid AND d.deptype = 'e')
   AND NOT EXISTS (
@@ -109,18 +110,25 @@ message = "`{schema_name}.{table_name}` has duplicate indexes with identical def
 explanation = "When two indexes share the same effective definition PostgreSQL maintains both on every write. The planner will only use one, so the duplicate provides no query benefit while doubling the write amplification and storage cost."
 remediation = "Identify which index name is referenced by constraints or used by the query planner (via `EXPLAIN`), keep that one, and `DROP INDEX CONCURRENTLY` the other."
 sql = """
-SELECT i.schemaname AS schema_name,
-       i.tablename  AS table_name,
-       array_agg(i.indexname ORDER BY i.indexname) AS duplicate_indexes
-FROM pg_indexes i
-JOIN pg_namespace n ON n.nspname = i.schemaname
-JOIN pg_class t     ON t.relnamespace = n.oid AND t.relname = i.tablename
-WHERE i.schemaname NOT IN ('pg_catalog', 'information_schema')
+SELECT n.nspname AS schema_name,
+       t.relname AS table_name,
+       array_agg(ic.relname ORDER BY ic.relname) AS duplicate_indexes
+FROM pg_index x
+JOIN pg_class ic    ON ic.oid = x.indexrelid
+JOIN pg_class t     ON t.oid = x.indrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND t.relkind IN ('r', 'm', 'p')
+  AND ic.relkind IN ('i', 'I')
   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.deptype = 'e')
-GROUP BY i.schemaname, i.tablename,
-         regexp_replace(i.indexdef, ' INDEX [^ ]+ ON ', ' INDEX <name> ON ')
+GROUP BY n.nspname, t.relname, x.indrelid, ic.relam,
+         x.indkey::text, x.indclass::text, x.indcollation::text, x.indoption::text,
+         x.indnkeyatts, x.indisunique,
+         to_jsonb(x) ->> 'indnullsnotdistinct',
+         pg_get_expr(x.indexprs, x.indrelid), pg_get_expr(x.indpred, x.indrelid),
+         ic.reloptions::text
 HAVING count(*) > 1
-ORDER BY i.schemaname, i.tablename
+ORDER BY n.nspname, t.relname
 """
 
 [[check]]
@@ -402,7 +410,7 @@ schema_binding = "schema_name"
 min_pg_version = 12
 description = "partitioned table lacks a DEFAULT partition — out-of-range inserts will raise an error instead of routing safely"
 message = "partitioned table `{schema_name}.{parent_table}` has no DEFAULT partition — out-of-range inserts will fail with \"no partition of relation found for row\"; create one with `CREATE TABLE {qualified_default_partition} PARTITION OF {qualified_table} DEFAULT`"
-explanation = "A partitioned table without a DEFAULT partition rejects any INSERT whose key value does not match an existing partition bound. This turns routine data — such as a future date or an unknown category value — into a hard error that surfaces only at runtime, often in production under load. A DEFAULT partition provides a safe catch-all that absorbs the overflow without data loss."
+explanation = "A partitioned table without a DEFAULT partition rejects any INSERT whose key value does not match an existing partition bound. This turns routine data — such as a future date or an unknown category value — into a hard error that surfaces only at runtime, often in production under load. A DEFAULT partition provides a safe catch-all that absorbs the overflow without data loss. Hash-partitioned tables are not reported: PostgreSQL does not allow a default partition on one, and a complete set of hash partitions accepts every key."
 remediation = "Create a DEFAULT partition with `CREATE TABLE {qualified_default_partition} PARTITION OF {qualified_table} DEFAULT`. Existing rows that fall outside all current partition bounds will not be automatically moved; run `INSERT INTO ... SELECT` to backfill if needed."
 sql = """
 SELECT n.nspname    AS schema_name,
@@ -411,7 +419,9 @@ SELECT n.nspname    AS schema_name,
        format('%I.%I', n.nspname, parent.relname || '_default') AS qualified_default_partition
 FROM pg_class parent
 JOIN pg_namespace n ON n.oid = parent.relnamespace
+JOIN pg_partitioned_table pt ON pt.partrelid = parent.oid
 WHERE parent.relkind = 'p'
+  AND pt.partstrat <> 'h'
   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = parent.oid AND d.deptype = 'e')
   AND NOT EXISTS (

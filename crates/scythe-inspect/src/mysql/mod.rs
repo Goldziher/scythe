@@ -47,6 +47,17 @@
 //!   DEFINER` search-path pinning) were deliberately left unimplemented
 //!   rather than guessed at.
 
+//! # Read-only guarantee
+//!
+//! [`MySqlDriver`] sets `SET SESSION TRANSACTION READ ONLY` once connected and
+//! runs every check inside its own `START TRANSACTION READ ONLY` transaction,
+//! rolled back when the check ends. A statement that writes, in a built-in or
+//! a user-defined check, is refused by the server (error 1792). This does not
+//! make every statement harmless: a check that sends several statements in
+//! one query can end its transaction with `COMMIT` and write afterwards, and
+//! functions with effects outside the transaction (`GET_LOCK`, `SLEEP`) are
+//! not blocked, so only run checks you trust.
+
 pub mod runner;
 pub mod types;
 
@@ -396,10 +407,16 @@ impl DbDriver for MySqlDriver {
             engine: "mysql",
             source: Box::new(mysql_async::Error::from(e)),
         })?;
-        let conn = Conn::new(opts).await.map_err(|e| InspectError::Connect {
+        let mut conn = Conn::new(opts).await.map_err(|e| InspectError::Connect {
             engine: "mysql",
             source: Box::new(e),
         })?;
+        conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+            .await
+            .map_err(|e| InspectError::Connect {
+                engine: "mysql",
+                source: Box::new(e),
+            })?;
         self.conn = Some(conn);
         Ok(())
     }

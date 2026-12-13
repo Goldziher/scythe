@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use scythe_inspect::parse_inspect_section;
+use scythe_inspect::{parse_inspect_section, skipped_notes};
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::sqruff_adapter;
 use scythe_lint::types::Severity;
@@ -1034,7 +1034,14 @@ fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_overrid
             return Vec::new();
         }
         match driver.run_all().await {
-            Ok(f) => f,
+            Ok(f) => {
+                // A skipped check found nothing because it did not look; say so
+                // on stderr, as `scythe inspect` does.
+                for note in skipped_notes(driver.skipped_checks()) {
+                    eprintln!("scythe lint: note: {note}");
+                }
+                f
+            }
             Err(e) => {
                 eprintln!("scythe lint: warning: inspect checks failed: {e}");
                 Vec::new()

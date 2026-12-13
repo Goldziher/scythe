@@ -24,7 +24,7 @@
 //!
 //! ## PG-version compatibility
 //!
-//! The full matrix is PG 12, 14, 16, 17.  Most checks use `pg_catalog` tables
+//! The full matrix is PG 12, 14, 16, 17, 18, 19.  Most checks use `pg_catalog` tables
 //! available since PG 9.1 (PG 12 is the floor).  Exceptions:
 //!
 //! - **SC-INS07** (`security-definer-view`, `min_pg_version = 15`): skipped by
@@ -60,7 +60,7 @@
 
 #![cfg(feature = "live-tests")]
 
-use scythe_inspect::postgres::runner::{RunState, render_remediation, run_check_with_bindings};
+use scythe_inspect::postgres::runner::{RunState, run_check_with_bindings};
 use scythe_inspect::{
     CheckCategory, CheckRegistry, CheckSpec, DbDriver, InspectSettings, PostgresDriver, SkippedCheck,
 };
@@ -1878,7 +1878,7 @@ async fn sc_ins20_honours_the_plpgsql_check_settings() {
 /// finding and without a "could not be executed" warning, while the same check
 /// shape against an installed extension runs.
 #[tokio::test]
-async fn a_check_requiring_a_missing_extension_is_skipped_silently() {
+async fn a_check_requiring_a_missing_extension_is_skipped_without_a_finding() {
     let user_check = |id: &str, extension: &str, sql: &str| CheckSpec {
         id: id.to_string(),
         name: "extension-gated".to_string(),
@@ -1937,6 +1937,59 @@ async fn a_check_requiring_a_missing_extension_is_skipped_silently() {
             reason: "the `sc_no_such_extension` extension is not installed in the inspected database".to_string(),
         }],
         "the skipped check is reported, once, with its reason; the one that ran is not"
+    );
+}
+
+/// A check that needs a newer server than the one inspected does not run and is
+/// reported as skipped with the versions involved, so a clean report is not read
+/// as covering it; a check the server is new enough for runs and is not reported.
+#[tokio::test]
+async fn a_check_needing_a_newer_server_is_skipped_with_its_reason() {
+    let client = raw_client().await;
+    let major = pg_major_version(&client).await;
+    let version_check = |id: &str, min_major: u32| CheckSpec {
+        id: id.to_string(),
+        name: "version-gated".to_string(),
+        category: CheckCategory::Schema,
+        severity: Severity::Warn,
+        engines: vec!["postgres".to_string()],
+        description: "test".to_string(),
+        message: "ran {marker}".to_string(),
+        sql: "SELECT 'one' AS marker".to_string(),
+        cwe: Vec::new(),
+        explanation: None,
+        remediation: None,
+        min_pg_version: Some(min_major),
+        object_binding: None,
+        schema_binding: None,
+        params: Vec::new(),
+        requires_extension: None,
+        analyzer: None,
+        source: None,
+    };
+    let registry = CheckRegistry::canonical().with_inline_checks(vec![
+        version_check("USER-INS-VER-FUTURE", 99),
+        version_check("USER-INS-VER-CURRENT", major),
+    ]);
+    let mut driver = PostgresDriver::with_registry(registry);
+    driver.connect(&url()).await.expect("driver connect");
+
+    let findings = driver.run_all().await.expect("driver run_all");
+
+    assert!(hits(&findings, "USER-INS-VER-FUTURE", "ran").is_empty());
+    assert_eq!(hits(&findings, "USER-INS-VER-CURRENT", "ran one").len(), 1);
+    let skipped: Vec<SkippedCheck> = driver
+        .skipped_checks()
+        .iter()
+        .filter(|check| check.check_id.starts_with("USER-INS-VER"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        skipped,
+        vec![SkippedCheck {
+            check_id: "USER-INS-VER-FUTURE".to_string(),
+            reason: format!("it needs PostgreSQL 99 or later, and the server is PostgreSQL {major}"),
+        }]
     );
 }
 
@@ -2585,6 +2638,138 @@ async fn sc_ins01_counts_a_valid_index_with_the_foreign_key_columns_first_in_any
     client.batch_execute("DROP SCHEMA sc_ins01_cover CASCADE").await.ok();
 }
 
+/// A foreign key declared on a partitioned table is cloned onto every partition;
+/// the missing index is one finding on the partitioned table, not one per
+/// partition.
+#[tokio::test]
+async fn sc_ins01_reports_a_partitioned_referencing_table_once() {
+    let client = raw_client().await;
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_ins01_part CASCADE;
+        CREATE SCHEMA sc_ins01_part;
+        CREATE TABLE sc_ins01_part.parent (id bigint PRIMARY KEY);
+        CREATE TABLE sc_ins01_part.child (id bigint, pid bigint REFERENCES sc_ins01_part.parent (id))
+            PARTITION BY RANGE (id);
+        CREATE TABLE sc_ins01_part.child_1 PARTITION OF sc_ins01_part.child FOR VALUES FROM (0) TO (10);
+        CREATE TABLE sc_ins01_part.child_2 PARTITION OF sc_ins01_part.child FOR VALUES FROM (10) TO (20);
+        CREATE TABLE sc_ins01_part.child_3 PARTITION OF sc_ins01_part.child FOR VALUES FROM (20) TO (30);
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let findings = run_all_findings().await;
+
+    let reported = hits(&findings, "SC-INS01", "sc_ins01_part.");
+    assert_eq!(reported.len(), 1, "got {reported:?}");
+    assert!(
+        reported[0].message.contains("`sc_ins01_part.child.child_pid_fkey`"),
+        "{reported:?}"
+    );
+
+    client.batch_execute("DROP SCHEMA sc_ins01_part CASCADE").await.ok();
+}
+
+// ---------------------------------------------------------------------------
+// SC-INS03 — duplicates are found by definition, not by index name
+// ---------------------------------------------------------------------------
+
+/// Index names that need quoting (a space) must not hide a duplicate, and an
+/// index that differs in a way the column list does not show is not one.
+#[tokio::test]
+async fn sc_ins03_compares_index_definitions_whatever_the_index_names() {
+    let client = raw_client().await;
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_ins03_names CASCADE;
+        CREATE SCHEMA sc_ins03_names;
+        CREATE TABLE sc_ins03_names.spaced (id bigint PRIMARY KEY, kind text);
+        CREATE INDEX \"my idx\" ON sc_ins03_names.spaced (kind);
+        CREATE INDEX \"my idx2\" ON sc_ins03_names.spaced (kind);
+
+        CREATE TABLE sc_ins03_names.partial (id bigint PRIMARY KEY, kind text, active boolean);
+        CREATE INDEX partial_all ON sc_ins03_names.partial (kind);
+        CREATE INDEX partial_active ON sc_ins03_names.partial (kind) WHERE active;
+
+        CREATE TABLE sc_ins03_names.ordered (id bigint PRIMARY KEY, kind text);
+        CREATE INDEX ordered_asc ON sc_ins03_names.ordered (kind);
+        CREATE INDEX ordered_desc ON sc_ins03_names.ordered (kind DESC);
+
+        CREATE TABLE sc_ins03_names.options (id bigint PRIMARY KEY, kind text);
+        CREATE INDEX options_default ON sc_ins03_names.options (kind);
+        CREATE INDEX options_fill ON sc_ins03_names.options (kind) WITH (fillfactor = 70);
+
+        CREATE TABLE sc_ins03_names.expressions (id bigint PRIMARY KEY, kind text);
+        CREATE INDEX expressions_lower ON sc_ins03_names.expressions (lower(kind));
+        CREATE INDEX expressions_lower_again ON sc_ins03_names.expressions (lower(kind));
+        CREATE INDEX expressions_upper ON sc_ins03_names.expressions (upper(kind));
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let findings = run_all_findings().await;
+    let reported = |table: &str| hits(&findings, "SC-INS03", &format!("`sc_ins03_names.{table}`")).len();
+
+    assert_eq!(reported("spaced"), 1, "names that need quoting still duplicate");
+    assert_eq!(reported("expressions"), 1, "only the two lower() indexes duplicate");
+    for distinct in ["partial", "ordered", "options"] {
+        assert_eq!(reported(distinct), 0, "{distinct} indexes differ");
+    }
+    let spaced = hits(&findings, "SC-INS03", "`sc_ins03_names.spaced`");
+    assert!(spaced[0].message.contains("my idx"), "{spaced:?}");
+    let expressions = hits(&findings, "SC-INS03", "`sc_ins03_names.expressions`");
+    assert!(
+        expressions[0].message.contains("expressions_lower")
+            && expressions[0].message.contains("expressions_lower_again")
+            && !expressions[0].message.contains("expressions_upper"),
+        "{expressions:?}"
+    );
+
+    client.batch_execute("DROP SCHEMA sc_ins03_names CASCADE").await.ok();
+}
+
+// ---------------------------------------------------------------------------
+// SC-INS12 — hash partitioning cannot have a default partition
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sc_ins12_ignores_hash_partitioned_tables() {
+    let client = raw_client().await;
+    client
+        .batch_execute(
+            "
+        DROP SCHEMA IF EXISTS sc_ins12_hash CASCADE;
+        CREATE SCHEMA sc_ins12_hash;
+        CREATE TABLE sc_ins12_hash.hashed (id int) PARTITION BY HASH (id);
+        CREATE TABLE sc_ins12_hash.hashed_0 PARTITION OF sc_ins12_hash.hashed FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+        CREATE TABLE sc_ins12_hash.hashed_1 PARTITION OF sc_ins12_hash.hashed FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+        CREATE TABLE sc_ins12_hash.listed (id int) PARTITION BY LIST (id);
+        CREATE TABLE sc_ins12_hash.listed_1 PARTITION OF sc_ins12_hash.listed FOR VALUES IN (1);
+        ",
+        )
+        .await
+        .expect("setup");
+
+    let findings = run_all_findings().await;
+
+    assert!(
+        hits(&findings, "SC-INS12", "sc_ins12_hash.hashed").is_empty(),
+        "a hash-partitioned table cannot have a default partition: {:?}",
+        hits(&findings, "SC-INS12", "sc_ins12_hash.")
+    );
+    assert_eq!(
+        hits(&findings, "SC-INS12", "`sc_ins12_hash.listed`").len(),
+        1,
+        "a list-partitioned table without a default is still reported"
+    );
+
+    client.batch_execute("DROP SCHEMA sc_ins12_hash CASCADE").await.ok();
+}
+
 // ---------------------------------------------------------------------------
 // SC-INS17 / SC-INS22 / SC-INS23 / SC-INS26 — roles reached through membership
 // ---------------------------------------------------------------------------
@@ -2685,18 +2870,10 @@ async fn api_role_reach_follows_role_membership() {
 /// The function itself is valid PL/pgSQL, so it creates fine. The raise must cost
 /// one `not checked` finding for that function and none of the others.
 ///
-/// Why it raises (okbob/plpgsql_check, `src/`, at 24511180):
-/// - `tablefunc.c:245` calls `plpgsql_check_search_comment_options` when
-///   `use_incomment_options` is true, which is its default
-///   (`plpgsql_check--2.12.sql:21`), and `sources.rs` does not override it.
-/// - `parser.c:1858` (`plpgsql_check_search_comment_options`) scans the whole
-///   function source, skipping string literals, and hands every `--` comment
-///   (`parser.c:1869`, `search_comment_options_linecomment`, `parser.c:1802`) to
-///   `comment_options_parsecontent` (`parser.c:1757`).
-/// - That passes the option line to `comment_options_parser`, whose final `else`
-///   branch, `parser.c:1740-1741`, is
-///   `elog(ERROR, "unsupported option \"%.*s\" specified by \"@plpgsql_check_options\" (fnoid: %u)")`,
-///   raised before any analysis, so `fatal_errors => false` cannot turn it into a row.
+/// The extension reads that option from every `--` comment in the function
+/// source (`use_incomment_options` is on by default, and `sources.rs` does not
+/// override it) and raises on an unknown one before any analysis, so
+/// `fatal_errors => false` cannot turn it into a row.
 ///
 /// The option sits on the first line of the body, before `BEGIN`, where the
 /// scan reaches it first.
@@ -2771,11 +2948,11 @@ async fn sc_ins20_keeps_reporting_the_other_functions_when_one_cannot_be_checked
 }
 
 // ---------------------------------------------------------------------------
-// SC-INS20 — the remediation statement runs
+// SC-INS20 — the statement its remediation suggests runs
 // ---------------------------------------------------------------------------
 
-/// The remediation names the function through `regprocedure`, which takes argument
-/// types only: `pg_get_function_identity_arguments` carries argument names, and
+/// The remediation template, filled from a finding's bindings, names the function
+/// through `regprocedure`, which takes argument types only: `pg_get_function_identity_arguments` carries argument names, and
 /// `'f(p_id integer)'::regprocedure` is a syntax error. A name with a quote must
 /// stay a valid string literal.
 #[tokio::test]
@@ -2818,9 +2995,12 @@ async fn sc_ins20_remediation_runs_for_functions_with_named_arguments_and_quotes
             .iter()
             .find(|(finding, _)| finding.message.contains(signature_needle))
             .unwrap_or_else(|| panic!("no finding for {signature_needle}: {pairs:?}"));
-        render_remediation(spec, bindings)
-            .expect("renders")
-            .expect("SC-INS20 has a remediation")
+        let template = spec.remediation.as_deref().expect("SC-INS20 has a remediation");
+        let rendered = bindings.iter().fold(template.to_string(), |text, (name, value)| {
+            text.replace(&format!("{{{name}}}"), value)
+        });
+        assert!(!rendered.contains('{'), "every placeholder is bound: {rendered}");
+        rendered
     };
 
     let named = remediation_for("sc_ins20_rem.set_note(");
@@ -3084,11 +3264,11 @@ async fn a_check_cannot_switch_the_inspection_to_read_write() {
 }
 
 // ---------------------------------------------------------------------------
-// Identifiers are quoted where a message or remediation shows SQL
+// Identifiers are quoted where a message shows SQL
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn sql_in_messages_and_remediations_quotes_unusual_names() {
+async fn sql_in_messages_quotes_unusual_names() {
     let client = raw_client().await;
     client
         .batch_execute(
@@ -3127,26 +3307,6 @@ async fn sql_in_messages_and_remediations_quotes_unusual_names() {
         "partitioned table `sc_quote.Parent Table` has no DEFAULT partition — out-of-range inserts will fail \
          with \"no partition of relation found for row\"; create one with \
          `CREATE TABLE sc_quote.\"Parent Table_default\" PARTITION OF sc_quote.\"Parent Table\" DEFAULT`"
-    );
-
-    // The remediation is rendered from the finding's own bindings.
-    let registry = CheckRegistry::canonical();
-    let spec = registry.get("SC-INS17").expect("SC-INS17 exists");
-    let pairs = run_check_with_bindings(&client, spec, &default_settings(), &mut RunState::default())
-        .await
-        .expect("SC-INS17 runs");
-    let (_, bindings) = pairs
-        .iter()
-        .find(|(_, b)| b.get("policy_name").map(String::as_str) == Some("open write"))
-        .expect("the always-true policy is reported");
-    assert_eq!(
-        render_remediation(spec, bindings).expect("renders"),
-        Some(
-            "Replace the tautology with a predicate that ties the row to the caller, for example \
-             `ALTER POLICY \"open write\" ON sc_quote.\"Mixed Case\" USING (owner_id = (select auth.uid()))`, \
-             or drop the policy."
-                .to_string()
-        )
     );
 
     client.batch_execute("DROP SCHEMA sc_quote CASCADE").await.ok();

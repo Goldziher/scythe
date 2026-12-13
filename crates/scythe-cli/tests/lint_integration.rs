@@ -285,7 +285,7 @@ fn lint_reports_an_unparseable_inspect_section() {
         "a malformed [inspect] section must skip the live inspect pass, not connect; stderr: {stderr}"
     );
     assert!(
-        output.status.code() != Some(2),
+        output.status.success(),
         "the skipped inspect pass must not fail lint; stderr: {stderr}"
     );
 }
