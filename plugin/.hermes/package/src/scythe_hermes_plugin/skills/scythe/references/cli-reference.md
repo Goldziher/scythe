@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:493fa0c9d728d8bc54ef51d9ac1bbf978f62b68dd0bb79eee7a86c27a45a647e
-Source-Hash: blake3:5f090027729d8c3b0e9c935317232370d7df628ca4deb487704fe9a86056f777
+Content-Hash: blake3:151ffbb4c93a2d55322aa2404a7ca19c284945780ebb25ac2439e18ae0b0385d
+Source-Hash: blake3:f675d290ab8d6826f7911f9bdb6ff58ac224800d4669a9ba0588b949727e3ca5
 Schema-Version: v1
 -->
 
@@ -86,8 +86,8 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--format` | `human` | `human`, `sarif`, or `json` |
-| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0 |
-| `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0 |
+| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0; includes the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
+| `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0; accepts the ids `--list-rules` shows |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 | `-o, --output` | stdout | Write reporter output to a file |

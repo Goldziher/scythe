@@ -399,7 +399,7 @@ fn lint_files(
                     Ok(parsed) => match analyze(&ctx.catalog, &parsed) {
                         Ok(analyzed) => prepared.push(PreparedQuery {
                             file: path.clone(),
-                            suppressions: SuppressionSet::parse(&block),
+                            suppressions: SuppressionSet::parse_with_dialect(&block, &ctx.sql_dialect),
                             query: parsed,
                             analyzed,
                         }),
@@ -852,7 +852,7 @@ fn lint_from_config(
 
                 prepared.push(PreparedQuery {
                     file: query_file.clone(),
-                    suppressions: SuppressionSet::parse(block),
+                    suppressions: SuppressionSet::parse_with_dialect(block, &sql_dialect),
                     query: parsed,
                     analyzed,
                 });

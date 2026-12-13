@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
+  clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
+  the clause exactly as written (issue #317). `scythe audit` reads them too. A literal or quoted
+  identifier between the words (`FOR NO 'x' KEY UPDATE`) is no longer taken for whitespace: the
+  statement is rejected as before.
 - `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
   only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose
   `StatementBegin` / `StatementEnd` markers), or the `*.up.sql` files of paired `*.up.sql` /
@@ -41,6 +46,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `scythe audit --list-rules` and `--explain` now also cover the parse rules audit
+  emits, `SC-PARSE01` and `SC-PARSE04` (category `parse`), so the listing grows by
+  those two rules. `SC-PARSE02` is not listed: audit never runs the analyzer.
+- New public items: `scythe_core::maintenance` (`MaintenanceKind`,
+  `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,
+  `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,
+  `scythe_lint::SuppressionSet::from_statement_starts`,
+  `scythe_lint::SuppressionSet::parse_with_dialect` and
+  `scythe_lint::rules::parse::UnanalysedStatement`. No existing public signature
+  changed: `SuppressionSet::parse` keeps taking only the SQL text (it reads comments and strings
+  by PostgreSQL's rules).
 - `schema` globs are read in natural order: runs of digits compare by value, so `2_init.sql` precedes
   `10_add.sql`, on every platform. The replay order of an existing config changes when its file names hold
   numbers of different lengths. The entries of the `schema` list are still processed in list order, each
@@ -140,6 +156,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `DO E'...'` escape-string body is recognised as a maintenance statement (`SC-PARSE04` in audit, skipped in
+  schema loading), and a maintenance statement behind a nested block comment
+  (`/* a /* b */ c */ REINDEX ...`) is skipped in schema loading instead of failing it. In `scythe lint`, an
+  inline `-- scythe-audit: ignore[...]` annotation inside a multi-line query no longer suppresses findings;
+  it attaches only in front of the query's first line.
 - Backtick-quoted identifiers are recognised when schema SQL is scanned before parsing for MySQL and
   SQLite, so `` `t#1` `` in MySQL no longer starts a comment. MySQL `# ...` comments are recognised too,
   so a quote or semicolon inside one no longer opens a string or splits a statement, and a `#` comment
@@ -233,6 +254,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
   assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
   instead of being ignored.
+- `scythe audit` and schema loading accept the PostgreSQL maintenance statements
+  `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option
+  list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
+  exits 1, and they add nothing to the catalog (issue #343). No rule inspects
+  them, so audit reports each one as an `SC-PARSE04` warning that carries the SQL
+  parser's error message. `SC-PARSE04` is configurable through `[lint.rules]` and
+  `[lint.categories]`, can be suppressed inline, and is listed by
+  `scythe audit --list-rules`. Anything such a statement does, such as DDL inside a
+  `DO` body, is not seen by the catalog or audited: a pipeline that must not let
+  that through sets `SC-PARSE04` to `error`, which makes audit exit 2. A `DO`
+  counts only when a dollar-quoted or `'` string follows it, directly or after
+  `LANGUAGE <name>`; `DO garbage` is still an `SC-PARSE01` parse failure.
+- `scythe audit` inline suppressions keep applying to the intended statement after
+  an earlier statement in the file failed to parse, after an empty statement
+  (`;;`) or after a `DO $$ ... $$` block. They now follow the statements the audit
+  itself parsed, in file order, instead of a separate count of `;`. An annotation
+  line inside a string or dollar-quoted body is no longer taken for an annotation.
+  The audited dialect's quoting decides what is a string or comment there (for
+  example a MySQL `'it\'s'` literal, `#` comment or backtick identifier, or a SQL
+  Server `[o'brien]` identifier).
+  An annotation attaches only to the statement that starts at the first code of
+  the next content line (comment-only lines, block comments included, may sit in
+  between): one inside a multi-line statement no longer suppresses a later,
+  unrelated statement.
+- Schema loading splits statements at the `;` that the dialect's lexical rules
+  leave outside strings, quoted identifiers and comments: nested block comments
+  (PostgreSQL, SQL Server), backslash escapes (MySQL strings, PostgreSQL `E'...'`,
+  Snowflake `'...'`), `#` comments (MySQL), `//` comments (Snowflake), backtick
+  identifiers (MySQL, SQLite), `[...]` identifiers (SQL Server, SQLite) and
+  `$$ ... $$` bodies (PostgreSQL, Snowflake) no longer split or hide a statement.
+  In MySQL `--` opens a comment only before whitespace (any Unicode whitespace), so `1--1` is an
+  expression and a `--` at the end of the input is code.
+- `FOR NO KEY UPDATE` and `FOR KEY SHARE` inside a string, quoted identifier,
+  comment or dollar-quoted body are no longer mistaken for row-locking clauses,
+  and a column such as `x_for` no longer matches the `FOR` keyword.
+- The partial-index predicate of `ON CONFLICT (cols) WHERE ... DO ...` is located
+  on the text outside strings, quoted identifiers and dollar-quoted bodies, so a
+  quoted `"where"` or `"do"` identifier or a `$` inside a name no longer confuses it.
 
 ## [0.21.1] - 2026-12-02
 
