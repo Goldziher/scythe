@@ -1895,7 +1895,7 @@ fn test_unparseable_literal_in_insert_values() {
     // "A quoted literal PostgreSQL cannot read as the column's type is an error in INSERT VALUES"
     let schema_sql = &["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"];
 
-    let query_sql = "-- @name AddRow\n-- @returns :exec\nINSERT INTO t_a (id, x) VALUES ('abc', 'note');";
+    let query_sql = "-- @name CreateRow\n-- @returns :exec\nINSERT INTO t_a (id, x) VALUES ('abc', 'note');";
 
     let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
     if let Ok(catalog) = catalog_result {

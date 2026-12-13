@@ -12,7 +12,7 @@
     "success": false
   },
   "name": "unparseable_literal_in_insert_values",
-  "query_sql": "-- @name AddRow\n-- @returns :exec\nINSERT INTO t_a (id, x) VALUES ('abc', 'note');",
+  "query_sql": "-- @name CreateRow\n-- @returns :exec\nINSERT INTO t_a (id, x) VALUES ('abc', 'note');",
   "schema_sql": ["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"],
   "source": "original",
   "tags": ["error", "type_mismatch", "literal", "insert"]

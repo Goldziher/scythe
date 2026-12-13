@@ -3,7 +3,7 @@
   "config": {
     "engine": "postgresql"
   },
-  "description": "A materialized view exposes the PostgreSQL system columns, a plain view does not",
+  "description": "A materialized view exposes the PostgreSQL system columns ctid and xmin",
   "expected": {
     "query": {
       "columns": [

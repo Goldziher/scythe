@@ -199,6 +199,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max(price_money)`, `COALESCE(price_money, 0)`) accepts any literal. `numeric` accepts `_` between
   digits of the integer part, fraction and exponent and only an unsigned `NaN`; a domain built on
   itself has no validator. A typed text operand (`id = label`, `id = '1'::text`) is still an error.
+  A `COALESCE` whose typed arguments differ in declared type (`COALESCE(small_col, big_col, '99999')`)
+  resolves to a wider type, so its literals are not validated.
   MySQL, SQLite, DuckDB, Redshift, CockroachDB and the other engines accept any literal; only
   PostgreSQL rejects one when the query is prepared (issue #348).
 - DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare

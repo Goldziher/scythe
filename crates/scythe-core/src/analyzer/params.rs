@@ -585,15 +585,22 @@ impl<'a> Analyzer<'a> {
     /// Record the error for an untyped literal argument of `COALESCE` that
     /// cannot be read as the type of the arguments that have one: the call
     /// resolves to a single type, and a literal takes it.
+    ///
+    /// Arguments of differing declared types resolve to a wider type this
+    /// analysis does not model (`smallint` and `bigint` give `bigint`), so
+    /// the check is skipped for them rather than anchored on the first.
     pub(super) fn report_invalid_coalesce_literals(&mut self, args: &[Expr], arg_types: &[TypeInfo]) {
-        let anchor = args
+        let mut typed = args
             .iter()
             .zip(arg_types)
-            .find(|(arg, ti)| untyped_string_literal(arg).is_none() && has_known_type(ti))
+            .filter(|(arg, ti)| untyped_string_literal(arg).is_none() && has_known_type(ti))
             .map(|(_, ti)| ti);
-        let Some(anchor) = anchor else {
+        let Some(anchor) = typed.next() else {
             return;
         };
+        if typed.any(|ti| ti.declared_type != anchor.declared_type) {
+            return;
+        }
         for arg in args {
             self.report_invalid_literal(arg, anchor);
         }

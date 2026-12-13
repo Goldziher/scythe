@@ -15,7 +15,7 @@ Both fire only from `scythe check`, never from `scythe lint` or `scythe audit --
 them to the 60 would advertise rules those commands can never report. Every rule count elsewhere in
 these docs refers to the 60; the two check-time families are always stated separately.
 
-## Scythe rules (24)
+## Scythe rules (25)
 
 ### Safety
 
@@ -37,6 +37,12 @@ these docs refers to the 60; the two check-time families are always stated separ
 | `SC-C01` | `missing-returns-annotation` | Query should have a @returns annotation (enforced by parser) | Off |
 | `SC-C02` | `exec-with-returning` | :exec command but query has RETURNING clause -- returned rows will be discarded | Warn |
 | `SC-C03` | `duplicate-query-names` | Multiple queries share the same @name | Error |
+
+### Parse
+
+| Code | Name | Description | Default |
+|------|------|-------------|---------|
+| `SC-PARSE03` | `misspelled-annotation` | Custom annotation that looks like a misspelling of a built-in one (`@nullible` for `@nullable`); names the suggested keyword | Warn |
 
 ### Naming
 
@@ -97,7 +103,7 @@ against the current schema, queries, engine, backend, and scythe version -- plus
 `SC-PRV10`, whether the config `scythe generate` would need is even constructible. They run only from
 `scythe check` (no flag required) and are excluded from `scythe lint` and `scythe audit --list-rules` --
 neither command reads generated files, so neither can ever produce one of these findings. They are not
-part of the 24 scythe rules or the 60 built-in total quoted above.
+part of the 25 scythe rules or the 60 built-in total quoted above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -130,7 +136,7 @@ provenance = "off"      # skip provenance verification entirely
 
 `SC-DRF*` rules compare the committed DDL against a live database's catalog. They run only from
 [`scythe check --database-url`](/scythe/guide/cli-reference/#schema-drift) (PostgreSQL only) and are
-likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 24/60 counts above.
+likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 25/60 counts above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|

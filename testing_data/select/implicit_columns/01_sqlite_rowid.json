@@ -3,7 +3,7 @@
   "config": {
     "engine": "sqlite"
   },
-  "description": "SQLite rowid resolves as a non-null integer and stays out of SELECT *",
+  "description": "SQLite rowid resolves as a non-null integer when selected explicitly",
   "expected": {
     "query": {
       "columns": [

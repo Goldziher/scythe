@@ -330,6 +330,15 @@ fn coalesce_literals_are_read_as_the_type_of_the_typed_argument() {
 }
 
 #[test]
+fn coalesce_of_mixed_width_columns_accepts_a_literal_the_widest_type_holds() {
+    assert_accepted(&[
+        "SELECT COALESCE(seq, id, '99999') AS key FROM events;",
+        "SELECT COALESCE(id, seq, '3000000000') AS key FROM events;",
+        "SELECT COALESCE(ratio, score, '1e300') AS key FROM events;",
+    ]);
+}
+
+#[test]
 fn typed_text_operand_against_a_number_is_still_an_error_in_postgres() {
     assert_rejected(&[
         (

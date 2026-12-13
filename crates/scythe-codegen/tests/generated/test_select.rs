@@ -2443,7 +2443,7 @@ fn test_select_from_view() {
 #[test]
 fn test_postgres_materialized_view_system_columns() {
     // From: testing_data/select/implicit_columns/05_postgres_materialized_view_system_columns.json
-    // "A materialized view exposes the PostgreSQL system columns, a plain view does not"
+    // "A materialized view exposes the PostgreSQL system columns ctid and xmin"
     let schema_sql = &[
         "CREATE TABLE docs (v INTEGER NOT NULL);",
         "CREATE MATERIALIZED VIEW doc_snapshot AS SELECT v FROM docs;",
@@ -2857,7 +2857,7 @@ fn test_sqlite_bare_rowid_over_declared_and_implicit_is_ambiguous() {
 #[test]
 fn test_sqlite_rowid() {
     // From: testing_data/select/implicit_columns/01_sqlite_rowid.json
-    // "SQLite rowid resolves as a non-null integer and stays out of SELECT *"
+    // "SQLite rowid resolves as a non-null integer when selected explicitly"
     let schema_sql = &["CREATE TABLE docs (v INTEGER NOT NULL);"];
 
     let query_sql = "-- @name ListRowIds\n-- @returns :many\nSELECT rowid, v FROM docs;";
