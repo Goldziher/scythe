@@ -77,7 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   elements of a nested `json_agg(...)` array, a `row_to_json(...)` object and a
   composite column are typed with `z.custom<T>()` and are not checked at runtime.
 - `-- @row` rejects names TypeScript cannot declare a type under (`class`,
-  `string`, ...) with an error naming the query, and names the generated module
+  `string`, ...), contextual keywords (`async`, `type`, ...) and the global types the
+  generated signatures use (`Promise`, `Array`, `Record`, ...) with an error naming the
+  query, and names the generated module
   already imports or declares (`PoolClient` with `typescript-pg`). A named row
   that shares its name with a composite type, or whose `row_type = "zod"` schema
   (`<row>Schema`) shares it with a query function, fails generation with an error
@@ -87,7 +89,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a PostgreSQL `E'...'` string with an escaped quote no longer hides a later
   `LIMIT $N` from that detection. `LIMIT CAST($1 AS bigint)` is typed like
   `LIMIT $1::bigint`, and an identifier such as `price$1` is no longer read as a
-  placeholder.
+  placeholder, nor is a non-ASCII identifier such as `é$1`, and a `$` inside an identifier
+  (`price$tag$`) never opens a dollar quote.
+- `scythe check` rejects two targets that write the same file (such as `_common.ts`)
+  with the error `scythe generate` gives, instead of passing on a clean checkout.
 - `output_layout = "per_file"` no longer mistakes the contents of a multi-line SQL
   literal, or a non-ASCII enum name such as `État`, for imports and exports when
   it splits modules.

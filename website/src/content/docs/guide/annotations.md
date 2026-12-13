@@ -236,7 +236,9 @@ INSERT INTO users (id, email) VALUES ($1, $2) RETURNING id, email;
 
 The TypeScript backends emit `UserRow` once and use it as the return type of both functions. The
 name is used verbatim and must be an identifier that TypeScript can declare a type under: a reserved
-word such as `class` or a predefined type such as `string` is rejected, and so is a name the generated
+word such as `class`, a contextual keyword such as `async` or `type`, a predefined type such as
+`string` or a global type the generated signatures use (`Promise`, `Array`, `Record`, `Date`, `Buffer`,
+`Map`, `Pick`, `Uint8Array`) is rejected, and so is a name the generated
 module already imports or declares (`PoolClient` with `typescript-pg`, `Database` with
 `typescript-better-sqlite3`, `z` with `row_type = "zod"`). A name that matches a composite type the
 generated code declares (`@row Address` next to a composite `address`) or a query function is

@@ -6,6 +6,7 @@ use scythe_core::analyzer::{CompositeInfo, NestedStructInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use super::{follows_word, match_dollar_quote_open};
 use crate::backend_trait::ResolvedColumn;
 
 /// Supported TypeScript row type styles for generated code.
@@ -1369,11 +1370,11 @@ fn placeholder_position(token: &str) -> Option<i64> {
     token.strip_prefix('$')?.parse().ok()
 }
 
-/// Split masked SQL into words (`[A-Za-z0-9_]+`, which may also hold `$` after their first
-/// character, as in the identifier `price$1`), placeholders (`$N`) and single punctuation
+/// Split masked SQL into words (ASCII alphanumerics, `_` and non-ASCII characters, which may also
+/// hold `$` after their first character, as in the identifiers `price$1` and `é$1`), placeholders (`$N`) and single punctuation
 /// characters; whitespace separates tokens and is dropped.
 fn sql_tokens(masked: &str) -> Vec<&str> {
-    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace());
     let mut tokens = Vec::new();
     let mut chars = masked.char_indices().peekable();
     while let Some((start, c)) = chars.next() {
@@ -1490,16 +1491,14 @@ fn quoted_end(chars: &[char], start: usize, quote: char, backslash_escapes: bool
 }
 
 /// End of the `$tag$ ... $tag$` body starting at `start`, or `None` when `$` there starts a
-/// placeholder (`$1`) instead.
+/// placeholder (`$1`) or continues an identifier (`price$tag$`) instead. The opening rules are the
+/// SQL lexer's own, so both agree on where a statement's code is.
 fn dollar_quote_end(chars: &[char], start: usize) -> Option<usize> {
-    let tag_len = chars[start + 1..]
-        .iter()
-        .position(|c| !(c.is_ascii_alphanumeric() || *c == '_'))?;
-    let tag = &chars[start..start + tag_len + 2];
-    if chars.get(start + tag_len + 1) != Some(&'$') || tag.get(1).is_some_and(char::is_ascii_digit) {
+    if follows_word(chars, start) {
         return None;
     }
-    let body_start = start + tag.len();
+    let body_start = match_dollar_quote_open(chars, start)?;
+    let tag = &chars[start..body_start];
     let end = (body_start..chars.len())
         .find(|&index| chars[index..].starts_with(tag))
         .map_or(chars.len(), |index| index + tag.len());
@@ -2254,7 +2253,7 @@ mod tests {
 
     #[test]
     fn limit_offset_param_positions_finds_the_bound_placeholders() {
-        let cases: [(&str, Vec<i64>); 31] = [
+        let cases: [(&str, Vec<i64>); 35] = [
             ("SELECT id FROM users LIMIT $1", vec![1]),
             ("SELECT id FROM users ORDER BY id LIMIT $2 OFFSET $3", vec![2, 3]),
             ("select id from users limit  $10", vec![10]),
@@ -2292,6 +2291,10 @@ mod tests {
             ("SELECT id FROM users WHERE id >= $1 LIMIT CAST($1 AS bigint)", vec![]),
             ("SELECT id FROM users LIMIT CAST($1 AS text)", vec![]),
             ("SELECT price$1 FROM products LIMIT $1", vec![1]),
+            ("SELECT é$1 FROM products LIMIT $1", vec![1]),
+            ("SELECT price$tag$ FROM products LIMIT $1", vec![1]),
+            ("SELECT é$tag$ FROM products LIMIT $1", vec![1]),
+            ("SELECT id FROM products WHERE id >= $1 LIMIT $1 -- é$1", vec![]),
         ];
         for (sql, expected) in cases {
             let mut positions = limit_offset_param_positions(sql);

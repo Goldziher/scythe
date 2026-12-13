@@ -235,8 +235,49 @@ const TS_PREDEFINED_TYPE_NAMES: [&str; 12] = [
     "void",
 ];
 
+/// Contextual keywords of TypeScript. They are legal type names, but the generated modules use
+/// them as modifiers and clause keywords (`export async function`, `import type { .. } from`,
+/// `as const`), so a shared type of the same name would make the module-level scan for the
+/// shared types a module references mistake those uses for references.
+const TS_CONTEXTUAL_KEYWORDS: [&str; 20] = [
+    "abstract",
+    "accessor",
+    "as",
+    "asserts",
+    "assert",
+    "async",
+    "constructor",
+    "declare",
+    "from",
+    "get",
+    "global",
+    "infer",
+    "keyof",
+    "of",
+    "readonly",
+    "satisfies",
+    "set",
+    "type",
+    "unique",
+    "using",
+];
+
+/// Global types the TypeScript backends name in emitted signatures and row types. An
+/// `export interface` of the same name shadows the global throughout the module (`Promise` makes
+/// `Promise<Row>` fail with TS2315).
+const TS_EMITTED_GLOBAL_TYPE_NAMES: [&str; 8] = [
+    "Array",
+    "Buffer",
+    "Date",
+    "Map",
+    "Pick",
+    "Promise",
+    "Record",
+    "Uint8Array",
+];
+
 /// Reject a `-- @row` name the target language cannot declare a type under, or that a name the
-/// generated module already binds would shadow.
+/// generated module already binds or uses would shadow.
 ///
 /// The name is emitted verbatim (see [`named_row_type`]), so `@row class` would otherwise write
 /// `export interface class` and fail only when the generated file is compiled. A TypeScript
@@ -248,12 +289,22 @@ fn check_named_row_type_name(analyzed: &AnalyzedQuery, backend: &dyn CodegenBack
     let Some(name) = named_row_type(analyzed, manifest) else {
         return Ok(());
     };
-    let is_reserved =
-        manifest.naming.reserved_bindings.contains(&name) || TS_PREDEFINED_TYPE_NAMES.contains(&name.as_str());
+    let is_reserved = manifest.naming.reserved_bindings.contains(&name)
+        || TS_PREDEFINED_TYPE_NAMES.contains(&name.as_str())
+        || TS_CONTEXTUAL_KEYWORDS.contains(&name.as_str());
     if is_reserved {
         return Err(ScytheError::invalid_annotation(format!(
-            "@row '{name}' (query '{}') is a reserved word in TypeScript and cannot name a type; choose another name, \
+            "@row '{name}' (query '{}') is a reserved or contextual keyword in TypeScript and cannot name a type; \
+             choose another name, \
              e.g. `{}Row`",
+            analyzed.name,
+            to_pascal_case(&name)
+        )));
+    }
+    if TS_EMITTED_GLOBAL_TYPE_NAMES.contains(&name.as_str()) {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@row '{name}' (query '{}') would shadow the global `{name}` type that the generated signatures use; \
+             choose another name, e.g. `{}Row`",
             analyzed.name,
             to_pascal_case(&name)
         )));
@@ -3027,6 +3078,29 @@ mod tests {
             assert!(
                 message.contains("already imports or declares") && message.contains(&format!("`{row_name}Row`")),
                 "{backend_name}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_row_may_not_shadow_a_global_type_or_reuse_a_contextual_keyword() {
+        let backend = get_backend("typescript-pg", "postgresql").unwrap();
+        for (row_name, expected) in [
+            ("Promise", "would shadow the global `Promise` type"),
+            ("Array", "would shadow the global `Array` type"),
+            ("Record", "would shadow the global `Record` type"),
+            ("Date", "would shadow the global `Date` type"),
+            ("Buffer", "would shadow the global `Buffer` type"),
+            ("async", "reserved or contextual keyword"),
+            ("type", "reserved or contextual keyword"),
+            ("from", "reserved or contextual keyword"),
+        ] {
+            let message = generate_with_backend(&named_row_query(row_name), &*backend)
+                .expect_err(&format!("@row {row_name} must be rejected"))
+                .to_string();
+            assert!(
+                message.contains(&format!("@row '{row_name}' (query 'GetUser')")) && message.contains(expected),
+                "{row_name}: {message}"
             );
         }
     }

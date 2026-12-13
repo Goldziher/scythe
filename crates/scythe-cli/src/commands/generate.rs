@@ -667,6 +667,30 @@ fn resolve_existing_prefix(path: &Path) -> std::path::PathBuf {
     }
 }
 
+/// The label a target's output claims carry in a conflict message.
+fn target_claimant(config_name: &str, backend: &str) -> String {
+    format!("[{config_name}] target '{backend}'")
+}
+
+/// Record that `claimant` writes `full_path` in `claims`, failing when another target already
+/// claimed the same destination.
+///
+/// Shared by generation's preflight and `scythe check`, so both reject the same colliding targets.
+fn claim_destination(
+    claims: &mut AHashMap<std::path::PathBuf, String>,
+    full_path: &Path,
+    claimant: &str,
+) -> Result<(), String> {
+    match claims.insert(destination_identity(full_path), claimant.to_string()) {
+        Some(existing) => Err(format!(
+            "{existing} and {claimant} both write '{}'; give one of them a distinct \
+             `output` directory so neither silently overwrites the other's generated code",
+            full_path.display()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The relative ES module specifier `module` imports the shared module through.
 fn shared_module_specifier(module: &Path) -> String {
     let depth = module.components().count().saturating_sub(1);
@@ -1039,17 +1063,9 @@ fn resolve_block(
             .to_string_lossy()
             .into_owned();
 
-        let claimant = format!("[{}] target '{}'", sql_config.name, target.backend);
+        let claimant = target_claimant(&sql_config.name, &target.backend);
         for module in target_module_paths(backend.as_ref(), layout, &block.query_files, &block.query_root)? {
-            let full_path = Path::new(&output_dir).join(&module);
-            if let Some(existing) = seen_paths.insert(destination_identity(&full_path), claimant.clone()) {
-                return Err(format!(
-                    "{existing} and {claimant} both write '{}'; give one of them a distinct \
-                     `output` directory so neither silently overwrites the other's generated code",
-                    full_path.display()
-                )
-                .into());
-            }
+            claim_destination(seen_paths, &Path::new(&output_dir).join(&module), &claimant)?;
         }
 
         outputs.push(ResolvedOutput {
@@ -3857,6 +3873,8 @@ fn verify_stale_modules(
 ) -> Vec<QueryViolation> {
     let mut current: AHashSet<std::path::PathBuf> = AHashSet::new();
     let mut per_file_targets: Vec<(String, PerFileOutput)> = Vec::new();
+    let mut claims: AHashMap<std::path::PathBuf, String> = AHashMap::new();
+    let mut violations = Vec::new();
     for sql_config in configs {
         let Ok(targets) = resolve_gen_targets(sql_config) else {
             continue;
@@ -3869,6 +3887,19 @@ fn verify_stale_modules(
             let Ok(artifacts) = target_artifact_paths(sql_config, base_dir, &target, &*backend, &output_dir) else {
                 continue;
             };
+            let claimant = target_claimant(&sql_config.name, &target.backend);
+            for artifact in &artifacts {
+                if let Err(message) = claim_destination(&mut claims, &artifact.path, &claimant) {
+                    // `generate` refuses this configuration before writing, so
+                    // `check` fails on it whatever severity SC-PRV07 has.
+                    violations.push(QueryViolation {
+                        query_name: claimant.clone(),
+                        rule_id: Cow::Borrowed("SC-PRV07"),
+                        severity: Severity::Error,
+                        message,
+                    });
+                }
+            }
             current.extend(
                 artifacts
                     .into_iter()
@@ -3888,7 +3919,6 @@ fn verify_stale_modules(
         }
     }
 
-    let mut violations = Vec::new();
     let mut reported: AHashSet<std::path::PathBuf> = AHashSet::new();
     for (label, output) in &per_file_targets {
         match find_orphaned_modules(output, &current) {

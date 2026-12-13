@@ -828,6 +828,29 @@ fn a_write_failure_in_a_later_block_skips_the_cleanup_of_stale_files() {
 }
 
 #[test]
+fn check_rejects_two_blocks_claiming_one_shared_module_on_a_clean_checkout() {
+    let dir = TempDir::new().unwrap();
+    write_query(dir.path(), "qa/users.sql", USERS_SQL);
+    write_query(dir.path(), "qb/invoices.sql", INVOICES_SQL);
+    let config_path = write_blocks(
+        dir.path(),
+        &[
+            per_file_block("first", "qa", "gen"),
+            per_file_block("second", "qb", "gen"),
+        ],
+    );
+
+    let output = run("check", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "check must reject the clash: {text}");
+    assert!(text.contains("[first] target 'typescript-pg'"), "{text}");
+    assert!(text.contains("[second] target 'typescript-pg'"), "{text}");
+    assert!(text.contains("both write"), "{text}");
+    assert!(text.contains("_common.ts"), "{text}");
+}
+
+#[test]
 fn a_destination_clash_in_a_later_block_writes_nothing() {
     let dir = TempDir::new().unwrap();
     write_query(dir.path(), "qa/users.sql", USERS_SQL);
