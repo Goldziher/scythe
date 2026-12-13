@@ -210,24 +210,33 @@ fn rule_ids(findings: &[serde_json::Value]) -> Vec<&str> {
 }
 
 /// Maintenance statements that sqlparser rejects (issue #343) are not parse
-/// failures: each is reported as exactly one `SC-PARSE04` warning and the
-/// audit exits 0 when nothing else is wrong.
+/// failures: each is reported as exactly one `SC-PARSE04` warning, and the
+/// migration rules still classify the statement from its text. A
+/// `lock_timeout` is set first so that SC-MIG20 stays out of the way.
 #[test]
 fn audit_accepts_postgres_maintenance_statements() {
-    let statements = [
-        "REINDEX INDEX CONCURRENTLY users_pkey;",
-        "CLUSTER users USING users_pkey;",
-        "CREATE PUBLICATION users_pub FOR ALL TABLES;",
-        "DO $$ BEGIN PERFORM 1; END $$;",
-        "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$;",
-        "VACUUM (ANALYZE) users;",
+    let cases: [(&str, &[&str], i32); 6] = [
+        ("REINDEX INDEX CONCURRENTLY users_pkey;", &["SC-PARSE04"], 0),
+        ("CLUSTER users USING users_pkey;", &["SC-PARSE04", "SC-MIG32"], 2),
+        ("CREATE PUBLICATION users_pub FOR ALL TABLES;", &["SC-PARSE04"], 0),
+        ("DO $$ BEGIN PERFORM 1; END $$;", &["SC-PARSE04"], 0),
+        ("DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$;", &["SC-PARSE04"], 0),
+        ("VACUUM (ANALYZE) users;", &["SC-PARSE04"], 0),
     ];
-    for statement in statements {
-        let (code, findings) = audit_json(&format!("{statement}\n"), "postgres");
+    for (statement, expected_rules, expected_code) in cases {
+        let (code, findings) = audit_json(&format!("SET lock_timeout = '5s';\n{statement}\n"), "postgres");
 
-        assert_eq!(rule_ids(&findings), ["SC-PARSE04"], "{statement}: {findings:?}");
-        assert_eq!(findings[0]["severity"], "warning", "{statement}");
-        assert_eq!(code, Some(0), "{statement}: {findings:?}");
+        let mut rules = rule_ids(&findings);
+        rules.sort_unstable();
+        let mut expected = expected_rules.to_vec();
+        expected.sort_unstable();
+        assert_eq!(rules, expected, "{statement}: {findings:?}");
+        let parse = findings
+            .iter()
+            .find(|f| f["rule_id"] == "SC-PARSE04")
+            .expect("SC-PARSE04");
+        assert_eq!(parse["severity"], "warning", "{statement}");
+        assert_eq!(code, Some(expected_code), "{statement}: {findings:?}");
     }
 }
 
@@ -431,7 +440,8 @@ fn audit_unanalysed_statement_severity_is_configurable() {
 /// An inline annotation suppresses the warning for the statement it precedes only.
 #[test]
 fn audit_unanalysed_statement_can_be_suppressed_inline() {
-    let sql = "-- scythe-audit: ignore[SC-PARSE04]\nREINDEX INDEX users_pkey;\nCLUSTER users USING users_pkey;\n";
+    let sql =
+        "-- scythe-audit: ignore[SC-PARSE04]\nCREATE PUBLICATION users_pub FOR ALL TABLES;\nVACUUM (ANALYZE) users;\n";
     let (code, findings) = audit_json(sql, "postgres");
 
     assert_eq!(code, Some(0), "{findings:?}");

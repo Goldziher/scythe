@@ -8,6 +8,7 @@
 //!   embedded `rules/security.toml`.
 
 pub mod file_context;
+pub mod lock_table;
 pub mod matcher_args;
 pub mod matcher_rule;
 pub mod matchers;
@@ -16,8 +17,9 @@ pub mod spec;
 pub mod suppression;
 
 pub use file_context::{
-    FileContext, FileOptions, MigrationTransaction, StatementScope, StatementView, TransactionState,
+    FileContext, FileOptions, LockTimeout, MigrationTransaction, StatementScope, StatementView, TransactionState,
 };
+pub use lock_table::{LockMode, LockTarget, Rewrite, Shape, StatementLock, locks_of};
 pub use matcher_args::{MatcherArgsError, validate_matcher_args};
 pub use matcher_rule::{MatcherRule, render_template};
 pub use registry::{MatcherFn, MatcherHit, MatcherRegistry, UnparsedMatcherFn};
@@ -104,12 +106,12 @@ mod tests {
     use spec::CANONICAL_RULE_IDS;
 
     #[test]
-    fn canonical_specs_returns_thirty_eight() {
+    fn canonical_specs_returns_forty_four() {
         let specs = canonical_specs();
         assert_eq!(
             specs.len(),
-            38,
-            "expected exactly 38 canonical specs (12 SC-SEC* + 3 SC-RLS* + 22 SC-MIG* + 1 SC-CHK*)"
+            44,
+            "expected exactly 44 canonical specs (12 SC-SEC* + 3 SC-RLS* + 28 SC-MIG* + 1 SC-CHK*)"
         );
     }
 

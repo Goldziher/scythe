@@ -90,6 +90,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).
 - SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
   the constraint `NOT VALID` (issue #340).
+- `crate::audit::lock_table` maps each DDL statement shape to the PostgreSQL lock it takes (`LockMode`,
+  `locks_of`): `CREATE INDEX` is `SHARE`, its `CONCURRENTLY` form `SHARE UPDATE EXCLUSIVE`, `DROP INDEX`,
+  `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER`, `REFRESH MATERIALIZED VIEW` and `DETACH PARTITION`
+  `ACCESS EXCLUSIVE`, `ADD FOREIGN KEY` `SHARE ROW EXCLUSIVE` on both tables, `VALIDATE CONSTRAINT`
+  `SHARE UPDATE EXCLUSIVE`, any other `ALTER TABLE` action `ACCESS EXCLUSIVE`, plus whether the statement
+  rewrites the table. The rules below read it, and their messages name the lock and what it blocks
+  (issue #344). The `--explain-locks` flag and a `lock_mode` property in the JSON and SARIF output are
+  not part of it.
+- SC-MIG20 require-lock-timeout: a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on a
+  table the file did not create, with no `lock_timeout` in effect. `SET`, `SET LOCAL`, `set_config`,
+  `RESET`, a rollback and `0` (no timeout) are followed per statement through the migration context;
+  it reports once per transaction (issue #333). Fires only under `scythe audit`.
+- SC-MIG28 drop-index-not-concurrent, SC-MIG29 reindex-not-concurrent, SC-MIG30
+  refresh-matview-not-concurrent, SC-MIG31 detach-partition-not-concurrent and SC-MIG32
+  table-rewriting-maintenance (`VACUUM FULL`, `CLUSTER`, `ALTER TABLE ... SET TABLESPACE` / `SET LOGGED` /
+  `SET UNLOGGED`, `LOCK TABLE` in `ACCESS EXCLUSIVE` mode). A table or materialized view created earlier
+  in the file, and an index on one, is exempt (issue #341). `REINDEX`, `VACUUM FULL`, `CLUSTER` and
+  `SET TABLESPACE` have no parse tree and are read from the statement text, so they fire only under
+  `scythe audit`.
 
 ### Changed
 

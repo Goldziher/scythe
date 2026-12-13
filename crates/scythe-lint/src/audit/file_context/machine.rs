@@ -9,7 +9,7 @@ use sqlparser::ast::{
 };
 
 use super::names::{ObjectKey, SearchPath};
-use super::settings::{Assignment, SEARCH_PATH, SessionSettings, assignment, setting_name};
+use super::settings::{Assignment, LockTimeout, SEARCH_PATH, SessionSettings, assignment, setting_name};
 use super::statement_text::{Step, UnparsedEffect};
 use super::{TransactionId, TransactionOrigin, TransactionState};
 
@@ -72,6 +72,11 @@ impl Machine {
     /// The search path unqualified names resolve through now.
     pub(super) fn search_path(&self) -> SearchPath {
         self.settings.search_path()
+    }
+
+    /// The `lock_timeout` in effect now.
+    pub(super) fn lock_timeout(&self) -> LockTimeout {
+        self.settings.lock_timeout()
     }
 
     /// Apply the effect of statement `index` on the state. Returns the index

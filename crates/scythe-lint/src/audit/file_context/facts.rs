@@ -218,6 +218,16 @@ struct PopulatedTable {
     life: Lifetime,
 }
 
+/// An index the file created on a table or materialized view it created
+/// itself: nothing deployed reads the relation, so dropping or rebuilding the
+/// index blocks nobody.
+#[derive(Debug, Clone)]
+struct NewRelationIndex {
+    /// The index, in the schema of its relation.
+    name: QualifiedName,
+    life: Lifetime,
+}
+
 /// A constraint added with `ADD CONSTRAINT ... NOT VALID`.
 #[derive(Debug, Clone)]
 pub(super) struct NotValidConstraint {
@@ -246,6 +256,7 @@ pub(super) struct Facts {
     unplaced: Vec<UnplacedTable>,
     populated: Vec<PopulatedTable>,
     type_renames: Vec<TypeRename>,
+    new_relation_indexes: Vec<NewRelationIndex>,
     pub(super) not_valid_constraints: Vec<NotValidConstraint>,
     pub(super) enum_values: Vec<AddedEnumValue>,
 }
@@ -259,6 +270,7 @@ impl Facts {
             unplaced: Vec::new(),
             populated: Vec::new(),
             type_renames: Vec::new(),
+            new_relation_indexes: Vec::new(),
             not_valid_constraints: Vec::new(),
             enum_values: Vec::new(),
         }
@@ -276,6 +288,7 @@ impl Facts {
                     self.create(at, ObjectKind::MaterializedView, name, ColumnSource::Unknown);
                 }
             }
+            Statement::CreateIndex(index) => self.record_create_index(at, &index.table_name, index.name.as_ref()),
             Statement::CreateType { name, .. } => {
                 if let Some(name) = ObjectKey::from_object_name(name).and_then(|key| at.path.resolve(&key)) {
                     self.create(at, ObjectKind::Type, name, ColumnSource::Listed);
@@ -333,6 +346,41 @@ impl Facts {
         self.create(at, ObjectKind::Table, table, source);
     }
 
+    /// `CREATE INDEX name ON table`: remember the index when the file created
+    /// the table (or materialized view) it is on.
+    fn record_create_index(&mut self, at: &At<'_>, table: &ObjectName, name: Option<&ObjectName>) {
+        let (Some(table), Some(index)) = (
+            ObjectKey::from_object_name(table),
+            name.and_then(ObjectKey::from_object_name),
+        ) else {
+            return;
+        };
+        let created = [ObjectKind::Table, ObjectKind::MaterializedView]
+            .into_iter()
+            .find_map(|kind| {
+                self.live_objects(at, kind)
+                    .find(|object| at.path.refers_to(&table, &object.name))
+                    .map(|object| object.name.renamed(index.name()))
+            });
+        if let Some(name) = created {
+            self.new_relation_indexes.push(NewRelationIndex {
+                name,
+                life: Lifetime::new(at),
+            });
+        }
+    }
+
+    /// `DROP INDEX`: the file no longer has the indexes named.
+    fn drop_indexes(&mut self, at: &At<'_>, names: &[ObjectName]) {
+        for key in names.iter().filter_map(ObjectKey::from_object_name) {
+            for index in &mut self.new_relation_indexes {
+                if index.life.visible_at(at.index, at.section) && at.path.refers_to(&key, &index.name) {
+                    index.life.remove(at.index);
+                }
+            }
+        }
+    }
+
     /// Remember that statement `at` may have put rows into the table `key`
     /// refers to, when the file created it.
     fn note_populated(&mut self, at: &At<'_>, key: &ObjectKey) {
@@ -364,6 +412,7 @@ impl Facts {
             .chain(self.unplaced.iter_mut().map(|fact| &mut fact.life))
             .chain(self.populated.iter_mut().map(|fact| &mut fact.life))
             .chain(self.type_renames.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.new_relation_indexes.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_valid_constraints.iter_mut().map(|fact| &mut fact.life))
             .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life));
         for life in lifetimes {
@@ -519,6 +568,14 @@ impl Facts {
             })
     }
 
+    /// Whether the file created an index that `key` refers to, on a table or
+    /// materialized view it created itself, which still holds at `at`.
+    pub(super) fn creates_index_on_new_relation(&self, at: &At<'_>, key: &ObjectKey) -> bool {
+        self.new_relation_indexes
+            .iter()
+            .any(|index| index.life.visible_at(at.index, at.section) && at.path.refers_to(key, &index.name))
+    }
+
     /// The name the type `key` has when no `ALTER TYPE ... RENAME TO` is taken
     /// into account, when one gave it its current name.
     fn type_before_renames(&self, at: &At<'_>, key: &ObjectKey) -> Option<QualifiedName> {
@@ -539,6 +596,10 @@ impl Facts {
     }
 
     fn drop_objects(&mut self, at: &At<'_>, object_type: &ObjectType, names: &[ObjectName]) {
+        if matches!(object_type, ObjectType::Index) {
+            self.drop_indexes(at, names);
+            return;
+        }
         let kind = match object_type {
             ObjectType::Table => ObjectKind::Table,
             ObjectType::Type => ObjectKind::Type,

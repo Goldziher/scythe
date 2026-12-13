@@ -9,6 +9,7 @@ pub mod alter_column_drop_not_null;
 pub mod alter_column_type;
 pub mod alter_table_rename;
 pub mod alter_table_rename_table;
+pub mod blocking_maintenance_statement;
 pub mod cartesian_join;
 pub mod check_constraint_always_true;
 pub mod column_type_disallowed;
@@ -24,6 +25,7 @@ pub mod grantee_includes;
 pub mod policy_always_permissive;
 pub mod policy_references_user_metadata;
 pub mod policy_uses_uncached_auth_function;
+pub mod require_lock_timeout;
 pub mod role_password_literal;
 pub mod role_with_attribute;
 pub mod security_definer_no_search_path;
@@ -140,6 +142,19 @@ pub fn register_canonical(reg: &mut MatcherRegistry) {
     reg.register(
         "validate_constraint_same_transaction",
         validate_constraint_same_transaction::match_validate_constraint_same_transaction,
+    );
+    reg.register("require_lock_timeout", require_lock_timeout::match_require_lock_timeout);
+    reg.register_unparsed(
+        "require_lock_timeout",
+        require_lock_timeout::match_unparsed_require_lock_timeout,
+    );
+    reg.register(
+        "blocking_maintenance_statement",
+        blocking_maintenance_statement::match_blocking_maintenance_statement,
+    );
+    reg.register_unparsed(
+        "blocking_maintenance_statement",
+        blocking_maintenance_statement::match_unparsed_blocking_maintenance_statement,
     );
 }
 
@@ -278,7 +293,27 @@ pub(crate) mod test_support {
         let (statements, _) = parse_with_starts(sql);
         let file = build_file(sql, mode);
         let index = statements.len() - 1;
-        run_matcher(matcher, sql, &statements[index], schema, file.scope(index))
+        run_matcher(
+            matcher,
+            sql,
+            &statements[index],
+            schema,
+            &toml::Table::new(),
+            file.scope(index),
+        )
+    }
+
+    /// [`run_last`] with the rule's `matcher_args`.
+    pub(crate) fn run_last_with_args(
+        matcher: MatcherFn,
+        sql: &str,
+        args: &toml::Table,
+        mode: MigrationTransaction,
+    ) -> Vec<MatcherHit> {
+        let (statements, _) = parse_with_starts(sql);
+        let file = build_file(sql, mode);
+        let index = statements.len() - 1;
+        run_matcher(matcher, sql, &statements[index], &[], args, file.scope(index))
     }
 
     /// Run `matcher` on the last of `snippets`, which must parse, with the file
@@ -299,7 +334,7 @@ pub(crate) mod test_support {
         let file = file_of_snippets(&sql, &starts, &parsed, options);
         let index = parsed.len() - 1;
         let stmt = parsed[index].as_ref().expect("the last snippet parses");
-        run_matcher(matcher, &sql, stmt, schema, file.scope(index))
+        run_matcher(matcher, &sql, stmt, schema, &toml::Table::new(), file.scope(index))
     }
 
     fn run_matcher(
@@ -307,6 +342,7 @@ pub(crate) mod test_support {
         sql: &str,
         stmt: &Statement,
         schema: &[&str],
+        args: &toml::Table,
         scope: StatementScope<'_>,
     ) -> Vec<MatcherHit> {
         let analyzed = AnalyzedQuery::default();
@@ -314,6 +350,6 @@ pub(crate) mod test_support {
         let catalog = Catalog::from_ddl(schema).unwrap();
         let ctx =
             LintContext::new(sql, stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL).with_file(scope);
-        matcher(&ctx, &toml::Table::new())
+        matcher(&ctx, args)
     }
 }

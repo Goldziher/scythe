@@ -2046,6 +2046,74 @@ fn test_dangerous_function_fires() {
 }
 
 #[test]
+fn test_detach_partition_not_concurrent_clean() {
+    // From: testing_data/lint/security/76_detach_partition_not_concurrent_clean.json
+    // "DETACH PARTITION CONCURRENTLY should not trigger SC-MIG31"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name DeleteEventsPartition\n-- @returns :exec\nALTER TABLE events DETACH PARTITION events_2024 CONCURRENTLY";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_detach_partition_not_concurrent_fires() {
+    // From: testing_data/lint/security/75_detach_partition_not_concurrent_fires.json
+    // "DETACH PARTITION without CONCURRENTLY should trigger SC-MIG31"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql =
+        "-- @name DeleteEventsPartition\n-- @returns :exec\nALTER TABLE events DETACH PARTITION events_2024";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for detach_partition_not_concurrent_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG31")),
+        "expected violation SC-MIG31"
+    );
+}
+
+#[test]
 fn test_disallowed_unique_constraint_clean() {
     // From: testing_data/lint/security/50_disallowed_unique_constraint_clean.json
     // "ALTER TABLE ADD CONSTRAINT UNIQUE USING INDEX should not trigger SC-MIG14"
@@ -2109,6 +2177,74 @@ fn test_disallowed_unique_constraint_fires() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG14")),
         "expected violation SC-MIG14"
+    );
+}
+
+#[test]
+fn test_drop_index_not_concurrent_clean() {
+    // From: testing_data/lint/security/72_drop_index_not_concurrent_clean.json
+    // "CREATE INDEX CONCURRENTLY should not trigger SC-MIG28"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql =
+        "-- @name CreateUsersEmailIndex\n-- @returns :exec\nCREATE INDEX CONCURRENTLY idx_users_email ON users (email)";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_drop_index_not_concurrent_fires() {
+    // From: testing_data/lint/security/71_drop_index_not_concurrent_fires.json
+    // "DROP INDEX without CONCURRENTLY should trigger SC-MIG28"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name DeleteUsersEmailIndex\n-- @returns :exec\nDROP INDEX idx_users_email";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for drop_index_not_concurrent_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG28")),
+        "expected violation SC-MIG28"
     );
 }
 
@@ -2853,6 +2989,74 @@ fn test_prefer_timestamptz_fires() {
 }
 
 #[test]
+fn test_refresh_matview_not_concurrent_clean() {
+    // From: testing_data/lint/security/74_refresh_matview_not_concurrent_clean.json
+    // "REFRESH MATERIALIZED VIEW CONCURRENTLY should not trigger SC-MIG30"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql =
+        "-- @name UpdateOrderTotals\n-- @returns :exec\nREFRESH MATERIALIZED VIEW CONCURRENTLY order_totals";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_refresh_matview_not_concurrent_fires() {
+    // From: testing_data/lint/security/73_refresh_matview_not_concurrent_fires.json
+    // "REFRESH MATERIALIZED VIEW without CONCURRENTLY should trigger SC-MIG30"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name UpdateOrderTotals\n-- @returns :exec\nREFRESH MATERIALIZED VIEW order_totals";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for refresh_matview_not_concurrent_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG30")),
+        "expected violation SC-MIG30"
+    );
+}
+
+#[test]
 fn test_renaming_column_clean() {
     // From: testing_data/lint/security/30_renaming_column_clean.json
     // "ALTER TABLE … ADD COLUMN should not trigger SC-MIG04"
@@ -3320,6 +3524,73 @@ fn test_superuser_role_fires() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC04")),
         "expected violation SC-SEC04"
+    );
+}
+
+#[test]
+fn test_table_rewriting_maintenance_clean() {
+    // From: testing_data/lint/security/78_table_rewriting_maintenance_clean.json
+    // "LOCK TABLE in SHARE mode should not trigger SC-MIG32"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name StartAccountsLock\n-- @returns :exec\nLOCK TABLE accounts IN SHARE MODE";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
+fn test_table_rewriting_maintenance_fires() {
+    // From: testing_data/lint/security/77_table_rewriting_maintenance_fires.json
+    // "LOCK TABLE in the default ACCESS EXCLUSIVE mode should trigger SC-MIG32"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name StartAccountsLock\n-- @returns :exec\nLOCK TABLE accounts";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for table_rewriting_maintenance_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG32")),
+        "expected violation SC-MIG32"
     );
 }
 

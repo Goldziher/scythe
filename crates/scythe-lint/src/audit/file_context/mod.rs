@@ -62,10 +62,13 @@ use sqlparser::ast::{Ident, ObjectName};
 pub use facts::{AddedEnumValue, TableColumn};
 pub use markers::MigrationTransaction;
 pub use names::{ObjectKey, QualifiedName, SearchPath};
+pub use settings::LockTimeout;
 
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
 use statement_text::Step;
+
+use super::lock_table::{LockTarget, StatementLock};
 
 /// Identifies one transaction within a file; two statements share a
 /// transaction when their ids are equal.
@@ -171,9 +174,25 @@ pub struct StatementState {
     /// The migration runner never runs the statement.
     inert: bool,
     incompatible_in_transaction: Option<&'static str>,
+    /// Whether the statement waits for a lock for a bounded time.
+    lock_timeout: LockTimeout,
+    /// The locks the statement takes ([`lock_table`](super::lock_table)); none
+    /// for a statement of another dialect than PostgreSQL and for one the
+    /// runner never runs.
+    locks: Vec<StatementLock>,
 }
 
 impl StatementState {
+    /// The span a `SET LOCAL` or a `SET` made before the statement covers it
+    /// with: the transaction, else the section's session.
+    fn lock_scope(&self) -> (usize, Option<TransactionId>) {
+        let transaction = match self.transaction {
+            TransactionState::Inside { id, .. } => Some(id),
+            TransactionState::Outside | TransactionState::Unknown => None,
+        };
+        (self.section, transaction)
+    }
+
     fn at(&self, index: usize) -> At<'_> {
         At {
             index,
@@ -220,14 +239,21 @@ impl FileContext {
                 section = Some(current);
             }
             let text = statement_text(sql, starts, index);
+            let inert = sections.get(current).inert;
             let state = StatementState {
                 transaction: machine.transaction(),
                 search_path: machine.search_path(),
                 section: current,
-                inert: sections.get(current).inert,
+                inert,
                 incompatible_in_transaction: text
                     .filter(|_| postgres)
                     .and_then(statement_text::incompatible_in_transaction),
+                lock_timeout: machine.lock_timeout(),
+                locks: if postgres && !inert {
+                    statement_text::statement_locks(view, text)
+                } else {
+                    Vec::new()
+                },
             };
             if !state.inert {
                 let step = Step::of(view, text, postgres);
@@ -259,10 +285,39 @@ impl FileContext {
     /// without `IF NOT EXISTS`, which may name one that already holds rows) and
     /// not dropped, renamed or rolled back since.
     pub fn table_created_before(&self, name: &ObjectName, index: usize) -> bool {
-        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+        ObjectKey::from_object_name(name).is_some_and(|key| self.relation_created_before(&key, index))
+    }
+
+    /// [`Self::table_created_before`] for a name already read.
+    pub fn relation_created_before(&self, key: &ObjectKey, index: usize) -> bool {
+        self.state(index)
+            .is_some_and(|state| self.facts.creates_relation(&state.at(index), key))
+    }
+
+    /// Whether what a statement locks (`target`) was created by the file
+    /// before statement `index`, so that no deployed code can be waiting on
+    /// it: a table or materialized view, or an index on one, that was created
+    /// and not dropped, renamed or rolled back since. Everything a
+    /// `REINDEX SCHEMA` or a `VACUUM FULL` without a table covers was not.
+    pub fn lock_target_created_before(&self, target: &LockTarget, index: usize) -> bool {
+        let Some(state) = self.state(index) else {
             return false;
         };
-        self.facts.creates_relation(&state.at(index), &key)
+        match target {
+            LockTarget::Relation(key) => self.facts.creates_relation(&state.at(index), key),
+            LockTarget::Index(key) => self.facts.creates_index_on_new_relation(&state.at(index), key),
+            LockTarget::Everything(_) => false,
+        }
+    }
+
+    /// Whether statements `first` and `second` are in the same transaction, or
+    /// both outside one in the same session: the span in which one
+    /// `lock_timeout` covers every statement.
+    pub fn shares_lock_scope(&self, first: usize, second: usize) -> bool {
+        match (self.state(first), self.state(second)) {
+            (Some(first), Some(second)) => first.lock_scope() == second.lock_scope(),
+            _ => false,
+        }
     }
 
     /// Whether a table named `name` was created before statement `index` by
@@ -418,6 +473,23 @@ impl<'a> StatementScope<'a> {
     /// no rows ([`FileContext::empty_table_created_before`]).
     pub fn empty_table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.empty_table_created_before(name, self.index)
+    }
+
+    /// The locks the statement takes, none when there is no file context.
+    pub fn locks(&self) -> &'a [StatementLock] {
+        self.state().map(|state| state.locks.as_slice()).unwrap_or_default()
+    }
+
+    /// Whether the statement waits for a lock for a bounded time: unknown when
+    /// there is no file context.
+    pub fn lock_timeout(&self) -> LockTimeout {
+        self.state().map_or(LockTimeout::Unknown, |state| state.lock_timeout)
+    }
+
+    /// Whether what the statement locks (`target`) was created earlier in the
+    /// file ([`FileContext::lock_target_created_before`]).
+    pub fn lock_target_created_earlier(&self, target: &LockTarget) -> bool {
+        self.file.lock_target_created_before(target, self.index)
     }
 
     /// The statement PostgreSQL refuses to run inside a transaction block that

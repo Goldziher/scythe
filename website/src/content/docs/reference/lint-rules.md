@@ -1,22 +1,25 @@
 ---
 title: Lint Rules
-description: All 62 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
+description: All 68 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
 ---
 
 Scythe includes 24 built-in lint rules and integrates sqruff for additional SQL style and formatting
 rules. `default_registry()` -- the registry `scythe lint` and `scythe audit --list-rules` both read
-from -- also carries the 38 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so the
-62 rules are registered under `scythe lint` too. `SC-MIG22`, `SC-MIG26` and `SC-MIG27` need the per-file
-migration context only `scythe audit` builds, so they fire under `scythe audit` and never under `scythe lint`. See the [audit guide](/scythe/guide/audit/) for the audit-only
-catalog.
+from -- also carries the 44 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so the
+68 rules are registered under `scythe lint` too. `SC-MIG20`, `SC-MIG22`, `SC-MIG26` and `SC-MIG27` need the per-file
+migration context only `scythe audit` builds, so they fire under `scythe audit` and never under `scythe lint`;
+`SC-MIG28`, `SC-MIG30`, `SC-MIG31` and the `LOCK TABLE` form of `SC-MIG32` judge a statement the parser reads on
+its own and fire under `scythe lint` too, while `SC-MIG29` and the `VACUUM FULL`, `CLUSTER` and `SET TABLESPACE`
+forms of `SC-MIG32` read statements the parser has no grammar for and need `scythe audit`. See the
+[audit guide](/scythe/guide/audit/) for the audit-only catalog.
 
-Two further families ship in their own registries and are **not** counted in the 62: the 11 `SC-PRV*`
+Two further families ship in their own registries and are **not** counted in the 68: the 11 `SC-PRV*`
 [provenance rules](#provenance-rules-11) and the 13 `SC-DRF*` [schema drift rules](#schema-drift-rules-13).
 Both fire only from `scythe check`, never from `scythe lint` or `scythe audit --list-rules`, so adding
-them to the 62 would advertise rules those commands can never report. The `SC-PARSE*` [parse rules](#parse-rules-4)
+them to the 68 would advertise rules those commands can never report. The `SC-PARSE*` [parse rules](#parse-rules-4)
 are a third case: `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` have their own registry, and
 `scythe audit --list-rules` lists the two audit emits. Every rule count elsewhere in these docs refers to
-the 62; the other families are always stated separately.
+the 68; the other families are always stated separately.
 
 ## Scythe rules (24)
 
@@ -99,7 +102,7 @@ against the current schema, queries, engine, backend, and scythe version -- plus
 `SC-PRV10`, whether the config `scythe generate` would need is even constructible. They run only from
 `scythe check` (no flag required) and are excluded from `scythe lint` and `scythe audit --list-rules` --
 neither command reads generated files, so neither can ever produce one of these findings. They are not
-part of the 24 lint rules or the 62 built-in total quoted above.
+part of the 24 lint rules or the 68 built-in total quoted above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -132,7 +135,7 @@ provenance = "off"      # skip provenance verification entirely
 
 `SC-DRF*` rules compare the committed DDL against a live database's catalog. They run only from
 [`scythe check --database-url`](/scythe/guide/cli-reference/#schema-drift) (PostgreSQL only) and are
-likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 24/62 counts above.
+likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 24/68 counts above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -176,7 +179,7 @@ The `SC-PARSE*` rules report SQL scythe could not parse or analyse. Each fires f
 | `SC-PARSE04` | `unanalysed-statement` | `scythe audit` only | A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading keywords and not examined by any rule | Warn |
 
 `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` are not produced through `check_query`, so they live in their
-own registry (category `parse`) and are not part of the 62. `SC-PARSE03` inspects a query that parsed and
+own registry (category `parse`) and are not part of the 68. `SC-PARSE03` inspects a query that parsed and
 analysed, so it sits in the default registry like every other query rule (category `codegen`).
 `scythe audit --list-rules` and `--explain` list `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, but not
 `SC-PARSE02`: audit never runs the analyzer. `scythe audit` itself fires only `SC-PARSE01` and `SC-PARSE04`.

@@ -209,6 +209,8 @@ mod tests {
             "transaction_incompatible_statement",
             "enum_value_used_in_same_transaction",
             "validate_constraint_same_transaction",
+            "require_lock_timeout",
+            "blocking_maintenance_statement",
         ];
         for name in &expected {
             assert!(reg.get(name).is_some(), "canonical registry missing matcher: {name}");

@@ -255,6 +255,17 @@ disallowed = [
 suggested = ""
 
 [[rule]]
+id = "SC-MIG20"
+name = "require-lock-timeout"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "a statement that takes SHARE UPDATE EXCLUSIVE or a stronger lock on an existing table (ALTER TABLE actions, CREATE INDEX, DROP TABLE and INDEX, TRUNCATE, LOCK TABLE, REINDEX, REFRESH MATERIALIZED VIEW, VACUUM FULL, CLUSTER, ...) without a `SET lock_timeout` earlier in the same transaction or session waits behind every transaction that holds a conflicting lock, and while it waits the requests that conflict with it queue behind it — a one-line ALTER TABLE becomes an outage. `SET LOCAL` covers its own transaction, `SET lock_timeout = 0` is no timeout, and a table created earlier in the file is exempt. One finding per transaction or session section. A timeout set by the role or database is not visible in the file: turn the rule off for such a project. Fires under `scythe audit` only"
+message = "{statement} on `{target}` takes {lock}, which {blocks}, and no `lock_timeout` is set: the request waits behind any transaction that holds a conflicting lock, and while it waits the requests that conflict with {lock} queue behind it — `SET lock_timeout = '5s';` first (`SET LOCAL lock_timeout` inside a transaction)"
+matcher = "require_lock_timeout"
+
+[[rule]]
 id = "SC-MIG22"
 name = "concurrent-ddl-in-transaction"
 category = "migration"
@@ -286,3 +297,73 @@ cwe = []
 description = "VALIDATE CONSTRAINT in the transaction that added the constraint NOT VALID keeps the lock of the add for the whole table scan — the NOT VALID + VALIDATE pattern only helps across two transactions (up and down sections of a migration are separate transactions)"
 message = "VALIDATE CONSTRAINT `{constraint}` on `{table}` runs in the transaction that added it NOT VALID, so the add's lock is held for the full scan: {scope}"
 matcher = "validate_constraint_same_transaction"
+
+[[rule]]
+id = "SC-MIG28"
+name = "drop-index-not-concurrent"
+category = "migration"
+severity = "error"
+dialects = ["postgres"]
+cwe = []
+description = "DROP INDEX without CONCURRENTLY takes ACCESS EXCLUSIVE on the index's table, blocking reads and writes until the drop commits — DROP INDEX CONCURRENTLY takes only SHARE UPDATE EXCLUSIVE (and cannot run inside a transaction block). An index of a table created earlier in the same file is exempt"
+message = "DROP INDEX `{target}` takes {lock} on its table, which {blocks} until the drop commits — use `DROP INDEX CONCURRENTLY` (SHARE UPDATE EXCLUSIVE; outside a transaction block)"
+matcher = "blocking_maintenance_statement"
+
+[rule.matcher_args]
+kinds = ["drop_index"]
+
+[[rule]]
+id = "SC-MIG29"
+name = "reindex-not-concurrent"
+category = "migration"
+severity = "error"
+dialects = ["postgres"]
+cwe = []
+description = "REINDEX without CONCURRENTLY (PostgreSQL 12+) takes ACCESS EXCLUSIVE on each index it rebuilds, which blocks the reads that use it, and SHARE on the table, which blocks writes — REINDEX CONCURRENTLY takes only SHARE UPDATE EXCLUSIVE (and cannot run inside a transaction block). A table or an index of a table created earlier in the same file is exempt. Fires under `scythe audit` only"
+message = "REINDEX `{target}` takes {lock} on each index it rebuilds, which blocks the reads that use it, and SHARE on the table, which blocks writes — use `REINDEX ... CONCURRENTLY` (SHARE UPDATE EXCLUSIVE; outside a transaction block)"
+matcher = "blocking_maintenance_statement"
+
+[rule.matcher_args]
+kinds = ["reindex"]
+
+[[rule]]
+id = "SC-MIG30"
+name = "refresh-matview-not-concurrent"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "REFRESH MATERIALIZED VIEW without CONCURRENTLY takes ACCESS EXCLUSIVE on the view, so every query that reads it waits for the whole refresh — REFRESH MATERIALIZED VIEW CONCURRENTLY takes only EXCLUSIVE, which still allows reads (it needs a unique index on the view and an already populated view). A view created earlier in the same file is exempt"
+message = "REFRESH MATERIALIZED VIEW `{target}` takes {lock}, which {blocks} for the whole refresh — use `REFRESH MATERIALIZED VIEW CONCURRENTLY` (EXCLUSIVE; reads keep running; needs a unique index on the view)"
+matcher = "blocking_maintenance_statement"
+
+[rule.matcher_args]
+kinds = ["refresh_materialized_view"]
+
+[[rule]]
+id = "SC-MIG31"
+name = "detach-partition-not-concurrent"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "ALTER TABLE ... DETACH PARTITION without CONCURRENTLY (PostgreSQL 14+) takes ACCESS EXCLUSIVE on the partitioned table, blocking reads and writes — DETACH PARTITION ... CONCURRENTLY takes only SHARE UPDATE EXCLUSIVE on it (and cannot run inside a transaction block). A table created earlier in the same file is exempt"
+message = "DETACH PARTITION from `{target}` takes {lock}, which {blocks} — use `DETACH PARTITION ... CONCURRENTLY` (SHARE UPDATE EXCLUSIVE on the parent; PostgreSQL 14+, outside a transaction block)"
+matcher = "blocking_maintenance_statement"
+
+[rule.matcher_args]
+kinds = ["detach_partition"]
+
+[[rule]]
+id = "SC-MIG32"
+name = "table-rewriting-maintenance"
+category = "migration"
+severity = "error"
+dialects = ["postgres"]
+cwe = []
+description = "VACUUM FULL, CLUSTER, ALTER TABLE ... SET TABLESPACE, SET LOGGED and SET UNLOGGED rewrite the whole table under ACCESS EXCLUSIVE, and LOCK TABLE ... IN ACCESS EXCLUSIVE MODE (the default mode) holds that lock until the transaction ends — reads and writes wait for the whole run, which grows with the table. A table created earlier in the same file is exempt. VACUUM FULL, CLUSTER and SET TABLESPACE are seen under `scythe audit` only"
+message = "{statement} on `{target}` takes {lock}, which {blocks} until it finishes (until the transaction ends for LOCK TABLE) — VACUUM FULL, CLUSTER and the ALTER TABLE forms also copy the whole table; run them in a maintenance window, or build a new table beside the old one and swap"
+matcher = "blocking_maintenance_statement"
+
+[rule.matcher_args]
+kinds = ["table_rewrite"]
