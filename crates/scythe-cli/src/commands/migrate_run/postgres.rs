@@ -1,5 +1,11 @@
 //! PostgreSQL execution for `scythe migrate`: the history table, the
 //! advisory lock and running one migration file.
+//!
+//! The history table is resolved once to a quoted, schema-qualified name
+//! (the current schema when `--table` has none), so a migration that changes
+//! `search_path` cannot redirect the history statements. The advisory lock key
+//! is derived from that qualified name: runners that share a history table
+//! exclude each other, runners with different tables do not.
 
 use std::time::{Duration, Instant};
 
@@ -8,22 +14,30 @@ use tokio_postgres::{Client, NoTls};
 use super::plan::{AppliedMigration, MigrationFile, Prepared};
 use super::split::{SqlStatement, TransactionMode};
 
-/// Session-level advisory lock key shared by every `scythe migrate` runner
-/// (the ASCII bytes of "scythemg").
-const ADVISORY_LOCK_KEY: i64 = 0x7363_7974_6865_6d67;
+// Text hashed server-side into the advisory lock key, after the prefix.
+const LOCK_NAME_PREFIX: &str = "scythe migrate";
 
-/// Delay between attempts to take the advisory lock.
+// SSL modes that ask for an encrypted connection, which this runner cannot
+// provide (it connects without TLS, like the other commands).
+const TLS_SSL_MODES: [&str; 3] = ["require", "verify-ca", "verify-full"];
+
+// Delay between attempts to take the advisory lock.
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A connection to the target database plus the history table it uses.
 pub struct Session {
     client: Client,
+    /// Quoted, schema-qualified history table.
     table: String,
+    /// Text hashed into the advisory lock key.
+    lock_name: String,
 }
 
 impl Session {
-    /// Connect to `url`; `table` is the (validated) history table name.
+    /// Connect to `url`; `table` is the (validated) history table name,
+    /// qualified with the current schema when it has none.
     pub async fn connect(url: &str, table: &str) -> Result<Self, String> {
+        reject_tls_request(url)?;
         let (client, connection) = tokio_postgres::connect(url, NoTls)
             .await
             .map_err(|error| format!("failed to connect to postgres: {error}"))?;
@@ -32,9 +46,12 @@ impl Session {
                 eprintln!("scythe migrate: postgres connection error: {error}");
             }
         });
+        let table = qualify_table(&client, table).await?;
+        let lock_name = format!("{LOCK_NAME_PREFIX} {table}");
         Ok(Self {
             client,
-            table: table.to_string(),
+            table,
+            lock_name,
         })
     }
 
@@ -44,7 +61,10 @@ impl Session {
         loop {
             let row = self
                 .client
-                .query_one("SELECT pg_try_advisory_lock($1)", &[&ADVISORY_LOCK_KEY])
+                .query_one(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1::text, 0))",
+                    &[&self.lock_name],
+                )
                 .await
                 .map_err(|error| format!("failed to take the migration lock: {error}"))?;
             if row.get::<_, bool>(0) {
@@ -65,7 +85,10 @@ impl Session {
     pub async fn unlock(&self) {
         let _ = self
             .client
-            .query_one("SELECT pg_advisory_unlock($1)", &[&ADVISORY_LOCK_KEY])
+            .query_one(
+                "SELECT pg_advisory_unlock(hashtextextended($1::text, 0))",
+                &[&self.lock_name],
+            )
             .await;
     }
 
@@ -123,14 +146,26 @@ impl Session {
     /// Run a migration and record it. Returns the execution time in
     /// milliseconds. A transactional file that fails is rolled back entirely;
     /// a standalone file keeps whatever statements ran before the failure and
-    /// is not recorded.
+    /// is not recorded. Session settings a file changed (`search_path`, role,
+    /// ...) are reset afterwards so they do not reach the next file.
     pub async fn apply(&self, prepared: &Prepared<'_>) -> Result<i64, String> {
-        match prepared.mode {
-            TransactionMode::Transactional => self.apply_in_transaction(prepared).await,
+        let elapsed_ms = match prepared.mode {
+            TransactionMode::Transactional => self.apply_in_transaction(prepared).await?,
             TransactionMode::Standalone(_) => self.run_and_record(prepared).await.map_err(|error| {
                 format!("{error}\n  the migration was not recorded; statements before the failure were not rolled back")
-            }),
-        }
+            })?,
+        };
+        self.reset_session().await?;
+        Ok(elapsed_ms)
+    }
+
+    // `RESET ALL` returns session settings to their defaults and leaves the
+    // advisory lock alone (`DISCARD ALL` would release it).
+    async fn reset_session(&self) -> Result<(), String> {
+        self.client
+            .batch_execute("RESET ALL")
+            .await
+            .map_err(|error| format!("failed to reset session settings: {error}"))
     }
 
     /// Record files as applied without running them, atomically.
@@ -184,7 +219,7 @@ impl Session {
             .map_err(|error| format!("failed to start a transaction: {error}"))
     }
 
-    /// Commit when `result` is `Ok`, otherwise roll back; the original error wins.
+    // Commit when `result` is `Ok`, otherwise roll back; the original error wins.
     async fn finish<T>(&self, result: Result<T, String>) -> Result<T, String> {
         match result {
             Ok(value) => {
@@ -202,6 +237,48 @@ impl Session {
     }
 }
 
+// Resolve the history table to a quoted `"schema"."name"`. Unquoted
+// identifiers fold to lower case in PostgreSQL, so the (validated) parts are
+// lower-cased before quoting to keep the table the one the user named.
+async fn qualify_table(client: &Client, table: &str) -> Result<String, String> {
+    let (schema, name) = match table.split_once('.') {
+        Some((schema, name)) => (schema.to_ascii_lowercase(), name.to_ascii_lowercase()),
+        None => {
+            let current: Option<String> = client
+                .query_one("SELECT current_schema()", &[])
+                .await
+                .map_err(|error| format!("failed to resolve the current schema: {error}"))?
+                .get(0);
+            let schema = current.ok_or_else(|| {
+                format!("cannot place history table `{table}`: search_path names no schema; use --table schema.name")
+            })?;
+            (schema, table.to_ascii_lowercase())
+        }
+    };
+    Ok(format!("{}.{}", quote_ident(&schema), quote_ident(&name)))
+}
+
+fn quote_ident(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+// Fail with a clear message when the URL asks for TLS, instead of letting the
+// plain-text connect fail with a generic error.
+fn reject_tls_request(url: &str) -> Result<(), String> {
+    let requested = url
+        .split(|c: char| matches!(c, '?' | '&') || c.is_whitespace())
+        .filter_map(|part| part.strip_prefix("sslmode="))
+        .map(|mode| mode.trim_matches('\''))
+        .find(|mode| TLS_SSL_MODES.contains(mode));
+    match requested {
+        Some(mode) => Err(format!(
+            "the database URL asks for sslmode={mode}, but scythe migrate connects without TLS; \
+             use sslmode=disable or prefer, or reach the database through a TLS-terminating tunnel"
+        )),
+        None => Ok(()),
+    }
+}
+
 fn statement_error(file: &MigrationFile, statement: &SqlStatement, error: &tokio_postgres::Error) -> String {
     let detail = error.as_db_error().map_or_else(
         || error.to_string(),
@@ -213,4 +290,42 @@ fn statement_error(file: &MigrationFile, statement: &SqlStatement, error: &tokio
         statement.line,
         statement.excerpt()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_modes_are_rejected_in_url_and_key_value_forms() {
+        for url in [
+            "postgres://u@h/db?sslmode=require",
+            "postgres://u@h/db?application_name=x&sslmode=verify-full",
+            "postgresql://u@h/db?sslmode=verify-ca",
+            "host=h dbname=d sslmode=require",
+            "host=h sslmode='verify-full'",
+        ] {
+            let error = reject_tls_request(url).unwrap_err();
+            assert!(error.contains("connects without TLS"), "{url}: {error}");
+        }
+    }
+
+    #[test]
+    fn plain_modes_are_accepted() {
+        for url in [
+            "postgres://u@h/db",
+            "postgres://u@h/db?sslmode=disable",
+            "postgres://u@h/db?sslmode=prefer",
+            "postgres://u@h/db?application_name=sslmode=require",
+            "host=h dbname=d",
+        ] {
+            assert_eq!(reject_tls_request(url), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn identifiers_are_quoted_with_embedded_quotes_doubled() {
+        assert_eq!(quote_ident("history"), "\"history\"");
+        assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
+    }
 }

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::split::{SqlStatement, TransactionMode, split_statements, transaction_mode};
 
-/// Leading characters of a checksum shown in human output.
+// Leading characters of a checksum shown in human output.
 const SHORT_CHECKSUM_LEN: usize = 12;
 
 /// A migration file on disk. Its version is the file name.
@@ -27,23 +27,33 @@ pub struct MigrationFile {
 /// A row of the history table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedMigration {
+    /// File name the migration was recorded under.
     pub version: String,
+    /// Checksum recorded when it was applied.
     pub checksum: String,
+    /// Timestamp of the record, rendered by the server.
     pub applied_at: String,
+    /// Execution time in milliseconds; 0 for a baselined file.
     pub execution_ms: i64,
+    /// Whether it was recorded by `baseline` instead of being run.
     pub baselined: bool,
 }
 
 /// Where one configured migration file stands against the history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrationState {
+    /// Recorded with the same checksum as the file on disk.
     Applied {
+        /// Timestamp of the record, rendered by the server.
         applied_at: String,
+        /// Whether it was recorded by `baseline` instead of being run.
         baselined: bool,
     },
+    /// Not recorded yet.
     Pending,
     /// Recorded under the same version with a different checksum.
     Changed {
+        /// Checksum in the history table.
         recorded: String,
     },
 }
@@ -51,14 +61,18 @@ pub enum MigrationState {
 /// A configured migration file and its state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanEntry<'a> {
+    /// The configured file.
     pub file: &'a MigrationFile,
+    /// Where it stands against the history.
     pub state: MigrationState,
 }
 
 /// Configured files in order, plus recorded versions with no file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan<'a> {
+    /// One entry per configured file, in apply order.
     pub entries: Vec<PlanEntry<'a>>,
+    /// Recorded versions that no configured file matches.
     pub missing: Vec<&'a AppliedMigration>,
 }
 
@@ -66,6 +80,23 @@ impl<'a> Plan<'a> {
     /// Files not yet recorded, in apply order.
     pub fn pending(&self) -> Vec<&'a MigrationFile> {
         self.entries
+            .iter()
+            .filter(|entry| entry.state == MigrationState::Pending)
+            .map(|entry| entry.file)
+            .collect()
+    }
+
+    /// Pending files that sort before the last applied file. Running one now
+    /// would apply it after files that were written to come after it.
+    pub fn out_of_order(&self) -> Vec<&'a MigrationFile> {
+        let last_applied = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry.state, MigrationState::Applied { .. }));
+        let Some(last_applied) = last_applied else {
+            return Vec::new();
+        };
+        self.entries[..last_applied]
             .iter()
             .filter(|entry| entry.state == MigrationState::Pending)
             .map(|entry| entry.file)
@@ -84,8 +115,11 @@ impl<'a> Plan<'a> {
 /// A pending migration with its statements and execution mode resolved.
 #[derive(Debug, Clone)]
 pub struct Prepared<'a> {
+    /// The migration file.
     pub file: &'a MigrationFile,
+    /// Its statements, in order.
     pub statements: Vec<SqlStatement>,
+    /// How it runs.
     pub mode: TransactionMode,
 }
 
@@ -96,7 +130,8 @@ pub fn short_checksum(checksum: &str) -> &str {
 
 /// Checksum of a migration's content: SHA-256 over the text with a leading
 /// byte-order mark removed, line endings normalized to `\n` and trailing
-/// whitespace trimmed, so those edits do not count as changes.
+/// whitespace trimmed, so those edits do not count as changes. Files read by
+/// [`load_migrations`] already lack the byte-order mark.
 pub fn checksum(content: &str) -> String {
     let normalized = content
         .strip_prefix('\u{feff}')
@@ -137,8 +172,9 @@ fn read_migration(path: &Path) -> Result<MigrationFile, String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| format!("migration path `{}` has no file name", path.display()))?;
-    let sql = std::fs::read_to_string(path)
+    let raw = std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read migration file `{}`: {error}", path.display()))?;
+    let sql = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
     Ok(MigrationFile {
         version,
         path: path.to_path_buf(),
@@ -202,6 +238,38 @@ pub fn prepare(file: &MigrationFile) -> Result<Prepared<'_>, String> {
     let statements = split_statements(&file.sql).map_err(|error| format!("{}: {error}", file.version))?;
     let mode = transaction_mode(&file.sql, &statements);
     Ok(Prepared { file, statements, mode })
+}
+
+/// Render a plan as a JSON document for `status --format json`.
+pub fn render_plan_json(plan: &Plan<'_>) -> serde_json::Value {
+    let migrations: Vec<serde_json::Value> = plan
+        .entries
+        .iter()
+        .map(|entry| {
+            let (state, applied_at, recorded) = match &entry.state {
+                MigrationState::Applied { applied_at, baselined } => (
+                    if *baselined { "baselined" } else { "applied" },
+                    Some(applied_at.as_str()),
+                    None,
+                ),
+                MigrationState::Pending => ("pending", None, None),
+                MigrationState::Changed { recorded } => ("changed", None, Some(recorded.as_str())),
+            };
+            serde_json::json!({
+                "version": entry.file.version,
+                "state": state,
+                "checksum": entry.file.checksum,
+                "applied_at": applied_at,
+                "recorded_checksum": recorded,
+            })
+        })
+        .collect();
+    let missing: Vec<serde_json::Value> = plan
+        .missing
+        .iter()
+        .map(|row| serde_json::json!({ "version": row.version, "applied_at": row.applied_at }))
+        .collect();
+    serde_json::json!({ "migrations": migrations, "missing": missing })
 }
 
 /// Render a plan as one line per migration, for `status` and `--dry-run`.
@@ -376,6 +444,89 @@ mod tests {
             prepare(&concurrent).unwrap().mode,
             TransactionMode::Standalone(_)
         ));
+    }
+
+    #[test]
+    fn a_leading_bom_is_stripped_before_header_detection_and_splitting() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("001_header.sql");
+        let plain = dir.path().join("002_plain.sql");
+        std::fs::write(&header, "\u{feff}-- scythe:no-transaction\nSELECT 1;").unwrap();
+        std::fs::write(&plain, "\u{feff}CREATE TABLE a (id int);").unwrap();
+
+        let files = load_migrations(&[header.display().to_string(), plain.display().to_string()]).unwrap();
+
+        assert!(!files[0].sql.starts_with('\u{feff}'));
+        assert_eq!(
+            prepare(&files[0]).unwrap().mode,
+            TransactionMode::Standalone(super::super::split::StandaloneReason::Header)
+        );
+        assert_eq!(
+            prepare(&files[1]).unwrap().statements[0].text,
+            "CREATE TABLE a (id int)"
+        );
+    }
+
+    #[test]
+    fn out_of_order_lists_pending_files_before_the_last_applied_one() {
+        let files = vec![
+            file("001.sql", "a"),
+            file("002.sql", "b"),
+            file("003.sql", "c"),
+            file("004.sql", "d"),
+        ];
+        let applied = vec![row("001.sql", "a"), row("003.sql", "c")];
+
+        let plan = build_plan(&files, &applied);
+
+        assert_eq!(plan.out_of_order(), vec![&files[1]]);
+        assert_eq!(plan.pending(), vec![&files[1], &files[3]]);
+    }
+
+    #[test]
+    fn out_of_order_is_empty_when_pending_files_all_come_last_or_nothing_applied() {
+        let files = vec![file("001.sql", "a"), file("002.sql", "b")];
+        assert!(build_plan(&files, &[]).out_of_order().is_empty());
+        assert!(build_plan(&files, &[row("001.sql", "a")]).out_of_order().is_empty());
+    }
+
+    #[test]
+    fn render_plan_json_describes_every_state() {
+        let files = vec![file("001.sql", "a"), file("002.sql", "b"), file("003.sql", "c")];
+        let applied = vec![row("001.sql", "a"), row("002.sql", "changed"), row("000.sql", "z")];
+        let plan = build_plan(&files, &applied);
+
+        let json = render_plan_json(&plan);
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "migrations": [
+                    {
+                        "version": "001.sql",
+                        "state": "applied",
+                        "checksum": checksum("a"),
+                        "applied_at": "2026-01-01 00:00:00+00",
+                        "recorded_checksum": null,
+                    },
+                    {
+                        "version": "002.sql",
+                        "state": "changed",
+                        "checksum": checksum("b"),
+                        "applied_at": null,
+                        "recorded_checksum": checksum("changed"),
+                    },
+                    {
+                        "version": "003.sql",
+                        "state": "pending",
+                        "checksum": checksum("c"),
+                        "applied_at": null,
+                        "recorded_checksum": null,
+                    },
+                ],
+                "missing": [{ "version": "000.sql", "applied_at": "2026-01-01 00:00:00+00" }],
+            })
+        );
     }
 
     #[test]

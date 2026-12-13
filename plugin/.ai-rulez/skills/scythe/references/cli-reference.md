@@ -133,14 +133,14 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
 Apply and track database migrations (PostgreSQL), or convert a sqlc project.
 
 ```bash
-scythe migrate apply [--dry-run]        # Run pending files
-scythe migrate status                   # applied / baselined / pending / changed / missing
+scythe migrate apply [--dry-run] [--audit] [--allow-out-of-order]  # Run pending files
+scythe migrate status [--format json]   # applied / baselined / pending / changed / missing
 scythe migrate baseline [VERSION]       # Record files as applied without running them
-scythe migrate verify                   # Checksums of applied files vs files on disk
+scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs files on disk
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. Exit 2 when an applied file changed or went missing; exit 1 for a failed migration.
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. No TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected.
 
 ## Exit Codes
 
@@ -153,7 +153,7 @@ must not be mistaken for a clean run.
 |------|---------|
 | 0 | Success -- no error-severity findings, or `--exit-zero` was passed |
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
-| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); applied-migration drift (`migrate`) |
+| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); applied-migration drift, out-of-order file or `--audit` findings (`migrate`) |
 
 `--exit-zero` collapses 2 to 0. It does not affect 1: an operational failure is
 still a failure.

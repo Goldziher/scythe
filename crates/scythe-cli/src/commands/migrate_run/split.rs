@@ -1,33 +1,11 @@
 //! Splits a migration file into individual statements and decides whether the
 //! file can run inside a transaction.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 /// File-level marker that forces a migration to run outside a transaction.
 pub const NO_TRANSACTION_HEADER: &str = "scythe:no-transaction";
-
-/// Statements PostgreSQL refuses to run inside a transaction block, plus
-/// transaction-control statements, which a wrapping transaction would break.
-static STANDALONE_STATEMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?is)^(?:",
-        r"create\s+(?:unique\s+)?index\s+concurrently\b",
-        r"|drop\s+index\s+concurrently\b",
-        r"|reindex\b[^;]*\bconcurrently\b",
-        r"|alter\s+table\b[^;]*\bdetach\s+partition\b[^;]*\bconcurrently\b",
-        r"|vacuum\b",
-        r"|create\s+database\b|drop\s+database\b",
-        r"|create\s+tablespace\b|drop\s+tablespace\b",
-        r"|alter\s+system\b",
-        r"|begin\b|start\s+transaction\b|commit\b|rollback\b",
-        r")"
-    ))
-    .expect("standalone statement pattern is a valid regex")
-});
 
 /// One SQL statement of a migration file, without its terminating semicolon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +14,52 @@ pub struct SqlStatement {
     pub text: String,
     /// 1-based line of the statement's first token.
     pub line: usize,
+    /// Unquoted keywords and identifiers of the statement in order, upper-cased
+    /// and without comments, strings or punctuation.
+    pub words: Vec<String>,
 }
 
 impl SqlStatement {
     /// First line of the statement, truncated, for error messages.
     pub fn excerpt(&self) -> String {
         self.text.lines().next().unwrap_or("").chars().take(100).collect()
+    }
+
+    /// Whether PostgreSQL refuses to run the statement inside a transaction
+    /// block, or the statement ends the transaction that would wrap it.
+    pub fn needs_autocommit(&self) -> bool {
+        let words: Vec<&str> = self.words.iter().map(String::as_str).collect();
+        cannot_run_in_transaction(&words)
+    }
+}
+
+// Statements that cannot run in a transaction block (`CREATE INDEX
+// CONCURRENTLY`, `VACUUM`, `CREATE DATABASE`, ...) or that end the wrapping
+// transaction (`COMMIT`, `END`, `ABORT`, `ROLLBACK`, `BEGIN`). Matched on the
+// statement's words, so comments between keywords do not matter.
+fn cannot_run_in_transaction(words: &[&str]) -> bool {
+    let has = |word: &str| words.contains(&word);
+    let adjacent = |first: &str, second: &str| words.windows(2).any(|pair| pair[0] == first && pair[1] == second);
+    match words {
+        [] => false,
+        ["BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "VACUUM", ..] => true,
+        ["ROLLBACK", rest @ ..] => !rest.contains(&"TO"),
+        ["PREPARE", "TRANSACTION", ..] | ["DISCARD", "ALL", ..] | ["ALTER", "SYSTEM", ..] => true,
+        ["CLUSTER", rest @ ..] => rest.iter().all(|word| *word == "VERBOSE"),
+        ["REINDEX", rest @ ..] => {
+            has("CONCURRENTLY")
+                || rest
+                    .iter()
+                    .find(|word| matches!(**word, "INDEX" | "TABLE" | "SCHEMA" | "DATABASE" | "SYSTEM"))
+                    .is_some_and(|kind| matches!(*kind, "DATABASE" | "SYSTEM"))
+        }
+        ["CREATE" | "ALTER" | "DROP", "SUBSCRIPTION", ..] => true,
+        ["CREATE" | "DROP", "DATABASE" | "TABLESPACE", ..] => true,
+        ["ALTER", "DATABASE", ..] => adjacent("SET", "TABLESPACE"),
+        ["ALTER", "TABLE", ..] => adjacent("DETACH", "PARTITION") && has("CONCURRENTLY"),
+        ["DROP", "INDEX", "CONCURRENTLY", ..] => true,
+        ["CREATE", "INDEX", "CONCURRENTLY", ..] | ["CREATE", "UNIQUE", "INDEX", "CONCURRENTLY", ..] => true,
+        _ => false,
     }
 }
 
@@ -83,7 +101,7 @@ pub fn transaction_mode(sql: &str, statements: &[SqlStatement]) -> TransactionMo
     }
     statements
         .iter()
-        .find(|statement| STANDALONE_STATEMENT.is_match(&statement.text))
+        .find(|statement| statement.needs_autocommit())
         .map_or(TransactionMode::Transactional, |statement| {
             TransactionMode::Standalone(StandaloneReason::Statement { line: statement.line })
         })
@@ -96,36 +114,97 @@ fn has_no_transaction_header(sql: &str) -> bool {
         .any(|line| line.trim_start_matches('-').trim() == NO_TRANSACTION_HEADER)
 }
 
-/// Split PostgreSQL source into statements. Semicolons inside string
-/// literals, dollar-quoted bodies and comments do not split.
+/// Split PostgreSQL source into statements. A semicolon does not split inside
+/// string literals (including `E'...'`), tagged dollar-quoted bodies, comments
+/// (nested block comments included), parentheses (`CREATE RULE ... DO ALSO
+/// (a; b)`) or a `BEGIN ATOMIC ... END` function body, where a nested
+/// `CASE ... END` is tracked too.
 pub fn split_statements(sql: &str) -> Result<Vec<SqlStatement>, String> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
         .tokenize_with_location()
         .map_err(|error| format!("cannot tokenize SQL: {error}"))?;
     let line_starts = line_starts(sql);
+    let significant: Vec<_> = tokens
+        .iter()
+        .filter(|token| !matches!(token.token, Token::Whitespace(_) | Token::EOF))
+        .collect();
 
     let mut statements = Vec::new();
-    let mut span: Option<(Location, Location)> = None;
-    for token in &tokens {
-        match &token.token {
-            Token::Whitespace(_) | Token::EOF => {}
-            Token::SemiColon => statements.extend(span.take().map(|s| statement_at(sql, &line_starts, s))),
-            _ => {
-                let start = span.map_or(token.span.start, |(start, _)| start);
-                span = Some((start, token.span.end));
-            }
+    let mut open: Option<OpenStatement> = None;
+    let mut nesting = Nesting::default();
+    for (index, token) in significant.iter().enumerate() {
+        if token.token == Token::SemiColon && nesting.is_top_level() {
+            statements.extend(open.take().map(|statement| statement.close(sql, &line_starts)));
+            continue;
+        }
+        nesting.observe(&token.token, significant.get(index + 1).map(|next| &next.token));
+        let statement = open.get_or_insert_with(|| OpenStatement {
+            start: token.span.start,
+            end: token.span.end,
+            words: Vec::new(),
+        });
+        statement.end = token.span.end;
+        if let Token::Word(word) = &token.token
+            && word.quote_style.is_none()
+        {
+            statement.words.push(word.value.to_ascii_uppercase());
         }
     }
-    statements.extend(span.map(|s| statement_at(sql, &line_starts, s)));
+    statements.extend(open.map(|statement| statement.close(sql, &line_starts)));
     Ok(statements)
 }
 
-fn statement_at(sql: &str, line_starts: &[usize], (start, end): (Location, Location)) -> SqlStatement {
-    let from = byte_offset(sql, line_starts, start);
-    let to = byte_offset(sql, line_starts, end).max(from);
-    SqlStatement {
-        text: sql[from..to].to_string(),
-        line: start.line as usize,
+struct OpenStatement {
+    start: Location,
+    end: Location,
+    words: Vec<String>,
+}
+
+impl OpenStatement {
+    fn close(self, sql: &str, line_starts: &[usize]) -> SqlStatement {
+        let from = byte_offset(sql, line_starts, self.start);
+        let to = byte_offset(sql, line_starts, self.end).max(from);
+        SqlStatement {
+            text: sql[from..to].to_string(),
+            line: self.start.line as usize,
+            words: self.words,
+        }
+    }
+}
+
+// Open parentheses and `BEGIN ATOMIC` / `CASE` blocks at the current token.
+#[derive(Default)]
+struct Nesting {
+    parens: usize,
+    blocks: usize,
+}
+
+impl Nesting {
+    fn is_top_level(&self) -> bool {
+        self.parens == 0 && self.blocks == 0
+    }
+
+    fn observe(&mut self, token: &Token, next: Option<&Token>) {
+        match token {
+            Token::LParen => self.parens += 1,
+            Token::RParen => self.parens = self.parens.saturating_sub(1),
+            Token::Word(word) if word.quote_style.is_none() => self.observe_word(&word.value, next),
+            _ => {}
+        }
+    }
+
+    // `BEGIN ATOMIC` opens a block; inside one, `CASE` opens a nested block.
+    // Every `END` closes the innermost one (a plain `END` statement outside a
+    // block has nothing to close).
+    fn observe_word(&mut self, word: &str, next: Option<&Token>) {
+        let next_is_atomic =
+            matches!(next, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("atomic"));
+        match word.to_ascii_lowercase().as_str() {
+            "begin" if next_is_atomic => self.blocks += 1,
+            "case" if self.blocks > 0 => self.blocks += 1,
+            "end" => self.blocks = self.blocks.saturating_sub(1),
+            _ => {}
+        }
     }
 }
 
@@ -154,6 +233,10 @@ mod tests {
         split_statements(sql).unwrap().into_iter().map(|s| s.text).collect()
     }
 
+    fn mode(sql: &str) -> TransactionMode {
+        transaction_mode(sql, &split_statements(sql).unwrap())
+    }
+
     #[test]
     fn splits_on_semicolons_and_drops_trailing_comments() {
         assert_eq!(
@@ -165,11 +248,61 @@ mod tests {
     #[test]
     fn keeps_semicolons_inside_strings_and_dollar_quotes() {
         let sql = "SELECT 'a;b';\nCREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;";
-        let parts = texts(sql);
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0], "SELECT 'a;b'");
-        assert!(parts[1].ends_with("LANGUAGE plpgsql"), "{}", parts[1]);
-        assert!(parts[1].contains("RETURN 1; END;"));
+        assert_eq!(
+            texts(sql),
+            vec![
+                "SELECT 'a;b'",
+                "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql"
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_tagged_dollar_quoted_bodies_whole() {
+        assert_eq!(
+            texts("SELECT $fn$ a; $$ b; $fn$; SELECT 2"),
+            vec!["SELECT $fn$ a; $$ b; $fn$", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn keeps_semicolons_inside_escape_strings() {
+        assert_eq!(
+            texts("SELECT E'it\\'s; fine'; SELECT 2"),
+            vec!["SELECT E'it\\'s; fine'", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn keeps_semicolons_inside_nested_block_comments() {
+        assert_eq!(
+            texts("SELECT 1 /* a; /* b; */ c; */ + 2; SELECT 3"),
+            vec!["SELECT 1 /* a; /* b; */ c; */ + 2", "SELECT 3"]
+        );
+    }
+
+    #[test]
+    fn keeps_a_begin_atomic_body_whole_including_nested_case() {
+        let function = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; \
+                        SELECT CASE WHEN true THEN 2 ELSE 3 END; END";
+        assert_eq!(
+            texts(&format!("{function}; SELECT 9;")),
+            vec![function.to_string(), "SELECT 9".to_string()]
+        );
+    }
+
+    #[test]
+    fn keeps_a_multi_action_rule_whole() {
+        let rule = "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO a VALUES (1); INSERT INTO b VALUES (1))";
+        assert_eq!(
+            texts(&format!("{rule}; SELECT 2")),
+            vec![rule.to_string(), "SELECT 2".to_string()]
+        );
+    }
+
+    #[test]
+    fn transaction_control_statements_split_normally() {
+        assert_eq!(texts("BEGIN; SELECT 1; END;"), vec!["BEGIN", "SELECT 1", "END"]);
     }
 
     #[test]
@@ -190,18 +323,23 @@ mod tests {
     }
 
     #[test]
-    fn plain_ddl_is_transactional() {
-        let sql = "CREATE TABLE a (id int);\nCREATE INDEX a_idx ON a (id);";
-        let statements = split_statements(sql).unwrap();
-        assert_eq!(transaction_mode(sql, &statements), TransactionMode::Transactional);
+    fn statement_words_are_upper_cased_and_skip_comments_strings_and_quoted_names() {
+        let statements = split_statements("create /* c */ index -- d\n concurrently \"Idx\" on t ('x')").unwrap();
+        assert_eq!(statements[0].words, vec!["CREATE", "INDEX", "CONCURRENTLY", "ON", "T"]);
     }
 
     #[test]
-    fn concurrent_index_runs_standalone() {
-        let sql = "CREATE TABLE a (id int);\n-- build online\nCREATE UNIQUE INDEX CONCURRENTLY a_idx ON a (id);";
-        let statements = split_statements(sql).unwrap();
+    fn plain_ddl_is_transactional() {
         assert_eq!(
-            transaction_mode(sql, &statements),
+            mode("CREATE TABLE a (id int);\nCREATE INDEX a_idx ON a (id);"),
+            TransactionMode::Transactional
+        );
+    }
+
+    #[test]
+    fn concurrent_index_runs_standalone_at_its_line() {
+        assert_eq!(
+            mode("CREATE TABLE a (id int);\n-- build online\nCREATE UNIQUE INDEX CONCURRENTLY a_idx ON a (id);"),
             TransactionMode::Standalone(StandaloneReason::Statement { line: 3 })
         );
     }
@@ -210,31 +348,69 @@ mod tests {
     fn statements_that_cannot_run_in_a_transaction_are_detected() {
         for sql in [
             "DROP INDEX CONCURRENTLY a_idx",
+            "DROP INDEX CONCURRENTLY IF EXISTS a_idx",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS a_idx ON a (id)",
+            "CREATE /* x */ INDEX CONCURRENTLY a_idx ON a (id)",
+            "CREATE INDEX -- c\n CONCURRENTLY a_idx ON a (id)",
             "REINDEX TABLE CONCURRENTLY a",
+            "REINDEX (VERBOSE) DATABASE db",
+            "REINDEX SYSTEM db",
+            "ALTER TABLE p DETACH PARTITION q CONCURRENTLY",
+            "ALTER DATABASE db SET TABLESPACE ts",
             "VACUUM a",
             "ALTER SYSTEM SET work_mem = '8MB'",
+            "CREATE DATABASE d",
+            "DROP DATABASE d",
+            "CREATE TABLESPACE ts LOCATION '/tmp'",
+            "DROP TABLESPACE ts",
+            "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p",
+            "ALTER SUBSCRIPTION s REFRESH PUBLICATION",
+            "DROP SUBSCRIPTION s",
+            "CLUSTER",
+            "CLUSTER VERBOSE",
+            "DISCARD ALL",
+            "PREPARE TRANSACTION 'x'",
+            "COMMIT PREPARED 'x'",
+            "ROLLBACK PREPARED 'x'",
             "COMMIT",
+            "END",
+            "ABORT",
+            "ROLLBACK",
             "begin",
+            "START TRANSACTION",
         ] {
-            let statements = split_statements(sql).unwrap();
-            assert!(
-                matches!(transaction_mode(sql, &statements), TransactionMode::Standalone(_)),
-                "{sql}"
-            );
+            assert!(matches!(mode(sql), TransactionMode::Standalone(_)), "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_that_run_in_a_transaction_stay_transactional() {
+        for sql in [
+            "CREATE INDEX a_idx ON a (id)",
+            "REINDEX TABLE a",
+            "REINDEX SCHEMA s",
+            "CLUSTER a USING a_idx",
+            "DISCARD PLANS",
+            "ROLLBACK TO SAVEPOINT s",
+            "ALTER TYPE e ADD VALUE 'x'",
+            "ALTER TABLE p DETACH PARTITION q",
+            "ALTER DATABASE db SET search_path = public",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
+            "SELECT 'VACUUM'",
+        ] {
+            assert_eq!(mode(sql), TransactionMode::Transactional, "{sql}");
         }
     }
 
     #[test]
     fn header_forces_standalone_mode_only_in_the_leading_comments() {
-        let with_header = "-- scythe:no-transaction\nSELECT 1;";
-        let statements = split_statements(with_header).unwrap();
         assert_eq!(
-            transaction_mode(with_header, &statements),
+            mode("-- scythe:no-transaction\nSELECT 1;"),
             TransactionMode::Standalone(StandaloneReason::Header)
         );
-
-        let late = "SELECT 1;\n-- scythe:no-transaction\n";
-        let statements = split_statements(late).unwrap();
-        assert_eq!(transaction_mode(late, &statements), TransactionMode::Transactional);
+        assert_eq!(
+            mode("SELECT 1;\n-- scythe:no-transaction\n"),
+            TransactionMode::Transactional
+        );
     }
 }

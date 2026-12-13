@@ -310,10 +310,14 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 | `--table <NAME>` | `scythe_schema_migrations` | History table, optionally schema-qualified |
 | `--lock-timeout <SECS>` | `30` | How long to wait for the lock held by another runner |
 | `--dry-run` | false | `apply` and `baseline` only: print the plan, change nothing |
+| `--audit` | false | `apply` only: run `scythe audit` over the pending files first and exit 2 on error-severity findings |
+| `--allow-out-of-order` | false | `apply` and `verify` only: accept a pending file that sorts before the latest applied one |
+| `--format <FORMAT>` | `human` | `status` only: `human` or `json` |
 | `VERSION` | (every pending file) | `baseline` only: last migration file name to record |
 
 - `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
-- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`) or has no file any more (`verify`). A failed migration exits 1.
+- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors. A failed migration exits 1.
+- Connections do not use TLS; a URL with `sslmode=require`, `verify-ca` or `verify-full` is rejected before connecting.
 
 `scythe migrate [sqlc_config]` (default `sqlc.yaml`, v1 or v2) converts query annotations from sqlc format to scythe format and generates a `scythe.toml`.
 
@@ -372,7 +376,7 @@ Exits with code 2 when any error-severity finding is present (unless `--exit-zer
 |------|---------|
 | 0 | Success |
 | 1 | Operational failure (unreadable config, parse error, I/O error), or a `scythe lint` / `scythe fmt --check` failure |
-| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; applied-migration drift from `scythe migrate` |
+| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; applied-migration drift, an out-of-order file or `--audit` findings from `scythe migrate` |
 
 ## Examples
 

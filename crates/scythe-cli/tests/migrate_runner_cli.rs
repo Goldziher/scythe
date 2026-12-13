@@ -108,6 +108,79 @@ fn a_positional_path_still_converts_a_sqlc_project() {
         .current_dir(dir.path())
         .args(["migrate", "missing-sqlc.yaml"])
         .assert()
-        .failure();
-    assert!(!stderr_of(&assert).contains("unrecognized subcommand"));
+        .failure()
+        .code(1);
+    assert!(
+        stderr_of(&assert).contains("config file not found: missing-sqlc.yaml"),
+        "{}",
+        stderr_of(&assert)
+    );
+}
+
+#[test]
+fn a_bare_migrate_looks_for_the_default_sqlc_config() {
+    let dir = TempDir::new().unwrap();
+    let assert = scythe()
+        .current_dir(dir.path())
+        .arg("migrate")
+        .assert()
+        .failure()
+        .code(1);
+    assert!(
+        stderr_of(&assert).contains("config file not found: sqlc.yaml"),
+        "{}",
+        stderr_of(&assert)
+    );
+}
+
+#[test]
+fn an_unknown_status_format_is_rejected_before_connecting() {
+    let (_dir, config) = project("postgresql");
+    let assert = scythe()
+        .args(["migrate", "status", "--format", "sarif", "--config", &config])
+        .assert()
+        .failure()
+        .code(1);
+    assert!(
+        stderr_of(&assert).contains("unknown --format 'sarif' (expected human|json)"),
+        "{}",
+        stderr_of(&assert)
+    );
+}
+
+#[test]
+fn a_url_requesting_tls_fails_fast_with_a_clear_message() {
+    let (_dir, config) = project("postgresql");
+    let assert = scythe()
+        .args([
+            "migrate",
+            "status",
+            "--config",
+            &config,
+            "--database-url",
+            "postgres://u@127.0.0.1:1/db?sslmode=require",
+        ])
+        .assert()
+        .failure()
+        .code(1);
+    assert!(
+        stderr_of(&assert).contains("asks for sslmode=require, but scythe migrate connects without TLS"),
+        "{}",
+        stderr_of(&assert)
+    );
+}
+
+#[test]
+fn the_new_flags_are_documented_in_help() {
+    for (subcommand, flags) in [
+        ("apply", vec!["--allow-out-of-order", "--audit", "--dry-run"]),
+        ("verify", vec!["--allow-out-of-order"]),
+        ("status", vec!["--format"]),
+    ] {
+        let assert = scythe().args(["migrate", subcommand, "--help"]).assert().success();
+        let stdout = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+        for flag in flags {
+            assert!(stdout.contains(flag), "{subcommand} help lacks {flag}:\n{stdout}");
+        }
+    }
 }

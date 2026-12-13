@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:550330c88de8c15653b669d49e318cc4f833010b52a0c1de54011543adf14d0f
-Source-Hash: blake3:282305fef26f9e52548367e54c8c0c81bd2499884b50a824acec62a5e1b41ad1
+Content-Hash: blake3:0b29388928e6f68d80411b33a96fc25b5174f4c3f748da7249453a3d4a6a9841
+Source-Hash: blake3:c0c2c7b1379dd28945ff2076826242751a6eca164a2aef174b0a56a191e7a3f4
 Schema-Version: v1
 -->
 
@@ -85,7 +85,8 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--check` | fmt | Check without modifying (exit 1 if changes needed) |
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
-| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL only) |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL only, no TLS) |
+| `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
 | `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json` |

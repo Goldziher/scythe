@@ -686,10 +686,12 @@ pub(crate) fn audit_explicit_files(
         findings.push(finding);
     }
     for path in files {
-        let content = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+        // A leading byte-order mark is not SQL; PostgreSQL clients skip it.
+        let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
         findings.extend(run_security_rules_over_sql(
             path,
-            &content,
+            content,
             &sql_dialect,
             &catalog,
             &rules,

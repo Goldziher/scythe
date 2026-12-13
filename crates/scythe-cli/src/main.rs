@@ -265,7 +265,8 @@ impl MigrateTarget {
 
 /// Database migration runner. PostgreSQL only. Migration files are the
 /// `schema` globs of a `[[sql]]` block; each file's name is its version.
-/// Exits 2 when an applied file changed after it was applied.
+/// Exits 2 when an applied file changed after it was applied. Connects
+/// without TLS.
 #[derive(Subcommand)]
 enum MigrateCommand {
     /// Run pending migration files, one transaction per file. A file with a
@@ -277,11 +278,22 @@ enum MigrateCommand {
         /// Print the migrations that would run without running them
         #[arg(long)]
         dry_run: bool,
+        /// Run pending files that sort before the latest applied file
+        /// (refused with exit 2 otherwise)
+        #[arg(long)]
+        allow_out_of_order: bool,
+        /// Audit the pending files first and refuse (exit 2) on
+        /// error-severity findings
+        #[arg(long)]
+        audit: bool,
     },
     /// List every migration file as applied, pending, changed or missing
     Status {
         #[command(flatten)]
         target: MigrateTarget,
+        /// Output format: human (default), json
+        #[arg(long, default_value = "human")]
+        format: String,
     },
     /// Record existing migration files as applied without running them, for a
     /// database already migrated by another tool
@@ -295,19 +307,34 @@ enum MigrateCommand {
         dry_run: bool,
     },
     /// Compare the checksums of applied migrations with the files on disk.
-    /// Exits 2 if one changed or no longer has a file.
+    /// Exits 2 if one changed, no longer has a file, or a pending file sorts
+    /// before the latest applied one.
     Verify {
         #[command(flatten)]
         target: MigrateTarget,
+        /// Do not treat a pending file before the latest applied file as an error
+        #[arg(long)]
+        allow_out_of_order: bool,
     },
 }
 
 fn run_migrate_command(command: MigrateCommand) -> Result<(), Box<dyn std::error::Error>> {
-    use commands::migrate_run::{MigrateAction, run_migrate_runner};
+    use commands::migrate_run::{MigrateAction, Outcome, StatusFormat, run_migrate_runner};
 
     let opts = match command {
-        MigrateCommand::Apply { target, dry_run } => target.into_opts(MigrateAction::Apply { dry_run }),
-        MigrateCommand::Status { target } => target.into_opts(MigrateAction::Status),
+        MigrateCommand::Apply {
+            target,
+            dry_run,
+            allow_out_of_order,
+            audit,
+        } => target.into_opts(MigrateAction::Apply {
+            dry_run,
+            allow_out_of_order,
+            audit,
+        }),
+        MigrateCommand::Status { target, format } => target.into_opts(MigrateAction::Status {
+            format: StatusFormat::parse(&format)?,
+        }),
         MigrateCommand::Baseline {
             target,
             version,
@@ -316,9 +343,16 @@ fn run_migrate_command(command: MigrateCommand) -> Result<(), Box<dyn std::error
             through: version,
             dry_run,
         }),
-        MigrateCommand::Verify { target } => target.into_opts(MigrateAction::Verify),
+        MigrateCommand::Verify {
+            target,
+            allow_out_of_order,
+        } => target.into_opts(MigrateAction::Verify { allow_out_of_order }),
     };
-    run_migrate_runner(opts)
+    let outcome = run_migrate_runner(opts)?;
+    if outcome != Outcome::Clean {
+        std::process::exit(outcome.exit_code());
+    }
+    Ok(())
 }
 
 fn main() {

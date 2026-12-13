@@ -43,7 +43,9 @@ The database URL comes from `--database-url`, then `$DATABASE_URL`, then
 ```bash
 scythe migrate apply              # run pending files
 scythe migrate apply --dry-run    # print what would run, change nothing
+scythe migrate apply --audit      # audit pending files first, refuse on errors
 scythe migrate status             # applied / baselined / pending / changed / missing
+scythe migrate status --format json
 scythe migrate verify             # compare recorded checksums with the files
 scythe migrate baseline           # record every pending file without running it
 scythe migrate baseline 003_x.sql # ... up to and including 003_x.sql
@@ -57,6 +59,9 @@ scythe migrate baseline 003_x.sql # ... up to and including 003_x.sql
 | `--table` | `scythe_schema_migrations` | History table, optionally `schema.name` |
 | `--lock-timeout` | `30` | Seconds to wait for another runner's lock |
 | `--dry-run` | false | `apply`, `baseline`: print the plan only |
+| `--audit` | false | `apply`: run `scythe audit` over the pending files first; error-severity findings refuse the run (exit 2) |
+| `--allow-out-of-order` | false | `apply`, `verify`: accept a pending file that sorts before the latest applied one |
+| `--format` | `human` | `status`: `human` or `json` |
 
 ## History table
 
@@ -88,6 +93,45 @@ from the recorded one:
 
 To change the schema, add a new migration.
 
+## Out-of-order files
+
+A pending file that sorts before the latest applied file would run after files
+written to come after it. `apply` and `verify` refuse it: they print the file
+and exit 2. Pass `--allow-out-of-order` to run it anyway (`apply` then only
+warns) or to stop `verify` from failing on it.
+
+## Status output
+
+`status` prints one line per file. `status --format json` prints one document
+instead:
+
+```json
+{
+  "migrations": [
+    {
+      "version": "001_users.sql",
+      "state": "applied",
+      "checksum": "ba7816bf...",
+      "applied_at": "2026-01-01 00:00:00+00",
+      "recorded_checksum": null
+    }
+  ],
+  "missing": []
+}
+```
+
+`state` is `applied`, `baselined`, `pending` or `changed`; `recorded_checksum`
+is set only for `changed`. `missing` lists recorded versions without a file
+(`version`, `applied_at`).
+
+## Auditing pending files
+
+`apply --audit` runs `scythe audit` (PostgreSQL dialect, with the `[lint]` and
+`[audit]` settings of the config) over the pending files before anything runs. If
+any finding has error severity, the findings are printed and the command exits 2
+without running a file. Files already applied are not audited. `--dry-run
+--audit` runs the same check without applying.
+
 ## Transactions
 
 Each file runs in one transaction together with its history row. A failing
@@ -102,24 +146,54 @@ statement rolls the whole file back, nothing after it runs, and the command exit
 A file runs without a transaction, statement by statement, when it:
 
 - starts with a `-- scythe:no-transaction` comment line (before any SQL), or
-- contains a statement PostgreSQL cannot run in a transaction block:
+- contains a statement PostgreSQL cannot run in a transaction block, or one that
+  would end the transaction the runner wraps the file in:
   `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
-  `REINDEX ... CONCURRENTLY`, `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`,
-  `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `ALTER SYSTEM`,
-  or its own `BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`.
+  `REINDEX ... CONCURRENTLY`, `REINDEX DATABASE` and `REINDEX SYSTEM`,
+  `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`, `VACUUM`, a bare `CLUSTER`,
+  `DISCARD ALL`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`,
+  `ALTER DATABASE ... SET TABLESPACE`, `ALTER SYSTEM`,
+  `CREATE`/`ALTER`/`DROP SUBSCRIPTION` (all treated as non-transactional, although
+  some forms are allowed in a transaction), `PREPARE TRANSACTION`,
+  `COMMIT PREPARED`, `ROLLBACK PREPARED`, or its own `BEGIN`, `START TRANSACTION`,
+  `COMMIT`, `END`, `ABORT`, `ROLLBACK`.
+
+Statements are recognized from their words, so comments between keywords
+(`CREATE /* online */ INDEX CONCURRENTLY`) do not hide them. A statement that is
+not in this list runs in the transaction, and if PostgreSQL rejects it there, the
+file fails and rolls back: add the `-- scythe:no-transaction` header.
+
+`ALTER TYPE ... ADD VALUE` is allowed in a transaction since PostgreSQL 12, but
+the new value cannot be used until the transaction commits. A file that adds an
+enum value and uses it needs the `-- scythe:no-transaction` header, or two files.
 
 `apply --dry-run` shows the mode of every pending file. A file without a
 transaction is recorded only after all its statements succeed. If one fails, the
 statements before it have already taken effect and the file is not recorded:
 make such files idempotent (`IF NOT EXISTS`) so they can run again.
 
-Statements are split on semicolons outside strings, comments and dollar-quoted
-bodies, so function bodies are safe.
+Statements are split on semicolons outside string literals (including `E'...'`),
+tagged dollar-quoted bodies, comments (block comments may nest), parentheses (so
+`CREATE RULE ... DO ALSO (a; b)` stays whole) and `BEGIN ATOMIC ... END` function
+bodies, including a `CASE ... END` inside one. Other constructs that put a
+semicolon outside all of these are not recognized.
+
+A leading byte-order mark is removed from every file before the header is
+detected and the statements run.
+
+After each file, session settings the file changed (`SET search_path`, `SET
+ROLE`, ...) are reset, so they do not reach the next file. The history table is
+resolved once, at the start, to a schema-qualified name (the current schema when
+`--table` has no schema), so a file that changes `search_path` still records
+itself in the right table.
 
 ## Locking
 
 `apply` and `baseline` hold a session-level advisory lock (`pg_try_advisory_lock`)
-for the whole run, so two runners against one database never interleave. A runner
+for the whole run, so two runners against one history table never interleave. The
+lock key is derived from the schema-qualified history table, so runners that use
+different tables (for example one per `[[sql]]` block) do not wait for each other.
+A runner
 that cannot get the lock within `--lock-timeout` seconds exits 1. The lock is
 released when the run ends or the connection closes. `status`, `verify` and
 `--dry-run` for `apply` do not lock.
@@ -145,11 +219,14 @@ scythe migrate verify                 # fail the build when an applied file was 
 scythe migrate apply --database-url "$DATABASE_URL"
 ```
 
-Run `scythe audit` first to review the migrations themselves.
+Use `apply --audit` to review the pending migrations in the same step, or run
+`scythe audit` over the files first.
 
 ## Limits
 
-- PostgreSQL only; connections do not use TLS.
+- PostgreSQL only. Connections do not use TLS: a URL with `sslmode=require`,
+  `verify-ca` or `verify-full` is rejected before connecting. Use `disable` or
+  `prefer`, or a TLS-terminating tunnel or proxy.
 - Migrations are forward only: there is no rollback command.
-- A file added with a name that sorts before already-applied files still runs on
-  the next `apply`; the runner does not enforce history order.
+- Order is checked against the file order, not against `applied_at`: a pending
+  file before the latest applied one is refused unless `--allow-out-of-order`.

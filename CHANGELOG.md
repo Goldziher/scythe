@@ -17,9 +17,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row, except files with a `-- scythe:no-transaction` header or a statement PostgreSQL cannot run in
   a transaction (`CREATE INDEX CONCURRENTLY`, `VACUUM`, ...), which run statement by statement. A
   failing statement rolls the file back and is reported with file, line and statement. A
-  session-level advisory lock keeps concurrent runners apart (`--lock-timeout`). `baseline [VERSION]`
-  records existing files without running them, and `apply --dry-run` prints the plan. Other engines
-  are rejected with a clear error. `scythe migrate [SQLC_CONFIG]` still converts a sqlc project.
+  session-level advisory lock, keyed by the history table, keeps concurrent runners apart
+  (`--lock-timeout`). `baseline [VERSION]` records existing files without running them, and
+  `apply --dry-run` prints the plan. Other engines are rejected with a clear error.
+  `scythe migrate [SQLC_CONFIG]` still converts a sqlc project.
+  - The history table is resolved once to a schema-qualified name (the current schema when
+    `--table` has none), and session settings a file changes (`search_path`, role, ...) are reset
+    after each file.
+  - Statements are split on semicolons outside strings, comments, dollar-quoted bodies,
+    parentheses (`CREATE RULE ... DO ALSO (a; b)`) and `BEGIN ATOMIC ... END` function bodies.
+    Statements that cannot run in a transaction are recognized from the statement's words, so
+    comments between keywords do not matter, and now include `END`/`ABORT`, `PREPARE TRANSACTION`,
+    `REINDEX DATABASE|SYSTEM`, a bare `CLUSTER`, `DISCARD ALL`, subscriptions and
+    `ALTER DATABASE ... SET TABLESPACE`.
+  - A leading byte-order mark is removed before the header is detected and the file runs.
+  - `apply` and `verify` refuse (exit 2) a pending file that sorts before the latest applied one,
+    unless `--allow-out-of-order` is given.
+  - `status --format json` prints the plan as JSON (`human` is the default).
+  - `apply --audit` runs `scythe audit` over the pending files first and refuses (exit 2) on
+    error-severity findings; `--dry-run --audit` previews that check.
+  - Connections do not use TLS: a URL with `sslmode=require`, `verify-ca` or `verify-full` fails
+    immediately with a message saying so.
 - `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
   over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
   finding writes nothing, reports the findings of all blocks together and exits 2, the code
