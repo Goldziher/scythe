@@ -36,7 +36,7 @@ category = "migration"
 severity = "error"
 dialects = ["postgres"]
 cwe = []
-description = "CREATE INDEX without CONCURRENTLY takes ACCESS EXCLUSIVE on the table — blocks reads and writes for the duration of the build"
+description = "CREATE INDEX without CONCURRENTLY takes SHARE on the table — blocks writes (reads still run) for the duration of the build"
 message = "CREATE INDEX `{index}` on `{table}` is not CONCURRENT — use CREATE INDEX CONCURRENTLY to avoid table lock"
 matcher = "create_index_concurrency"
 
@@ -58,8 +58,8 @@ category = "migration"
 severity = "error"
 dialects = ["postgres"]
 cwe = []
-description = "ALTER TABLE … ADD CONSTRAINT without NOT VALID validates every existing row under ACCESS EXCLUSIVE — write-blocking on large tables"
-message = "ADD {constraint_kind} on `{table}` is missing NOT VALID — split into `ADD CONSTRAINT … NOT VALID;` plus a follow-up `VALIDATE CONSTRAINT` to avoid long write locks"
+description = "ALTER TABLE … ADD CONSTRAINT without NOT VALID validates every existing row while it holds the constraint's lock — ACCESS EXCLUSIVE for a CHECK, SHARE ROW EXCLUSIVE on both tables for a FOREIGN KEY — write-blocking on large tables"
+message = "ADD {constraint_kind} on `{table}` is missing NOT VALID and validates every row under {lock} — split into `ADD CONSTRAINT … NOT VALID;` plus a follow-up `VALIDATE CONSTRAINT` to avoid long write locks"
 matcher = "constraint_missing_not_valid"
 
 [[rule]]

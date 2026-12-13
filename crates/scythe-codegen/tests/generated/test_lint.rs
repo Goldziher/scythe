@@ -2183,7 +2183,7 @@ fn test_disallowed_unique_constraint_fires() {
 #[test]
 fn test_drop_index_not_concurrent_clean() {
     // From: testing_data/lint/security/72_drop_index_not_concurrent_clean.json
-    // "CREATE INDEX CONCURRENTLY should not trigger SC-MIG28"
+    // "DROP VIEW should not trigger SC-MIG28 (DROP INDEX CONCURRENTLY, the compliant form, is not parseable here and is covered by the audit tests)"
     let schema_sql = &[];
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
@@ -2193,8 +2193,7 @@ fn test_drop_index_not_concurrent_clean() {
 
     _violations.extend(engine.check_catalog(&catalog));
 
-    let query_sql =
-        "-- @name CreateUsersEmailIndex\n-- @returns :exec\nCREATE INDEX CONCURRENTLY idx_users_email ON users (email)";
+    let query_sql = "-- @name DeleteUserEmailSummaryView\n-- @returns :exec\nDROP VIEW user_email_summary";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
     let ctx = scythe_lint::LintContext::new(
@@ -3587,6 +3586,42 @@ fn test_table_rewriting_maintenance_fires() {
     assert!(
         !_violations.is_empty(),
         "expected lint violations for table_rewriting_maintenance_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG32")),
+        "expected violation SC-MIG32"
+    );
+}
+
+#[test]
+fn test_table_rewriting_maintenance_nowait_fires() {
+    // From: testing_data/lint/security/79_table_rewriting_maintenance_nowait_fires.json
+    // "LOCK TABLE ... NOWAIT still holds ACCESS EXCLUSIVE until commit and should trigger SC-MIG32"
+    let schema_sql = &[];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql =
+        "-- @name StartAccountsLockNowait\n-- @returns :exec\nLOCK TABLE accounts IN ACCESS EXCLUSIVE MODE NOWAIT";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for table_rewriting_maintenance_nowait_fires"
     );
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG32")),

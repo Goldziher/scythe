@@ -57,12 +57,13 @@ pub(super) enum UnparsedEffect {
     /// Nothing the audit tracks: DDL, `COMMENT`, `GRANT`, a query or a
     /// data-changing statement (which can only change the search path through
     /// a `set_config` call the text shows), a `DO` block that names none of
-    /// `search_path`, `set_config`, `EXECUTE` and `RESET`, and the like.
+    /// `search_path`, `lock_timeout`, `set_config`, `EXECUTE` and `RESET`, and
+    /// the like.
     Neutral,
-    /// It may have changed the search path: it sets a parameter or runs code
-    /// the audit cannot read (`SET`, `RESET`, `DISCARD`, `CALL`, `EXECUTE`, a
-    /// `DO` block that names `search_path`, `set_config`, `EXECUTE` or `RESET`), or its
-    /// text calls `set_config`.
+    /// It may have changed the search path or the `lock_timeout`: it sets a
+    /// parameter or runs code the audit cannot read (`SET`, `RESET`, `DISCARD`,
+    /// `CALL`, `EXECUTE`, a `DO` block that names `search_path`, `lock_timeout`,
+    /// `set_config`, `EXECUTE` or `RESET`), or its text calls `set_config`.
     SearchPathMayChange,
     /// `ALTER TABLE table SET SCHEMA schema`, read exactly.
     MovesTable { table: ObjectKey, schema: String },
@@ -84,10 +85,11 @@ pub(super) enum UnparsedEffect {
 const RUNS_CODE: [&str; 5] = ["SET", "RESET", "DISCARD", "CALL", "EXECUTE"];
 
 /// What a `DO` block body names, as words of its code (comments and strings are
-/// not code), when the block can change the search path: the setting, the
-/// function that sets it, dynamic SQL, which can run either, or `RESET`. A
-/// function the block calls that changes the path is not followed.
-const DO_BODY_IDENTIFIERS: [&str; 2] = ["search_path", "set_config"];
+/// not code), when the block can change the search path or the `lock_timeout`:
+/// the settings, the function that sets them, dynamic SQL, which can run
+/// either, or `RESET`. A function the block calls that changes one is not
+/// followed.
+const DO_BODY_IDENTIFIERS: [&str; 3] = ["search_path", "lock_timeout", "set_config"];
 
 /// The keywords of a `DO` block body that make it change the search path.
 const DO_BODY_KEYWORDS: [&str; 2] = ["EXECUTE", "RESET"];
@@ -141,8 +143,8 @@ fn quoted_text(token: &str) -> Option<String> {
     Some(rest.strip_suffix(delimiter).unwrap_or(rest).to_string())
 }
 
-/// Whether the code of a `DO` block body names `search_path` or `set_config`,
-/// runs dynamic SQL (`EXECUTE`) or `RESET`s a setting. The `EXECUTE` of a `GRANT`
+/// Whether the code of a `DO` block body names `search_path`, `lock_timeout` or
+/// `set_config`, runs dynamic SQL (`EXECUTE`) or `RESET`s a setting. The `EXECUTE` of a `GRANT`
 /// or `REVOKE` is a privilege, not a statement.
 fn body_may_change_search_path(body: &str) -> bool {
     let mut privilege_statement = false;
@@ -564,7 +566,7 @@ fn skip_columns<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::lock_table::{LockMode, Rewrite};
+    use crate::audit::lock_table::LockMode;
 
     #[test]
     fn recognises_each_transaction_incompatible_statement() {
@@ -721,6 +723,10 @@ mod tests {
             "DO $$ BEGIN execute 'select 1'; END $$",
             "DO $$ BEGIN RESET ALL; END $$",
             "DO $$ BEGIN reset search_path; END $$",
+            "DO $$ BEGIN SET lock_timeout = '5s'; END $$",
+            "DO $$ BEGIN SET LOCAL LOCK_TIMEOUT TO '5s'; END $$",
+            "DO $$ BEGIN PERFORM set_config('lock_timeout', '5s', true); END $$",
+            "DO $$ BEGIN SET SESSION \"lock_timeout\" = '5s'; END $$",
             "DO $$ BEGIN GRANT EXECUTE ON FUNCTION f() TO app; EXECUTE 'x'; END $$",
             "DO $$ BEGIN PERFORM \"set_config\"('x', 'y', false); END $$",
             "DO LANGUAGE plpgsql $body$ BEGIN EXECUTE 'x'; END $body$",
@@ -746,6 +752,9 @@ mod tests {
             "DO $$ BEGIN -- EXECUTE 'x'\n NULL; END $$",
             "DO $$ BEGIN /* set_config and search_path */ NULL; END $$",
             "DO $$ BEGIN PERFORM current_setting('search_path'); END $$",
+            "DO $$ BEGIN PERFORM current_setting('lock_timeout'); END $$",
+            "DO $$ BEGIN /* lock_timeout */ NULL; END $$",
+            "DO $$ BEGIN SET statement_timeout = '5s'; END $$",
             "DO $$ BEGIN GRANT EXECUTE ON FUNCTION f() TO app; END $$",
             "DO $$ BEGIN REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC; END $$",
             "DO $$ BEGIN GRANT SELECT ON t TO app; REVOKE ALL ON t FROM PUBLIC; END $$",
@@ -916,34 +925,18 @@ mod tests {
         }
     }
 
-    /// The shape, mode, `CONCURRENTLY` flag, rewrite and target of each lock of
+    /// The shape, mode, `CONCURRENTLY` flag and target of each lock of
     /// the statement `text`.
-    fn text_locks(text: &str) -> Vec<(Shape, LockMode, bool, Rewrite, String)> {
+    fn text_locks(text: &str) -> Vec<(Shape, LockMode, bool, String)> {
         locks_from_text(text)
             .into_iter()
-            .map(|lock| {
-                (
-                    lock.shape,
-                    lock.mode,
-                    lock.concurrently,
-                    lock.rewrite,
-                    lock.target.name(),
-                )
-            })
+            .map(|lock| (lock.shape, lock.mode, lock.concurrently, lock.target.name()))
             .collect()
     }
 
     #[test]
     fn vacuum_full_locks_each_table_it_names() {
-        let access_exclusive = |table: &str| {
-            (
-                Shape::VacuumFull,
-                LockMode::AccessExclusive,
-                false,
-                Rewrite::Yes,
-                table.to_string(),
-            )
-        };
+        let access_exclusive = |table: &str| (Shape::VacuumFull, LockMode::AccessExclusive, false, table.to_string());
         let cases = [
             ("VACUUM FULL orders", vec![access_exclusive("orders")]),
             (
@@ -981,9 +974,7 @@ mod tests {
 
     #[test]
     fn reindex_locks_the_index_or_table_it_names() {
-        let reindex = |mode, concurrently, target: &str| {
-            vec![(Shape::Reindex, mode, concurrently, Rewrite::No, target.to_string())]
-        };
+        let reindex = |mode, concurrently, target: &str| vec![(Shape::Reindex, mode, concurrently, target.to_string())];
         let plain = LockMode::AccessExclusive;
         let concurrent = LockMode::ShareUpdateExclusive;
         let cases = [
@@ -1037,15 +1028,7 @@ mod tests {
 
     #[test]
     fn cluster_locks_its_table_or_every_clustered_table() {
-        let cluster = |target: &str| {
-            vec![(
-                Shape::Cluster,
-                LockMode::AccessExclusive,
-                false,
-                Rewrite::Yes,
-                target.to_string(),
-            )]
-        };
+        let cluster = |target: &str| vec![(Shape::Cluster, LockMode::AccessExclusive, false, target.to_string())];
         let cases = [
             ("CLUSTER orders", cluster("orders")),
             ("CLUSTER orders USING orders_pkey", cluster("orders")),
@@ -1066,8 +1049,7 @@ mod tests {
 
     #[test]
     fn drop_index_concurrently_takes_the_weaker_lock() {
-        let drop =
-            |mode, concurrently, index: &str| (Shape::DropIndex, mode, concurrently, Rewrite::No, index.to_string());
+        let drop = |mode, concurrently, index: &str| (Shape::DropIndex, mode, concurrently, index.to_string());
         assert_eq!(
             text_locks("DROP INDEX CONCURRENTLY IF EXISTS orders_status_idx, public.orders_total_idx"),
             [
@@ -1088,7 +1070,6 @@ mod tests {
                 Shape::TableRewrite,
                 LockMode::AccessExclusive,
                 false,
-                Rewrite::Yes,
                 target.to_string(),
             )]
         };

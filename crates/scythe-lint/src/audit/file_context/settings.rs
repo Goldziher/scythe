@@ -175,10 +175,16 @@ impl SessionSettings {
         }
     }
 
-    /// Something the audit does not follow may have changed `search_path` or
+    /// Something the audit does not follow may have changed `search_path` and
     /// `lock_timeout`.
-    pub(super) fn mark_search_path_uncertain(&mut self) {
+    pub(super) fn mark_settings_uncertain(&mut self) {
         self.search_path_uncertain = true;
+        self.lock_timeout_uncertain = true;
+    }
+
+    /// Something the audit does not follow may have changed `lock_timeout` and
+    /// nothing else (a `set_config` call that names it).
+    pub(super) fn mark_lock_timeout_uncertain(&mut self) {
         self.lock_timeout_uncertain = true;
     }
 
@@ -289,7 +295,7 @@ mod tests {
         let mut settings = SessionSettings::new();
         settings.set_session("lock_timeout", "5s".to_string());
         let certain = settings.clone();
-        settings.mark_search_path_uncertain();
+        settings.mark_settings_uncertain();
         let uncertain = settings.clone();
 
         settings.set_local("lock_timeout", value("1s"));
@@ -299,7 +305,7 @@ mod tests {
         assert_eq!(settings.effective("statement_timeout"), None);
         assert_eq!(settings.search_path(), SearchPath::default());
 
-        settings.mark_search_path_uncertain();
+        settings.mark_settings_uncertain();
         settings.restore(&certain);
         assert_eq!(settings.search_path(), SearchPath::default());
 
@@ -316,7 +322,7 @@ mod tests {
         ];
         for clear in clears {
             let mut settings = SessionSettings::new();
-            settings.mark_search_path_uncertain();
+            settings.mark_settings_uncertain();
             clear(&mut settings);
             assert_ne!(settings.search_path(), SearchPath::unknown());
         }
@@ -331,7 +337,7 @@ mod tests {
         ];
         for leave in leaves {
             let mut settings = SessionSettings::new();
-            settings.mark_search_path_uncertain();
+            settings.mark_settings_uncertain();
             leave(&mut settings);
             assert_eq!(settings.search_path(), SearchPath::unknown());
         }
@@ -346,7 +352,7 @@ mod tests {
             settings.search_path(),
             SearchPath::from_setting(Some("archive, public"))
         );
-        settings.mark_search_path_uncertain();
+        settings.mark_settings_uncertain();
         assert_eq!(settings.search_path(), SearchPath::unknown());
     }
 
@@ -407,17 +413,27 @@ mod tests {
         ];
         for clear in clears {
             let mut settings = SessionSettings::new();
-            settings.mark_search_path_uncertain();
+            settings.mark_settings_uncertain();
             assert_eq!(settings.lock_timeout(), LockTimeout::Unknown);
             clear(&mut settings);
             assert_ne!(settings.lock_timeout(), LockTimeout::Unknown);
         }
         let mut settings = SessionSettings::new();
         let certain = settings.clone();
-        settings.mark_search_path_uncertain();
+        settings.mark_settings_uncertain();
         settings.set_session(SEARCH_PATH, "archive".to_string());
         assert_eq!(settings.lock_timeout(), LockTimeout::Unknown);
         settings.restore(&certain);
         assert_eq!(settings.lock_timeout(), LockTimeout::Unset);
+    }
+
+    #[test]
+    fn marking_only_the_lock_timeout_uncertain_leaves_the_search_path_known() {
+        let mut settings = SessionSettings::new();
+        settings.mark_lock_timeout_uncertain();
+        assert_eq!(settings.lock_timeout(), LockTimeout::Unknown);
+        assert_eq!(settings.search_path(), SearchPath::default());
+        settings.set_session(LOCK_TIMEOUT, "5s".to_string());
+        assert_eq!(settings.lock_timeout(), LockTimeout::Set);
     }
 }

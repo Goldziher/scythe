@@ -1,10 +1,10 @@
 {
   "name": "drop_index_not_concurrent_clean",
-  "description": "CREATE INDEX CONCURRENTLY should not trigger SC-MIG28",
+  "description": "DROP VIEW should not trigger SC-MIG28 (DROP INDEX CONCURRENTLY, the compliant form, is not parseable here and is covered by the audit tests)",
   "category": "lint/security",
   "tags": ["lint", "migration", "drop-index-not-concurrent"],
   "schema_sql": [],
-  "query_sql": "-- @name CreateUsersEmailIndex\n-- @returns :exec\nCREATE INDEX CONCURRENTLY idx_users_email ON users (email)",
+  "query_sql": "-- @name DeleteUserEmailSummaryView\n-- @returns :exec\nDROP VIEW user_email_summary",
   "expected": {
     "success": true,
     "lint": {

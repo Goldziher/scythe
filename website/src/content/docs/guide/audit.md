@@ -32,9 +32,9 @@ Exit codes:
 
 PostgreSQL maintenance statements the SQL parser has no grammar for (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option list the parser cannot read) are not parse failures: `scythe audit` does not report `SC-PARSE01` for them and keeps auditing the rest of the file. Any other statement the parser rejects still produces `SC-PARSE01`.
 
-No rule examines these statements, so each one is reported as an `SC-PARSE04` warning (`REINDEX statement at line 4 was not analysed: ...`) so the missing coverage is visible. The warning does not fail the audit, and includes the SQL parser's own error message. A plain `VACUUM t` is parsed normally and gets no warning.
+They have no parse tree, so most rules cannot examine them: the migration rules that read the statement text (SC-MIG20, SC-MIG22 and SC-MIG28 to SC-MIG32) check `REINDEX`, `CLUSTER` and `VACUUM FULL`, and no other rule does. Each one is reported as an `SC-PARSE04` warning (`REINDEX statement at line 4 was not analysed: ...`) so the missing coverage is visible. The warning does not fail the audit, and includes the SQL parser's own error message. A plain `VACUUM t` is parsed normally and gets no warning.
 
-The body of a `DO` block is never audited: DDL, `GRANT`s or dynamic SQL inside it are not seen by any rule. A pipeline that must not let such a statement through unexamined should set `[lint.rules] "SC-PARSE04" = "error"`, and the audit then exits 2 on every one of them. `SC-PARSE04` is configurable like `SC-PARSE01` (`"off"`, `"warn"` or `"error"`, or `[lint.categories] parse = ...`) and can be suppressed with `-- scythe-audit: ignore[SC-PARSE04]` before the statement. `scythe audit --list-rules` and `--explain` list it, and `SC-PARSE01`; `SC-PARSE02` needs the analyzer, which audit never runs, so audit does not list it.
+The body of a `DO` block is never audited: DDL, `GRANT`s or dynamic SQL inside it are not seen by any rule. A pipeline that must not let such a statement through unexamined should set `[lint.rules] "SC-PARSE04" = "error"`, and the audit then exits 2 on every one of them. `SC-PARSE04` is configurable like `SC-PARSE01` (`"off"`, `"warn"` or `"error"`, or `[lint.categories] parse = ...`) and can be suppressed with `-- scythe-audit: ignore[SC-PARSE04]` before the statement; the findings of the other rules on such a statement (for example `ignore[SC-MIG29]` before a `REINDEX`) are suppressed the same way. `scythe audit --list-rules` and `--explain` list it, and `SC-PARSE01`; `SC-PARSE02` needs the analyzer, which audit never runs, so audit does not list it.
 
 A statement is recognised by its leading keywords, so a syntax error in the rest of it (`REINDEX garbage`) is not reported as `SC-PARSE01`; the `SC-PARSE04` message carries the parser's error to show why the statement was not analysed. A `DO` is recognised only when a dollar-quoted or `'` string follows it, directly or after `LANGUAGE <name>`: `DO garbage` is an `SC-PARSE01` parse failure.
 
@@ -125,9 +125,9 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 |----|------|----------|-----------------|
 | SC-MIG01 | ban-drop-table | error | `DROP TABLE` — irreversible |
 | SC-MIG02 | ban-drop-column | error | `ALTER TABLE … DROP COLUMN` — breaks deployed readers |
-| SC-MIG03 | require-concurrent-index-creation | error | `CREATE INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` for the build; an index on a table or materialized view created earlier in the same file is exempt (not with `IF NOT EXISTS`, which may match an existing object) |
+| SC-MIG03 | require-concurrent-index-creation | error | `CREATE INDEX` without `CONCURRENTLY` — `SHARE` on the table for the build (writes wait, reads run); an index on a table or materialized view created earlier in the same file is exempt (not with `IF NOT EXISTS`, which may match an existing object) |
 | SC-MIG04 | renaming-column | error | `ALTER TABLE … RENAME COLUMN` — breaks deployed readers |
-| SC-MIG05 | constraint-missing-not-valid | error | `ADD CONSTRAINT` without `NOT VALID` — validates every row under `ACCESS EXCLUSIVE`; not reported on a table created earlier in the same file (no rows to validate; not with `IF NOT EXISTS`) |
+| SC-MIG05 | constraint-missing-not-valid | error | `ADD CONSTRAINT` without `NOT VALID` — validates every row under the constraint's lock (`ACCESS EXCLUSIVE` for a `CHECK`, `SHARE ROW EXCLUSIVE` on both tables for a `FOREIGN KEY`); not reported on a table created earlier in the same file (no rows to validate; not with `IF NOT EXISTS`) |
 | SC-MIG06 | ban-drop-database-or-schema | error | `DROP DATABASE`/`DROP SCHEMA` — destroys every contained object |
 | SC-MIG07 | renaming-table | error | `ALTER TABLE … RENAME TO` — breaks deployed readers |
 | SC-MIG08 | ban-truncate-cascade | error | `TRUNCATE … CASCADE` — clears every referencing table invisibly |
@@ -142,7 +142,7 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 | SC-MIG17 | ban-drop-not-null | error | `ALTER COLUMN … DROP NOT NULL` — relaxes a contract deployed code may rely on |
 | SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers; not reported on a table created earlier in the same file while it holds no rows (not with `IF NOT EXISTS`, `CREATE TABLE … AS`, or after an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` into it) |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
-| SC-MIG20 | require-lock-timeout | warn | a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on an existing table (an `ALTER TABLE` action, `CREATE INDEX`, `DROP TABLE`/`INDEX`, `TRUNCATE`, `LOCK TABLE`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `VACUUM FULL`, `CLUSTER`, …) with no `SET lock_timeout` in effect — see [Lock levels](#lock-levels) |
+| SC-MIG20 | require-lock-timeout | warn | a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on an existing table (an `ALTER TABLE` action, `CREATE INDEX`, `DROP TABLE`/`INDEX`, `TRUNCATE`, `LOCK TABLE` (not with `NOWAIT`), `CREATE`/`DROP TRIGGER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `VACUUM FULL`, `CLUSTER`, …) with no `SET lock_timeout` in effect — see [Lock levels](#lock-levels) |
 | SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE SUBSCRIPTION` (unless it sets `create_slot = false` or `connect = false`) / `DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
 | SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or typed literal, a default, an index predicate) — a literal bound to another column is not flagged. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value` |
 | SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
@@ -186,14 +186,15 @@ PostgreSQL manual (Explicit Locking, and the notes of each command). Reads (`ACC
 | `REINDEX` | `ACCESS EXCLUSIVE` on the index, `SHARE` on its table | reads that use the index, writes |
 | `REFRESH MATERIALIZED VIEW CONCURRENTLY` | `EXCLUSIVE` | writes |
 | `LOCK TABLE` | the mode it names, `ACCESS EXCLUSIVE` without one | as the mode |
-| `ALTER TABLE … ADD FOREIGN KEY`, `ENABLE`/`DISABLE TRIGGER` | `SHARE ROW EXCLUSIVE` (the foreign key also on the referenced table) | writes |
+| `ALTER TABLE … ADD FOREIGN KEY`, `ENABLE`/`DISABLE TRIGGER`, `CREATE TRIGGER` | `SHARE ROW EXCLUSIVE` (the foreign key also on the referenced table) | writes |
+| `DROP TRIGGER` | `ACCESS EXCLUSIVE` | reads and writes |
 | `ALTER TABLE … VALIDATE CONSTRAINT` | `SHARE UPDATE EXCLUSIVE` | other schema changes |
 | `ALTER TABLE … ATTACH PARTITION` | `SHARE UPDATE EXCLUSIVE` on the parent, `ACCESS EXCLUSIVE` on the partition | other schema changes, the partition |
 | any other `ALTER TABLE` action (`ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN`, `ADD CONSTRAINT`, `RENAME`, `SET LOGGED`, …) | `ACCESS EXCLUSIVE` | reads and writes |
 
-`ADD COLUMN` with a `serial` type rewrites the table, with a default that is not a constant or a generated
-column it may, and `ALTER COLUMN … TYPE` may unless the types are binary coercible; `VACUUM FULL`,
-`CLUSTER`, `SET TABLESPACE`, `SET LOGGED` and `SET UNLOGGED` always do. Storage-parameter changes
+`VACUUM FULL`, `CLUSTER`, `SET TABLESPACE`, `SET LOGGED` and `SET UNLOGGED` rewrite the table
+(SC-MIG32). `LOCK TABLE … NOWAIT` never waits, so SC-MIG20 does not report it, while SC-MIG32 still does:
+it holds the lock until the transaction ends. Storage-parameter changes
 (`SET (…)`), `ANALYZE` and `VACUUM` without `FULL` are not modelled and never reported. The table describes
 the supported PostgreSQL versions, so `ATTACH PARTITION` is `SHARE UPDATE EXCLUSIVE` on the parent as on
 PostgreSQL 12 and later.
@@ -202,9 +203,12 @@ SC-MIG20 fires on the first statement of a transaction (or, outside one, of a se
 `SHARE UPDATE EXCLUSIVE` or a stronger lock on a table the file did not create, when no `lock_timeout` is in
 effect there. `SET lock_timeout` and `set_config('lock_timeout', …, false)` last for the session, `SET LOCAL`
 for its transaction, `RESET`/`DEFAULT` take the timeout back, a rollback undoes a timeout set in the rolled
-back span, and `0` (in any unit) means no timeout. Code the audit does not follow (`DO`, `CALL`, a statement
-the parser rejected that sets a parameter) may have set one, and the rule stays silent until the file sets it
-again. A timeout the role or database sets (`ALTER ROLE … SET lock_timeout`) is not visible in the file: turn
+back span, and `0` (in any unit) means no timeout. Code the audit does not follow (a `DO` block whose code
+names `lock_timeout`, `set_config` or `EXECUTE`, a `CALL`, a `set_config('lock_timeout', …)` call with a
+non-literal name, value or flag or a `FROM` / `WHERE` clause, a statement the parser rejected that sets a
+parameter) may have set one, and the rule stays silent until the file sets it again. A suppression
+(`-- scythe-audit: ignore[SC-MIG20]`) on the statement that would be reported does not hide a later statement of
+the same transaction that needs a timeout: that statement is reported instead. A timeout the role or database sets (`ALTER ROLE … SET lock_timeout`) is not visible in the file: turn
 the rule off for such a project with `[lint.rules] SC-MIG20 = "off"`.
 
 #### Migration context

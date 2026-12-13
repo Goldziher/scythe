@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:1a76c1f9682dbaa362aa4e478d586e65b7601f6b2c1b99ddfd9ae1002306a063
-Source-Hash: blake3:823a8a7b0a563ed537c8a804291f4bbe3b5b6c2d8a9966e8df1d6bc125ae8c94
+Content-Hash: blake3:d7f8dd6e82238d468b428c5543ae42c30d1dea11a8d2ba843dade2624bb45448
+Source-Hash: blake3:88dd7a61fe69c42b3773ae9ef1c3e71b2cf78c1bcabf3b0bbe97700f782d907b
 Schema-Version: v1
 -->
 
@@ -13,7 +13,7 @@ The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are no
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
-did not examine a PostgreSQL maintenance statement) are also not counted in the 68: they are not produced
+has no parse tree for a PostgreSQL maintenance statement; only the rules that read statement text, SC-MIG20, SC-MIG22 and SC-MIG28 to SC-MIG32, examine it) are also not counted in the 68: they are not produced
 through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
 instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
 `SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from

@@ -19,7 +19,7 @@ pub mod suppression;
 pub use file_context::{
     FileContext, FileOptions, LockTimeout, MigrationTransaction, StatementScope, StatementView, TransactionState,
 };
-pub use lock_table::{LockMode, LockTarget, Rewrite, Shape, StatementLock, locks_of};
+pub use lock_table::{LockMode, LockTarget, Shape, StatementLock, add_constraint_mode, locks_of};
 pub use matcher_args::{MatcherArgsError, validate_matcher_args};
 pub use matcher_rule::{MatcherRule, render_template};
 pub use registry::{MatcherFn, MatcherHit, MatcherRegistry, UnparsedMatcherFn};

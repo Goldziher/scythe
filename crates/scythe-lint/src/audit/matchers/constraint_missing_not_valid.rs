@@ -3,13 +3,16 @@
 //!
 //! Takes no `matcher_args`. Walks `ALTER TABLE … ADD CONSTRAINT …` and fires
 //! when a `FOREIGN KEY` or `CHECK` constraint is added without `NOT VALID`.
-//! Emits one hit per offending constraint with bindings `table` and
-//! `constraint_kind` (`"foreign key"` or `"check"`), plus optional
+//! Emits one hit per offending constraint with bindings `table`,
+//! `constraint_kind` (`"foreign key"` or `"check"`) and `lock` (the mode the
+//! [lock table](crate::audit::lock_table) gives the statement), plus optional
 //! `constraint_name` when the constraint is explicitly named.
 //!
 //! Migration-safety motivation: adding a `FOREIGN KEY` or `CHECK` constraint
-//! without `NOT VALID` validates every existing row under an `ACCESS
-//! EXCLUSIVE` lock, blocking writes for the duration of the scan. The safe
+//! without `NOT VALID` validates every existing row while it holds the
+//! constraint's lock (`ACCESS EXCLUSIVE` for a `CHECK`, `SHARE ROW EXCLUSIVE`
+//! on both tables for a `FOREIGN KEY`), blocking writes for the duration of
+//! the scan. The safe
 //! pattern is `ADD CONSTRAINT … NOT VALID;` followed by a non-blocking
 //! `VALIDATE CONSTRAINT` in a second migration.
 //!
@@ -23,9 +26,12 @@
 
 use sqlparser::ast::{AlterTableOperation, Statement, TableConstraint};
 
+use crate::audit::lock_table::add_constraint_mode;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
+/// SC-MIG05: a hit for each `FOREIGN KEY` or `CHECK` constraint an `ALTER
+/// TABLE` adds without `NOT VALID`, on a table the file did not create.
 pub fn match_constraint_missing_not_valid(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     let Statement::AlterTable(alter) = ctx.stmt else {
         return Vec::new();
@@ -42,16 +48,25 @@ pub fn match_constraint_missing_not_valid(ctx: &LintContext<'_>, _args: &toml::T
                 constraint,
                 not_valid: false,
             } => match constraint {
-                TableConstraint::ForeignKey(fk) => Some(("foreign key", fk.name.as_ref().map(|i| i.value.clone()))),
-                TableConstraint::Check(check) => Some(("check", check.name.as_ref().map(|i| i.value.clone()))),
+                TableConstraint::ForeignKey(fk) => Some((
+                    "foreign key",
+                    fk.name.as_ref().map(|i| i.value.clone()),
+                    add_constraint_mode(constraint),
+                )),
+                TableConstraint::Check(check) => Some((
+                    "check",
+                    check.name.as_ref().map(|i| i.value.clone()),
+                    add_constraint_mode(constraint),
+                )),
                 _ => None,
             },
             _ => None,
         })
-        .map(|(kind, name)| {
+        .map(|(kind, name, mode)| {
             let mut hit = MatcherHit::empty();
             hit.bindings.insert("table".to_string(), table.clone());
             hit.bindings.insert("constraint_kind".to_string(), kind.to_string());
+            hit.bindings.insert("lock".to_string(), mode.as_str().to_string());
             if let Some(n) = name {
                 hit.bindings.insert("constraint_name".to_string(), n);
             }
@@ -152,6 +167,27 @@ mod tests {
             hits[0].bindings.get("constraint_kind").map(|s| s.as_str()),
             Some("check")
         );
+    }
+
+    #[test]
+    fn reports_the_lock_of_each_constraint_kind() {
+        let cases = [
+            (
+                "ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users(id);",
+                "SHARE ROW EXCLUSIVE",
+            ),
+            (
+                "ALTER TABLE accounts ADD CONSTRAINT balance_non_negative CHECK (balance >= 0);",
+                "ACCESS EXCLUSIVE",
+            ),
+        ];
+        for (sql, lock) in cases {
+            let (stmt, analyzed, catalog, annotations) = make_parts(sql);
+            let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+            let hits = match_constraint_missing_not_valid(&ctx, &toml::Table::new());
+            assert_eq!(hits.len(), 1, "{sql}");
+            assert_eq!(hits[0].bindings.get("lock").map(|s| s.as_str()), Some(lock), "{sql}");
+        }
     }
 
     #[test]

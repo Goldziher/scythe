@@ -976,7 +976,7 @@ struct LenientParse {
 /// (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `VACUUM` with an option list; see
 /// [`classify_maintenance_statement`]) is returned as
 /// [`StatementBody::Unparsed`] instead of a failure: it is valid SQL that the
-/// parser lacks a grammar for, and no rule examines it. See issue #343.
+/// parser lacks a grammar for, and only the rules that read statement text examine it. See issue #343.
 ///
 /// Each statement carries its 1-based starting line and its index among all
 /// statements, parsed or not, both found via the token span at the point
@@ -1099,7 +1099,7 @@ fn parse_statements_lenient(dialect: &SqlDialect, sql: &str) -> LenientParse {
 const UNANALYSED_RULE_ID: &str = "SC-PARSE04";
 
 /// The `SC-PARSE04` finding for a maintenance statement the audit did not
-/// examine: no rule inspects it, and the finding makes that coverage loss
+/// examine: no rule reads its parse tree (it has none), and the finding makes that coverage loss
 /// visible. `severity` is configurable; the default is a warning, because the
 /// statement is valid SQL and does not fail the audit.
 ///
@@ -1127,8 +1127,9 @@ fn unanalysed_finding(
         rule_name: Some("unanalysed statement".to_string()),
         rule_description: Some(
             "A PostgreSQL maintenance statement the SQL parser has no grammar for. It is recognised by its leading \
-             keywords, is not examined by any rule (the body of a `DO` block is never audited), and does not fail \
-             the audit unless this rule is configured as an error."
+             keywords, has no parse tree (only the migration rules that read statement text examine it, and the body of \
+             a `DO` block is never audited), and does not fail the audit unless this rule is configured as an \
+             error."
                 .to_string(),
         ),
         severity,
@@ -1295,7 +1296,10 @@ pub(crate) fn run_security_rules_over_sql(path: &str, sql: &str, run: &AuditRun<
         starts,
     } = parse_statements_lenient(dialect, sql);
     let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
-    let file = build_file_context(sql, file_options.for_dialect(*dialect), &starts, &statements);
+    let mut file = build_file_context(sql, file_options.for_dialect(*dialect), &starts, &statements);
+    if !ignore_suppressions {
+        file = file.with_suppressions(suppressions.clone());
+    }
 
     // The migration runner never runs the statements before the first marker of
     // a file that has one, so nothing there is reported, an unparseable

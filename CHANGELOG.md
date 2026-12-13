@@ -93,15 +93,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `crate::audit::lock_table` maps each DDL statement shape to the PostgreSQL lock it takes (`LockMode`,
   `locks_of`): `CREATE INDEX` is `SHARE`, its `CONCURRENTLY` form `SHARE UPDATE EXCLUSIVE`, `DROP INDEX`,
   `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER`, `REFRESH MATERIALIZED VIEW` and `DETACH PARTITION`
-  `ACCESS EXCLUSIVE`, `ADD FOREIGN KEY` `SHARE ROW EXCLUSIVE` on both tables, `VALIDATE CONSTRAINT`
-  `SHARE UPDATE EXCLUSIVE`, any other `ALTER TABLE` action `ACCESS EXCLUSIVE`, plus whether the statement
-  rewrites the table. The rules below read it, and their messages name the lock and what it blocks
-  (issue #344). The `--explain-locks` flag and a `lock_mode` property in the JSON and SARIF output are
-  not part of it.
+  `ACCESS EXCLUSIVE`, `ADD FOREIGN KEY` and `CREATE TRIGGER` `SHARE ROW EXCLUSIVE` (`ADD FOREIGN KEY` on
+  both tables), `DROP TRIGGER` `ACCESS EXCLUSIVE`, `VALIDATE CONSTRAINT` `SHARE UPDATE EXCLUSIVE`, any
+  other `ALTER TABLE` action `ACCESS EXCLUSIVE`, and whether the request waits (`LOCK TABLE ... NOWAIT`
+  does not). The rules below read it, and their messages name the lock and what it blocks (issue #344).
+  SC-MIG03 and SC-MIG05 name the lock the table gives: `SHARE` for a plain `CREATE INDEX` (writes wait,
+  reads run), `ACCESS EXCLUSIVE` for a `CHECK` and `SHARE ROW EXCLUSIVE` for a `FOREIGN KEY`. The
+  `--explain-locks` flag and a `lock_mode` property in the JSON and SARIF output are not part of it.
 - SC-MIG20 require-lock-timeout: a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on a
   table the file did not create, with no `lock_timeout` in effect. `SET`, `SET LOCAL`, `set_config`,
   `RESET`, a rollback and `0` (no timeout) are followed per statement through the migration context;
-  it reports once per transaction (issue #333). Fires only under `scythe audit`.
+  it reports once per transaction, on the first statement whose finding is not suppressed inline (issue
+  #333). `LOCK TABLE ... NOWAIT` never waits and is not reported. A `DO` block whose code names
+  `lock_timeout`, and a `set_config(...)` call that can name it (a non-literal name, value or flag, or a
+  `FROM` / `WHERE` clause), may have set one, so the rule stays silent until the file sets it again.
+  `CREATE TRIGGER` (`SHARE ROW EXCLUSIVE`) and `DROP TRIGGER` (`ACCESS EXCLUSIVE`) are reported too.
+  Fires only under `scythe audit`.
 - SC-MIG28 drop-index-not-concurrent, SC-MIG29 reindex-not-concurrent, SC-MIG30
   refresh-matview-not-concurrent, SC-MIG31 detach-partition-not-concurrent and SC-MIG32
   table-rewriting-maintenance (`VACUUM FULL`, `CLUSTER`, `ALTER TABLE ... SET TABLESPACE` / `SET LOGGED` /
@@ -203,9 +210,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scythe audit` and schema loading accept the PostgreSQL maintenance statements
   `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option
   list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
-  exits 1, and they add nothing to the catalog (issue #343). No rule inspects
-  them, so audit reports each one as an `SC-PARSE04` warning that carries the SQL
-  parser's error message. `SC-PARSE04` is configurable through `[lint.rules]` and
+  exits 1, and they add nothing to the catalog (issue #343). They have no parse
+  tree, so the migration rules that read statement text (SC-MIG20, SC-MIG22,
+  SC-MIG28 to SC-MIG32) look at `REINDEX`, `CLUSTER` and `VACUUM FULL` and no
+  other rule does; audit reports each one as an `SC-PARSE04` warning that carries
+  the SQL parser's error message, and an inline annotation suppresses a finding
+  of those rules on it. `SC-PARSE04` is configurable through `[lint.rules]` and
   `[lint.categories]`, can be suppressed inline, and is listed by
   `scythe audit --list-rules`. Anything such a statement does, such as DDL inside a
   `DO` body, is not seen by the catalog or audited: a pipeline that must not let

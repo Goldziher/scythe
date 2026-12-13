@@ -27,7 +27,9 @@
 //! created earlier is exempt: nothing can be blocked. One finding per
 //! transaction, or per session section for statements outside one, on the first
 //! statement that needs a timeout: later statements in the same span have the
-//! same fix. A timeout set only after the statement does not cover it. A
+//! same fix. A statement whose finding an inline `ignore[SC-MIG20]` suppresses
+//! does not count as reported: the next statement of the span that needs a
+//! timeout is. `LOCK TABLE ... NOWAIT` never waits, so it needs none. A timeout set only after the statement does not cover it. A
 //! timeout the role or the database sets (`ALTER ROLE ... SET lock_timeout`) is
 //! not visible in the file; a project that sets one can turn the rule off.
 
@@ -36,6 +38,9 @@ use crate::audit::lock_table::StatementLock;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
+/// SC-MIG20 on a parsed statement: a hit for the first statement of a
+/// transaction (or session section) whose lock of `SHARE UPDATE EXCLUSIVE` or
+/// stronger is requested with no `lock_timeout` in effect.
 pub fn match_require_lock_timeout(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     hits(ctx.file)
 }
@@ -46,8 +51,13 @@ pub fn match_unparsed_require_lock_timeout(scope: StatementScope<'_>, _args: &to
     hits(scope)
 }
 
+/// The id of the rule this matcher implements, which an inline annotation
+/// names.
+const RULE_ID: &str = "SC-MIG20";
+
 /// The strongest lock of the statement that needs a `lock_timeout` the
-/// statement does not have.
+/// statement does not have. A request that does not wait (`LOCK TABLE ...
+/// NOWAIT`) fails at once, so a timeout would change nothing.
 fn unguarded_lock(scope: StatementScope<'_>) -> Option<&StatementLock> {
     if scope.lock_timeout().bounds_the_wait() {
         return None;
@@ -55,7 +65,9 @@ fn unguarded_lock(scope: StatementScope<'_>) -> Option<&StatementLock> {
     scope
         .locks()
         .iter()
-        .filter(|lock| lock.mode.warrants_lock_timeout() && !scope.lock_target_created_earlier(&lock.target))
+        .filter(|lock| {
+            lock.waits && lock.mode.warrants_lock_timeout() && !scope.lock_target_created_earlier(&lock.target)
+        })
         .reduce(|strongest, lock| if lock.mode > strongest.mode { lock } else { strongest })
 }
 
@@ -64,8 +76,11 @@ fn hits(scope: StatementScope<'_>) -> Vec<MatcherHit> {
         return Vec::new();
     };
     let file = scope.file();
-    let reported_earlier = (0..scope.index())
-        .any(|earlier| file.shares_lock_scope(earlier, scope.index()) && unguarded_lock(file.scope(earlier)).is_some());
+    let reported_earlier = (0..scope.index()).any(|earlier| {
+        file.shares_lock_scope(earlier, scope.index())
+            && !file.is_suppressed(RULE_ID, earlier)
+            && unguarded_lock(file.scope(earlier)).is_some()
+    });
     if reported_earlier {
         return Vec::new();
     }
@@ -81,7 +96,9 @@ fn hits(scope: StatementScope<'_>) -> Vec<MatcherHit> {
 mod tests {
     use super::*;
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::{build_file_with_unparsed, run_last};
+    use crate::audit::matchers::test_support::{build_file, build_file_with_unparsed, parse_with_starts, run_last};
+    use crate::audit::suppression::SuppressionSet;
+    use scythe_core::dialect::SqlDialect;
 
     const PLAIN: MigrationTransaction = MigrationTransaction::Disabled;
 
@@ -128,6 +145,21 @@ mod tests {
                 "ALTER TABLE accounts ADD CONSTRAINT accounts_org_fk FOREIGN KEY (org_id) REFERENCES orgs (id);",
                 "ALTER TABLE ... ADD FOREIGN KEY",
                 "SHARE ROW EXCLUSIVE",
+            ),
+            (
+                "CREATE TRIGGER accounts_audit BEFORE INSERT ON accounts FOR EACH ROW EXECUTE FUNCTION audit();",
+                "CREATE TRIGGER",
+                "SHARE ROW EXCLUSIVE",
+            ),
+            (
+                "DROP TRIGGER accounts_audit ON accounts;",
+                "DROP TRIGGER",
+                "ACCESS EXCLUSIVE",
+            ),
+            (
+                "LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE;",
+                "LOCK TABLE",
+                "ACCESS EXCLUSIVE",
             ),
             (
                 "ALTER TABLE accounts VALIDATE CONSTRAINT accounts_org_fk;",
@@ -320,6 +352,9 @@ mod tests {
     fn code_the_audit_does_not_follow_may_have_set_a_timeout() {
         let cases = [
             "DO $$ BEGIN PERFORM set_config('lock_timeout', '5s', false); END $$",
+            "DO $$ BEGIN SET lock_timeout = '5s'; END $$",
+            "DO $$ BEGIN SET LOCAL lock_timeout = '5s'; END $$",
+            "DO $$ BEGIN SET SESSION lock_timeout TO '5s'; END $$",
             "CALL set_timeouts()",
             "SET lock_timeout = :timeout",
         ];
@@ -339,6 +374,116 @@ mod tests {
                 PLAIN
             ),
             [2]
+        );
+    }
+
+    #[test]
+    fn a_trigger_on_a_table_the_file_created_has_nothing_to_block() {
+        let cases = [
+            "CREATE TABLE accounts (id bigint);\nCREATE TRIGGER accounts_audit BEFORE INSERT ON accounts FOR EACH ROW EXECUTE FUNCTION audit();",
+            "CREATE TABLE accounts (id bigint);\nDROP TRIGGER accounts_audit ON accounts;",
+        ];
+        for sql in cases {
+            assert!(found(sql).is_empty(), "{sql}");
+        }
+        assert!(
+            found("SET lock_timeout = '5s';\nCREATE TRIGGER accounts_audit BEFORE INSERT ON accounts FOR EACH ROW EXECUTE FUNCTION audit();")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn lock_table_nowait_never_waits_so_it_needs_no_timeout() {
+        let silent = [
+            "LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE NOWAIT;",
+            "LOCK TABLE accounts NOWAIT;",
+            "LOCK TABLE accounts IN SHARE MODE NOWAIT;",
+        ];
+        for sql in silent {
+            assert!(found(sql).is_empty(), "{sql}");
+        }
+        assert_eq!(found("LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE;").len(), 1);
+        assert_eq!(found("LOCK TABLE accounts;").len(), 1);
+        // A NOWAIT lock does not hide the waiting statement after it.
+        assert_eq!(
+            fired_on(
+                &[
+                    "LOCK TABLE accounts IN ACCESS EXCLUSIVE MODE NOWAIT",
+                    "ALTER TABLE accounts ADD COLUMN nickname text"
+                ],
+                PLAIN
+            ),
+            [1]
+        );
+    }
+
+    #[test]
+    fn a_set_config_that_may_name_the_lock_timeout_may_have_set_one() {
+        let cases = [
+            "SELECT set_config('lock_timeout', current_setting('app.lt'), false);",
+            "SELECT set_config('lock_timeout', '5s', false) FROM settings;",
+            "SELECT set_config('lock_timeout', '5s', is_local);",
+            "SELECT * FROM set_config('lock_timeout', '5s', false);",
+            "SELECT set_config(name, '5s', false) FROM settings;",
+        ];
+        for code in cases {
+            assert!(
+                found(&format!("{code}\nALTER TABLE accounts ADD COLUMN nickname text;")).is_empty(),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            found("SELECT set_config('app.tenant', current_setting('app.t'), false);\nALTER TABLE accounts ADD COLUMN nickname text;")
+                .len(),
+            1
+        );
+    }
+
+    // The statements of `sql` reported after the inline annotations of `sql`
+    // are applied, as the audit applies them to the matcher's hits.
+    fn fired_honouring_suppressions(sql: &str) -> Vec<usize> {
+        let (statements, starts) = parse_with_starts(sql);
+        let file = build_file(sql, PLAIN).with_suppressions(SuppressionSet::from_statement_starts(
+            sql,
+            &starts,
+            &SqlDialect::PostgreSQL,
+        ));
+        (0..statements.len())
+            .filter(|index| !match_unparsed_require_lock_timeout(file.scope(*index), &toml::Table::new()).is_empty())
+            .filter(|index| !file.is_suppressed(RULE_ID, *index))
+            .collect()
+    }
+
+    #[test]
+    fn a_suppressed_statement_does_not_hide_the_next_one_of_its_span() {
+        let suppress = "-- scythe-audit: ignore[SC-MIG20]\n";
+        let alter_a = "ALTER TABLE accounts ADD COLUMN nickname text;\n";
+        let alter_b = "ALTER TABLE orders ADD COLUMN note text;\n";
+        let alter_c = "ALTER TABLE invoices ADD COLUMN memo text;\n";
+        let cases = [
+            (format!("{suppress}{alter_a}{alter_b}"), vec![1]),
+            (format!("BEGIN;\n{suppress}{alter_a}{alter_b}COMMIT;"), vec![2]),
+            (format!("{suppress}{alter_a}{suppress}{alter_b}{alter_c}"), vec![2]),
+            (format!("{suppress}{alter_a}{suppress}{alter_b}"), vec![]),
+            (format!("{alter_a}{suppress}{alter_b}"), vec![0]),
+            (
+                "-- scythe-audit: ignore[SC-MIG03]\nALTER TABLE accounts ADD COLUMN nickname text;\n".to_string(),
+                vec![0],
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(fired_honouring_suppressions(&sql), expected, "{sql}");
+        }
+        // Without the annotations honoured the first statement is the one reported.
+        assert_eq!(
+            fired_on(
+                &[
+                    "ALTER TABLE accounts ADD COLUMN nickname text",
+                    "ALTER TABLE orders ADD COLUMN note text"
+                ],
+                PLAIN
+            ),
+            [0]
         );
     }
 

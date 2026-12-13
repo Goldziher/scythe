@@ -176,7 +176,7 @@ The `SC-PARSE*` rules report SQL scythe could not parse or analyse. Each fires f
 | `SC-PARSE01` | `unparseable-query` | `scythe check`, `scythe lint`, `scythe audit` | Query SQL text could not be parsed, so no rule could examine it | Error |
 | `SC-PARSE02` | `unanalyzable-query` | `scythe check`, `scythe lint` | Query parsed but failed semantic analysis, so no rule could examine it | Error |
 | `SC-PARSE03` | `misspelled-annotation` | `scythe check`, `scythe lint` | Unrecognised annotation is within edit distance 2 of a known annotation keyword | Warn |
-| `SC-PARSE04` | `unanalysed-statement` | `scythe audit` only | A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading keywords and not examined by any rule | Warn |
+| `SC-PARSE04` | `unanalysed-statement` | `scythe audit` only | A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading keywords; it has no parse tree, so only the rules that read statement text (SC-MIG20, SC-MIG22, SC-MIG28 to SC-MIG32) examine it | Warn |
 
 `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` are not produced through `check_query`, so they live in their
 own registry (category `parse`) and are not part of the 68. `SC-PARSE03` inspects a query that parsed and

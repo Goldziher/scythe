@@ -128,7 +128,7 @@ impl LintRule for UnanalysedStatement {
     }
     fn description(&self) -> &'static str {
         "A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading \
-         keywords and not examined by built-in rules"
+         keywords and has no parse tree: only the rules that read statement text examine it"
     }
 }
 

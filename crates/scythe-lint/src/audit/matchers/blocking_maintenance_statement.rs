@@ -18,8 +18,7 @@
 //!
 //! Emits one hit per lock with bindings `statement` (the operation), `target`
 //! (the table, index or tables), `lock` (the mode), `blocks` (what the mode
-//! blocks) and `rewrite` (whether the statement rewrites the table). The locks
-//! come from the [lock table](crate::audit::lock_table).
+//! blocks). The locks come from the [lock table](crate::audit::lock_table).
 //!
 //! Migration-safety motivation: each of these statements takes a lock that
 //! blocks writes, usually reads too, for as long as it runs, and all but the
@@ -104,11 +103,15 @@ fn read_kinds(args: &toml::Table) -> Vec<Kind> {
         .unwrap_or_default()
 }
 
+/// SC-MIG28 to SC-MIG32 on a parsed statement: a hit for each lock the
+/// statement takes that is of one of `matcher_args.kinds`, on a target the file
+/// did not create.
 pub fn match_blocking_maintenance_statement(ctx: &LintContext<'_>, args: &toml::Table) -> Vec<MatcherHit> {
     hits(ctx.file, &statement_locks(ctx), &read_kinds(args))
 }
 
-/// The same check for a statement that has no parsed form.
+/// The same check for a statement that has no parsed form (`REINDEX`, `VACUUM
+/// FULL`, `CLUSTER`, `ALTER TABLE ... SET TABLESPACE`).
 pub fn match_unparsed_blocking_maintenance_statement(scope: StatementScope<'_>, args: &toml::Table) -> Vec<MatcherHit> {
     hits(scope, scope.locks(), &read_kinds(args))
 }
@@ -139,8 +142,6 @@ fn hit(lock: &StatementLock) -> MatcherHit {
     hit.bindings.insert("lock".to_string(), lock.mode.as_str().to_string());
     hit.bindings
         .insert("blocks".to_string(), lock.mode.blocks().to_string());
-    hit.bindings
-        .insert("rewrite".to_string(), lock.rewrite.as_str().to_string());
     hit
 }
 
@@ -338,14 +339,17 @@ mod tests {
     }
 
     #[test]
-    fn table_rewrite_reports_whether_the_statement_rewrites() {
-        let rewrite = |sql: &str| {
+    fn table_rewrite_reports_lock_table_nowait_too() {
+        for sql in [
+            "LOCK TABLE orders IN ACCESS EXCLUSIVE MODE NOWAIT",
+            "LOCK TABLE orders NOWAIT",
+        ] {
             let file = build_file_with_unparsed(&[sql], PLAIN);
-            match_unparsed_blocking_maintenance_statement(file.scope(0), &args("table_rewrite"))[0].bindings["rewrite"]
-                .clone()
-        };
-        assert_eq!(rewrite("VACUUM FULL orders"), "rewrites the table");
-        assert_eq!(rewrite("LOCK TABLE orders"), "does not rewrite the table");
+            let hits = match_unparsed_blocking_maintenance_statement(file.scope(0), &args("table_rewrite"));
+            assert_eq!(hits.len(), 1, "{sql}");
+            assert_eq!(hits[0].bindings["statement"], "LOCK TABLE", "{sql}");
+            assert_eq!(hits[0].bindings["lock"], "ACCESS EXCLUSIVE", "{sql}");
+        }
     }
 
     #[test]

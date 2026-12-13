@@ -69,6 +69,7 @@ use machine::Machine;
 use statement_text::Step;
 
 use super::lock_table::{LockTarget, StatementLock};
+use super::suppression::SuppressionSet;
 
 /// Identifies one transaction within a file; two statements share a
 /// transaction when their ids are equal.
@@ -208,11 +209,15 @@ impl StatementState {
 pub struct FileContext {
     statements: Vec<StatementState>,
     facts: Facts,
+    /// The inline suppressions the audit honours, for the rules that report
+    /// once per span and must not let a suppressed statement hide the next.
+    suppressions: Option<SuppressionSet>,
 }
 
 static NO_FILE: FileContext = FileContext {
     statements: Vec::new(),
     facts: Facts::new(),
+    suppressions: None,
 };
 
 impl FileContext {
@@ -267,7 +272,28 @@ impl FileContext {
         Self {
             statements: states,
             facts,
+            suppressions: None,
         }
+    }
+
+    /// The context with the inline `suppressions` of the file (numbered like
+    /// the statements) that the audit honours. A rule that reports a span of
+    /// statements once reads them through [`StatementScope::is_suppressed`] to
+    /// report the first statement that is not suppressed.
+    #[must_use]
+    pub fn with_suppressions(self, suppressions: SuppressionSet) -> Self {
+        Self {
+            suppressions: Some(suppressions),
+            ..self
+        }
+    }
+
+    /// Whether the rule `rule_id` is suppressed on statement `index` by an
+    /// inline annotation the audit honours.
+    pub fn is_suppressed(&self, rule_id: &str, index: usize) -> bool {
+        self.suppressions
+            .as_ref()
+            .is_some_and(|suppressions| suppressions.is_suppressed(rule_id, index))
     }
 
     /// The state at statement `index`.
@@ -484,6 +510,12 @@ impl<'a> StatementScope<'a> {
     /// there is no file context.
     pub fn lock_timeout(&self) -> LockTimeout {
         self.state().map_or(LockTimeout::Unknown, |state| state.lock_timeout)
+    }
+
+    /// Whether the rule `rule_id` is suppressed on this statement
+    /// ([`FileContext::is_suppressed`]).
+    pub fn is_suppressed(&self, rule_id: &str) -> bool {
+        self.file.is_suppressed(rule_id, self.index)
     }
 
     /// Whether what the statement locks (`target`) was created earlier in the
