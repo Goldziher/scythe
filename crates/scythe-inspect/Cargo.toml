@@ -25,6 +25,7 @@ live-tests = []
 [dependencies]
 async-trait = "0.1"
 duckdb = { version = "1.20001", features = ["bundled"] }
+glob = "0.3"
 mysql_async = "0.37"
 regex = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }

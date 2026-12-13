@@ -20,6 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per query file (`queries/users.sql` becomes `users.ts`) plus a shared
   `_common.ts`, with relative ESM `.js` specifiers. `scythe check` verifies
   every module.
+- `migration_format = "dbmate" | "goose" | "node-pg-migrate" | "updown" | "plain"` on a `[[sql]]` block reads
+  only the up part of migrations: the up section of dbmate, goose and node-pg-migrate files (including goose
+  `StatementBegin` / `StatementEnd` markers), or the `*.up.sql` files of paired `*.up.sql` /
+  `*.down.sql` migrations. A malformed file is an error (issue #359). A leading byte order mark is ignored,
+  the `*.up.sql` / `*.down.sql` suffixes match ignoring case, and MySQL `#` comments count as comments
+  before the up marker. The default `plain` format stops at a dbmate or goose down marker only, not at
+  node-pg-migrate's, whose loose markers also match ordinary comments.
+- `[check] ignore_objects` lists globs of live database objects that `scythe check --database-url` leaves
+  out of the schema drift comparison, so a database shared with other tools can gate CI. `check` prints how
+  many live objects the globs matched (issue #357). A glob that is not valid is an error
+  that names it before any database is contacted, `**` means the same as `*`, and a qualified glob also ignores a DDL object written without a schema.
 - `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
   over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
   finding writes nothing, reports the findings of all blocks together and exits 2, the code
@@ -99,6 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The analyzer types `FETCH FIRST $N ROWS ONLY` like `LIMIT $N`.
 - `FETCH FIRST $N PERCENT ROWS ONLY` binds `$N` as a `float64` parameter named
   `fetch_percent` instead of leaving it out of the generated signature.
+- `schema` globs are read in natural order: runs of digits compare by value, so `2_init.sql` precedes
+  `10_add.sql`, on every platform. The replay order of an existing config changes when its file names hold
+  numbers of different lengths. The entries of the `schema` list are still processed in list order, each
+  expanded and sorted on its own (issue #358).
 - `scythe generate` reads, analyzes and (under `--strict`) lints every `[[sql]]` block before it
   writes anything, with or without `--strict`. Schema loading for all blocks now happens first, and
   an analysis error in a later block writes nothing instead of leaving the earlier blocks' files
@@ -230,6 +245,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `output_layout = "per_file"`, query files whose modules differ only in case (`Users.sql` and
+  `users.sql`, or `_Common.sql` next to the shared `_common.ts`) are rejected as colliding instead of
+  overwriting each other on a case-insensitive file system.
+- The TypeScript backends read `E'...'` strings the way the shared SQL lexer does, so a backslash-escaped
+  quote inside one no longer shifts placeholder rewriting and `LIMIT`/`OFFSET` parameter typing apart.
+- Backtick-quoted identifiers are recognised when schema SQL is scanned before parsing for MySQL and
+  SQLite, so `` `t#1` `` in MySQL no longer starts a comment. MySQL `# ...` comments are recognised too,
+  so a quote or semicolon inside one no longer opens a string or splits a statement, and a `#` comment
+  before a `CREATE SCHEMA` or `CREATE DOMAIN` statement is skipped.
 - Placeholders in `count(*) FILTER (WHERE ...)`, `IS [NOT] DISTINCT FROM`, named function arguments
   (`make_interval(days => $1)`), `ORDER BY` expressions and `IS [NOT] TRUE / FALSE / UNKNOWN` were
   silently dropped from the generated signature. They are now bound (issue #310).

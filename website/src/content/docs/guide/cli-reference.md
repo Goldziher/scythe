@@ -138,7 +138,7 @@ file is next regenerated.
 | `SC-PRV05` | Warn | The artifact carries no provenance header at all (predates provenance tracking, or was never scythe-managed) |
 | `SC-PRV06` | Warn | A provenance header is present but is missing one or more fields (hand-edited or truncated write) |
 | `SC-PRV07` | Warn | The target could not be verified: its backend/engine pair does not construct, or its artifact could not be read for a reason other than not existing |
-| `SC-PRV08` | Error | The artifact's embedded query fingerprint differs from the current query set |
+| `SC-PRV08` | Error | The artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | Error | A `[[sql.gen]]` target could not be constructed -- the same checks `scythe generate` performs before writing anything (unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, output path escaping the project root) |
 | `SC-PRV10` | Error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
 | `SC-PRV11` | Error | The artifact was generated with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |
@@ -237,6 +237,18 @@ Configure drift severities the same way as provenance:
 [lint.categories]
 drift = "off"           # skip drift checking entirely
 ```
+
+In a database shared with other tools, exclude the objects the project does not own with
+`[check] ignore_objects`, a list of globs matched against `schema.name` or the bare `name`:
+
+```toml
+[check]
+ignore_objects = ["other_tool_*", "queue.*"]
+```
+
+Ignored objects are removed from both the DDL and the live schema before any rule runs, and
+`scythe check` prints how many live objects the globs matched. See
+[Configuration](/scythe/guide/configuration/#check).
 
 Like `SC-VER*` and `SC-PRV*`, `SC-DRF*` findings only ever come from `scythe check --database-url` —
 they are absent from `scythe lint` and `scythe audit --list-rules`, which have no live connection to

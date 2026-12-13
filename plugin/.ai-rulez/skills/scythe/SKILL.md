@@ -114,6 +114,7 @@ All annotations use `-- @` prefix in SQL comments.
 | `@nullable col1, col2` | No | Forces columns to be nullable |
 | `@nonnull col1, col2` | No | Forces columns to be non-nullable |
 | `@json col = TypeName` | No | Maps column to typed JSON struct |
+| `@row Name` | No | Names the row type a query returns so queries can share one declaration (TypeScript backends; needs `:one`, `:opt` or `:many`; once per query) |
 | `@deprecated message` | No | Marks query as deprecated |
 
 ### @returns values
@@ -233,6 +234,12 @@ naming = "warn"
 |----------|--------|
 | Python | `dataclass` (default), `pydantic`, `msgspec` |
 | TypeScript | `interface` (default), `zod` |
+
+### TypeScript options
+
+- `bigint = "string"` (default), `"number"` or `"bigint"` (`typescript-pg`, `javascript-pg`): for `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up (import it from `_common` with `output_layout = "per_file"`), or `int8` values stay strings.
+- `zod_parse = "true"` (`typescript-pg` only): returns `Schema.parse(row)`; needs `row_type = "zod"`.
+- `output_layout = "per_file"` (not `javascript-*`): one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to; `scythe generate` deletes stale modules that carry a matching scythe provenance header. Switching back to `single` does not delete per-file modules.
 
 ### structs_only option
 

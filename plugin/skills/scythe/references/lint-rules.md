@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:2bdd152f708297e18af21947fb5d71c1e4492cb3ae53ac0c53af74ddd4e33582
-Source-Hash: blake3:ea0709be5fc74c80a5921d8e7995f07187ac8e05e13ee41f502cf3b2c36c415d
+Content-Hash: blake3:838295280a275e02be661bf0cec7c47512ec76447f30c10ce9a3557c2b83963a
+Source-Hash: blake3:4932dd694e8754b3b64134af8cae1f8d90958012bfc7718cf7e5961cc5701a52
 Schema-Version: v1
 -->
 
@@ -90,7 +90,7 @@ backend and scythe version. Runs on every `scythe check`, no flag required.
 | `SC-PRV05` | warn | Generated artifact has no provenance header, so it cannot be checked for schema drift |
 | `SC-PRV06` | warn | Generated artifact's provenance header is missing one or more required fields |
 | `SC-PRV07` | warn | Generation target could not be verified: backend construction or artifact read failed |
-| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set |
+| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | error | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root |
 | `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
 | `SC-PRV11` | error | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |

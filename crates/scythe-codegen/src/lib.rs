@@ -218,8 +218,8 @@ pub fn honours_named_rows(manifest: &BackendManifest) -> bool {
     manifest.backend.language == "typescript"
 }
 
-/// Names TypeScript reserves for its predefined types: `interface string {}` is a compile error
-/// (TS2427) although `string` is no reserved word.
+// Names TypeScript reserves for its predefined types: `interface string {}` is a compile error
+// (TS2427) although `string` is no reserved word.
 const TS_PREDEFINED_TYPE_NAMES: [&str; 12] = [
     "any",
     "bigint",
@@ -235,10 +235,10 @@ const TS_PREDEFINED_TYPE_NAMES: [&str; 12] = [
     "void",
 ];
 
-/// Contextual keywords of TypeScript. They are legal type names, but the generated modules use
-/// them as modifiers and clause keywords (`export async function`, `import type { .. } from`,
-/// `as const`), so a shared type of the same name would make the module-level scan for the
-/// shared types a module references mistake those uses for references.
+// Contextual keywords of TypeScript. They are legal type names, but the generated modules use
+// them as modifiers and clause keywords (`export async function`, `import type { .. } from`,
+// `as const`), so a shared type of the same name would make the module-level scan for the
+// shared types a module references mistake those uses for references.
 const TS_CONTEXTUAL_KEYWORDS: [&str; 20] = [
     "abstract",
     "accessor",
@@ -262,9 +262,9 @@ const TS_CONTEXTUAL_KEYWORDS: [&str; 20] = [
     "using",
 ];
 
-/// Global types the TypeScript backends name in emitted signatures and row types. An
-/// `export interface` of the same name shadows the global throughout the module (`Promise` makes
-/// `Promise<Row>` fail with TS2315).
+// Global types the TypeScript backends name in emitted signatures and row types. An
+// `export interface` of the same name shadows the global throughout the module (`Promise` makes
+// `Promise<Row>` fail with TS2315).
 const TS_EMITTED_GLOBAL_TYPE_NAMES: [&str; 8] = [
     "Array",
     "Buffer",
@@ -276,14 +276,14 @@ const TS_EMITTED_GLOBAL_TYPE_NAMES: [&str; 8] = [
     "Uint8Array",
 ];
 
-/// Reject a `-- @row` name the target language cannot declare a type under, or that a name the
-/// generated module already binds or uses would shadow.
-///
-/// The name is emitted verbatim (see [`named_row_type`]), so `@row class` would otherwise write
-/// `export interface class` and fail only when the generated file is compiled. A TypeScript
-/// manifest lists its reserved words in `[naming] reserved_bindings`; the predefined type names
-/// are rejected as well, and so is any name the backend's file header imports or declares
-/// (`@row PoolClient` against `import type { PoolClient } from "pg"`).
+// Reject a `-- @row` name the target language cannot declare a type under, or that a name the
+// generated module already binds or uses would shadow.
+//
+// The name is emitted verbatim (see [`named_row_type`]), so `@row class` would otherwise write
+// `export interface class` and fail only when the generated file is compiled. A TypeScript
+// manifest lists its reserved words in `[naming] reserved_bindings`; the predefined type names
+// are rejected as well, and so is any name the backend's file header imports or declares
+// (`@row PoolClient` against `import type { PoolClient } from "pg"`).
 fn check_named_row_type_name(analyzed: &AnalyzedQuery, backend: &dyn CodegenBackend) -> Result<(), ScytheError> {
     let manifest = backend.manifest();
     let Some(name) = named_row_type(analyzed, manifest) else {
@@ -320,9 +320,9 @@ fn check_named_row_type_name(analyzed: &AnalyzedQuery, backend: &dyn CodegenBack
     Ok(())
 }
 
-/// The names a generated file header binds: what its `import` statements bring in (named,
-/// default and namespace imports, after any `as`) and what its top-level `function`, `const`,
-/// `class`, `interface` and `type` declarations declare.
+// The names a generated file header binds: what its `import` statements bring in (named,
+// default and namespace imports, after any `as`) and what its top-level `function`, `const`,
+// `class`, `interface` and `type` declarations declare.
 fn header_bindings(header: &str) -> AHashSet<String> {
     let identifier = |text: &str| -> String {
         text.trim()
@@ -361,7 +361,7 @@ fn header_bindings(header: &str) -> AHashSet<String> {
     bindings
 }
 
-/// Determine the struct name for a query (named row, model struct or row struct).
+// Determine the struct name for a query (named row, model struct or row struct).
 fn determine_struct_name(analyzed: &AnalyzedQuery, manifest: &BackendManifest) -> String {
     if let Some(named) = named_row_type(analyzed, manifest) {
         named

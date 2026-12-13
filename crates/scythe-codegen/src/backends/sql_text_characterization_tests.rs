@@ -458,16 +458,12 @@ fn a_backslash_does_not_escape_the_closing_quote_of_a_standard_string() {
 }
 
 #[test]
-fn a_postgres_e_string_backslash_escape_swallows_the_rest_of_the_query() {
-    // WRONG: `E'it\'s'` is a single PostgreSQL escape-string literal
-    // containing `it's`, so the trailing `$1` is a placeholder and the
-    // expected output ends `, [P1]`. The tokenizer does not know about the
-    // `E` prefix, closes the literal at the escaped quote, then opens a new
-    // unterminated literal at the real closing quote -- which swallows the
-    // placeholder and everything after it.
+fn a_postgres_e_string_backslash_escape_keeps_the_literal_open() {
+    // `E'it\'s'` is a single PostgreSQL escape-string literal containing
+    // `it's`, so the trailing `$1` is a placeholder.
     assert_eq!(
         rewrite_pg_placeholders("SELECT E'it\\'s' , $1", mark),
-        "SELECT E'it\\'s' , $1"
+        "SELECT E'it\\'s' , [P1]"
     );
 }
 

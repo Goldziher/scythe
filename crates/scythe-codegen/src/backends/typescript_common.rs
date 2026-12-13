@@ -2,11 +2,12 @@ use std::fmt::Write;
 
 use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::{composite_type_name, enum_type_name, to_camel_case, to_pascal_case};
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{CompositeInfo, NestedStructInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
-use super::{follows_word, match_dollar_quote_open};
+use super::{SqlSpanKind, tokenize_sql};
 use crate::backend_trait::ResolvedColumn;
 
 /// Supported TypeScript row type styles for generated code.
@@ -1311,8 +1312,8 @@ pub fn wrap_final_return_in_parse(body: &str, parser: &str) -> Result<String, Sc
 /// `CAST($1 AS bigint)`. `LIMIT ALL`, a literal count and an expression (`LIMIT LEAST($1, 100)`)
 /// bind no placeholder directly and yield nothing.
 ///
-/// Comments, string literals, quoted identifiers and dollar-quoted bodies are blanked first, so
-/// text inside them never counts.
+/// Comments, string literals, quoted identifiers and dollar-quoted bodies are blanked first, as the
+/// shared SQL lexer classifies them, so text inside them never counts.
 pub fn limit_offset_param_positions(sql: &str) -> Vec<i64> {
     let masked = mask_sql_text(sql);
     let tokens = sql_tokens(&masked);
@@ -1339,11 +1340,11 @@ pub fn limit_offset_param_positions(sql: &str) -> Vec<i64> {
     exclusive
 }
 
-/// Integer type names a row count may be cast to with `CAST($N AS <type>)`.
+// Integer type names a row count may be cast to with `CAST($N AS <type>)`.
 const ROW_COUNT_CAST_TYPES: [&str; 7] = ["bigint", "int8", "integer", "int", "int4", "smallint", "int2"];
 
-/// The position of the placeholder `tokens[operand..]` starts with as a row count: `$N`
-/// (`$N::bigint` included, as the `::` cast leaves `$N` first) or `CAST($N AS <integer type>)`.
+// The position of the placeholder `tokens[operand..]` starts with as a row count: `$N`
+// (`$N::bigint` included, as the `::` cast leaves `$N` first) or `CAST($N AS <integer type>)`.
 fn row_count_placeholder(tokens: &[&str], operand: usize) -> Option<i64> {
     let token = tokens.get(operand)?;
     if !token.eq_ignore_ascii_case("cast") {
@@ -1360,19 +1361,19 @@ fn row_count_placeholder(tokens: &[&str], operand: usize) -> Option<i64> {
     is_cast.then(|| placeholder_position(placeholder)).flatten()
 }
 
-/// Whether `token` is the `FIRST` or `NEXT` of a `FETCH FIRST|NEXT <count> ROWS` clause.
+// Whether `token` is the `FIRST` or `NEXT` of a `FETCH FIRST|NEXT <count> ROWS` clause.
 fn is_fetch_direction(token: &str) -> bool {
     token.eq_ignore_ascii_case("first") || token.eq_ignore_ascii_case("next")
 }
 
-/// The `N` of a `$N` placeholder token.
+// The `N` of a `$N` placeholder token.
 fn placeholder_position(token: &str) -> Option<i64> {
     token.strip_prefix('$')?.parse().ok()
 }
 
-/// Split masked SQL into words (ASCII alphanumerics, `_` and non-ASCII characters, which may also
-/// hold `$` after their first character, as in the identifiers `price$1` and `é$1`), placeholders (`$N`) and single punctuation
-/// characters; whitespace separates tokens and is dropped.
+// Split masked SQL into words (ASCII alphanumerics, `_` and non-ASCII characters, which may also
+// hold `$` after their first character, as in the identifiers `price$1` and `é$1`), placeholders (`$N`) and single punctuation
+// characters; whitespace separates tokens and is dropped.
 fn sql_tokens(masked: &str) -> Vec<&str> {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace());
     let mut tokens = Vec::new();
@@ -1396,113 +1397,19 @@ fn sql_tokens(masked: &str) -> Vec<&str> {
     tokens
 }
 
-/// Replace every comment, string literal, quoted identifier and dollar-quoted body in `sql` with
-/// spaces, keeping everything else (including `$N` placeholders) in place.
+// `sql` with every comment, string literal, quoted identifier and dollar-quoted body replaced by
+// spaces, keeping the code (including `$N` placeholders) in place.
 fn mask_sql_text(sql: &str) -> String {
-    let chars: Vec<char> = sql.chars().collect();
-    let mut out = String::with_capacity(sql.len());
-    let mut index = 0;
-    while index < chars.len() {
-        let end = masked_span_end(&chars, index).unwrap_or(index);
-        if end > index {
-            out.extend(std::iter::repeat_n(' ', end - index));
-            index = end;
-        } else {
-            out.push(chars[index]);
-            index += 1;
-        }
-    }
-    out
-}
-
-/// The index just past the comment, literal or quoted identifier starting at `chars[start]`, or
-/// `None` when no such span starts there. An unterminated span runs to the end of the text.
-fn masked_span_end(chars: &[char], start: usize) -> Option<usize> {
-    let next = chars.get(start + 1).copied();
-    match chars[start] {
-        '-' if next == Some('-') => Some(
-            chars[start..]
-                .iter()
-                .position(|c| *c == '\n')
-                .map_or(chars.len(), |offset| start + offset),
-        ),
-        '/' if next == Some('*') => Some(block_comment_end(chars, start)),
-        quote @ ('\'' | '"') => Some(quoted_end(
-            chars,
-            start,
-            quote,
-            quote == '\'' && is_escape_string(chars, start),
-        )),
-        '$' => dollar_quote_end(chars, start),
-        _ => None,
-    }
-}
-
-/// End of the (possibly nested) `/* ... */` comment starting at `start`.
-fn block_comment_end(chars: &[char], start: usize) -> usize {
-    let mut depth = 0usize;
-    let mut index = start;
-    while index < chars.len() {
-        match (chars[index], chars.get(index + 1).copied()) {
-            ('/', Some('*')) => {
-                depth += 1;
-                index += 2;
+    tokenize_sql(sql, SqlDialect::PostgreSQL)
+        .into_iter()
+        .map(|(kind, text)| {
+            if kind == SqlSpanKind::Code {
+                text
+            } else {
+                " ".repeat(text.chars().count())
             }
-            ('*', Some('/')) => {
-                depth -= 1;
-                index += 2;
-                if depth == 0 {
-                    return index;
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    chars.len()
-}
-
-/// Whether the single quote at `chars[start]` opens a PostgreSQL escape string (`E'...'`), whose
-/// backslash escapes the next character, quote included.
-fn is_escape_string(chars: &[char], start: usize) -> bool {
-    let is_prefix = start > 0 && matches!(chars[start - 1], 'e' | 'E');
-    let is_standalone = start < 2 || !(chars[start - 2].is_alphanumeric() || matches!(chars[start - 2], '_' | '$'));
-    is_prefix && is_standalone
-}
-
-/// End of the `quote`-delimited literal or identifier starting at `start`; a doubled quote is an
-/// escaped one, and so is any character after a backslash when `backslash_escapes` is set.
-fn quoted_end(chars: &[char], start: usize, quote: char, backslash_escapes: bool) -> usize {
-    let mut index = start + 1;
-    while index < chars.len() {
-        if backslash_escapes && chars[index] == '\\' {
-            index += 2;
-            continue;
-        }
-        if chars[index] == quote {
-            if chars.get(index + 1) == Some(&quote) {
-                index += 2;
-                continue;
-            }
-            return index + 1;
-        }
-        index += 1;
-    }
-    chars.len()
-}
-
-/// End of the `$tag$ ... $tag$` body starting at `start`, or `None` when `$` there starts a
-/// placeholder (`$1`) or continues an identifier (`price$tag$`) instead. The opening rules are the
-/// SQL lexer's own, so both agree on where a statement's code is.
-fn dollar_quote_end(chars: &[char], start: usize) -> Option<usize> {
-    if follows_word(chars, start) {
-        return None;
-    }
-    let body_start = match_dollar_quote_open(chars, start)?;
-    let tag = &chars[start..body_start];
-    let end = (body_start..chars.len())
-        .find(|&index| chars[index..].starts_with(tag))
-        .map_or(chars.len(), |index| index + tag.len());
-    Some(end)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2253,7 +2160,7 @@ mod tests {
 
     #[test]
     fn limit_offset_param_positions_finds_the_bound_placeholders() {
-        let cases: [(&str, Vec<i64>); 35] = [
+        let cases: [(&str, Vec<i64>); 36] = [
             ("SELECT id FROM users LIMIT $1", vec![1]),
             ("SELECT id FROM users ORDER BY id LIMIT $2 OFFSET $3", vec![2, 3]),
             ("select id from users limit  $10", vec![10]),
@@ -2295,6 +2202,7 @@ mod tests {
             ("SELECT price$tag$ FROM products LIMIT $1", vec![1]),
             ("SELECT é$tag$ FROM products LIMIT $1", vec![1]),
             ("SELECT id FROM products WHERE id >= $1 LIMIT $1 -- é$1", vec![]),
+            ("SELECT id FROM t WHERE note = E'\\' $1' LIMIT $2", vec![2]),
         ];
         for (sql, expected) in cases {
             let mut positions = limit_offset_param_positions(sql);

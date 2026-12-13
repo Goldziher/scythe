@@ -276,8 +276,8 @@ impl TsBigint {
         }
     }
 
-    /// The JS function that turns the driver's int8 text into this type, or `None` when the
-    /// driver's own string is already the declared type.
+    // The JS function that turns the driver's int8 text into this type, or `None` when the
+    // driver's own string is already the declared type.
     fn converter(self) -> Option<&'static str> {
         match self {
             Self::String => None,
@@ -287,15 +287,15 @@ impl TsBigint {
     }
 }
 
-/// Name `generate_support_defs` deduplicates the int8 parser helper under.
+// Name `generate_support_defs` deduplicates the int8 parser helper under.
 const TYPE_PARSER_HELPER: &str = "registerScytheTypeParsers";
 
-/// `int8` and `int8[]` OIDs `registerScytheTypeParsers` installs a parser for.
+// `int8` and `int8[]` OIDs `registerScytheTypeParsers` installs a parser for.
 const INT8_OID: u32 = 20;
 const INT8_ARRAY_OID: u32 = 1016;
 
-/// How the `registerScytheTypeParsers` helper annotates its types: TypeScript syntax in a `.ts`
-/// module, JSDoc in a plain `.js` one. Everything else about the helper is shared.
+// How the `registerScytheTypeParsers` helper annotates its types: TypeScript syntax in a `.ts`
+// module, JSDoc in a plain `.js` one. Everything else about the helper is shared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelperSyntax {
     Ts,
@@ -303,7 +303,7 @@ enum HelperSyntax {
 }
 
 impl HelperSyntax {
-    /// A parameter declaration: `name: type`, or just `name` where JSDoc carries the type.
+    // A parameter declaration: `name: type`, or just `name` where JSDoc carries the type.
     fn param(self, name: &str, ty: &str) -> String {
         match self {
             Self::Ts => format!("{name}: {ty}"),
@@ -311,7 +311,7 @@ impl HelperSyntax {
         }
     }
 
-    /// A function-body `const`/`let` declaration with its type, at `indent` tabs.
+    // A function-body `const`/`let` declaration with its type, at `indent` tabs.
     fn local(self, keyword: &str, name: &str, ty: &str, init: &str, indent: usize) -> Vec<String> {
         let pad = "\t".repeat(indent);
         match self {
@@ -323,7 +323,7 @@ impl HelperSyntax {
         }
     }
 
-    /// The declaration of the `ScytheTypeParsers` registry type.
+    // The declaration of the `ScytheTypeParsers` registry type.
     fn registry_type(self) -> Vec<String> {
         const SUMMARY: &str =
             "The subset of `pg`'s `types` registry that `registerScytheTypeParsers` installs parsers on.";
@@ -344,7 +344,7 @@ impl HelperSyntax {
         }
     }
 
-    /// The JSDoc tags of the exported function; TypeScript carries these in its signature.
+    // The JSDoc tags of the exported function; TypeScript carries these in its signature.
     fn doc_tags(self) -> &'static [&'static str] {
         match self {
             Self::Ts => &[],
@@ -365,12 +365,12 @@ impl HelperSyntax {
     }
 }
 
-/// Matches one `{`, one `}` or one element of a PostgreSQL array literal. int8 elements are
-/// never quoted, so an element is whatever lies between braces and commas.
+// Matches one `{`, one `}` or one element of a PostgreSQL array literal. int8 elements are
+// never quoted, so an element is whatever lies between braces and commas.
 const ARRAY_TOKEN_PATTERN: &str = "/[{}]|[^{},]+/g";
 
-/// The body of the `int8[]` parser: a stack walk over the tokens of `{1,NULL,{3}}`-style text,
-/// so arrays of any dimension, negative numbers and `NULL` elements come back as nested arrays.
+// The body of the `int8[]` parser: a stack walk over the tokens of `{1,NULL,{3}}`-style text,
+// so arrays of any dimension, negative numbers and `NULL` elements come back as nested arrays.
 fn array_parser_lines(syntax: HelperSyntax, converter: &str) -> Vec<String> {
     let mut lines = syntax.local("const", "stack", "unknown[][]", "[]", 2);
     lines.extend(syntax.local("let", "result", "unknown[]", "[]", 2));
@@ -393,16 +393,16 @@ fn array_parser_lines(syntax: HelperSyntax, converter: &str) -> Vec<String> {
     lines
 }
 
-/// The `registerScytheTypeParsers` helper in `syntax`.
-///
-/// `ScytheTypeParsers` names the one method used instead of importing `pg`'s `types`: the
-/// `setTypeParser` overloads in `@types/pg` take a closed `TypeId` union that does not contain
-/// the `int8[]` OID, so `types.setTypeParser(1016, ...)` fails `tsc`. A method signature in a
-/// structural interface compares its parameters bivariantly, which accepts `pg`'s own `types`
-/// without a cast.
-///
-/// Nothing runs on import (#311): the parsers are installed only when the caller invokes the
-/// helper, on whichever registry it passes in.
+// The `registerScytheTypeParsers` helper in `syntax`.
+//
+// `ScytheTypeParsers` names the one method used instead of importing `pg`'s `types`: the
+// `setTypeParser` overloads in `@types/pg` take a closed `TypeId` union that does not contain
+// the `int8[]` OID, so `types.setTypeParser(1016, ...)` fails `tsc`. A method signature in a
+// structural interface compares its parameters bivariantly, which accepts `pg`'s own `types`
+// without a cast.
+//
+// Nothing runs on import (#311): the parsers are installed only when the caller invokes the
+// helper, on whichever registry it passes in.
 fn type_parser_helper(syntax: HelperSyntax, type_name: &str, converter: &str) -> String {
     let value = syntax.param("value", "string");
     let mut lines = syntax.registry_type();
@@ -419,10 +419,10 @@ fn type_parser_helper(syntax: HelperSyntax, type_name: &str, converter: &str) ->
     lines.join("\n")
 }
 
-/// The doc comment of `registerScytheTypeParsers`, shared by both emit modes.
-///
-/// `type_name` is the JS type int8 values become (`bigint` or `number`); `tags` are extra
-/// JSDoc tag lines (`@param`, `@returns`) appended after the description.
+// The doc comment of `registerScytheTypeParsers`, shared by both emit modes.
+//
+// `type_name` is the JS type int8 values become (`bigint` or `number`); `tags` are extra
+// JSDoc tag lines (`@param`, `@returns`) appended after the description.
 fn type_parser_helper_doc(type_name: &str, tags: &[&str]) -> String {
     let mut lines = vec![
         format!("Install the parsers that turn PostgreSQL `int8` and `int8[]` values into `{type_name}`."),
@@ -558,9 +558,9 @@ impl TypescriptPgBackend {
         Ok(backend)
     }
 
-    /// Make the manifest mangle a parameter called [`ZOD_IMPORT_NAME`] while `zod_parse` is on, so
-    /// it cannot shadow the Zod import a parsing query function refers to, and undo exactly that
-    /// reservation once it is off.
+    // Make the manifest mangle a parameter called [`ZOD_IMPORT_NAME`] while `zod_parse` is on, so
+    // it cannot shadow the Zod import a parsing query function refers to, and undo exactly that
+    // reservation once it is off.
     fn sync_zod_binding_reservation(&mut self) {
         let reserved = &mut self.manifest.naming.reserved_bindings;
         if self.zod_parse {
@@ -610,9 +610,9 @@ impl TypescriptPgBackend {
         )
     }
 
-    /// Close a `:one`/`:opt`/`:many`/`:grouped` function body, first wrapping its final
-    /// `return` in the row schema's `.parse(...)` when `zod_parse` is on (#325). `many` selects
-    /// `z.array(Schema)` over `Schema`.
+    // Close a `:one`/`:opt`/`:many`/`:grouped` function body, first wrapping its final
+    // `return` in the row schema's `.parse(...)` when `zod_parse` is on (#325). `many` selects
+    // `z.array(Schema)` over `Schema`.
     fn finish_row_fn(&self, out: &mut String, schema_base: &str, many: bool) -> Result<(), ScytheError> {
         if self.zod_parse {
             let schema = format!("{schema_base}Schema");
@@ -625,20 +625,20 @@ impl TypescriptPgBackend {
     }
 }
 
-/// The identifier the generated module imports Zod as. A query function that parses its rows
-/// refers to it, so no parameter of that function may take the name.
+// The identifier the generated module imports Zod as. A query function that parses its rows
+// refers to it, so no parameter of that function may take the name.
 const ZOD_IMPORT_NAME: &str = "z";
 
-/// Type the parameters that bound a row count (`LIMIT $N`, `OFFSET $N`, `FETCH FIRST $N ROWS`)
-/// as a plain `number`, whatever `bigint` is set to (#326).
-///
-/// The analyzer types those placeholders `int64`, which this backend maps to `string` by
-/// default. node-postgres sends a JS number as its text form, which PostgreSQL accepts for a
-/// `bigint` parameter, and a page size is the one value a caller always holds as a number.
-///
-/// Parameters are matched to the placeholders by position, never by name: `-- @param $2
-/// page_size` renames a parameter without changing what it binds. `params` is index-aligned
-/// with `analyzed.params`.
+// Type the parameters that bound a row count (`LIMIT $N`, `OFFSET $N`, `FETCH FIRST $N ROWS`)
+// as a plain `number`, whatever `bigint` is set to (#326).
+//
+// The analyzer types those placeholders `int64`, which this backend maps to `string` by
+// default. node-postgres sends a JS number as its text form, which PostgreSQL accepts for a
+// `bigint` parameter, and a page size is the one value a caller always holds as a number.
+//
+// Parameters are matched to the placeholders by position, never by name: `-- @param $2
+// page_size` renames a parameter without changing what it binds. `params` is index-aligned
+// with `analyzed.params`.
 fn retype_limit_offset_params(analyzed: &AnalyzedQuery, params: &[ResolvedParam]) -> Vec<ResolvedParam> {
     let positions = limit_offset_param_positions(&analyzed.sql);
     params
@@ -1343,8 +1343,8 @@ impl CodegenBackend for TypescriptPgBackend {
                 "structs_only",
                 "field_case",
                 "bigint",
-                "batch_transaction",
                 "zod_parse",
+                "batch_transaction",
             ],
             options,
         )?;
@@ -2830,7 +2830,7 @@ mod tests {
         assert!(row.contains("value: number;"), "got:\n{row}");
     }
 
-    /// The exact helper emitted for `bigint = "bigint"` in a `.ts` module.
+    // The exact helper emitted for `bigint = "bigint"` in a `.ts` module.
     const TS_BIGINT_PARSER_HELPER: &str = r#"/** The subset of `pg`'s `types` registry that `registerScytheTypeParsers` installs parsers on. */
 export interface ScytheTypeParsers {
 	setTypeParser(oid: number, parseFn: (value: string) => unknown): void;
@@ -2866,7 +2866,7 @@ export function registerScytheTypeParsers(parsers: ScytheTypeParsers): void {
 	});
 }"#;
 
-    /// The exact helper emitted for `bigint = "bigint"` in a `.js` module.
+    // The exact helper emitted for `bigint = "bigint"` in a `.js` module.
     const JS_BIGINT_PARSER_HELPER: &str = r#"/**
  * The subset of `pg`'s `types` registry that `registerScytheTypeParsers` installs parsers on.
  * @typedef {{ setTypeParser(oid: number, parseFn: (value: string) => unknown): void }} ScytheTypeParsers
@@ -2911,8 +2911,8 @@ export function registerScytheTypeParsers(parsers) {
         code.support_defs.iter().map(|def| def.name.as_str()).collect()
     }
 
-    /// #311: the parsers are installed by an exported helper the caller invokes, never as a
-    /// side effect of importing the generated module.
+    // #311: the parsers are installed by an exported helper the caller invokes, never as a
+    // side effect of importing the generated module.
     #[test]
     fn test_bigint_option_bigint_emits_an_explicit_parser_helper() {
         let backend = backend_with(&[("bigint", "bigint")]);
@@ -2937,8 +2937,8 @@ export function registerScytheTypeParsers(parsers) {
         assert!(!header.contains("import { types }"), "got:\n{header}");
     }
 
-    /// #326: `bigint = "number"` only retyped the column before, so the declared `number` was
-    /// a string at runtime.
+    // #326: `bigint = "number"` only retyped the column before, so the declared `number` was
+    // a string at runtime.
     #[test]
     fn test_bigint_option_number_emits_a_number_parser_helper() {
         let backend = backend_with(&[("bigint", "number")]);
@@ -2957,7 +2957,7 @@ export function registerScytheTypeParsers(parsers) {
         assert!(helper.contains("into `number`"), "got:\n{helper}");
     }
 
-    /// A value of the emitted `int8[]` parser's result: an element or a nested array.
+    // A value of the emitted `int8[]` parser's result: an element or a nested array.
     #[derive(Debug, PartialEq)]
     enum Parsed {
         Null,
@@ -2965,7 +2965,7 @@ export function registerScytheTypeParsers(parsers) {
         List(Vec<Parsed>),
     }
 
-    /// The tokens `ARRAY_TOKEN_PATTERN` (`/[{}]|[^{},]+/g`) matches in `text`.
+    // The tokens `ARRAY_TOKEN_PATTERN` (`/[{}]|[^{},]+/g`) matches in `text`.
     fn array_tokens(text: &str) -> Vec<&str> {
         let mut tokens = Vec::new();
         let mut rest = text;
@@ -2984,8 +2984,8 @@ export function registerScytheTypeParsers(parsers) {
         tokens
     }
 
-    /// The emitted `int8[]` parser, step for step: the same tokens and stack walk, with a `NULL`
-    /// token becoming `null` and any other the number the converter would build.
+    // The emitted `int8[]` parser, step for step: the same tokens and stack walk, with a `NULL`
+    // token becoming `null` and any other the number the converter would build.
     fn model_int8_array_parser(text: &str) -> Parsed {
         let mut stack: Vec<Vec<Parsed>> = Vec::new();
         let mut result = Parsed::List(Vec::new());
@@ -3031,7 +3031,7 @@ export function registerScytheTypeParsers(parsers) {
         }
     }
 
-    /// The model above mirrors the emitted walk; this pins the emitted lines it mirrors.
+    // The model above mirrors the emitted walk; this pins the emitted lines it mirrors.
     #[test]
     fn test_int8_array_parser_emits_the_walk_the_model_follows() {
         let helper = type_parser_helper(HelperSyntax::Ts, "number", "Number");
@@ -3102,7 +3102,7 @@ export function registerScytheTypeParsers(parsers) {
         }
     }
 
-    /// A `:many` query with three `int64` parameters, in positions 1 to 3, named `names`.
+    // A `:many` query with three `int64` parameters, in positions 1 to 3, named `names`.
     fn paged_query(sql: &str, names: [&str; 3]) -> AnalyzedQuery {
         AnalyzedQuery::build(|q| {
             q.name = "PageUsers".to_string();
@@ -3135,8 +3135,8 @@ export function registerScytheTypeParsers(parsers) {
         )
     }
 
-    /// #326: a page size is always a JS number, whatever `bigint` is set to; an int8 value
-    /// compared in a `WHERE` keeps the configured type.
+    // #326: a page size is always a JS number, whatever `bigint` is set to; an int8 value
+    // compared in a `WHERE` keeps the configured type.
     #[test]
     fn test_limit_and_offset_params_are_numbers_under_every_bigint_setting() {
         for (bigint, other_type) in [("string", "string"), ("number", "number"), ("bigint", "bigint")] {
@@ -3166,7 +3166,7 @@ export function registerScytheTypeParsers(parsers) {
         assert!(query_fn.contains("@param {string} after_id"), "got:\n{query_fn}");
     }
 
-    /// `-- @param $2 page_size` renames a parameter without changing what it binds.
+    // `-- @param $2 page_size` renames a parameter without changing what it binds.
     #[test]
     fn test_row_count_params_are_matched_by_position_not_name() {
         let query = paged_query(
@@ -3242,8 +3242,8 @@ export function registerScytheTypeParsers(parsers) {
         }
     }
 
-    /// A placeholder that also feeds an int8 comparison keeps the configured type, so a caller
-    /// passing an exact `bigint` is not narrowed to a `number`.
+    // A placeholder that also feeds an int8 comparison keeps the configured type, so a caller
+    // passing an exact `bigint` is not narrowed to a `number`.
     #[test]
     fn test_a_placeholder_shared_by_a_predicate_and_a_row_count_keeps_the_int8_type() {
         let backend = backend_with(&[("bigint", "bigint")]);
@@ -3408,7 +3408,7 @@ export function registerScytheTypeParsers(parsers) {
             .unwrap()
     }
 
-    /// #325: the generated schemas used to be documentation only.
+    // #325: the generated schemas used to be documentation only.
     #[test]
     fn test_zod_parse_validates_every_row_command() {
         let backend = backend_with(&[("row_type", "zod"), ("zod_parse", "true")]);
@@ -3491,7 +3491,7 @@ export function registerScytheTypeParsers(parsers) {
         }
     }
 
-    /// A parameter called `z` would shadow the Zod import the parse call goes through.
+    // A parameter called `z` would shadow the Zod import the parse call goes through.
     #[test]
     fn test_zod_parse_keeps_a_parameter_called_z_from_shadowing_the_zod_import() {
         let query = paged_query("SELECT id FROM users WHERE id = $1", ["z", "b", "c"]);
@@ -3513,7 +3513,7 @@ export function registerScytheTypeParsers(parsers) {
         assert!(query_fn.contains("z: string"), "got:\n{query_fn}");
     }
 
-    /// A rejected configuration leaves the backend as it was.
+    // A rejected configuration leaves the backend as it was.
     #[test]
     fn test_a_rejected_zod_parse_is_not_retained() {
         let mut backend = TypescriptPgBackend::new("postgresql").unwrap();
@@ -3542,7 +3542,7 @@ export function registerScytheTypeParsers(parsers) {
             .collect()
     }
 
-    /// A rejected update leaves every option as it was, not only the ones checked first.
+    // A rejected update leaves every option as it was, not only the ones checked first.
     #[test]
     fn test_a_rejected_options_update_changes_nothing() {
         let mut backend = backend_with(&[("row_type", "zod"), ("zod_parse", "true")]);
@@ -3577,8 +3577,8 @@ export function registerScytheTypeParsers(parsers) {
         assert!(!result.query_fn.unwrap().contains(".parse("));
     }
 
-    /// Turning `zod_parse` off again leaves a parameter called `z` alone, exactly as a backend that
-    /// never turned it on, and keeps a reservation the manifest itself brought.
+    // Turning `zod_parse` off again leaves a parameter called `z` alone, exactly as a backend that
+    // never turned it on, and keeps a reservation the manifest itself brought.
     #[test]
     fn test_turning_zod_parse_off_undoes_only_its_own_reservation() {
         let query = paged_query("SELECT id FROM users WHERE id = $1", ["z", "b", "c"]);
@@ -3672,12 +3672,12 @@ export function registerScytheTypeParsers(parsers) {
         }
     }
 
-    /// #324: queries naming one row type share a single declaration, and the functions use it.
+    // #324: queries naming one row type share a single declaration, and the functions use it.
     #[test]
     fn test_named_row_type_is_shared_and_used_by_the_query_fns() {
         let backend = TypescriptPgBackend::new("postgresql").unwrap();
         let get = crate::generate_with_backend(&named_users_query("GetUser", "UserRow"), &backend).unwrap();
-        let insert = crate::generate_with_backend(&named_users_query("InsertUser", "UserRow"), &backend).unwrap();
+        let insert = crate::generate_with_backend(&named_users_query("CreateUser", "UserRow"), &backend).unwrap();
 
         let row = get.row_struct.as_deref().unwrap();
         assert!(row.contains("export interface UserRow {"), "got:\n{row}");

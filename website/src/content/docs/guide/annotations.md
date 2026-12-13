@@ -228,7 +228,7 @@ Names the row type a query returns, so several queries can share one declaration
 -- @row UserRow
 SELECT id, email FROM users WHERE id = $1;
 
--- @name InsertUser
+-- @name CreateUser
 -- @returns :one
 -- @row UserRow
 INSERT INTO users (id, email) VALUES ($1, $2) RETURNING id, email;

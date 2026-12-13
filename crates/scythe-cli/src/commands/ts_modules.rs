@@ -122,20 +122,20 @@ pub(super) fn import_shared_declarations(module: &str, shared_exports: &[Exporte
     out
 }
 
-/// Whether `c` can be part of a TypeScript identifier. Unicode letters and digits count: enum and
-/// type names derived from non-ASCII SQL names (`"état"` -> `État`) are emitted as written.
+// Whether `c` can be part of a TypeScript identifier. Unicode letters and digits count: enum and
+// type names derived from non-ASCII SQL names (`"état"` -> `État`) are emitted as written.
 fn is_identifier_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-/// Whether `word` occurs in `code` as a reference to the binding of that name, rather than as a
-/// property key (`{ word: 1 }`, `interface X { word?: T }`, a parameter `(word: T)`) or as a member
-/// of another expression (`row.word`, `row?.word`). A spread (`...word`) and a shorthand property
-/// (`{ word }`) do reference it.
-///
-/// `code` is masked (see [`mask_code`]). The two exclusions are read from the characters around the
-/// occurrence, which is exact for the declarations scythe generates: a key follows `{`, `,`, `;` or
-/// `(` and is followed by `:` or `?:`, whereas the `:` after a ternary's consequent follows a `?`.
+// Whether `word` occurs in `code` as a reference to the binding of that name, rather than as a
+// property key (`{ word: 1 }`, `interface X { word?: T }`, a parameter `(word: T)`) or as a member
+// of another expression (`row.word`, `row?.word`). A spread (`...word`) and a shorthand property
+// (`{ word }`) do reference it.
+//
+// `code` is masked (see [`mask_code`]). The two exclusions are read from the characters around the
+// occurrence, which is exact for the declarations scythe generates: a key follows `{`, `,`, `;` or
+// `(` and is followed by `:` or `?:`, whereas the `:` after a ternary's consequent follows a `?`.
 fn references_name(code: &str, word: &str) -> bool {
     code.match_indices(word).any(|(start, _)| {
         let before = &code[..start];
@@ -146,15 +146,15 @@ fn references_name(code: &str, word: &str) -> bool {
     })
 }
 
-/// Whether text ending in `before` leaves the next identifier a member of an expression (`a.`), as
-/// opposed to a spread (`...`).
+// Whether text ending in `before` leaves the next identifier a member of an expression (`a.`), as
+// opposed to a spread (`...`).
 fn is_member_access(before: &str) -> bool {
     let before = before.trim_end();
     before.ends_with('.') && !before.ends_with("...")
 }
 
-/// Whether an identifier between `before` and `after` is a property key or parameter name: it
-/// opens a member (after `{`, `,`, `;`, `(` or at the start) and is followed by `:` or `?:`.
+// Whether an identifier between `before` and `after` is a property key or parameter name: it
+// opens a member (after `{`, `,`, `;`, `(` or at the start) and is followed by `:` or `?:`.
 fn is_property_key(before: &str, after: &str) -> bool {
     let opens_member = before
         .trim_end()
@@ -165,32 +165,32 @@ fn is_property_key(before: &str, after: &str) -> bool {
     opens_member && (after.starts_with(':') || after.starts_with("?:"))
 }
 
-/// One name an import statement binds.
+// One name an import statement binds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Specifier {
-    /// The source text of the specifier: `Name`, `type Name` or `Name as Local`.
+    // The source text of the specifier: `Name`, `type Name` or `Name as Local`.
     text: String,
-    /// The identifier the specifier binds in the importing module.
+    // The identifier the specifier binds in the importing module.
     local: String,
 }
 
-/// A parsed `import ... from "...";` statement and the lines it spans (`start..end`).
+// A parsed `import ... from "...";` statement and the lines it spans (`start..end`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ImportStatement {
     start: usize,
     end: usize,
-    /// `import type ...`
+    // `import type ...`
     type_only: bool,
-    /// The default import's local name.
+    // The default import's local name.
     default: Option<String>,
-    /// The `* as ns` namespace import's local name.
+    // The `* as ns` namespace import's local name.
     namespace: Option<String>,
     named: Vec<Specifier>,
-    /// Everything from the `from` keyword's operand on: `"pg";`.
+    // Everything from the `from` keyword's operand on: `"pg";`.
     source: String,
 }
 
-/// What pruning does to one import statement.
+// What pruning does to one import statement.
 enum Retained {
     /// Every name is used: keep the statement as written.
     Unchanged,
@@ -228,9 +228,9 @@ impl ImportStatement {
     }
 }
 
-/// The line index just past the statement that starts at `lines[start]`: the first line from there
-/// that ends in `;`, or the end of the module when none does. `lines` are masked (see
-/// [`mask_code`]), so a trailing comment does not hide the `;`.
+// The line index just past the statement that starts at `lines[start]`: the first line from there
+// that ends in `;`, or the end of the module when none does. `lines` are masked (see
+// [`mask_code`]), so a trailing comment does not hide the `;`.
 fn statement_end(lines: &[&str], start: usize) -> usize {
     lines[start..]
         .iter()
@@ -238,10 +238,10 @@ fn statement_end(lines: &[&str], start: usize) -> usize {
         .map_or(lines.len(), |offset| start + offset + 1)
 }
 
-/// Every import statement in `lines`, in order. A statement runs from a line starting with
-/// `import ` to the first line ending in `;`. `masked` is `lines` with comments and literals
-/// blanked: statements are located in it, so an `import`-looking line inside a multi-line string
-/// or template literal is not one, and are parsed from `lines`, which still holds their specifiers.
+// Every import statement in `lines`, in order. A statement runs from a line starting with
+// `import ` to the first line ending in `;`. `masked` is `lines` with comments and literals
+// blanked: statements are located in it, so an `import`-looking line inside a multi-line string
+// or template literal is not one, and are parsed from `lines`, which still holds their specifiers.
 fn import_statements(lines: &[&str], masked: &[&str]) -> Vec<ImportStatement> {
     let mut statements = Vec::new();
     let mut index = 0;
@@ -259,10 +259,10 @@ fn import_statements(lines: &[&str], masked: &[&str]) -> Vec<ImportStatement> {
     statements
 }
 
-/// Parse the text of one import statement, joined onto a single line.
-///
-/// Returns `None` for a side-effect import (`import "polyfill";`), which binds nothing and so is
-/// never pruned.
+// Parse the text of one import statement, joined onto a single line.
+//
+// Returns `None` for a side-effect import (`import "polyfill";`), which binds nothing and so is
+// never pruned.
 fn parse_import(text: &str, start: usize, end: usize) -> Option<ImportStatement> {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let body = normalized.strip_prefix("import ")?;
@@ -306,9 +306,9 @@ fn parse_import(text: &str, start: usize, end: usize) -> Option<ImportStatement>
     })
 }
 
-/// The line index just past the module's leading import block: after the last import statement
-/// (named, side-effect or `import x = require()`) that precedes all other code. Leading comments
-/// and blank lines may sit between statements. `lines` are masked (see [`mask_code`]).
+// The line index just past the module's leading import block: after the last import statement
+// (named, side-effect or `import x = require()`) that precedes all other code. Leading comments
+// and blank lines may sit between statements. `lines` are masked (see [`mask_code`]).
 fn leading_import_block_end(lines: &[&str]) -> usize {
     let mut insert_at = 0;
     let mut index = 0;
@@ -326,12 +326,12 @@ fn leading_import_block_end(lines: &[&str]) -> usize {
     insert_at
 }
 
-/// `text` with comments and the contents of string and template literals replaced by spaces,
-/// newlines kept so line numbers still match. The expressions of a template literal's `${...}`
-/// are code: they stay, and are masked in turn, so strings and templates nested in them are blanked.
-///
-/// The scan does not tokenize regular expression literals: one holding a quote, a backtick or `//`
-/// can desynchronize the masking for the rest of the file. The generated modules contain none.
+// `text` with comments and the contents of string and template literals replaced by spaces,
+// newlines kept so line numbers still match. The expressions of a template literal's `${...}`
+// are code: they stay, and are masked in turn, so strings and templates nested in them are blanked.
+//
+// The scan does not tokenize regular expression literals: one holding a quote, a backtick or `//`
+// can desynchronize the masking for the rest of the file. The generated modules contain none.
 fn mask_code(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -339,9 +339,9 @@ fn mask_code(text: &str) -> String {
     out
 }
 
-/// Mask `chars` from `start` into `out` and return the index where the scan stopped. With
-/// `in_expression` the scan is inside a template's `${`: it stops just past the matching `}`
-/// (blanked), otherwise at the end of `chars`.
+// Mask `chars` from `start` into `out` and return the index where the scan stopped. With
+// `in_expression` the scan is inside a template's `${`: it stops just past the matching `}`
+// (blanked), otherwise at the end of `chars`.
 fn mask_into(chars: &[char], start: usize, out: &mut String, in_expression: bool) -> usize {
     let mut depth = 0usize;
     let mut index = start;
@@ -397,8 +397,8 @@ fn block_comment_end(chars: &[char], start: usize) -> usize {
         .map_or(chars.len(), |index| index + 2)
 }
 
-/// End of the `quote`-delimited string starting at `start`; a backslash escapes the next
-/// character, and a string never runs past its line.
+// End of the `quote`-delimited string starting at `start`; a backslash escapes the next
+// character, and a string never runs past its line.
 fn string_end(chars: &[char], start: usize, quote: char) -> usize {
     let mut index = start + 1;
     while index < chars.len() {
@@ -412,8 +412,8 @@ fn string_end(chars: &[char], start: usize, quote: char) -> usize {
     chars.len()
 }
 
-/// Mask the template literal starting at `start` into `out`, keeping its `${...}` expressions.
-/// Returns the index just past it.
+// Mask the template literal starting at `start` into `out`, keeping its `${...}` expressions.
+// Returns the index just past it.
 fn mask_template(chars: &[char], start: usize, out: &mut String) -> usize {
     out.push(' ');
     let mut index = start + 1;

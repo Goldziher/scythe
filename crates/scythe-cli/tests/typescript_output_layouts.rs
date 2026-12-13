@@ -40,7 +40,7 @@ const USERS_SQL: &str = "\
 -- @row UserRow
 SELECT id, email FROM users WHERE id = $1;
 
--- @name InsertUser
+-- @name CreateUser
 -- @returns :one
 -- @row UserRow
 INSERT INTO users (id, email) VALUES ($1, $2) RETURNING id, email;
@@ -100,7 +100,7 @@ fn named_row_type_is_declared_once_and_shared_by_its_queries() {
     assert_eq!(queries.matches("export interface UserRow {").count(), 1, "{queries}");
     assert_eq!(queries.matches("): Promise<UserRow> {").count(), 2, "{queries}");
     assert!(!queries.contains("GetUserRow"), "{queries}");
-    assert!(!queries.contains("InsertUserRow"), "{queries}");
+    assert!(!queries.contains("CreateUserRow"), "{queries}");
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn per_file_layout_writes_a_module_per_query_file_and_a_shared_module() {
         "{users}"
     );
     assert!(users.contains("export async function getUser("), "{users}");
-    assert!(users.contains("export async function insertUser("), "{users}");
+    assert!(users.contains("export async function createUser("), "{users}");
     assert!(!users.contains("export interface UserRow"), "{users}");
 
     let invoices = read(dir.path(), "gen/billing/invoices.ts");
@@ -436,7 +436,7 @@ export async function getUser(
 }
 
 /** Fetch a single UserRow. */
-export async function insertUser(
+export async function createUser(
 \tclient: Pick<PoolClient, \"query\">,
 \tid: number,
 \temail: string,
@@ -447,7 +447,7 @@ export async function insertUser(
 \t);
 \tconst row = rows[0];
 \tif (row === undefined) {
-\t\tthrow new Error(\"no row found for query: InsertUser\");
+\t\tthrow new Error(\"no row found for query: CreateUser\");
 \t}
 \treturn row;
 }

@@ -204,7 +204,8 @@ enum SqlSpanKind {
 /// (only under [`SqlDialect::MsSql`]) -- `#` in particular collides with
 /// PostgreSQL's `#>`/`#>>` JSON operators, and `[`/`]` collide with
 /// PostgreSQL array-subscript syntax, so neither can be recognized
-/// dialect-blind (board #148).
+/// dialect-blind (board #148). PostgreSQL `E'...'` strings also take a backslash escape, so
+/// `E'it\'s'` is one span.
 fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)> {
     let chars: Vec<char> = sql.chars().collect();
     let len = chars.len();
@@ -249,8 +250,13 @@ fn tokenize_sql(sql: &str, dialect: SqlDialect) -> Vec<(SqlSpanKind, String)> {
         if c == '\'' {
             flush_code_buf(&mut code_buf, &mut spans);
             let start = i;
+            let backslash_escapes = dialect == SqlDialect::PostgreSQL && is_escape_string(&chars, i);
             i += 1;
             while i < len {
+                if backslash_escapes && chars[i] == '\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
                 if chars[i] == '\'' {
                     if i + 1 < len && chars[i + 1] == '\'' {
                         i += 2;
@@ -381,6 +387,14 @@ fn follows_word(chars: &[char], i: usize) -> bool {
         let previous = chars[i - 1];
         previous.is_ascii_alphanumeric() || previous == '_' || previous == '$' || !previous.is_ascii()
     }
+}
+
+// Whether the single quote at `chars[i]` opens a PostgreSQL escape string (`E'...'`), whose
+// backslash escapes the next character, quote included.
+fn is_escape_string(chars: &[char], i: usize) -> bool {
+    let is_prefix = i > 0 && matches!(chars[i - 1], 'e' | 'E');
+    let is_standalone = i < 2 || !(chars[i - 2].is_alphanumeric() || matches!(chars[i - 2], '_' | '$'));
+    is_prefix && is_standalone
 }
 
 /// Whether `chars[i]` is the `$` of a `$N` placeholder.
@@ -1490,6 +1504,48 @@ mod tests {
             let (_, occurrences) = rewrite_placeholders_indexed(sql, dialect, |n| format!("[P{n}]"));
             let expected: Vec<u32> = (1..=u32::try_from(count).unwrap()).collect();
             assert_eq!(occurrences, expected, "{sql} ({dialect:?})");
+        }
+    }
+
+    type LexCase<'a> = (&'a str, SqlDialect, Vec<(SqlSpanKind, &'a str)>);
+
+    #[test]
+    fn tokenize_sql_reads_a_backslash_escape_only_in_a_postgresql_escape_string() {
+        let cases: [LexCase<'_>; 3] = [
+            (
+                "x = E'a\\' $1' $2",
+                SqlDialect::PostgreSQL,
+                vec![
+                    (SqlSpanKind::Code, "x = E"),
+                    (SqlSpanKind::SingleQuoted, "'a\\' $1'"),
+                    (SqlSpanKind::Code, " $2"),
+                ],
+            ),
+            (
+                "x = 'a\\' $1' $2",
+                SqlDialect::PostgreSQL,
+                vec![
+                    (SqlSpanKind::Code, "x = "),
+                    (SqlSpanKind::SingleQuoted, "'a\\'"),
+                    (SqlSpanKind::Code, " $1"),
+                    (SqlSpanKind::SingleQuoted, "' $2"),
+                ],
+            ),
+            (
+                "x = E'a\\' $1' $2",
+                SqlDialect::MySQL,
+                vec![
+                    (SqlSpanKind::Code, "x = E"),
+                    (SqlSpanKind::SingleQuoted, "'a\\'"),
+                    (SqlSpanKind::Code, " $1"),
+                    (SqlSpanKind::SingleQuoted, "' $2"),
+                ],
+            ),
+        ];
+        for (sql, dialect, expected) in cases {
+            let spans = tokenize_sql(sql, dialect);
+            let actual: Vec<(SqlSpanKind, &str)> = spans.iter().map(|(kind, text)| (*kind, text.as_str())).collect();
+            assert_eq!(actual, expected, "{sql} ({dialect:?})");
         }
     }
 
