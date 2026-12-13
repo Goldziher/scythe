@@ -2046,38 +2046,6 @@ fn test_dangerous_function_fires() {
 }
 
 #[test]
-fn test_data_change_mixed_with_ddl_smoke() {
-    // From: testing_data/lint/security/73_data_change_mixed_with_ddl_smoke.json
-    // "Smoke fixture: SC-MIG23 needs the per-file context of scythe audit and never fires under scythe lint, so a lone ALTER TABLE ADD COLUMN reports nothing here; the rule is covered by the scythe-lint matcher tests and the scythe audit tests"
-    let schema_sql = &["CREATE TABLE accounts (id bigint PRIMARY KEY)"];
-
-    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
-    let registry = scythe_lint::default_registry();
-    let engine = scythe_lint::LintEngine::new(registry);
-    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
-
-    _violations.extend(engine.check_catalog(&catalog));
-
-    let query_sql = "-- @name UpdateAccountsAddTier\n-- @returns :exec\nALTER TABLE accounts ADD COLUMN tier text";
-    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
-    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext::new(
-        &query.sql,
-        &query.stmt,
-        &analyzed,
-        &catalog,
-        &query.annotations,
-        scythe_core::dialect::SqlDialect::PostgreSQL,
-    );
-    _violations.extend(engine.check_query(&ctx));
-    assert!(
-        _violations.is_empty(),
-        "expected no lint violations but got {}",
-        _violations.len()
-    );
-}
-
-#[test]
 fn test_default_of_unknown_volatility_clean() {
     // From: testing_data/lint/security/79_default_of_unknown_volatility_clean.json
     // "ADD COLUMN with a DEFAULT that calls a function known to be STABLE is catalog-only on PostgreSQL 11+ and should not trigger SC-MIG39 or SC-MIG25"

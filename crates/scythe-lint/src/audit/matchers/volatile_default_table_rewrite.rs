@@ -23,7 +23,9 @@
 //!   `nextval(...)`;
 //! - a column of a domain the file created with a `CHECK` or `NOT NULL`
 //!   constraint (`CREATE DOMAIN ... CHECK (...)`), whose constraints PostgreSQL
-//!   checks against every existing row. A domain the file did not create is not
+//!   checks against every existing row. A domain the file made constrained
+//!   (`ALTER DOMAIN ... ADD CONSTRAINT`, `SET NOT NULL`, or a domain created
+//!   over a constrained one) counts. A domain the file did not create is not
 //!   known and is not reported.
 //!
 //! Mode `"unknown_volatility"` emits one hit per column whose `DEFAULT` calls a
@@ -99,6 +101,19 @@ impl Functions {
 
     fn is_volatile(&self, call: &Call) -> bool {
         self.volatile.contains(&call.name)
+    }
+}
+
+/// Whether the name of `call` can mean a built-in function: it is unqualified
+/// or qualified with `pg_catalog`. A call qualified with another schema is a
+/// function of that schema, which the lists of built-ins say nothing about.
+fn names_builtin(call: &Call) -> bool {
+    match call.written.0.as_slice() {
+        [_] => true,
+        [schema, _] => schema
+            .as_ident()
+            .is_some_and(|schema| schema.value.eq_ignore_ascii_case("pg_catalog")),
+        _ => false,
     }
 }
 
@@ -197,7 +212,7 @@ fn unknown_volatility_call(ctx: &LintContext<'_>, column: &ColumnDef, functions:
 }
 
 fn is_known_non_volatile(ctx: &LintContext<'_>, functions: &Functions, call: &Call) -> bool {
-    functions.non_volatile.contains(&call.name)
+    (names_builtin(call) && functions.non_volatile.contains(&call.name))
         || ctx
             .file
             .non_volatile_function_created_earlier(&call.written, call.args.as_ref())
@@ -441,6 +456,101 @@ mod tests {
                 ),
                 "{create}"
             );
+        }
+    }
+
+    /// The `(table, column)` of each hit of the volatile mode for the file made
+    /// of `setup` followed by `alter`, where the parser reads only what it can.
+    fn domain_hits(setup: &[&str], alter: &str) -> Vec<(String, String)> {
+        let snippets: Vec<&str> = setup.iter().copied().chain([alter]).collect();
+        run_last_with_unparsed_args(
+            match_volatile_default_table_rewrite,
+            &snippets,
+            &[],
+            &args(VOLATILE_MODE, &VOLATILE, &[]),
+            MigrationTransaction::Disabled,
+        )
+        .into_iter()
+        .map(|hit| (hit.bindings["table"].clone(), hit.bindings["column"].clone()))
+        .collect()
+    }
+
+    #[test]
+    fn fires_on_a_column_of_a_domain_that_became_constrained() {
+        let add = "ALTER TABLE events ADD COLUMN amount positive";
+        let cases: [&[&str]; 5] = [
+            &[
+                "CREATE DOMAIN positive AS int;",
+                "ALTER DOMAIN positive ADD CONSTRAINT positive_check CHECK (VALUE > 0);",
+            ],
+            &["CREATE DOMAIN positive AS int;", "ALTER DOMAIN positive SET NOT NULL;"],
+            &[
+                "CREATE DOMAIN old AS int CHECK (VALUE > 0);",
+                "ALTER DOMAIN old RENAME TO positive;",
+            ],
+            &[
+                "CREATE DOMAIN archive.positive AS int CHECK (VALUE > 0);",
+                "ALTER DOMAIN archive.positive SET SCHEMA public;",
+            ],
+            &[
+                "CREATE DOMAIN positive AS int CHECK (VALUE > 0);",
+                "ALTER DOMAIN positive DROP DEFAULT;",
+                "ALTER DOMAIN positive OWNER TO app;",
+            ],
+        ];
+        for setup in cases {
+            assert_eq!(
+                domain_hits(setup, add),
+                [("events".to_string(), "amount".to_string())],
+                "{setup:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fires_on_a_column_of_a_domain_created_over_a_constrained_domain() {
+        let setup = [
+            "CREATE DOMAIN positive AS int CHECK (VALUE > 0);",
+            "CREATE DOMAIN small_positive AS positive;",
+        ];
+        assert_eq!(
+            domain_hits(&setup, "ALTER TABLE events ADD COLUMN n small_positive"),
+            [("events".to_string(), "n".to_string())]
+        );
+    }
+
+    #[test]
+    fn silent_for_a_domain_that_was_renamed_moved_or_built_on_an_unconstrained_domain() {
+        let cases: [(&[&str], &str); 4] = [
+            (
+                &[
+                    "CREATE DOMAIN old AS int CHECK (VALUE > 0);",
+                    "ALTER DOMAIN old RENAME TO positive;",
+                ],
+                "ALTER TABLE events ADD COLUMN amount old",
+            ),
+            (
+                &[
+                    "CREATE DOMAIN positive AS int CHECK (VALUE > 0);",
+                    "ALTER DOMAIN positive SET SCHEMA archive;",
+                ],
+                "ALTER TABLE events ADD COLUMN amount positive",
+            ),
+            (
+                &["CREATE DOMAIN plain AS int;", "CREATE DOMAIN narrow AS plain;"],
+                "ALTER TABLE events ADD COLUMN amount narrow",
+            ),
+            (
+                &[
+                    "CREATE DOMAIN positive AS int;",
+                    "ALTER DOMAIN positive ADD CONSTRAINT positive_check CHECK (VALUE > 0);",
+                    "DROP DOMAIN positive;",
+                ],
+                "ALTER TABLE events ADD COLUMN amount positive",
+            ),
+        ];
+        for (setup, add) in cases {
+            assert_eq!(domain_hits(setup, add), Vec::new(), "{setup:?}");
         }
     }
 
@@ -721,6 +831,32 @@ mod tests {
     fn unknown_volatility_fires_for_a_function_the_file_did_not_create() {
         let sql = "CREATE FUNCTION other_ref() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref' $$;\nALTER TABLE events ADD COLUMN external_id text DEFAULT make_ref();";
         assert_eq!(unknown(sql).len(), 1);
+    }
+
+    #[test]
+    fn unknown_volatility_does_not_take_a_function_of_another_schema_for_a_listed_built_in() {
+        let create =
+            "CREATE FUNCTION billing.now() RETURNS timestamptz LANGUAGE sql AS $$ SELECT clock_timestamp() $$;";
+        let alter = "ALTER TABLE events ADD COLUMN stamp timestamptz DEFAULT";
+        assert_eq!(
+            unknown(&format!("{create}\n{alter} billing.now();")),
+            unknown_call("events", "stamp", "now")
+        );
+        // A listed volatile name matches in any schema, so the volatile mode
+        // reports `billing.random()` and the unknown-volatility mode does not.
+        let random = format!("{alter} billing.random()");
+        assert!(unknown(&random).is_empty());
+        assert_eq!(
+            found(&random),
+            rewrite(
+                "events",
+                "stamp",
+                "has a DEFAULT that calls the volatile function `random()`"
+            )
+        );
+        for call in ["now()", "pg_catalog.now()", "PG_CATALOG.random()"] {
+            assert!(unknown(&format!("{create}\n{alter} {call};")).is_empty(), "{call}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use sqlparser::ast::{CreateDomain, DropDomain, ObjectName};
 
 use super::super::names::{ObjectKey, QualifiedName};
+use super::super::statement_text::DomainChange;
 use super::{At, Facts, Lifetime};
 
 /// A domain created by a statement of the file.
@@ -17,9 +18,36 @@ pub(super) struct CreatedDomain {
 }
 
 impl Facts {
-    /// `CREATE DOMAIN`: remember the domain and whether it has constraints.
+    /// `CREATE DOMAIN`: remember the domain and whether it has constraints. A
+    /// domain over a constrained domain the file created is constrained too.
     pub(super) fn record_create_domain(&mut self, at: &At<'_>, create: &CreateDomain) {
-        self.push_domain(at, &create.name, !create.constraints.is_empty());
+        let constrained = !create.constraints.is_empty()
+            || ObjectKey::from_data_type(&create.data_type)
+                .is_some_and(|base| self.creates_constrained_domain(at, &base));
+        self.push_domain(at, &create.name, constrained);
+    }
+
+    /// `ALTER DOMAIN`: the domain is constrained, renamed or moved from the
+    /// next statement on.
+    pub(super) fn alter_domain(&mut self, at: &At<'_>, name: &ObjectKey, change: &DomainChange) {
+        let altered: Vec<CreatedDomain> = self
+            .domains
+            .iter_mut()
+            .filter(|domain| domain.life.visible_at(at.index, at.section) && at.path.refers_to(name, &domain.name))
+            .map(|domain| {
+                domain.life.remove(at.index);
+                CreatedDomain {
+                    name: match change {
+                        DomainChange::Constrain => domain.name.clone(),
+                        DomainChange::Rename(to) => domain.name.renamed(to),
+                        DomainChange::SetSchema(schema) => domain.name.in_schema(schema),
+                    },
+                    constrained: domain.constrained || matches!(change, DomainChange::Constrain),
+                    life: Lifetime::new(at),
+                }
+            })
+            .collect();
+        self.domains.extend(altered);
     }
 
     /// A `CREATE DOMAIN` the parser rejected (`NOT NULL` is one such form).

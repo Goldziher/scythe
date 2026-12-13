@@ -77,6 +77,22 @@ pub(super) enum UnparsedEffect {
     /// one). The domain is assumed to carry constraints. The search path is
     /// untouched.
     CreatesDomain { name: ObjectKey },
+    /// `ALTER DOMAIN name ...`, which the parser has no grammar for, in a form
+    /// that constrains, renames or moves the domain. The search path is
+    /// untouched.
+    AltersDomain { name: ObjectKey, change: DomainChange },
+}
+
+/// What an `ALTER DOMAIN` does to the domain the audit tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DomainChange {
+    /// `ADD CONSTRAINT` or `SET NOT NULL`, or a form that cannot be read: the
+    /// domain is assumed to carry a constraint from now on.
+    Constrain,
+    /// `RENAME TO`: the new bare name, case-folded.
+    Rename(String),
+    /// `SET SCHEMA`: the new schema, case-folded.
+    SetSchema(String),
 }
 
 /// The leading keywords of a statement that sets a session parameter or runs
@@ -116,6 +132,9 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
     }
     if let Some(created) = creates_domain(&words) {
         return created;
+    }
+    if let Some(altered) = alters_domain(&words) {
+        return altered;
     }
     if may_change_search_path(&words) {
         UnparsedEffect::SearchPathMayChange
@@ -212,6 +231,25 @@ fn creates_domain(words: &[&str]) -> Option<UnparsedEffect> {
     };
     let name = ObjectKey::from_text(&rest[..qualified_name_len(rest)].concat())?;
     Some(UnparsedEffect::CreatesDomain { name })
+}
+
+/// `ALTER DOMAIN name action`: the change to the domain, `None` for an action
+/// that leaves what the audit tracks as it is (`DROP`, `SET DEFAULT`, `OWNER TO`,
+/// `RENAME CONSTRAINT`, `VALIDATE CONSTRAINT`). A `DROP` leaves the domain
+/// constrained, as it may have other constraints.
+fn alters_domain(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["ALTER", "DOMAIN", rest @ ..] = words else {
+        return None;
+    };
+    let (name, action) = rest.split_at(qualified_name_len(rest));
+    let name = ObjectKey::from_text(&name.concat())?;
+    let change = match action {
+        ["DROP" | "OWNER" | "VALIDATE", ..] | ["SET", "DEFAULT", ..] | ["RENAME", "CONSTRAINT", ..] => return None,
+        ["RENAME", "TO", new] => DomainChange::Rename(ObjectKey::from_text(new)?.name().to_string()),
+        ["SET", "SCHEMA", schema] => DomainChange::SetSchema(ObjectKey::from_text(schema)?.name().to_string()),
+        _ => DomainChange::Constrain,
+    };
+    Some(UnparsedEffect::AltersDomain { name, change })
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema` and `ALTER TYPE name
@@ -720,6 +758,53 @@ mod tests {
                 },
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn alter_domain_is_read_for_the_change_it_makes() {
+        let name = |text: &str| ObjectKey::from_text(text).unwrap();
+        let cases = [
+            (
+                "ALTER DOMAIN positive ADD CONSTRAINT c CHECK (VALUE > 0)",
+                "positive",
+                DomainChange::Constrain,
+            ),
+            (
+                "alter domain billing.Amount set not null;",
+                "billing.amount",
+                DomainChange::Constrain,
+            ),
+            (
+                "ALTER DOMAIN old RENAME TO new",
+                "old",
+                DomainChange::Rename("new".to_string()),
+            ),
+            (
+                "ALTER DOMAIN public.old SET SCHEMA Archive",
+                "public.old",
+                DomainChange::SetSchema("archive".to_string()),
+            ),
+        ];
+        for (text, domain, change) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::AltersDomain {
+                    name: name(domain),
+                    change
+                },
+                "{text}"
+            );
+        }
+        for text in [
+            "ALTER DOMAIN positive VALIDATE CONSTRAINT c",
+            "ALTER DOMAIN positive DROP NOT NULL",
+            "ALTER DOMAIN positive DROP CONSTRAINT c",
+            "ALTER DOMAIN positive SET DEFAULT 1",
+            "ALTER DOMAIN positive OWNER TO app",
+            "ALTER DOMAIN positive RENAME CONSTRAINT a TO b",
+        ] {
+            assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::Neutral, "{text}");
         }
     }
 

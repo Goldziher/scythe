@@ -333,6 +333,7 @@ impl Facts {
             Step::Unparsed(UnparsedEffect::MovesUnknown { names }) => self.forget_names(at, names),
             Step::Unparsed(UnparsedEffect::ChangesFunctions { names }) => self.forget_functions_named(at, names),
             Step::Unparsed(UnparsedEffect::CreatesDomain { name }) => self.record_unparsed_domain(at, name),
+            Step::Unparsed(UnparsedEffect::AltersDomain { name, change }) => self.alter_domain(at, name, change),
             Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
         }
     }

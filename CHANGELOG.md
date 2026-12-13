@@ -127,7 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which rewrites the table (issue #338). Constant and stable defaults (`false`, `now()`,
   `current_timestamp`) are catalog-only on PostgreSQL 11 and later and are not reported. A column of a domain
   type with constraints (`CREATE DOMAIN ... CHECK` / `NOT NULL` in the file; a domain the file did not create
-  counts as constrained) is reported, since it scans or rewrites the table. A column added to an empty table
+  is not known and is not reported; `ALTER DOMAIN ... ADD CONSTRAINT` / `SET NOT NULL` and a domain created
+  over a constrained domain count as constrained) is reported, since it scans or rewrites the table. A column added to an empty table
   the file created is exempt. The volatile
   functions are the rule's `functions` list; the matcher takes a required `mode = "volatile"`.
 - SC-MIG39 default-of-unknown-volatility (warn, postgres): `ADD COLUMN` whose `DEFAULT` calls a function
