@@ -3,6 +3,7 @@ use scythe_backend::naming::{composite_type_name, enum_type_name, enum_variant_n
 use scythe_backend::types::resolve_type;
 use std::fmt::Write;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -342,9 +343,9 @@ impl TypescriptKyselyBackend {
 /// A single pass suffices for every supported engine: `analyzed.sql` (which
 /// this receives after [`super::clean_sql_with_optional`]) always carries
 /// scythe's canonical placeholder form by the time it reaches a backend —
-/// MSSQL's native `@pN` is already rewritten to bare `?` by the core parser,
-/// the same form MySQL/SQLite queries use natively, and PostgreSQL keeps
-/// `$N`. [`super::rewrite_pg_placeholders`] recognises both.
+/// MSSQL's native `@pN` is already rewritten to `$N` by the core parser,
+/// MySQL/SQLite queries use bare `?` natively, and PostgreSQL keeps `$N`.
+/// [`super::rewrite_placeholders`] reads each under `dialect`.
 ///
 /// `sql` must already have passed through [`escape_ts_template_literal`]
 /// before it reaches this function. Escaping afterwards would be wrong: it
@@ -353,8 +354,8 @@ impl TypescriptKyselyBackend {
 /// it would still miss any `${` that was *already* live because the
 /// escaping pass ran too late. Escaping first guarantees only characters
 /// that came from the user's SQL are ever touched.
-fn interpolate_kysely_params(sql: &str, exprs: &[String]) -> String {
-    super::rewrite_pg_placeholders(sql, |n| {
+fn interpolate_kysely_params(sql: &str, dialect: SqlDialect, exprs: &[String]) -> String {
+    super::rewrite_placeholders(sql, dialect, |n| {
         let idx = n.saturating_sub(1) as usize;
         match exprs.get(idx) {
             Some(expr) => format!("${{{}}}", expr),
@@ -477,7 +478,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
             .iter()
             .map(|param| kysely_param_expr(analyzed, param, param.field_name.clone(), &self.manifest.naming))
             .collect();
-        let sql_text = interpolate_kysely_params(&escaped, &exprs);
+        let sql_text = interpolate_kysely_params(&escaped, self.sql_dialect(), &exprs);
 
         // ~keep Query/exec commands only ever call `.execute(db)` through the `sql`
         // tag, which needs nothing more than `QueryExecutorProvider` (see
@@ -604,7 +605,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
                             )
                         })
                         .collect();
-                    let batch_sql = interpolate_kysely_params(&escaped, &item_exprs);
+                    let batch_sql = interpolate_kysely_params(&escaped, self.sql_dialect(), &item_exprs);
 
                     let _ = writeln!(out, "/** Params for {} batch operation. */", struct_name);
                     let _ = writeln!(out, "export interface {} {{", params_type_name);
@@ -632,7 +633,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
                     write_batch_transaction_body(&mut out, "for (const item of items) {", &batch_sql);
                 } else if params.len() == 1 {
                     let item = kysely_param_expr(analyzed, &params[0], "item".to_string(), &self.manifest.naming);
-                    let batch_sql = interpolate_kysely_params(&escaped, &[item]);
+                    let batch_sql = interpolate_kysely_params(&escaped, self.sql_dialect(), &[item]);
 
                     let _ = writeln!(
                         out,
@@ -737,7 +738,7 @@ impl CodegenBackend for TypescriptKyselyBackend {
             .iter()
             .map(|param| kysely_param_expr(analyzed, param, param.field_name.clone(), &self.manifest.naming))
             .collect();
-        let sql_text = interpolate_kysely_params(&escaped, &exprs);
+        let sql_text = interpolate_kysely_params(&escaped, self.sql_dialect(), &exprs);
         let mut out = String::new();
 
         let param_list = params
@@ -996,6 +997,7 @@ mod tests {
     use super::{TsFieldCase, TypescriptKyselyBackend, ts_composite_field_overrides};
     use crate::GeneratedCode;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::id_param;
     use scythe_core::analyzer::{
         AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, GroupByConfig,
         NestedFieldInfo, NestedStructInfo,
@@ -1184,16 +1186,7 @@ mod tests {
     #[test]
     fn test_query_fn_uses_sql_tag_with_js_interpolation_not_dialect_placeholders() {
         let backend = TypescriptKyselyBackend::new("postgresql").unwrap();
-        let query = make_one_query(
-            "SELECT id, name FROM users WHERE id = $1",
-            vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }],
-        );
+        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
 
@@ -1265,16 +1258,7 @@ mod tests {
                 "engine {engine} json scalar mismatch"
             );
 
-            let query = make_one_query(
-                "SELECT id, name FROM users WHERE id = ?",
-                vec![AnalyzedParam {
-                    name: "id".to_string(),
-                    neutral_type: "int32".to_string(),
-                    nullable: false,
-                    position: 1,
-                    source_relation: None,
-                }],
-            );
+            let query = make_one_query("SELECT id, name FROM users WHERE id = ?", vec![id_param()]);
             let result = crate::generate_with_backend(&query, &backend).unwrap();
             let query_fn = result.query_fn.as_deref().unwrap();
             assert!(
@@ -1309,13 +1293,7 @@ mod tests {
         let backend = TypescriptKyselyBackend::new("postgresql").unwrap();
         let query = make_one_query(
             "SELECT id FROM users WHERE name = 'literal ${not_a_binding}' AND id = $1",
-            vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }],
+            vec![id_param()],
         );
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
@@ -1349,16 +1327,7 @@ mod tests {
     #[test]
     fn test_exec_result_reads_num_affected_rows() {
         let backend = TypescriptKyselyBackend::new("postgresql").unwrap();
-        let mut query = make_one_query(
-            "DELETE FROM orders WHERE user_id = $1",
-            vec![AnalyzedParam {
-                name: "user_id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }],
-        );
+        let mut query = make_one_query("DELETE FROM orders WHERE user_id = $1", vec![id_param()]);
         query.command = QueryCommand::ExecRows;
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
@@ -1700,7 +1669,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];

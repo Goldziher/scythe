@@ -146,7 +146,8 @@ func testGetUserById(ctx context.Context, pool *pgxpool.Pool) {
 }
 func testUpdateUserEmail(ctx context.Context, pool *pgxpool.Pool) {
 	name := "UpdateUserEmail"
-	err := queries.UpdateUserEmail(ctx, pool, "alice-updated@example.com", createdUserID)
+	email := "alice-updated@example.com"
+	err := queries.UpdateUserEmail(ctx, pool, &email, createdUserID)
 	if err != nil {
 		fail(name, err)
 		return

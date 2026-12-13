@@ -4,45 +4,12 @@ use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::*;
+use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
+use super::type_conversion::datatype_to_neutral;
 use super::types::*;
 
 /// The pseudo-relation holding the row proposed for insertion in `ON CONFLICT DO UPDATE`.
 const EXCLUDED_ALIAS: &str = "excluded";
-
-/// The `ON` condition of a join, if it has one. Every operator is listed, so
-/// a join kind a new `sqlparser` adds is a compile error here.
-fn join_on_condition(operator: &ast::JoinOperator) -> Option<&Expr> {
-    use ast::JoinOperator::{
-        Anti, ArrayJoin, AsOf, CrossApply, CrossJoin, FullOuter, Inner, InnerArrayJoin, Join, Left, LeftAnti,
-        LeftArrayJoin, LeftOuter, LeftSemi, OuterApply, Right, RightAnti, RightOuter, RightSemi, Semi, StraightJoin,
-    };
-    let constraint = match operator {
-        Join(constraint)
-        | Inner(constraint)
-        | Left(constraint)
-        | LeftOuter(constraint)
-        | Right(constraint)
-        | RightOuter(constraint)
-        | FullOuter(constraint)
-        | CrossJoin(constraint)
-        | Semi(constraint)
-        | LeftSemi(constraint)
-        | RightSemi(constraint)
-        | Anti(constraint)
-        | LeftAnti(constraint)
-        | RightAnti(constraint)
-        | StraightJoin(constraint)
-        | AsOf { constraint, .. } => constraint,
-        CrossApply | OuterApply | ArrayJoin | LeftArrayJoin | InnerArrayJoin => return None,
-    };
-    match constraint {
-        ast::JoinConstraint::On(condition) => Some(condition),
-        ast::JoinConstraint::Using(_)
-        | ast::JoinConstraint::UsingAlias(..)
-        | ast::JoinConstraint::Natural
-        | ast::JoinConstraint::None => None,
-    }
-}
 
 /// Whether `expr` is a bare identifier naming a relation in `scope` — the
 /// whole-row reference PostgreSQL allows as a value (`SET payload = s FROM users s`).
@@ -99,6 +66,32 @@ fn apply_cte_alias_columns(
     Ok(cols)
 }
 
+/// The expression a select item projects, when it projects one.
+fn projected_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    }
+}
+
+/// Whether a select item is `*` or `t.*`.
+fn is_wildcard_item(item: &SelectItem) -> bool {
+    matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))
+}
+
+/// A scope whose only source is a query's own output columns, which is what an
+/// `ORDER BY` over a set operation resolves names against.
+fn output_columns_scope(columns: &[AnalyzedColumn]) -> Scope {
+    Scope {
+        sources: vec![ScopeSource {
+            alias: String::new(),
+            table_name: String::new(),
+            columns: columns.iter().map(ScopeColumn::from_analyzed_column).collect(),
+            nullable_from_join: false,
+        }],
+    }
+}
+
 impl<'a> Analyzer<'a> {
     pub(super) fn analyze_statement(
         &mut self,
@@ -136,6 +129,39 @@ impl<'a> Analyzer<'a> {
                 column.untyped_literal = false;
             }
         }
+    }
+
+    /// Analyze a subquery that may refer to columns of the query around it
+    /// (`EXISTS (SELECT 1 WHERE b.id = $1)`): `outer` is the scope those
+    /// columns resolve against when the subquery's own scope lacks them.
+    pub(super) fn analyze_subquery(
+        &mut self,
+        query: &ast::Query,
+        outer: &Scope,
+    ) -> Result<Vec<AnalyzedColumn>, ScytheError> {
+        self.outer_scopes.push(outer.clone());
+        let result = self.analyze_query(query);
+        self.outer_scopes.pop();
+        result
+    }
+
+    /// [`Self::analyze_subquery`] for a walk that cannot return an error: the
+    /// error is kept in `nested_errors`, where `analyze()` returns it, and the
+    /// subquery has no columns.
+    pub(super) fn analyze_subquery_recording(&mut self, query: &ast::Query, outer: &Scope) -> Vec<AnalyzedColumn> {
+        self.analyze_subquery(query, outer).unwrap_or_else(|err| {
+            self.nested_errors.push(err);
+            Vec::new()
+        })
+    }
+
+    /// Reject an output column that still carries a resolution marker. An error
+    /// from a nested subquery comes first: it is why the marker is there.
+    fn reject_unresolved_output(&mut self, columns: &[AnalyzedColumn]) -> Result<(), ScytheError> {
+        if !self.nested_errors.is_empty() {
+            return Err(self.nested_errors.remove(0));
+        }
+        reject_unresolved_columns(columns)
     }
 
     pub(super) fn analyze_query(&mut self, query: &ast::Query) -> Result<Vec<AnalyzedColumn>, ScytheError> {
@@ -199,7 +225,15 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        let result = self.analyze_set_expr(&query.body)?;
+        let (result, order_scope) = self.analyze_query_body(&query.body)?;
+
+        if let Some(order_by) = &query.order_by
+            && let ast::OrderByKind::Expressions(orderings) = &order_by.kind
+        {
+            for ordering in orderings.iter().filter(|o| expr_has_placeholder(&o.expr)) {
+                self.collect_params_from_where(&ordering.expr, &order_scope);
+            }
+        }
 
         self.collect_row_count_params(query);
 
@@ -236,6 +270,20 @@ impl<'a> Analyzer<'a> {
                 ("limit_val", "int64")
             };
             self.collect_param_from_expr(quantity, name, neutral_type);
+        }
+    }
+
+    /// Analyze a query body and return the scope its `ORDER BY` resolves
+    /// names against: the `FROM` sources of a plain `SELECT`, or the output
+    /// columns of any other body (a set operation orders by its result columns).
+    fn analyze_query_body(&mut self, body: &SetExpr) -> Result<(Vec<AnalyzedColumn>, Scope), ScytheError> {
+        match body {
+            SetExpr::Select(select) => self.analyze_select_in_scope(select),
+            other => {
+                let columns = self.analyze_set_expr(other)?;
+                let scope = output_columns_scope(&columns);
+                Ok((columns, scope))
+            }
         }
     }
 
@@ -418,37 +466,54 @@ impl<'a> Analyzer<'a> {
         left.to_string()
     }
 
-    pub(super) fn analyze_select(&mut self, select: &ast::Select) -> Result<Vec<AnalyzedColumn>, ScytheError> {
-        let scope = self.build_scope_from_from(&select.from)?;
+    /// Bind the placeholders of one projected expression and infer its type.
+    /// Comparisons and typed function arguments bind first; any placeholder
+    /// they do not reach (`substr(email, $1::int)`, which parses as its own
+    /// `SUBSTRING` node) is then taken from its own cast, or registered untyped
+    /// so analysis asks for one, instead of being left unbound. Only `$N` is
+    /// handled here: a positional `?` is bound by the first pass alone.
+    fn analyze_projected_expr(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
+        self.collect_params_from_where(expr, scope);
+        let ti = self.infer_expr_type(expr, scope);
+        for (number, cast) in expr_numbered_placeholders(expr) {
+            let neutral_type = cast.map(|data_type| datatype_to_neutral(&data_type, self.catalog));
+            self.register_param(number, None, neutral_type, false, None);
+        }
+        ti
+    }
 
-        // ~keep Projection is analyzed before WHERE/HAVING even though the scope-building
-        // FROM clause runs first: `SELECT ... FROM ... WHERE ...` places the
-        // projection ahead of the WHERE/HAVING clauses in the source text, and a
-        // bare `?` placeholder's position is assigned in traversal order (`$N`
-        // placeholders carry their own number and are unaffected). Visiting
-        // WHERE/HAVING first inverted that order and bound a later `?` before an
-        // earlier one (#170).
+    pub(super) fn analyze_select(&mut self, select: &ast::Select) -> Result<Vec<AnalyzedColumn>, ScytheError> {
+        self.analyze_select_in_scope(select).map(|(columns, _)| columns)
+    }
+
+    /// [`Analyzer::analyze_select`], also returning the scope the `SELECT`'s
+    /// `FROM` clause built so the enclosing query can resolve its `ORDER BY`
+    /// against it.
+    fn analyze_select_in_scope(&mut self, select: &ast::Select) -> Result<(Vec<AnalyzedColumn>, Scope), ScytheError> {
+        let FromScope { scope, joins } = self.build_from_scope(&select.from)?;
+
+        // ~keep Projection is analyzed before the `ON` predicates and WHERE/HAVING, the
+        // order they are written in, so a `$N` used in several places takes its name
+        // and type from its first use. A bare `?` is numbered by source position and
+        // does not depend on this order.
         let mut columns = Vec::new();
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.analyze_projected_expr(expr, &scope);
                     let name = expr_to_name(expr);
                     let mut column = AnalyzedColumn::from_type_info(name, ti);
                     column.quoted = expr_is_quoted(expr);
                     columns.push(column);
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.analyze_projected_expr(expr, &scope);
                     let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti);
                     column.quoted = alias.quote_style.is_some();
                     columns.push(column);
                 }
                 SelectItem::ExprWithAliases { expr, aliases } => {
-                    self.collect_params_from_where(expr, &scope);
-                    let ti = self.infer_expr_type(expr, &scope);
+                    let ti = self.analyze_projected_expr(expr, &scope);
                     for alias in aliases {
                         let mut column = AnalyzedColumn::from_type_info(quoted_sql_name(alias), ti.clone());
                         column.quoted = alias.quote_style.is_some();
@@ -506,6 +571,8 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        self.collect_join_condition_params(&joins, &scope, 0);
+
         if let Some(ref selection) = select.selection {
             self.collect_params_from_where(selection, &scope);
         }
@@ -515,7 +582,7 @@ impl<'a> Analyzer<'a> {
         }
 
         self.apply_type_overrides(&mut columns);
-        reject_unresolved_columns(&columns)?;
+        self.reject_unresolved_output(&columns)?;
 
         // `SELECT u.id, p.id FROM users u JOIN posts p ...` is an ordinary
         // join projection, not a user error: both columns are renamed
@@ -530,7 +597,7 @@ impl<'a> Analyzer<'a> {
                 .map(|col| &mut col.name),
         );
 
-        Ok(columns)
+        Ok((columns, scope))
     }
 
     pub(super) fn analyze_insert(
@@ -576,7 +643,8 @@ impl<'a> Analyzer<'a> {
             for assign in &do_update.assignments {
                 for (target_table, column, value) in assigned_values(assign, scope, &table_name)? {
                     if let Some(col_type) = self.get_column_type(target_table, &column) {
-                        self.collect_param_from_expr_with_type(value, &col_type, &column);
+                        let nullable = self.is_column_nullable(target_table, &column);
+                        self.collect_written_param(value, &col_type, &column, nullable);
                     }
                 }
             }
@@ -603,47 +671,57 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(), ScytheError> {
         match source {
             SetExpr::Values(values) => {
-                // Resolve the column each VALUES position binds to: the explicit
-                // column list, or — when omitted — every column of the table in
-                // catalog order (standard SQL positional binding for
-                // `INSERT INTO t VALUES (...)`). A position with no known column
-                // falls back to inferring the expression's own type, so
-                // placeholders are never dropped silently.
-                let effective_cols: Vec<Option<(String, String, bool)>> = if target_cols.is_empty() {
-                    match self.catalog.get_table(table_name) {
-                        Some(table) => table
-                            .columns
-                            .iter()
-                            .map(|c| Some((c.name.clone(), self.get_column_type(table_name, &c.name)?, c.nullable)))
-                            .collect(),
-                        None => Vec::new(),
-                    }
-                } else {
-                    target_cols
-                        .iter()
-                        .map(|n| {
-                            Some((
-                                n.clone(),
-                                self.get_column_type(table_name, n)?,
-                                self.is_column_nullable(table_name, n),
-                            ))
-                        })
-                        .collect()
-                };
+                // A position with no known column falls back to inferring the
+                // expression's own type, so placeholders are never dropped silently.
+                let effective_cols = self.insert_target_columns(table_name, target_cols);
 
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
                         if let Some((col_name, col_type, nullable)) = effective_cols.get(i).and_then(|c| c.as_ref()) {
-                            self.collect_param_from_expr_with_type_nullable(expr, col_type, col_name, *nullable);
+                            self.collect_written_param(expr, col_type, col_name, *nullable);
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
-                            let name = target_cols.get(i).cloned().unwrap_or_else(|| expr_to_name(expr));
-                            self.collect_param_from_expr_with_type_nullable(expr, &ti.neutral_type, &name, ti.nullable);
+                            let name = target_cols.get(i).cloned().or_else(|| expr_name(expr));
+                            self.collect_named_param(expr, Some(&ti.neutral_type), name.as_deref(), ti.nullable);
                         }
                     }
                 }
             }
             SetExpr::Select(select) => {
+                // `INSERT INTO t (a, b) SELECT $1, $2` binds each projected
+                // expression to the target column in the same position, exactly
+                // like a VALUES row; nothing in the projection itself types a
+                // bare placeholder (#318). Only a projected expression that is
+                // a placeholder (or a cast of one) takes the column's name and
+                // type; a placeholder nested deeper (`substr(email, $1)`) is
+                // typed by its own context. A wildcard expands to an unknown
+                // number of columns, so only the positions before the first one
+                // can be matched.
+                //
+                // Bound before the rest of the SELECT is analyzed, so the target
+                // column is the primary name and type of the placeholder and a
+                // use elsewhere (`WHERE big = $1`, `WHERE big = $1::bigint`)
+                // cannot rename or retype it. Only an explicit cast on a
+                // projected placeholder (`$1::bigint`) wins over the target
+                // type, so those casts bind first.
+                let effective_cols = self.insert_target_columns(table_name, target_cols);
+                let targets: Vec<(&Expr, &(String, String, bool))> = select
+                    .projection
+                    .iter()
+                    .take_while(|item| !is_wildcard_item(item))
+                    .zip(&effective_cols)
+                    .filter_map(|(item, column)| Some((projected_expr(item)?, column.as_ref()?)))
+                    .filter(|(expr, _)| is_placeholder_or_cast(expr))
+                    .collect();
+                for (expr, _) in targets
+                    .iter()
+                    .filter(|(expr, _)| matches!(strip_nesting(expr), Expr::Cast { .. }))
+                {
+                    self.collect_named_param(expr, None, None, false);
+                }
+                for (expr, (col_name, col_type, nullable)) in targets {
+                    self.collect_written_param(expr, col_type, col_name, *nullable);
+                }
                 let _ = self.analyze_select(select)?;
             }
             SetExpr::Query(query) => {
@@ -652,6 +730,33 @@ impl<'a> Analyzer<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The `(name, type, nullable)` of the column each insert position binds
+    /// to: the explicit column list, or -- when omitted -- every column of the
+    /// table in catalog order (standard SQL positional binding for
+    /// `INSERT INTO t VALUES (...)`). A position with no known column is `None`.
+    fn insert_target_columns(&self, table_name: &str, target_cols: &[String]) -> Vec<Option<(String, String, bool)>> {
+        if target_cols.is_empty() {
+            return match self.catalog.get_table(table_name) {
+                Some(table) => table
+                    .columns
+                    .iter()
+                    .map(|c| Some((c.name.clone(), self.get_column_type(table_name, &c.name)?, c.nullable)))
+                    .collect(),
+                None => Vec::new(),
+            };
+        }
+        target_cols
+            .iter()
+            .map(|n| {
+                Some((
+                    n.clone(),
+                    self.get_column_type(table_name, n)?,
+                    self.is_column_nullable(table_name, n),
+                ))
+            })
+            .collect()
     }
 
     pub(super) fn analyze_update(
@@ -664,25 +769,30 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
         let table_name = table_factor_name(&table.relation);
 
-        let mut scope = self.build_scope_for_target_with_joins(table)?;
-        if let Some(from_kind) = from {
-            let tables = match from_kind {
-                ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables) => tables,
-            };
-            let from_scope = self.build_scope_from_from(tables)?;
-            scope.sources.extend(from_scope.sources);
+        let target_scope = self.build_scope_for_target_with_joins(table)?;
+        let mut scope = target_scope.scope;
+        let target_joins = target_scope.joins;
+        let target_sources = scope.sources.len();
+        let mut joins = Vec::new();
+        if let Some(ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables)) = from {
+            let from_scope = self.build_from_scope(tables)?;
+            scope.sources.extend(from_scope.scope.sources);
+            joins = from_scope.joins;
         }
 
         // Placeholders bind in source order: the target's joins, then SET, then WHERE.
-        self.collect_target_join_params(table, &scope);
+        self.collect_join_condition_params(&target_joins, &scope, 0);
         for assign in assignments {
             for (target_table, column, value) in assigned_values(assign, &scope, &table_name)? {
                 if let Some(col_type) = self.get_column_type(target_table, &column) {
-                    self.collect_param_from_expr_with_type(value, &col_type, &column);
+                    let nullable = self.is_column_nullable(target_table, &column);
+                    self.collect_written_param(value, &col_type, &column, nullable);
                 }
             }
         }
         self.reject_unknown_assignment_columns(assignments, &scope, None)?;
+
+        self.collect_join_condition_params(&joins, &scope, target_sources);
 
         if let Some(sel) = selection {
             self.collect_params_from_where(sel, &scope);
@@ -748,19 +858,6 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
-    /// Collect the placeholders of the `ON` conditions of the relations joined
-    /// to an `UPDATE` / `DELETE` target (MySQL's `UPDATE users u JOIN posts p
-    /// ON ...`, `DELETE u FROM users u JOIN posts p ON ...`).
-    fn collect_target_join_params(&mut self, target: &ast::TableWithJoins, scope: &Scope) {
-        for condition in target
-            .joins
-            .iter()
-            .filter_map(|join| join_on_condition(&join.join_operator))
-        {
-            self.collect_params_from_where(condition, scope);
-        }
-    }
-
     pub(super) fn analyze_delete(
         &mut self,
         delete: &ast::Delete,
@@ -769,13 +866,19 @@ impl<'a> Analyzer<'a> {
         let Some(target) = tables.first() else {
             return Err(ScytheError::syntax("DELETE requires a target table"));
         };
-        let mut scope = self.build_scope_for_target_with_joins(target)?;
+        let target_scope = self.build_scope_for_target_with_joins(target)?;
+        let mut scope = target_scope.scope;
+        let target_joins = target_scope.joins;
+        let target_sources = scope.sources.len();
+        let mut joins = Vec::new();
         if let Some(ref using) = delete.using {
-            let using_scope = self.build_scope_from_from(using)?;
-            scope.sources.extend(using_scope.sources);
+            let using_scope = self.build_from_scope(using)?;
+            scope.sources.extend(using_scope.scope.sources);
+            joins = using_scope.joins;
         }
+        self.collect_join_condition_params(&target_joins, &scope, 0);
+        self.collect_join_condition_params(&joins, &scope, target_sources);
 
-        self.collect_target_join_params(target, &scope);
         if let Some(ref selection) = delete.selection {
             self.collect_params_from_where(selection, &scope);
         }
@@ -847,7 +950,7 @@ impl<'a> Analyzer<'a> {
         // how RETURNING came to report `INTERNAL_ERROR` for a misspelled
         // column (#173).
         self.apply_type_overrides(&mut columns);
-        reject_unresolved_columns(&columns)?;
+        self.reject_unresolved_output(&columns)?;
         disambiguate_duplicate_names(
             columns
                 .iter_mut()
@@ -933,26 +1036,16 @@ fn source_has_qualifier(source: &ScopeSource, qualifier: &[String]) -> bool {
 mod union_sql_type_tests {
     use super::*;
     use crate::catalog::Catalog;
-    use ahash::AHashMap;
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
+    use std::rc::Rc;
 
     fn make_catalog(ddl: &[&str]) -> Catalog {
         Catalog::from_ddl(ddl).unwrap()
     }
 
     fn make_analyzer(catalog: &Catalog) -> Analyzer<'_> {
-        Analyzer {
-            catalog,
-            params: Vec::new(),
-            ctes: AHashMap::new(),
-            type_errors: Vec::new(),
-            positional_param_counter: 0,
-            pending_nested: Vec::new(),
-            next_nested_id: 0,
-            resolved_placeholders: AHashMap::new(),
-            type_overrides: AHashMap::new(),
-        }
+        Analyzer::new(catalog, Rc::default())
     }
 
     fn parse_query(sql: &str) -> ast::Query {
@@ -1132,28 +1225,6 @@ mod assignment_target_tests {
                 assigned_values(&assign, &scope, "users").unwrap().is_empty(),
                 "{target} = {value}"
             );
-        }
-    }
-
-    #[test]
-    fn should_find_an_on_condition_only_on_joins_that_have_one() {
-        let condition = Expr::Identifier(ast::Ident::new("ok"));
-        let on = || ast::JoinConstraint::On(condition.clone());
-        let operators = [
-            (ast::JoinOperator::Join(on()), Some(&condition)),
-            (ast::JoinOperator::Left(on()), Some(&condition)),
-            (ast::JoinOperator::StraightJoin(on()), Some(&condition)),
-            (ast::JoinOperator::Inner(ast::JoinConstraint::Natural), None),
-            (ast::JoinOperator::Inner(ast::JoinConstraint::None), None),
-            (ast::JoinOperator::Inner(ast::JoinConstraint::Using(Vec::new())), None),
-            (ast::JoinOperator::CrossApply, None),
-            (ast::JoinOperator::OuterApply, None),
-            (ast::JoinOperator::ArrayJoin, None),
-            (ast::JoinOperator::LeftArrayJoin, None),
-            (ast::JoinOperator::InnerArrayJoin, None),
-        ];
-        for (operator, expected) in operators {
-            assert_eq!(join_on_condition(&operator), expected, "{operator:?}");
         }
     }
 }

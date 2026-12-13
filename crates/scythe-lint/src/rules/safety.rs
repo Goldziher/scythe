@@ -128,28 +128,9 @@ impl LintRule for UnusedParams {
     }
 
     fn check_query(&self, ctx: &LintContext<'_>) -> Vec<Violation> {
-        let mut referenced: ahash::AHashSet<i64> = ahash::AHashSet::new();
-        let sql = ctx.sql;
-        let mut chars = sql.char_indices().peekable();
-        while let Some((i, ch)) = chars.next() {
-            if ch == '$' {
-                let start = i + 1;
-                let mut end = start;
-                while let Some(&(j, c)) = chars.peek() {
-                    if c.is_ascii_digit() {
-                        end = j + 1;
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if end > start
-                    && let Ok(n) = sql[start..end].parse::<i64>()
-                {
-                    referenced.insert(n);
-                }
-            }
-        }
+        let referenced: ahash::AHashSet<i64> = scythe_core::analyzer::numbered_placeholders(ctx.stmt)
+            .into_iter()
+            .collect();
 
         if referenced.is_empty() {
             return Vec::new();
@@ -287,41 +268,11 @@ impl LintRule for UnboundSqlParam {
     }
 
     fn check_query(&self, ctx: &LintContext<'_>) -> Vec<Violation> {
-        let mut referenced: ahash::AHashSet<i64> = ahash::AHashSet::new();
-        let sql = ctx.sql;
-        let mut chars = sql.char_indices().peekable();
-        while let Some((i, ch)) = chars.next() {
-            if ch == '$' {
-                let start = i + 1;
-                let mut end = start;
-                while let Some(&(j, c)) = chars.peek() {
-                    if c.is_ascii_digit() {
-                        end = j + 1;
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                if end > start
-                    && let Ok(n) = sql[start..end].parse::<i64>()
-                {
-                    referenced.insert(n);
-                }
-            }
-        }
-
-        if referenced.is_empty() {
-            return Vec::new();
-        }
-
         let bound: ahash::AHashSet<i64> = ctx.analyzed.params.iter().map(|p| p.position).collect();
 
-        let mut violations: Vec<Violation> = referenced
-            .iter()
-            .copied()
-            .filter(|n| !bound.contains(n))
-            .collect::<Vec<_>>()
+        scythe_core::analyzer::numbered_placeholders(ctx.stmt)
             .into_iter()
+            .filter(|n| !bound.contains(n))
             .map(|n| Violation {
                 rule_id: Cow::Borrowed(self.id()),
                 message: format!(
@@ -330,18 +281,7 @@ impl LintRule for UnboundSqlParam {
                 ),
                 fix: None,
             })
-            .collect();
-
-        violations.sort_by_key(|v| {
-            v.message
-                .split('$')
-                .nth(1)
-                .and_then(|s| s.split_whitespace().next())
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-        });
-
-        violations
+            .collect()
     }
 }
 
@@ -778,6 +718,20 @@ mod tests {
         let v = UnboundSqlParam.check_query(&ctx);
         assert_eq!(v.len(), 1);
         assert!(v[0].message.contains("$1"));
+    }
+
+    #[test]
+    fn unbound_sql_param_ignores_placeholder_text_in_literals_and_comments() {
+        let cat = make_catalog();
+        let q = parse_query(
+            "-- @name Discounted\n-- @returns :many\n\
+             SELECT id FROM users WHERE name = '$1 off' AND id = $1 -- costs $5\n;",
+        )
+        .unwrap();
+        let a = analyzer::analyze(&cat, &q).unwrap();
+        let ctx = make_ctx(&q, &a, &cat);
+        let v = UnboundSqlParam.check_query(&ctx);
+        assert!(v.is_empty(), "SC-S07 must read placeholders from the AST, got {v:?}");
     }
 
     #[test]

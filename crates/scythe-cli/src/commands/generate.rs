@@ -15,8 +15,8 @@ use scythe_codegen::{
 use scythe_core::analyzer::{AnalyzedQuery, EnumInfo, analyze};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
-use scythe_core::parser::{QueryCommand, parse_query_with_dialect};
-use scythe_lint::{QueryViolation, RuleRegistry, Severity};
+use scythe_core::parser::{Query, QueryCommand, parse_query_with_dialect};
+use scythe_lint::{LintContext, LintEngine, QueryViolation, RuleRegistry, Severity, Violation, default_registry};
 
 use super::shared::{
     CatalogLoadRequest, ParseSeverities, SchemaSource, config_dir, has_unannotated_sql, load_catalog,
@@ -26,7 +26,6 @@ use super::ts_modules::{exported_names, import_shared_declarations, prune_unused
 
 #[derive(Debug, Deserialize)]
 struct ScytheConfig {
-    #[allow(dead_code)]
     scythe: ScytheMeta,
     sql: Vec<SqlConfig>,
     #[serde(default)]
@@ -37,6 +36,10 @@ struct ScytheConfig {
 struct ScytheMeta {
     #[allow(dead_code)]
     version: String,
+    /// `strict = true` makes `scythe generate` run the `check` query rules
+    /// before writing, exactly like `generate --strict`.
+    #[serde(default)]
+    strict: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -737,6 +740,7 @@ pub fn run_generate(
     config_path: &str,
     allow_output_escape: bool,
     validate_output: bool,
+    strict: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut written: Vec<String> = Vec::new();
     let mut validation_failed = false;
@@ -745,6 +749,7 @@ pub fn run_generate(
         config_path,
         allow_output_escape,
         validate_output,
+        strict,
         &mut written,
         &mut validation_failed,
     );
@@ -770,6 +775,15 @@ pub fn run_generate(
         eprintln!("Done.");
     }
 
+    // `--strict` findings are findings, not an operational failure: exit 2 like
+    // `check`, with nothing written because every block is checked first.
+    if let Err(err) = &result
+        && err.downcast_ref::<StrictFindings>().is_some()
+    {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
+
     // Exit 2, not a plain `Err` (which `main` turns into exit 1) -- matching
     // the #212 contract `check`/`lint`/`fmt --check` already follow: exit 1
     // stays reserved for an operational failure (bad config, unreadable
@@ -791,6 +805,7 @@ fn run_generate_inner(
     config_path: &str,
     allow_output_escape: bool,
     validate_output: bool,
+    strict: bool,
     written: &mut Vec<String>,
     validation_failed: &mut bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -815,73 +830,50 @@ fn run_generate_inner(
     // targets of one block. Each destination (see `destination_identity`) maps to the block and
     // backend that claimed it.
     let mut seen_paths: AHashMap<std::path::PathBuf, String> = AHashMap::new();
+
+    // Built from the same `[lint]` table `scythe check` reads, so a rule has one
+    // severity whichever command evaluates it.
+    let strict_engine = (strict || config.scythe.strict).then(|| build_lint_engine(config.lint.as_ref()));
+
+    // Every block is read, analyzed and (under `--strict`) linted before any
+    // output is written, so a failure while reading, analysing or linting a
+    // later block cannot leave an earlier block's files behind, and `--strict`
+    // reports the findings of all blocks.
+    let mut prepared: Vec<PreparedBlock<'_>> = Vec::new();
+    let mut strict_findings: Vec<String> = Vec::new();
     for sql_config in &config.sql {
-        eprintln!(
-            "[{}] {} schema...",
-            sql_config.name,
-            sql_config.schema_source.progress_verb()
-        );
-
-        let schema_files = resolve_globs(&sql_config.schema, base_dir, &format!("[{}] schema", sql_config.name))?;
-
-        let dialect = SqlDialect::from_str(&sql_config.engine).unwrap_or(SqlDialect::PostgreSQL);
-        let catalog = load_catalog(CatalogLoadRequest {
-            command: "generate",
-            config_name: &sql_config.name,
-            engine: &sql_config.engine,
-            dialect,
-            schema_files: &schema_files,
-            source: sql_config.schema_source,
-        })?
-        .catalog;
-
-        // Computed once per `[[sql]]` block, not per target: every target
-        // under one block shares the same schema, and `verify_provenance`
-        // recomputes the identical value from the identical catalog when
-        // checking these same artifacts later.
-        let schema_fingerprint = catalog.fingerprint();
-
-        let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-
-        let query_root = module_root(&sql_config.queries, base_dir, &query_files);
-
-        let mut all_query_blocks = Vec::new();
-        // The index into `query_files` of the file each block came from, parallel to
-        // `all_query_blocks` (and so to the analyzed queries), for `output_layout = "per_file"`.
-        let mut query_file_of: Vec<usize> = Vec::new();
-        for (file_index, query_file) in query_files.iter().enumerate() {
-            let content = std::fs::read_to_string(query_file)
-                .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
-            if has_unannotated_sql(&content) {
-                return Err(format!(
-                    "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
-                     that content is silently dropped, not generated. Add an annotation above every statement \
-                     (e.g. `-- name: MyQuery :one`), or move non-query SQL out of the `queries` glob",
-                    sql_config.name, query_file
-                )
-                .into());
+        match prepare_block(sql_config, base_dir, strict_engine.as_ref(), &mut strict_findings) {
+            Ok(block) => prepared.push(block),
+            Err(err) => {
+                // The failure stays the operational error (exit 1), but the
+                // findings collected before it are still reported.
+                if !strict_findings.is_empty() {
+                    eprintln!("{}", StrictFindings(strict_findings));
+                }
+                return Err(err);
             }
-            let blocks = split_query_file(&content);
-            query_file_of.extend(std::iter::repeat_n(file_index, blocks.len()));
-            all_query_blocks.extend(blocks);
         }
+    }
+    if !strict_findings.is_empty() {
+        return Err(Box::new(StrictFindings(strict_findings)));
+    }
 
-        eprintln!("[{}] Analyzing {} queries...", sql_config.name, all_query_blocks.len());
-
-        let mut analyzed_queries: Vec<AnalyzedQuery> = Vec::new();
-        for block in &all_query_blocks {
-            let parsed = parse_query_with_dialect(block, &dialect)?;
-            let analyzed = analyze(&catalog, &parsed)?;
-            analyzed_queries.push(analyzed);
-        }
-
+    for PreparedBlock {
+        sql_config,
+        schema_fingerprint,
+        analyzed_queries,
+        query_files,
+        query_root,
+        query_file_of,
+    } in &prepared
+    {
         // Computed once per `[[sql]]` block, not per target, exactly like
-        // `schema_fingerprint` above and for the same reason: every target
+        // `schema_fingerprint` and for the same reason: every target
         // under one block shares the same analyzed query set, and
         // `verify_provenance` recomputes the identical value from the same
         // inputs when checking these same artifacts later (#94). Each target
         // picks the variant its backend's behaviour is sensitive to.
-        let queries_fingerprints = QueryFingerprints::of(&analyzed_queries);
+        let queries_fingerprints = QueryFingerprints::of(analyzed_queries);
 
         let overrides: Vec<TypeOverride> = sql_config
             .type_overrides
@@ -903,7 +895,7 @@ fn run_generate_inner(
         // already gives a config mistake that can never be correct (e.g. two targets
         // colliding on one output path, an unannotated SQL block): a warning would compete
         // with the other `eprintln!` progress lines and is easy to miss in CI.
-        check_type_overrides_resolve(&sql_config.name, &analyzed_queries, &overrides)?;
+        check_type_overrides_resolve(&sql_config.name, analyzed_queries, &overrides)?;
 
         let gen_targets = resolve_gen_targets(sql_config)?;
 
@@ -970,7 +962,7 @@ fn run_generate_inner(
         // lands on disk, not by how its path is spelled.
         // See #207.
         for (target, backend, output_dir, layout) in &resolved {
-            for module in target_module_paths(backend.as_ref(), *layout, &query_files, &query_root)? {
+            for module in target_module_paths(backend.as_ref(), *layout, query_files, query_root)? {
                 let full_path = Path::new(output_dir).join(&module);
                 let claimant = format!("[{}] target '{}'", sql_config.name, target.backend);
                 if let Some(existing) = seen_paths.insert(destination_identity(&full_path), claimant.clone()) {
@@ -985,16 +977,16 @@ fn run_generate_inner(
         }
 
         let sources = QuerySources {
-            files: &query_files,
-            root: &query_root,
-            file_of_query: &query_file_of,
+            files: query_files,
+            root: query_root,
+            file_of_query: query_file_of,
         };
         for (target, backend, output_dir, layout) in &resolved {
             let options_fingerprint = resolve_options_fingerprint(target, base_dir)?;
             let outcome = generate_for_backend(
                 &sql_config.name,
                 backend.as_ref(),
-                &analyzed_queries,
+                analyzed_queries,
                 &OutputTarget {
                     dir: output_dir,
                     layout: *layout,
@@ -1003,7 +995,7 @@ fn run_generate_inner(
                 &overrides,
                 ProvenanceFields {
                     engine: &sql_config.engine,
-                    schema: &schema_fingerprint,
+                    schema: schema_fingerprint,
                     queries: queries_fingerprints.for_backend(backend.as_ref()),
                     options: &options_fingerprint,
                 },
@@ -1191,6 +1183,179 @@ fn remove_dir_if_empty(dir: &Path) -> Result<bool, String> {
         std::fs::remove_dir(dir).map_err(|e| format!("failed to remove empty directory '{}': {e}", dir.display()))?;
     }
     Ok(is_empty)
+}
+
+/// A `[[sql]]` block read, analyzed and (under `--strict`) linted, ready to be
+/// written by every one of its targets.
+struct PreparedBlock<'a> {
+    sql_config: &'a SqlConfig,
+    /// Computed once per block, not per target: every target under one block
+    /// shares the same schema, and `verify_provenance` recomputes the identical
+    /// value from the identical catalog when checking these same artifacts.
+    schema_fingerprint: String,
+    analyzed_queries: Vec<AnalyzedQuery>,
+    /// The block's resolved query files, in the order their queries are analyzed.
+    query_files: Vec<String>,
+    /// The directory `output_layout = "per_file"` module paths are relative to (see [`module_root`]).
+    query_root: std::path::PathBuf,
+    /// The index into `query_files` of the file each analyzed query came from, parallel to
+    /// `analyzed_queries`.
+    query_file_of: Vec<usize>,
+}
+
+/// The error-severity `check` findings that stop `generate --strict`, one line
+/// each. Reaching the caller as the error value lets `run_generate` give it
+/// the exit code 2 `check` uses for findings.
+#[derive(Debug)]
+struct StrictFindings(Vec<String>);
+
+impl std::fmt::Display for StrictFindings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "--strict: {} error-severity finding(s) from the check rules; nothing was written:\n  {}",
+            self.0.len(),
+            self.0.join("\n  ")
+        )
+    }
+}
+
+impl std::error::Error for StrictFindings {}
+
+/// The lint engine for a config's `[lint]` table, the one `scythe check` and
+/// `generate --strict` share so a rule has one severity whichever command
+/// evaluates it.
+fn build_lint_engine(lint: Option<&scythe_lint::types::LintConfig>) -> LintEngine {
+    let mut registry = default_registry();
+    if let Some(lint_config) = lint {
+        registry.apply_config(lint_config);
+    }
+    LintEngine::new(registry)
+}
+
+/// Run the query rules over one analyzed query.
+fn lint_query(
+    engine: &LintEngine,
+    parsed: &Query,
+    analyzed: &AnalyzedQuery,
+    catalog: &Catalog,
+    dialect: SqlDialect,
+) -> Vec<(Violation, Severity)> {
+    engine.check_query(&LintContext {
+        sql: &parsed.sql,
+        stmt: &parsed.stmt,
+        analyzed,
+        catalog,
+        annotations: &parsed.annotations,
+        dialect,
+    })
+}
+
+/// Read one `[[sql]]` block's schema and queries and analyze every query.
+///
+/// With a lint `engine`, also appends the error-severity findings of its query
+/// rules and of the cross-query duplicate-`@name` rule to `findings`, rendered
+/// one line each. They are appended as they are found, so the caller still has
+/// them when a later query fails to analyze.
+fn prepare_block<'a>(
+    sql_config: &'a SqlConfig,
+    base_dir: &Path,
+    engine: Option<&LintEngine>,
+    findings: &mut Vec<String>,
+) -> Result<PreparedBlock<'a>, Box<dyn std::error::Error>> {
+    eprintln!(
+        "[{}] {} schema...",
+        sql_config.name,
+        sql_config.schema_source.progress_verb()
+    );
+
+    let schema_files = resolve_globs(&sql_config.schema, base_dir, &format!("[{}] schema", sql_config.name))?;
+
+    let dialect = SqlDialect::from_str(&sql_config.engine).unwrap_or(SqlDialect::PostgreSQL);
+    let catalog = load_catalog(CatalogLoadRequest {
+        command: "generate",
+        config_name: &sql_config.name,
+        engine: &sql_config.engine,
+        dialect,
+        schema_files: &schema_files,
+        source: sql_config.schema_source,
+    })?
+    .catalog;
+
+    let schema_fingerprint = catalog.fingerprint();
+
+    let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
+
+    let query_root = module_root(&sql_config.queries, base_dir, &query_files);
+
+    let mut all_query_blocks = Vec::new();
+    let mut query_file_of: Vec<usize> = Vec::new();
+    for (file_index, query_file) in query_files.iter().enumerate() {
+        let content = std::fs::read_to_string(query_file)
+            .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
+        if has_unannotated_sql(&content) {
+            return Err(format!(
+                "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
+                 that content is silently dropped, not generated. Add an annotation above every statement \
+                 (e.g. `-- name: MyQuery :one`), or move non-query SQL out of the `queries` glob",
+                sql_config.name, query_file
+            )
+            .into());
+        }
+        let blocks = split_query_file(&content);
+        query_file_of.extend(std::iter::repeat_n(file_index, blocks.len()));
+        all_query_blocks.extend(blocks);
+    }
+
+    eprintln!("[{}] Analyzing {} queries...", sql_config.name, all_query_blocks.len());
+
+    let mut analyzed_queries: Vec<AnalyzedQuery> = Vec::new();
+    for block in &all_query_blocks {
+        let parsed = parse_query_with_dialect(block, &dialect)?;
+        let analyzed = analyze(&catalog, &parsed)?;
+        if let Some(engine) = engine {
+            findings.extend(
+                lint_query(engine, &parsed, &analyzed, &catalog, dialect)
+                    .into_iter()
+                    .filter(|(_, severity)| matches!(severity, Severity::Error))
+                    .map(|(violation, _)| {
+                        strict_finding_line(&sql_config.name, &analyzed.name, &violation.rule_id, &violation.message)
+                    }),
+            );
+        }
+        analyzed_queries.push(analyzed);
+    }
+
+    if let Some(engine) = engine {
+        findings.extend(
+            engine
+                .check_duplicate_query_names(analyzed_queries.iter().map(|query| query.name.as_str()))
+                .into_iter()
+                .filter(|violation| matches!(violation.severity, Severity::Error))
+                .map(|violation| {
+                    strict_finding_line(
+                        &sql_config.name,
+                        &violation.query_name,
+                        &violation.rule_id,
+                        &violation.message,
+                    )
+                }),
+        );
+    }
+
+    Ok(PreparedBlock {
+        sql_config,
+        schema_fingerprint,
+        analyzed_queries,
+        query_files,
+        query_root,
+        query_file_of,
+    })
+}
+
+/// One `generate --strict` finding, rendered as a single line.
+fn strict_finding_line(block: &str, query: &str, rule_id: &str, message: &str) -> String {
+    format!("[{block}] query:{query} [{rule_id}] {message}")
 }
 
 /// Read the per-target manifest overlay at `manifest_path` and merge it into
@@ -2649,7 +2814,7 @@ pub struct RunCheckOpts {
 
 pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
     use scythe_lint::reporters::{Finding, Format};
-    use scythe_lint::{LintContext, LintEngine, default_registry, emit_findings, provenance_registry};
+    use scythe_lint::{emit_findings, provenance_registry};
 
     let config_path = opts.config_path.as_str();
 
@@ -2665,11 +2830,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         validate_schema_source("check", &sql_config.name, &sql_config.engine, sql_config.schema_source)?;
     }
 
-    let mut registry = default_registry();
-    if let Some(ref lint_config) = config.lint {
-        registry.apply_config(lint_config);
-    }
-    let engine = LintEngine::new(registry);
+    let engine = build_lint_engine(config.lint.as_ref());
 
     // The `SC-PRV*` rules are kept out of `default_registry` (they implement
     // neither `check_query` nor `check_catalog`, so `scythe lint` and
@@ -2841,15 +3002,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             query_names.push(analyzed.name.clone());
             query_file_by_name.insert(analyzed.name.clone(), query_file.clone());
 
-            let ctx = LintContext {
-                sql: &parsed.sql,
-                stmt: &parsed.stmt,
-                analyzed: &analyzed,
-                catalog: &catalog,
-                annotations: &parsed.annotations,
-                dialect,
-            };
-            let violations = engine.check_query(&ctx);
+            let violations = lint_query(&engine, &parsed, &analyzed, &catalog, dialect);
             for (v, sev) in violations {
                 all_violations.push(QueryViolation {
                     query_name: analyzed.name.clone(),
