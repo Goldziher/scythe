@@ -19,9 +19,9 @@ use sqlparser::ast::{
 use crate::audit::plpgsql_procedure;
 use crate::audit::plpgsql_scan::{Token, matching_paren, tokenize};
 
-/// Leading words of a type whose values cannot carry attacker-controlled SQL:
-/// a parameter of such a type is not tainted, and a cast to one sanitises the
-/// value.
+// Leading words of a type whose values cannot carry attacker-controlled SQL:
+// a parameter of such a type is not tainted, and a cast to one sanitises the
+// value.
 const SAFE_TYPES: &[&str] = &[
     "int",
     "int2",
@@ -151,9 +151,9 @@ fn from_function(function: &CreateFunction) -> Option<Routine> {
     })
 }
 
-/// The procedure `sql` defines, when it is a PL/pgSQL one named like `name`;
-/// the name check keeps a multi-statement `sql` from lending another
-/// statement's body.
+// The procedure `sql` defines, when it is a PL/pgSQL one named like `name`;
+// the name check keeps a multi-statement `sql` from lending another
+// statement's body.
 fn from_procedure(sql: &str, name: &ObjectName) -> Option<Routine> {
     let parsed = plpgsql_procedure::parse(sql).filter(plpgsql_procedure::Parsed::is_plpgsql)?;
     (parsed.routine.short_name == short_name(name)).then_some(parsed.routine)
@@ -172,7 +172,7 @@ fn function_body(body: Option<&CreateFunctionBody>) -> Body {
     )
 }
 
-/// A parameter named `name` (`None` when only `$n` reaches it).
+// A parameter named `name` (`None` when only `$n` reaches it).
 fn param(name: Option<&Ident>, carries_text: bool) -> Param {
     Param {
         name: name.map(normalized),
@@ -180,7 +180,7 @@ fn param(name: Option<&Ident>, carries_text: bool) -> Param {
     }
 }
 
-/// The name `ident` resolves to: lower-cased when unquoted, verbatim when quoted.
+// The name `ident` resolves to: lower-cased when unquoted, verbatim when quoted.
 fn normalized(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
@@ -229,8 +229,8 @@ fn type_tail_is_plain(tail: &[Token]) -> bool {
     true
 }
 
-/// The text of a string-literal body. `sqlparser` hands `E'...'` bodies over
-/// with their escapes already decoded.
+// The text of a string-literal body. `sqlparser` hands `E'...'` bodies over
+// with their escapes already decoded.
 fn string_literal(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Value(value) => match &value.value {

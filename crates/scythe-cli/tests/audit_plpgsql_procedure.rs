@@ -83,6 +83,27 @@ fn the_finding_points_at_the_procedure_in_a_multi_statement_file() {
 }
 
 #[test]
+fn a_procedure_after_multi_byte_text_is_recovered_on_the_right_line() {
+    for (prefix, line) in [
+        ("SELECT 'é'; ", 1),
+        ("SELECT '日本語🙂'; SELECT 1; ", 1),
+        ("-- café\n", 2),
+        ("-- café\nSELECT 'é'; ", 2),
+    ] {
+        let (findings, code) = audit(&format!("{prefix}{INJECTABLE_PROCEDURE}"));
+        let sec13 = with_rule(&findings, "SC-SEC13");
+        assert_eq!(sec13.len(), 1, "prefix {prefix:?}, findings: {findings:?}");
+        assert_eq!(sec13[0]["message"], SC_SEC13_MESSAGE, "prefix {prefix:?}");
+        assert_eq!(sec13[0]["line"], line, "prefix {prefix:?}");
+        assert!(
+            with_rule(&findings, "SC-PARSE01").is_empty(),
+            "prefix {prefix:?}, findings: {findings:?}"
+        );
+        assert_eq!(code, Some(2), "prefix {prefix:?}");
+    }
+}
+
+#[test]
 fn a_procedure_without_a_trailing_semicolon_is_recovered() {
     let sql = INJECTABLE_PROCEDURE.trim_end_matches(';');
     let (findings, _) = audit(sql);

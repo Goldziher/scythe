@@ -67,17 +67,16 @@ impl fmt::Display for ScanError {
     }
 }
 
-/// Three-character operators, tried before [`PUNCT_PAIRS`] so `->>` never
-/// reads as `->` followed by a comparison.
+// Three-character operators, tried before [`PUNCT_PAIRS`] so `->>` never
+// reads as `->` followed by a comparison.
 const PUNCT_TRIPLES: &[&str] = &["->>", "#>>", "<->"];
 
-/// Two-character punctuation. The JSON and containment operators (`->`, `#>`,
-/// `@>`, `<@`) are listed so their `>` and `<` never read as comparisons.
+// Two-character punctuation. The JSON and containment operators (`->`, `#>`,
+// `@>`, `<@`) are listed so their `>` and `<` never read as comparisons.
 const PUNCT_PAIRS: &[&str] = &[
     "||", ":=", "::", "<<", ">>", "..", "<=", ">=", "<>", "!=", "=>", "->", "#>", "@>", "<@",
 ];
 
-/// Single-character punctuation.
 const PUNCT_CHARS: &[&str] = &[
     "(", ")", "[", "]", ",", ";", ".", "+", "-", "*", "/", "%", "^", "<", ">", "=", ":", "$", "~", "!", "&", "|", "#",
     "@", "?", "{", "}", "\\",
@@ -94,7 +93,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, ScanError> {
     Ok(tokens)
 }
 
-/// Lex the token starting at `pos`; return the position after it.
 fn lex_one(chars: &[char], pos: usize, tokens: &mut Vec<Token>) -> Result<usize, ScanError> {
     let c = chars[pos];
     let next = chars.get(pos + 1).copied();
@@ -122,7 +120,7 @@ fn skip_line_comment(chars: &[char], pos: usize) -> usize {
         .map_or(chars.len(), |offset| pos + offset + 1)
 }
 
-/// Block comments nest in PostgreSQL.
+// Block comments nest in PostgreSQL.
 fn skip_block_comment(chars: &[char], pos: usize) -> Result<usize, ScanError> {
     let mut depth = 0usize;
     let mut i = pos;
@@ -145,9 +143,9 @@ fn skip_block_comment(chars: &[char], pos: usize) -> Result<usize, ScanError> {
     Err(ScanError::UnterminatedComment)
 }
 
-/// Read a literal that opens at `start` with `quote`; a doubled quote is an
-/// escaped quote, and with `backslash_escapes` a backslash escapes the next
-/// character. Returns the contents and the position after the closing quote.
+// Read a literal that opens at `start` with `quote`; a doubled quote is an
+// escaped quote, and with `backslash_escapes` a backslash escapes the next
+// character. Returns the contents and the position after the closing quote.
 fn read_quoted(
     chars: &[char],
     start: usize,
@@ -176,11 +174,11 @@ fn read_quoted(
     Err(ScanError::UnterminatedLiteral)
 }
 
-/// Decode the backslash escape whose first character after the backslash is at
-/// `from`, the way PostgreSQL does inside `E'...'`: `\n`-style control
-/// escapes, octal (`\101`), hex (`\x41`) and Unicode (`\u0041`, `\U00000041`)
-/// code points, and any other character as itself. Returns the position after
-/// the escape.
+// Decode the backslash escape whose first character after the backslash is at
+// `from`, the way PostgreSQL does inside `E'...'`: `\n`-style control
+// escapes, octal (`\101`), hex (`\x41`) and Unicode (`\u0041`, `\U00000041`)
+// code points, and any other character as itself. Returns the position after
+// the escape.
 fn read_escape(chars: &[char], from: usize, contents: &mut String) -> usize {
     let Some(&first) = chars.get(from) else {
         return from;
@@ -233,7 +231,7 @@ fn lex_string(
     Ok(end)
 }
 
-/// `$n` parameter reference, `$tag$...$tag$` string, or a stray `$`.
+// `$n` parameter reference, `$tag$...$tag$` string, or a stray `$`.
 fn lex_dollar(chars: &[char], pos: usize, tokens: &mut Vec<Token>) -> Result<usize, ScanError> {
     let digits: String = chars[pos + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
     if !digits.is_empty() {
@@ -306,11 +304,12 @@ fn lex_punct(chars: &[char], pos: usize, tokens: &mut Vec<Token>) -> usize {
     pos + 1
 }
 
-/// Net paren depth change of a token.
+// Net nesting depth change of a token; `[` `]` nest like parentheses so
+// array constructors and subscripts stay in one piece.
 fn depth_delta(token: &Token) -> isize {
     match token {
-        Token::Punct("(") => 1,
-        Token::Punct(")") => -1,
+        Token::Punct("(" | "[") => 1,
+        Token::Punct(")" | "]") => -1,
         _ => 0,
     }
 }
@@ -509,6 +508,13 @@ mod tests {
         let pieces = split_top(&tokens, ",");
         assert_eq!(pieces.len(), 3);
         assert_eq!(pieces[1].len(), 6);
+    }
+
+    #[test]
+    fn split_top_ignores_separators_inside_brackets() {
+        let tokens = tokenize("a, ARRAY[1, 2], b[1:2], c").unwrap();
+        let lengths: Vec<usize> = split_top(&tokens, ",").iter().map(|piece| piece.len()).collect();
+        assert_eq!(lengths, vec![1, 6, 6, 1]);
     }
 
     #[test]

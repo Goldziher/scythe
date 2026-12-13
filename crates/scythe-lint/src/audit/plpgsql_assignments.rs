@@ -9,19 +9,19 @@
 
 use crate::audit::plpgsql_scan::{Token, find_top, split_top};
 
-/// Words after which a new statement (or a statement-like clause) starts.
+// Words after which a new statement (or a statement-like clause) starts.
 const OPENERS: &[&str] = &["declare", "begin", "then", "else", "loop"];
 
-/// Openers whose clause runs only when a condition holds or a loop iterates.
+// Openers whose clause runs only when a condition holds or a loop iterates.
 const CONDITIONAL_OPENERS: &[&str] = &["then", "else", "loop"];
 
-/// Statement words that open a block ended by `END IF`, `END LOOP` or `END CASE`.
+// Statement words that open a block ended by `END IF`, `END LOOP` or `END CASE`.
 const BLOCK_STARTS: &[&str] = &["if", "case", "for", "foreach", "while", "loop"];
 
-/// Words after `END` that close a block opened by [`BLOCK_STARTS`].
+// Words after `END` that close a block opened by [`BLOCK_STARTS`].
 const BLOCK_ENDS: &[&str] = &["if", "case", "loop"];
 
-/// Words that end the expression list of a query.
+// Words that end the expression list of a query.
 const QUERY_TERMINATORS: &[&str] = &[
     "where",
     "group",
@@ -52,11 +52,11 @@ pub struct Assignment<'a> {
     pub unconditional: bool,
 }
 
-/// What one clause assigns, before its place in the body is known.
+// What one clause assigns, before its place in the body is known.
 struct Found<'a> {
     targets: Vec<String>,
     values: Vec<&'a [Token]>,
-    /// The clause is a loop head, which assigns only while it iterates.
+    // The clause is a loop head, which assigns only while it iterates.
     loop_head: bool,
 }
 
@@ -98,7 +98,7 @@ fn is_conditional_opener(token: &Token) -> bool {
     CONDITIONAL_OPENERS.iter().any(|word| token.is_word(word))
 }
 
-/// Indexes where a clause starts: the statement start and right after an opener.
+// Indexes where a clause starts: the statement start and right after an opener.
 fn positions(statement: &[Token]) -> impl Iterator<Item = usize> + '_ {
     (0..statement.len()).filter(|&i| i == 0 || is_opener(&statement[i - 1]))
 }
@@ -122,7 +122,7 @@ fn assigned<'a>(targets: Vec<String>, values: Vec<&'a [Token]>) -> Found<'a> {
     }
 }
 
-/// `name := expr`, `name = expr`, `name type DEFAULT expr`, `name ALIAS FOR x`.
+// `name := expr`, `name = expr`, `name type DEFAULT expr`, `name ALIAS FOR x`.
 fn read_assignment<'a>(name: &str, rest: &'a [Token]) -> Option<Found<'a>> {
     if let [alias, target, value @ ..] = rest
         && alias.is_word("alias")
@@ -141,7 +141,7 @@ fn read_assignment<'a>(name: &str, rest: &'a [Token]) -> Option<Found<'a>> {
     Some(assigned(vec![name.to_string()], vec![&rest[operator + 1..]]))
 }
 
-/// `FOR a, b IN SELECT expr ... LOOP`.
+// `FOR a, b IN SELECT expr ... LOOP`.
 fn read_for(head: &[Token]) -> Option<Found<'_>> {
     let into = find_top(head, 0, |token| token.is_word("in"))?;
     let [select, query @ ..] = &head[into + 1..] else {
@@ -157,7 +157,7 @@ fn read_for(head: &[Token]) -> Option<Found<'_>> {
     })
 }
 
-/// `FOREACH x [SLICE n] IN ARRAY expr LOOP`.
+// `FOREACH x [SLICE n] IN ARRAY expr LOOP`.
 fn read_foreach(head: &[Token]) -> Option<Found<'_>> {
     let into = find_top(head, 0, |token| token.is_word("in"))?;
     let [array, source @ ..] = &head[into + 1..] else {
@@ -177,8 +177,8 @@ fn read_foreach(head: &[Token]) -> Option<Found<'_>> {
     })
 }
 
-/// `SELECT expr INTO [STRICT] a, b FROM ...`: the select list and the `FROM`
-/// items flow into the targets.
+// `SELECT expr INTO [STRICT] a, b FROM ...`: the select list and the `FROM`
+// items flow into the targets.
 fn read_select_into(query: &[Token]) -> Option<Found<'_>> {
     let into = find_top(query, 0, |token| token.is_word("into"))?;
     let (targets, after_targets) = read_targets(&query[into + 1..]);
@@ -190,7 +190,7 @@ fn read_select_into(query: &[Token]) -> Option<Found<'_>> {
     Some(assigned(targets, values))
 }
 
-/// The variables of an `INTO` list (`a, b.field`) and the tokens after it.
+// The variables of an `INTO` list (`a, b.field`) and the tokens after it.
 fn read_targets(tokens: &[Token]) -> (Vec<String>, &[Token]) {
     let mut rest = match tokens {
         [strict, rest @ ..] if strict.is_word("strict") => rest,
@@ -222,8 +222,8 @@ fn names(tokens: &[Token]) -> Vec<String> {
         .collect()
 }
 
-/// The select-list items and `FROM` items of a query, up to its first
-/// `WHERE`, `GROUP BY`, `ORDER BY`, `INTO` or other trailing clause.
+// The select-list items and `FROM` items of a query, up to its first
+// `WHERE`, `GROUP BY`, `ORDER BY`, `INTO` or other trailing clause.
 fn query_expressions(query: &[Token]) -> Vec<&[Token]> {
     let end = find_top(query, 0, |token| {
         QUERY_TERMINATORS.iter().any(|word| token.is_word(word))
@@ -236,7 +236,6 @@ fn query_expressions(query: &[Token]) -> Vec<&[Token]> {
         .collect()
 }
 
-/// Split `tokens` at each top-level occurrence of `word`, dropping the word.
 fn split_top_word<'a>(tokens: &'a [Token], word: &str) -> Vec<&'a [Token]> {
     let mut pieces = Vec::new();
     let mut start = 0;
@@ -248,10 +247,10 @@ fn split_top_word<'a>(tokens: &'a [Token], word: &str) -> Vec<&'a [Token]> {
     pieces
 }
 
-/// How much one statement deepens the block nesting: `IF`, `CASE`, loops
-/// opened, `END IF` / `END CASE` / `END LOOP` closed. A `CASE` expression
-/// after `THEN` also counts as opened and is never closed, which can only make
-/// later assignments look more deeply nested.
+// How much one statement deepens the block nesting: `IF`, `CASE`, loops
+// opened, `END IF` / `END CASE` / `END LOOP` closed. A `CASE` expression
+// after `THEN` also counts as opened and is never closed, which can only make
+// later assignments look more deeply nested.
 fn block_depth_change(statement: &[Token]) -> isize {
     positions(statement)
         .map(|position| match (&statement[position], statement.get(position + 1)) {
@@ -267,8 +266,8 @@ mod tests {
     use super::*;
     use crate::audit::plpgsql_scan::tokenize;
 
-    /// `(targets, values rendered as lower-case words, statement, unconditional)`
-    /// of every assignment in `body`.
+    // `(targets, values rendered as lower-case words, statement, unconditional)`
+    // of every assignment in `body`.
     fn assignments_of(body: &str) -> Vec<(Vec<String>, Vec<String>, usize, bool)> {
         let tokens = tokenize(body).unwrap();
         let statements = split_top(&tokens, ";");

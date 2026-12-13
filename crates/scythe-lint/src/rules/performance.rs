@@ -55,7 +55,7 @@ impl LintRule for OrderWithoutLimit {
     }
 }
 
-/// CTEs visible to a query, in declaration order, keyed by lower-cased name.
+// CTEs visible to a query, in declaration order, keyed by lower-cased name.
 type Scope<'a> = [(String, &'a Query)];
 
 const AGGREGATE_FUNCTIONS: &[&str] = &[
@@ -92,8 +92,8 @@ fn query_is_bounded<'a>(query: &'a Query, outer: &Scope<'a>) -> bool {
     set_expr_is_bounded(&query.body, &scope)
 }
 
-/// Whether the query caps its own row count. `LIMIT ALL` and `LIMIT NULL`
-/// both mean "no limit", and an `OFFSET` alone caps nothing.
+// Whether the query caps its own row count. `LIMIT ALL` and `LIMIT NULL`
+// both mean "no limit", and an `OFFSET` alone caps nothing.
 fn has_row_limit(query: &Query) -> bool {
     query.fetch.is_some()
         || match &query.limit_clause {
@@ -121,7 +121,9 @@ fn set_expr_is_bounded<'a>(set_expr: &'a SetExpr, scope: &Scope<'a>) -> bool {
 }
 
 fn select_is_bounded<'a>(select: &'a Select, scope: &Scope<'a>) -> bool {
-    is_ungrouped_aggregate(select)
+    // T-SQL `TOP n` caps rows like `LIMIT`; `TOP n PERCENT` scales with the table.
+    select.top.as_ref().is_some_and(|top| !top.percent)
+        || is_ungrouped_aggregate(select)
         || (!select.from.is_empty() && select.from.iter().all(|twj| table_with_joins_is_bounded(twj, scope)))
 }
 
@@ -169,9 +171,9 @@ fn table_factor_is_bounded<'a>(factor: &'a TableFactor, scope: &Scope<'a>) -> bo
     }
 }
 
-/// Index of the innermost CTE a bare table name refers to. A CTE only sees
-/// the ones declared before it, so a recursive CTE's self-reference does not
-/// resolve and counts as unbounded.
+// Index of the innermost CTE a bare table name refers to. A CTE only sees
+// the ones declared before it, so a recursive CTE's self-reference does not
+// resolve and counts as unbounded.
 fn cte_position(name: &ObjectName, scope: &Scope<'_>) -> Option<usize> {
     let [part] = name.0.as_slice() else {
         return None;
@@ -448,6 +450,36 @@ mod tests {
             "SELECT name, count(*) AS n FROM users GROUP BY name ORDER BY n;",
         ] {
             assert_eq!(order_without_limit_count(sql), 1, "expected SC-P01 for: {sql}");
+        }
+    }
+
+    fn mssql_query_is_bounded(sql: &str) -> bool {
+        let stmt = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MsSqlDialect {}, sql)
+            .unwrap()
+            .remove(0);
+        let Statement::Query(query) = stmt else {
+            panic!("not a query: {sql}");
+        };
+        query_is_bounded(&query, &[])
+    }
+
+    #[test]
+    fn t_sql_top_bounds_rows() {
+        for (sql, bounded) in [
+            (
+                "WITH recent AS (SELECT TOP 10 id, email FROM users ORDER BY name) SELECT id, email FROM recent ORDER BY email",
+                true,
+            ),
+            ("SELECT TOP 10 id FROM users ORDER BY name", true),
+            ("SELECT id FROM (SELECT TOP 5 id FROM users) sub ORDER BY id", true),
+            ("SELECT TOP 10 PERCENT id FROM users ORDER BY name", false),
+            (
+                "WITH recent AS (SELECT TOP 10 PERCENT id FROM users) SELECT id FROM recent ORDER BY id",
+                false,
+            ),
+            ("SELECT id FROM users ORDER BY name", false),
+        ] {
+            assert_eq!(mssql_query_is_bounded(sql), bounded, "wrong boundedness for: {sql}");
         }
     }
 

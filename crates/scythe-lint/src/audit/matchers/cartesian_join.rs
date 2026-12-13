@@ -44,7 +44,8 @@ use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 const MSG_COMMA_FROM: &str = "comma-separated FROM with no WHERE — this is a cartesian product";
-const MSG_UNCONSTRAINED_JOIN: &str = "unconstrained join (ON true / CROSS JOIN) — produces a cartesian product";
+const MSG_UNCONSTRAINED_JOIN: &str =
+    "unconstrained join (no join condition, a constant-true ON, CROSS JOIN or APPLY) — produces a cartesian product";
 
 pub fn match_cartesian_join(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     let mut collector = SelectHits { hits: Vec::new() };
@@ -52,7 +53,6 @@ pub fn match_cartesian_join(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<M
     collector.hits
 }
 
-/// Collects the hits of every `SELECT` in a statement, outer before nested.
 struct SelectHits {
     hits: Vec<MatcherHit>,
 }
@@ -66,10 +66,10 @@ impl Visitor for SelectHits {
     }
 }
 
-/// Hits for one `SELECT`: the comma-FROM hit first, then one hit per
-/// unconstrained join.  A `LATERAL` item that references a preceding FROM
-/// item is evaluated per outer row, so it never counts as a cartesian
-/// product.
+// Hits for one `SELECT`: the comma-FROM hit first, then one hit per
+// unconstrained join.  A `LATERAL` item that references a preceding FROM
+// item is evaluated per outer row, so it never counts as a cartesian
+// product.
 fn select_hits(select: &Select) -> Vec<MatcherHit> {
     let mut preceding: Vec<String> = Vec::new();
     let mut comma_cartesian = false;
@@ -127,9 +127,9 @@ fn collect_from_names(from: &[TableWithJoins], names: &mut Vec<String>) {
     }
 }
 
-/// Lower-cased names a later FROM item can use to qualify a column of `factor`:
-/// its alias, else its table name (or, for a wrapper such as a nested join or
-/// a pivot, the names of what it wraps).
+// Lower-cased names a later FROM item can use to qualify a column of `factor`:
+// its alias, else its table name (or, for a wrapper such as a nested join or
+// a pivot, the names of what it wraps).
 fn collect_names(factor: &TableFactor, names: &mut Vec<String>) {
     match factor {
         TableFactor::Table { name, alias, .. } => {
@@ -178,21 +178,22 @@ fn collect_names(factor: &TableFactor, names: &mut Vec<String>) {
     }
 }
 
-/// A `LATERAL` subquery or a table function (with or without `LATERAL`) that
-/// qualifies a column with the name of a preceding FROM item. A table function
-/// also counts a bare identifier argument; a `LATERAL` subquery's unqualified
-/// columns cannot be told apart from its own and are not recognised.
+// A `LATERAL` subquery or a table function (with or without `LATERAL`) that
+// qualifies a column with the name of a preceding FROM item. A table function
+// also counts a bare identifier argument; a `LATERAL` subquery's unqualified
+// columns cannot be told apart from its own and are not recognised.
 fn references_preceding(factor: &TableFactor, preceding: &[String]) -> bool {
     can_reference_preceding_items(factor) && references_any(factor, preceding)
 }
 
-/// PostgreSQL lets a table function in FROM read earlier FROM items without
-/// the `LATERAL` keyword; a subquery needs it.
+// PostgreSQL lets a table function in FROM read earlier FROM items without
+// the `LATERAL` keyword; a subquery needs it.
 fn can_reference_preceding_items(factor: &TableFactor) -> bool {
     matches!(
         factor,
         TableFactor::Derived { lateral: true, .. }
             | TableFactor::Function { .. }
+            | TableFactor::TableFunction { .. }
             | TableFactor::UNNEST { .. }
             | TableFactor::JsonTable { .. }
             | TableFactor::OpenJsonTable { .. }
@@ -201,11 +202,11 @@ fn can_reference_preceding_items(factor: &TableFactor) -> bool {
     )
 }
 
-/// Whether `factor` qualifies a column with one of `names`, unless a query
-/// level between the reference and `factor` declares that name itself: such a
-/// name shadows the outer item of the same name, but only within its own
-/// `SELECT` (an alias declared in a nested `EXISTS` does not hide an outer
-/// reference).
+// Whether `factor` qualifies a column with one of `names`, unless a query
+// level between the reference and `factor` declares that name itself: such a
+// name shadows the outer item of the same name, but only within its own
+// `SELECT` (an alias declared in a nested `EXISTS` does not hide an outer
+// reference).
 fn references_any(factor: &TableFactor, names: &[String]) -> bool {
     let mut references = OuterReferences {
         names,
@@ -215,12 +216,12 @@ fn references_any(factor: &TableFactor, names: &[String]) -> bool {
     factor.visit(&mut references).is_break()
 }
 
-/// Breaks on the first column qualified with an outer name, or, for a table
-/// function, on the first bare identifier outside any nested `SELECT`.
+// Breaks on the first column qualified with an outer name, or, for a table
+// function, on the first bare identifier outside any nested `SELECT`.
 struct OuterReferences<'a> {
     names: &'a [String],
     bare_identifiers_count: bool,
-    /// The names each enclosing `SELECT` declares in its own `FROM`, innermost last.
+    // The names each enclosing `SELECT` declares in its own `FROM`, innermost last.
     scopes: Vec<Vec<String>>,
 }
 
@@ -313,7 +314,10 @@ mod tests {
     use scythe_core::dialect::SqlDialect;
     use scythe_core::parser::{Annotations, QueryCommand};
     use sqlparser::ast::Statement;
-    use sqlparser::dialect::{Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+    use sqlparser::dialect::{
+        Dialect, GenericDialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect, SQLiteDialect,
+        SnowflakeDialect,
+    };
     use sqlparser::parser::Parser;
 
     fn make_ctx_parts(sql: &str) -> (Statement, AnalyzedQuery, Catalog, Annotations) {
@@ -586,6 +590,22 @@ mod tests {
             .iter()
             .map(|h| h.bindings.get("msg").cloned().unwrap_or_default())
             .collect()
+    }
+
+    #[test]
+    fn table_function_unnesting_is_correlated_only_when_it_reads_a_preceding_item() {
+        let dialects: [&dyn Dialect; 2] = [&OracleDialect {}, &SnowflakeDialect {}];
+        for dialect in dialects {
+            for (sql, want) in [
+                ("SELECT d.id, e.name FROM dept d, TABLE(d.employees) e", 0),
+                ("SELECT d.id, e.name FROM dept d CROSS JOIN TABLE(d.employees) e", 0),
+                ("SELECT d.id, e.name FROM dept d, TABLE(employees) e", 0),
+                ("SELECT d.id, e.name FROM dept d, TABLE(1) e", 1),
+                ("SELECT d.id, e.name FROM dept d CROSS JOIN TABLE(1) e", 1),
+            ] {
+                assert_eq!(msgs_with(dialect, sql).len(), want, "wrong hit count for: {sql}");
+            }
+        }
     }
 
     #[test]

@@ -15,8 +15,8 @@ use crate::audit::plpgsql_routine::{
 };
 use crate::audit::plpgsql_scan::{Token, find_top, matching_paren, split_top, tokenize};
 
-/// Words that start a multi-word type name, so `double precision` written
-/// without a parameter name is not read as a parameter called `double`.
+// Words that start a multi-word type name, so `double precision` written
+// without a parameter name is not read as a parameter called `double`.
 const MULTI_WORD_TYPE_STARTS: &[&str] = &[
     "double",
     "character",
@@ -28,7 +28,7 @@ const MULTI_WORD_TYPE_STARTS: &[&str] = &[
     "interval",
 ];
 
-/// Parameter modes that precede the name or type.
+// Parameter modes that precede the name or type.
 const PARAM_MODES: &[&str] = &["in", "out", "inout", "variadic"];
 
 /// A procedure read from its tokens.
@@ -80,7 +80,7 @@ pub fn parse(sql: &str) -> Option<Parsed> {
     })
 }
 
-/// The tokens after `CREATE [OR REPLACE] PROCEDURE`.
+// The tokens after `CREATE [OR REPLACE] PROCEDURE`.
 fn skip_create_procedure(tokens: &[Token]) -> Option<&[Token]> {
     let rest = tokens.split_first().filter(|(first, _)| first.is_word("create"))?.1;
     let rest = match rest {
@@ -93,7 +93,7 @@ fn skip_create_procedure(tokens: &[Token]) -> Option<&[Token]> {
     }
 }
 
-/// The tokens after the dot-separated name at the start of `tokens`.
+// The tokens after the dot-separated name at the start of `tokens`.
 fn skip_name(tokens: &[Token]) -> Option<&[Token]> {
     let mut rest = tokens;
     loop {
@@ -108,8 +108,8 @@ fn skip_name(tokens: &[Token]) -> Option<&[Token]> {
     }
 }
 
-/// The procedure name as written, schema included: the PL/pgSQL lexer
-/// lower-cases words, so the spelling is read with the SQL tokenizer.
+// The procedure name as written, schema included: the PL/pgSQL lexer
+// lower-cases words, so the spelling is read with the SQL tokenizer.
 fn written_name(sql: &str) -> Option<ObjectName> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
     let mut significant = tokens
@@ -136,7 +136,7 @@ fn is_procedure_keyword(token: &SqlToken) -> bool {
     matches!(token, SqlToken::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("procedure"))
 }
 
-/// One entry of the parameter list: `[mode] [name] type [DEFAULT expr | = expr]`.
+// One entry of the parameter list: `[mode] [name] type [DEFAULT expr | = expr]`.
 fn read_param(tokens: &[Token]) -> Param {
     let (mode, rest) = match tokens.split_first() {
         Some((Token::Word(word), rest)) if PARAM_MODES.contains(&word.as_str()) && !rest.is_empty() => {
@@ -153,9 +153,9 @@ fn read_param(tokens: &[Token]) -> Param {
     }
 }
 
-/// A parameter written with one token is only a type; with more, the first
-/// token is the name unless the tokens are a multi-word type name or a type
-/// with a modifier (`numeric(10,2)`, `char(10)`, `timestamp(3) with time zone`).
+// A parameter written with one token is only a type; with more, the first
+// token is the name unless the tokens are a multi-word type name or a type
+// with a modifier (`numeric(10,2)`, `char(10)`, `timestamp(3) with time zone`).
 fn split_name_and_type(declaration: &[Token]) -> (Option<String>, &[Token]) {
     let unnamed = declaration.len() < 2 || declaration[1].is_punct("(") || is_multi_word_type(declaration);
     match declaration {

@@ -53,7 +53,7 @@ use crate::types::LintContext;
 
 const SANITIZERS: &[&str] = &["quote_ident", "quote_literal", "quote_nullable"];
 
-/// Functions whose result cannot carry attacker-controlled SQL text.
+// Functions whose result cannot carry attacker-controlled SQL text.
 const SAFE_RESULT_FUNCTIONS: &[&str] = &[
     "length",
     "char_length",
@@ -64,29 +64,27 @@ const SAFE_RESULT_FUNCTIONS: &[&str] = &[
     "position",
 ];
 
-/// The schema whose functions are the built-ins the lists above name.
+// The schema whose functions are the built-ins the lists above name.
 const BUILTIN_SCHEMA: &str = "pg_catalog";
 
-/// Operators that make an expression a boolean, which cannot carry SQL text.
+// Operators that make an expression a boolean, which cannot carry SQL text.
 const COMPARISON_PUNCTS: &[&str] = &["=", "<>", "!=", "<", ">", "<=", ">=", "@>", "<@"];
 
-/// Words that make an expression a boolean, which cannot carry SQL text.
+// Words that make an expression a boolean, which cannot carry SQL text.
 const COMPARISON_WORDS: &[&str] = &["like", "ilike", "in", "is", "between", "similar", "and", "or"];
 
-/// Punctuation that may precede a `::` cast without making the cast apply to
-/// only part of the operand: field access, grouping, subscripts and further
-/// casts. Any other operator binds looser than `::`.
+// Punctuation that may precede a `::` cast without making the cast apply to
+// only part of the operand: field access, grouping, subscripts and further
+// casts. Any other operator binds looser than `::`.
 const PRIMARY_PUNCTS: &[&str] = &[".", "::", "(", "[", "]"];
 
-/// Words that open a subquery inside parentheses.
 const SUBQUERY_OPENERS: &[&str] = &["select", "with", "values"];
 
-/// Words that may directly precede the `EXECUTE` of a dynamic command:
-/// statement openers, plus `FOR r IN EXECUTE`, `RETURN QUERY EXECUTE`,
-/// `OPEN c FOR EXECUTE`.
+// Words that may directly precede the `EXECUTE` of a dynamic command:
+// statement openers, plus `FOR r IN EXECUTE`, `RETURN QUERY EXECUTE`,
+// `OPEN c FOR EXECUTE`.
 const EXECUTE_LEADERS: &[&str] = &["then", "else", "loop", "begin", "in", "query", "for"];
 
-/// Words that end the command string of an `EXECUTE`.
 const COMMAND_TERMINATORS: &[&str] = &["into", "using", "loop"];
 
 /// SC-SEC13: one hit per `EXECUTE` that interpolates a tainted value unquoted.
@@ -149,7 +147,6 @@ fn message_hit(message: String) -> MatcherHit {
     MatcherHit::with_binding("msg", message)
 }
 
-/// The command-string tokens of every dynamic `EXECUTE` in one statement.
 fn execute_commands(statement: &[Token]) -> Vec<&[Token]> {
     (0..statement.len())
         .filter(|&i| statement[i].is_word("execute") && starts_dynamic_command(statement, i))
@@ -170,15 +167,13 @@ fn starts_dynamic_command(statement: &[Token], index: usize) -> bool {
     }
 }
 
-/// Which names carry attacker-controlled text inside one routine.
 struct Taint {
-    /// Normalized unqualified routine name, for `routine.param` references.
+    // Normalized unqualified routine name, for `routine.param` references.
     function: String,
-    /// The parameters a caller can fill with text.
     parameters: BTreeSet<String>,
     names: BTreeSet<String>,
     positions: BTreeSet<usize>,
-    /// Parameter -> index of the first statement after which it is clean.
+    // Parameter -> index of the first statement after which it is clean.
     sanitised_after: BTreeMap<String, usize>,
 }
 
@@ -216,9 +211,9 @@ impl Taint {
         }
     }
 
-    /// Mark every variable that receives a tainted expression as tainted,
-    /// until no further variable changes. A parameter already sanitised at an
-    /// assignment's statement is clean in that assignment's value.
+    // Mark every variable that receives a tainted expression as tainted,
+    // until no further variable changes. A parameter already sanitised at an
+    // assignment's statement is clean in that assignment's value.
     fn propagate_through_assignments(&mut self, assignments: &[Assignment<'_>]) {
         loop {
             let newly_tainted: Vec<String> = assignments
@@ -242,9 +237,9 @@ impl Taint {
         }
     }
 
-    /// A parameter whose every assignment is clean (quoted, constant, or a
-    /// value that cannot carry SQL) is clean after the first such assignment
-    /// that always runs.
+    // A parameter whose every assignment is clean (quoted, constant, or a
+    // value that cannot carry SQL) is clean after the first such assignment
+    // that always runs.
     fn find_sanitised_parameters(&mut self, assignments: &[Assignment<'_>]) {
         let nothing_cleared = BTreeSet::new();
         let walk = self.walk(&nothing_cleared);
@@ -275,8 +270,8 @@ impl Taint {
         self.sanitised_after = sanitised;
     }
 
-    /// The tainted names of `command`, an `EXECUTE` in statement `statement`,
-    /// formatted for the message.
+    // The tainted names of `command`, an `EXECUTE` in statement `statement`,
+    // formatted for the message.
     fn describe_unsafe(&self, command: &[Token], statement: usize) -> Option<String> {
         let names = self.walk(&self.cleared_before(statement)).unsafe_names(command);
         if names.is_empty() {
@@ -285,7 +280,7 @@ impl Taint {
         Some(names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "))
     }
 
-    /// The parameters that are clean at statement `statement`.
+    // The parameters that are clean at statement `statement`.
     fn cleared_before(&self, statement: usize) -> BTreeSet<String> {
         self.sanitised_after
             .iter()
@@ -299,21 +294,17 @@ impl Taint {
     }
 }
 
-/// Walks token slices looking for tainted names that are interpolated
-/// unquoted.
 struct Walk<'a> {
     taint: &'a Taint,
-    /// Tainted names that are clean at the point being inspected.
+    // Tainted names that are clean at the point being inspected.
     cleared: &'a BTreeSet<String>,
 }
 
-/// A call `function(...)` or `schema.function(...)`.
 struct Call<'a> {
     function: &'a str,
-    /// Whether the function is the built-in of that name: unqualified or in
-    /// `pg_catalog`.
+    // Whether the function is the built-in of that name: unqualified or in
+    // `pg_catalog`.
     builtin: bool,
-    /// Index of the `(`.
     open: usize,
 }
 
@@ -322,7 +313,6 @@ impl Walk<'_> {
         self.taint.names.contains(name) && !self.cleared.contains(name)
     }
 
-    /// Tainted names that `tokens` interpolates without quoting them.
     fn unsafe_names(&self, tokens: &[Token]) -> BTreeSet<String> {
         split_top(tokens, "||")
             .into_iter()
@@ -340,7 +330,6 @@ impl Walk<'_> {
         found
     }
 
-    /// Inspect the token at `i`; return the index to continue from.
     fn visit(&self, tokens: &[Token], i: usize, found: &mut Vec<String>) -> usize {
         match &tokens[i] {
             Token::Word(_) | Token::QuotedIdent(_) => self.visit_name(tokens, i, found),
@@ -373,8 +362,8 @@ impl Walk<'_> {
         close + 1
     }
 
-    /// A bare name, or `qualifier.name` where the qualifier is the routine
-    /// itself or a record variable.
+    // A bare name, or `qualifier.name` where the qualifier is the routine
+    // itself or a record variable.
     fn visit_reference(&self, tokens: &[Token], i: usize, found: &mut Vec<String>) -> usize {
         let Some(name) = tokens[i].ident_name() else {
             return i + 1;
@@ -413,15 +402,20 @@ impl Walk<'_> {
             .collect()
     }
 
-    /// For a literal format string only the arguments consumed by `%s` are
-    /// interpolated raw; `%I` and `%L` quote theirs.
+    // For a literal format string only the arguments consumed by `%s` are
+    // interpolated raw; `%I` and `%L` quote theirs.
     fn format_names(&self, arguments: &[Token]) -> Vec<String> {
         let pieces = split_top(arguments, ",");
         let Some((template, rest)) = pieces.split_first() else {
             return Vec::new();
         };
         let [Token::Str(template)] = template else {
-            return self.unsafe_names(template).into_iter().collect();
+            // Without a literal template any argument may be consumed by `%s`.
+            return self
+                .unsafe_names(template)
+                .into_iter()
+                .chain(rest.iter().flat_map(|argument| self.unsafe_names(argument)))
+                .collect();
         };
         raw_format_arguments(template)
             .into_iter()
@@ -431,7 +425,6 @@ impl Walk<'_> {
     }
 }
 
-/// The call the word at `i` starts, `name(` or `schema.name(`.
 fn call_at(tokens: &[Token], i: usize) -> Option<Call<'_>> {
     let Token::Word(word) = &tokens[i] else {
         return None;
@@ -451,16 +444,16 @@ fn call_at(tokens: &[Token], i: usize) -> Option<Call<'_>> {
     }
 }
 
-/// Whether an operand cannot carry SQL text: a boolean expression, or a value
-/// cast to a type that cannot carry SQL.
+// Whether an operand cannot carry SQL text: a boolean expression, or a value
+// cast to a type that cannot carry SQL.
 fn is_harmless(operand: &[Token]) -> bool {
     has_safe_cast(operand) || is_predicate(operand)
 }
 
-/// A top-level comparison makes the operand a boolean, unless a `CASE` could
-/// still yield text from one of its branches, or the operand is the inside of
-/// a parenthesised subquery, whose `WHERE` comparisons say nothing about the
-/// values it selects.
+// A top-level comparison makes the operand a boolean, unless a `CASE` could
+// still yield text from one of its branches, or the operand is the inside of
+// a parenthesised subquery, whose `WHERE` comparisons say nothing about the
+// values it selects.
 fn is_predicate(operand: &[Token]) -> bool {
     !is_subquery(operand)
         && find_top(operand, 0, |token| token.is_word("case")).is_none()
@@ -479,14 +472,14 @@ fn is_comparison(token: &Token) -> bool {
     }
 }
 
-/// Whether the whole operand is cast to a type that cannot carry SQL, with
-/// `value::type` or `CAST(value AS type)`.
+// Whether the whole operand is cast to a type that cannot carry SQL, with
+// `value::type` or `CAST(value AS type)`.
 fn has_safe_cast(operand: &[Token]) -> bool {
     ends_in_safe_cast(operand) || is_safe_cast_call(operand)
 }
 
-/// A trailing `::type` casts the whole operand only when nothing before it
-/// binds looser than `::`: in `a ->> 'k'::int` only `'k'` is cast.
+// A trailing `::type` casts the whole operand only when nothing before it
+// binds looser than `::`: in `a ->> 'k'::int` only `'k'` is cast.
 fn ends_in_safe_cast(operand: &[Token]) -> bool {
     rfind_top(operand, |token| token.is_punct("::"))
         .is_some_and(|cast| !tokens_carry_text(&operand[cast + 1..]) && is_single_primary(&operand[..cast]))
@@ -512,7 +505,7 @@ fn is_safe_cast_call(operand: &[Token]) -> bool {
         && rfind_top(inner, |token| token.is_word("as")).is_some_and(|at| !tokens_carry_text(&inner[at + 1..]))
 }
 
-/// Skip the type name (and optional `(n)` modifier) after `::`.
+// Skip the type name (and optional `(n)` modifier) after `::`.
 fn skip_type(tokens: &[Token], from: usize) -> usize {
     let after_name = from + 1;
     match tokens.get(after_name) {
@@ -523,19 +516,17 @@ fn skip_type(tokens: &[Token], from: usize) -> usize {
     }
 }
 
-/// One `%` specifier of a `format` template.
 struct FormatSpecifier {
-    /// The `n$` position, when given.
     explicit_position: Option<usize>,
-    /// Whether a `*` width consumes an argument.
+    // Whether a `*` width consumes an argument.
     star_width: bool,
     kind: char,
 }
 
-/// 1-based argument positions consumed by `%s` specifiers of a `format`
-/// template. Mirrors PostgreSQL's `%[position$][-][width]type` grammar:
-/// `%%` consumes nothing, a `*` width consumes one argument, and a plain
-/// specifier takes the next argument after the previous plain one.
+// 1-based argument positions consumed by `%s` specifiers of a `format`
+// template. Mirrors PostgreSQL's `%[position$][-][width]type` grammar:
+// `%%` consumes nothing, a `*` width consumes one argument, and a plain
+// specifier takes the next argument after the previous plain one.
 fn raw_format_arguments(template: &str) -> Vec<usize> {
     let chars: Vec<char> = template.chars().collect();
     let mut positions = Vec::new();
@@ -568,8 +559,8 @@ fn raw_format_arguments(template: &str) -> Vec<usize> {
     positions
 }
 
-/// Read the specifier that follows a `%` at `from`; return it and the index
-/// after its type character, or `None` when the template ends first.
+// Read the specifier that follows a `%` at `from`; return it and the index
+// after its type character, or `None` when the template ends first.
 fn read_specifier(chars: &[char], from: usize) -> Option<(FormatSpecifier, usize)> {
     let (explicit_position, mut i) = read_explicit_position(chars, from);
     if chars.get(i) == Some(&'-') {
@@ -593,7 +584,7 @@ fn read_specifier(chars: &[char], from: usize) -> Option<(FormatSpecifier, usize
     ))
 }
 
-/// A leading `n$` position and the index after it, or `None` and `from`.
+// A leading `n$` position and the index after it, or `None` and `from`.
 fn read_explicit_position(chars: &[char], from: usize) -> (Option<usize>, usize) {
     let digits: String = chars[from..].iter().take_while(|c| c.is_ascii_digit()).collect();
     let after_digits = from + digits.len();
@@ -621,7 +612,6 @@ mod tests {
 
     const DEFINER_SUFFIX: &str = " — the routine is SECURITY DEFINER, so injected SQL runs with its owner's privileges";
 
-    /// Messages `matcher` produces for `stmt`, whose source text is `sql`.
     fn run(matcher: MatcherFn, sql: &str, stmt: &Statement) -> Vec<String> {
         let analyzed = AnalyzedQuery::build(|aq| {
             aq.name = "q".to_string();
@@ -674,19 +664,18 @@ mod tests {
         format!("CREATE FUNCTION f({params}) RETURNS void LANGUAGE plpgsql {attributes} AS $fn$ {body} $fn$")
     }
 
-    /// Injection messages for `CREATE FUNCTION f(<params>) ... <body>`.
+    // Injection messages for `CREATE FUNCTION f(<params>) ... <body>`.
     fn messages(params: &str, attributes: &str, body: &str) -> Vec<String> {
         run_sql(match_plpgsql_dynamic_sql, &function_sql(params, attributes, body))
     }
 
-    /// Unreadable-body messages for `CREATE FUNCTION f(<params>) ... <body>`.
     fn unreadable(params: &str, body: &str) -> Vec<String> {
         run_sql(match_plpgsql_body_unreadable, &function_sql(params, "", body))
     }
 
-    /// Messages for a `CREATE PROCEDURE purge(tbl text, OUT n text) LANGUAGE
-    /// plpgsql ...` statement. `sqlparser` cannot parse a PostgreSQL procedure,
-    /// so the statement is the placeholder the audit recovers from its tokens.
+    // Messages for a `CREATE PROCEDURE purge(tbl text, OUT n text) LANGUAGE
+    // plpgsql ...` statement. `sqlparser` cannot parse a PostgreSQL procedure,
+    // so the statement is the placeholder the audit recovers from its tokens.
     fn procedure_messages(matcher: MatcherFn, attributes: &str, body: &str) -> Vec<String> {
         let sql =
             format!("CREATE PROCEDURE purge(tbl text, OUT n text) LANGUAGE plpgsql {attributes} AS $fn$ {body} $fn$");
@@ -715,6 +704,21 @@ mod tests {
             (
                 "tbl text, id bigint",
                 "BEGIN EXECUTE format('DELETE FROM %s WHERE id = %s', tbl, id); END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
+                "DECLARE fmt text := 'SELECT * FROM %s'; BEGIN EXECUTE format(fmt, tbl); END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE format('SELECT * FROM ' || '%s', tbl); END",
+                "`tbl`",
+            ),
+            (
+                "tbl text",
+                "BEGIN EXECUTE format('SELECT %L, %s FROM t', ARRAY[1, 2], tbl); END",
                 "`tbl`",
             ),
             (
@@ -1070,7 +1074,6 @@ mod tests {
         assert!(run_sql(match_plpgsql_body_unreadable, "CREATE TABLE t (id int)").is_empty());
     }
 
-    /// Asserts that `body` produces exactly one finding that names `names`.
     fn assert_flags(params: &str, body: &str, names: &str) {
         let found = messages(params, "", body);
         assert_eq!(found.len(), 1, "expected one finding for: {body} (got {found:?})");

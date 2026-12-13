@@ -51,6 +51,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   security mode and body are now read from its tokens and checked by
   `SC-SEC13` and `SC-SEC14`; a recovered procedure is no longer reported as
   unparseable (issue #346).
+- `SC-SEC08` no longer reports a correlated `TABLE(...)` collection unnesting
+  (Oracle `FROM dept d, TABLE(d.employees) e`, Snowflake
+  `TABLE(FLATTEN(input => t.col))`), and its message for an unconstrained join
+  names every shape it reports (no join condition, a constant-true `ON`,
+  `CROSS JOIN`, `APPLY`).
+- `SC-SEC13` inspects the arguments of `format()` when the template is not a
+  single string literal (a variable or a concatenation), treating each as
+  consumed by `%s`, and keeps `format` argument positions intact when an
+  argument contains an `ARRAY[...]` constructor or a subscript.
+- `SC-P01` treats a T-SQL `SELECT TOP n` (without `PERCENT`) as a row limit,
+  in a CTE, a derived table or the top-level query.
 - `SC-SEC08` knows the alias of every `FROM` item (`UNNEST`, table functions,
   `JSON_TABLE`, pivots) when it decides whether a `LATERAL` item is
   correlated, and a name declared in a nested `EXISTS` subquery no longer

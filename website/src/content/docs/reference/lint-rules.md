@@ -64,7 +64,7 @@ these docs refers to the 61; the two check-time families are always stated separ
 
 `SC-P01` looks at the rows the final `ORDER BY` sorts. It stays silent when the query has its own
 `LIMIT` or `FETCH FIRST`, or when every `FROM` and `JOIN` item is bounded: a CTE or derived table that has
-a `LIMIT` (with a row count: `LIMIT ALL`, `LIMIT NULL` and a bare `OFFSET` do not count) or `FETCH FIRST`, an aggregate without `GROUP BY`
+a `LIMIT` (with a row count: `LIMIT ALL`, `LIMIT NULL` and a bare `OFFSET` do not count), `FETCH FIRST` or a T-SQL `TOP n` (not `TOP n PERCENT`), an aggregate without `GROUP BY`
 (one row; a window such as `count(*) OVER ()` is not one), or a query that itself reads only bounded sources. A `UNION`, `INTERSECT` or `EXCEPT` is
 bounded when both sides are. A join of bounded items is bounded by the product of their limits. Plain
 tables, table functions and a recursive CTE's self-reference are never bounded, so a single unbounded
