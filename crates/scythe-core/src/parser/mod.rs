@@ -146,6 +146,8 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
 /// misspelling of one is as silent as a misspelled native keyword. They are only typo
 /// candidates: [`is_known_annotation_keyword`] does not list them. `@end` is left out because
 /// it is short enough to be within edit distance 2 of unrelated custom names (`id`, `and`).
+/// The singular or plural of one (`@variant`, `@fragments`, `@includes`) is ordinary vocabulary
+/// for a custom annotation, so it is never suggested.
 const STRUCTURAL_KEYWORD_TYPO_CANDIDATES: &[&str] = &["fragment", "include", "variants"];
 
 /// Whether `keyword` (lowercased, without the `@`) is one of the annotation keywords the
@@ -180,13 +182,21 @@ const ANNOTATION_TYPO_DISTANCE_THRESHOLD: usize = 2;
 /// analyzer reads from the custom-annotation list, so they must not be flagged as misspellings
 /// of themselves.
 fn suggest_known_keyword(name: &str) -> Option<&'static str> {
+    let structural = STRUCTURAL_KEYWORD_TYPO_CANDIDATES
+        .iter()
+        .filter(|&&candidate| !is_number_variant(name, candidate));
     KNOWN_ANNOTATION_KEYWORDS
         .iter()
-        .chain(STRUCTURAL_KEYWORD_TYPO_CANDIDATES)
+        .chain(structural)
         .map(|&candidate| (candidate, annotation_levenshtein_distance(name, candidate)))
         .filter(|&(_, distance)| (1..=ANNOTATION_TYPO_DISTANCE_THRESHOLD).contains(&distance))
         .min_by_key(|&(_, distance)| distance)
         .map(|(candidate, _)| candidate)
+}
+
+/// Whether `name` and `candidate` differ only by a trailing `s` (`variant` / `variants`).
+fn is_number_variant(name: &str, candidate: &str) -> bool {
+    name.strip_suffix('s').unwrap_or(name) == candidate.strip_suffix('s').unwrap_or(candidate)
 }
 
 /// Levenshtein edit distance between two strings, used by [`suggest_known_keyword`].
@@ -1065,6 +1075,9 @@ mod tests {
             ("include", None),
             ("variants", None),
             ("fragment", None),
+            ("variant", None),
+            ("fragments", None),
+            ("includes", None),
         ];
         for (name, expected) in cases {
             assert_eq!(suggest_known_keyword(name), expected, "{name}");

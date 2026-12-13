@@ -11,7 +11,7 @@ use super::inspect::{build_driver_with_config, build_registry};
 use super::shared::{
     BlockSources, CatalogLoadRequest, ParseSeverities, QueryFileText, SchemaSource, config_dir,
     engine_to_sqruff_dialect, expand_blocks_lenient, lint_report, load_block_sources, load_catalog, resolve_globs,
-    validate_dialect, validate_schema_source,
+    split_query_blocks, validate_dialect, validate_schema_source,
 };
 use scythe_core::fragments::{FragmentLibrary, SourceFile};
 
@@ -290,6 +290,51 @@ fn sqruff_config_from_config(config_path: &str) -> Result<Option<scythe_lint::ty
     Ok(config.lint.and_then(|lc| lc.sqruff))
 }
 
+/// The fragments each of `files` sees, with the file's text stripped of its
+/// fragment definitions, or the error that makes them unresolvable.
+///
+/// All the files share their fragments, which is what `scythe lint
+/// queries.sql fragments.sql` needs. Two files may still define the same name
+/// when they belong to different `[[sql]]` blocks, and only one of them is
+/// linted per run of a hook; so when sharing everything fails, each query file
+/// sees only the fragments of the files without queries plus its own, and a
+/// name defined twice is an error for the files that would see both
+/// definitions.
+fn collect_explicit_fragments(
+    files: &[String],
+    texts: &[String],
+    dialect: scythe_core::dialect::SqlDialect,
+) -> Vec<Result<(FragmentLibrary, String), String>> {
+    let source = |index: usize| SourceFile {
+        path: files[index].as_str(),
+        text: texts[index].as_str(),
+    };
+    let all: Vec<SourceFile<'_>> = (0..files.len()).map(source).collect();
+    if let Ok((library, stripped)) = FragmentLibrary::collect(&all, dialect) {
+        return stripped.into_iter().map(|text| Ok((library.clone(), text))).collect();
+    }
+    let shared: Vec<usize> = (0..files.len())
+        .filter(|&index| split_query_blocks(&texts[index]).is_empty())
+        .collect();
+    (0..files.len())
+        .map(|index| {
+            let visible: Vec<SourceFile<'_>> = shared
+                .iter()
+                .copied()
+                .chain((!shared.contains(&index)).then_some(index))
+                .map(source)
+                .collect();
+            let position = visible.iter().position(|file| file.path == files[index]);
+            FragmentLibrary::collect(&visible, dialect)
+                .map(|(library, mut stripped)| {
+                    let own = position.map_or_else(|| texts[index].clone(), |at| stripped.swap_remove(at));
+                    (library, own)
+                })
+                .map_err(|error| error.message)
+        })
+        .collect()
+}
+
 /// Lint specific files using sqruff, plus scythe-native rules when
 /// `scythe.toml` (and a resolvable schema) is present alongside them -- see
 /// [`load_native_lint_context`].
@@ -347,20 +392,9 @@ fn lint_files(
         .iter()
         .map(|path| std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e)))
         .collect::<Result<Vec<_>, _>>()?;
-    let fragments = match &native {
-        Some(ctx) => {
-            let sources: Vec<SourceFile<'_>> = files
-                .iter()
-                .zip(&texts)
-                .map(|(path, text)| SourceFile {
-                    path: path.as_str(),
-                    text: text.as_str(),
-                })
-                .collect();
-            Some(FragmentLibrary::collect(&sources, ctx.sql_dialect)?)
-        }
-        None => None,
-    };
+    let fragments = native
+        .as_ref()
+        .map(|ctx| collect_explicit_fragments(files, &texts, ctx.sql_dialect));
 
     for (index, path) in files.iter().enumerate() {
         let sql = texts[index].as_str();
@@ -438,12 +472,26 @@ fn lint_files(
             // arbitrary SQL (a bare schema file, a snippet), and it must
             // keep doing that even when a `scythe.toml` happens to sit
             // alongside it.
-            let (library, stripped) = fragments
+            let fragments_of_file = fragments
                 .as_ref()
                 .expect("fragments are collected whenever a native lint context exists");
+            let (library, stripped) = match &fragments_of_file[index] {
+                Ok(visible) => visible,
+                Err(message) => {
+                    all_violations.push(unexaminable(
+                        path,
+                        "SC-PARSE01",
+                        ctx.parse_severities.unparseable,
+                        None,
+                        message.clone(),
+                        None,
+                    ));
+                    continue;
+                }
+            };
             let file = QueryFileText {
                 path: path.clone(),
-                content: stripped[index].clone(),
+                content: stripped.clone(),
             };
             let expanded = expand_blocks_lenient(library, &file, ctx.sql_dialect);
             // The error already names its file and line.

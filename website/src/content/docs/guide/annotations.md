@@ -431,12 +431,16 @@ generated function takes `status` and `tenant`.
   fragment definition (a duplicate name, a cycle, an unclosed fragment, an unused parameter) stops
   `generate`, `lint` and `audit` with the file and line of the definition. `scythe check` reports it as
   an `SC-PARSE01` finding too, skips the queries of that `[[sql]]` block (none can be expanded) and
-  carries on with the other blocks and the report, so `--output` still gets its file.
+  carries on with the other blocks and the report, so `--output` still gets its file. The skipped block
+  prints `skipped: fragment definition error.` instead of "All queries valid.", whatever severity
+  `SC-PARSE01` has, and is not verified with `--database-url`.
 - `scythe audit` expands fragments before running the security rules, so each query is examined as it
-  runs, and audits a `-- @variants` query as its first combination. Findings carry the lines of the
+  runs, and audits every combination of a `-- @variants` query. Findings carry the lines of the
   file as written. An unknown fragment or a bad `-- @include` stops the audit with the file and line.
 - `scythe lint queries.sql fragments.sql` shares the fragments of every file given, like
-  `scythe audit`; a file named alone sees only its own fragments.
+  `scythe audit`; a file named alone sees only its own fragments. When two of the files define the
+  same fragment name, each file with queries sees its own fragments and those of the files without
+  queries; a name defined in two files that one query would see is an `SC-PARSE01` finding on that file.
 - `scythe fmt` formats a query file as plain SQL, including the fragment definitions in it, and does not
   read the files under `fragments`.
 - Style linting with sqruff reads the query file as written, so a file with `-- @include` lines can
@@ -470,8 +474,8 @@ SELECT id, email FROM users ORDER BY {{order}} {{dir}} LIMIT $1;
 - The query rules of `scythe lint`, `scythe check` and `scythe generate --strict` run on every
   combination. A finding that every combination produces is reported once; one that only some produce
   is reported per combination with `(variant: order = email)` appended, so a rule that fires on a single
-  option is neither lost nor blamed on the whole query. `scythe audit` examines a variant query as its
-  first combination.
+  option is neither lost nor blamed on the whole query. `scythe audit` examines every combination too,
+  with the same reporting.
 - A variant becomes a function argument, so its name must differ, after case conversion, from the
   other variants, from the query's parameters and from the connection argument of the backend
   (`client`, `pool`, `db` or `conn`). Two queries in one output file must not produce the same

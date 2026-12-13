@@ -26,7 +26,7 @@ use scythe_lint::{
     register_user_rules,
 };
 
-use self::query_text::expand_for_audit;
+use self::query_text::{AuditText, expand_for_audit};
 use super::shared::{
     BlockSources, CatalogLoadRequest, LoadedCatalog, ParseSeverities, QueryFileText, SchemaSource, config_dir,
     load_block_sources, load_catalog, resolve_globs, validate_schema_source,
@@ -727,6 +727,10 @@ pub(crate) struct AuditRun<'a> {
 /// Audit one query file after fragment and variant expansion (see
 /// [`expand_for_audit`]); findings carry the lines of the file as written.
 ///
+/// Every combination of every `-- @variants` block is audited. A finding that
+/// every combination produces is reported once; one that only some produce
+/// carries ` (variant: <combination>)` in its message.
+///
 /// A bad `-- @include` is an error, as it is for `generate` and `check`: the
 /// block cannot be examined, and reporting a clean audit over it would hide
 /// that.
@@ -735,10 +739,40 @@ fn audit_query_file(
     file: &QueryFileText,
     run: &AuditRun<'_>,
 ) -> Result<Vec<Finding>, Box<dyn std::error::Error>> {
-    let audited = expand_for_audit(library, file, run.dialect)?;
-    Ok(run_security_rules_over_sql(&file.path, &audited.text, run, &|line| {
-        audited.original_line(line)
-    }))
+    let texts = expand_for_audit(library, file, run.dialect)?;
+    let per_text: Vec<(&AuditText, Vec<Finding>)> = texts
+        .iter()
+        .map(|audited| {
+            let findings =
+                run_security_rules_over_sql(&file.path, &audited.text, run, &|line| audited.original_line(line));
+            (audited, findings)
+        })
+        .collect();
+    Ok(merge_text_findings(&per_text))
+}
+
+/// Fold the findings of the per-combination texts: a finding (same rule, line
+/// and message) every text produced is kept once, any other is kept once per
+/// distinct combination of the variant block it is in, with that combination
+/// named in its message.
+fn merge_text_findings(per_text: &[(&AuditText, Vec<Finding>)]) -> Vec<Finding> {
+    let same = |a: &Finding, b: &Finding| a.rule_id == b.rule_id && a.line == b.line && a.message == b.message;
+    let mut merged: Vec<Finding> = Vec::new();
+    for (audited, findings) in per_text {
+        for finding in findings {
+            let in_every_text = per_text
+                .iter()
+                .all(|(_, other)| other.iter().any(|candidate| same(candidate, finding)));
+            let mut kept = finding.clone();
+            if !in_every_text && let Some(label) = finding.line.and_then(|line| audited.variant_label(line)) {
+                kept.message = format!("{} (variant: {label})", finding.message);
+            }
+            if !merged.iter().any(|seen| same(seen, &kept)) {
+                merged.push(kept);
+            }
+        }
+    }
+    merged
 }
 
 /// One statement [`parse_statements_lenient`] could not parse: its

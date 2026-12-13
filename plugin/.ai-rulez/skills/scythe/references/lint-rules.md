@@ -157,6 +157,7 @@ Severity values: `"error"` (fails findings checks), `"warn"` (reports only), `"o
 
 `SC-PARSE03` warns when an unrecognized annotation resembles a supported annotation.
 The supported annotations include `@fragment`, `@include` and `@variants`, so `-- @inlcude` and
-`-- @varients` get a suggestion instead of being read as custom annotations.
+`-- @varients` get a suggestion instead of being read as custom annotations. The singular or plural of
+those three (`@variant`, `@fragments`, `@includes`) is taken as a custom annotation and not flagged.
 It belongs to the default registry (unlike SC-PARSE01/02), and can be configured
 through `[lint.rules]` or `[lint.categories]`.

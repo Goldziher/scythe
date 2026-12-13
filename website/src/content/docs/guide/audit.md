@@ -33,8 +33,10 @@ Exit codes:
 Query files that use [`-- @fragment` / `-- @include`](/guide/annotations/#fragment-and-include) are audited
 after expansion, so the rules see the SQL each query runs: a fragment's SQL is examined once per query
 that includes it, and the `fragments` files of a `[[sql]]` block are read. A query that declares
-`-- @variants` is audited as its first combination. A finding reports the line of the statement in the
-file as written. With explicit files (`scythe audit queries.sql fragments.sql`), fragments defined in any
+`-- @variants` is audited on every combination, so a finding that only one option produces (a table
+name that is a PII table, a `FOR UPDATE` lock) is not missed. A finding every combination produces is
+reported once; one that only some produce carries `(variant: <combination>)` in its message. A finding
+reports the line of the statement in the file as written. With explicit files (`scythe audit queries.sql fragments.sql`), fragments defined in any
 of the files are visible to all of them. An unknown fragment or a bad `-- @include` stops the audit with the
 file and line, because the query cannot be examined.
 

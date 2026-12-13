@@ -2099,9 +2099,9 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         // A fragment definition that cannot be used (a duplicate, a cycle, an
         // unclosed body) leaves this block's queries without a library to
         // expand against, so none of them can be examined: that is one
-        // finding, the block's queries and provenance are skipped, and the
-        // run goes on with the other blocks and the report, as it does for a
-        // query that does not parse. A file that cannot be read or a glob that
+        // finding, the block is skipped (no verification, no "All queries
+        // valid."), and the run goes on with the other blocks and the report,
+        // as it does for a query that does not parse. A file that cannot be read or a glob that
         // matches nothing is still a failed run.
         let block_sources = match load_block_sources(
             &sql_config.name,
@@ -2110,7 +2110,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             base_dir,
             dialect,
         ) {
-            Ok(loaded) => Some(loaded.sources),
+            Ok(loaded) => loaded.sources,
             Err(error) => match error.downcast_ref::<FragmentDefinitionError>() {
                 Some(definition) => {
                     all_violations.push(QueryViolation {
@@ -2119,16 +2119,15 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                         severity: parse_severities.unparseable,
                         message: definition.to_string(),
                     });
-                    None
+                    eprintln!("[{}] skipped: fragment definition error.", sql_config.name);
+                    continue;
                 }
                 None => return Err(error),
             },
         };
         let mut all_query_blocks: Vec<LocatedBlock> = Vec::new();
-        for (sources, file) in block_sources
-            .iter()
-            .flat_map(|sources| sources.files.iter().map(move |file| (sources, file)))
-        {
+        for file in &block_sources.files {
+            let sources = &block_sources;
             if has_unannotated_sql(&file.content) {
                 return Err(format!(
                     "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
@@ -2299,15 +2298,13 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         // plain `Vec` precisely so it cannot abort the run before
         // `emit_findings` below and take every other block's findings with
         // it. See its doc comment.
-        if block_sources.is_some() {
-            all_violations.extend(verify_provenance(
-                sql_config,
-                &catalog,
-                &queries_fingerprint,
-                base_dir,
-                provenance_severities,
-            ));
-        }
+        all_violations.extend(verify_provenance(
+            sql_config,
+            &catalog,
+            &queries_fingerprint,
+            base_dir,
+            provenance_severities,
+        ));
 
         // Printed only when this block produced no error-severity finding
         // -- previously printed unconditionally, so `[main] All queries

@@ -341,6 +341,32 @@ fn check_reports_a_bad_include_as_a_finding_and_keeps_checking_the_rest() {
 }
 
 #[test]
+fn check_with_a_downgraded_definition_error_skips_the_block_without_a_clean_message() {
+    let dir = TempDir::new().unwrap();
+    let queries = format!("{VISIBLE_TO}\n{VISIBLE_TO}\n{LIST_POSTS}");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", &queries)],
+    );
+    append_to_config(&config, "\n[lint.rules]\n\"SC-PARSE01\" = \"warn\"\n");
+
+    let output = scythe_args(&["check", "--format", "json"], &config);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        stderr.contains("[main] skipped: fragment definition error."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("All queries valid."), "{stderr}");
+    assert!(!stderr.contains("Checking 0 queries"), "{stderr}");
+    assert_eq!(messages_of(&json_findings(&output), "SC-PARSE01").len(), 1);
+}
+
+#[test]
 fn variants_generate_one_function_that_selects_among_fixed_sql() {
     let dir = TempDir::new().unwrap();
     let config = project(
@@ -825,6 +851,60 @@ fn lint_of_explicit_files_shares_fragments_across_all_of_them() {
 }
 
 #[test]
+fn lint_of_explicit_files_lets_unrelated_query_files_define_the_same_fragment() {
+    let dir = TempDir::new().unwrap();
+    let first = format!("{VISIBLE_TO}{LIST_POSTS}");
+    let second = format!("{VISIBLE_TO}{}", LIST_POSTS.replace("ListPosts", "ListMorePosts"));
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["a.sql"],
+        &[],
+        &[("a.sql", &first), ("b.sql", &second)],
+    );
+    let a = dir.path().join("a.sql");
+    let b = dir.path().join("b.sql");
+
+    let output = lint_json(&config, &[a.as_path(), b.as_path()]);
+
+    let text = output_text(&output);
+    assert_eq!(
+        messages_of(&json_findings(&output), "SC-PARSE01"),
+        Vec::<String>::new(),
+        "{text}"
+    );
+    assert!(text.contains("[native] checked 2 query(ies) against"), "{text}");
+}
+
+#[test]
+fn lint_of_explicit_files_rejects_a_fragment_defined_in_the_file_and_in_a_fragments_file() {
+    let dir = TempDir::new().unwrap();
+    let queries = format!("{VISIBLE_TO}{LIST_POSTS}");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &["fragments.sql"],
+        &[("fragments.sql", VISIBLE_TO), ("queries.sql", &queries)],
+    );
+    let queries_path = dir.path().join("queries.sql");
+    let fragments_path = dir.path().join("fragments.sql");
+
+    let output = lint_json(&config, &[fragments_path.as_path(), queries_path.as_path()]);
+
+    assert_eq!(
+        messages_of(&json_findings(&output), "SC-PARSE01"),
+        vec![format!(
+            "{q}:1: fragment \"visible_to\" is already defined at {f}:1 \u{2014} no lint rule could examine it",
+            q = queries_path.display(),
+            f = fragments_path.display()
+        )],
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[test]
 fn lint_evaluates_the_rules_on_every_variant_combination() {
     let dir = TempDir::new().unwrap();
     let config = project(
@@ -1146,6 +1226,40 @@ fn audit_of_explicit_files_expands_fragments_defined_in_another_file() {
 
     assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(audit_findings(&output), expected_audit_findings());
+}
+
+#[test]
+fn audit_reports_a_finding_only_a_later_variant_combination_produces_with_that_combination() {
+    let dir = TempDir::new().unwrap();
+    let queries = format!(
+        "{AUDITED_QUERIES}\n-- @name ListRows\n-- @returns :many\n-- @variants tbl = posts | users\nSELECT * FROM {{{{tbl}}}};\n"
+    );
+    let statement_line = queries
+        .lines()
+        .position(|line| line.starts_with("SELECT * FROM"))
+        .unwrap() as u64
+        + 1;
+    let config = audited_project(dir.path(), &[("fragments.sql", MATCHING), ("queries.sql", &queries)]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args(["audit", "--config", config.to_str().unwrap(), "--format", "json"])
+        .output()
+        .expect("run scythe audit");
+
+    let pii: Vec<_> = audit_findings(&output)
+        .into_iter()
+        .filter(|(rule, _, _)| rule == "SC-SEC07")
+        .collect();
+    assert_eq!(
+        pii,
+        vec![(
+            "SC-SEC07".to_string(),
+            statement_line,
+            "SELECT * from `users` includes sensitive column `email` (matches pattern `email`) \u{2014} list columns \
+             explicitly to avoid leaking PII (variant: tbl = users)"
+                .to_string()
+        )]
+    );
 }
 
 #[test]

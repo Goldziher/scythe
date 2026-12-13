@@ -10,10 +10,9 @@ pub enum SqlDialect {
     Snowflake,
 }
 
-/// Engine names that are PostgreSQL or speak its wire protocol and SQL
-/// (CockroachDB). `duckdb` and `redshift` parse as PostgreSQL but are not here:
-/// they lack PostgreSQL features such as `json_agg`.
-const POSTGRESQL_ENGINES: [&str; 5] = ["postgresql", "postgres", "pg", "cockroachdb", "crdb"];
+/// Engines that parse as PostgreSQL without being PostgreSQL or wire-compatible with
+/// it: they lack PostgreSQL features such as `json_agg`.
+const POSTGRESQL_PARSING_ONLY_ENGINES: [&str; 2] = ["duckdb", "redshift"];
 
 /// Every engine name that parses as [`SqlDialect::PostgreSQL`]: PostgreSQL and its
 /// wire-compatible engines plus `duckdb` and `redshift`. These are the engines whose
@@ -30,7 +29,7 @@ pub const POSTGRESQL_DIALECT_ENGINES: [&str; 7] = [
 
 /// Whether `engine` is PostgreSQL proper or a wire-compatible engine.
 pub fn is_postgresql_engine(engine: &str) -> bool {
-    POSTGRESQL_ENGINES.contains(&engine)
+    POSTGRESQL_DIALECT_ENGINES.contains(&engine) && !POSTGRESQL_PARSING_ONLY_ENGINES.contains(&engine)
 }
 
 impl SqlDialect {
