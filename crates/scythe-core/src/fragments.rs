@@ -27,14 +27,10 @@
 use std::collections::BTreeMap;
 
 use crate::SqlDialect;
+use crate::dialect::POSTGRESQL_DIALECT_ENGINES;
 use crate::errors::ScytheError;
-use crate::parser::{is_known_annotation_keyword, read_annotation};
+use crate::parser::read_annotation;
 use crate::sql_scan::{SqlSpanKind, is_identifier, is_identifier_char, tokenize_sql};
-
-/// The engines whose queries take `$N` placeholders, and so the only ones a
-/// fragment with parameters can be included on. They are exactly the engines
-/// whose [`SqlDialect`] is [`SqlDialect::PostgreSQL`].
-pub const NUMBERED_PLACEHOLDER_ENGINES: [&str; 4] = ["postgresql", "cockroachdb", "redshift", "duckdb"];
 
 /// One file's path (for messages) and text.
 #[derive(Debug, Clone, Copy)]
@@ -115,7 +111,7 @@ impl FragmentLibrary {
     /// numbered parameter is declared with an injected `-- @param $N name` so
     /// the generated argument carries the fragment's name. Parameters need a
     /// numbered-placeholder engine, so a fragment that declares any is
-    /// rejected unless the engine is one of [`NUMBERED_PLACEHOLDER_ENGINES`]
+    /// rejected unless the engine is one of [`POSTGRESQL_DIALECT_ENGINES`]
     /// (every engine whose [`SqlDialect`] is PostgreSQL's).
     pub fn expand_block(&self, block: &BlockSource<'_>, dialect: SqlDialect) -> Result<String, ScytheError> {
         let operands: Vec<Option<&str>> = live_annotations(block.text, dialect)
@@ -172,7 +168,7 @@ impl FragmentLibrary {
                     "fragment \"{operand}\" takes parameters ({}), which need `$N` placeholders; only the \
                      engines {} support them. Use a fragment without parameters on this engine",
                     fragment.params.join(", "),
-                    NUMBERED_PLACEHOLDER_ENGINES.join(", ")
+                    POSTGRESQL_DIALECT_ENGINES.join(", ")
                 ),
             ));
         }
@@ -301,8 +297,8 @@ fn start_definition(
 }
 
 /// Handle a line inside the open `definition`: `-- @end` closes and records it,
-/// an include or SQL line extends its body, a query annotation (any keyword the
-/// query parser reads) is an error, and any other `-- @word` line is a plain comment.
+/// an include or SQL line extends its body, and any other `-- @word` line is an
+/// error: after expansion it would be a live annotation of every including query.
 /// Returns the definition when it is still open.
 fn read_body_line(
     path: &str,
@@ -336,19 +332,15 @@ fn read_body_line(
                 definition.name, definition.line
             ),
         )),
-        other if is_known_annotation_keyword(other) => Err(at(
+        other => Err(at(
             path,
             line_no,
             format!(
                 "annotation `@{other}` is not allowed inside fragment \"{}\" (opened at line {}); a fragment \
-                 holds SQL, comments and `-- @include` lines, and ends at `-- @end`",
+                 holds SQL, plain comments and `-- @include` lines, and ends at `-- @end`",
                 definition.name, definition.line
             ),
         )),
-        _ => {
-            definition.body.push(BodyLine::Sql(line.to_string()));
-            Ok(Some(definition))
-        }
     }
 }
 
@@ -774,25 +766,34 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_annotation_word_inside_a_fragment_is_a_plain_comment() {
-        let library = library("-- @fragment f\n-- @todo tidy this\nx = 1\n-- @end");
+    fn a_plain_comment_inside_a_fragment_is_kept() {
+        let library = library("-- @fragment f\n-- tidy this up\nx = 1\n-- @end");
         let block = "-- @name Q\n-- @returns :one\n-- @include f\n";
         assert_eq!(
             expand(&library, block, PG).unwrap(),
-            "-- @name Q\n-- @returns :one\n-- @todo tidy this\nx = 1"
+            "-- @name Q\n-- @returns :one\n-- tidy this up\nx = 1"
         );
     }
 
     #[test]
-    fn a_known_query_annotation_inside_a_fragment_is_rejected() {
-        for keyword in ["returns :one", "param $1 id", "optional id", "type id = int32"] {
+    fn any_annotation_inside_a_fragment_is_rejected() {
+        let keywords = [
+            "returns :one",
+            "param $1 id",
+            "optional id",
+            "type id = int32",
+            "variants o = a | b",
+            "owner team",
+            "todo tidy this",
+        ];
+        for keyword in keywords {
             let text = format!("-- @fragment f\n-- @{keyword}\nx = 1\n-- @end");
             let word = keyword.split(' ').next().unwrap();
             assert_eq!(
                 collect_error(&[file("f.sql", &text)]),
                 format!(
                     "f.sql:2: annotation `@{word}` is not allowed inside fragment \"f\" (opened at line 1); a \
-                     fragment holds SQL, comments and `-- @include` lines, and ends at `-- @end`"
+                     fragment holds SQL, plain comments and `-- @include` lines, and ends at `-- @end`"
                 )
             );
         }
@@ -1029,7 +1030,10 @@ mod tests {
         let block = "-- @name Q\n-- @returns :many\nSELECT 1 WHERE\n-- @include visible_to\n;";
         let cases = [
             ("postgresql", true),
+            ("postgres", true),
+            ("pg", true),
             ("cockroachdb", true),
+            ("crdb", true),
             ("redshift", true),
             ("duckdb", true),
             ("mysql", false),
@@ -1042,8 +1046,8 @@ mod tests {
             let dialect = SqlDialect::from_str(engine).unwrap();
             assert_eq!(expand(&library, block, dialect).is_ok(), accepted, "{engine}");
         }
-        for engine in NUMBERED_PLACEHOLDER_ENGINES {
-            assert_eq!(SqlDialect::from_str(engine), Some(PG), "{engine}");
+        for engine in POSTGRESQL_DIALECT_ENGINES {
+            assert!(cases.contains(&(engine, true)), "{engine}");
         }
     }
 
@@ -1054,8 +1058,8 @@ mod tests {
         assert_eq!(
             expand(&library, block, SqlDialect::MySQL).unwrap_err().message,
             "q.sql:13: fragment \"visible_to\" takes parameters (tenant), which need `$N` placeholders; only the \
-             engines postgresql, cockroachdb, redshift, duckdb support them. Use a fragment without parameters on \
-             this engine"
+             engines postgresql, postgres, pg, cockroachdb, crdb, duckdb, redshift support them. Use a fragment \
+             without parameters on this engine"
         );
     }
 

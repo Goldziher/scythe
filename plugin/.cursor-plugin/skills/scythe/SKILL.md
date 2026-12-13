@@ -7,7 +7,7 @@ license: MIT
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
 Content-Hash: blake3:827666cedaea7631e4fd957952889b0f7de06c9ffd5cc4ceebf34127eb261c40
-Source-Hash: blake3:ca38250649ca00afb079985d43e35ef49dea37d07370d31523bf5b5a2305fc6d
+Source-Hash: blake3:553b99d4aa7212112941a64b507e1fdd0700ef64423a3fb602697daafe65f3d6
 Schema-Version: v1
 -->
 

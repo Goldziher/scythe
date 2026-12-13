@@ -2,11 +2,14 @@ use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use scythe_core::analyzer::AnalyzedQuery;
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::errors::ScytheError;
 use scythe_core::fragments::{BlockSource, FragmentLibrary, SourceFile};
-use scythe_core::variants::uses_variants;
+use scythe_core::parser::{Query, parse_sql_statement};
+use scythe_core::variants::{self, uses_variants};
+use scythe_lint::{LintContext, LintEngine, LintReport, QueryViolation, Severity, Violation};
 use serde::Deserialize;
 
 const EXECUTABLE_SCHEMA_ENGINES: &[&str] = &["sqlite", "sqlite3", "duckdb"];
@@ -219,6 +222,50 @@ impl LocatedBlock {
     }
 }
 
+/// A fragment definition that cannot be used: a duplicate, a cycle, an unclosed
+/// or empty body, a stray annotation, or a query declared in a file listed only
+/// under `fragments`. The message starts with the `path:line:` of the fault.
+///
+/// Distinct from a read or glob failure so `check` can report it as a finding
+/// and carry on, where every other command stops.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FragmentDefinitionError(pub String);
+
+impl fmt::Display for FragmentDefinitionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FragmentDefinitionError {}
+
+/// The files of one `[[sql]]` block, read: the resolved `queries` paths and the
+/// fragments and query text they hold.
+#[derive(Debug)]
+pub struct BlockSources {
+    pub query_files: Vec<String>,
+    pub sources: QuerySources,
+}
+
+/// Resolve the `queries` and `fragments` globs of the `[[sql]]` block `name`
+/// against `base_dir` and read them (see [`load_query_sources`]). The one place
+/// that turns a block's globs into query text, so `generate`, `check`, `lint`
+/// and `audit` cannot drift apart.
+///
+/// A fragment definition that cannot be used is a [`FragmentDefinitionError`].
+pub fn load_block_sources(
+    name: &str,
+    queries: &[String],
+    fragments: &[String],
+    base_dir: &Path,
+    dialect: SqlDialect,
+) -> Result<BlockSources, Box<dyn std::error::Error>> {
+    let query_files = resolve_globs(queries, base_dir, &format!("[{name}] queries"))?;
+    let fragment_files = resolve_globs(fragments, base_dir, &format!("[{name}] fragments"))?;
+    let sources = load_query_sources(&query_files, &fragment_files, dialect)?;
+    Ok(BlockSources { query_files, sources })
+}
+
 /// Read the `queries` files and the `fragments` files of one `[[sql]]` block
 /// and collect every fragment they define.
 ///
@@ -250,15 +297,16 @@ pub fn load_query_sources(
             text: text.as_str(),
         })
         .collect();
-    let (library, mut stripped) = FragmentLibrary::collect(&sources, dialect)?;
+    let (library, mut stripped) =
+        FragmentLibrary::collect(&sources, dialect).map_err(|error| FragmentDefinitionError(error.message))?;
     let fragment_stripped = stripped.split_off(query_files.len());
     for (path, content) in fragment_only.iter().zip(&fragment_stripped) {
         if let Some((line, block)) = split_query_blocks(content).first() {
-            return Err(format!(
+            return Err(FragmentDefinitionError(format!(
                 "{path}:{line}: a file listed under `fragments` may only hold `-- @fragment` definitions, but it \
                  declares the query `{}`; move the query to a `queries` file",
                 block.lines().next().unwrap_or_default().trim()
-            )
+            ))
             .into());
         }
     }
@@ -336,6 +384,112 @@ pub fn expanded_query_blocks(
         Some(error) => Err(error),
         None => Ok(blocks),
     }
+}
+
+/// The query rules' findings for one analyzed query, evaluated on every
+/// combination of its `-- @variants` (each is a complete statement the generated
+/// code can run) or on its one statement when it declares none.
+///
+/// A finding that every combination produces is reported once. One that only
+/// some combinations produce is reported per combination, with the combination
+/// named, so a rule that fires on a single option is neither lost nor
+/// attributed to the whole query.
+///
+/// The combination count is already bounded by
+/// [`scythe_core::variants::MAX_VARIANT_COMBINATIONS`] when the query is parsed.
+pub fn query_rule_violations(
+    engine: &LintEngine,
+    parsed: &Query,
+    analyzed: &AnalyzedQuery,
+    catalog: &Catalog,
+    dialect: SqlDialect,
+) -> Result<Vec<(Violation, Severity)>, ScytheError> {
+    let run = |sql: &str, stmt: &sqlparser::ast::Statement| {
+        engine.check_query(&LintContext {
+            sql,
+            stmt,
+            analyzed,
+            catalog,
+            annotations: &parsed.annotations,
+            dialect,
+        })
+    };
+    let Some(template) = &parsed.variants else {
+        return Ok(run(&parsed.sql, &parsed.stmt));
+    };
+    let mut per_combination = Vec::new();
+    for choice in variants::combinations(&template.specs) {
+        let label = variants::describe(&template.specs, &choice);
+        let raw = variants::expand(&template.raw_sql, template.dialect, &template.specs, &choice);
+        let (sql, stmt) = parse_sql_statement(&raw, &template.dialect)
+            .map_err(|error| ScytheError::new(error.code, format!("variant ({label}): {}", error.message)))
+            .map_err(|error| error.in_query(&parsed.name))?;
+        per_combination.push((label, run(&sql, &stmt)));
+    }
+    Ok(merge_combination_violations(per_combination))
+}
+
+/// Fold per-combination findings: one finding that every combination produced
+/// is kept once, any other is kept per combination with ` (variant: <label>)`
+/// appended to its message.
+fn merge_combination_violations(
+    per_combination: Vec<(String, Vec<(Violation, Severity)>)>,
+) -> Vec<(Violation, Severity)> {
+    let in_every_combination = |violation: &Violation| {
+        per_combination.iter().all(|(_, found)| {
+            found
+                .iter()
+                .any(|(other, _)| other.rule_id == violation.rule_id && other.message == violation.message)
+        })
+    };
+    let mut merged: Vec<(Violation, Severity)> = Vec::new();
+    for (label, found) in &per_combination {
+        for (violation, severity) in found {
+            if in_every_combination(violation) {
+                let already = merged
+                    .iter()
+                    .any(|(seen, _)| seen.rule_id == violation.rule_id && seen.message == violation.message);
+                if !already {
+                    merged.push((violation.clone(), *severity));
+                }
+            } else {
+                let mut named = violation.clone();
+                named.message = format!("{} (variant: {label})", violation.message);
+                merged.push((named, *severity));
+            }
+        }
+    }
+    merged
+}
+
+/// The lint report of `queries` against `catalog`: [`LintEngine::build_report`]
+/// with each query's rules evaluated per variant combination (see
+/// [`query_rule_violations`]), the duplicate-name check over the queries (a
+/// variant query is one name, not one per combination) and the catalog rules.
+pub fn lint_report<'a>(
+    engine: &LintEngine,
+    queries: impl IntoIterator<Item = (&'a Query, &'a AnalyzedQuery)>,
+    catalog: &Catalog,
+    dialect: SqlDialect,
+) -> Result<LintReport, ScytheError> {
+    let mut report = engine.build_report(std::iter::empty(), catalog);
+    let catalog_violations = std::mem::take(&mut report.violations);
+    let mut names: Vec<&str> = Vec::new();
+    for (parsed, analyzed) in queries {
+        names.push(analyzed.name.as_str());
+        for (violation, severity) in query_rule_violations(engine, parsed, analyzed, catalog, dialect)? {
+            report.violations.push(QueryViolation {
+                query_name: analyzed.name.clone(),
+                rule_id: violation.rule_id,
+                severity,
+                message: violation.message,
+            });
+        }
+    }
+    report.queries_checked = names.len();
+    report.violations.extend(engine.check_duplicate_query_names(names));
+    report.violations.extend(catalog_violations);
+    Ok(report)
 }
 
 /// Whether `content` has SQL text that [`split_query_blocks`] would silently
@@ -1182,6 +1336,155 @@ mod tests {
                 "{fragments}:4: a file listed under `fragments` may only hold `-- @fragment` definitions, but it \
                  declares the query `-- @name Stray`; move the query to a `queries` file"
             )
+        );
+    }
+
+    fn finding(rule: &'static str, message: &str) -> (Violation, Severity) {
+        (
+            Violation {
+                rule_id: Cow::Borrowed(rule),
+                message: message.to_string(),
+                fix: None,
+            },
+            Severity::Warn,
+        )
+    }
+
+    fn rendered(violations: Vec<(Violation, Severity)>) -> Vec<(String, String)> {
+        violations
+            .into_iter()
+            .map(|(violation, _)| (violation.rule_id.to_string(), violation.message))
+            .collect()
+    }
+
+    #[test]
+    fn a_finding_every_combination_produces_is_reported_once_and_unnamed() {
+        let merged = merge_combination_violations(vec![
+            ("order = a".to_string(), vec![finding("SC-X01", "same")]),
+            ("order = b".to_string(), vec![finding("SC-X01", "same")]),
+        ]);
+
+        assert_eq!(rendered(merged), vec![("SC-X01".to_string(), "same".to_string())]);
+    }
+
+    #[test]
+    fn a_finding_only_some_combinations_produce_is_named_per_combination() {
+        let merged = merge_combination_violations(vec![
+            ("order = a".to_string(), vec![finding("SC-X01", "same")]),
+            (
+                "order = b".to_string(),
+                vec![finding("SC-X01", "same"), finding("SC-X02", "only b")],
+            ),
+            (
+                "order = c".to_string(),
+                vec![finding("SC-X01", "same"), finding("SC-X02", "only c")],
+            ),
+        ]);
+
+        assert_eq!(
+            rendered(merged),
+            vec![
+                ("SC-X01".to_string(), "same".to_string()),
+                ("SC-X02".to_string(), "only b (variant: order = b)".to_string()),
+                ("SC-X02".to_string(), "only c (variant: order = c)".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_message_that_differs_per_combination_is_never_merged() {
+        let merged = merge_combination_violations(vec![
+            ("o = a".to_string(), vec![finding("SC-X01", "table a")]),
+            ("o = b".to_string(), vec![finding("SC-X01", "table b")]),
+        ]);
+
+        assert_eq!(
+            rendered(merged),
+            vec![
+                ("SC-X01".to_string(), "table a (variant: o = a)".to_string()),
+                ("SC-X01".to_string(), "table b (variant: o = b)".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_findings_in_any_combination_stay_empty() {
+        let merged = merge_combination_violations(vec![
+            ("o = a".to_string(), Vec::new()),
+            ("o = b".to_string(), Vec::new()),
+        ]);
+
+        assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn a_definition_error_is_distinguishable_from_a_read_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let queries = directory.path().join("queries.sql");
+        std::fs::write(&queries, "-- @fragment f\nx = 1\n").unwrap();
+        let patterns = vec!["queries.sql".to_string()];
+
+        let error = load_block_sources("main", &patterns, &[], directory.path(), SqlDialect::PostgreSQL)
+            .expect_err("an unclosed fragment is an error");
+
+        assert_eq!(
+            error.downcast_ref::<FragmentDefinitionError>(),
+            Some(&FragmentDefinitionError(format!(
+                "{}:1: fragment \"f\" is never closed; end it with `-- @end`",
+                queries.display()
+            )))
+        );
+
+        let missing = load_block_sources(
+            "main",
+            &["missing.sql".to_string()],
+            &[],
+            directory.path(),
+            SqlDialect::PostgreSQL,
+        )
+        .expect_err("a glob that matches nothing is an error");
+        assert!(missing.downcast_ref::<FragmentDefinitionError>().is_none());
+    }
+
+    #[test]
+    fn load_block_sources_resolves_both_globs_relative_to_the_config_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("queries.sql"),
+            "-- @name A\n-- @returns :one\n-- @include live\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("fragments.sql"),
+            "-- @fragment live\ndeleted_at IS NULL\n-- @end\n",
+        )
+        .unwrap();
+
+        let loaded = load_block_sources(
+            "main",
+            &["queries.sql".to_string()],
+            &["fragments.sql".to_string()],
+            directory.path(),
+            SqlDialect::PostgreSQL,
+        )
+        .expect("both files load");
+
+        assert_eq!(
+            loaded.query_files,
+            vec![directory.path().join("queries.sql").display().to_string()]
+        );
+        let block = BlockSource {
+            path: "q.sql",
+            line: 1,
+            text: "-- @name B\n-- @returns :one\n-- @include live",
+        };
+        assert_eq!(
+            loaded
+                .sources
+                .library
+                .expand_block(&block, SqlDialect::PostgreSQL)
+                .unwrap(),
+            "-- @name B\n-- @returns :one\ndeleted_at IS NULL"
         );
     }
 }

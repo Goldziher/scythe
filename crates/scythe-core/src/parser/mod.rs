@@ -142,6 +142,12 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "nullable_elements",
 ];
 
+/// Keywords read before the query parser runs (fragment expansion and `@variants`), so a
+/// misspelling of one is as silent as a misspelled native keyword. They are only typo
+/// candidates: [`is_known_annotation_keyword`] does not list them. `@end` is left out because
+/// it is short enough to be within edit distance 2 of unrelated custom names (`id`, `and`).
+const STRUCTURAL_KEYWORD_TYPO_CANDIDATES: &[&str] = &["fragment", "include", "variants"];
+
 /// Whether `keyword` (lowercased, without the `@`) is one of the annotation keywords the
 /// parser recognises natively, as opposed to a custom annotation.
 pub fn is_known_annotation_keyword(keyword: &str) -> bool {
@@ -176,6 +182,7 @@ const ANNOTATION_TYPO_DISTANCE_THRESHOLD: usize = 2;
 fn suggest_known_keyword(name: &str) -> Option<&'static str> {
     KNOWN_ANNOTATION_KEYWORDS
         .iter()
+        .chain(STRUCTURAL_KEYWORD_TYPO_CANDIDATES)
         .map(|&candidate| (candidate, annotation_levenshtein_distance(name, candidate)))
         .filter(|&(_, distance)| (1..=ANNOTATION_TYPO_DISTANCE_THRESHOLD).contains(&distance))
         .min_by_key(|&(_, distance)| distance)
@@ -1050,6 +1057,21 @@ mod tests {
     }
 
     #[test]
+    fn misspelled_structural_keywords_get_a_suggestion() {
+        let cases = [
+            ("inlcude", Some("include")),
+            ("varients", Some("variants")),
+            ("fragmnt", Some("fragment")),
+            ("include", None),
+            ("variants", None),
+            ("fragment", None),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(suggest_known_keyword(name), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn test_basic_parse() {
         let input = "-- @name GetUsers\n-- @returns :many\nSELECT * FROM users;";
         let q = parse(input).unwrap();
@@ -1270,6 +1292,28 @@ SELECT id, name, email FROM users WHERE id = $1";
         assert!(q.annotations.nullable_overrides.is_empty());
         assert!(q.annotations.optional_params.is_empty());
         assert!(q.annotations.nonnull_overrides.is_empty());
+    }
+
+    /// A misspelled `@include` or `@variants` survives expansion as a custom annotation, so it
+    /// must carry a suggestion for the lint warning.
+    #[test]
+    fn test_misspelled_structural_annotations_are_flagged() {
+        let input = "-- @name GetUser
+-- @returns :one
+-- @inlcude visible
+-- @varients order = a | b
+SELECT id FROM users";
+        let q = parse(input).unwrap();
+        let suggestions: Vec<(&str, Option<&str>)> = q
+            .annotations
+            .custom
+            .iter()
+            .map(|annotation| (annotation.name.as_str(), annotation.suggested_keyword.as_deref()))
+            .collect();
+        assert_eq!(
+            suggestions,
+            vec![("inlcude", Some("include")), ("varients", Some("variants"))]
+        );
     }
 
     /// A genuinely consumer-defined annotation vocabulary (`@http`, `@http_auth`, ...) must not

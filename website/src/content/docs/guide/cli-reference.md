@@ -58,7 +58,8 @@ Every `[[sql]]` block is analyzed and checked before any output is written, and 
 blocks are reported together. Only error-severity findings fail the run, and the exit code is 2,
 the code `scythe check` uses for findings (exit 1 stays reserved for an operational failure). Set a
 rule's severity under `[lint.rules]` to choose what counts, for example `"SC-S01" = "warn"` to allow
-an `UPDATE` without `WHERE`.
+an `UPDATE` without `WHERE`. A [`-- @variants`](/guide/annotations/#variants) query is checked on every
+combination, and a finding only some combinations produce names the combination.
 
 ### check
 
@@ -83,6 +84,13 @@ Exits with code 2 when any error-severity finding is present (unless `--exit-zer
 only on operational failure — an unreadable config, unparseable SQL, or an I/O error. Warnings never
 affect the exit code. The split lets CI distinguish "your schema drifted" from "your config is
 missing"; before 0.14.0 both exited 1. Same convention as `scythe audit` and `scythe inspect`.
+
+Fragments and variants: an unknown fragment or a bad `-- @include` in a query is an `SC-PARSE01`
+finding and the rest of the file is still checked. A fragment definition that cannot be used (a
+duplicate, a cycle, an unclosed body) is one `SC-PARSE01` finding for its `[[sql]]` block, whose queries
+are then skipped; the other blocks and the report (`--output`) are unaffected. The query rules run on
+every combination of a `-- @variants` query, naming the combination when only some produce a finding. See
+[@fragment and @include](/guide/annotations/#fragment-and-include).
 
 #### Provenance verification
 

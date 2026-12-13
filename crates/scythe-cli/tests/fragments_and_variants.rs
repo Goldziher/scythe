@@ -82,6 +82,71 @@ fn generated(dir: &Path, file: &str) -> String {
     std::fs::read_to_string(dir.join("gen").join(file)).expect("generated output")
 }
 
+/// Run `scythe <args...> --config <config>`.
+fn scythe_args(args: &[&str], config_path: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args(args)
+        .args(["--config", config_path.to_str().unwrap()])
+        .output()
+        .expect("run scythe")
+}
+
+/// Run `scythe lint --format json --config <config> <files...>`.
+fn lint_json(config_path: &Path, files: &[&Path]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args(["lint", "--format", "json", "--config", config_path.to_str().unwrap()])
+        .args(files)
+        .output()
+        .expect("run scythe lint")
+}
+
+/// The findings of the JSON report on stdout.
+fn json_findings(output: &Output) -> Vec<serde_json::Value> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    report.as_array().expect("a JSON array").clone()
+}
+
+/// The messages of the findings of rule `rule_id`, in report order.
+fn messages_of(findings: &[serde_json::Value], rule_id: &str) -> Vec<String> {
+    findings
+        .iter()
+        .filter(|finding| finding["rule_id"] == rule_id)
+        .map(|finding| finding["message"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Append `text` to the config (a `[lint.rules]` table, for instance).
+fn append_to_config(config_path: &Path, text: &str) {
+    let mut config = std::fs::read_to_string(config_path).unwrap();
+    config.push_str(text);
+    std::fs::write(config_path, config).unwrap();
+}
+
+const ORDERED_POSTS: &str = "\
+-- @name ListPostsOrdered\n\
+-- @returns :many\n\
+-- @variants order = created_at | title\n\
+SELECT id, title FROM posts\n\
+WHERE\n\
+-- @include visible_to\n\
+ORDER BY {{order}};\n";
+
+/// One option adds an `ORDER BY` without a `LIMIT` (`SC-P01`), the other does not.
+const ORDER_ON_ONE_OPTION: &str = "\
+-- @name ListEmails\n\
+-- @returns :many\n\
+-- @variants tail = GROUP BY id | ORDER BY email\n\
+SELECT id FROM users {{tail}};\n";
+
+const ORDER_ON_EVERY_OPTION: &str = "\
+-- @name ListEmails\n\
+-- @returns :many\n\
+-- @variants dir = ASC | DESC\n\
+SELECT id FROM users ORDER BY email {{dir}};\n";
+
+const ORDER_WITHOUT_LIMIT: &str = "ORDER BY without LIMIT \u{2014} consider adding LIMIT";
+
 #[test]
 fn an_include_expands_into_the_generated_sql_and_names_the_parameter() {
     let dir = TempDir::new().unwrap();
@@ -261,12 +326,18 @@ fn check_reports_a_bad_include_as_a_finding_and_keeps_checking_the_rest() {
         &[("queries.sql", &queries)],
     );
 
-    let output = scythe("check", &config);
+    let output = scythe_args(&["check", "--format", "json"], &config);
 
-    let text = output_text(&output);
-    assert!(!output.status.success(), "{text}");
-    assert!(text.contains("SC-PARSE01"), "{text}");
-    assert!(text.contains("queries.sql:8: unknown fragment \"missing\""), "{text}");
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let findings = json_findings(&output);
+    let queries_path = dir.path().join("queries.sql").display().to_string();
+    assert_eq!(
+        messages_of(&findings, "SC-PARSE01"),
+        vec![format!(
+            "{queries_path}:8: unknown fragment \"missing\" (defined fragments: visible_to)"
+        )],
+        "one location prefix, and the query after the broken one is still checked"
+    );
 }
 
 #[test]
@@ -608,6 +679,371 @@ fn fmt_leaves_a_query_file_with_fragment_definitions_usable() {
     );
     let checked = scythe("check", &config);
     assert!(checked.status.success(), "{}", output_text(&checked));
+}
+
+#[test]
+fn lint_reports_an_unknown_include_once_with_its_location() {
+    let dir = TempDir::new().unwrap();
+    let queries = LIST_POSTS.replace("visible_to", "visible_too");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &["fragments.sql"],
+        &[("fragments.sql", VISIBLE_TO), ("queries.sql", &queries)],
+    );
+
+    let output = lint_json(&config, &[]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", output_text(&output));
+    let queries_path = dir.path().join("queries.sql").display().to_string();
+    assert_eq!(
+        messages_of(&json_findings(&output), "SC-PARSE01"),
+        vec![format!(
+            "{queries_path}:5: unknown fragment \"visible_too\" (defined fragments: visible_to) \
+             \u{2014} no lint rule could examine it"
+        )]
+    );
+}
+
+#[test]
+fn lint_checks_a_query_that_combines_fragment_parameters_and_variants() {
+    let dir = TempDir::new().unwrap();
+    let queries = format!("{VISIBLE_TO}\n{ORDERED_POSTS}");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", &queries)],
+    );
+
+    let output = lint_json(&config, &[]);
+
+    let text = output_text(&output);
+    let parse_findings: Vec<_> = json_findings(&output)
+        .into_iter()
+        .filter(|finding| finding["rule_id"].as_str().unwrap().starts_with("SC-PARSE"))
+        .collect();
+    assert!(parse_findings.is_empty(), "{parse_findings:?}\n{text}");
+    assert!(text.contains("[main] checked 1 query(ies) against"), "{text}");
+}
+
+#[test]
+fn lint_reports_variant_combinations_that_disagree_at_the_query_line() {
+    let dir = TempDir::new().unwrap();
+    let queries = "-- @name One\n-- @returns :one\nSELECT 1 AS one;\n\n\
+                   -- @name Pick\n-- @returns :many\n-- @variants col = email | id\nSELECT {{col}} FROM users;\n";
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", queries)],
+    );
+
+    let output = lint_json(&config, &[]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", output_text(&output));
+    let findings = json_findings(&output);
+    let analyze: Vec<_> = findings.iter().filter(|f| f["rule_id"] == "SC-PARSE02").collect();
+    assert_eq!(analyze.len(), 1, "{findings:?}");
+    assert_eq!(analyze[0]["line"], 5);
+    assert_eq!(analyze[0]["query_name"], "Pick");
+    let message = analyze[0]["message"].as_str().unwrap();
+    assert!(message.starts_with("failed to analyze query 'Pick': "), "{message}");
+    assert!(
+        message.contains(
+            "@variants: every combination must return the same columns and take the same parameters, but \
+             (col = id) differs from (col = email): columns "
+        ),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(" \u{2014} no lint rule could examine it"),
+        "{message}"
+    );
+}
+
+#[test]
+fn lint_reports_a_variant_parse_error_at_the_query_line() {
+    let dir = TempDir::new().unwrap();
+    let queries = "-- @name One\n-- @returns :one\nSELECT 1 AS one;\n\n\
+                   -- @name Pick\n-- @returns :many\nSELECT id FROM users ORDER BY {{order}};\n";
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", queries)],
+    );
+
+    let output = lint_json(&config, &[]);
+
+    let findings = json_findings(&output);
+    let parse: Vec<_> = findings.iter().filter(|f| f["rule_id"] == "SC-PARSE01").collect();
+    assert_eq!(parse.len(), 1, "{findings:?}");
+    assert_eq!(parse[0]["line"], 5);
+    let message = parse[0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("failed to parse query: INVALID_ANNOTATION: query \"Pick\": the SQL uses {{order}}"),
+        "{message}"
+    );
+}
+
+#[test]
+fn lint_of_explicit_files_shares_fragments_across_all_of_them() {
+    let dir = TempDir::new().unwrap();
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &["fragments.sql"],
+        &[("fragments.sql", VISIBLE_TO), ("queries.sql", LIST_POSTS)],
+    );
+    let queries = dir.path().join("queries.sql");
+    let fragments = dir.path().join("fragments.sql");
+
+    let together = lint_json(&config, &[queries.as_path(), fragments.as_path()]);
+
+    let text = output_text(&together);
+    assert!(
+        messages_of(&json_findings(&together), "SC-PARSE01").is_empty(),
+        "{text}"
+    );
+    assert!(text.contains("[native] checked 1 query(ies) against"), "{text}");
+
+    let alone = lint_json(&config, &[queries.as_path()]);
+
+    assert_eq!(
+        messages_of(&json_findings(&alone), "SC-PARSE01"),
+        vec![format!(
+            "{}:5: unknown fragment \"visible_to\" (no fragments are defined) \u{2014} no lint rule could examine it",
+            queries.display()
+        )]
+    );
+}
+
+#[test]
+fn lint_evaluates_the_rules_on_every_variant_combination() {
+    let dir = TempDir::new().unwrap();
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", ORDER_ON_ONE_OPTION)],
+    );
+
+    let output = lint_json(&config, &[]);
+
+    assert_eq!(
+        messages_of(&json_findings(&output), "SC-P01"),
+        vec![format!("{ORDER_WITHOUT_LIMIT} (variant: tail = ORDER BY email)")],
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[test]
+fn a_finding_every_variant_combination_produces_is_reported_once() {
+    let dir = TempDir::new().unwrap();
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", ORDER_ON_EVERY_OPTION)],
+    );
+
+    let output = lint_json(&config, &[]);
+
+    assert_eq!(
+        messages_of(&json_findings(&output), "SC-P01"),
+        vec![ORDER_WITHOUT_LIMIT.to_string()],
+        "{}",
+        output_text(&output)
+    );
+}
+
+#[test]
+fn check_evaluates_the_rules_on_every_variant_combination() {
+    let dir = TempDir::new().unwrap();
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", ORDER_ON_ONE_OPTION)],
+    );
+    append_to_config(&config, "\n[lint.rules]\n\"SC-P01\" = \"error\"\n");
+
+    let output = scythe_args(&["check", "--format", "json"], &config);
+
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert_eq!(
+        messages_of(&json_findings(&output), "SC-P01"),
+        vec![format!("{ORDER_WITHOUT_LIMIT} (variant: tail = ORDER BY email)")]
+    );
+}
+
+#[test]
+fn strict_generation_evaluates_the_rules_on_every_variant_combination() {
+    let dir = TempDir::new().unwrap();
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", ORDER_ON_ONE_OPTION)],
+    );
+    append_to_config(&config, "\n[lint.rules]\n\"SC-P01\" = \"error\"\n");
+
+    let output = scythe_args(&["generate", "--strict"], &config);
+
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(
+        text.contains(&format!(
+            "[main] query:ListEmails [SC-P01] {ORDER_WITHOUT_LIMIT} (variant: tail = ORDER BY email)"
+        )),
+        "{text}"
+    );
+    assert!(!dir.path().join("gen").exists(), "nothing may be written on failure");
+}
+
+#[test]
+fn check_reports_a_fragment_definition_error_and_keeps_checking_the_other_blocks() {
+    let dir = TempDir::new().unwrap();
+    let cycle = "-- @fragment a\n-- @include b\n-- @end\n-- @fragment b\n-- @include a\n-- @end\n";
+    let one = "-- @name One\n-- @returns :one\nSELECT 1 AS one;\n";
+    let unsafe_update = "-- @name RenameAll\n-- @returns :exec\nUPDATE users SET name = $1;\n";
+    for (name, content) in [
+        ("schema.sql", SCHEMA_SQL),
+        ("fragments.sql", cycle),
+        ("broken.sql", one),
+        ("fine.sql", unsafe_update),
+    ] {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    let config = dir.path().join("scythe.toml");
+    std::fs::write(
+        &config,
+        "[scythe]\nversion = \"1\"\n\n\
+         [[sql]]\nname = \"broken\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\n\
+         queries = [\"broken.sql\"]\nfragments = [\"fragments.sql\"]\n\n\
+         [[sql.gen]]\nbackend = \"typescript-pg\"\noutput = \"gen_broken\"\n\n\
+         [[sql]]\nname = \"fine\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\n\
+         queries = [\"fine.sql\"]\n\n\
+         [[sql.gen]]\nbackend = \"typescript-pg\"\noutput = \"gen_fine\"\n",
+    )
+    .unwrap();
+    let report = dir.path().join("report.json");
+
+    let output = scythe_args(
+        &["check", "--format", "json", "--output", report.to_str().unwrap()],
+        &config,
+    );
+
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    let written: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&report).expect("the report is still written")).unwrap();
+    assert_eq!(
+        messages_of(&written, "SC-PARSE01"),
+        vec![format!(
+            "{}:5: fragment include cycle: a -> b -> a",
+            dir.path().join("fragments.sql").display()
+        )]
+    );
+    assert_eq!(
+        written.iter().filter(|finding| finding["rule_id"] == "SC-S01").count(),
+        1,
+        "the other block is still checked: {written:?}"
+    );
+}
+
+#[test]
+fn an_annotation_inside_a_fragment_is_rejected_with_its_file_and_line() {
+    let dir = TempDir::new().unwrap();
+    let fragments = "-- @fragment f\n-- @variants order = a | b\nx = 1\n-- @end\n";
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &["fragments.sql"],
+        &[("fragments.sql", fragments), ("queries.sql", LIST_POSTS)],
+    );
+
+    let output = scythe("generate", &config);
+
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!(
+            "{}:2: annotation `@variants` is not allowed inside fragment \"f\" (opened at line 1); a fragment \
+             holds SQL, plain comments and `-- @include` lines, and ends at `-- @end`",
+            dir.path().join("fragments.sql").display()
+        )),
+        "{text}"
+    );
+}
+
+/// The lines of `text` that must survive formatting or fixing untouched.
+const KEPT_LINES: [&str; 6] = [
+    "-- @fragment visible_to(@tenant)",
+    "-- @end",
+    "-- @variants order = created_at | title",
+    "-- @include visible_to",
+    "ORDER BY {{order}};",
+    "-- @name ListPostsOrdered",
+];
+
+fn assert_kept_lines(text: &str) {
+    let lines: Vec<&str> = text.lines().collect();
+    for kept in KEPT_LINES {
+        assert_eq!(lines.iter().filter(|line| **line == kept).count(), 1, "{kept}:\n{text}");
+    }
+}
+
+/// Run `command` twice over a file holding a fragment, a variant marker and an
+/// include: the structural lines survive the first run, the second changes
+/// nothing, and `check` still accepts the result.
+fn assert_rewrite_preserves_structure(command: &[&str]) {
+    let dir = TempDir::new().unwrap();
+    let queries = format!("{VISIBLE_TO}\n{ORDERED_POSTS}");
+    let config = project(
+        dir.path(),
+        "typescript-pg",
+        &["queries.sql"],
+        &[],
+        &[("queries.sql", &queries)],
+    );
+    let path = dir.path().join("queries.sql");
+
+    scythe_args(command, &config);
+    let once = std::fs::read_to_string(&path).unwrap();
+    assert_kept_lines(&once);
+
+    scythe_args(command, &config);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        once,
+        "the rewrite is idempotent"
+    );
+
+    let checked = scythe("check", &config);
+    assert!(checked.status.success(), "{}", output_text(&checked));
+}
+
+#[test]
+fn fmt_preserves_variant_markers_includes_and_fragment_definitions() {
+    assert_rewrite_preserves_structure(&["fmt"]);
+}
+
+#[test]
+fn lint_fix_preserves_variant_markers_includes_and_fragment_definitions() {
+    assert_rewrite_preserves_structure(&["lint", "--fix", "--exit-zero"]);
 }
 
 const MATCHING: &str = "\

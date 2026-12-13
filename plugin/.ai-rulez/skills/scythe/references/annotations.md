@@ -179,11 +179,11 @@ WHERE status = $1 AND
 `ListOrders` is analyzed as `... WHERE status = $1 AND tenant_id = $2 AND deleted_at IS NULL`, and the
 generated function takes `status` and `tenant`.
 
-- A fragment is `-- @fragment name(@a, @b)` up to `-- @end`. The body holds SQL, comments and
-  `-- @include` lines. The parameter list is optional for a fragment without parameters. A `-- @word`
-  comment is a plain comment, except the keywords scythe reads in a query (`@name`, `@returns`,
-  `@param`, `@nullable`, `@nonnull`, `@json`, `@deprecated`, `@group_by`, `@optional`, `@type`,
-  `@nullable_elements`), which are rejected inside a fragment.
+- A fragment is `-- @fragment name(@a, @b)` up to `-- @end`. The body holds SQL, plain comments and
+  `-- @include` lines. The parameter list is optional for a fragment without parameters. Any other
+  `-- @word` line (`@name`, `@returns`, `@param`, `@variants`, a custom annotation, ...) is an error
+  naming the fragment and the line: after expansion it would be an annotation of every query that
+  includes the fragment. Write a note as a plain `-- comment`.
 - `-- @include name` goes on its own line, inside the query. A `-- @fragment`, `-- @end` or
   `-- @include` line inside a block comment or a multi-line string literal is text, not an annotation.
 - Fragments are visible to every query file of the `[[sql]]` block when they sit in a query file, and
@@ -194,17 +194,22 @@ generated function takes `status` and `tenant`.
   and its `-- @param $N name` lines. The same name always maps to the same `$N`, and a name matching a
   `@param $N name` takes that number, so a query and its fragments can share a parameter.
 - A body must not use `$N` placeholders. A declared parameter that the body does not use is an error.
-- Parameters are supported for the engines `postgresql`, `cockroachdb`, `redshift` and `duckdb`, which
-  all take `$N` placeholders. On other engines a fragment with parameters is rejected at the include; a
+- Parameters are supported for every engine that takes `$N` placeholders: `postgresql` (`postgres`,
+  `pg`), `cockroachdb` (`crdb`), `redshift` and `duckdb`. On other engines a fragment with parameters is rejected at the include; a
   fragment without parameters works on every engine.
 - A file listed under both `queries` and `fragments` is read once. A file listed only under `fragments`
   may hold nothing but definitions: a query block in it is an error naming the file and line.
-- `scythe check` reports an unknown fragment or a bad `-- @include` as an `SC-PARSE01` finding and keeps
-  checking the remaining queries. An error in a fragment definition (a duplicate name, a cycle, an
-  unclosed fragment, an unused parameter) stops the run with the file and line of the definition.
+- `scythe check` and `scythe lint` report an unknown fragment or a bad `-- @include` as an `SC-PARSE01`
+  finding, naming the file and line once, and keep checking the remaining queries. An error in a
+  fragment definition (a duplicate name, a cycle, an unclosed fragment, an unused parameter) stops
+  `generate`, `lint` and `audit` with the file and line of the definition. `scythe check` reports it as
+  an `SC-PARSE01` finding too, skips the queries of that `[[sql]]` block (none can be expanded) and
+  carries on with the other blocks and the report, so `--output` still gets its file.
 - `scythe audit` expands fragments before running the security rules, so each query is examined as it
   runs, and audits a `-- @variants` query as its first combination. Findings carry the lines of the
   file as written. An unknown fragment or a bad `-- @include` stops the audit with the file and line.
+- `scythe lint queries.sql fragments.sql` shares the fragments of every file given, like
+  `scythe audit`; a file named alone sees only its own fragments.
 - `scythe fmt` formats a query file as plain SQL, including the fragment definitions in it, and does not
   read the files under `fragments`.
 - Style linting with sqruff reads the query file as written, so a file with `-- @include` lines can
@@ -235,6 +240,11 @@ SELECT id, email FROM users ORDER BY {{order}} {{dir}} LIMIT $1;
   combination's names are used.
 - At most 32 combinations (the product of the option counts). `@variants` cannot be combined with
   `:batch`, `:grouped` or `@optional`.
+- The query rules of `scythe lint`, `scythe check` and `scythe generate --strict` run on every
+  combination. A finding that every combination produces is reported once; one that only some produce
+  is reported per combination with `(variant: order = email)` appended, so a rule that fires on a single
+  option is neither lost nor blamed on the whole query. `scythe audit` examines a variant query as its
+  first combination.
 - A variant becomes a function argument, so its name must differ, after case conversion, from the
   other variants, from the query's parameters and from the connection argument of the backend
   (`client`, `pool`, `db` or `conn`). Two queries in one output file must not produce the same

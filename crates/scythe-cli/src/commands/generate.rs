@@ -15,13 +15,13 @@ use scythe_codegen::{
 use scythe_core::analyzer::{AnalyzedQuery, EnumInfo, analyze};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
-use scythe_core::parser::{Query, QueryCommand, parse_query_with_dialect};
-use scythe_lint::{LintContext, LintEngine, QueryViolation, RuleRegistry, Severity, Violation, default_registry};
+use scythe_core::parser::{QueryCommand, parse_query_with_dialect};
+use scythe_lint::{LintEngine, QueryViolation, RuleRegistry, Severity, default_registry};
 
 use super::shared::{
-    CatalogLoadRequest, LocatedBlock, ParseSeverities, SchemaSource, config_dir, expand_blocks_lenient,
-    expanded_query_blocks, has_unannotated_sql, load_catalog, load_query_sources, redact_url_password,
-    resolve_contained_output, resolve_globs, validate_schema_source,
+    CatalogLoadRequest, FragmentDefinitionError, LocatedBlock, ParseSeverities, SchemaSource, config_dir,
+    expand_blocks_lenient, expanded_query_blocks, has_unannotated_sql, load_block_sources, load_catalog,
+    query_rule_violations, redact_url_password, resolve_contained_output, resolve_globs, validate_schema_source,
 };
 
 #[derive(Debug, Deserialize)]
@@ -763,24 +763,6 @@ fn build_lint_engine(lint: Option<&scythe_lint::types::LintConfig>) -> LintEngin
     LintEngine::new(registry)
 }
 
-/// Run the query rules over one analyzed query.
-fn lint_query(
-    engine: &LintEngine,
-    parsed: &Query,
-    analyzed: &AnalyzedQuery,
-    catalog: &Catalog,
-    dialect: SqlDialect,
-) -> Vec<(Violation, Severity)> {
-    engine.check_query(&LintContext {
-        sql: &parsed.sql,
-        stmt: &parsed.stmt,
-        analyzed,
-        catalog,
-        annotations: &parsed.annotations,
-        dialect,
-    })
-}
-
 /// Read one `[[sql]]` block's schema and queries and analyze every query.
 ///
 /// With a lint `engine`, also returns the error-severity findings of its query
@@ -811,13 +793,14 @@ fn prepare_block<'a>(
 
     let schema_fingerprint = catalog.fingerprint();
 
-    let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-    let fragment_files = resolve_globs(
+    let sources = load_block_sources(
+        &sql_config.name,
+        &sql_config.queries,
         &sql_config.fragments,
         base_dir,
-        &format!("[{}] fragments", sql_config.name),
-    )?;
-    let sources = load_query_sources(&query_files, &fragment_files, dialect)?;
+        dialect,
+    )?
+    .sources;
 
     let mut all_query_blocks = Vec::new();
     for file in &sources.files {
@@ -842,7 +825,8 @@ fn prepare_block<'a>(
         let analyzed = analyze(&catalog, &parsed).map_err(|error| block.locate(error))?;
         if let Some(engine) = engine {
             findings.extend(
-                lint_query(engine, &parsed, &analyzed, &catalog, dialect)
+                query_rule_violations(engine, &parsed, &analyzed, &catalog, dialect)
+                    .map_err(|error| block.locate(error))?
                     .into_iter()
                     .filter(|(_, severity)| matches!(severity, Severity::Error))
                     .map(|(violation, _)| {
@@ -2112,15 +2096,39 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             provenance_severities.gen_target_invalid,
         ));
 
-        let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-        let fragment_files = resolve_globs(
+        // A fragment definition that cannot be used (a duplicate, a cycle, an
+        // unclosed body) leaves this block's queries without a library to
+        // expand against, so none of them can be examined: that is one
+        // finding, the block's queries and provenance are skipped, and the
+        // run goes on with the other blocks and the report, as it does for a
+        // query that does not parse. A file that cannot be read or a glob that
+        // matches nothing is still a failed run.
+        let block_sources = match load_block_sources(
+            &sql_config.name,
+            &sql_config.queries,
             &sql_config.fragments,
             base_dir,
-            &format!("[{}] fragments", sql_config.name),
-        )?;
-        let sources = load_query_sources(&query_files, &fragment_files, dialect)?;
+            dialect,
+        ) {
+            Ok(loaded) => Some(loaded.sources),
+            Err(error) => match error.downcast_ref::<FragmentDefinitionError>() {
+                Some(definition) => {
+                    all_violations.push(QueryViolation {
+                        query_name: String::new(),
+                        rule_id: Cow::Borrowed("SC-PARSE01"),
+                        severity: parse_severities.unparseable,
+                        message: definition.to_string(),
+                    });
+                    None
+                }
+                None => return Err(error),
+            },
+        };
         let mut all_query_blocks: Vec<LocatedBlock> = Vec::new();
-        for file in &sources.files {
+        for (sources, file) in block_sources
+            .iter()
+            .flat_map(|sources| sources.files.iter().map(move |file| (sources, file)))
+        {
             if has_unannotated_sql(&file.content) {
                 return Err(format!(
                     "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
@@ -2153,13 +2161,14 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             // A bad `-- @include` is a finding on that query, like a query that
-            // does not parse: the rest of the file is still checked.
+            // does not parse: the rest of the file is still checked. The
+            // error already names its file and line.
             for error in &expanded.errors {
                 all_violations.push(QueryViolation {
                     query_name: String::new(),
                     rule_id: Cow::Borrowed("SC-PARSE01"),
                     severity: parse_severities.unparseable,
-                    message: format!("{}: failed to parse query: {error}", file.path),
+                    message: error.message.clone(),
                 });
             }
             all_query_blocks.extend(expanded.blocks);
@@ -2212,7 +2221,22 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             query_names.push(analyzed.name.clone());
             query_file_by_name.insert(analyzed.name.clone(), query_file.clone());
 
-            let violations = lint_query(&engine, &parsed, &analyzed, &catalog, dialect);
+            let violations = match query_rule_violations(&engine, &parsed, &analyzed, &catalog, dialect) {
+                Ok(violations) => violations,
+                Err(e) => {
+                    all_violations.push(QueryViolation {
+                        query_name: parsed.annotations.name.clone(),
+                        rule_id: Cow::Borrowed("SC-PARSE02"),
+                        severity: parse_severities.unanalyzable,
+                        message: format!(
+                            "{}: failed to lint query '{}': {e}",
+                            block.origin(),
+                            parsed.annotations.name
+                        ),
+                    });
+                    Vec::new()
+                }
+            };
             for (v, sev) in violations {
                 all_violations.push(QueryViolation {
                     query_name: analyzed.name.clone(),
@@ -2275,13 +2299,15 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         // plain `Vec` precisely so it cannot abort the run before
         // `emit_findings` below and take every other block's findings with
         // it. See its doc comment.
-        all_violations.extend(verify_provenance(
-            sql_config,
-            &catalog,
-            &queries_fingerprint,
-            base_dir,
-            provenance_severities,
-        ));
+        if block_sources.is_some() {
+            all_violations.extend(verify_provenance(
+                sql_config,
+                &catalog,
+                &queries_fingerprint,
+                base_dir,
+                provenance_severities,
+            ));
+        }
 
         // Printed only when this block produced no error-severity finding
         // -- previously printed unconditionally, so `[main] All queries

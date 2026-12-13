@@ -28,8 +28,8 @@ use scythe_lint::{
 
 use self::query_text::expand_for_audit;
 use super::shared::{
-    CatalogLoadRequest, LoadedCatalog, ParseSeverities, QueryFileText, SchemaSource, config_dir, load_catalog,
-    load_query_sources, resolve_globs, validate_schema_source,
+    BlockSources, CatalogLoadRequest, LoadedCatalog, ParseSeverities, QueryFileText, SchemaSource, config_dir,
+    load_block_sources, load_catalog, resolve_globs, validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -630,13 +630,13 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             findings.extend(run_security_rules_over_sql(path, content, &run, &|line| line));
         }
 
-        let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-        let fragment_files = resolve_globs(
+        let BlockSources { query_files, sources } = load_block_sources(
+            &sql_config.name,
+            &sql_config.queries,
             &sql_config.fragments,
             base_dir,
-            &format!("[{}] fragments", sql_config.name),
+            sql_dialect,
         )?;
-        let sources = load_query_sources(&query_files, &fragment_files, sql_dialect)?;
         for file in &sources.files {
             findings.extend(audit_query_file(&sources.library, file, &run)?);
         }
