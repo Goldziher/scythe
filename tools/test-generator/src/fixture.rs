@@ -162,8 +162,14 @@ pub struct ExpectedCodegenError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedLint {
+    /// Violations that must be present: each entry must match at least one reported violation, and
+    /// other violations may also be reported. With no `violations` and no `absent_rules` the fixture
+    /// asserts that nothing is reported.
     #[serde(default)]
     pub violations: Vec<ExpectedLintViolation>,
+    /// Rule ids that must not appear among the reported violations, compared for equality.
+    #[serde(default)]
+    pub absent_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

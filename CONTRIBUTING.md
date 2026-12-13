@@ -129,6 +129,10 @@ There is no standalone JSON Schema for the fixture format: the loader in `tools/
 stale key fails fixture loading with an error naming the offending key, rather than silently loading as an empty
 default.
 
+A lint fixture declares `expected.lint.violations` (rule ids that must be among the reported violations; others
+may also be reported) and `expected.lint.absent_rules` (rule ids that must not be reported). A lint fixture with
+neither asserts that nothing is reported.
+
 Fixture-generated tests: tests are generated from JSON fixtures in `testing_data/` by the `test-generator` tool. CI runs this automatically. To regenerate locally:
 
 ```bash

@@ -640,11 +640,12 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
     }
 
     if let Some(ref lint) = fixture.expected.lint {
-        if lint.violations.is_empty() {
+        if lint.violations.is_empty() && lint.absent_rules.is_empty() {
             out.push_str(
                 "    assert!(_violations.is_empty(), \"expected no lint violations but got {}\", _violations.len());\n",
             );
-        } else {
+        }
+        if !lint.violations.is_empty() {
             let _ = writeln!(
                 out,
                 "    assert!(!_violations.is_empty(), \"expected lint violations for {}\");",
@@ -657,6 +658,12 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
                     code = v.rule_code
                 );
             }
+        }
+        for code in &lint.absent_rules {
+            let _ = writeln!(
+                out,
+                "    assert!(!_violations.iter().any(|v| v.0.rule_id == {code:?}), \"expected no violation {code}\");",
+            );
         }
     }
 
@@ -1062,6 +1069,47 @@ mod tests {
 
     fn fixture_from_json(json: &str) -> Fixture {
         serde_json::from_str(json).expect("test fixture JSON must parse")
+    }
+
+    fn lint_fixture(lint: &str) -> Fixture {
+        fixture_from_json(&format!(
+            r#"{{
+                "name": "lint_case",
+                "description": "d",
+                "category": "lint/security",
+                "schema_sql": [],
+                "query_sql": "SELECT 1",
+                "expected": {{ "success": true, "lint": {lint} }},
+                "source": "original"
+            }}"#
+        ))
+    }
+
+    #[test]
+    fn lint_test_asserts_absent_rules_are_not_reported() {
+        let generated = generate_lint_test(
+            &lint_fixture(r#"{ "violations": [{ "rule_code": "SC-MIG33" }], "absent_rules": ["SC-MIG08"] }"#),
+            "f.json",
+        );
+        assert!(generated.contains(
+            r#"assert!(!_violations.iter().any(|v| v.0.rule_id == "SC-MIG08"), "expected no violation SC-MIG08");"#
+        ));
+        assert!(generated.contains(r#"v.0.rule_id.contains("SC-MIG33")"#));
+        assert!(!generated.contains("expected no lint violations"));
+    }
+
+    #[test]
+    fn lint_test_with_only_absent_rules_does_not_require_any_violation() {
+        let generated = generate_lint_test(&lint_fixture(r#"{ "absent_rules": ["SC-MIG08"] }"#), "f.json");
+        assert!(generated.contains(r#"v.0.rule_id == "SC-MIG08""#));
+        assert!(!generated.contains("expected no lint violations"));
+        assert!(!generated.contains("expected lint violations for"));
+    }
+
+    #[test]
+    fn lint_test_with_no_violations_and_no_absent_rules_expects_silence() {
+        let generated = generate_lint_test(&lint_fixture("{}"), "f.json");
+        assert!(generated.contains("expected no lint violations but got"));
     }
 
     #[test]

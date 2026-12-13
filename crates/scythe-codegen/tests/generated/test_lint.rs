@@ -2619,7 +2619,7 @@ fn test_literal_password_fires() {
 #[test]
 fn test_plain_truncate_fires_ban_truncate() {
     // From: testing_data/lint/security/38_plain_truncate_fires_ban_truncate.json
-    // "TRUNCATE without CASCADE fires SC-MIG33 and not SC-MIG08; the fixture asserts only that SC-MIG33 is among the violations, because expected violations are matched as a subset"
+    // "TRUNCATE without CASCADE fires SC-MIG33 and not SC-MIG08; the fixture asserts that SC-MIG33 is among the violations and that SC-MIG08 is absent"
     let schema_sql = &[];
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
@@ -2648,6 +2648,10 @@ fn test_plain_truncate_fires_ban_truncate() {
     assert!(
         _violations.iter().any(|v| v.0.rule_id.contains("SC-MIG33")),
         "expected violation SC-MIG33"
+    );
+    assert!(
+        !_violations.iter().any(|v| v.0.rule_id == "SC-MIG08"),
+        "expected no violation SC-MIG08"
     );
 }
 

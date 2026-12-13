@@ -31,7 +31,11 @@
 //!   and so change meaning: `DROP NOT NULL` after `SET NOT NULL` of the column
 //!   (merged, the column ends not null), `DROP DEFAULT` after `SET DEFAULT`, and
 //!   `DROP CONSTRAINT c` after `ADD CONSTRAINT c` (merged, it drops a
-//!   constraint that does not exist yet and fails).
+//!   constraint that does not exist yet and fails);
+//! - a `DROP COLUMN` of a column an earlier statement of the run added or
+//!   altered in any way (`SET`/`DROP NOT NULL`, `SET`/`DROP DEFAULT`, `TYPE`),
+//!   or any `DROP COLUMN` after an `ADD CONSTRAINT` (it may reference the
+//!   column), would run first and leave the other action without its column.
 
 use std::collections::BTreeSet;
 
@@ -78,6 +82,14 @@ struct Effects {
     added_constraints: BTreeSet<String>,
     /// Constraints the statement drops.
     dropped_constraints: BTreeSet<String>,
+    /// Columns the statement drops.
+    dropped_columns: BTreeSet<String>,
+    /// Columns the statement adds or alters in any way.
+    touched: BTreeSet<String>,
+    /// Whether the statement adds a constraint. A constraint refers to columns
+    /// through expressions this module does not read, so it counts as touching
+    /// every column.
+    constrained: bool,
 }
 
 impl Effects {
@@ -86,12 +98,16 @@ impl Effects {
         for operation in operations {
             match operation {
                 AlterTableOperation::AddColumn { column_def, .. } => {
-                    effects.added.insert(column_name(&column_def.name));
+                    let column = column_name(&column_def.name);
+                    effects.touched.insert(column.clone());
+                    effects.added.insert(column);
                 }
                 AlterTableOperation::DropColumn { column_names, .. } => {
                     effects.unadded.extend(column_names.iter().map(column_name));
+                    effects.dropped_columns.extend(column_names.iter().map(column_name));
                 }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
+                    effects.constrained = true;
                     effects
                         .added_constraints
                         .extend(constraint_name(constraint).map(column_name));
@@ -110,6 +126,7 @@ impl Effects {
     }
 
     fn record_column_operation(&mut self, column: String, op: &AlterColumnOperation) {
+        self.touched.insert(column.clone());
         match op {
             AlterColumnOperation::SetNotNull => {
                 self.set_not_null.insert(column);
@@ -139,8 +156,11 @@ impl Effects {
     fn precludes(&self, next: &Self) -> bool {
         let uses_unadded = next.unadded.iter().any(|column| self.added.contains(column));
         let drops_constraint_after_not_null = !self.set_not_null.is_empty() && !next.dropped_constraints.is_empty();
+        let drops_touched =
+            !next.dropped_columns.is_empty() && (self.constrained || !self.touched.is_disjoint(&next.dropped_columns));
         let undoes = |set: &BTreeSet<String>, dropped: &BTreeSet<String>| !set.is_disjoint(dropped);
         uses_unadded
+            || drops_touched
             || drops_constraint_after_not_null
             || undoes(&self.set_not_null, &next.dropped_not_null)
             || undoes(&self.set_default, &next.dropped_default)
@@ -154,6 +174,8 @@ impl Effects {
         self.set_not_null.extend(next.set_not_null);
         self.set_default.extend(next.set_default);
         self.added_constraints.extend(next.added_constraints);
+        self.touched.extend(next.touched);
+        self.constrained |= next.constrained;
     }
 }
 

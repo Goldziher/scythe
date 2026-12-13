@@ -26,7 +26,10 @@
 //! NOT NULL` has used it to skip the scan), and an action that undoes an
 //! earlier one on the same target: `DROP NOT NULL` after `SET NOT NULL`,
 //! `DROP DEFAULT` after `SET DEFAULT` and `DROP CONSTRAINT c` after `ADD
-//! CONSTRAINT c`, which merged would run the drop first.
+//! CONSTRAINT c`, which merged would run the drop first; and a `DROP COLUMN` of
+//! a column an earlier statement of the run added or altered in any way, or any
+//! `DROP COLUMN` after an `ADD CONSTRAINT` (the constraint may reference the
+//! column), which merged would drop the column before the other action runs.
 //!
 //! A table that the file created earlier and that holds no rows is not
 //! flagged: there is nothing to lock for long or to pass over.
@@ -37,8 +40,8 @@
 //! actions take `ACCESS EXCLUSIVE`; `ADD FOREIGN KEY` takes `SHARE ROW
 //! EXCLUSIVE`, and merging it with an action that takes `ACCESS EXCLUSIVE`
 //! raises the level for the whole statement) and, for an action that rewrites
-//! the table or checks its rows, makes its own pass over it. One statement with a list of actions needs fewer lock acquisitions
-//! and table passes.
+//! the table or checks its rows, makes its own pass over it. One statement with
+//! a list of actions needs fewer lock acquisitions and table passes.
 
 use sqlparser::ast::Statement;
 
@@ -258,6 +261,39 @@ mod tests {
         ];
         for sql in cases {
             assert!(tables(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn silent_for_a_drop_column_of_a_column_an_earlier_action_touched() {
+        let cases = [
+            "ALTER TABLE accounts ADD CONSTRAINT c CHECK (a > 0);\nALTER TABLE accounts DROP COLUMN a;",
+            "ALTER TABLE accounts ADD CONSTRAINT c CHECK (a > 0);\nALTER TABLE accounts DROP COLUMN b;",
+            "ALTER TABLE accounts ADD UNIQUE (a);\nALTER TABLE accounts DROP COLUMN IF EXISTS a;",
+            "ALTER TABLE accounts ALTER COLUMN a SET NOT NULL;\nALTER TABLE accounts DROP COLUMN a;",
+            "ALTER TABLE accounts ALTER COLUMN a DROP NOT NULL;\nALTER TABLE accounts DROP COLUMN a;",
+            "ALTER TABLE accounts ALTER COLUMN a SET DEFAULT 1;\nALTER TABLE accounts DROP COLUMN a;",
+            "ALTER TABLE accounts ALTER COLUMN a DROP DEFAULT;\nALTER TABLE accounts DROP COLUMN a;",
+            "ALTER TABLE accounts ALTER COLUMN a TYPE bigint;\nALTER TABLE accounts DROP COLUMN a;",
+            "ALTER TABLE accounts ALTER COLUMN A TYPE bigint;\nALTER TABLE accounts DROP COLUMN a;",
+            "ALTER TABLE accounts ALTER COLUMN a TYPE bigint;\nALTER TABLE accounts ADD COLUMN b int;\n\
+             ALTER TABLE accounts DROP COLUMN a;",
+        ];
+        for sql in cases {
+            assert!(tables(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn fires_for_a_drop_column_of_a_column_no_earlier_action_touched() {
+        let cases = [
+            "ALTER TABLE accounts ALTER COLUMN a SET NOT NULL;\nALTER TABLE accounts DROP COLUMN b;",
+            "ALTER TABLE accounts ALTER COLUMN a TYPE bigint;\nALTER TABLE accounts DROP COLUMN b;",
+            "ALTER TABLE accounts ADD COLUMN a int;\nALTER TABLE accounts DROP COLUMN b;",
+            "ALTER TABLE accounts DROP COLUMN a;\nALTER TABLE accounts ALTER COLUMN a SET NOT NULL;",
+        ];
+        for sql in cases {
+            assert_eq!(tables(sql), ["accounts"], "{sql}");
         }
     }
 

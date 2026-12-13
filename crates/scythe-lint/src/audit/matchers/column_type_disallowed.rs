@@ -7,7 +7,9 @@
 //! lowercasing, either exactly matches a disallowed entry or starts with a
 //! disallowed entry followed by `(` (for parameterised types such as
 //! `varchar(n)`). A type qualified with the `pg_catalog` schema
-//! (`pg_catalog.json`) is compared without it; `actual_type` keeps it as
+//! (`pg_catalog.json`, `"pg_catalog"."json"`) is compared without it, and the
+//! identifiers of a type name are compared as PostgreSQL folds them (a quoted
+//! `"JSON"` is a different type from `json`); `actual_type` keeps the type as
 //! written.
 //!
 //! Walks columns in:
@@ -28,14 +30,16 @@
 //! timestamp timezone shifts, and non-standard sequence shorthand. Each
 //! SC-MIG10..13 rule passes a `disallowed` list targeting one risk class.
 
-use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, ArrayElemTypeDef, DataType, Ident, Statement};
+use sqlparser::ast::{
+    AlterColumnOperation, AlterTableOperation, ArrayElemTypeDef, DataType, Ident, ObjectNamePart, Statement,
+};
 
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 const INCLUDE_ARRAY_ELEMENTS: &str = "include_array_elements";
 const INCLUDE_TYPE_CHANGES: &str = "include_type_changes";
-const PG_CATALOG_PREFIX: &str = "pg_catalog.";
+const PG_CATALOG_SCHEMA: &str = "pg_catalog";
 
 pub fn match_column_type_disallowed(ctx: &LintContext<'_>, args: &toml::Table) -> Vec<MatcherHit> {
     let disallowed = read_string_list(args, "disallowed");
@@ -50,8 +54,8 @@ pub fn match_column_type_disallowed(ctx: &LintContext<'_>, args: &toml::Table) -
         .filter_map(|(column, data_type)| {
             let actual = data_type.to_string().to_ascii_lowercase();
             let element = if array_elements { element_type(data_type) } else { None };
-            let flagged = is_disallowed(&actual, &disallowed)
-                || element.is_some_and(|element| is_disallowed(&element.to_string().to_ascii_lowercase(), &disallowed));
+            let flagged = is_disallowed(&type_key(data_type), &disallowed)
+                || element.is_some_and(|element| is_disallowed(&type_key(element), &disallowed));
             flagged.then(|| {
                 let mut hit = MatcherHit::empty();
                 hit.bindings.insert("table".to_string(), table.clone());
@@ -110,16 +114,44 @@ fn read_flag(args: &toml::Table, key: &str) -> bool {
     args.get(key).and_then(toml::Value::as_bool).unwrap_or(false)
 }
 
+/// The name PostgreSQL resolves `data_type` to, for comparison with the
+/// disallowed list: a user-named type has each identifier folded the way
+/// PostgreSQL folds it (an unquoted one to lower case, a quoted one kept as
+/// written) and a leading `pg_catalog` schema dropped, so `"pg_catalog"."json"`
+/// is `json` and `"JSON"` is not. Any other type is its lowercased rendering.
+fn type_key(data_type: &DataType) -> String {
+    let DataType::Custom(name, modifiers) = data_type else {
+        return data_type.to_string().to_ascii_lowercase();
+    };
+    let mut parts: Vec<String> = name
+        .0
+        .iter()
+        .map(|part| match part {
+            ObjectNamePart::Identifier(ident) if ident.quote_style.is_none() => ident.value.to_ascii_lowercase(),
+            ObjectNamePart::Identifier(ident) => ident.value.clone(),
+            other => other.to_string().to_ascii_lowercase(),
+        })
+        .collect();
+    if parts.len() > 1 && parts[0] == PG_CATALOG_SCHEMA {
+        parts.remove(0);
+    }
+    let name = parts.join(".");
+    if modifiers.is_empty() {
+        name
+    } else {
+        let modifiers: Vec<String> = modifiers.iter().map(ToString::to_string).collect();
+        format!("{name}({})", modifiers.join(", "))
+    }
+}
+
 /// Return `true` if `ty` exactly matches any disallowed entry, or starts with
 /// a disallowed entry immediately followed by `(`.
 ///
 /// Exact-match and prefix-before-`(` semantics are used so that `bigint` does
 /// not fire when `int` is disallowed (a substring check would false-positive).
 ///
-/// A type written in the `pg_catalog` schema (`pg_catalog.json`) is the same
-/// type as the bare name and is compared as such.
+/// `ty` is a [`type_key`].
 fn is_disallowed(ty: &str, disallowed: &[String]) -> bool {
-    let ty = ty.strip_prefix(PG_CATALOG_PREFIX).unwrap_or(ty);
     disallowed
         .iter()
         .any(|d| ty == d.as_str() || ty.starts_with(&format!("{d}(")))
@@ -413,6 +445,45 @@ mod tests {
                 [("t".to_string(), "doc".to_string(), actual.to_string())],
                 "{sql}"
             );
+        }
+    }
+
+    #[test]
+    fn fires_on_a_json_type_with_quoted_identifiers() {
+        let cases = [
+            ("CREATE TABLE t (doc \"json\")", "\"json\""),
+            (
+                "CREATE TABLE t (doc \"pg_catalog\".\"json\")",
+                "\"pg_catalog\".\"json\"",
+            ),
+            ("CREATE TABLE t (doc pg_catalog.\"json\")", "pg_catalog.\"json\""),
+            ("CREATE TABLE t (doc \"pg_catalog\".json)", "\"pg_catalog\".json"),
+            (
+                "ALTER TABLE t ADD COLUMN doc \"pg_catalog\".\"json\"",
+                "\"pg_catalog\".\"json\"",
+            ),
+            (
+                "CREATE TABLE t (doc \"pg_catalog\".\"json\"[])",
+                "\"pg_catalog\".\"json\"[]",
+            ),
+        ];
+        for (sql, actual) in cases {
+            assert_eq!(
+                json_hits(sql, true, true),
+                [("t".to_string(), "doc".to_string(), actual.to_string())],
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_on_a_quoted_identifier_that_folds_to_another_type() {
+        for sql in [
+            "CREATE TABLE t (doc \"JSON\")",
+            "CREATE TABLE t (doc \"pg_catalog\".\"JSON\")",
+            "CREATE TABLE t (doc \"PG_CATALOG\".json)",
+        ] {
+            assert!(json_hits(sql, true, true).is_empty(), "{sql}");
         }
     }
 

@@ -173,7 +173,7 @@ fn unguarded_drop(statement: String) -> Fragile {
 fn fragile_index(create: &CreateIndex, file: StatementScope<'_>) -> Option<Fragile> {
     let Some(name) = &create.name else {
         return (!create.if_not_exists).then(|| Fragile {
-            statement: "CREATE INDEX an unnamed index".to_string(),
+            statement: "CREATE INDEX (unnamed)".to_string(),
             clause: IF_NOT_EXISTS,
             problem: format!("has no `{IF_NOT_EXISTS}`, {RETRY_STOPS}"),
             advice:
@@ -478,7 +478,7 @@ mod tests {
             assert_eq!(advice(sql), [expected], "{sql}");
             assert_eq!(
                 outside(sql),
-                [("CREATE INDEX an unnamed index".to_string(), IF_NOT_EXISTS.to_string())],
+                [("CREATE INDEX (unnamed)".to_string(), IF_NOT_EXISTS.to_string())],
                 "{sql}"
             );
         }
