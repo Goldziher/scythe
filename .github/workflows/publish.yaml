@@ -652,10 +652,12 @@ jobs:
       || needs.meta.outputs.release_assets_exist == 'true')
     runs-on: ubuntu-latest
     steps:
+      # ~keep The workflow commit, not the tag: this job reads only the release through
+      # ~keep the API, and an older tag predates .github/scripts/release-asset.sh.
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || '' }}
+          ref: ${{ github.sha }}
 
       - name: Verify and publish the complete release
         env:
