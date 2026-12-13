@@ -46,7 +46,7 @@ resolves, the live checks are silently skipped — no error, no warning.
 | `SC-S04` | warn | Declared parameter placeholders ($N) not all used |
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
-| `SC-S07` | error | SQL placeholder $N present in the query body but absent from the generated parameter signature |
+| `SC-S07` | error | SQL placeholder $N present in the query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
 
 ### Naming
 

@@ -35,6 +35,32 @@ Every language has at least one MySQL backend. Multi-engine backends (like `java
 | RETURNING | Supported | Not supported (use `LAST_INSERT_ID()`) |
 | Range types | Native | Not supported |
 
+## Multi-table UPDATE and DELETE
+
+The relations joined to an `UPDATE` or `DELETE` target are in scope for its `SET` values and `WHERE` clause,
+and a column reference that does not resolve is an `UNKNOWN_COLUMN` error:
+
+```sql
+UPDATE users u JOIN posts p ON u.id = p.user_id SET u.name = p.title WHERE p.id = ?;
+DELETE u FROM users u JOIN posts p ON u.id = p.user_id WHERE p.id = ?;
+```
+
+Placeholders in the join conditions are parameters too. Bare `?` placeholders bind in source order: the join
+conditions, then `SET` (for an `UPDATE`), then `WHERE`.
+
+A `SET` target may be qualified with the alias or the name of a relation in scope (`SET p.title = ?`,
+`SET posts.title = ?`, `SET db.posts.title = ?`), and the placeholder takes the type of that relation's
+column. A qualifier that names no relation in scope is an `UNKNOWN_COLUMN` error. A quoted column keeps its
+case (`SET p."createdAt" = ?`).
+
+## Schema files
+
+`ALTER TABLE`, `RENAME TO` and `DROP` in schema files match a table or view name as written: with
+`CREATE TABLE app.users (...)`, `ALTER TABLE users` and `DROP TABLE users` fail with `UNKNOWN_TABLE`, and
+`ALTER TABLE app.users` and `DROP TABLE app.users` apply. Queries still resolve an unqualified `users` to
+`app.users`. A `RENAME TO` checks its destination as written too, so `RENAME TO u` is not blocked by
+`archive.u`.
+
 ## AUTO_INCREMENT handling
 
 ```sql

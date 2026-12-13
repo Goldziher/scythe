@@ -135,7 +135,7 @@ impl CodegenBackend for GoDatabaseSqlBackend {
         let mut sql =
             super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
         if self.engine == "mssql" {
-            sql = super::rewrite_pg_placeholders(&sql, |n| format!("@p{n}"));
+            sql = super::rewrite_placeholders(&sql, self.sql_dialect(), |n| format!("@p{n}"));
         }
         let sql = crate::sql_literal::escape_go_interpreted_string(&sql);
 
@@ -392,7 +392,7 @@ impl CodegenBackend for GoDatabaseSqlBackend {
         let mut sql =
             super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
         if self.engine == "mssql" {
-            sql = super::rewrite_pg_placeholders(&sql, |n| format!("@p{n}"));
+            sql = super::rewrite_placeholders(&sql, self.sql_dialect(), |n| format!("@p{n}"));
         }
         let sql = crate::sql_literal::escape_go_interpreted_string(&sql);
 

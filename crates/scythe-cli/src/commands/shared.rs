@@ -1,9 +1,12 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
+use scythe_core::migration::{SectionFormat, up_section, without_byte_order_mark};
 use serde::Deserialize;
 
 const EXECUTABLE_SCHEMA_ENGINES: &[&str] = &["sqlite", "sqlite3", "duckdb"];
@@ -38,14 +41,60 @@ impl fmt::Display for SchemaSource {
     }
 }
 
+/// How the files matched by a `[[sql]]` block's `schema` globs are laid out
+/// as migrations.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MigrationFormat {
+    /// Each file is an up-only migration, read as written.
+    #[default]
+    Plain,
+    /// One file per migration with `-- migrate:up` / `-- migrate:down` sections.
+    Dbmate,
+    /// One file per migration with `-- +goose Up` / `-- +goose Down` sections.
+    Goose,
+    /// One file per migration with `-- Up Migration` / `-- Down Migration`
+    /// sections, as node-pg-migrate reads them.
+    #[serde(rename = "node-pg-migrate")]
+    NodePgMigrate,
+    /// Paired `*.up.sql` / `*.down.sql` files; only the up files are read.
+    UpDown,
+}
+
+impl fmt::Display for MigrationFormat {
+    /// The spelling `migration_format` takes in `scythe.toml`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Plain => "plain",
+            Self::Dbmate => "dbmate",
+            Self::Goose => "goose",
+            Self::NodePgMigrate => "node-pg-migrate",
+            Self::UpDown => "updown",
+        })
+    }
+}
+
+impl MigrationFormat {
+    /// The single-file section layout to extract the up section of, if any.
+    fn section_format(self) -> Option<SectionFormat> {
+        match self {
+            Self::Dbmate => Some(SectionFormat::Dbmate),
+            Self::Goose => Some(SectionFormat::Goose),
+            Self::NodePgMigrate => Some(SectionFormat::NodePgMigrate),
+            Self::Plain | Self::UpDown => None,
+        }
+    }
+}
+
 /// Inputs shared by generate, check, lint, and configured audit catalog loading.
-pub struct CatalogLoadRequest<'a> {
+struct CatalogLoadRequest<'a> {
     pub command: &'static str,
     pub config_name: &'a str,
     pub engine: &'a str,
     pub dialect: SqlDialect,
     pub schema_files: &'a [String],
     pub source: SchemaSource,
+    pub migration_format: MigrationFormat,
 }
 
 /// A catalog and the exact configured schema inputs that produced it.
@@ -75,27 +124,78 @@ fn unsupported_schema_source(command: &str, config_name: &str, engine: &str) -> 
     )
 }
 
+/// The schema inputs of one `[[sql]]` block, as configured.
+pub struct SchemaBlock<'a> {
+    pub command: &'static str,
+    pub config_name: &'a str,
+    pub engine: &'a str,
+    pub dialect: SqlDialect,
+    /// The block's `schema` globs.
+    pub patterns: &'a [String],
+    /// The directory the globs are relative to.
+    pub base_dir: &'a Path,
+    pub source: SchemaSource,
+    pub migration_format: MigrationFormat,
+}
+
+/// The schema files of a block, in replay order, and the catalog they build.
+pub struct ResolvedSchema {
+    pub files: Vec<String>,
+    pub loaded: LoadedCatalog,
+}
+
+/// Resolve a block's `schema` globs in migration order and load the catalog
+/// from them, reading each file as its `migration_format` says. Every command
+/// that builds a catalog from the configured schema goes through here, so they
+/// all read the same files in the same order.
+pub fn resolve_and_load_schema(block: &SchemaBlock<'_>) -> Result<ResolvedSchema, Box<dyn std::error::Error>> {
+    let files = resolve_schema_globs(
+        block.patterns,
+        block.base_dir,
+        &format!("[{}] schema", block.config_name),
+        block.migration_format,
+    )?;
+    let loaded = load_catalog(CatalogLoadRequest {
+        command: block.command,
+        config_name: block.config_name,
+        engine: block.engine,
+        dialect: block.dialect,
+        schema_files: &files,
+        source: block.source,
+        migration_format: block.migration_format,
+    })?;
+    Ok(ResolvedSchema { files, loaded })
+}
+
 /// Load one configured schema through the selected parse or execute path.
-pub fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dyn std::error::Error>> {
+fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dyn std::error::Error>> {
     validate_schema_source(request.command, request.config_name, request.engine, request.source)?;
+    if request.source == SchemaSource::Execute && request.migration_format.section_format().is_some() {
+        return Err(format!(
+            "{} [{}] migration_format={} cannot be combined with schema_source=execute: the embedded database \
+             would run the down sections too",
+            request.command, request.config_name, request.migration_format
+        )
+        .into());
+    }
 
     let schema_contents = request
         .schema_files
         .iter()
-        .map(|path| {
-            std::fs::read_to_string(path).map_err(|error| {
-                format!(
-                    "{} [{}] schema_source={} engine `{}` failed to read schema file `{}`: {}",
-                    request.command, request.config_name, request.source, request.engine, path, error
-                )
-            })
-        })
+        .map(|path| read_up_content(&request, path))
         .collect::<Result<Vec<_>, _>>()?;
 
     let catalog = match request.source {
         SchemaSource::Parse => {
             let schema_refs = schema_contents.iter().map(String::as_str).collect::<Vec<_>>();
-            Catalog::from_ddl_with_dialect(&schema_refs, &request.dialect).map_err(|error| {
+            let built = match request.migration_format {
+                MigrationFormat::Plain => Catalog::from_ddl_with_dialect(&schema_refs, &request.dialect),
+                MigrationFormat::Dbmate
+                | MigrationFormat::Goose
+                | MigrationFormat::NodePgMigrate
+                | MigrationFormat::UpDown => Catalog::from_up_ddl_with_dialect(&schema_refs, &request.dialect),
+            };
+            built.map_err(|error| {
                 format!(
                     "{} [{}] schema_source=parse engine `{}` failed to parse configured schema: {}",
                     request.command, request.config_name, request.engine, error
@@ -123,6 +223,25 @@ pub fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Bo
     Ok(LoadedCatalog {
         catalog,
         schema_contents,
+    })
+}
+
+/// Read one schema file and reduce it to the up part of its migration.
+fn read_up_content(request: &CatalogLoadRequest<'_>, path: &str) -> Result<String, String> {
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "{} [{}] schema_source={} engine `{}` failed to read schema file `{}`: {}",
+            request.command, request.config_name, request.source, request.engine, path, error
+        )
+    })?;
+    let Some(format) = request.migration_format.section_format() else {
+        return Ok(without_byte_order_mark(&content).into_owned());
+    };
+    up_section(&content, format, &request.dialect).map_err(|error| {
+        format!(
+            "{} [{}] migration_format={} schema file `{}`: {}",
+            request.command, request.config_name, request.migration_format, path, error.message
+        )
     })
 }
 
@@ -479,25 +598,199 @@ pub fn resolve_globs(
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut paths = Vec::new();
     for pattern in patterns {
-        let rebased = rebase_pattern(pattern, base_dir);
-        let matches: Vec<_> = glob::glob(&rebased)?.collect::<Result<Vec<_>, _>>()?;
-        if matches.is_empty() {
+        paths.extend(
+            expand_pattern(pattern, base_dir, label)?
+                .iter()
+                .map(|path| path.display().to_string()),
+        );
+    }
+    Ok(paths)
+}
+
+/// Resolve the `schema` patterns of a `[[sql]]` block into the ordered list of
+/// migration files to read.
+///
+/// The `schema` list is processed in list order. Each pattern is expanded and
+/// sorted on its own in natural order (see [`natural_path_cmp`]), so
+/// `2_init.sql` precedes `10_add.sql` and a list such as
+/// `["schema/external.sql", "migrations/*.sql", "schema/views.sql"]` reads the
+/// baseline, then the migrations, then the views. For
+/// [`MigrationFormat::UpDown`] the `*.down.sql` files are dropped, and a down
+/// file without its `*.up.sql` sibling is an error.
+fn resolve_schema_globs(
+    patterns: &[String],
+    base_dir: &Path,
+    label: &str,
+    format: MigrationFormat,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut paths = Vec::new();
+    for pattern in patterns {
+        let mut matches = expand_pattern(pattern, base_dir, label)?;
+        matches.sort_by(|left, right| natural_path_cmp(left, right));
+        let selected = if format == MigrationFormat::UpDown {
+            select_up_files(matches, pattern, label)?
+        } else {
+            matches
+        };
+        paths.extend(selected.iter().map(|path| path.display().to_string()));
+    }
+    Ok(paths)
+}
+
+/// Expand one glob pattern, treating a pattern that matches nothing as a hard
+/// configuration error.
+fn expand_pattern(pattern: &str, base_dir: &Path, label: &str) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let rebased = rebase_pattern(pattern, base_dir);
+    let matches: Vec<_> = glob::glob(&rebased)?.collect::<Result<Vec<_>, _>>()?;
+    if matches.is_empty() {
+        return Err(format!(
+            "{label} pattern '{pattern}' matched no files\n  \
+             config dir: {config_dir}\n  \
+             resolved:   {resolved}\n  \
+             note: paths in scythe.toml resolve relative to the config file's directory,\n        \
+             not the current working directory (changed in 0.13.0)",
+            config_dir = base_dir.display(),
+            resolved = rebased,
+        )
+        .into());
+    }
+    Ok(matches)
+}
+
+const DOWN_SUFFIX: &str = ".down.sql";
+const UP_SUFFIX: &str = ".up.sql";
+
+/// Drop the `*.down.sql` files of an up/down migration set, checking that each
+/// has its `*.up.sql` sibling. Files with neither suffix are not migrations of
+/// the pair layout and pass through.
+fn select_up_files(
+    matches: Vec<PathBuf>,
+    pattern: &str,
+    label: &str,
+) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let mut up_files = Vec::new();
+    let mut up_stems = HashMap::new();
+    for path in matches {
+        let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        let Some(stem) = file_name
+            .as_deref()
+            .and_then(|name| strip_suffix_ignore_case(name, DOWN_SUFFIX))
+        else {
+            up_files.push(path);
+            continue;
+        };
+        if !has_up_sibling(&path, stem, &mut up_stems)? {
             return Err(format!(
-                "{label} pattern '{pattern}' matched no files\n  \
-                 config dir: {config_dir}\n  \
-                 resolved:   {resolved}\n  \
-                 note: paths in scythe.toml resolve relative to the config file's directory,\n        \
-                 not the current working directory (changed in 0.13.0)",
-                config_dir = base_dir.display(),
-                resolved = rebased,
+                "{label} migration `{}` has no matching `{stem}{UP_SUFFIX}` file",
+                path.display()
             )
             .into());
         }
-        for path in matches {
-            paths.push(path.display().to_string());
+    }
+    if up_files.is_empty() {
+        return Err(
+            format!("{label} pattern '{pattern}' matched only `*{DOWN_SUFFIX}` files, no up migrations").into(),
+        );
+    }
+    Ok(up_files)
+}
+
+/// `name` without `suffix`, compared ignoring ASCII case.
+fn strip_suffix_ignore_case<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = name.len().checked_sub(suffix.len())?;
+    let (stem, tail) = (name.get(..split)?, name.get(split..)?);
+    tail.eq_ignore_ascii_case(suffix).then_some(stem)
+}
+
+/// Whether the directory of `down` holds `<stem>.up.sql`: the stem matches
+/// exactly, the suffix in any letter case. `up_stems` caches the stems found
+/// per directory, so each directory is read once.
+fn has_up_sibling(
+    down: &Path,
+    stem: &str,
+    up_stems: &mut HashMap<PathBuf, HashSet<String>>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let directory = down.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    if !up_stems.contains_key(&directory) {
+        let stems = up_stems_in(&directory)?;
+        up_stems.insert(directory.clone(), stems);
+    }
+    Ok(up_stems[&directory].contains(stem))
+}
+
+/// The stems of the `*.up.sql` files in `directory`.
+fn up_stems_in(directory: &Path) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
+    let read_error = |error: std::io::Error| format!("failed to read directory '{}': {error}", directory.display());
+    let mut stems = HashSet::new();
+    for entry in std::fs::read_dir(directory).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = strip_suffix_ignore_case(&name, UP_SUFFIX)
+            && entry.path().is_file()
+        {
+            stems.insert(stem.to_string());
         }
     }
-    Ok(paths)
+    Ok(stems)
+}
+
+/// Order two paths component by component, so that within a component runs of
+/// digits compare by numeric value and everything else compares bytewise:
+/// `2_init.sql` before `10_add.sql`, and `20240102_b.sql` before
+/// `20240101120000_a.sql`. Components are the platform's own (`\` separates
+/// them on Windows only). Components that compare equal that way (`01_a.sql`
+/// and `1_a.sql`) fall back to plain string order, which keeps the order total
+/// and deterministic.
+fn natural_path_cmp(left: &Path, right: &Path) -> Ordering {
+    let name = |component: Component<'_>| component.as_os_str().to_string_lossy().into_owned();
+    let mut right_components = right.components();
+    for left_component in left.components() {
+        let Some(right_component) = right_components.next() else {
+            return Ordering::Greater;
+        };
+        match natural_cmp(&name(left_component), &name(right_component)) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    if right_components.next().is_some() {
+        return Ordering::Less;
+    }
+    left.cmp(right)
+}
+
+fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let (mut rest_left, mut rest_right) = (left.as_bytes(), right.as_bytes());
+    loop {
+        match (rest_left.first(), rest_right.first()) {
+            (None, None) => return left.cmp(right),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
+                let (digits_left, after_left) = split_digit_run(rest_left);
+                let (digits_right, after_right) = split_digit_run(rest_right);
+                match compare_digit_runs(digits_left, digits_right) {
+                    Ordering::Equal => (rest_left, rest_right) = (after_left, after_right),
+                    other => return other,
+                }
+            }
+            (Some(a), Some(b)) if a != b => return a.cmp(b),
+            (Some(_), Some(_)) => (rest_left, rest_right) = (&rest_left[1..], &rest_right[1..]),
+        }
+    }
+}
+
+fn split_digit_run(bytes: &[u8]) -> (&[u8], &[u8]) {
+    bytes.split_at(bytes.iter().take_while(|byte| byte.is_ascii_digit()).count())
+}
+
+fn compare_digit_runs(left: &[u8], right: &[u8]) -> Ordering {
+    let (left, right) = (strip_leading_zeros(left), strip_leading_zeros(right));
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+}
+
+fn strip_leading_zeros(digits: &[u8]) -> &[u8] {
+    &digits[digits.iter().take_while(|byte| **byte == b'0').count()..]
 }
 
 /// Effective severity of `SC-PARSE01` (query fails to parse) and
@@ -594,6 +887,7 @@ mod tests {
             dialect: SqlDialect::SQLite,
             schema_files: &schema_files,
             source: SchemaSource::default(),
+            migration_format: MigrationFormat::Plain,
         })
         .unwrap();
 
@@ -623,6 +917,7 @@ mod tests {
                 dialect,
                 schema_files: &schema_files,
                 source: SchemaSource::Execute,
+                migration_format: MigrationFormat::Plain,
             })
             .unwrap();
             assert_eq!(
@@ -646,6 +941,7 @@ mod tests {
             dialect: SqlDialect::SQLite,
             schema_files: &schema_files,
             source: SchemaSource::Execute,
+            migration_format: MigrationFormat::Plain,
         })
         .err()
         .expect("invalid executable DDL must fail")
@@ -656,6 +952,586 @@ mod tests {
         assert!(error.contains("sqlite"));
         assert!(error.contains(&schema_path.display().to_string()));
         assert!(error.contains("executing schema DDL"));
+    }
+
+    #[test]
+    fn natural_order_compares_digit_runs_numerically() {
+        let cases = [
+            ("m/2_init.sql", "m/10_add.sql", Ordering::Less),
+            ("m/10_add.sql", "m/2_init.sql", Ordering::Greater),
+            ("m/20240102_b.sql", "m/20240101120000_a.sql", Ordering::Less),
+            ("m/1_a.sql", "m/1_b.sql", Ordering::Less),
+            ("m/a2.sql", "m/a10.sql", Ordering::Less),
+            ("m/v1.9/x.sql", "m/v1.10/x.sql", Ordering::Less),
+            ("m/001_a.sql", "m/2_a.sql", Ordering::Less),
+            ("m/01_a.sql", "m/1_a.sql", Ordering::Less),
+            ("m/1_a.sql", "m/01_a.sql", Ordering::Greater),
+            ("m/a.sql", "m/a.sql", Ordering::Equal),
+            ("m/a", "m/a.sql", Ordering::Less),
+            ("m/B.sql", "m/a.sql", Ordering::Less),
+            ("m/10_a.sql", "m/2/a.sql", Ordering::Greater),
+            ("m/2/z.sql", "m/10_a.sql", Ordering::Less),
+            ("m", "m/a.sql", Ordering::Less),
+            ("m/a.sql", "m", Ordering::Greater),
+            ("m/a.sql", "m//a.sql", Ordering::Equal),
+        ];
+        for (left, right, expected) in cases {
+            assert_eq!(
+                natural_path_cmp(Path::new(left), Path::new(right)),
+                expected,
+                "{left} vs {right}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn natural_order_treats_windows_separators_like_slashes() {
+        assert_eq!(
+            natural_path_cmp(Path::new("m\\2_a.sql"), Path::new("m/10_a.sql")),
+            Ordering::Less
+        );
+        assert_eq!(
+            natural_path_cmp(Path::new("m\\a.sql"), Path::new("m/a.sql")),
+            Ordering::Equal
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn natural_order_keeps_a_backslash_as_part_of_the_file_name_off_windows() {
+        assert_eq!(
+            natural_path_cmp(Path::new("m\\a.sql"), Path::new("m/a.sql")),
+            Ordering::Greater
+        );
+    }
+
+    fn write_files(directory: &Path, names: &[&str]) {
+        for name in names {
+            let path = directory.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "SELECT 1;").unwrap();
+        }
+    }
+
+    fn relative_names(paths: &[String], directory: &Path) -> Vec<String> {
+        paths
+            .iter()
+            .map(|path| {
+                Path::new(path)
+                    .strip_prefix(directory)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn schema_globs_sort_each_pattern_naturally_and_keep_list_order() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(
+            directory.path(),
+            &[
+                "migrations/10_add.sql",
+                "migrations/2_init.sql",
+                "migrations/1_base.sql",
+                "schema/external.sql",
+                "schema/views.sql",
+            ],
+        );
+        let patterns = vec![
+            "schema/external.sql".to_string(),
+            "migrations/*.sql".to_string(),
+            "schema/views.sql".to_string(),
+        ];
+
+        let resolved =
+            resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::Plain).unwrap();
+
+        assert_eq!(
+            relative_names(&resolved, directory.path()),
+            vec![
+                "schema/external.sql",
+                "migrations/1_base.sql",
+                "migrations/2_init.sql",
+                "migrations/10_add.sql",
+                "schema/views.sql",
+            ]
+        );
+    }
+
+    #[test]
+    fn schema_globs_report_a_pattern_that_matches_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let patterns = vec!["migrations/*.sql".to_string()];
+
+        let error = resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::Plain)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("[main] schema pattern 'migrations/*.sql' matched no files"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn updown_schema_globs_read_only_the_up_files() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(
+            directory.path(),
+            &[
+                "migrations/2_init.up.sql",
+                "migrations/2_init.down.sql",
+                "migrations/10_add.up.sql",
+                "migrations/10_add.down.sql",
+            ],
+        );
+        let patterns = vec!["migrations/*.sql".to_string()];
+
+        let resolved =
+            resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown).unwrap();
+
+        assert_eq!(
+            relative_names(&resolved, directory.path()),
+            vec!["migrations/2_init.up.sql", "migrations/10_add.up.sql"]
+        );
+    }
+
+    #[test]
+    fn updown_schema_globs_match_the_suffixes_ignoring_case() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(
+            directory.path(),
+            &[
+                "migrations/1_a.up.sql",
+                "migrations/1_a.DOWN.SQL",
+                "migrations/2_b.UP.SQL",
+                "migrations/2_b.down.sql",
+            ],
+        );
+        let patterns = vec!["migrations/*".to_string()];
+
+        let resolved =
+            resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown).unwrap();
+
+        assert_eq!(
+            relative_names(&resolved, directory.path()),
+            vec!["migrations/1_a.up.sql", "migrations/2_b.UP.SQL"]
+        );
+    }
+
+    #[test]
+    fn updown_schema_globs_reject_an_uppercase_down_file_without_its_up_file() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(directory.path(), &["migrations/1_a.up.sql", "migrations/2_b.DOWN.SQL"]);
+        let patterns = vec!["migrations/*".to_string()];
+
+        let error = resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("has no matching `2_b.up.sql` file"), "{error}");
+    }
+
+    #[test]
+    fn updown_schema_globs_compare_the_stem_exactly_when_looking_for_the_up_file() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(directory.path(), &["migrations/1_A.up.sql", "migrations/1_a.down.sql"]);
+        let patterns = vec!["migrations/*".to_string()];
+
+        let error = resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("has no matching `1_a.up.sql` file"), "{error}");
+    }
+
+    #[test]
+    fn updown_schema_globs_reject_a_down_file_without_its_up_file() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(directory.path(), &["migrations/1_a.up.sql", "migrations/2_b.down.sql"]);
+        let patterns = vec!["migrations/*.sql".to_string()];
+
+        let error = resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("has no matching `2_b.up.sql` file"), "{error}");
+    }
+
+    #[test]
+    fn updown_schema_globs_reject_a_pattern_that_matches_only_down_files() {
+        let directory = tempfile::tempdir().unwrap();
+        write_files(directory.path(), &["migrations/1_a.up.sql", "migrations/1_a.down.sql"]);
+        let patterns = vec!["migrations/*.down.sql".to_string()];
+
+        let error = resolve_schema_globs(&patterns, directory.path(), "[main] schema", MigrationFormat::UpDown)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("matched only `*.down.sql` files"), "{error}");
+    }
+
+    #[test]
+    fn migration_format_parses_every_documented_value_and_rejects_others() {
+        #[derive(Debug, Deserialize)]
+        struct FormatConfig {
+            #[serde(default)]
+            migration_format: MigrationFormat,
+        }
+
+        let cases = [
+            ("", MigrationFormat::Plain),
+            ("migration_format = \"plain\"", MigrationFormat::Plain),
+            ("migration_format = \"dbmate\"", MigrationFormat::Dbmate),
+            ("migration_format = \"goose\"", MigrationFormat::Goose),
+            ("migration_format = \"node-pg-migrate\"", MigrationFormat::NodePgMigrate),
+            ("migration_format = \"updown\"", MigrationFormat::UpDown),
+        ];
+        for (input, expected) in cases {
+            let parsed: FormatConfig = toml::from_str(input).unwrap();
+            assert_eq!(parsed.migration_format, expected, "{input}");
+        }
+        assert!(toml::from_str::<FormatConfig>("migration_format = \"flyway\"").is_err());
+    }
+
+    fn spaces(count: usize) -> String {
+        " ".repeat(count)
+    }
+
+    fn block<'a>(
+        directory: &'a Path,
+        patterns: &'a [String],
+        source: SchemaSource,
+        format: MigrationFormat,
+    ) -> SchemaBlock<'a> {
+        SchemaBlock {
+            command: "check",
+            config_name: "main",
+            engine: "postgresql",
+            dialect: SqlDialect::PostgreSQL,
+            patterns,
+            base_dir: directory,
+            source,
+            migration_format: format,
+        }
+    }
+
+    #[test]
+    fn single_file_formats_load_only_the_up_section_and_keep_every_line_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let dbmate = directory.path().join("1_users.sql");
+        let goose = directory.path().join("2_orders.sql");
+        std::fs::write(
+            &dbmate,
+            "-- migrate:up\nCREATE TABLE users (id integer NOT NULL);\n-- migrate:down\nDROP TABLE users;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &goose,
+            "-- +goose Up\nCREATE TABLE orders (id integer NOT NULL);\n-- +goose Down\nDROP TABLE orders;\n",
+        )
+        .unwrap();
+
+        let cases = [
+            (
+                MigrationFormat::Dbmate,
+                &dbmate,
+                "users",
+                format!(
+                    "{}\nCREATE TABLE users (id integer NOT NULL);\n{}\n{}\n",
+                    spaces(13),
+                    spaces(15),
+                    spaces(17)
+                ),
+            ),
+            (
+                MigrationFormat::Goose,
+                &goose,
+                "orders",
+                format!(
+                    "{}\nCREATE TABLE orders (id integer NOT NULL);\n{}\n{}\n",
+                    spaces(12),
+                    spaces(14),
+                    spaces(18)
+                ),
+            ),
+        ];
+        for (format, file, table, expected) in cases {
+            let schema_files = vec![file.display().to_string()];
+            let loaded = load_catalog(CatalogLoadRequest {
+                command: "generate",
+                config_name: "main",
+                engine: "postgresql",
+                dialect: SqlDialect::PostgreSQL,
+                schema_files: &schema_files,
+                source: SchemaSource::Parse,
+                migration_format: format,
+            })
+            .unwrap();
+
+            assert_eq!(loaded.schema_contents, vec![expected], "{format}");
+            assert!(loaded.catalog.get_table(table).is_some(), "{format}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_format_treats_the_markers_of_the_other_tool_as_comments() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema_path = directory.path().join("1_init.sql");
+        std::fs::write(
+            &schema_path,
+            "-- +goose Up\nCREATE TABLE users (id integer NOT NULL);\n-- migrate:down\n\
+             CREATE TABLE orders (id integer NOT NULL);\n",
+        )
+        .unwrap();
+        let patterns = vec!["1_init.sql".to_string()];
+
+        let goose = resolve_and_load_schema(&block(
+            directory.path(),
+            &patterns,
+            SchemaSource::Parse,
+            MigrationFormat::Goose,
+        ))
+        .unwrap()
+        .loaded
+        .catalog;
+        let plain = resolve_and_load_schema(&block(
+            directory.path(),
+            &patterns,
+            SchemaSource::Parse,
+            MigrationFormat::Plain,
+        ))
+        .unwrap()
+        .loaded
+        .catalog;
+
+        assert!(goose.get_table("users").is_some() && goose.get_table("orders").is_some());
+        assert!(plain.get_table("users").is_some() && plain.get_table("orders").is_none());
+    }
+
+    #[test]
+    fn resolve_and_load_schema_orders_the_files_and_reads_them_by_format() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, up) in [
+            ("10_orders.sql", "ALTER TABLE users ADD COLUMN age integer;"),
+            ("2_users.sql", "CREATE TABLE users (id integer NOT NULL);"),
+        ] {
+            let body = format!("-- migrate:up\n{up}\n-- migrate:down\nDROP TABLE users;\n");
+            std::fs::write(directory.path().join(name), body).unwrap();
+        }
+        let patterns = vec!["*.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&block(
+            directory.path(),
+            &patterns,
+            SchemaSource::Parse,
+            MigrationFormat::Dbmate,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            relative_names(&resolved.files, directory.path()),
+            vec!["2_users.sql", "10_orders.sql"]
+        );
+        let users = resolved
+            .loaded
+            .catalog
+            .get_table("users")
+            .expect("users survives its down sections");
+        assert!(users.columns.iter().any(|column| column.name == "age"));
+    }
+
+    #[test]
+    fn resolve_and_load_schema_reads_only_the_up_files_of_updown_migrations() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("1_users.up.sql", "CREATE TABLE users (id integer NOT NULL);\n"),
+            ("1_users.down.sql", "DROP TABLE users;\n"),
+        ] {
+            std::fs::write(directory.path().join(name), body).unwrap();
+        }
+        let patterns = vec!["*.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&block(
+            directory.path(),
+            &patterns,
+            SchemaSource::Parse,
+            MigrationFormat::UpDown,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            relative_names(&resolved.files, directory.path()),
+            vec!["1_users.up.sql"]
+        );
+        assert!(resolved.loaded.catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn resolve_and_load_schema_blanks_the_byte_order_mark_of_an_up_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let body = "\u{FEFF}CREATE TABLE users (id integer NOT NULL);\n";
+        std::fs::write(directory.path().join("1_users.up.sql"), body).unwrap();
+        let patterns = vec!["*.up.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&block(
+            directory.path(),
+            &patterns,
+            SchemaSource::Parse,
+            MigrationFormat::UpDown,
+        ))
+        .unwrap();
+
+        assert!(resolved.loaded.catalog.get_table("users").is_some());
+        assert_eq!(
+            resolved.loaded.schema_contents,
+            vec!["   CREATE TABLE users (id integer NOT NULL);\n".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolve_and_load_schema_reads_the_up_section_of_a_node_pg_migrate_file() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("1_users.sql"),
+            "-- Up Migration\nCREATE TABLE users (id integer NOT NULL);\n-- Down Migration\nDROP TABLE users;\n",
+        )
+        .unwrap();
+        let patterns = vec!["*.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&block(
+            directory.path(),
+            &patterns,
+            SchemaSource::Parse,
+            MigrationFormat::NodePgMigrate,
+        ))
+        .unwrap();
+
+        assert!(resolved.loaded.catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn updown_format_can_be_combined_with_execute_source() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("1_users.up.sql"),
+            "CREATE TABLE users (id INTEGER NOT NULL);\n",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("1_users.down.sql"), "DROP TABLE users;\n").unwrap();
+        let patterns = vec!["*.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&SchemaBlock {
+            engine: "sqlite",
+            dialect: SqlDialect::SQLite,
+            ..block(
+                directory.path(),
+                &patterns,
+                SchemaSource::Execute,
+                MigrationFormat::UpDown,
+            )
+        })
+        .unwrap();
+
+        assert_eq!(
+            relative_names(&resolved.files, directory.path()),
+            vec!["1_users.up.sql"]
+        );
+        assert!(resolved.loaded.catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn single_file_format_cannot_be_combined_with_execute_source_for_node_pg_migrate() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema_path = directory.path().join("1_users.sql");
+        std::fs::write(&schema_path, "-- Up Migration\nCREATE TABLE users (id INTEGER);\n").unwrap();
+        let schema_files = vec![schema_path.display().to_string()];
+
+        let error = load_catalog(CatalogLoadRequest {
+            command: "generate",
+            config_name: "main",
+            engine: "sqlite",
+            dialect: SqlDialect::SQLite,
+            schema_files: &schema_files,
+            source: SchemaSource::Execute,
+            migration_format: MigrationFormat::NodePgMigrate,
+        })
+        .err()
+        .expect("execute source with node-pg-migrate must fail")
+        .to_string();
+
+        assert!(
+            error.contains("migration_format=node-pg-migrate cannot be combined with schema_source=execute"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn migration_format_displays_its_config_spelling() {
+        let cases = [
+            (MigrationFormat::Plain, "plain"),
+            (MigrationFormat::Dbmate, "dbmate"),
+            (MigrationFormat::Goose, "goose"),
+            (MigrationFormat::NodePgMigrate, "node-pg-migrate"),
+            (MigrationFormat::UpDown, "updown"),
+        ];
+        for (format, expected) in cases {
+            assert_eq!(format.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn single_file_format_rejects_a_file_without_its_up_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema_path = directory.path().join("1_users.sql");
+        std::fs::write(&schema_path, "CREATE TABLE users (id integer NOT NULL);\n").unwrap();
+        let schema_files = vec![schema_path.display().to_string()];
+
+        let error = load_catalog(CatalogLoadRequest {
+            command: "check",
+            config_name: "main",
+            engine: "postgresql",
+            dialect: SqlDialect::PostgreSQL,
+            schema_files: &schema_files,
+            source: SchemaSource::Parse,
+            migration_format: MigrationFormat::Dbmate,
+        })
+        .err()
+        .expect("a dbmate file without an up marker must fail")
+        .to_string();
+
+        assert!(error.contains("check [main] migration_format=dbmate"), "{error}");
+        assert!(error.contains(&schema_path.display().to_string()), "{error}");
+        assert!(error.contains("no `-- migrate:up` marker"), "{error}");
+    }
+
+    #[test]
+    fn single_file_format_cannot_be_combined_with_execute_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema_path = directory.path().join("1_users.sql");
+        std::fs::write(&schema_path, "-- +goose Up\nCREATE TABLE users (id INTEGER);\n").unwrap();
+        let schema_files = vec![schema_path.display().to_string()];
+
+        let error = load_catalog(CatalogLoadRequest {
+            command: "generate",
+            config_name: "main",
+            engine: "sqlite",
+            dialect: SqlDialect::SQLite,
+            schema_files: &schema_files,
+            source: SchemaSource::Execute,
+            migration_format: MigrationFormat::Goose,
+        })
+        .err()
+        .expect("execute source with goose must fail")
+        .to_string();
+
+        assert!(
+            error.contains("migration_format=goose cannot be combined with schema_source=execute"),
+            "{error}"
+        );
     }
 
     /// Unconfigured, `ParseSeverities` must reflect `parse_registry`'s own

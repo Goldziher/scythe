@@ -1,7 +1,10 @@
 mod expressions;
 mod helpers;
 mod naming;
+#[cfg(test)]
+mod param_binding_tests;
 mod params;
+mod placeholders;
 mod query_fingerprint;
 mod scope;
 mod statements;
@@ -9,6 +12,7 @@ mod type_conversion;
 mod types;
 
 pub use helpers::neutral_to_sql_label;
+pub use placeholders::numbered_placeholders;
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,
@@ -16,8 +20,10 @@ pub use types::{
 };
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use ahash::{AHashMap, AHashSet};
+use sqlparser::ast::Statement;
 
 use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
@@ -25,8 +31,11 @@ use crate::errors::ScytheError;
 use crate::parser::{Query, QueryCommand};
 
 use helpers::{
-    detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, reject_unresolved_params,
+    detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
+    reject_unresolved_params, reject_untyped_params,
 };
+use placeholders::{cast_placeholders, reject_unbound_placeholders, statement_placeholders};
+use type_conversion::datatype_to_neutral;
 use types::Analyzer;
 
 /// The scalar neutral types a `-- @type` override may name. Container forms
@@ -78,6 +87,50 @@ fn validate_type_override(column: &str, neutral_type: &str) -> Result<(), Scythe
     )))
 }
 
+/// A `@type` annotation: its target (a column or `$N`) and the neutral type.
+type TypeMapping = (String, String);
+
+/// Turn the `@type $N = <type>` mappings into a position -> neutral type map.
+///
+/// A second `@type` for the same placeholder is ambiguous, and one that
+/// disagrees with any explicit cast on that placeholder would make the
+/// generated parameter type contradict the SQL, so both are rejected.
+fn param_type_overrides(
+    mappings: Vec<TypeMapping>,
+    stmt: &Statement,
+    catalog: &Catalog,
+) -> Result<AHashMap<i64, String>, ScytheError> {
+    let casts = cast_placeholders(stmt);
+    let mut overrides = AHashMap::new();
+    for (target, neutral_type) in mappings {
+        let Some(position) = parse_placeholder(&target) else {
+            continue;
+        };
+        if overrides.contains_key(&position) {
+            return Err(ScytheError::invalid_annotation(format!(
+                "@type ${position} is declared more than once"
+            )));
+        }
+        for (_, data_type) in casts.iter().filter(|(cast_position, _)| *cast_position == position) {
+            let cast_type = datatype_to_neutral(data_type, catalog);
+            if cast_type != neutral_type {
+                return Err(ScytheError::invalid_annotation(format!(
+                    "@type ${position} = {neutral_type} conflicts with the explicit cast to {cast_type} on ${position}"
+                )));
+            }
+        }
+        overrides.insert(position, neutral_type);
+    }
+    Ok(overrides)
+}
+
+/// Analyze a parsed query against the catalog: infer its output columns and
+/// parameters, apply the `@type`, `@param`, `@optional`, `@nullable` and
+/// `@json` annotations, and collect the enums, composites and nested structs
+/// the generated code must define.
+///
+/// A column literally named `$1` cannot take a `@type` override, because
+/// `@type $N` always targets the numbered parameter.
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
     // `@type` is deliberately not a typed `Annotations` field: it is read
     // from the custom-annotation escape hatch so adding it cannot break every
@@ -98,24 +151,52 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         validate_type_override(column, neutral_type)?;
     }
 
-    let mut analyzer = Analyzer {
-        catalog,
-        params: Vec::new(),
-        ctes: AHashMap::new(),
-        type_errors: Vec::new(),
-        positional_param_counter: 0,
-        pending_nested: Vec::new(),
-        next_nested_id: 0,
-        resolved_placeholders: AHashMap::new(),
-        type_overrides: AHashMap::new(),
-    };
+    // `@type $N = <type>` types a parameter instead of an output column: the
+    // escape hatch for a placeholder no cast can reach (a `json ->` key, a
+    // position scythe cannot infer).
+    let (param_type_mappings, type_mappings): (Vec<TypeMapping>, Vec<TypeMapping>) = type_mappings
+        .into_iter()
+        .partition(|(target, _)| parse_placeholder(target).is_some());
+    let param_type_overrides = param_type_overrides(param_type_mappings, &query.stmt, catalog)?;
 
+    // ~keep Independent of the expression walks: every placeholder the statement
+    // contains must have been bound, whatever shape it sits in (#310). The `?`
+    // numbering below comes from the same collection.
+    let placeholders = statement_placeholders(&query.stmt);
+    placeholders.reject_unsupported_or_mixed()?;
+    let positional_ranks = placeholders.positional_ranks()?;
+
+    let mut analyzer = Analyzer::new(catalog, Rc::new(positional_ranks));
     analyzer.type_overrides = type_mappings.iter().cloned().collect();
+    analyzer.param_type_overrides = param_type_overrides.clone();
 
     let (columns, _) = analyzer.analyze_statement(&query.stmt)?;
 
+    if let Some(internal) = analyzer.internal_errors.into_iter().next() {
+        return Err(internal);
+    }
+
+    if let Some(nested) = analyzer.nested_errors.into_iter().next() {
+        return Err(nested);
+    }
+
     if let Some(err_msg) = analyzer.type_errors.first() {
         return Err(ScytheError::type_mismatch(err_msg.clone()));
+    }
+
+    reject_unbound_placeholders(
+        &query.name,
+        &placeholders,
+        &analyzer.params,
+        &analyzer.resolved_placeholders,
+    )?;
+
+    for position in param_type_overrides.keys() {
+        if !analyzer.params.iter().any(|param| param.position == *position) {
+            return Err(ScytheError::invalid_annotation(format!(
+                "@type references unknown parameter '${position}'"
+            )));
+        }
     }
 
     let mut columns = columns;
@@ -186,7 +267,11 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
                 .find(|doc| doc.position == p.position)
                 .map(|doc| doc.name.clone())
                 .unwrap_or_else(|| p.name.clone().unwrap_or_else(|| format!("p{}", p.position)));
-            let neutral_type = p.neutral_type.clone().unwrap_or_else(|| "unknown".to_string());
+            let neutral_type = param_type_overrides
+                .get(&p.position)
+                .or(p.neutral_type.as_ref())
+                .cloned()
+                .unwrap_or_else(|| "unknown".to_string());
             AnalyzedParam {
                 name,
                 neutral_type,
@@ -198,6 +283,7 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         .collect();
 
     reject_unresolved_params(&params)?;
+    reject_untyped_params(&query.name, &params, placeholders.has_positional(), catalog.dialect())?;
 
     for opt_name in &query.annotations.optional_params {
         for p in &mut params {
@@ -800,7 +886,7 @@ INSERT INTO users VALUES ($1, $2, $3, $4, $5, $6, $7, $8);",
         let query = parse_query(
             "-- @name InsertNoSchema
 -- @returns :exec
-INSERT INTO t VALUES ($1, $2::text);",
+INSERT INTO t VALUES ($1::int, $2::text);",
         )
         .unwrap();
         let result = analyze(&catalog, &query).unwrap();
@@ -819,7 +905,7 @@ INSERT INTO t VALUES ($1, $2::text);",
         let query = parse_query(
             "-- @name InsertNoSchemaCols
 -- @returns :exec
-INSERT INTO t (a, b) VALUES ($1, $2);",
+INSERT INTO t (a, b) VALUES ($1::int, $2::text);",
         )
         .unwrap();
         let result = analyze(&catalog, &query).unwrap();
@@ -858,8 +944,8 @@ INSERT INTO users (name) VALUES (CASE WHEN $1 THEN 'x' ELSE 'y' END);",
         .unwrap();
         let result = analyze(&catalog, &query).unwrap();
         assert_eq!(result.params.len(), 1, "$1 inside CASE must be registered");
-        assert_eq!(result.params[0].name, "name");
-        assert_eq!(result.params[0].neutral_type, "string");
+        assert_eq!(result.params[0].name, "p1");
+        assert_eq!(result.params[0].neutral_type, "bool");
     }
 
     /// Placeholders nested in function calls in UPDATE SET must be collected.
@@ -878,6 +964,537 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
         assert_eq!(result.params[0].neutral_type, "string");
         assert_eq!(result.params[1].name, "id");
         assert_eq!(result.params[1].neutral_type, "int32");
+    }
+
+    /// Qualified references through the alias of an `UPDATE` / `DELETE`
+    /// target (and of its `FROM` / `USING` relations) resolve (#309).
+    /// A query, the `(name, type)` of each parameter, and the result column names.
+    type AliasCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+
+    #[test]
+    fn test_dml_target_alias_resolves_qualified_references() {
+        let catalog = make_catalog();
+        let cases: [AliasCase; 6] = [
+            (
+                "UPDATE users u SET name = 'x' WHERE u.email = $1;",
+                &[("email", "string")],
+                &[],
+            ),
+            ("DELETE FROM users r WHERE r.id = $1;", &[("id", "int32")], &[]),
+            (
+                "UPDATE users u SET name = $1 FROM posts p WHERE p.user_id = u.id AND p.title = $2;",
+                &[("name", "string"), ("title", "string")],
+                &[],
+            ),
+            (
+                "DELETE FROM users u USING posts p WHERE p.user_id = u.id AND p.title = $1;",
+                &[("title", "string")],
+                &[],
+            ),
+            (
+                "UPDATE users u SET name = $1 WHERE u.id = $2 RETURNING u.id, u.email;",
+                &[("name", "string"), ("id", "int32")],
+                &["id", "email"],
+            ),
+            (
+                "DELETE FROM users r WHERE r.id = $1 RETURNING r.id, r.name;",
+                &[("id", "int32")],
+                &["id", "name"],
+            ),
+        ];
+        for (sql, expected_params, expected_columns) in cases {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :many\n{sql}")).unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected_params, "params of {sql}");
+            let columns: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(columns, expected_columns, "columns of {sql}");
+        }
+    }
+
+    #[test]
+    fn test_dml_target_alias_does_not_hide_unknown_columns() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :one\nUPDATE users u SET name = 'x' WHERE u.id = $1 RETURNING u.nope;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+    }
+
+    /// `INSERT INTO t AS alias` qualifies the target in `ON CONFLICT DO
+    /// UPDATE` and `RETURNING` (#309).
+    #[test]
+    fn test_insert_alias_resolves_in_on_conflict_and_returning() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :one\n\
+             INSERT INTO users AS u (id, name) VALUES ($1, $2) \
+             ON CONFLICT (id) DO UPDATE SET name = u.name WHERE u.email <> $3 RETURNING u.id, u.name;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [("id", "int32"), ("name", "string"), ("email", "string")]);
+        let columns: Vec<(&str, &str)> = result
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.neutral_type.as_str()))
+            .collect();
+        assert_eq!(columns, [("id", "int32"), ("name", "string")]);
+    }
+
+    #[test]
+    fn test_unknown_column_in_on_conflict_clause_is_rejected() {
+        let catalog = make_catalog();
+        let cases = [
+            "INSERT INTO users AS u (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = u.name WHERE u.nope <> $3;",
+            "INSERT INTO users AS u (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = u.nope;",
+            "INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = excluded.nope;",
+        ];
+        for sql in cases {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :exec\n{sql}")).unwrap();
+            let error = analyze(&catalog, &query).unwrap_err();
+            assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn, "{sql}");
+            assert!(error.message.contains("nope"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_on_conflict_set_accepts_excluded_and_target_columns() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) \
+             ON CONFLICT (id) DO UPDATE SET name = excluded.name, email = users.email, bio = DEFAULT;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        assert_eq!(result.params.len(), 2);
+    }
+
+    #[test]
+    fn test_update_set_value_with_unknown_column_is_rejected() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET name = u.nope WHERE u.id = $1;").unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    #[test]
+    fn test_update_set_value_resolves_through_the_target_alias() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET name = u.email WHERE u.id = $1;").unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        assert_eq!(result.params.len(), 1);
+    }
+
+    /// A relation joined to the `UPDATE` target is in scope for the `SET`
+    /// values and the `WHERE` clause (MySQL's `UPDATE users u JOIN posts p`).
+    #[test]
+    fn test_update_target_joins_are_in_scope() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             UPDATE users u JOIN posts p ON u.id = p.user_id SET name = p.title WHERE p.id = $1;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [("id", "int32")]);
+    }
+
+    #[test]
+    fn test_update_target_joins_do_not_hide_unknown_columns() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             UPDATE users u JOIN posts p ON u.id = p.user_id SET name = p.nope WHERE p.id = $1;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    /// A bare relation name in a `SET` value is that relation's whole-row
+    /// value; a bare name that is neither a column nor a relation is not.
+    #[test]
+    fn test_update_set_value_accepts_a_whole_row_reference() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\nUPDATE users u SET bio = p FROM posts p WHERE p.user_id = u.id;",
+        )
+        .unwrap();
+        analyze(&catalog, &query).unwrap();
+
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\nUPDATE users u SET bio = nope FROM posts p WHERE p.user_id = u.id;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+    }
+
+    /// Only an alias names a source's whole row: once `users` is aliased to
+    /// `u`, a bare `users` is not a relation of the statement.
+    #[test]
+    fn test_update_whole_row_reference_uses_the_alias_only() {
+        let catalog = make_catalog();
+        let accepted = [
+            "UPDATE users SET bio = users WHERE id = $1;",
+            "UPDATE users u SET bio = u WHERE u.id = $1;",
+        ];
+        for sql in accepted {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :exec\n{sql}")).unwrap();
+            analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET bio = users WHERE u.id = $1;").unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("users"), "{error}");
+    }
+
+    #[test]
+    fn test_on_conflict_set_accepts_excluded_as_a_whole_row() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET bio = excluded;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        assert_eq!(result.params.len(), 2);
+    }
+
+    /// `excluded` as a whole row is PostgreSQL syntax: SQLite only has
+    /// `excluded.<column>`, so the bare name is an unknown column there.
+    #[test]
+    fn test_sqlite_on_conflict_set_rejects_excluded_as_a_whole_row() {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE users (id INTEGER PRIMARY KEY, bio TEXT);"],
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let query = crate::parser::parse_query_with_dialect(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, bio) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET bio = excluded;",
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("excluded"), "{error}");
+    }
+
+    /// MySQL's multi-table `UPDATE users u JOIN posts p ON ...`: the joined
+    /// relation is in scope for the `SET` values and the `WHERE` clause.
+    #[test]
+    fn test_mysql_update_target_joins_are_in_scope() {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &[
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);",
+            ],
+            &SqlDialect::MySQL,
+        )
+        .unwrap();
+        let parse = |set_value: &str| {
+            crate::parser::parse_query_with_dialect(
+                &format!(
+                    "-- @name Q\n-- @returns :exec\n\
+                     UPDATE users u JOIN posts p ON u.id = p.user_id SET u.name = {set_value} WHERE p.id = ?;"
+                ),
+                &SqlDialect::MySQL,
+            )
+            .unwrap()
+        };
+        let result = analyze(&catalog, &parse("p.title")).unwrap();
+        let types: Vec<&str> = result.params.iter().map(|p| p.neutral_type.as_str()).collect();
+        assert_eq!(types, ["int32"]);
+
+        let error = analyze(&catalog, &parse("p.nope")).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    /// Bare `?` placeholders bind in source order: the target's join
+    /// conditions, then `SET`, then `WHERE`.
+    #[test]
+    fn test_mysql_update_target_join_conditions_bind_params_in_source_order() {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &[
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);",
+            ],
+            &SqlDialect::MySQL,
+        )
+        .unwrap();
+        let cases = [
+            (
+                "UPDATE users u JOIN posts p ON u.id = p.user_id AND p.id = ? SET u.name = ? WHERE u.id = ?;",
+                vec![(1, "id_1", "int32"), (2, "name", "string"), (3, "id_2", "int32")],
+            ),
+            (
+                "UPDATE users u INNER JOIN posts p ON p.id = ? SET u.name = p.title WHERE u.id = ?;",
+                vec![(1, "id_1", "int32"), (2, "id_2", "int32")],
+            ),
+            (
+                "UPDATE users u JOIN posts p ON p.user_id = u.id SET p.title = ? WHERE u.id = ?;",
+                vec![(1, "title", "string"), (2, "id", "int32")],
+            ),
+            (
+                "UPDATE users u JOIN posts p ON u.id = p.user_id SET u.name = ? WHERE p.id = ?;",
+                vec![(1, "name", "string"), (2, "id", "int32")],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let query = crate::parser::parse_query_with_dialect(
+                &format!("-- @name Q\n-- @returns :exec\n{sql}"),
+                &SqlDialect::MySQL,
+            )
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let params: Vec<(i64, &str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.position, p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected, "{sql}");
+        }
+    }
+
+    /// `DELETE u FROM users u JOIN posts p ON ...`: the target's joined
+    /// relations are in scope, and their `ON` placeholders bind before `WHERE`.
+    #[test]
+    fn test_mysql_delete_target_joins_are_in_scope() {
+        let catalog = mysql_users_and_posts();
+        let cases = [
+            (
+                "DELETE u FROM users u JOIN posts p ON p.id = ? WHERE u.id = ?;",
+                vec![(1, "id_1", "int32"), (2, "id_2", "int32")],
+            ),
+            (
+                "DELETE u FROM users u JOIN posts p ON u.id = p.user_id AND p.title = ? WHERE u.id = ?;",
+                vec![(1, "title", "string"), (2, "id", "int32")],
+            ),
+            (
+                "DELETE u FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE p.title = ?;",
+                vec![(1, "title", "string")],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let query = crate::parser::parse_query_with_dialect(
+                &format!("-- @name Q\n-- @returns :exec\n{sql}"),
+                &SqlDialect::MySQL,
+            )
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let params: Vec<(i64, &str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.position, p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_mysql_delete_target_joins_do_not_hide_unknown_columns() {
+        let catalog = mysql_users_and_posts();
+        let query = crate::parser::parse_query_with_dialect(
+            "-- @name Q\n-- @returns :exec\n\
+             DELETE u FROM users u JOIN posts p ON p.user_id = u.id WHERE p.nope = ?;",
+            &SqlDialect::MySQL,
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    fn mysql_users_and_posts() -> Catalog {
+        Catalog::from_ddl_with_dialect(
+            &[
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL);",
+            ],
+            &SqlDialect::MySQL,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_update_set_target_with_an_unknown_qualifier_is_rejected() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users u SET zz.name = $1 WHERE u.id = $2;").unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert_eq!(error.message, "column \"name\" does not exist");
+    }
+
+    #[test]
+    fn test_update_set_target_keeps_the_case_of_a_quoted_column() {
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE events (id INTEGER PRIMARY KEY, \"createdAt\" TEXT NOT NULL);"]).unwrap();
+        for sql in [
+            "UPDATE events SET \"createdAt\" = $1 WHERE id = $2;",
+            "UPDATE events e SET e.\"createdAt\" = $1 WHERE e.id = $2;",
+        ] {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :exec\n{sql}")).unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let types: Vec<(i64, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.position, p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(types, [(1, "string"), (2, "int32")], "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_update_tuple_target_types_each_column_from_its_own_value() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Q\n-- @returns :exec\nUPDATE users SET (name, age) = ($1, $2) WHERE id = $3;")
+                .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(i64, &str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.position, p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [(1, "name", "string"), (2, "age", "int32"), (3, "id", "int32")]);
+    }
+
+    /// A bare name that is a column of some source is that column, so a
+    /// relation alias of the same name never hides an ambiguity.
+    #[test]
+    fn test_update_whole_row_reference_does_not_hide_an_ambiguous_column() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\nUPDATE users u SET bio = id FROM posts id WHERE id.user_id = u.id;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::AmbiguousColumn);
+    }
+
+    /// A whole-row reference is PostgreSQL syntax: in SQLite and MySQL a bare
+    /// relation name in a `SET` value is an unknown column.
+    #[test]
+    fn test_whole_row_reference_in_update_set_is_postgresql_only() {
+        for dialect in [SqlDialect::SQLite, SqlDialect::MySQL] {
+            let catalog = Catalog::from_ddl_with_dialect(&["CREATE TABLE docs (v INTEGER);"], &dialect).unwrap();
+            let query = crate::parser::parse_query_with_dialect(
+                "-- @name Q\n-- @returns :exec\nUPDATE docs SET v = docs;",
+                &dialect,
+            )
+            .unwrap();
+            let error = analyze(&catalog, &query).unwrap_err();
+            assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn, "{dialect:?}");
+            assert!(error.message.contains("docs"), "{dialect:?}: {error}");
+
+            let query = crate::parser::parse_query_with_dialect(
+                "-- @name Q\n-- @returns :exec\nUPDATE docs SET v = v;",
+                &dialect,
+            )
+            .unwrap();
+            analyze(&catalog, &query).unwrap_or_else(|e| panic!("{dialect:?}: {e}"));
+        }
+    }
+
+    /// `RETURNING <alias>.*` over a `LEFT JOIN`ed `FROM` source is nullable
+    /// even when the column is `NOT NULL` in the table.
+    #[test]
+    fn test_returning_qualified_wildcard_keeps_outer_join_nullability() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :many\n\
+             UPDATE users u SET name = 'x' FROM posts p LEFT JOIN comments c ON c.post_id = p.id \
+             WHERE u.id = p.user_id RETURNING c.*;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let columns: Vec<(&str, bool)> = result.columns.iter().map(|c| (c.name.as_str(), c.nullable)).collect();
+        assert_eq!(
+            columns,
+            [
+                ("id", true),
+                ("post_id", true),
+                ("user_id", true),
+                ("body", true),
+                ("created_at", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_insert_alias_does_not_hide_unknown_columns() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :one\nINSERT INTO users AS u (name, email) VALUES ($1, $2) RETURNING u.nope;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    #[test]
+    fn test_dml_alias_on_a_schema_qualified_or_quoted_target() {
+        let catalog =
+            Catalog::from_ddl(&["CREATE TABLE public.users (id SERIAL PRIMARY KEY, email TEXT NOT NULL);"]).unwrap();
+        let cases = [
+            "UPDATE public.users u SET email = $1 WHERE u.id = $2 RETURNING u.id, u.email;",
+            "UPDATE public.users AS \"U\" SET email = $1 WHERE \"U\".id = $2 RETURNING \"U\".id, \"U\".email;",
+        ];
+        for sql in cases {
+            let query = parse_query(&format!("-- @name Q\n-- @returns :one\n{sql}")).unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, [("email", "string"), ("id", "int32")], "{sql}");
+            let columns: Vec<&str> = result.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(columns, ["id", "email"], "{sql}");
+        }
+    }
+
+    /// Identity columns are `NOT NULL` and are never required insert
+    /// parameters: only the placeholders the statement writes are parameters.
+    #[test]
+    fn test_identity_column_is_not_null_in_returning() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE events (id integer GENERATED ALWAYS AS IDENTITY, seq integer GENERATED BY DEFAULT AS IDENTITY, note text NOT NULL);",
+        ])
+        .unwrap();
+        let query =
+            parse_query("-- @name Q\n-- @returns :one\nINSERT INTO events (note) VALUES ($1) RETURNING id, seq, note;")
+                .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let columns: Vec<(&str, bool)> = result.columns.iter().map(|c| (c.name.as_str(), c.nullable)).collect();
+        assert_eq!(columns, [("id", false), ("seq", false), ("note", false)]);
     }
 
     #[test]
@@ -1851,10 +2468,8 @@ WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10) SEL
     // Regression tests for #170: `analyze_select` walks every projection
     // expression twice -- `collect_params_from_where` then `infer_expr_type`
     // -- and shapes like `Between` independently reach
-    // `resolve_placeholder_position` from both passes. `$N` is idempotent
-    // (it just parses the explicit number), but a bare `?` auto-increments,
-    // so without occurrence-based memoization the second pass minted brand
-    // new positions and doubled the reported parameter count. `?` only
+    // `resolve_placeholder_position` from both passes. Both passes must give
+    // one `?` one position, or the reported parameter count doubles. `?` only
     // tokenizes as `Token::Placeholder` in dialects that don't claim it for
     // PostgreSQL geometric operators (`?-`, `?|`, `?#`), so these use a
     // MySQL-dialect catalog and parse.
@@ -1890,8 +2505,8 @@ SELECT (age BETWEEN ? AND ?) AS in_range FROM users;",
 
     /// Same double-traversal shape as above, but inside a derived subquery,
     /// to prove the occurrence memo survives the sub-analyzer boundary the
-    /// same way `positional_param_counter` and `next_nested_id` already do
-    /// (see `TableFactor::Derived` in `scope.rs`).
+    /// same way `next_nested_id` already does (see `TableFactor::Derived` in
+    /// `scope.rs`).
     #[test]
     fn test_bare_placeholder_in_between_inside_derived_subquery_is_not_double_counted() {
         let catalog = make_mysql_catalog();
@@ -1913,9 +2528,8 @@ SELECT * FROM (SELECT (age BETWEEN ? AND ?) AS in_range FROM users) sub;",
     }
 
     /// A placeholder inside a derived subquery and one outside it must number
-    /// sequentially across the boundary, exercising the same
-    /// into-and-back-out threading `positional_param_counter` already relies
-    /// on -- `resolved_placeholders` has to make the same round trip.
+    /// in source order across the boundary -- `resolved_placeholders` has to
+    /// make the round trip out of the sub-analyzer.
     #[test]
     fn test_bare_placeholder_numbers_sequentially_across_derived_subquery_boundary() {
         let catalog = make_mysql_catalog();
@@ -1949,7 +2563,7 @@ SELECT * FROM (SELECT id, age FROM users WHERE age > ?) sub WHERE sub.id > ?;",
         let query = crate::parser::parse_query_with_dialect(
             "-- @name AgePlus
 -- @returns :many
-SELECT age + ? AS x FROM users;",
+SELECT age + CAST(? AS INT) AS x FROM users;",
             &SqlDialect::MySQL,
         )
         .unwrap();
@@ -2203,7 +2817,7 @@ WITH cte AS (SELECT NULL AS tag FROM users) SELECT tag FROM cte;",
     /// `reject_unresolved_columns` unconditionally on *every* `SELECT` it
     /// analyzes, nested subqueries included. So the inner
     /// `SELECT jsonb_each(j) AS kv FROM t` is rejected at that inner call --
-    /// inside `build_scope_from_from`'s `TableFactor::Derived` arm, before the
+    /// inside `build_from_scope`'s `TableFactor::Derived` arm, before the
     /// outer `SELECT kv FROM (...) sub` is even analyzed -- the same way it
     /// would be rejected as a top-level query. Contrast
     /// `test_null_projection_through_derived_table_is_rejected`, where

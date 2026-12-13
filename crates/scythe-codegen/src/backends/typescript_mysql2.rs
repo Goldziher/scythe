@@ -994,6 +994,7 @@ impl TypescriptMysql2Backend {
 mod tests {
     use super::TypescriptMysql2Backend;
     use crate::backend_trait::CodegenBackend;
+    use crate::backends::test_support::{id_param, params_for};
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1089,7 +1090,7 @@ mod tests {
                 nullable: false,
                 ..Default::default()
             }];
-            aq.params = vec![];
+            aq.params = params_for(sql);
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];
@@ -1119,7 +1120,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];
@@ -1702,13 +1703,7 @@ mod tests {
                     ..Default::default()
                 },
             ];
-            q.params = vec![AnalyzedParam {
-                name: "id".to_string(),
-                neutral_type: "int32".to_string(),
-                nullable: false,
-                position: 1,
-                source_relation: None,
-            }];
+            q.params = vec![id_param()];
             q.deprecated = None;
             q.source_table = None;
             q.composites = vec![];

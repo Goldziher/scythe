@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:b591f46abbd36a86a871d64c6a8a83897d1b8f9bac6a683672434d75399ed794
-Source-Hash: blake3:e67de16d31b335f5a0c89eb7b772848c123cff12d91c4e5ade21da2feaa5c64f
+Content-Hash: blake3:2eecc63a98b6fa9d80b48e062fb9eb98e715dac0c8eea2b3fa41f27bdaba3c88
+Source-Hash: blake3:1a1c24851e470ced7f5675e4da7698a174f5ef4c68e920e2457663a5a6ff9fd6
 Schema-Version: v1
 -->
 
@@ -56,6 +56,7 @@ style = "off"
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `version` | string | yes | Config version. Currently `"1"`. |
+| `strict` | bool | no | Run the `check` query rules before `scythe generate` writes anything, and fail on an error-severity finding. Default `false`. Equivalent to `scythe generate --strict`. |
 
 ### `[[sql]]`
 

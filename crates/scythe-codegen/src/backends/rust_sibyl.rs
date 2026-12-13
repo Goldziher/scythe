@@ -441,8 +441,9 @@ impl CodegenBackend for RustSibylBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let positional_sql = super::rewrite_pg_placeholders(
+        let positional_sql = super::rewrite_placeholders(
             &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            self.sql_dialect(),
             |n| format!(":{n}"),
         );
         let sql = crate::sql_literal::escape_rust_string(&Self::sql_with_named_params(&positional_sql, params));
@@ -712,8 +713,9 @@ impl CodegenBackend for RustSibylBackend {
         let key_field = to_snake_case(key_column);
         let mut out = String::new();
 
-        let positional_sql = super::rewrite_pg_placeholders(
+        let positional_sql = super::rewrite_placeholders(
             &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            self.sql_dialect(),
             |n| format!(":{n}"),
         );
         let sql = crate::sql_literal::escape_rust_string(&Self::sql_with_named_params(&positional_sql, params));
