@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
   clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
-  the clause exactly as written (issue #317). `scythe audit` reads them too.
+  the clause exactly as written (issue #317). `scythe audit` reads them too. A literal or quoted
+  identifier between the words (`FOR NO 'x' KEY UPDATE`) is no longer taken for whitespace: the
+  statement is rejected as before.
 
 ### Changed
 
@@ -23,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,
   `scythe_lint::SuppressionSet::from_statement_starts` and
   `scythe_lint::rules::parse::UnanalysedStatement`. No existing public signature
-  changed: `SuppressionSet::parse` keeps taking only the SQL text.
+  changed: `SuppressionSet::parse` keeps taking only the SQL text (it reads comments and strings
+  by PostgreSQL's rules).
 - `DROP TABLE`, `DROP VIEW` and `DROP MATERIALIZED VIEW` of a relation that is not in the catalog is now an
   `UNKNOWN_TABLE` error unless `IF EXISTS` is given, as is dropping a view with `DROP TABLE` or a table
   with `DROP VIEW`. Schema files that dropped a name they never created, which used to be ignored, now fail.
@@ -31,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `DO E'...'` escape-string body is recognised as a maintenance statement (`SC-PARSE04` in audit, skipped in
+  schema loading), and a maintenance statement behind a nested block comment
+  (`/* a /* b */ c */ REINDEX ...`) is skipped in schema loading instead of failing it. In `scythe lint`, an
+  inline `-- scythe-audit: ignore[...]` annotation inside a multi-line query no longer suppresses findings;
+  it attaches only in front of the query's first line.
 - `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
   schema files now remove the object from the catalog instead of being ignored, in statement order, so
   `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).

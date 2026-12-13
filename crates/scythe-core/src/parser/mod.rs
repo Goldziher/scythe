@@ -2,7 +2,7 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::sql_scan::{LexOptions, code_mask, is_word_byte};
+use crate::sql_scan::{LexOptions, code_mask, code_tokens, is_word_byte};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -512,7 +512,7 @@ pub fn rewrite_postgres_row_locks(sql: &str) -> String {
     while let Some(rel) = find_keyword(&mask[search_from..], "FOR") {
         let after_for = search_from + rel + "FOR".len();
         search_from = after_for;
-        let Some(strength) = row_lock_strength(&mask, after_for) else {
+        let Some(strength) = row_lock_strength(sql, &mask, after_for) else {
             continue;
         };
         result.push_str(&sql[last..strength.blank.start]);
@@ -540,15 +540,17 @@ struct RowLockStrength {
 }
 
 /// If the words after `FOR` (starting at `from`) spell `NO KEY UPDATE` or
-/// `KEY SHARE`, locate them.
-fn row_lock_strength(mask: &str, from: usize) -> Option<RowLockStrength> {
+/// `KEY SHARE`, locate them. Only whitespace and comments may sit between the
+/// words: a literal or quoted identifier there (`FOR NO 'x' KEY UPDATE`) is not
+/// a row-lock strength and is left for the parser to reject.
+fn row_lock_strength(sql: &str, mask: &str, from: usize) -> Option<RowLockStrength> {
     const STRENGTHS: &[&[&str]] = &[&["NO", "KEY", "UPDATE"], &["KEY", "SHARE"]];
     STRENGTHS.iter().find_map(|words| {
         let mut cursor = from;
         let mut starts = Vec::with_capacity(words.len());
         for word in *words {
             let (start, end) = next_word(mask, cursor)?;
-            if &mask[start..end] != *word {
+            if holds_literal(sql, cursor, start) || &mask[start..end] != *word {
                 return None;
             }
             starts.push(start);
@@ -559,6 +561,12 @@ fn row_lock_strength(mask: &str, from: usize) -> Option<RowLockStrength> {
             end: cursor,
         })
     })
+}
+
+/// Whether `sql[from..to]`, which the code mask shows as blank, holds a string
+/// literal or quoted identifier rather than only whitespace and comments.
+fn holds_literal(sql: &str, from: usize, to: usize) -> bool {
+    !code_tokens(&sql[from..to], LexOptions::POSTGRESQL).is_empty()
 }
 
 /// Byte range of the next identifier-like word in `mask` at or after `from`,
@@ -1581,6 +1589,12 @@ SELECT id FROM users WHERE id = $1";
             "SELECT 1 FOR UPDATE",
             "SELECT 1 FOR NO",
             "SELECT 1 FOR KEYS",
+            "SELECT id FROM t FOR NO 'x' KEY UPDATE",
+            "SELECT id FROM t FOR NO KEY 'x' UPDATE",
+            "SELECT id FROM t FOR KEY 'x' SHARE",
+            "SELECT id FROM t FOR \"x\" NO KEY UPDATE",
+            "SELECT id FROM t FOR NO $$x$$ KEY UPDATE",
+            "SELECT id FROM t FOR NO /* c */ 'x' KEY UPDATE",
         ];
         for input in untouched {
             assert_eq!(preprocess_postgres_sql(input), input);

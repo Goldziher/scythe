@@ -82,13 +82,30 @@ fn starts_with_keywords(sql: &str, tokens: &[Token], keywords: &str) -> bool {
 /// Whether the tokens after `DO` are the code of the block: a string, or
 /// `LANGUAGE <name>` and then a string.
 fn do_code_follows(sql: &str, tokens: &[Token]) -> bool {
+    if starts_with_code_string(sql, tokens) {
+        return true;
+    }
     match tokens {
-        [code, ..] if is_code_string(sql, code) => true,
-        [language, name, code, ..] => {
-            language.is_keyword(sql, "LANGUAGE") && name.is_name() && is_code_string(sql, code)
+        [language, name, rest @ ..] => {
+            language.is_keyword(sql, "LANGUAGE") && name.is_name() && starts_with_code_string(sql, rest)
         }
         _ => false,
     }
+}
+
+/// Whether `tokens` open with a code string: a `'...'` string, an escape string
+/// (`E'...'`, the `E` directly before the quote), or a dollar-quoted body.
+fn starts_with_code_string(sql: &str, tokens: &[Token]) -> bool {
+    match tokens {
+        [prefix, quoted, ..] if is_escape_prefix(sql, prefix, quoted) => true,
+        [code, ..] => is_code_string(sql, code),
+        [] => false,
+    }
+}
+
+/// Whether `prefix` is the `E` of an escape string whose quoted part is `quoted`.
+fn is_escape_prefix(sql: &str, prefix: &Token, quoted: &Token) -> bool {
+    prefix.is_keyword(sql, "E") && prefix.span.end == quoted.span.start && is_code_string(sql, quoted)
 }
 
 /// Whether `token` is a `'...'` string or a dollar-quoted body.
@@ -108,6 +125,10 @@ mod tests {
             ("DO $$ BEGIN PERFORM 1; END $$", Some(MaintenanceKind::Do)),
             ("do $fn$ begin perform 1; end $fn$", Some(MaintenanceKind::Do)),
             ("DO 'BEGIN PERFORM 1; END'", Some(MaintenanceKind::Do)),
+            ("DO E'BEGIN PERFORM 1; END'", Some(MaintenanceKind::Do)),
+            ("do e'begin perform 1; end'", Some(MaintenanceKind::Do)),
+            ("DO LANGUAGE plpgsql E'BEGIN END'", Some(MaintenanceKind::Do)),
+            ("DO E'BEGIN END' LANGUAGE plpgsql", Some(MaintenanceKind::Do)),
             ("DO LANGUAGE plpgsql $$ BEGIN END $$", Some(MaintenanceKind::Do)),
             ("DO LANGUAGE 'plpgsql' $$ BEGIN END $$", Some(MaintenanceKind::Do)),
             ("DO $$ BEGIN END $$ LANGUAGE plpgsql", Some(MaintenanceKind::Do)),
@@ -171,6 +192,10 @@ mod tests {
             "DO \"x\" $$ BEGIN END $$ LANGUAGE plpgsql",
             "do$$ begin perform 1; end $$",
             "DO 1",
+            "DO E",
+            "DO E $$ x $$ garbage",
+            "DO E \"x\"",
+            "DO LANGUAGE plpgsql E",
         ];
         for sql in cases {
             assert_eq!(classify_maintenance_statement(sql), None, "{sql}");

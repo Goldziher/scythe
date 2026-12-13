@@ -11,7 +11,7 @@ through `check_query`/`check_catalog`, so they live in their own `parse_registry
 instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
 `SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
 `check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
-suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` when a `DO` body must not go
+suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` and run with `--ignore-suppressions` when a `DO` body must not go
 unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
 `check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
 `SC-PARSE02`.

@@ -67,6 +67,15 @@ pub struct SuppressionSet {
 }
 
 impl SuppressionSet {
+    /// Parse a complete SQL string and build the suppression set from every
+    /// `-- scythe-audit: ignore[…]` annotation found in it, reading comments
+    /// and strings by PostgreSQL's lexical rules. Kept for callers that predate
+    /// the dialect-aware constructors; see
+    /// [`parse_with_dialect`](Self::parse_with_dialect).
+    pub fn parse(sql: &str) -> Self {
+        Self::parse_with_dialect(sql, &SqlDialect::PostgreSQL)
+    }
+
     /// Parse a complete SQL string in `dialect` and build the suppression set
     /// from every `-- scythe-audit: ignore[…]` annotation found in it.
     /// Statements are numbered by counting the `;` on each code line
@@ -79,19 +88,38 @@ impl SuppressionSet {
     pub fn parse_with_dialect(sql: &str, dialect: &SqlDialect) -> Self {
         let code = code_byte_mask(sql, dialect);
         let mut stmt_index = 0usize;
+        let mut in_statement = false;
         Self::scan(
             sql,
             &code,
             |offset| opens_comment(&code, offset),
             |_, line| {
+                let line_start = line.as_ptr() as usize - sql.as_ptr() as usize;
+                let line_code = &code[line_start..line_start + line.len()];
+                let terminators: Vec<usize> = line
+                    .bytes()
+                    .zip(line_code)
+                    .enumerate()
+                    .filter_map(|(i, (byte, &is_code))| (is_code && byte == b';').then_some(i))
+                    .collect();
                 // Advance the statement counter once per `;` crossed on the
                 // line. A statement that shares a line with an earlier,
                 // annotated statement (`DROP TABLE a; DROP TABLE b;`) must land
                 // on its own, later index rather than inheriting the first
                 // statement's suppression.
                 let current = stmt_index;
-                stmt_index += line.matches(';').count();
-                Some(current)
+                stmt_index += terminators.len();
+                // A line that continues a statement begun on an earlier line
+                // starts none, so an annotation in front of it attaches to
+                // nothing.
+                let starts_statement = !in_statement;
+                let tail_start = terminators.last().map_or(0, |&i| i + 1);
+                in_statement = line
+                    .bytes()
+                    .zip(line_code)
+                    .skip(tail_start)
+                    .any(|(byte, &is_code)| is_code && !byte.is_ascii_whitespace());
+                starts_statement.then_some(current)
             },
         )
     }
@@ -248,6 +276,29 @@ fn is_valid_rule_id(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_parse_matches_the_postgres_dialect_reading() {
+        let sql = "-- scythe-audit: ignore[SC-SEC02]\nGRANT ALL ON users TO bob;";
+        let set = SuppressionSet::parse(sql);
+        assert!(set.is_suppressed("SC-SEC02", 0));
+        assert!(!set.is_suppressed("SC-SEC01", 0));
+    }
+
+    #[test]
+    fn lint_annotation_inside_a_multi_line_statement_suppresses_nothing() {
+        let sql = "SELECT *\n-- scythe-audit: ignore[SC-S03]\nFROM users;";
+        let set = parse(sql);
+        assert!(!set.is_suppressed("SC-S03", 0));
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn annotation_before_a_multi_line_statement_still_attaches_to_its_first_line() {
+        let sql = "-- scythe-audit: ignore[SC-S03]\n-- note\nSELECT *\nFROM users;";
+        let set = parse(sql);
+        assert!(set.is_suppressed("SC-S03", 0));
+    }
 
     fn parse(sql: &str) -> SuppressionSet {
         SuppressionSet::parse_with_dialect(sql, &SqlDialect::PostgreSQL)
@@ -582,9 +633,10 @@ SELECT pg_read_file('foo');"#;
         let sql = "# legacy; note\n-- scythe-audit: ignore[SC-SEC02]\nSELECT 1";
         let mysql = SuppressionSet::parse_with_dialect(sql, &SqlDialect::MySQL);
         assert_eq!(suppressed_statements(&mysql, 2), [0]);
-        // PostgreSQL has no `#` comments: the first line is a statement
-        // holding a `;`, so the annotation lands on the second index.
-        assert_eq!(suppressed_statements(&parse(sql), 2), [1]);
+        // PostgreSQL has no `#` comments: `note` opens a statement that runs
+        // on through `SELECT 1`, so the annotation sits inside it and
+        // suppresses nothing.
+        assert!(suppressed_statements(&parse(sql), 2).is_empty());
     }
 
     /// `(case, sql, dialect, statements, suppressed statement indices)`.

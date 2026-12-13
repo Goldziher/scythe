@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:1c9e2868bc046b1403fca5041086d280bb452fb057396c5c984d31dd145f5129
-Source-Hash: blake3:d052497087e4f604bf07dac846f5b1b976ae28465df2b6ba4c50aff306e4fe85
+Content-Hash: blake3:0d2797ba6fcee2e5650835d2b6ee31ec5356a28efe08bd4ecbcc34973c2c23cf
+Source-Hash: blake3:0deddf5be21b3976992b192e48e3d995e78ee4ba545b7fedf631287c480f11fd
 Schema-Version: v1
 -->
 
@@ -18,7 +18,7 @@ through `check_query`/`check_catalog`, so they live in their own `parse_registry
 instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
 `SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
 `check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
-suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` when a `DO` body must not go
+suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` and run with `--ignore-suppressions` when a `DO` body must not go
 unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
 `check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
 `SC-PARSE02`.

@@ -290,7 +290,7 @@ scythe audit [OPTIONS] [files...]
 | `--dialect <DIALECT>` | `postgres` | SQL dialect for explicit-file mode (`postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake`) |
 | `files...` | (from config) | SQL files to audit directly |
 
-Exits with code 2 when any error-severity finding is present (unless `--exit-zero` is set); that includes `SC-PARSE04` when `[lint.rules]` sets it to `error`. A statement the parser could not read (`SC-PARSE01`) exits 1. This is distinct from `scythe lint` exit code 1 so CI can tell apart lint failures from security failures.
+Exits with code 2 when any error-severity finding is present (unless `--exit-zero` is set); that includes `SC-PARSE04` when `[lint.rules]` sets it to `error` (an inline `ignore[SC-PARSE04]` removes it unless `--ignore-suppressions` is set). A statement the parser could not read (`SC-PARSE01`) exits 1. This is distinct from `scythe lint` exit code 1 so CI can tell apart lint failures from security failures.
 
 With `--cluster-scope`, findings are never suppressed: the command exits 2 on any finding regardless of `--severity` or `--exit-zero`, because a parse gap or unresolved dynamic SQL must not pass a migration gate. See the [cluster-scope gate](/scythe/guide/audit/#cluster-scope-gate).
 

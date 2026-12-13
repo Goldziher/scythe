@@ -1215,6 +1215,8 @@ mod tests {
             ("REINDEX INDEX CONCURRENTLY i;", "REINDEX"),
             ("CLUSTER t USING i;", "CLUSTER"),
             ("DO $$ BEGIN PERFORM 1; END $$;", "DO"),
+            ("DO E'BEGIN PERFORM 1; END';", "DO"),
+            ("DO LANGUAGE plpgsql e'BEGIN PERFORM 1; END';", "DO"),
             ("CREATE PUBLICATION p FOR ALL TABLES;", "CREATE PUBLICATION"),
             ("VACUUM (ANALYZE) t;", "VACUUM"),
         ];
@@ -1363,6 +1365,18 @@ mod tests {
             SqlDialect::PostgreSQL,
         );
         assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn a_literal_between_row_lock_words_is_still_a_parse_failure() {
+        let cases = [
+            "SELECT id FROM users FOR NO 'x' KEY UPDATE;\n",
+            "SELECT id FROM users FOR KEY 'x' SHARE;\n",
+        ];
+        for sql in cases {
+            let findings = audit(sql, SqlDialect::PostgreSQL);
+            assert_eq!(rule_ids(&findings), ["SC-PARSE01"], "{sql}: {findings:?}");
+        }
     }
 
     #[test]

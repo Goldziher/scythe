@@ -419,7 +419,7 @@ impl Catalog {
                 // owned sequence) is not understood by sqlparser.
             } else if (*dialect == SqlDialect::Oracle && upper.starts_with("CREATE SEQUENCE"))
                 || (matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::Oracle) && Self::is_create_trigger(&upper))
-                || (*dialect == SqlDialect::PostgreSQL && classify_maintenance_statement(no_comments).is_some())
+                || (*dialect == SqlDialect::PostgreSQL && classify_maintenance_statement(raw_stmt).is_some())
             {
                 // ~keep Sequences contribute no columns or types to the catalog, and
                 // Oracle allows their START WITH / INCREMENT BY options in any
@@ -3715,6 +3715,8 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
             "DO $$ BEGIN PERFORM 1; END $$;",
             "CREATE PUBLICATION users_pub FOR ALL TABLES;",
             "VACUUM (ANALYZE) users;",
+            "/* outer /* inner */ tail */ REINDEX INDEX users_pkey;",
+            "/* a */ -- b\n/* c /* d */ e */ DO E'BEGIN PERFORM 1; END';",
         ];
         for statement in statements {
             let schema = format!(

@@ -181,7 +181,8 @@ analysed, so it sits in the default registry like every other query rule (catego
 `SC-PARSE02`: audit never runs the analyzer. `scythe audit` itself fires only `SC-PARSE01` and `SC-PARSE04`.
 
 `SC-PARSE04` is audit-only. The body of a `DO` block, like every other statement it reports, is never
-audited, so a strict pipeline should set it to `error` (see the [audit guide](/scythe/guide/audit/#unparsed-maintenance-statements)).
+audited, so a strict pipeline should set it to `error` and run `scythe audit --ignore-suppressions`, since an inline
+`ignore[SC-PARSE04]` removes the finding (see the [audit guide](/scythe/guide/audit/#unparsed-maintenance-statements)).
 
 Like every other rule, the parse rules are configurable, and `SC-PARSE04` can be suppressed inline with
 `-- scythe-audit: ignore[SC-PARSE04]`:
