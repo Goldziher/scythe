@@ -11,6 +11,12 @@
 //! identifiers (`"a"`, `` `a` ``, `[a]`), dollar-quoted bodies and comments
 //! (`--`, `/* */`, and `#` on MySQL) are never read as predicates.
 //!
+//! Where an optional parameter may sit at all (a position where a NULL argument
+//! can only add rows) is decided on the parsed statement by
+//! [`super::optional_placement`], before this module reads the SQL text. This
+//! module only locates a predicate and wraps its text: it does not judge the
+//! clause or the negation around it.
+//!
 //! Every occurrence of an optional parameter must be accounted for. An
 //! occurrence is
 //!
@@ -19,14 +25,12 @@
 //!   `>=`, `[NOT] LIKE`, `[NOT] ILIKE`; the right side may be a `||`
 //!   concatenation containing the parameter (`name ILIKE '%' || $N || '%'`);
 //!   a quantified comparison `operand <op> ANY|ALL|SOME ($N)`; or a row-value
-//!   comparison `(a, b) <op> ($N, $M)`; the predicate must sit in a filter clause
-//!   (`WHERE`, `ON`, `HAVING`, or a `WHEN` condition inside one) and not under a
-//!   `NOT` or an `IS [NOT] TRUE`-style test, where the rewrite would change a
-//!   value or invert the filter for NULL;
-//! - itself a `$N IS [NOT] NULL` test;
+//!   comparison `(a, b) <op> ($N, $M)`; an operand may be a function call holding
+//!   the parameter (`lower(tag) = lower($N)`);
+//! - itself a `$N IS NULL` test;
 //! - inside the arm of a hand-written guard, `$N IS NULL OR <arm>`, up to the
 //!   end of its parenthesised group or the next set operator or clause keyword
-//!   at its own level (`IS NOT NULL` guards nothing); or
+//!   at its own level; or
 //! - the operand of `LIMIT` / `OFFSET` on an engine where `NULL` means "no
 //!   limit", in which case nothing needs rewriting.
 //!
@@ -36,12 +40,14 @@
 use std::ops::{Deref, Range};
 
 use super::helpers::neutral_to_sql_label;
+use super::optional_placement::check_optional_placement;
 use super::param_annotations::resolve_targets;
 use super::types::AnalyzedParam;
 use super::unwrap_neutral_containers;
 use crate::SqlDialect;
 use crate::dialect::is_postgresql_engine;
 use crate::errors::ScytheError;
+use crate::parser::parse_statement;
 use crate::sql_scan::{SqlSpanKind, char_kinds};
 
 const COMPARISON_OPERATORS: [&str; 7] = [">=", "<=", "<>", "!=", ">", "<", "="];
@@ -76,9 +82,6 @@ const TRAILING_KEYWORDS: [&str; 9] = [
 // to the expression before it (`a = b = $1`, `x::int = $1`) or to a list
 // (`SET a = $1, b = $2`).
 const PRECEDING_BLOCKERS: &str = "+-*/%|^&~<>=!,:";
-// Words after which an operand is not the start of a predicate: `NOT a = $1`
-// would invert the guard, and `SET a = $1` is an assignment, not a filter.
-const BLOCKING_WORDS: [&str; 2] = ["not", "set"];
 // Interval fields and field ranges that follow `interval`, longest first.
 const INTERVAL_FIELDS: [&str; 13] = [
     "year to month",
@@ -104,25 +107,6 @@ const MULTI_WORD_TYPE_TAILS: [(&str, &[&str]); 7] = [
     ("timestamp", &["with time zone", "without time zone"]),
     ("time", &["with time zone", "without time zone"]),
     ("interval", &INTERVAL_FIELDS),
-];
-// Clause keywords whose expression is a filter condition: a predicate after
-// one is a row filter the rewrite can skip.
-const FILTER_CLAUSE_WORDS: [&str; 3] = ["where", "on", "having"];
-// Keywords after which an expression is a value or a list, not a condition:
-// wrapping a predicate there changes the value, not the rows kept.
-const VALUE_CLAUSE_WORDS: [&str; 12] = [
-    "select",
-    "from",
-    "by",
-    "limit",
-    "offset",
-    "set",
-    "values",
-    "returning",
-    "window",
-    "using",
-    "then",
-    "else",
 ];
 // Keywords that end a guard's arm at its own nesting level: a set operator
 // starts another query, a clause or join keyword starts another clause. `from`
@@ -196,12 +180,6 @@ impl Scan {
             chars: sql.chars().collect(),
             kinds: char_kinds(sql, dialect),
         }
-    }
-
-    // Whether the character at `i` is inside a string literal, quoted
-    // identifier, dollar-quoted body or comment.
-    fn is_opaque(&self, i: usize) -> bool {
-        self.kinds.get(i) != Some(&SqlSpanKind::Code)
     }
 
     fn is_comment(&self, i: usize) -> bool {
@@ -290,6 +268,12 @@ impl Usage {
 /// alone. The `IS NULL` operand carries the placeholder's own cast when the
 /// predicate wrote one.
 ///
+/// The SQL is parsed and each optional parameter's placement checked first,
+/// with the check [`analyze`](super::analyze) runs, so a position where a NULL
+/// argument would remove rows or change a value is an error here too, never a
+/// silently wrong rewrite. MySQL and MariaDB are rejected, as in `analyze`:
+/// they have no `$N` placeholders to check or rewrite.
+///
 /// `optional_params` names parameters exactly as `params` does; a name
 /// shared by several parameters selects all of them.
 pub fn rewrite_optional_params(
@@ -297,8 +281,8 @@ pub fn rewrite_optional_params(
     dialect: SqlDialect,
     optional_params: &[String],
     params: &[AnalyzedParam],
-) -> String {
-    plan(sql, dialect, &resolve_targets(params, optional_params), params, false).0
+) -> Result<String, ScytheError> {
+    rewrite_checked(sql, dialect, optional_params, params, false)
 }
 
 /// PostgreSQL variant of [`rewrite_optional_params`] that types the placeholder
@@ -307,15 +291,30 @@ pub fn rewrite_optional_params(
 /// The `IS NULL` operand gives the placeholder no type context, so PostgreSQL
 /// would otherwise reject the query with `could not determine data type of
 /// parameter $1` (#298).
-pub fn rewrite_optional_params_pg(sql: &str, optional_params: &[String], params: &[AnalyzedParam]) -> String {
-    plan(
-        sql,
-        SqlDialect::PostgreSQL,
-        &resolve_targets(params, optional_params),
-        params,
-        true,
-    )
-    .0
+pub fn rewrite_optional_params_pg(
+    sql: &str,
+    optional_params: &[String],
+    params: &[AnalyzedParam],
+) -> Result<String, ScytheError> {
+    rewrite_checked(sql, SqlDialect::PostgreSQL, optional_params, params, true)
+}
+
+fn rewrite_checked(
+    sql: &str,
+    dialect: SqlDialect,
+    optional_params: &[String],
+    params: &[AnalyzedParam],
+    typed: bool,
+) -> Result<String, ScytheError> {
+    if !optional_params.is_empty() {
+        reject_unsupported_dialect(None, dialect)?;
+    }
+    let positions = resolve_targets(params, optional_params);
+    if positions.is_empty() {
+        return Ok(sql.to_string());
+    }
+    check_optional_placement(&parse_statement(sql, &dialect)?, &positions, params)?;
+    Ok(plan(sql, dialect, &positions, params, typed).0)
 }
 
 /// The names of the parameters at `positions`, in that order.
@@ -412,7 +411,7 @@ fn usage_of(
         ..Usage::default()
     };
     for token in tokens {
-        let covered = null_test(scan, token).is_some()
+        let covered = null_test_end(scan, token).is_some()
             || wrapped.iter().any(|range| range.contains(&token.start))
             || guards.iter().any(|range| range.contains(&token.start));
         if covered {
@@ -519,85 +518,12 @@ fn match_predicate(scan: &Scan, i: usize, position: i64) -> Option<Match> {
         .or_else(|| match_quantified(scan, i, position))
         .or_else(|| match_operand_op_operand(scan, i, position))
         .or_else(|| match_placeholder_op_operand(scan, i, position))?;
-    (!continues_expression(scan, found.end) && in_filter_clause(scan, i)).then_some(found)
-}
-
-// Whether the text at `i` is a row filter: the nearest clause keyword before
-// it is `WHERE`, `ON` or `HAVING` (the condition of a `WHEN` belongs to the
-// clause its `CASE` sits in), and no group between them is negated.
-//
-// A select list, `ORDER BY`, `GROUP BY` and the like hold values, and wrapping
-// a comparison in `$N IS NULL OR ...` there changes the value; under a `NOT`
-// it inverts the filter for NULL. A `CASE ... END` that closes before `i` is
-// skipped whole, so its `THEN`/`ELSE` do not count as the clause of `i`.
-fn in_filter_clause(scan: &Scan, i: usize) -> bool {
-    let mut depth = 0usize;
-    let mut closed_cases = 0usize;
-    for j in (0..i).rev() {
-        if scan.is_opaque(j) {
-            continue;
-        }
-        match scan[j] {
-            ')' => depth += 1,
-            '(' if depth > 0 => depth -= 1,
-            '(' if negates_group(scan, j) => return false,
-            _ if depth == 0 && ends_word(scan, j) => {
-                let word = word_ending_at(scan, j + 1).to_ascii_lowercase();
-                match word.as_str() {
-                    "end" => closed_cases += 1,
-                    "case" if closed_cases > 0 => closed_cases -= 1,
-                    _ if closed_cases > 0 => {}
-                    _ => {
-                        if let Some(is_filter) = clause_kind(scan, j + 1, &word) {
-                            return is_filter;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-// Whether the character at `j` is the last of a word.
-fn ends_word(scan: &Scan, j: usize) -> bool {
-    is_ident_char(scan[j]) && !scan.get(j + 1).is_some_and(|next| is_ident_char(*next))
-}
-
-// Whether the lowercase `word`, ending at `end`, opens a filter clause
-// (`Some(true)`), a value clause (`Some(false)`), or neither (`None`).
-//
-// `ON` after `DISTINCT` and `FROM` after `DISTINCT` (`IS DISTINCT FROM`) are
-// not clauses.
-fn clause_kind(scan: &Scan, end: usize, word: &str) -> Option<bool> {
-    let after_distinct = || follows_distinct(scan, end - word.chars().count());
-    if FILTER_CLAUSE_WORDS.contains(&word) {
-        return (!after_distinct()).then_some(true);
-    }
-    if word == "from" && after_distinct() {
-        return None;
-    }
-    VALUE_CLAUSE_WORDS.contains(&word).then_some(false)
-}
-
-// Whether the word starting at `word_start` comes right after `DISTINCT`, as
-// the `ON` of `DISTINCT ON (...)` and the `FROM` of `IS DISTINCT FROM` do.
-fn follows_distinct(scan: &Scan, word_start: usize) -> bool {
-    word_ending_at(scan, skip_whitespace_back(scan, word_start)).eq_ignore_ascii_case("distinct")
-}
-
-// Whether the group opened at `open` is negated, or is an operand of a larger
-// expression: it follows `NOT`, or a comparison or `IS` test follows it.
-fn negates_group(scan: &Scan, open: usize) -> bool {
-    let k = skip_whitespace_back(scan, open);
-    let after_not = k > 0 && is_ident_char(scan[k - 1]) && word_ending_at(scan, k).eq_ignore_ascii_case("not");
-    after_not || end_of_parentheses(scan, open).is_some_and(|end| continues_expression(scan, end))
+    (!continues_expression(scan, found.end)).then_some(found)
 }
 
 // A predicate starts at a token boundary that no other operator governs: not
-// mid-identifier, not after a cast, and not as an operand of `NOT`, of an
-// arithmetic or comparison operator, or of a `SET` assignment list.
+// mid-identifier, not after a cast, and not as an operand of an arithmetic or
+// comparison operator or of a list.
 fn at_predicate_boundary(scan: &Scan, i: usize) -> bool {
     if i > 0 {
         let previous = scan[i - 1];
@@ -606,20 +532,7 @@ fn at_predicate_boundary(scan: &Scan, i: usize) -> bool {
         }
     }
     let k = skip_whitespace_back(scan, i);
-    if k == 0 {
-        return true;
-    }
-    let before = scan[k - 1];
-    if PRECEDING_BLOCKERS.contains(before) {
-        return false;
-    }
-    if !is_ident_char(before) {
-        return true;
-    }
-    let word = word_ending_at(scan, k);
-    !BLOCKING_WORDS
-        .iter()
-        .any(|blocking| word.eq_ignore_ascii_case(blocking))
+    k == 0 || !PRECEDING_BLOCKERS.contains(scan[k - 1])
 }
 
 // Whether the text after a predicate extends it into a larger expression the
@@ -637,8 +550,11 @@ fn continues_expression(scan: &Scan, end: usize) -> bool {
 fn match_operand_op_operand(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     let after_operand = parse_column_operand(scan, i)?;
     let after_operator = parse_operator(scan, skip_whitespace(scan, after_operand), true)?;
-    let (tokens, end) = parse_concatenation(scan, skip_whitespace(scan, after_operator))?;
-    let tested = tokens.into_iter().find(|token| token.position == position)?;
+    let (right, end) = parse_concatenation(scan, skip_whitespace(scan, after_operator))?;
+    let tested = placeholders_between(scan, i..after_operand)
+        .into_iter()
+        .chain(right)
+        .find(|token| token.position == position)?;
     Some(Match {
         end,
         placeholder_cast: tested.cast,
@@ -691,7 +607,8 @@ fn match_row_value(scan: &Scan, i: usize, position: i64) -> Option<Match> {
     let tested = left
         .iter()
         .chain(&right)
-        .find_map(|item| item.as_ref().filter(|token| token.position == position))?;
+        .flatten()
+        .find(|token| token.position == position)?;
     Some(Match {
         end,
         placeholder_cast: tested.cast.clone(),
@@ -711,9 +628,8 @@ fn opens_call(scan: &Scan, i: usize) -> bool {
         .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
-// Parse `( item, item, ... )`; each item is a placeholder (`Some`) or any other
-// operand or literal (`None`).
-fn parse_tuple(scan: &Scan, start: usize) -> Option<(Vec<Option<PlaceholderToken>>, usize)> {
+// Parse `( item, item, ... )`; each item lists the placeholders it holds.
+fn parse_tuple(scan: &Scan, start: usize) -> Option<(Vec<Vec<PlaceholderToken>>, usize)> {
     if scan.get(start) != Some(&'(') {
         return None;
     }
@@ -748,15 +664,16 @@ fn parse_concatenation(scan: &Scan, start: usize) -> Option<(Vec<PlaceholderToke
     }
 }
 
-// One operand: a placeholder (`Some`), a string literal or a column-like
-// operand (`None`), with the index after it.
-fn parse_item(scan: &Scan, start: usize) -> Option<(Option<PlaceholderToken>, usize)> {
+// One operand: a placeholder, a string literal or a column-like operand, with
+// the placeholders it holds (those in the arguments of a call too) and the
+// index after it.
+fn parse_item(scan: &Scan, start: usize) -> Option<(Vec<PlaceholderToken>, usize)> {
     if let Some(token) = parse_placeholder(scan, start) {
         let end = token.end;
-        return Some((Some(token), end));
+        return Some((vec![token], end));
     }
     let end = parse_literal(scan, start).or_else(|| parse_column_operand(scan, start))?;
-    Some((None, end))
+    Some((placeholders_between(scan, start..end), end))
 }
 
 // A string literal with an optional cast chain.
@@ -906,35 +823,26 @@ fn end_of_type_tail(scan: &Scan, head: &str, j: usize) -> Option<usize> {
     tails.iter().find_map(|tail| match_keyword(scan, after, tail))
 }
 
-// The `$N IS [NOT] NULL` test on `token`, as whether it negates and where it ends.
-fn null_test(scan: &Scan, token: &PlaceholderToken) -> Option<NullTest> {
+// Where the `$N IS NULL` test on `token` ends, when it is one.
+//
+// `$N IS NOT NULL` is not a guard, and the placement check rejects it.
+fn null_test_end(scan: &Scan, token: &PlaceholderToken) -> Option<usize> {
     let after_is = match_keyword(scan, skip_whitespace(scan, token.end), "is")?;
-    let j = skip_whitespace(scan, after_is);
-    let after_not = match_keyword(scan, j, "not");
-    let end = match_keyword(scan, after_not.map_or(j, |end| skip_whitespace(scan, end)), "null")?;
-    Some(NullTest {
-        negated: after_not.is_some(),
-        end,
-    })
-}
-
-struct NullTest {
-    negated: bool,
-    end: usize,
+    match_keyword(scan, skip_whitespace(scan, after_is), "null")
 }
 
 // The arms of every hand-written `$N IS NULL OR <arm>` guard: from after the
 // `OR` to the end of the enclosing parenthesised group.
 //
 // Only an `IS NULL` test that opens its own disjunction (after `(` or a
-// clause keyword) guards its arm; `IS NOT NULL` guards nothing.
+// clause keyword) guards its arm.
 fn guard_regions(scan: &Scan, tokens: &[PlaceholderToken]) -> Vec<Range<usize>> {
     tokens
         .iter()
         .filter(|token| opens_disjunction(scan, token.start))
         .filter_map(|token| {
-            let test = null_test(scan, token).filter(|test| !test.negated)?;
-            let arm_start = match_keyword(scan, skip_whitespace(scan, test.end), "or")?;
+            let test_end = null_test_end(scan, token)?;
+            let arm_start = match_keyword(scan, skip_whitespace(scan, test_end), "or")?;
             Some(arm_start..end_of_group(scan, arm_start))
         })
         .collect()
@@ -1001,16 +909,23 @@ fn follows_limit_or_offset(scan: &Scan, token: &PlaceholderToken) -> bool {
 
 // Every `$position` outside string literals, quoted identifiers and comments.
 fn placeholder_occurrences(scan: &Scan, position: i64) -> Vec<PlaceholderToken> {
+    placeholders_between(scan, 0..scan.len())
+        .into_iter()
+        .filter(|token| token.position == position)
+        .collect()
+}
+
+/// Every placeholder in `range` outside string literals, quoted identifiers and
+/// comments.
+fn placeholders_between(scan: &Scan, range: Range<usize>) -> Vec<PlaceholderToken> {
     let mut found = Vec::new();
-    let mut i = 0;
-    while i < scan.len() {
+    let mut i = range.start;
+    while i < range.end {
         if let Some(end) = scan.opaque_end(i) {
             i = end;
         } else if let Some(token) = parse_placeholder(scan, i) {
             i = token.end;
-            if token.position == position {
-                found.push(token);
-            }
+            found.push(token);
         } else {
             i += 1;
         }
@@ -1131,8 +1046,32 @@ mod tests {
         }
     }
 
+    /// The text rewrite alone, on SQL fragments the placement check would not parse.
+    fn rewrite_text(sql: &str, dialect: SqlDialect, names: &[String], params: &[AnalyzedParam], typed: bool) -> String {
+        plan(sql, dialect, &resolve_targets(params, names), params, typed).0
+    }
+
     fn rewrite_for(dialect: SqlDialect, sql: &str, name: &str, neutral_type: &str) -> String {
-        rewrite_optional_params(sql, dialect, &[name.to_string()], &[param(name, 1, neutral_type)])
+        rewrite_text(
+            sql,
+            dialect,
+            &[name.to_string()],
+            &[param(name, 1, neutral_type)],
+            false,
+        )
+    }
+
+    #[test]
+    fn rewrite_optional_params_rejects_mysql() {
+        let params = [param("status", 1, "string")];
+        let error = rewrite_optional_params(
+            "SELECT id FROM users WHERE NOT (status = $1)",
+            SqlDialect::MySQL,
+            &["status".to_string()],
+            &params,
+        )
+        .expect_err("MySQL has no $N placeholders");
+        assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
     }
 
     fn rewrite(sql: &str, name: &str, neutral_type: &str) -> String {
@@ -1140,7 +1079,7 @@ mod tests {
     }
 
     fn rewrite_pg(sql: &str, name: &str, neutral_type: &str) -> String {
-        rewrite_optional_params_pg(sql, &[name.to_string()], &[param(name, 1, neutral_type)])
+        rewrite_text(sql, PG, &[name.to_string()], &[param(name, 1, neutral_type)], true)
     }
 
     fn check_for(dialect: SqlDialect, sql: &str, name: &str, null_limit: bool) -> Result<(), ScytheError> {
@@ -1330,11 +1269,12 @@ mod tests {
             ),
             "SELECT id FROM t WHERE ($1::timestamptz IS NULL OR (created_at, id) < ($1::timestamptz, $2))"
         );
-        let both = rewrite_optional_params(
+        let both = rewrite_text(
             "SELECT id FROM t WHERE (a, b) > ($1, $2)",
             PG,
             &["x".to_string(), "y".to_string()],
             &[param("x", 1, "int32"), param("y", 2, "int32")],
+            false,
         );
         assert_eq!(
             both,
@@ -1422,10 +1362,53 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_pattern_built_by_a_function_with_a_hint() {
-        let error = check_error("WHERE name ILIKE concat('%', $1, '%')");
+    fn rejects_an_occurrence_outside_a_predicate_with_a_hint() {
+        let error = check_error("SELECT concat('%', $1, '%') FROM t");
         assert!(error.contains("not a predicate it can guard"), "{error}");
         assert!(error.contains("`column ILIKE '%' || $N || '%'`"), "{error}");
+    }
+
+    /// A call holding the placeholder is part of the operand: the predicate is
+    /// wrapped whole, and the cast written inside the call types the guard.
+    #[test]
+    fn wraps_a_predicate_whose_operand_calls_a_function_on_the_placeholder() {
+        for (sql, expected) in [
+            (
+                "WHERE lower(tag) = lower($1)",
+                "WHERE ($1 IS NULL OR lower(tag) = lower($1))",
+            ),
+            (
+                "WHERE lower($1) = lower(tag)",
+                "WHERE ($1 IS NULL OR lower($1) = lower(tag))",
+            ),
+            (
+                "WHERE ts >= date_trunc('day', $1::timestamptz) AND id > 0",
+                "WHERE ($1::timestamptz IS NULL OR ts >= date_trunc('day', $1::timestamptz)) AND id > 0",
+            ),
+            (
+                "WHERE name ILIKE concat('%', $1, '%')",
+                "WHERE ($1 IS NULL OR name ILIKE concat('%', $1, '%'))",
+            ),
+            (
+                "WHERE (a, b) < (lower($1), 2)",
+                "WHERE ($1 IS NULL OR (a, b) < (lower($1), 2))",
+            ),
+        ] {
+            assert_eq!(rewrite(sql, "p", "string"), expected, "{sql}");
+            assert!(check(sql, "p", true).is_ok(), "{sql}");
+        }
+    }
+
+    /// The rewrite does not judge the clause or negation around a predicate: the
+    /// placement gate does.
+    #[test]
+    fn wraps_a_predicate_wherever_it_is_found() {
+        for (sql, expected) in [
+            ("WHERE NOT NOT a = $1", "WHERE NOT NOT ($1 IS NULL OR a = $1)"),
+            ("WHERE NOT (NOT (a = $1))", "WHERE NOT (NOT (($1 IS NULL OR a = $1)))"),
+        ] {
+            assert_eq!(rewrite(sql, "p", "int32"), expected, "{sql}");
+        }
     }
 
     #[test]
@@ -1437,7 +1420,6 @@ mod tests {
     #[test]
     fn does_not_wrap_half_of_a_larger_expression() {
         for sql in [
-            "WHERE NOT a = $1",
             "WHERE a + b = $1",
             "WHERE a = $1 + 1",
             "WHERE name LIKE $1 ESCAPE '\\'",
@@ -1448,20 +1430,6 @@ mod tests {
             "WHERE flag = $1 IS TRUE",
             "WHERE a = $1 BETWEEN b AND c",
             "WHERE a = $1 IN (b)",
-            "WHERE NOT (a = $1)",
-            "WHERE NOT (a = 1 AND b = $1)",
-            "WHERE x = 1 AND NOT (y = 2 OR (b = $1))",
-            "WHERE (a = $1) IS NOT TRUE",
-            "WHERE ((a = $1)) IS FALSE",
-            "WHERE (a = $1) = false",
-            "SELECT a = $1 AS hit FROM t",
-            "SELECT id FROM t ORDER BY a = $1",
-            "SELECT id FROM t GROUP BY a = $1",
-            "SELECT CASE WHEN a = $1 THEN 1 ELSE 0 END AS hit FROM t",
-            "SELECT id FROM t WHERE CASE WHEN x THEN a = $1 ELSE false END",
-            "SELECT id FROM t WHERE x = 1 ORDER BY CASE WHEN a = $1 THEN 0 ELSE 1 END",
-            "SELECT DISTINCT ON (a = $1) id FROM t",
-            "UPDATE t SET flag = (a = $1) WHERE id = 1",
         ] {
             assert_eq!(rewrite(sql, "p", "string"), sql, "{sql}");
             let error = check_error(sql);
@@ -1479,10 +1447,6 @@ mod tests {
             (
                 "SELECT c FROM t GROUP BY c HAVING count(*) > $1",
                 "SELECT c FROM t GROUP BY c HAVING ($1 IS NULL OR count(*) > $1)",
-            ),
-            (
-                "SELECT id FROM t WHERE CASE WHEN a = $1 THEN true ELSE false END",
-                "SELECT id FROM t WHERE CASE WHEN ($1 IS NULL OR a = $1) THEN true ELSE false END",
             ),
             (
                 "SELECT id FROM t WHERE x = 1 AND (y = 2 OR (b = $1)) ORDER BY id",
@@ -1523,25 +1487,41 @@ mod tests {
         }
     }
 
-    /// A `THEN`/`ELSE` value belongs to its `CASE`: an open one makes the text a
-    /// value, and a closed one is skipped to reach the clause that holds it.
+    /// The rewrite wraps a predicate inside a subquery like any other; whether
+    /// that subquery may hold an optional parameter is decided on the statement
+    /// by `optional_placement`.
     #[test]
-    fn then_and_else_are_value_clauses_only_inside_their_case() {
-        for sql in [
-            "SELECT CASE WHEN x THEN b = $1 ELSE false END FROM t",
-            "SELECT CASE WHEN x THEN 1 ELSE b = $1 END FROM t",
-            "SELECT CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1 FROM t",
+    fn a_predicate_inside_a_subquery_is_wrapped_in_place() {
+        for (sql, expected) in [
+            (
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1)",
+                "SELECT id FROM posts p WHERE EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND \
+                 ($1 IS NULL OR t.tag = $1))",
+            ),
+            (
+                "SELECT id FROM posts p WHERE id = ANY (SELECT post_id FROM post_tags t WHERE t.tag = $1)",
+                "SELECT id FROM posts p WHERE id = ANY (SELECT post_id FROM post_tags t WHERE ($1 IS NULL OR t.tag = $1))",
+            ),
+            (
+                "SELECT id FROM posts p WHERE NOT p.archived AND EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = $1)",
+                "SELECT id FROM posts p WHERE NOT p.archived AND EXISTS (SELECT 1 FROM post_tags t WHERE ($1 IS NULL OR \
+                 t.tag = $1))",
+            ),
+            (
+                "SELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = 'x') AND p.id = $1",
+                "SELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = 'x') AND \
+                 ($1 IS NULL OR p.id = $1)",
+            ),
+            (
+                "SELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = 'NOT EXISTS') \
+                 AND p.id = $1 -- NOT EXISTS (",
+                "SELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.tag = 'NOT EXISTS') \
+                 AND ($1 IS NULL OR p.id = $1) -- NOT EXISTS (",
+            ),
         ] {
-            assert!(check(sql, "p", true).is_err(), "{sql}");
+            assert_eq!(rewrite(sql, "p", "int32"), expected, "{sql}");
+            assert!(check(sql, "p", true).is_ok(), "{sql}");
         }
-        assert!(
-            check(
-                "SELECT id FROM t WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1",
-                "p",
-                true
-            )
-            .is_ok()
-        );
     }
 
     #[test]
@@ -1666,7 +1646,10 @@ mod tests {
     #[test]
     fn a_non_optional_parameter_is_untouched() {
         let sql = "WHERE a = $1 AND b = $2";
-        assert_eq!(rewrite_optional_params(sql, PG, &[], &[param("a", 1, "int32")]), sql);
+        assert_eq!(
+            rewrite_optional_params(sql, PG, &[], &[param("a", 1, "int32")]).unwrap(),
+            sql
+        );
     }
 
     #[test]
@@ -1676,7 +1659,6 @@ mod tests {
             "WHERE id = ANY($1)",
             "WHERE (a, b) > ($1, 1)",
             "WHERE $1 IS NULL OR a = $1",
-            "WHERE $1 IS NOT NULL",
         ] {
             assert!(check(sql, "p", false).is_ok(), "{sql}");
         }
@@ -1690,7 +1672,7 @@ mod tests {
             "SELECT id FROM t WHERE a IN ($1, 2)",
             "SELECT id FROM t WHERE a @> $1",
             "SELECT $1::int AS v",
-            "SELECT id FROM t WHERE NOT a = $1",
+            "WHERE $1 IS NOT NULL",
         ] {
             let error = check_error(sql);
             assert!(error.contains("INVALID_ANNOTATION"), "{sql}: {error}");
@@ -1859,11 +1841,11 @@ mod tests {
         let positions = vec![1, 2];
         assert_eq!(names_at(&positions, &renamed), ["id_1", "id_2"]);
         assert_eq!(
-            rewrite_optional_params(sql, PG, &names_at(&positions, &renamed), &renamed),
+            rewrite_text(sql, PG, &names_at(&positions, &renamed), &renamed, false),
             "WHERE ($1 IS NULL OR a.id = $1) OR ($2 IS NULL OR b.id = $2)"
         );
         assert_eq!(
-            rewrite_optional_params(sql, PG, &["id_1".to_string()], &renamed),
+            rewrite_text(sql, PG, &["id_1".to_string()], &renamed, false),
             "WHERE ($1 IS NULL OR a.id = $1) OR b.id = $2"
         );
     }

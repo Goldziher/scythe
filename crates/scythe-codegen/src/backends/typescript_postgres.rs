@@ -453,7 +453,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         // Escape the user's SQL before postgres.js's own `${}` interpolations
         // are inserted below — otherwise a literal `${` in the user's SQL
         // becomes a live binding, and escaping afterwards would also mangle
@@ -761,7 +761,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let sql_clean = escape_ts_template_literal(&sql_clean);
         let param_map: std::collections::HashMap<u32, &ResolvedParam> = analyzed
             .params
@@ -1014,7 +1014,7 @@ impl TypescriptPostgresBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let sql_clean = escape_ts_template_literal(&sql_clean);
         let param_map: std::collections::HashMap<u32, &ResolvedParam> = analyzed
             .params
@@ -1250,7 +1250,7 @@ impl TypescriptPostgresBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let sql_clean = escape_ts_template_literal(&sql_clean);
         let param_map: std::collections::HashMap<u32, &ResolvedParam> = analyzed
             .params

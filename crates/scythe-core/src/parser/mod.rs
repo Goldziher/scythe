@@ -559,59 +559,14 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
         return Err(ScytheError::syntax("empty SQL body"));
     }
 
-    let (sql, parse_sql) = if *dialect == SqlDialect::Oracle {
-        let processed = preprocess_oracle_sql(&sql);
-        (processed.clone(), processed)
-    } else if *dialect == SqlDialect::MsSql {
-        let codegen_sql = convert_mssql_placeholders(&sql);
-        let parse_sql = preprocess_mssql_sql(&sql);
-        (codegen_sql, parse_sql)
-    } else if *dialect == SqlDialect::PostgreSQL {
-        let parse_sql = preprocess_postgres_sql(&sql);
-        (sql.clone(), parse_sql)
-    } else {
-        (sql.clone(), sql)
+    let parse_sql = preprocess_for_parse(&sql, dialect);
+    let sql = match dialect {
+        SqlDialect::Oracle => parse_sql.clone(),
+        SqlDialect::MsSql => convert_mssql_placeholders(&sql),
+        _ => sql,
     };
 
-    let parser_dialect = dialect.to_sqlparser_dialect();
-    let statements = Parser::parse_sql(parser_dialect.as_ref(), &parse_sql)
-        .map_err(|e| ScytheError::syntax(format!("syntax error: {}", e)))?;
-
-    if statements.len() != 1 {
-        let non_empty: Vec<_> = statements
-            .into_iter()
-            .filter(|s| !matches!(s, sqlparser::ast::Statement::Flush { .. }) && format!("{s}") != "")
-            .collect();
-        if non_empty.len() != 1 {
-            return Err(ScytheError::syntax("expected exactly one SQL statement"));
-        }
-        let stmt = non_empty.into_iter().next().expect("filtered to exactly one statement");
-        let annotations = Annotations {
-            name: name.clone(),
-            command: command.clone(),
-            param_docs,
-            positional_param_docs: positional_param_docs.clone(),
-            nullable_overrides,
-            nonnull_overrides,
-            json_mappings,
-            deprecated,
-            optional_params,
-            group_by: group_by.clone(),
-            custom,
-        };
-        return Ok(Query {
-            name,
-            command,
-            sql,
-            stmt,
-            annotations,
-        });
-    }
-
-    let stmt = statements
-        .into_iter()
-        .next()
-        .expect("filtered to exactly one statement");
+    let stmt = parse_single_statement(&parse_sql, dialect)?;
 
     let annotations = Annotations {
         name: name.clone(),
@@ -732,6 +687,43 @@ fn next_word(mask: &str, from: usize) -> Option<(usize, usize)> {
         .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
         .count();
     (len > 0).then_some((start, start + len))
+}
+
+/// Parse `sql` (already preprocessed for `dialect`) into its one statement.
+fn parse_single_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::ast::Statement, ScytheError> {
+    let parser_dialect = dialect.to_sqlparser_dialect();
+    let statements = Parser::parse_sql(parser_dialect.as_ref(), sql)
+        .map_err(|e| ScytheError::syntax(format!("syntax error: {}", e)))?;
+
+    if statements.len() == 1 {
+        return Ok(statements.into_iter().next().expect("length checked"));
+    }
+    let mut non_empty = statements
+        .into_iter()
+        .filter(|s| !matches!(s, sqlparser::ast::Statement::Flush { .. }) && format!("{s}") != "");
+    match (non_empty.next(), non_empty.next()) {
+        (Some(stmt), None) => Ok(stmt),
+        _ => Err(ScytheError::syntax("expected exactly one SQL statement")),
+    }
+}
+
+/// Parse the SQL text of one query body, as [`parse_query_with_dialect`] does
+/// after it has stripped the annotations: the dialect's placeholder and
+/// statement preprocessing first, then the parser.
+pub(crate) fn parse_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::ast::Statement, ScytheError> {
+    let parse_sql = preprocess_for_parse(sql, dialect);
+    parse_single_statement(&parse_sql, dialect)
+}
+
+// The text handed to the parser: the dialect's placeholder and statement
+// preprocessing applied to `sql`.
+fn preprocess_for_parse(sql: &str, dialect: &SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Oracle => preprocess_oracle_sql(sql),
+        SqlDialect::MsSql => preprocess_mssql_sql(sql),
+        SqlDialect::PostgreSQL => preprocess_postgres_sql(sql),
+        _ => sql.to_string(),
+    }
 }
 
 /// Strip the `WHERE …` predicate that PostgreSQL allows between

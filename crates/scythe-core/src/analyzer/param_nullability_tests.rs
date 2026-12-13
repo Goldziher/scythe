@@ -1,7 +1,7 @@
 //! Parameter nullability, `@optional` placement, array element nullability and
 //! typed JSON parameters (#312, #319, #320, #321, #322).
 
-use super::{AnalyzedQuery, analyze, rewrite_optional_params};
+use super::{AnalyzedQuery, analyze, rewrite_optional_params, rewrite_optional_params_pg};
 use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
@@ -164,7 +164,6 @@ fn optional_accepts_every_rewritable_placement() {
         "-- @param $1 cursor_at\n-- @param $2 cursor_id\n-- @optional cursor_at\n-- @optional cursor_id\n\
          SELECT id FROM users WHERE (created_at, id) < ($1::timestamptz, $2);",
         "-- @param $1 q\n-- @optional q\nSELECT id FROM users WHERE name ILIKE '%' || $1::text || '%';",
-        "-- @param $1 name\n-- @optional name\nSELECT id FROM users WHERE $1::text IS NOT NULL AND name = $1;",
         "-- @param $1 page_size\n-- @optional page_size\nSELECT id FROM users ORDER BY id LIMIT $1;",
         "-- @param $1 skipped\n-- @optional skipped\nSELECT id FROM users ORDER BY id OFFSET $1;",
     ];
@@ -190,10 +189,6 @@ fn optional_rejects_a_placement_the_rewrite_cannot_reach() {
             "-- @param $1 first_id\n-- @optional first_id\nSELECT id FROM users WHERE id IN ($1, $2);",
             "'first_id'",
         ),
-        (
-            "-- @param $1 label\n-- @optional label\nSELECT id FROM users WHERE lower(email) = lower($1::text);",
-            "'label'",
-        ),
     ];
     for (annotated, parameter) in cases {
         let source = format!("-- @name Q\n-- @returns :many\n{annotated}");
@@ -201,6 +196,246 @@ fn optional_rejects_a_placement_the_rewrite_cannot_reach() {
             &source,
             &format!("@optional cannot be applied to parameter {parameter}"),
         );
+    }
+}
+
+/// #369: a placement where a NULL argument can only add rows is rewritten in
+/// place, wherever the statement nests it.
+#[test]
+fn optional_rewrites_a_placement_that_only_adds_rows() {
+    let cases = [
+        (
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = u.id AND e.id = $1);",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = u.id AND ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE e.id = $1);",
+            "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "SELECT id FROM users WHERE id = ANY (SELECT e.id FROM events e WHERE e.id = $1);",
+            "SELECT id FROM users WHERE id = ANY (SELECT e.id FROM events e WHERE ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "SELECT u.id FROM users u WHERE NOT NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1);",
+            "SELECT u.id FROM users u WHERE NOT NOT EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "SELECT u.id FROM users u JOIN events e ON e.id = u.id AND e.id = $1;",
+            "SELECT u.id FROM users u JOIN events e ON e.id = u.id AND ($1 IS NULL OR e.id = $1);",
+        ),
+        (
+            "SELECT id FROM users WHERE email = 'NOT EXISTS EXCEPT' AND id = $1;",
+            "SELECT id FROM users WHERE email = 'NOT EXISTS EXCEPT' AND ($1 IS NULL OR id = $1);",
+        ),
+        (
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT lower(x.email) FROM users x WHERE x.id = $1);",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT lower(x.email) FROM users x WHERE ($1 IS NULL OR x.id = $1));",
+        ),
+        (
+            "SELECT created_by FROM users WHERE id = $1 GROUP BY created_by;",
+            "SELECT created_by FROM users WHERE ($1 IS NULL OR id = $1) GROUP BY created_by;",
+        ),
+    ];
+    for (sql, expected) in cases {
+        let query = analyzed(&format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"));
+        assert_eq!(
+            rewrite_optional_params(
+                &query.sql,
+                SqlDialect::PostgreSQL,
+                &query.optional_params,
+                &query.params
+            )
+            .unwrap(),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+/// #369: a double negation, a scalar function around the placeholder and an
+/// `EXISTS` with a positive `LIMIT` read a NULL argument as "skip this filter",
+/// and the SQL is rewritten in place.
+#[test]
+fn optional_rewrites_double_negations_functions_and_limited_exists() {
+    let cases = [
+        (
+            "-- @optional $1",
+            "SELECT id FROM users WHERE NOT (id NOT IN (SELECT e.id FROM events e WHERE e.id = $1));",
+            "SELECT id FROM users WHERE NOT (id NOT IN (SELECT e.id FROM events e WHERE ($1 IS NULL OR e.id = $1)));",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT id FROM users WHERE NOT NOT id = $1;",
+            "SELECT id FROM users WHERE NOT NOT ($1 IS NULL OR id = $1);",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT id FROM users WHERE NOT (NOT (id = $1));",
+            "SELECT id FROM users WHERE NOT (NOT (($1 IS NULL OR id = $1)));",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE e.id = $1 LIMIT 1);",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1) LIMIT 1);",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT u.id FROM users u WHERE NOT NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1);",
+            "SELECT u.id FROM users u WHERE NOT NOT EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1));",
+        ),
+        (
+            "-- @optional $1",
+            "SELECT u.id FROM users u WHERE NOT (NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1));",
+            "SELECT u.id FROM users u WHERE NOT (NOT EXISTS (SELECT 1 FROM events e WHERE ($1 IS NULL OR e.id = $1)));",
+        ),
+        (
+            "-- @param $1 label\n-- @optional $1",
+            "SELECT id FROM users WHERE lower(email) = lower($1::text);",
+            "SELECT id FROM users WHERE ($1::text IS NULL OR lower(email) = lower($1::text));",
+        ),
+        (
+            "-- @param $1 day\n-- @optional $1",
+            "SELECT id FROM users WHERE created_at >= date_trunc('day', $1::timestamptz);",
+            "SELECT id FROM users WHERE ($1::timestamptz IS NULL OR created_at >= date_trunc('day', $1::timestamptz));",
+        ),
+    ];
+    for (annotations, sql, expected) in cases {
+        let query = analyzed(&format!("-- @name Q\n-- @returns :many\n{annotations}\n{sql}"));
+        assert_eq!(
+            rewrite_optional_params(
+                &query.sql,
+                SqlDialect::PostgreSQL,
+                &query.optional_params,
+                &query.params
+            )
+            .unwrap(),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+/// #369: a placement where a NULL argument would remove rows, invert a filter or
+/// change a value is rejected naming the placement, including every one an
+/// earlier token-based check accepted.
+#[test]
+fn optional_rejects_a_placement_where_a_null_argument_would_not_only_add_rows() {
+    let cases = [
+        (
+            "SELECT id FROM users EXCEPT SELECT e.id FROM events e WHERE e.id = $1;",
+            "inside an EXCEPT operand",
+        ),
+        (
+            "SELECT id FROM users WHERE id = $1 UNION SELECT e.id FROM events e;",
+            "inside a UNION operand",
+        ),
+        (
+            "SELECT x.id FROM (SELECT id FROM users WHERE id = $1) x;",
+            "inside a derived table",
+        ),
+        (
+            "WITH s AS (SELECT id FROM users WHERE id = $1) SELECT id FROM s;",
+            "inside a CTE body",
+        ),
+        (
+            "SELECT u.id FROM users u LEFT JOIN events e ON e.id = u.id AND e.id = $1 WHERE e.id IS NULL;",
+            "inside an outer join's ON",
+        ),
+        (
+            "SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1);",
+            "inside a NOT EXISTS subquery",
+        ),
+        (
+            "SELECT id FROM users WHERE id NOT IN (SELECT e.id FROM events e WHERE e.id = $1);",
+            "inside a NOT IN subquery",
+        ),
+        (
+            "SELECT id FROM users WHERE id <> ALL (SELECT e.id FROM events e WHERE e.id = $1);",
+            "inside an ALL subquery",
+        ),
+        (
+            "SELECT id FROM users WHERE id = (SELECT max(e.id) FROM events e WHERE e.id = $1);",
+            "inside a scalar subquery",
+        ),
+        ("SELECT id FROM users WHERE NOT (id = $1);", "under a NOT"),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE e.id = $1 LIMIT 1);",
+            "inside a subquery with LIMIT, OFFSET or FETCH (only an EXISTS subquery with a positive integer LIMIT and \
+             no OFFSET is accepted)",
+        ),
+        (
+            "SELECT id FROM users WHERE id = $1 AND $1::int IS NOT NULL;",
+            "inside an IS NOT NULL test, which does not guard a NULL argument",
+        ),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT e.id FROM events e WHERE e.id = $1 GROUP BY e.id HAVING \
+             count(*) < 3);",
+            "inside a subquery with a HAVING condition",
+        ),
+        (
+            "SELECT created_by FROM users WHERE id = $1 GROUP BY created_by HAVING count(*) < 3;",
+            "in a query filtered by HAVING, which a skipped filter would change",
+        ),
+        (
+            "SELECT id FROM users WHERE id IN (SELECT max(e.id) FROM events e WHERE e.id = $1);",
+            "inside a subquery whose select list calls a function (it may aggregate)",
+        ),
+        (
+            "SELECT u.id FROM users u JOIN events e ON e.id = $1 RIGHT JOIN events f ON f.id = u.id;",
+            "inside an inner join's ON that a later RIGHT or FULL join follows",
+        ),
+    ];
+    for (sql, kind) in cases {
+        assert_invalid_annotation(
+            &format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"),
+            &format!("@optional cannot be applied to parameter 'id': `$1` is {kind}, where a NULL argument"),
+        );
+    }
+}
+
+/// #369: the public rewrite runs the placement check `analyze` runs, so calling it
+/// on a query the analyzer rejects is the same error and never a rewrite.
+#[test]
+fn optional_rewrite_rejects_what_the_analyzer_rejects() {
+    let cases = [
+        (
+            "many",
+            "id",
+            "SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = $1);",
+            "inside a NOT EXISTS subquery",
+        ),
+        (
+            "exec",
+            "name",
+            "UPDATE users SET name = $1 WHERE id = $2;",
+            "inside a SET assignment",
+        ),
+    ];
+    for (command, name, sql, kind) in cases {
+        let plain = analyzed(&format!("-- @name Q\n-- @returns :{command}\n{sql}"));
+        let analyzer_error = rejected(&format!("-- @name Q\n-- @returns :{command}\n-- @optional $1\n{sql}"));
+        let selected = ["$1".to_string()];
+        for result in [
+            rewrite_optional_params(&plain.sql, SqlDialect::PostgreSQL, &selected, &plain.params),
+            rewrite_optional_params_pg(&plain.sql, &selected, &plain.params),
+        ] {
+            let error = result.expect_err(sql);
+            assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{sql}: {error}");
+            assert!(
+                error.to_string().starts_with(&format!(
+                    "INVALID_ANNOTATION: @optional cannot be applied to parameter '{name}': `$1` is {kind}, where a NULL argument"
+                )),
+                "{sql}: {error}"
+            );
+            assert_eq!(
+                analyzer_error.to_string(),
+                error
+                    .to_string()
+                    .replacen("INVALID_ANNOTATION: ", "INVALID_ANNOTATION: query \"Q\": ", 1),
+                "{sql}"
+            );
+        }
     }
 }
 
@@ -222,13 +457,12 @@ fn optional_on_limit_depends_on_the_engine() {
     );
 }
 
-/// MySQL and MariaDB queries use `?` and their lexer reads `$1` as an
-/// identifier, so the `$N` rewrite cannot apply: `@optional` is rejected up
-/// front, whichever placeholder style the query uses.
+/// MySQL and MariaDB queries use `?`, so the `$N` rewrite cannot apply:
+/// `@optional` is rejected up front.
 #[test]
 fn optional_is_rejected_on_an_engine_without_numbered_placeholders() {
     let schema = ["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, status VARCHAR(20) NOT NULL);"];
-    for (engine, placeholder) in [("mysql", "?"), ("mysql", "$1"), ("mariadb", "?")] {
+    for (engine, placeholder) in [("mysql", "?"), ("mariadb", "?")] {
         let catalog = Catalog::from_ddl_with_dialect(&schema, &SqlDialect::MySQL)
             .unwrap()
             .with_engine(engine);
@@ -306,7 +540,7 @@ fn optional_applies_to_mssql_and_oracle_numbered_placeholders() {
             "{engine}: the parameter is nullable"
         );
         assert_eq!(
-            rewrite_optional_params(&analyzed.sql, dialect, &analyzed.optional_params, &analyzed.params),
+            rewrite_optional_params(&analyzed.sql, dialect, &analyzed.optional_params, &analyzed.params).unwrap(),
             "SELECT id FROM users WHERE ($1 IS NULL OR email = $1);",
             "{engine}"
         );
@@ -620,7 +854,7 @@ fn optional_checks_every_selected_duplicate() {
     );
 }
 
-/// A hand-written guard covers its own arm only; `IS NOT NULL` covers nothing.
+/// A hand-written guard covers its own arm only.
 #[test]
 fn optional_requires_every_occurrence_to_be_covered() {
     let cases = [

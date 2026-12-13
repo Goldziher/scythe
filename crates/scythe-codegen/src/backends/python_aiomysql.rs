@@ -154,7 +154,7 @@ impl CodegenBackend for PythonAiomysqlBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         // %-doubling MUST run before `rewrite_placeholders` emits `%s` placeholders below
         // -- doubling after would corrupt every placeholder into `%%s`. At this point
         // `cleaned` still uses bare `?` placeholders (never `%`), so every `%` found here is
@@ -417,7 +417,7 @@ impl CodegenBackend for PythonAiomysqlBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         // See the comment on the identical pattern in `generate_query_fn` above: %-doubling
         // must run before `rewrite_placeholders`, and the old trailing `.replace('?',
         // "%s")` is gone because it was span-blind and corrupted `?` inside string literals

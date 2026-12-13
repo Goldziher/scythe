@@ -415,7 +415,7 @@ impl CodegenBackend for PythonPsycopg3Backend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         // Keyed off the *resolved* param, not a second snake_case of the raw
         // SQL name: the dict handed to `execute` below is keyed by
         // `field_name`, and `%(...)s` names have to match it exactly or
@@ -877,7 +877,7 @@ impl CodegenBackend for PythonPsycopg3Backend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         // Keyed off the *resolved* param, not a second snake_case of the raw
         // SQL name: the dict handed to `execute` below is keyed by
         // `field_name`, and `%(...)s` names have to match it exactly or

@@ -137,7 +137,7 @@ impl CodegenBackend for RubyMysql2Backend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
         let mut out = String::new();
 
         let param_list = params
@@ -311,7 +311,7 @@ impl CodegenBackend for RubyMysql2Backend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_list = params
             .iter()

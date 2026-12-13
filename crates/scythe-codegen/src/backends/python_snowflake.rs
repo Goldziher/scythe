@@ -180,7 +180,7 @@ impl CodegenBackend for PythonSnowflakeBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |_| "?".to_string(),
         );
@@ -384,7 +384,7 @@ impl CodegenBackend for PythonSnowflakeBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |_| "?".to_string(),
         );

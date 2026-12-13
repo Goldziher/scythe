@@ -143,6 +143,14 @@ SELECT id, name FROM users
 WHERE status = $1 AND name ILIKE $2;
 ```
 
+The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... ON` of the top-level
+query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
+`NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
+`CASE`, a predicate inside a function argument, `$N IS NOT NULL`, select list or `ORDER BY`, it is an
+`INVALID_ANNOTATION` error, as is the `WHERE` or `ON` of a `SELECT` that has a `HAVING`. In an `UPDATE`,
+`DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter, so keep a required condition beside
+it or every row changes.
+
 ### @json typed mapping
 
 ```sql

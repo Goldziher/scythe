@@ -142,7 +142,7 @@ impl CodegenBackend for GoDatabaseSqlBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         if self.engine == "mssql" {
             sql = super::rewrite_placeholders(&sql, self.sql_dialect(), |n| format!("@p{n}"));
         }
@@ -403,7 +403,7 @@ impl CodegenBackend for GoDatabaseSqlBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         if self.engine == "mssql" {
             sql = super::rewrite_placeholders(&sql, self.sql_dialect(), |n| format!("@p{n}"));
         }

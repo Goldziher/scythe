@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use ahash::AHashMap;
-use sqlparser::ast::{DataType, Expr, Statement, Visit, Visitor};
+use sqlparser::ast::{DataType, Expr, Ident, Statement, Visit, Visitor};
 use sqlparser::tokenizer::Span;
 
 use crate::errors::{ErrorCode, ScytheError};
@@ -129,6 +129,60 @@ pub(super) fn statement_placeholders(stmt: &Statement) -> StatementPlaceholders 
 /// instead of scanning the raw SQL text.
 pub fn numbered_placeholders(stmt: &Statement) -> Vec<i64> {
     statement_placeholders(stmt).numbered.into_iter().collect()
+}
+
+// Finds the first unquoted identifier spelled like a numbered placeholder.
+struct NumberedIdentifierFinder {
+    found: Option<Ident>,
+}
+
+impl Visitor for NumberedIdentifierFinder {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        match expr {
+            Expr::Identifier(ident) if is_numbered_placeholder_spelling(ident) => {
+                self.found = Some(ident.clone());
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+fn is_numbered_placeholder_spelling(ident: &Ident) -> bool {
+    ident.quote_style.is_none()
+        && ident
+            .value
+            .strip_prefix('$')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Reject a `$N` written as a placeholder on MySQL and MariaDB.
+///
+/// Their lexer reads `$1` as an identifier, so the statement would be analyzed
+/// with no parameter and generate a function that takes no argument, or refer
+/// to a column named `$1`. These engines use `?`; a backtick-quoted `` `$1` ``
+/// is a real identifier and stays valid.
+pub(super) fn reject_numbered_placeholders_as_identifiers(
+    query_name: &str,
+    stmt: &Statement,
+) -> Result<(), ScytheError> {
+    let mut finder = NumberedIdentifierFinder { found: None };
+    let _ = stmt.visit(&mut finder);
+    let Some(ident) = finder.found else {
+        return Ok(());
+    };
+    let location = if ident.span == Span::empty() {
+        String::new()
+    } else {
+        format!(" at line {}, column {}", ident.span.start.line, ident.span.start.column)
+    };
+    Err(ScytheError::type_mismatch(format!(
+        "unsupported placeholder \"{}\"{location}: MySQL and MariaDB use `?` placeholders, not numbered `$N` ones",
+        ident.value
+    ))
+    .in_query(query_name))
 }
 
 struct CastPlaceholderCollector {

@@ -264,7 +264,7 @@ impl CodegenBackend for RubyPgBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, _) =
             super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
                 let placeholder = format!("${position}");
@@ -463,7 +463,7 @@ impl CodegenBackend for RubyPgBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, _) =
             super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
                 let placeholder = format!("${position}");

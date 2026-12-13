@@ -60,7 +60,7 @@ limit and the SQL is left as written. A cast written on the placeholder (`$N::ti
 inside the predicate. The right side may be a `||` concatenation containing the placeholder
 (`name ILIKE '%' || $1 || '%'`), and an operand may be quoted (`"a"`, `` `a` ``, `[a]`). A predicate already
 inside a hand-written `$N IS NULL OR ...` arm is left as written (`($1::text IS NULL OR email = $1::text)`
-needs no `@optional`); `$N IS NOT NULL` guards nothing, so the predicates beside it are still wrapped.
+needs no `@optional`); `$N IS NOT NULL` guards nothing and is rejected.
 Every occurrence of the parameter must be covered: one that is not in a supported placement (`BETWEEN`,
 `IN (...)`, an expression, a predicate followed by `AT TIME ZONE`, `COLLATE`, `IS`, `BETWEEN` or `IN`, or a
 `?` placeholder) is an `INVALID_ANNOTATION` error instead of a nullable type over unchanged SQL. SQL Server
@@ -75,6 +75,24 @@ parameter rejects an `@optional` query with an `INVALID_ANNOTATION` error naming
 (for example python-aiosqlite, python-aiomysql, python-duckdb, typescript-mysql2, the Snowflake backends,
 ruby-mysql2, elixir-myxql). Backends that bind a repeated numbered placeholder once (typescript-pg,
 go-pgx, rust-sqlx on PostgreSQL, csharp-sqlclient) or every occurrence (java-jdbc, kotlin-jdbc) accept it.
+
+Allowed positions: the parameter must sit where skipping its predicate can only add rows. Accepted: a
+condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` or an `INNER JOIN`'s `ON` when it
+has no `HAVING`, or of the `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`, combined with
+`AND`, `OR` and parentheses (the `ON` not before a later `RIGHT` or `FULL` join); and the `WHERE` of a
+plain subquery (no grouping, `HAVING`, `DISTINCT ON`, `OFFSET`, no function call in its select list
+unless it is an `EXISTS` subquery, and no `LIMIT` unless an `EXISTS` subquery has a positive integer
+one) reached through `EXISTS`, `IN` or `= ANY` only. `GROUP BY` without `HAVING` is accepted (a NULL
+argument aggregates every row). A scalar
+function around the placeholder (`lower(tag) = lower($1)`) is accepted. Rejected with
+`INVALID_ANNOTATION`: `$1 IS NOT NULL` (not a guard), under a
+`NOT`, inside `NOT EXISTS`, `NOT IN` or `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
+`UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a predicate inside a function
+argument, a select list, `ORDER BY`, `GROUP BY`, `SET`, `VALUES`, `RETURNING`, or the `WHERE` or `ON`
+of a `SELECT` that has a `HAVING`. Write the `$1 IS NULL OR ...` guard by hand to skip a filter in a
+rejected placement. In an `UPDATE`, `DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter,
+so keep a required condition beside it or every row changes. `coalesce($1, ...)`, `nullif` and `ifnull`
+around the parameter skip the filter for NULL instead of applying a default.
 
 Parameter names are validated against the query -- typos cause errors.
 

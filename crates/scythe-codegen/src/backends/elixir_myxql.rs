@@ -105,7 +105,7 @@ impl CodegenBackend for ElixirMyxqlBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
         let mut out = String::new();
 
         let param_list = params
@@ -419,7 +419,7 @@ impl CodegenBackend for ElixirMyxqlBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
         let mut out = String::new();
 
         let param_list = params

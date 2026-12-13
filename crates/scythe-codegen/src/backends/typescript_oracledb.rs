@@ -292,7 +292,7 @@ impl CodegenBackend for TypescriptOracledbBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));
@@ -559,7 +559,7 @@ impl CodegenBackend for TypescriptOracledbBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         // Unlike `generate_query_fn` above, this splices `sql` into a
         // backtick template literal, so it needs
         // `escape_ts_template_literal` rather than double-quote escaping.
@@ -715,7 +715,7 @@ impl TypescriptOracledbBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));
@@ -966,7 +966,7 @@ impl TypescriptOracledbBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             format!(":{n}")
         }));

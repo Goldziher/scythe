@@ -204,7 +204,7 @@ impl CodegenBackend for TypescriptMssqlBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
@@ -499,7 +499,7 @@ impl CodegenBackend for TypescriptMssqlBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             format!("@p{n}")
         }));
@@ -675,7 +675,7 @@ impl TypescriptMssqlBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |n| format!("@p{n}"),
         ));
@@ -906,7 +906,7 @@ impl TypescriptMssqlBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             format!("@p{n}")
         }));

@@ -107,6 +107,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scythe_core::analyzer::strip_nullable`, `scythe_core::dialect::is_postgresql_engine`, and
   `scythe_core::sql_scan` (the dialect-aware SQL lexer `scythe-codegen` already used, moved into core
   so the rewrite and the backends share it).
+- New public API: `scythe_core::analyzer::rewrite_optional_params(sql, dialect, names, params)` and
+  `rewrite_optional_params_pg` (the `@optional` rewrite, moved out of `scythe-codegen`; both parse the
+  SQL and run the placement check `analyze` runs, returning `Result<String, ScytheError>`),
+  `scythe_core::analyzer::strip_nullable`, `scythe_core::dialect::is_postgresql_engine`, and
+  `scythe_core::sql_scan` (the dialect-aware SQL lexer `scythe-codegen` already used, moved into core
+  so the rewrite and the backends share it).
 
 ### Changed
 
@@ -364,6 +370,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `@json` on a parameter that is not `json`/`jsonb` is an `INVALID_ANNOTATION` error.
 - `AnalyzedQuery.optional_params` lists the final parameter names, so a duplicated name selected by
   `@optional` (`id` for `a.id = $1 OR b.id = $2`) appears as `id_1`, `id_2`.
+- **Breaking (`@optional`)**: placement is checked on the parsed statement against an allowlist of
+  positions where a NULL argument can only add rows (issue #369), replacing the earlier text
+  heuristics. Accepted: a condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` when it
+  has no `HAVING`, or of the `WHERE` of an `UPDATE`, `DELETE` or `INSERT ... SELECT`, combined with
+  `AND`, `OR`, parentheses and an even number of `NOT`s (in an `UPDATE`, `DELETE` or `INSERT ... SELECT` a NULL argument skips
+  the filter and changes, deletes or copies every row unless another condition limits it); the `ON` of
+  an `INNER JOIN` of a `SELECT` without `HAVING` that no later `RIGHT` or `FULL` join follows; and the `WHERE` of a
+  subquery reached through `EXISTS`, `IN` or `ANY` only. A scalar function around the placeholder
+  (`lower(tag) = lower($1)`) is accepted, and so is `EXISTS (... LIMIT n)` for a positive integer
+  `n`. Every other placement is rejected with `INVALID_ANNOTATION` naming it: under an odd number of `NOT`s,
+  `NOT EXISTS`, `NOT IN`, `<op> ALL`, a scalar subquery, a derived table, a CTE body, a
+  `UNION`/`INTERSECT`/`EXCEPT` operand, an outer join's `ON`, a `CASE`, a predicate inside a function
+  argument, `$1 IS NOT NULL` (only `$1 IS NULL` guards), a select list, `ORDER BY`, `GROUP BY`,
+  `SET`, `VALUES`, `RETURNING`, the `WHERE` or `ON` of a `SELECT` that has a `HAVING`, or a subquery
+  with grouping, `HAVING`, a function call in its select list (an `EXISTS` subquery may call one),
+  `DISTINCT ON` or a `LIMIT` other than that of `EXISTS`. Derived tables, CTEs and set operands used
+  to be accepted and rewritten, and an `EXCEPT` right operand or a `LEFT JOIN ... ON t.k = $1 WHERE
+  t.x IS NULL` anti-join was rewritten into a filter that inverts for NULL: the generated code
+  returned wrong rows with no error. To skip a filter in a rejected placement, write the
+  `$1 IS NULL OR ...` guard yourself on an accepted condition. An `IS DISTINCT FROM` or a finished `CASE
+  ... END` earlier in the same `WHERE` does not hide the clause: `WHERE a IS DISTINCT FROM c AND b = $1`
+  and `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wrap `b = $1`.
+- A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT` or
+  clause keyword, so a later `WHERE b = $1` is still wrapped.
 
 ### Fixed
 
@@ -599,6 +629,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also accepts a `null` element.
 - A `@type` or other known custom annotation (`@type`, `@nullable_elements`) is no longer reported by
   lint rule `SC-PARSE03` as a misspelling of itself.
+- A `$N` written as a placeholder on MySQL or MariaDB is an error instead of a silent wrong answer
+  (issue #375): their lexer reads `$1` as an identifier, so the query used to analyze with no
+  parameter and generate a function without the argument. The error names the query and the
+  position and says to use `?`. A backtick-quoted `` `$1` `` is still an identifier.
+- A placeholder inside the subquery of `x = ANY (SELECT ...)` or `x <> ALL (SELECT ...)` is bound
+  like one under `IN (SELECT ...)`; it used to fail with `UNBOUND_PLACEHOLDER` (issue #369).
 
 ### Breaking
 

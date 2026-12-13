@@ -791,7 +791,7 @@ impl CodegenBackend for TypescriptPgBackend {
             &analyzed.sql,
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let encode_param = |param: &ResolvedParam, member: String| {
             let Some(neutral_type) = analyzed
@@ -1162,7 +1162,7 @@ impl CodegenBackend for TypescriptPgBackend {
             &analyzed.sql,
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
         let mut out = String::new();
 
         let param_list = params
@@ -1477,7 +1477,7 @@ impl TypescriptPgBackend {
             &analyzed.sql,
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let query_sig_params: Vec<(String, String)> = std::iter::once(("client".to_string(), CLIENT_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
@@ -1701,7 +1701,7 @@ impl TypescriptPgBackend {
             &analyzed.sql,
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let sig_params: Vec<(String, String)> = std::iter::once(("client".to_string(), CLIENT_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))

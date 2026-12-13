@@ -217,7 +217,7 @@ impl CodegenBackend for PythonAsyncpgBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         match &analyzed.command {
             QueryCommand::One | QueryCommand::Opt => {
@@ -436,7 +436,7 @@ impl CodegenBackend for PythonAsyncpgBackend {
             self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let _ = writeln!(
             out,

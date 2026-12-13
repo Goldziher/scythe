@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:b29cbad5039764a7809abee4d7c3f1b5e75360123fc6dbb8ab1a99b2ad8685ed
-Source-Hash: blake3:38486ef8cf2323d7e3963fb6532b91b277654f81b4113f5128ad0c0c6d640dc4
+Content-Hash: blake3:f499d082ff50261c3bc2903749c95a1e7fffbc0b04c421b2ee50fe621eb9cc2a
+Source-Hash: blake3:53725676039aa167b34fe6eef7376466e426dc71304741a8e0b3f2a66494b1df
 Schema-Version: v1
 -->
 
@@ -143,6 +143,14 @@ All annotations use `-- @` prefix in SQL comments.
 SELECT id, name FROM users
 WHERE status = $1 AND name ILIKE $2;
 ```
+
+The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... ON` of the top-level
+query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
+`NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
+`CASE`, a predicate inside a function argument, `$N IS NOT NULL`, select list or `ORDER BY`, it is an
+`INVALID_ANNOTATION` error, as is the `WHERE` or `ON` of a `SELECT` that has a `HAVING`. In an `UPDATE`,
+`DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter, so keep a required condition beside
+it or every row changes.
 
 ### @json typed mapping
 

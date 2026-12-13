@@ -664,7 +664,7 @@ impl CodegenBackend for JavaJdbcBackend {
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) = if self.engine == "postgresql" {
             super::rewrite_pg_typed_placeholders(&cleaned_sql, &analyzed.params, params, false, |_| "?".to_string())
         } else {
@@ -1141,7 +1141,7 @@ impl CodegenBackend for JavaJdbcBackend {
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) = if self.engine == "postgresql" {
             super::rewrite_pg_typed_placeholders(&cleaned_sql, &analyzed.params, params, false, |_| "?".to_string())
         } else {

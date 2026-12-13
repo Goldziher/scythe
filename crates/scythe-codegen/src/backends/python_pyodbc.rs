@@ -143,7 +143,7 @@ impl CodegenBackend for PythonPyodbcBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |_| "?".to_string(),
         );
@@ -375,7 +375,7 @@ impl CodegenBackend for PythonPyodbcBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
             self.sql_dialect(),
             |_| "?".to_string(),
         );

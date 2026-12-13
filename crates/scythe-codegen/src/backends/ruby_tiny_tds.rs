@@ -166,7 +166,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
         ));
         let mut out = String::new();
 
@@ -342,7 +342,7 @@ impl CodegenBackend for RubyTinyTdsBackend {
                 self.sql_dialect(),
                 &analyzed.optional_params,
                 &analyzed.params,
-            ),
+            )?,
         ));
 
         let param_list = params

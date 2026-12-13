@@ -112,12 +112,52 @@ quoted as `"a"`, `` `a` `` (MySQL) or `[a]` (SQL Server). String literals, dolla
 comments are never read as predicates. A backslash inside a MySQL string literal, and inside a
 PostgreSQL `E'...'` string, escapes the next character, so `'it\'s'` is one literal.
 
-A predicate is rewritten only where it filters rows: in a `WHERE`, `ON` or `HAVING` clause, or in a
-`WHEN` condition inside one of them, in a plain or a subquery `WHERE`. A predicate in a select list,
-`ORDER BY`, `GROUP BY`, `SET`, `VALUES`, `THEN`/`ELSE` branch or `LIMIT`, or under `NOT`, is not
-rewritten (`($1 IS NULL OR x)` would change what the expression returns or means), and is rejected
-as described below. A `CASE ... END` or an `IS DISTINCT FROM` that comes earlier in the same `WHERE`
-does not change that: `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wraps `b = $1`.
+A predicate is rewritten only where skipping it can only add rows to the result. The check is made on
+the parsed statement, as an allowlist. `@optional` is accepted in:
+
+- a condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` when it has no `HAVING` (an
+  `INSERT ... SELECT` source counts), or of the `WHERE` of an `UPDATE` or `DELETE`, combined with
+  `AND`, `OR` and parentheses, and under an even number of `NOT`s;
+- the `ON` of an `INNER JOIN` (or plain `JOIN`) of the top-level `SELECT` when it has no `HAVING`,
+  unless a later join of the same `FROM` item is a `RIGHT` or `FULL` join (it would keep the rows the
+  `ON` drops);
+- the `WHERE` of a subquery reached from there only through `EXISTS (...)`, `x IN (...)` or
+  `x <op> ANY|SOME (...)`, and recursively inside such a subquery. A subquery of this kind must be a
+  plain `SELECT`: no `GROUP BY` or `HAVING`, no `DISTINCT ON`, `OFFSET` or `FETCH`, and the
+  parameter may not sit in one of its join conditions. An `IN` or `ANY` subquery may not call a
+  function in its select list (it may be an aggregate or window function, so any call is refused);
+  an `EXISTS` subquery may, since only whether a row exists matters. It may have no `LIMIT`, except an
+  `EXISTS` subquery, which may end in `LIMIT n` for a positive integer literal `n`;
+- a `LIMIT` or `OFFSET` operand on an engine where `NULL` means "no limit" (see the table above).
+
+Every other placement is an `INVALID_ANNOTATION` error naming it, because a NULL argument would
+silently invert a filter or change a value there: under a `NOT`, inside `NOT EXISTS`, `NOT IN` or
+`<op> ALL (SELECT ...)`, inside a scalar subquery (`x = (SELECT ... WHERE y = $1)`), a derived table
+(`FROM (SELECT ...) s`, `LATERAL`), a CTE body, a set-operation operand (`UNION`, `INTERSECT`,
+`EXCEPT`), an outer join's `ON` (`LEFT JOIN ... ON t.k = $1 WHERE t.x IS NULL` is an anti-join), a
+`CASE`, a predicate inside a function argument (`coalesce(tag = $1, false)`), an `IS [NOT] TRUE` test,
+a select list, `ORDER BY`, `GROUP BY`, a `SET` assignment, `VALUES` or `RETURNING`, and the `WHERE`
+or an `ON` of a `SELECT` that also has a `HAVING` (a skipped filter changes which groups pass it).
+`GROUP BY` without `HAVING` is accepted: `WHERE tag = $1 GROUP BY author` aggregates every row when
+the argument is NULL, so a count or sum then covers more rows, as with any skipped filter. A scalar function
+around the placeholder, below the predicate, is a value and is accepted (`lower(tag) = lower($1)`,
+`ts >= date_trunc('day', $1)`); a predicate on the left of `IN` or `ANY` is not
+(`(a = $1) IN (SELECT ...)`). `$1 IS NOT NULL` is not a guard and is rejected: only `$1 IS NULL`
+(true for a NULL argument) is one. A `CASE ... END` or an `IS DISTINCT FROM` that comes earlier in
+the same `WHERE` does not change that: `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still
+wraps `b = $1`.
+
+To skip a filter in a rejected placement, write the guard on an accepted outer condition yourself, for
+example `WHERE $1::text IS NULL OR NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1)`
+(a hand-written guard needs no `@optional`, see below, and its arm is not checked).
+
+In an `UPDATE`, `DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter, so unless another
+condition that is not optional limits the `WHERE`, the statement changes, deletes or copies every row.
+Keep a required condition beside an `@optional` one there.
+
+`coalesce($1, ...)`, `nullif($1, ...)` and `ifnull($1, ...)` around an optional parameter do not
+apply a default for NULL: the rewrite wraps the whole predicate, so a NULL argument skips the filter
+instead. Write the default in the application, or guard by hand.
 
 Selecting parameters: `-- @optional status` selects every parameter named `status`, and
 `-- @optional $2` selects the second placeholder by position, which also works for a parameter that
@@ -127,14 +167,14 @@ A parameter the query already guards by hand, `($1::text IS NULL OR email = $1::
 `@optional` (it is typed nullable on its own), and `@optional` on it does not wrap the predicate a
 second time. Only a `$1 IS NULL OR ...` disjunction guards, and only its own arm, up to the closing
 parenthesis: in `($1 IS NULL OR a = $1) AND b = $1` the predicate `b = $1` is still wrapped, and
-`$1 IS NOT NULL` guards nothing. The arm also ends at the next set operator or clause keyword at its
+`$1 IS NOT NULL` guards nothing (and `@optional` rejects it). The arm also ends at the next set operator or clause keyword at its
 own level (`UNION`, `INTERSECT`, `EXCEPT`, `ORDER BY`, `GROUP BY`, `LIMIT`, `OFFSET`, `HAVING`, `WHERE`, `JOIN`, `ON`), so
 in `WHERE $1 IS NULL OR a = 1 UNION SELECT ... WHERE b = $1` the second `b = $1` is still wrapped, and
 so is the `WHERE` after `JOIN b ON $1 IS NULL OR b.x = $1`.
 
 Every occurrence of the parameter must be covered. An occurrence in none of these placements is an
 `INVALID_ANNOTATION` error naming it: `BETWEEN`, an `IN (...)` list, `@>`, a parameter inside an
-expression (`a + $1 = b`), a predicate under `NOT` or in a select list, `ORDER BY` or `GROUP BY`, a `SET` assignment, a predicate followed by `AT TIME ZONE`,
+expression (`a + $1 = b`), a predicate in any of the rejected placements above, a predicate followed by `AT TIME ZONE`,
 `COLLATE`, `IS`, `BETWEEN`, `IN` or another operator, a pattern built by a function
 (`ILIKE concat('%', $1, '%')`; write `ILIKE '%' || $1 || '%'`), or a `?` placeholder
 (`@optional` rewrites `$N` placeholders, so on an engine that accepts them number them `$1`, `$2`, ...;
