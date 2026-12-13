@@ -69,7 +69,6 @@ pub fn classify_maintenance_statement(sql: &str) -> Option<MaintenanceKind> {
     }
 }
 
-/// Whether `tokens` open with the space-separated `keywords`.
 fn starts_with_keywords(sql: &str, tokens: &[Token], keywords: &str) -> bool {
     let words: Vec<&str> = keywords.split(' ').collect();
     tokens.len() >= words.len()
@@ -79,8 +78,8 @@ fn starts_with_keywords(sql: &str, tokens: &[Token], keywords: &str) -> bool {
             .all(|(token, word)| token.is_keyword(sql, word))
 }
 
-/// Whether the tokens after `DO` are the code of the block: a string, or
-/// `LANGUAGE <name>` and then a string.
+// The tokens after `DO` are the block's code: a string, or `LANGUAGE <name>`
+// and then a string.
 fn do_code_follows(sql: &str, tokens: &[Token]) -> bool {
     if starts_with_code_string(sql, tokens) {
         return true;
@@ -93,8 +92,6 @@ fn do_code_follows(sql: &str, tokens: &[Token]) -> bool {
     }
 }
 
-/// Whether `tokens` open with a code string: a `'...'` string, an escape string
-/// (`E'...'`, the `E` directly before the quote), or a dollar-quoted body.
 fn starts_with_code_string(sql: &str, tokens: &[Token]) -> bool {
     match tokens {
         [prefix, quoted, ..] if is_escape_prefix(sql, prefix, quoted) => true,
@@ -103,12 +100,12 @@ fn starts_with_code_string(sql: &str, tokens: &[Token]) -> bool {
     }
 }
 
-/// Whether `prefix` is the `E` of an escape string whose quoted part is `quoted`.
+// The `E` of an escape string must sit directly before the quote: `E 'x'` is
+// an identifier followed by a string.
 fn is_escape_prefix(sql: &str, prefix: &Token, quoted: &Token) -> bool {
     prefix.is_keyword(sql, "E") && prefix.span.end == quoted.span.start && is_code_string(sql, quoted)
 }
 
-/// Whether `token` is a `'...'` string or a dollar-quoted body.
 fn is_code_string(sql: &str, token: &Token) -> bool {
     token.kind == TokenKind::Quoted && matches!(sql.as_bytes()[token.span.start], b'\'' | b'$')
 }

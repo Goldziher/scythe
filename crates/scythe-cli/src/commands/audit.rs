@@ -19,6 +19,7 @@ use scythe_core::dialect::SqlDialect;
 use scythe_core::maintenance::{MaintenanceKind, classify_maintenance_statement};
 use scythe_core::parser::{Annotations, rewrite_postgres_row_locks};
 use scythe_lint::reporters::{Finding, Format};
+use scythe_lint::rules::parse::{UnanalysedStatement, UnparseableQuery};
 use scythe_lint::{
     AuditConfigError, KNOWN_ENGINE_ALIASES, LintContext, LintRule, MatcherRegistry, RuleCategory, RuleRegistry,
     RuleSpec, Severity, SuppressionSet, default_registry, emit_findings, load_rules_from_file, parse_engine_dialect,
@@ -26,8 +27,8 @@ use scythe_lint::{
 };
 
 use super::shared::{
-    CatalogLoadRequest, LoadedCatalog, ParseSeverities, SchemaSource, config_dir, load_catalog, resolve_globs,
-    validate_schema_source,
+    LoadedCatalog, MigrationFormat, ParseSeverities, ResolvedSchema, SchemaBlock, SchemaSource, config_dir,
+    resolve_and_load_schema, resolve_globs, validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -319,15 +320,11 @@ fn load_parse_registry(config_path: &str) -> Result<RuleRegistry, Box<dyn std::e
     apply_lint_config(scythe_lint::parse_registry(), config_path)
 }
 
-/// The [`scythe_lint::audit_parse_registry`] rules audit emits (`SC-PARSE01`
-/// and `SC-PARSE04`) with `config_path`'s `[lint]` table applied, for
-/// `--list-rules` and `--explain`.
+// The rules audit emits, for `--list-rules` and `--explain`.
 fn load_audit_parse_registry(config_path: &str) -> Result<RuleRegistry, Box<dyn std::error::Error>> {
     apply_lint_config(scythe_lint::audit_parse_registry(), config_path)
 }
 
-/// `registry` with the `[lint]` table of `config_path` applied, or unchanged
-/// when the file does not exist.
 fn apply_lint_config(
     mut registry: RuleRegistry,
     config_path: &str,
@@ -345,7 +342,6 @@ fn apply_lint_config(
     Ok(registry)
 }
 
-/// Every rule of `registries`, active or not.
 fn all_rules<'a>(registries: &[&'a RuleRegistry]) -> Vec<(&'a dyn LintRule, Severity)> {
     registries.iter().flat_map(|registry| registry.all_rules()).collect()
 }
@@ -544,6 +540,8 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         engine: String,
         #[serde(default)]
         schema_source: SchemaSource,
+        #[serde(default)]
+        migration_format: MigrationFormat,
     }
 
     if !Path::new(config_path).exists() {
@@ -622,18 +620,21 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             findings.push(finding);
         }
 
-        let schema_files = resolve_globs(&sql_config.schema, base_dir, &format!("[{}] schema", sql_config.name))?;
-        let LoadedCatalog {
-            catalog,
-            schema_contents,
-            ..
-        } = load_catalog(CatalogLoadRequest {
+        let ResolvedSchema {
+            files: schema_files,
+            loaded: LoadedCatalog {
+                catalog,
+                schema_contents,
+            },
+        } = resolve_and_load_schema(&SchemaBlock {
             command: "audit",
             config_name: &sql_config.name,
             engine: engine_label,
             dialect: sql_dialect,
-            schema_files: &schema_files,
+            patterns: &sql_config.schema,
+            base_dir,
             source: sql_config.schema_source,
+            migration_format: sql_config.migration_format,
         })?;
 
         for (path, content) in schema_files.iter().zip(schema_contents.iter()) {
@@ -722,43 +723,40 @@ pub(crate) fn audit_explicit_files(
     Ok(findings)
 }
 
-/// One statement [`parse_statements_lenient`] could not parse: its
-/// approximate 1-based starting line and the parser's error message.
+// The starting line is approximate: it is the line of the statement's first token.
 struct StatementParseFailure {
     line: usize,
     message: String,
 }
 
-/// One statement of an audited file, in file order.
 struct AuditStatement {
-    /// 0-based position among every statement in the file, whether or not it
-    /// parsed: the statement's position in [`LenientParse::starts`], which is
-    /// also its [`SuppressionSet`] index.
+    // 0-based position among every statement in the file, whether or not it
+    // parsed: its position in `LenientParse::starts`, which is also its
+    // `SuppressionSet` index.
     index: usize,
-    /// 1-based starting line.
+    // 1-based starting line.
     line: usize,
     body: StatementBody,
 }
 
 enum StatementBody {
     Parsed(Box<sqlparser::ast::Statement>),
-    /// A PostgreSQL maintenance statement sqlparser cannot parse, reported as
-    /// `SC-PARSE04` instead of as a parse failure.
+    // A PostgreSQL maintenance statement sqlparser cannot parse, reported as
+    // `SC-PARSE04` instead of as a parse failure.
     Unparsed {
         kind: MaintenanceKind,
-        /// The parser's error for the statement, when it reported one (a
-        /// truncated `VACUUM` parses without error).
+        // The parser's error for the statement, when it reported one (a
+        // truncated `VACUUM` parses without error).
         parse_error: Option<String>,
     },
 }
 
-/// Everything [`parse_statements_lenient`] found in one file.
 struct LenientParse {
     statements: Vec<AuditStatement>,
     failures: Vec<StatementParseFailure>,
-    /// Byte offset in the audited text of the first token of every statement,
-    /// parsed or not, in file order. Empty statements (`;;`) are not
-    /// statements and have no entry.
+    // Byte offset in the audited text of the first token of every statement,
+    // parsed or not, in file order. Empty statements (`;;`) are not
+    // statements and have no entry.
     starts: Vec<usize>,
 }
 
@@ -895,7 +893,6 @@ fn parse_statements_lenient(dialect: &SqlDialect, sql: &str) -> LenientParse {
     }
 }
 
-/// Rule id of the finding for a recognised statement the audit could not parse.
 const UNANALYSED_RULE_ID: &str = "SC-PARSE04";
 
 /// The `SC-PARSE04` finding for a maintenance statement the audit did not
@@ -920,17 +917,13 @@ fn unanalysed_finding(
         ),
         None => "the SQL parser has no grammar for its option list".to_string(),
     };
+    let rule = UnanalysedStatement;
     Finding {
         file: path.to_string(),
         query_name: None,
-        rule_id: UNANALYSED_RULE_ID.to_string(),
-        rule_name: Some("unanalysed statement".to_string()),
-        rule_description: Some(
-            "A PostgreSQL maintenance statement the SQL parser has no grammar for. It is recognised by its leading \
-             keywords, is not examined by any rule (the body of a `DO` block is never audited), and does not fail \
-             the audit unless this rule is configured as an error."
-                .to_string(),
-        ),
+        rule_id: rule.id().to_string(),
+        rule_name: Some(rule.name().to_string()),
+        rule_description: Some(rule.description().to_string()),
         severity,
         message: format!(
             "{} statement at line {line} was not analysed: {reason}",
@@ -970,12 +963,18 @@ fn maintenance_kind(dialect: &SqlDialect, text: &str) -> Option<MaintenanceKind>
         .flatten()
 }
 
-/// Translates sqlparser's 1-based line/column locations in `text` to byte
-/// offsets. A column counts characters, not bytes.
+// Translates sqlparser's 1-based line/column locations in `text` to byte
+// offsets. A column counts characters, not bytes. Statement starts only move
+// forward, so the last resolved position is kept and a lookup later on the same
+// line resumes from it instead of rescanning the line (a minified file is one
+// very long line).
 struct LineIndex<'a> {
     text: &'a str,
-    /// Byte offset at which each line of `text` starts.
+    // Byte offset at which each line of `text` starts.
     line_starts: Vec<usize>,
+    // The last resolved position: line index, 0-based character column and the
+    // byte offset of that column within the line.
+    resume: std::cell::Cell<Option<(usize, usize, usize)>>,
 }
 
 impl<'a> LineIndex<'a> {
@@ -984,10 +983,14 @@ impl<'a> LineIndex<'a> {
             .chain(text.match_indices('\n').map(|(offset, _)| offset + 1))
             .filter(|start| *start < text.len())
             .collect();
-        Self { text, line_starts }
+        Self {
+            text,
+            line_starts,
+            resume: std::cell::Cell::new(None),
+        }
     }
 
-    /// Byte offset of `location`, clamped to the end of the text.
+    // Byte offset of `location`, clamped to the end of the text.
     fn byte_offset(&self, location: sqlparser::tokenizer::Location) -> usize {
         let line_index = (location.line as usize).saturating_sub(1);
         let Some(&line_start) = self.line_starts.get(line_index) else {
@@ -995,10 +998,20 @@ impl<'a> LineIndex<'a> {
         };
         let line_end = self.line_starts.get(line_index + 1).copied().unwrap_or(self.text.len());
         let column_index = (location.column as usize).saturating_sub(1);
-        let in_line = self.text[line_start..line_end]
+        let (from_column, from_offset) = match self.resume.get() {
+            Some((line, column, offset)) if line == line_index && column <= column_index => (column, offset),
+            _ => (0, 0),
+        };
+        let in_line = match self.text[line_start + from_offset..line_end]
             .char_indices()
-            .nth(column_index)
-            .map_or(line_end - line_start, |(offset, _)| offset);
+            .nth(column_index - from_column)
+        {
+            Some((offset, _)) => {
+                self.resume.set(Some((line_index, column_index, from_offset + offset)));
+                from_offset + offset
+            }
+            None => line_end - line_start,
+        };
         line_start + in_line
     }
 }
@@ -1070,14 +1083,9 @@ pub(crate) fn run_security_rules_over_sql(
         findings.push(Finding {
             file: path.to_string(),
             query_name: None,
-            rule_id: "SC-PARSE01".to_string(),
-            rule_name: Some("unparseable statement".to_string()),
-            rule_description: Some(
-                "A statement could not be parsed and was skipped, so no security rule could examine it. \
-                 This is reported as an error rather than only a stderr warning so a parser gap cannot \
-                 silently disable auditing for part of a file."
-                    .to_string(),
-            ),
+            rule_id: UnparseableQuery.id().to_string(),
+            rule_name: Some(UnparseableQuery.name().to_string()),
+            rule_description: Some(UnparseableQuery.description().to_string()),
             severity: parse_severities.unparseable,
             message: format!(
                 "failed to parse statement at line {}: {}",
@@ -1493,6 +1501,72 @@ mod tests {
         assert_eq!(lines.byte_offset(Location::new(2, 9)), sql.len());
         assert_eq!(lines.byte_offset(Location::new(9, 1)), sql.len());
         assert_eq!(LineIndex::new("").byte_offset(Location::new(1, 1)), 0);
+    }
+
+    #[test]
+    fn line_index_resumes_from_the_last_column_on_the_same_line() {
+        use sqlparser::tokenizer::Location;
+
+        let sql = "SELECT '\u{e9}'; SELECT 2;\nSELECT 3;";
+        let lines = LineIndex::new(sql);
+        let second = sql.find("SELECT 2").unwrap();
+        let columns = [
+            (1, 1, 0),
+            (1, 10, "SELECT '\u{e9}".len()),
+            (1, 10, "SELECT '\u{e9}".len()),
+        ];
+        for (line, column, expected) in columns {
+            assert_eq!(lines.byte_offset(Location::new(line, column)), expected);
+        }
+        assert_eq!(lines.byte_offset(Location::new(1, 13)), second);
+        // An earlier column on the same line, then another line, still resolve.
+        assert_eq!(lines.byte_offset(Location::new(1, 2)), 1);
+        assert_eq!(
+            lines.byte_offset(Location::new(2, 3)),
+            sql.find("\nSELECT 3").unwrap() + 3
+        );
+        assert_eq!(lines.byte_offset(Location::new(1, 100)), sql.find('\n').unwrap() + 1);
+    }
+
+    #[test]
+    fn every_statement_of_one_long_line_is_found() {
+        let sql = "SELECT 1;".repeat(2000);
+        let parsed = parse_statements_lenient(&SqlDialect::PostgreSQL, &sql);
+        assert_eq!(parsed.statements.len(), 2000);
+        assert_eq!(parsed.starts[1999], 9 * 1999);
+    }
+
+    #[test]
+    fn audit_findings_name_the_parse_rules_as_the_registry_does() {
+        use scythe_lint::rules::parse::{UnanalysedStatement, UnparseableQuery};
+
+        let registry = scythe_lint::audit_parse_registry();
+        let cases = [
+            (
+                "REINDEX INDEX i;\n",
+                "SC-PARSE04",
+                UnanalysedStatement.name(),
+                UnanalysedStatement.description(),
+            ),
+            (
+                "SELEC 1;\n",
+                "SC-PARSE01",
+                UnparseableQuery.name(),
+                UnparseableQuery.description(),
+            ),
+        ];
+        for (sql, rule_id, name, description) in cases {
+            let findings = audit_rule(sql, SqlDialect::PostgreSQL, rule_id);
+            assert_eq!(findings.len(), 1, "{sql}: {findings:?}");
+            assert_eq!(findings[0].rule_name.as_deref(), Some(name));
+            assert_eq!(findings[0].rule_description.as_deref(), Some(description));
+            assert!(
+                registry
+                    .all_rules()
+                    .iter()
+                    .any(|(r, _)| r.id() == rule_id && r.name() == name)
+            );
+        }
     }
 
     #[test]

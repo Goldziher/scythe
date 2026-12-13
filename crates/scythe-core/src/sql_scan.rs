@@ -6,6 +6,8 @@
 //! is the single definition of what that means, parameterised by the lexical
 //! rules of the SQL dialect ([`LexOptions`]).
 
+use std::ops::Range;
+
 use crate::dialect::SqlDialect;
 
 /// Which string literals treat a backslash as an escape character.
@@ -132,16 +134,15 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 ///
 /// An unterminated region extends to the end of the input.
 pub(crate) fn sql_outside_mask(sql: &str, options: LexOptions) -> Vec<bool> {
-    let bytes = sql.as_bytes();
-    let mut outside = vec![true; bytes.len()];
-    let mut index = 0usize;
-    while index < bytes.len() {
-        let Some(region) = region_at(sql, index, options) else {
-            index = word_end(bytes, index);
-            continue;
-        };
-        outside[index..region.end].fill(false);
-        index = region.end;
+    outside_mask(sql.len(), &sql_regions(sql, options))
+}
+
+/// The [`sql_outside_mask`] of a text of `length` bytes whose regions are
+/// `regions`, for a caller that needs the regions as well.
+pub(crate) fn outside_mask(length: usize, regions: &[Range<usize>]) -> Vec<bool> {
+    let mut outside = vec![true; length];
+    for region in regions {
+        outside[region.clone()].fill(false);
     }
     outside
 }
@@ -191,6 +192,23 @@ pub(crate) fn terminator_offsets(sql: &str, options: LexOptions) -> Vec<usize> {
         .filter(|(_, (is_code, byte))| *is_code && *byte == b';')
         .map(|(offset, _)| offset)
         .collect()
+}
+
+/// The byte ranges of the regions [`sql_outside_mask`] masks, in order. A
+/// region starts where the scan is back in code, so a delimiter inside another
+/// region does not open one.
+pub(crate) fn sql_regions(sql: &str, options: LexOptions) -> Vec<Range<usize>> {
+    let mut regions = Vec::new();
+    let mut index = 0usize;
+    while index < sql.len() {
+        let Some(region) = region_at(sql, index, options) else {
+            index = word_end(sql.as_bytes(), index);
+            continue;
+        };
+        regions.push(index..region.end);
+        index = region.end;
+    }
+    regions
 }
 
 /// What a [`Token`] is.
@@ -277,9 +295,9 @@ fn dollar_quote_delimiter(value: &str) -> Option<usize> {
     valid.then_some(closing + 1)
 }
 
-/// A string literal, quoted identifier, comment or dollar-quoted body.
+// A string literal, quoted identifier, comment or dollar-quoted body.
 struct Region {
-    /// Byte offset just past the region.
+    // Byte offset just past the region.
     end: usize,
     is_comment: bool,
 }
@@ -330,7 +348,6 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
     }
 }
 
-/// Whether the `--` at `start` opens a comment under `options`.
 fn dash_comment_opens(sql: &str, start: usize, options: LexOptions) -> bool {
     !options.dash_comments_need_space || sql[start + 2..].chars().next().is_some_and(char::is_whitespace)
 }
@@ -581,6 +598,10 @@ mod tests {
             (SqlDialect::MySQL, "a `x``y;` c", format!("a {} c", masked(7))),
             (SqlDialect::MySQL, "a [x'y] c", format!("a [x{}", masked(5))),
             (SqlDialect::MySQL, "a // x ; c", "a // x ; c".to_string()),
+            (SqlDialect::MySQL, "a `t#1;` c", format!("a {} c", masked(6))),
+            (SqlDialect::MySQL, "a `t``#;` c", format!("a {} c", masked(7))),
+            (SqlDialect::SQLite, "a `t#1;` c", format!("a {} c", masked(6))),
+            (SqlDialect::PostgreSQL, "a `b` c", "a `b` c".to_string()),
             (
                 SqlDialect::SQLite,
                 "a 'x\\' ; 'y' c",
@@ -758,6 +779,27 @@ mod tests {
                 "{dialect:?} {sql}"
             );
         }
+    }
+
+    #[test]
+    fn should_mask_hash_comments_only_where_the_dialect_has_them() {
+        let sql = "a # it's\nb";
+        assert_eq!(
+            visible_with(sql, LexOptions::for_dialect(&SqlDialect::MySQL)),
+            format!("a {}\nb", masked(6))
+        );
+        assert_eq!(
+            visible_with(sql, LexOptions::POSTGRESQL),
+            format!("a # it{}", masked(4))
+        );
+    }
+
+    #[test]
+    fn should_list_the_regions_in_order() {
+        assert_eq!(
+            sql_regions("a 'b' -- c\n/* d */", LexOptions::POSTGRESQL),
+            vec![2..5, 6..10, 11..18]
+        );
     }
 
     #[test]
