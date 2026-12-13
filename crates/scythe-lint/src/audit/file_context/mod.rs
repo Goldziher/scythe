@@ -341,6 +341,16 @@ impl FileContext {
         })
     }
 
+    /// Whether a statement before statement `index` ran `DROP INDEX
+    /// [CONCURRENTLY] IF EXISTS` on the index `name` refers to, in the same
+    /// section of the file and not rolled back since.
+    pub fn index_dropped_before(&self, name: &ObjectName, index: usize) -> bool {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+            return false;
+        };
+        self.facts.drops_index_if_exists(&state.at(index), &key)
+    }
+
     /// Enum values added before statement `index` and not rolled back since.
     pub fn enum_values_before(&self, index: usize) -> impl Iterator<Item = &AddedEnumValue> {
         let section = self.state(index).map(|state| state.section);
@@ -435,6 +445,12 @@ impl<'a> StatementScope<'a> {
     /// no rows ([`FileContext::empty_table_created_before`]).
     pub fn empty_table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.empty_table_created_before(name, self.index)
+    }
+
+    /// Whether an earlier statement of the file ran `DROP INDEX [CONCURRENTLY]
+    /// IF EXISTS` on the index `name` ([`FileContext::index_dropped_before`]).
+    pub fn index_dropped_earlier(&self, name: &ObjectName) -> bool {
+        self.file.index_dropped_before(name, self.index)
     }
 
     /// How many consecutive statements up to this one, within one section of the

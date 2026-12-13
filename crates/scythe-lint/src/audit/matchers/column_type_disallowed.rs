@@ -6,7 +6,9 @@
 //! `matcher_args.suggested` (string). Fires when a column's type, after
 //! lowercasing, either exactly matches a disallowed entry or starts with a
 //! disallowed entry followed by `(` (for parameterised types such as
-//! `varchar(n)`).
+//! `varchar(n)`). A type qualified with the `pg_catalog` schema
+//! (`pg_catalog.json`) is compared without it; `actual_type` keeps it as
+//! written.
 //!
 //! Walks columns in:
 //! - `Statement::CreateTable` — iterates `columns`.
@@ -33,6 +35,7 @@ use crate::types::LintContext;
 
 const INCLUDE_ARRAY_ELEMENTS: &str = "include_array_elements";
 const INCLUDE_TYPE_CHANGES: &str = "include_type_changes";
+const PG_CATALOG_PREFIX: &str = "pg_catalog.";
 
 pub fn match_column_type_disallowed(ctx: &LintContext<'_>, args: &toml::Table) -> Vec<MatcherHit> {
     let disallowed = read_string_list(args, "disallowed");
@@ -112,7 +115,11 @@ fn read_flag(args: &toml::Table, key: &str) -> bool {
 ///
 /// Exact-match and prefix-before-`(` semantics are used so that `bigint` does
 /// not fire when `int` is disallowed (a substring check would false-positive).
+///
+/// A type written in the `pg_catalog` schema (`pg_catalog.json`) is the same
+/// type as the bare name and is compared as such.
 fn is_disallowed(ty: &str, disallowed: &[String]) -> bool {
+    let ty = ty.strip_prefix(PG_CATALOG_PREFIX).unwrap_or(ty);
     disallowed
         .iter()
         .any(|d| ty == d.as_str() || ty.starts_with(&format!("{d}(")))
@@ -389,6 +396,44 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn fires_on_a_json_type_qualified_with_pg_catalog() {
+        let cases = [
+            ("CREATE TABLE t (doc pg_catalog.json)", "pg_catalog.json"),
+            ("CREATE TABLE t (doc PG_CATALOG.JSON)", "pg_catalog.json"),
+            ("ALTER TABLE t ADD COLUMN doc pg_catalog.json", "pg_catalog.json"),
+            ("ALTER TABLE t ALTER COLUMN doc TYPE pg_catalog.json", "pg_catalog.json"),
+            ("CREATE TABLE t (doc pg_catalog.json[])", "pg_catalog.json[]"),
+        ];
+        for (sql, actual) in cases {
+            assert_eq!(
+                json_hits(sql, true, true),
+                [("t".to_string(), "doc".to_string(), actual.to_string())],
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn silent_on_a_json_type_of_another_schema_or_a_qualified_jsonb() {
+        for sql in [
+            "CREATE TABLE t (doc pg_catalog.jsonb)",
+            "CREATE TABLE t (doc other.json)",
+        ] {
+            assert!(json_hits(sql, true, true).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn fires_on_other_disallowed_types_qualified_with_pg_catalog() {
+        let (sql, disallowed, suggested) = ("CREATE TABLE t (name pg_catalog.varchar(20))", &["varchar"], "text");
+        let (stmt, analyzed, catalog, annotations) = make_parts(sql);
+        let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+        let hits = match_column_type_disallowed(&ctx, &make_args(disallowed, suggested));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].bindings["actual_type"], "pg_catalog.varchar(20)");
     }
 
     #[test]

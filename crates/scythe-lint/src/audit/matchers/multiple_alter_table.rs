@@ -21,18 +21,23 @@
 //! starts a new run, because it runs the actions of one statement by pass, not
 //! in the order written (see `alter_runs`): an `ALTER COLUMN ... TYPE`, `DROP
 //! DEFAULT`, `DROP NOT NULL` or `DROP COLUMN` of a column an earlier statement
-//! of the run adds, and a `DROP CONSTRAINT` after a `SET NOT NULL` (the
+//! of the run adds, a `DROP CONSTRAINT` after a `SET NOT NULL` (the
 //! `NOT VALID` check constraint recipe drops its constraint only after `SET
-//! NOT NULL` has used it to skip the scan).
+//! NOT NULL` has used it to skip the scan), and an action that undoes an
+//! earlier one on the same target: `DROP NOT NULL` after `SET NOT NULL`,
+//! `DROP DEFAULT` after `SET DEFAULT` and `DROP CONSTRAINT c` after `ADD
+//! CONSTRAINT c`, which merged would run the drop first.
 //!
 //! A table that the file created earlier and that holds no rows is not
 //! flagged: there is nothing to lock for long or to pass over.
 //!
 //! Fires under `scythe audit` only, as it needs the neighbouring statements.
 //!
-//! Migration-safety motivation: every `ALTER TABLE` takes its own lock and, for
-//! an action that rewrites the table or checks its rows, makes its own pass
-//! over it. One statement with a list of actions needs fewer lock acquisitions
+//! Migration-safety motivation: every `ALTER TABLE` takes its own lock (most
+//! actions take `ACCESS EXCLUSIVE`; `ADD FOREIGN KEY` takes `SHARE ROW
+//! EXCLUSIVE`, and merging it with an action that takes `ACCESS EXCLUSIVE`
+//! raises the level for the whole statement) and, for an action that rewrites
+//! the table or checks its rows, makes its own pass over it. One statement with a list of actions needs fewer lock acquisitions
 //! and table passes.
 
 use sqlparser::ast::Statement;
@@ -236,6 +241,50 @@ mod tests {
         assert!(tables(recipe).is_empty());
         assert!(tables(apart).is_empty());
         assert_eq!(tables(reversed), ["accounts"]);
+    }
+
+    #[test]
+    fn silent_for_an_action_that_undoes_an_earlier_one_on_the_same_target() {
+        let cases = [
+            "ALTER TABLE accounts ALTER COLUMN a SET NOT NULL;\nALTER TABLE accounts ALTER COLUMN a DROP NOT NULL;",
+            "ALTER TABLE accounts ALTER COLUMN a SET DEFAULT 1;\nALTER TABLE accounts ALTER COLUMN a DROP DEFAULT;",
+            "ALTER TABLE accounts ADD CONSTRAINT c CHECK (a > 0);\nALTER TABLE accounts DROP CONSTRAINT c;",
+            "ALTER TABLE accounts ADD CONSTRAINT c CHECK (a > 0);\nALTER TABLE accounts DROP CONSTRAINT IF EXISTS c;",
+            "ALTER TABLE accounts ADD CONSTRAINT c UNIQUE (a);\nALTER TABLE accounts DROP CONSTRAINT C;",
+            "ALTER TABLE accounts ADD CONSTRAINT \"C\" PRIMARY KEY (a);\nALTER TABLE accounts DROP CONSTRAINT \"C\";",
+            "ALTER TABLE accounts ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES t (id);\nALTER TABLE accounts DROP CONSTRAINT c;",
+            "ALTER TABLE accounts ADD CONSTRAINT c EXCLUDE USING gist (a WITH =);\nALTER TABLE accounts DROP CONSTRAINT c;",
+            "ALTER TABLE accounts ALTER COLUMN A SET NOT NULL;\nALTER TABLE accounts ALTER COLUMN a DROP NOT NULL;",
+        ];
+        for sql in cases {
+            assert!(tables(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn silent_for_an_undoing_action_after_a_longer_run() {
+        let sql = "ALTER TABLE accounts ADD COLUMN b int;\nALTER TABLE accounts ALTER COLUMN a SET DEFAULT 1;\n\
+                   ALTER TABLE accounts ALTER COLUMN a DROP DEFAULT;";
+        assert!(tables(sql).is_empty(), "the third statement starts a run of its own");
+        let third = "ALTER TABLE accounts ADD COLUMN b int;\nALTER TABLE accounts ALTER COLUMN a SET NOT NULL;\n\
+                     ALTER TABLE accounts ALTER COLUMN a DROP NOT NULL;";
+        assert!(tables(third).is_empty(), "the third statement starts a run of its own");
+    }
+
+    #[test]
+    fn fires_for_actions_that_do_not_contradict_each_other() {
+        let cases = [
+            "ALTER TABLE accounts ALTER COLUMN a SET NOT NULL;\nALTER TABLE accounts ALTER COLUMN b DROP NOT NULL;",
+            "ALTER TABLE accounts ALTER COLUMN a DROP NOT NULL;\nALTER TABLE accounts ALTER COLUMN a SET NOT NULL;",
+            "ALTER TABLE accounts ALTER COLUMN a SET DEFAULT 1;\nALTER TABLE accounts ALTER COLUMN b DROP DEFAULT;",
+            "ALTER TABLE accounts ALTER COLUMN a DROP DEFAULT;\nALTER TABLE accounts ALTER COLUMN a SET DEFAULT 1;",
+            "ALTER TABLE accounts ADD CONSTRAINT c CHECK (a > 0);\nALTER TABLE accounts DROP CONSTRAINT d;",
+            "ALTER TABLE accounts DROP CONSTRAINT c;\nALTER TABLE accounts ADD CONSTRAINT c CHECK (a > 0);",
+            "ALTER TABLE accounts ADD CHECK (a > 0);\nALTER TABLE accounts DROP CONSTRAINT c;",
+        ];
+        for sql in cases {
+            assert_eq!(tables(sql), ["accounts"], "{sql}");
+        }
     }
 
     #[test]

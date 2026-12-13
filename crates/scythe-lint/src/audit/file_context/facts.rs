@@ -227,6 +227,13 @@ pub(super) struct NotValidConstraint {
     pub(super) life: Lifetime,
 }
 
+/// An index that `DROP INDEX IF EXISTS` removed when it existed.
+#[derive(Debug, Clone)]
+struct DroppedIndex {
+    name: QualifiedName,
+    life: Lifetime,
+}
+
 /// A value added with `ALTER TYPE ... ADD VALUE`.
 #[derive(Debug, Clone)]
 pub struct AddedEnumValue {
@@ -248,6 +255,7 @@ pub(super) struct Facts {
     type_renames: Vec<TypeRename>,
     pub(super) not_valid_constraints: Vec<NotValidConstraint>,
     pub(super) enum_values: Vec<AddedEnumValue>,
+    dropped_indexes: Vec<DroppedIndex>,
 }
 
 impl Facts {
@@ -261,6 +269,7 @@ impl Facts {
             type_renames: Vec::new(),
             not_valid_constraints: Vec::new(),
             enum_values: Vec::new(),
+            dropped_indexes: Vec::new(),
         }
     }
 
@@ -281,7 +290,17 @@ impl Facts {
                     self.create(at, ObjectKind::Type, name, ColumnSource::Listed);
                 }
             }
-            Statement::Drop { object_type, names, .. } => self.drop_objects(at, object_type, names),
+            Statement::Drop {
+                object_type,
+                names,
+                if_exists,
+                ..
+            } => {
+                if *if_exists && *object_type == ObjectType::Index {
+                    self.drop_indexes_if_exists(at, names.iter().filter_map(ObjectKey::from_object_name));
+                }
+                self.drop_objects(at, object_type, names);
+            }
             Statement::AlterTable(alter) => {
                 if let Some(key) = ObjectKey::from_object_name(&alter.name) {
                     for operation in &alter.operations {
@@ -309,6 +328,9 @@ impl Facts {
             }
             Step::Unparsed(UnparsedEffect::MovesType { name, schema }) => self.move_type_to_schema(at, name, schema),
             Step::Unparsed(UnparsedEffect::MovesUnknown { names }) => self.forget_names(at, names),
+            Step::Unparsed(UnparsedEffect::DropsIndexIfExists { names }) => {
+                self.drop_indexes_if_exists(at, names.iter().cloned());
+            }
             Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
         }
     }
@@ -365,10 +387,30 @@ impl Facts {
             .chain(self.populated.iter_mut().map(|fact| &mut fact.life))
             .chain(self.type_renames.iter_mut().map(|fact| &mut fact.life))
             .chain(self.not_valid_constraints.iter_mut().map(|fact| &mut fact.life))
-            .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life));
+            .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.dropped_indexes.iter_mut().map(|fact| &mut fact.life));
         for life in lifetimes {
             life.roll_back(since, at, section);
         }
+    }
+
+    /// Record that `DROP INDEX IF EXISTS` removed the indexes `keys`, when
+    /// they existed. A name the search path cannot place is not recorded.
+    fn drop_indexes_if_exists(&mut self, at: &At<'_>, keys: impl Iterator<Item = ObjectKey>) {
+        for name in keys.filter_map(|key| at.path.resolve(&key)) {
+            self.dropped_indexes.push(DroppedIndex {
+                name,
+                life: Lifetime::new(at),
+            });
+        }
+    }
+
+    /// Whether an earlier statement ran `DROP INDEX IF EXISTS` on the index
+    /// `key` refers to, and a rollback has not undone it.
+    pub(super) fn drops_index_if_exists(&self, at: &At<'_>, key: &ObjectKey) -> bool {
+        self.dropped_indexes
+            .iter()
+            .any(|dropped| dropped.life.visible_at(at.index, at.section) && at.path.refers_to(key, &dropped.name))
     }
 
     fn create(&mut self, at: &At<'_>, kind: ObjectKind, name: QualifiedName, columns: ColumnSource) {

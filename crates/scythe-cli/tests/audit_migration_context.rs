@@ -978,6 +978,23 @@ fn unguarded_statements_are_flagged_by_mig35_only_when_it_is_enabled_and_outside
 }
 
 #[test]
+fn mig35_flags_separately_parsed_drops_and_judges_a_concurrent_index_by_an_earlier_drop() {
+    let drops =
+        "DROP FUNCTION f(int);\nDROP TRIGGER t ON accounts;\nDROP POLICY p ON accounts;\nDROP EXTENSION pgcrypto;\n";
+    assert_eq!(
+        lines_of(&audit_json(drops, Some(ENABLE_MIG35)), "SC-MIG35"),
+        vec![1, 2, 3, 4]
+    );
+    let guarded = "DROP FUNCTION IF EXISTS f(int);\nDROP TRIGGER IF EXISTS t ON accounts;\n";
+    assert!(lines_of(&audit_json(guarded, Some(ENABLE_MIG35)), "SC-MIG35").is_empty());
+
+    let create = "CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON accounts (id);\n";
+    let dropped = format!("DROP INDEX CONCURRENTLY IF EXISTS i;\n{create}");
+    assert_eq!(lines_of(&audit_json(create, Some(ENABLE_MIG35)), "SC-MIG35"), vec![1]);
+    assert!(lines_of(&audit_json(&dropped, Some(ENABLE_MIG35)), "SC-MIG35").is_empty());
+}
+
+#[test]
 fn consecutive_alter_tables_on_one_table_are_flagged_by_mig36_at_the_second() {
     let split = "ALTER TABLE accounts ADD COLUMN a INT;\nALTER TABLE accounts ADD COLUMN b INT;\n\
                  ALTER TABLE accounts ADD COLUMN c INT;\n";

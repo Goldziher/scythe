@@ -16,7 +16,7 @@
 //! `SET_EXPRESSION`, `OLD_INDEX`, `OLD_CONSTR`, `ADD_CONSTR`, `COL_ATTRS`
 //! (`SET NOT NULL`), `ADD_INDEXCONSTR`, `ADD_INDEX`, `ADD_OTHERCONSTR` (`SET
 //! DEFAULT`, identity) and `MISC`, and `ATRewriteCatalogs` walks them in that
-//! order. Two consequences keep two statements apart:
+//! order. These consequences keep two statements apart:
 //!
 //! - a column added by `ADD COLUMN` is not there yet in the `DROP` and
 //!   `ALTER_TYPE` passes, so a later `ALTER COLUMN ... TYPE`, `DROP DEFAULT`,
@@ -26,11 +26,16 @@
 //!   proves the column not null at the time its pass runs
 //!   (`ATExecSetNotNull`), and `DROP CONSTRAINT` is a `DROP` pass that runs
 //!   first, so `ADD CONSTRAINT ... CHECK (c IS NOT NULL) NOT VALID`, `VALIDATE`,
-//!   `SET NOT NULL`, `DROP CONSTRAINT` must stay separate statements.
+//!   `SET NOT NULL`, `DROP CONSTRAINT` must stay separate statements;
+//! - an action that undoes an earlier one on the same target would run first
+//!   and so change meaning: `DROP NOT NULL` after `SET NOT NULL` of the column
+//!   (merged, the column ends not null), `DROP DEFAULT` after `SET DEFAULT`, and
+//!   `DROP CONSTRAINT c` after `ADD CONSTRAINT c` (merged, it drops a
+//!   constraint that does not exist yet and fails).
 
 use std::collections::BTreeSet;
 
-use sqlparser::ast::{AlterColumnOperation, AlterTable, AlterTableOperation, Ident, Statement};
+use sqlparser::ast::{AlterColumnOperation, AlterTable, AlterTableOperation, Ident, Statement, TableConstraint};
 
 use super::StatementView;
 use super::names::{ObjectKey, QualifiedName, SearchPath};
@@ -61,8 +66,18 @@ struct Effects {
     /// Columns the statement retypes, drops or drops a default or a not-null
     /// of: all run in a pass before `ADD COLUMN`.
     unadded: BTreeSet<String>,
-    sets_not_null: bool,
-    drops_constraint: bool,
+    /// Columns the statement sets `NOT NULL`.
+    set_not_null: BTreeSet<String>,
+    /// Columns the statement drops the `NOT NULL` of.
+    dropped_not_null: BTreeSet<String>,
+    /// Columns the statement sets a default of.
+    set_default: BTreeSet<String>,
+    /// Columns the statement drops the default of.
+    dropped_default: BTreeSet<String>,
+    /// Named constraints the statement adds.
+    added_constraints: BTreeSet<String>,
+    /// Constraints the statement drops.
+    dropped_constraints: BTreeSet<String>,
 }
 
 impl Effects {
@@ -76,37 +91,82 @@ impl Effects {
                 AlterTableOperation::DropColumn { column_names, .. } => {
                     effects.unadded.extend(column_names.iter().map(column_name));
                 }
-                AlterTableOperation::DropConstraint { .. } => effects.drops_constraint = true,
+                AlterTableOperation::AddConstraint { constraint, .. } => {
+                    effects
+                        .added_constraints
+                        .extend(constraint_name(constraint).map(column_name));
+                }
+                AlterTableOperation::DropConstraint { name, .. } => {
+                    effects.dropped_constraints.insert(column_name(name));
+                }
                 AlterTableOperation::AlterColumn {
                     column_name: column,
                     op,
-                } => match op {
-                    AlterColumnOperation::SetNotNull => effects.sets_not_null = true,
-                    AlterColumnOperation::DropNotNull
-                    | AlterColumnOperation::DropDefault
-                    | AlterColumnOperation::SetDataType { .. } => {
-                        effects.unadded.insert(column_name(column));
-                    }
-                    _ => {}
-                },
+                } => effects.record_column_operation(column_name(column), op),
                 _ => {}
             }
         }
         effects
     }
 
+    fn record_column_operation(&mut self, column: String, op: &AlterColumnOperation) {
+        match op {
+            AlterColumnOperation::SetNotNull => {
+                self.set_not_null.insert(column);
+            }
+            AlterColumnOperation::DropNotNull => {
+                self.unadded.insert(column.clone());
+                self.dropped_not_null.insert(column);
+            }
+            AlterColumnOperation::SetDefault { .. } => {
+                self.set_default.insert(column);
+            }
+            AlterColumnOperation::DropDefault => {
+                self.unadded.insert(column.clone());
+                self.dropped_default.insert(column);
+            }
+            AlterColumnOperation::SetDataType { .. } => {
+                self.unadded.insert(column);
+            }
+            _ => {}
+        }
+    }
+
     /// Whether `next` cannot join the statements these effects add up to,
     /// because PostgreSQL would run one of its actions before the one it
-    /// depends on.
+    /// depends on or contradicts: its `DROP` pass runs first, so a drop of what
+    /// an earlier statement set or added would run before the set or add.
     fn precludes(&self, next: &Self) -> bool {
-        (self.sets_not_null && next.drops_constraint) || next.unadded.iter().any(|column| self.added.contains(column))
+        let uses_unadded = next.unadded.iter().any(|column| self.added.contains(column));
+        let drops_constraint_after_not_null = !self.set_not_null.is_empty() && !next.dropped_constraints.is_empty();
+        let undoes = |set: &BTreeSet<String>, dropped: &BTreeSet<String>| !set.is_disjoint(dropped);
+        uses_unadded
+            || drops_constraint_after_not_null
+            || undoes(&self.set_not_null, &next.dropped_not_null)
+            || undoes(&self.set_default, &next.dropped_default)
+            || undoes(&self.added_constraints, &next.dropped_constraints)
     }
 
     /// Add the effects of a statement that joined the run: only what a later
     /// statement can depend on is kept.
     fn absorb(&mut self, next: Self) {
         self.added.extend(next.added);
-        self.sets_not_null |= next.sets_not_null;
+        self.set_not_null.extend(next.set_not_null);
+        self.set_default.extend(next.set_default);
+        self.added_constraints.extend(next.added_constraints);
+    }
+}
+
+/// The name a constraint was given, if it has one.
+fn constraint_name(constraint: &TableConstraint) -> Option<&Ident> {
+    match constraint {
+        TableConstraint::Unique(c) => c.name.as_ref(),
+        TableConstraint::PrimaryKey(c) => c.name.as_ref(),
+        TableConstraint::ForeignKey(c) => c.name.as_ref(),
+        TableConstraint::Check(c) => c.name.as_ref(),
+        TableConstraint::Exclude(c) => c.name.as_ref(),
+        TableConstraint::PrimaryKeyUsingIndex(c) | TableConstraint::UniqueUsingIndex(c) => c.name.as_ref(),
+        _ => None,
     }
 }
 
