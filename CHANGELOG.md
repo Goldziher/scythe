@@ -60,7 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`FROM posts, unnest(tags)`) as a reference to a preceding `FROM` item,
   reads `JSON_TABLE`, `XMLTABLE` and `OPENJSON` as correlatable, and checks
   every `SELECT` of the statement (CTE bodies, derived tables, subqueries,
-  `INSERT ... SELECT`) instead of only the top-level query (issue #313).
+  `INSERT ... SELECT`) instead of only the top-level query (issue #313). It also scans parenthesised join
+  groups (`FROM (a CROSS JOIN b) JOIN c ON ...`), and reports a join with no
+  `ON`/`USING` (`FROM a JOIN b` in MySQL and SQLite), a constant-true `ON`
+  (`ON 1 = 1`), and an uncorrelated T-SQL `CROSS APPLY` / `OUTER APPLY`.
 - `SC-SEC13` keeps a parameter sanitised in place clean in later assignments
   (`tbl := quote_ident(tbl); v := tbl;`), no longer treats a comparison inside
   a parenthesised subquery as making the selected value harmless, and treats

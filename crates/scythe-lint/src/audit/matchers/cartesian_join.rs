@@ -22,10 +22,23 @@
 //! `SELECT` inside the item declares in its own `FROM` shadows the outer one
 //! within that `SELECT` only. A `LATERAL` item or table function without such
 //! a reference is still reported.
+//!
+//! A parenthesised join group (`FROM (a CROSS JOIN b) JOIN c ON ...`) is
+//! walked like the top-level FROM, with the names declared before it in scope;
+//! the names it declares stay inside the group.
+//!
+//! A join is unconstrained when it is a `CROSS JOIN`, a `CROSS APPLY` or
+//! `OUTER APPLY` (T-SQL), an inner or outer join with no `ON`/`USING`
+//! (`FROM a JOIN b` in MySQL and SQLite), or an inner or outer join whose `ON`
+//! is a constant truth (`ON true`, `ON 1 = 1`). An `APPLY` whose right side
+//! references a preceding FROM item is correlated and silent, like `LATERAL`.
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Select, TableFactor, Value, ValueWithSpan, Visit, Visitor};
+use sqlparser::ast::{
+    BinaryOperator, Expr, Join, JoinConstraint, JoinOperator, Select, TableFactor, TableWithJoins, Value,
+    ValueWithSpan, Visit, Visitor,
+};
 
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
@@ -62,16 +75,10 @@ fn select_hits(select: &Select) -> Vec<MatcherHit> {
     let mut comma_cartesian = false;
     let mut join_hits = Vec::new();
     for (index, twj) in select.from.iter().enumerate() {
-        if index > 0 && !is_correlated_lateral(&twj.relation, &preceding) {
+        if index > 0 && !references_preceding(&twj.relation, &preceding) {
             comma_cartesian = true;
         }
-        collect_names(&twj.relation, &mut preceding);
-        for join in &twj.joins {
-            if join_is_unconstrained(&join.join_operator) && !is_correlated_lateral(&join.relation, &preceding) {
-                join_hits.push(MatcherHit::with_binding("msg", MSG_UNCONSTRAINED_JOIN));
-            }
-            collect_names(&join.relation, &mut preceding);
-        }
+        scan_joins(twj, &mut preceding, &mut join_hits);
     }
     let mut hits = Vec::new();
     if comma_cartesian && select.selection.is_none() {
@@ -79,6 +86,51 @@ fn select_hits(select: &Select) -> Vec<MatcherHit> {
     }
     hits.extend(join_hits);
     hits
+}
+
+/// Pushes one hit per unconstrained join of `twj`, descending into
+/// parenthesised join groups, and appends the names `twj` declares to
+/// `preceding`.
+fn scan_joins(twj: &TableWithJoins, preceding: &mut Vec<String>, hits: &mut Vec<MatcherHit>) {
+    scan_nested_group(&twj.relation, preceding, hits);
+    collect_names(&twj.relation, preceding);
+    for join in &twj.joins {
+        if join_is_unconstrained(&join.join_operator) && !is_correlated_join(join, preceding) {
+            hits.push(MatcherHit::with_binding("msg", MSG_UNCONSTRAINED_JOIN));
+        }
+        scan_nested_group(&join.relation, preceding, hits);
+        collect_names(&join.relation, preceding);
+    }
+}
+
+/// Scans the joins inside a parenthesised group. The group sees the names
+/// declared before it; the names it declares do not leak out through this
+/// scan (`collect_names` decides what an unaliased group exposes).
+fn scan_nested_group(factor: &TableFactor, preceding: &[String], hits: &mut Vec<MatcherHit>) {
+    if let TableFactor::NestedJoin { table_with_joins, .. } = factor {
+        let mut inner = preceding.to_vec();
+        scan_joins(table_with_joins, &mut inner, hits);
+    }
+}
+
+/// An `APPLY` right side is correlated by any reference to a preceding item
+/// (a derived table needs no `LATERAL` keyword there); every other join needs
+/// a `LATERAL` item or table function.
+fn is_correlated_join(join: &Join, preceding: &[String]) -> bool {
+    match join.join_operator {
+        JoinOperator::CrossApply | JoinOperator::OuterApply => references_any(&join.relation, preceding),
+        _ => references_preceding(&join.relation, preceding),
+    }
+}
+
+/// Appends the names every item of `from` declares, joined items included.
+fn collect_from_names(from: &[TableWithJoins], names: &mut Vec<String>) {
+    for twj in from {
+        collect_names(&twj.relation, names);
+        for join in &twj.joins {
+            collect_names(&join.relation, names);
+        }
+    }
 }
 
 /// Lower-cased names a later FROM item can use to qualify a column of `factor`:
@@ -101,10 +153,7 @@ fn collect_names(factor: &TableFactor, names: &mut Vec<String>) {
             alias: None,
             ..
         } => {
-            collect_names(&table_with_joins.relation, names);
-            for join in &table_with_joins.joins {
-                collect_names(&join.relation, names);
-            }
+            collect_from_names(std::slice::from_ref(&**table_with_joins), names);
         }
         TableFactor::UnpivotExpr {
             value_alias,
@@ -139,7 +188,7 @@ fn collect_names(factor: &TableFactor, names: &mut Vec<String>) {
 /// qualifies a column with the name of a preceding FROM item. A table function
 /// also counts a bare identifier argument; a `LATERAL` subquery's unqualified
 /// columns cannot be told apart from its own and are not recognised.
-fn is_correlated_lateral(factor: &TableFactor, preceding: &[String]) -> bool {
+fn references_preceding(factor: &TableFactor, preceding: &[String]) -> bool {
     can_reference_preceding_items(factor) && references_any(factor, preceding)
 }
 
@@ -186,12 +235,7 @@ impl Visitor for OuterReferences<'_> {
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
         let mut declared = Vec::new();
-        for twj in &select.from {
-            collect_names(&twj.relation, &mut declared);
-            for join in &twj.joins {
-                collect_names(&join.relation, &mut declared);
-            }
-        }
+        collect_from_names(&select.from, &mut declared);
         self.scopes.push(declared);
         ControlFlow::Continue(())
     }
@@ -221,7 +265,7 @@ impl Visitor for OuterReferences<'_> {
 
 fn join_is_unconstrained(op: &JoinOperator) -> bool {
     match op {
-        JoinOperator::CrossJoin(_) => true,
+        JoinOperator::CrossJoin(_) | JoinOperator::CrossApply | JoinOperator::OuterApply => true,
         JoinOperator::Inner(c)
         | JoinOperator::Left(c)
         | JoinOperator::LeftOuter(c)
@@ -229,21 +273,41 @@ fn join_is_unconstrained(op: &JoinOperator) -> bool {
         | JoinOperator::RightOuter(c)
         | JoinOperator::FullOuter(c)
         | JoinOperator::Join(c) => match c {
-            JoinConstraint::On(expr) => is_literal_true(expr),
+            JoinConstraint::On(expr) => is_constant_true(expr),
+            JoinConstraint::None => true,
             _ => false,
         },
         _ => false,
     }
 }
 
-fn is_literal_true(expr: &Expr) -> bool {
-    matches!(
-        expr,
+/// `true`, or an equality of two equal numeric literals (`1 = 1`), possibly
+/// parenthesised.
+fn is_constant_true(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_constant_true(inner),
         Expr::Value(ValueWithSpan {
             value: Value::Boolean(true),
             ..
-        })
-    )
+        }) => true,
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => matches!((numeric_literal(left), numeric_literal(right)), (Some(l), Some(r)) if l == r),
+        _ => false,
+    }
+}
+
+fn numeric_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Nested(inner) => numeric_literal(inner),
+        Expr::Value(ValueWithSpan {
+            value: Value::Number(text, _),
+            ..
+        }) => Some(text),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -254,17 +318,14 @@ mod tests {
     use scythe_core::dialect::SqlDialect;
     use scythe_core::parser::{Annotations, QueryCommand};
     use sqlparser::ast::Statement;
-    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::dialect::{Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
     use sqlparser::parser::Parser;
 
     fn make_ctx_parts(sql: &str) -> (Statement, AnalyzedQuery, Catalog, Annotations) {
         make_ctx_parts_with(&PostgreSqlDialect {}, sql)
     }
 
-    fn make_ctx_parts_with(
-        dialect: &dyn sqlparser::dialect::Dialect,
-        sql: &str,
-    ) -> (Statement, AnalyzedQuery, Catalog, Annotations) {
+    fn make_ctx_parts_with(dialect: &dyn Dialect, sql: &str) -> (Statement, AnalyzedQuery, Catalog, Annotations) {
         let stmt = Parser::parse_sql(dialect, sql).unwrap().remove(0);
         let analyzed = AnalyzedQuery::build(|aq| {
             aq.name = "q".to_string();
@@ -521,6 +582,154 @@ mod tests {
             let want: Vec<_> = msgs.into_iter().map(Some).collect();
             assert_eq!(got, want, "{sql}");
         }
+    }
+
+    fn msgs_with(dialect: &dyn Dialect, sql: &str) -> Vec<String> {
+        let (stmt, analyzed, catalog, annotations) = make_ctx_parts_with(dialect, sql);
+        let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+        match_cartesian_join(&ctx, &toml::Table::new())
+            .iter()
+            .map(|h| h.bindings.get("msg").cloned().unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn nested_join_groups_are_scanned() {
+        let join = MSG_UNCONSTRAINED_JOIN.to_string();
+        let comma = MSG_COMMA_FROM.to_string();
+        for (sql, want) in [
+            (
+                "SELECT 1 FROM (a CROSS JOIN b) JOIN c ON c.id = a.id",
+                vec![join.clone()],
+            ),
+            ("SELECT 1 FROM x, (a CROSS JOIN b)", vec![comma.clone(), join.clone()]),
+            (
+                "SELECT 1 FROM x JOIN (a CROSS JOIN b) AS g ON g.id = x.id",
+                vec![join.clone()],
+            ),
+            (
+                "SELECT 1 FROM ((a CROSS JOIN b) JOIN c ON c.id = a.id) JOIN d ON d.id = a.id",
+                vec![join.clone()],
+            ),
+            ("SELECT 1 FROM (a JOIN b ON a.id = b.id) JOIN c ON c.id = a.id", vec![]),
+            (
+                "SELECT 1 FROM (a JOIN b ON a.id = b.id) JOIN c ON true",
+                vec![join.clone()],
+            ),
+            (
+                "SELECT 1 FROM (u CROSS JOIN LATERAL generate_series(1, u.id) AS n) JOIN c ON c.id = n",
+                vec![],
+            ),
+            (
+                "SELECT 1 FROM (u CROSS JOIN LATERAL generate_series(1, 3) AS n)",
+                vec![join.clone()],
+            ),
+        ] {
+            assert_eq!(msgs_with(&PostgreSqlDialect {}, sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn join_without_constraint_is_unconstrained_in_mysql_and_sqlite() {
+        let dialects: [&dyn Dialect; 3] = [&MySqlDialect {}, &SQLiteDialect {}, &GenericDialect {}];
+        for dialect in dialects {
+            for (sql, want) in [
+                ("SELECT 1 FROM a JOIN b", 1),
+                ("SELECT 1 FROM a INNER JOIN b", 1),
+                ("SELECT 1 FROM a LEFT JOIN b", 1),
+                ("SELECT 1 FROM a JOIN b ON a.id = b.id", 0),
+                ("SELECT 1 FROM a JOIN b USING (id)", 0),
+                ("SELECT 1 FROM a NATURAL JOIN b", 0),
+            ] {
+                let got = msgs_with(dialect, sql);
+                assert_eq!(got.len(), want, "{sql}");
+                assert!(got.iter().all(|m| m == MSG_UNCONSTRAINED_JOIN), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn constant_true_on_clause_is_unconstrained() {
+        let dialects: [&dyn Dialect; 5] = [
+            &PostgreSqlDialect {},
+            &MySqlDialect {},
+            &SQLiteDialect {},
+            &MsSqlDialect {},
+            &GenericDialect {},
+        ];
+        for dialect in dialects {
+            for (sql, want) in [
+                ("SELECT 1 FROM a JOIN b ON 1=1", 1),
+                ("SELECT 1 FROM a JOIN b ON 1 = 1", 1),
+                ("SELECT 1 FROM a LEFT JOIN b ON (1 = 1)", 1),
+                ("SELECT 1 FROM a JOIN b ON 1 = 2", 0),
+                ("SELECT 1 FROM a JOIN b ON a.id = 1", 0),
+                ("SELECT 1 FROM a JOIN b ON 1 = a.id", 0),
+                ("SELECT 1 FROM a JOIN b ON 1 = 1 AND a.id = b.id", 0),
+            ] {
+                let got = msgs_with(dialect, sql);
+                assert_eq!(got.len(), want, "{sql}");
+                assert!(got.iter().all(|m| m == MSG_UNCONSTRAINED_JOIN), "{sql}");
+            }
+        }
+    }
+
+    // T-SQL has no boolean literal, so `ON TRUE` is checked on the other dialects only.
+    #[test]
+    fn on_true_is_unconstrained() {
+        let dialects: [&dyn Dialect; 4] = [
+            &PostgreSqlDialect {},
+            &MySqlDialect {},
+            &SQLiteDialect {},
+            &GenericDialect {},
+        ];
+        for dialect in dialects {
+            assert_eq!(
+                msgs_with(dialect, "SELECT 1 FROM a JOIN b ON TRUE"),
+                [MSG_UNCONSTRAINED_JOIN],
+                "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_is_unconstrained_unless_correlated() {
+        for (sql, want) in [
+            ("SELECT 1 FROM u CROSS APPLY (SELECT 1 AS x FROM o) l", 1),
+            ("SELECT 1 FROM u OUTER APPLY (SELECT 1 AS x FROM o) l", 1),
+            (
+                "SELECT 1 FROM u CROSS APPLY (SELECT 1 AS x FROM o WHERE o.id = x.id) l",
+                1,
+            ),
+            (
+                "SELECT 1 FROM u CROSS APPLY (SELECT 1 AS x FROM o WHERE o.user_id = u.id) l",
+                0,
+            ),
+            (
+                "SELECT 1 FROM u OUTER APPLY (SELECT 1 AS x FROM o WHERE o.user_id = u.id) l",
+                0,
+            ),
+            ("SELECT 1 FROM u CROSS APPLY dbo.f(u.id) AS g", 0),
+            ("SELECT 1 FROM u CROSS APPLY dbo.f(1) AS g", 1),
+        ] {
+            let got = msgs_with(&MsSqlDialect {}, sql);
+            assert_eq!(got.len(), want, "{sql}");
+            assert!(got.iter().all(|m| m == MSG_UNCONSTRAINED_JOIN), "{sql}");
+        }
+    }
+
+    #[test]
+    fn collect_from_names_walks_relations_and_joins() {
+        let (stmt, ..) = make_ctx_parts("SELECT 1 FROM a, b AS bb JOIN c ON true");
+        let Statement::Query(q) = stmt else {
+            panic!("not a query")
+        };
+        let sqlparser::ast::SetExpr::Select(select) = *q.body else {
+            panic!("not a select")
+        };
+        let mut names = Vec::new();
+        collect_from_names(&select.from, &mut names);
+        assert_eq!(names, vec!["a".to_string(), "bb".to_string(), "c".to_string()]);
     }
 
     #[test]
