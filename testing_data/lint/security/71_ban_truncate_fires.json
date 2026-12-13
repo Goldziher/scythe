@@ -4,7 +4,7 @@
   "category": "lint/security",
   "tags": ["lint", "migration", "ban-truncate"],
   "schema_sql": ["CREATE TABLE users (id bigint PRIMARY KEY, email text)"],
-  "query_sql": "-- @name ClearUsers\n-- @returns :exec\nTRUNCATE TABLE users",
+  "query_sql": "-- @name DeleteAllUsers\n-- @returns :exec\nTRUNCATE TABLE users",
   "expected": {
     "success": true,
     "lint": {

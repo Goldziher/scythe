@@ -24,9 +24,14 @@
 //!   the build and keeps the invalid index. It is re-runnable only when an
 //!   earlier statement of the file runs `DROP INDEX [CONCURRENTLY] IF EXISTS`
 //!   on the same index (schema-qualified names resolve through the search
-//!   path), with or without `IF NOT EXISTS` on the create. Without that drop it
-//!   is flagged, also when it has `IF NOT EXISTS`; the advice is to run the
-//!   drop first.
+//!   path), with or without `IF NOT EXISTS` on the create. An index lives in
+//!   the schema of its table, so the drop must name the schema the table of the
+//!   create resolves to (`CREATE INDEX` cannot take a schema-qualified name).
+//!   Without that drop it is flagged, also when it has `IF NOT EXISTS`; the
+//!   advice is to run the drop first.
+//! - `DROP INDEX CONCURRENTLY` is not judged: the parser has no grammar for it,
+//!   so it arrives as unparsed text and no statement reaches the matcher. Only
+//!   its `IF EXISTS` form is read, as the drop that makes a create re-runnable.
 //! - An unnamed `CREATE INDEX` cannot take `IF NOT EXISTS`: the grammar of
 //!   PostgreSQL requires a name there (`gram.y`, the `IF_P NOT EXISTS name`
 //!   alternative of `IndexStmt`), so the advice is to name the index.
@@ -185,7 +190,7 @@ fn fragile_index(create: &CreateIndex, file: StatementScope<'_>) -> Option<Fragi
     if !create.concurrently {
         return (!create.if_not_exists).then(|| Fragile::guardable(statement, IF_NOT_EXISTS));
     }
-    if file.index_dropped_earlier(name) {
+    if file.index_dropped_earlier(name, &create.table_name) {
         return None;
     }
     let (problem, advice) = if create.if_not_exists {
@@ -438,10 +443,11 @@ mod tests {
             "DROP INDEX IF EXISTS audit_id_idx;\nCREATE INDEX CONCURRENTLY audit_id_idx ON audit (id);",
             "DROP INDEX IF EXISTS audit_id_idx;\nSELECT 1;\nCREATE INDEX CONCURRENTLY audit_id_idx ON audit (id);",
             "DROP INDEX CONCURRENTLY IF EXISTS public.audit_id_idx;\nCREATE INDEX CONCURRENTLY audit_id_idx ON audit (id);",
-            "DROP INDEX CONCURRENTLY IF EXISTS audit_id_idx;\nCREATE INDEX CONCURRENTLY public.audit_id_idx ON audit (id);",
+            "DROP INDEX CONCURRENTLY IF EXISTS audit_id_idx;\nCREATE INDEX CONCURRENTLY audit_id_idx ON public.audit (id);",
+            "DROP INDEX CONCURRENTLY IF EXISTS billing.idx;\nCREATE INDEX CONCURRENTLY idx ON billing.invoices (id);",
             "DROP INDEX CONCURRENTLY IF EXISTS other_idx, audit_id_idx;\nCREATE INDEX CONCURRENTLY audit_id_idx ON audit (id);",
             "drop index concurrently if exists Audit_Id_Idx;\nCREATE INDEX CONCURRENTLY audit_id_idx ON audit (id);",
-            "DROP INDEX CONCURRENTLY IF EXISTS \"Audit\".\"Idx\";\nCREATE INDEX CONCURRENTLY \"Audit\".\"Idx\" ON audit (id);",
+            "DROP INDEX CONCURRENTLY IF EXISTS \"Audit\".\"Idx\";\nCREATE INDEX CONCURRENTLY \"Idx\" ON \"Audit\".t (id);",
         ];
         for sql in cases {
             assert!(outside_lines(sql).is_empty(), "{sql}");
@@ -465,6 +471,16 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn matches_the_earlier_drop_by_the_schema_of_the_table_the_index_is_built_on() {
+        let sql = "DROP INDEX CONCURRENTLY IF EXISTS idx;\nCREATE INDEX CONCURRENTLY idx ON billing.invoices (id);";
+        assert_eq!(
+            outside_lines(sql),
+            [("CREATE INDEX idx".to_string(), DROP_INDEX_FIRST.to_string())],
+            "{sql}"
+        );
     }
 
     #[test]

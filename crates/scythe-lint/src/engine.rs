@@ -71,8 +71,8 @@ impl LintEngine {
     ///
     /// A dialect-gated rule contributes nothing to a run and says nothing
     /// about why. `scythe audit` on a MySQL project reports "No findings"
-    /// while 37 of its 44 canonical rules are gated to `postgres` and never
-    /// executed (#167) — a caller that wants to say "N rule(s) skipped: not
+    /// while 36 of its 43 on-by-default canonical rules are gated to
+    /// `postgres` and never executed (#167) — a caller that wants to say "N rule(s) skipped: not
     /// applicable to engine '<e>'" needs the gate to be answerable *before*
     /// the run, which is what this is for.
     ///

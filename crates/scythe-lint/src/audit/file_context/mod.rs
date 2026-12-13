@@ -342,13 +342,20 @@ impl FileContext {
     }
 
     /// Whether a statement before statement `index` ran `DROP INDEX
-    /// [CONCURRENTLY] IF EXISTS` on the index `name` refers to, in the same
-    /// section of the file and not rolled back since.
-    pub fn index_dropped_before(&self, name: &ObjectName, index: usize) -> bool {
-        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+    /// [CONCURRENTLY] IF EXISTS` on the index that `CREATE INDEX name ON table`
+    /// builds, in the same section of the file and not rolled back since. An
+    /// index lives in the schema of its table, so the schema comes from `table`
+    /// (resolved through the search path when unqualified), never from `name`.
+    pub fn index_dropped_before(&self, name: &ObjectName, table: &ObjectName, index: usize) -> bool {
+        let (Some(index_key), Some(table_key), Some(state)) = (
+            ObjectKey::from_object_name(name),
+            ObjectKey::from_object_name(table),
+            self.state(index),
+        ) else {
             return false;
         };
-        self.facts.drops_index_if_exists(&state.at(index), &key)
+        self.facts
+            .drops_index_on_table_if_exists(&state.at(index), &index_key, &table_key)
     }
 
     /// Enum values added before statement `index` and not rolled back since.
@@ -448,9 +455,10 @@ impl<'a> StatementScope<'a> {
     }
 
     /// Whether an earlier statement of the file ran `DROP INDEX [CONCURRENTLY]
-    /// IF EXISTS` on the index `name` ([`FileContext::index_dropped_before`]).
-    pub fn index_dropped_earlier(&self, name: &ObjectName) -> bool {
-        self.file.index_dropped_before(name, self.index)
+    /// IF EXISTS` on the index that `CREATE INDEX name ON table` builds
+    /// ([`FileContext::index_dropped_before`]).
+    pub fn index_dropped_earlier(&self, name: &ObjectName, table: &ObjectName) -> bool {
+        self.file.index_dropped_before(name, table, self.index)
     }
 
     /// How many consecutive statements up to this one, within one section of the

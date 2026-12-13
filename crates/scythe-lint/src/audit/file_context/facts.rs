@@ -413,6 +413,14 @@ impl Facts {
             .any(|dropped| dropped.life.visible_at(at.index, at.section) && at.path.refers_to(key, &dropped.name))
     }
 
+    /// Whether an earlier statement ran `DROP INDEX IF EXISTS` on the index
+    /// `index` that lives in the schema `table` resolves to.
+    pub(super) fn drops_index_on_table_if_exists(&self, at: &At<'_>, index: &ObjectKey, table: &ObjectKey) -> bool {
+        at.path
+            .resolve(table)
+            .is_some_and(|table| self.drops_index_if_exists(at, &table.renamed(index.name()).key()))
+    }
+
     fn create(&mut self, at: &At<'_>, kind: ObjectKind, name: QualifiedName, columns: ColumnSource) {
         self.objects.push(CreatedObject {
             kind,

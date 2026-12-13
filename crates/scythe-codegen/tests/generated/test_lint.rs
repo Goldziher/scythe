@@ -1988,7 +1988,7 @@ fn test_ban_truncate_fires() {
 
     _violations.extend(engine.check_catalog(&catalog));
 
-    let query_sql = "-- @name ClearUsers\n-- @returns :exec\nTRUNCATE TABLE users";
+    let query_sql = "-- @name DeleteAllUsers\n-- @returns :exec\nTRUNCATE TABLE users";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
     let ctx = scythe_lint::LintContext::new(

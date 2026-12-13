@@ -109,10 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     without `IF EXISTS`, `ADD COLUMN` without `IF NOT EXISTS`, `DROP COLUMN` and `DROP CONSTRAINT` without
     `IF EXISTS`. A statement inside a transaction is not reported, since a failure there undoes the statements
     before it. A `CREATE INDEX CONCURRENTLY` is re-runnable only when an earlier statement of the file runs
-    `DROP INDEX [CONCURRENTLY] IF EXISTS` on the same index (a failed build leaves an invalid index that a
-    retry would find and `IF NOT EXISTS` would keep); without that drop it is reported, also with
+    `DROP INDEX [CONCURRENTLY] IF EXISTS` on the same index, in the schema of the table the index is built on
+    (a failed build leaves an invalid index that a retry would find and `IF NOT EXISTS` would keep); without that drop it is reported, also with
     `IF NOT EXISTS`, and the advice is to drop the possibly invalid index first. An unnamed `CREATE INDEX` is
-    advised to be named (`IF NOT EXISTS` needs an index name).
+    advised to be named (`IF NOT EXISTS` needs an index name). `DROP INDEX CONCURRENTLY` is not judged,
+    because the parser has no grammar for it.
   - SC-MIG36 multiple-alter-table (warn): consecutive `ALTER TABLE` statements on the same table that could be
     one statement (fewer lock acquisitions and table passes; most actions take `ACCESS EXCLUSIVE`, but
     `ADD FOREIGN KEY` takes `SHARE ROW EXCLUSIVE`, which merging raises); fires under `scythe audit` only.
