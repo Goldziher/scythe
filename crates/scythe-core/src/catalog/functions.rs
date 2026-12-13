@@ -437,7 +437,7 @@ mod tests {
         catalog.functions.get(key).map_or(0, Vec::len)
     }
 
-    /// Declare `f` with the signature `first`, then replace it with `second`.
+    // Declare `f` with the signature `first`, then replace it with `second`.
     fn replace(first: &str, second: &str) -> Result<Catalog, ScytheError> {
         Catalog::from_ddl(&[&format!(
             "CREATE FUNCTION f{first} {BODY}; CREATE OR REPLACE FUNCTION f{second} {BODY};"
@@ -1062,20 +1062,23 @@ mod tests {
              CREATE FUNCTION h(m mood) RETURNS int {BODY};
              CREATE VIEW v AS SELECT f(id) AS x, h('ok'::mood) AS y FROM t;
              CREATE FUNCTION g(r v) RETURNS int {BODY};
+             CREATE VIEW w AS SELECT g(NULL) AS z FROM t;
+             CREATE FUNCTION k(r w) RETURNS int {BODY};
              CREATE FUNCTION keep(a int) RETURNS int {BODY};"
         );
-        let cases: [(&str, &[&str]); 4] = [
-            ("DROP FUNCTION f(int) CASCADE;", &["h", "keep"]),
-            ("DROP TYPE mood CASCADE;", &["f", "keep"]),
-            ("DROP FUNCTION f(int);", &["g", "h", "keep"]),
-            ("DROP TABLE t CASCADE;", &["f", "h", "keep"]),
+        let cases: [(&str, &[&str], &[&str]); 4] = [
+            ("DROP FUNCTION f(int) CASCADE;", &["h", "keep"], &["t"]),
+            ("DROP TYPE mood CASCADE;", &["f", "keep"], &["t"]),
+            ("DROP FUNCTION f(int);", &["g", "h", "k", "keep"], &["t", "v", "w"]),
+            ("DROP TABLE t CASCADE;", &["f", "h", "keep"], &[]),
         ];
-        for (statement, kept) in cases {
+        for (statement, kept, tables) in cases {
             let catalog =
                 Catalog::from_ddl(&[&format!("{setup} {statement}")]).unwrap_or_else(|e| panic!("{statement}: {e}"));
             let mut names: Vec<&str> = catalog.functions_iter().map(|(name, _)| name.as_str()).collect();
             names.sort_unstable();
             assert_eq!(names, kept, "{statement}");
+            assert_eq!(table_names(&catalog), tables, "{statement}");
         }
     }
 
@@ -1120,7 +1123,7 @@ mod tests {
             ("(a int DEFAULT 0) RETURNS int", "(a int) RETURNS int"),
             (
                 "(a int DEFAULT 0, b int DEFAULT 1) RETURNS int",
-                "(a int DEFAULT 0, b int) RETURNS int",
+                "(a int, b int DEFAULT 1) RETURNS int",
             ),
             ("(a int, b int DEFAULT 1) RETURNS int", "(a int, b int) RETURNS int"),
         ];

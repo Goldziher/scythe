@@ -259,8 +259,8 @@ mod tests {
         names
     }
 
-    /// Run `sql` against `catalog` the way a replayed file would, so a test can
-    /// inspect the catalog after a refused statement.
+    // Run `sql` against `catalog` the way a replayed file would, so a test can
+    // inspect the catalog after a refused statement.
     fn replay(catalog: &mut Catalog, sql: &str) -> Result<(), ScytheError> {
         Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql)
             .unwrap()
@@ -611,7 +611,11 @@ mod tests {
 
     #[test]
     fn should_resolve_the_elements_of_a_create_schema_statement_with_the_new_schema_in_front_of_the_search_path() {
-        let cases: [(&str, &[&str]); 5] = [
+        let cases: [(&str, &[&str]); 6] = [
+            (
+                "CREATE TABLE public.users (id int); CREATE SCHEMA app CREATE VIEW v AS SELECT id FROM users;",
+                &["app.v", "public.users"],
+            ),
             (
                 "SET search_path = public; CREATE TABLE users (id int); \
                  CREATE SCHEMA app CREATE VIEW v AS SELECT id FROM users;",

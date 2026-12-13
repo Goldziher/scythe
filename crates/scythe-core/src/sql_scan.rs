@@ -285,7 +285,7 @@ fn dollar_quote_end(sql: &str, start: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
-    /// `sql` with every masked byte replaced by `_`, for ASCII input.
+    // `sql` with every masked byte replaced by `_`, for ASCII input.
     fn visible_with(sql: &str, options: LexOptions) -> String {
         sql.bytes()
             .zip(sql_outside_mask(sql, options))

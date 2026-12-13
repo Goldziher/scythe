@@ -149,8 +149,8 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
 - A function never refuses a drop. The catalog does not record which overload a view calls (built-in
   functions and overloads make resolving a bare name unreliable), so a view that calls a function depends on
   the name: `DROP FUNCTION name(types)` of one overload of several does not touch it, and dropping the last
-  overload with `CASCADE` removes the view and the functions declared over the view's row type. Without `CASCADE` the view stays, even when the function it called
-  is gone. A call counts only when its name is qualified or the replay `search_path` holds the function: a bare
+  overload with `CASCADE` removes the view and the functions declared over the view's row type. Without
+  `CASCADE` the view stays, even when the function it called is gone. A call counts only when its name is qualified or the replay `search_path` holds the function: a bare
   `lower(name)` is never taken for `app.lower` of some other schema, as it is most likely the built-in.
 - `DROP TYPE ... CASCADE` and `DROP DOMAIN ... CASCADE` remove the views that depend on the type, but a table
   column of that type stays in the catalog with the type's name, where PostgreSQL would drop the column.
@@ -201,10 +201,10 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   brings it back.
 - `CREATE SCHEMA app CREATE TABLE t (...) CREATE VIEW v AS ...` creates its schema elements (`CREATE` and
   `GRANT` statements) in `app`. Their unqualified names resolve with `app` in front of the `search_path` in
-  force, so an element can read a table of `public` that an earlier statement created. A
-  `WITH GRANT OPTION` belongs to its `GRANT`. Only PostgreSQL replays schema elements: for the other dialects
-  `CREATE SCHEMA` creates the schema and the statements written inside it are not replayed, so write them as
-  separate statements.
+  force, or in front of `public` when none is set, so an element can read a table of `public` that an
+  earlier statement created. A `WITH GRANT OPTION` belongs to its `GRANT`. Only PostgreSQL replays schema
+  elements: for the other dialects `CREATE SCHEMA` creates the schema and the statements written inside it
+  are not replayed, so write them as separate statements.
 - Function overloads are told apart by argument type as PostgreSQL does: typmods do not count (`varchar(10)` is
   `varchar`, `numeric(10,2)` is `numeric`), aliases are one type (`int4` and `integer`, `character varying`
   and `varchar`, `timestamptz` and `timestamp with time zone`, `float` and `double precision`, `float(p)` and
@@ -224,10 +224,10 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   a set and a single value differ, a lone `OUT` argument or one-column `TABLE` is just its type, and the
   columns of a row of several `OUT` or `TABLE` columns compare by name and type); the other dialects
   (`CREATE OR ALTER`, `OR REPLACE`) have no overloading, so a name is one function that a second `CREATE
-  FUNCTION` of it must replace, whatever it now returns. On PostgreSQL a replacement also keeps the name of every input argument that had one
-  (`cannot change name of input parameter "a"`; naming an unnamed argument is fine) and does not remove
-  parameter defaults (`cannot remove parameter defaults from existing function`). A function that has neither `RETURNS` nor output
-  arguments is an error. `DROP FUNCTION name` without a signature is an error when the schemas the name is
+  FUNCTION` of it must replace, whatever it now returns. On PostgreSQL a replacement also keeps the name of
+  every input argument that had one (`cannot change name of input parameter "a"`; naming an unnamed
+  argument is fine) and does not remove parameter defaults (`cannot remove parameter defaults from existing
+  function`). A function that has neither `RETURNS` nor output arguments is an error. `DROP FUNCTION name` without a signature is an error when the schemas the name is
   visible through (the `search_path`, else `public`) hold several overloads of it. A signature the catalog
   holds no overload for is ignored, with or without `IF EXISTS`, as it may
   be a function of an extension or a built-in.

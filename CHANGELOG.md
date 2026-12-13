@@ -31,8 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   views, types, domains and functions of the schema and the views elsewhere that read them, and without it a
   schema that holds any is an error (`cannot drop schema app because other objects depend on it`) that
   changes nothing. `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` empties `public`. The schema elements
-  of `CREATE SCHEMA app CREATE TABLE ... CREATE VIEW ...` are created in `app`, resolving unqualified names with
-  `app` in front of the `search_path` in force (issue #366).
+  of `CREATE SCHEMA app CREATE TABLE ... CREATE VIEW ...` are created in `app`, resolving unqualified names
+  with `app` in front of the `search_path` in force, or in front of `public` when none is set (issue #366).
 - Temporary tables and views are registered under `pg_temp` whatever the `search_path`, even an empty one, and
   an unqualified name resolves to the `pg_temp` relation first (issue #366).
 
