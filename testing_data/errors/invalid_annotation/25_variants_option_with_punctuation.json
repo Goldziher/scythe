@@ -1,0 +1,21 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A @variants option must be plain SQL words, never an expression",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "must be plain SQL words"
+    },
+    "success": false
+  },
+  "name": "variants_option_with_punctuation",
+  "query_sql": "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email; DROP TABLE users\nSELECT id FROM users ORDER BY {{order}};",
+  "schema_sql": [
+    "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "variants", "injection"]
+}

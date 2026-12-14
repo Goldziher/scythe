@@ -12,10 +12,12 @@ use std::io::Write;
 use std::path::Path;
 
 mod cluster_scope;
+mod query_text;
 
 use scythe_core::analyzer::AnalyzedQuery;
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
+use scythe_core::fragments::FragmentLibrary;
 use scythe_core::maintenance::{MaintenanceKind, classify_maintenance_statement};
 use scythe_core::parser::{Annotations, rewrite_postgres_row_locks};
 use scythe_lint::reporters::{Finding, Format};
@@ -26,9 +28,11 @@ use scythe_lint::{
     register_user_rules,
 };
 
+use self::query_text::{AuditText, expand_for_audit};
 use super::shared::{
-    LoadedCatalog, MigrationFormat, ParseSeverities, ResolvedSchema, SchemaBlock, SchemaSource, config_dir,
-    resolve_and_load_schema, resolve_globs, validate_schema_source,
+    BlockSources, LoadedCatalog, MigrationFormat, ParseSeverities, QueryFileText, ResolvedSchema, SchemaBlock,
+    SchemaSource, collect_explicit_fragments, config_dir, load_block_sources, resolve_and_load_schema,
+    validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -536,6 +540,8 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         schema: Vec<String>,
         queries: Vec<String>,
         #[serde(default)]
+        fragments: Vec<String>,
+        #[serde(default)]
         engine: String,
         #[serde(default)]
         schema_source: SchemaSource,
@@ -636,31 +642,26 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             migration_format: sql_config.migration_format,
         })?;
 
+        let run = AuditRun {
+            dialect: sql_dialect,
+            catalog: &catalog,
+            rules: &rules,
+            ignore_suppressions,
+            parse_severities,
+        };
         for (path, content) in schema_files.iter().zip(schema_contents.iter()) {
-            findings.extend(run_security_rules_over_sql(
-                path,
-                content,
-                &sql_dialect,
-                &catalog,
-                &rules,
-                ignore_suppressions,
-                parse_severities,
-            ));
+            findings.extend(run_security_rules_over_sql(path, content, &run, &|line| line));
         }
 
-        let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-        for query_file in &query_files {
-            let content = std::fs::read_to_string(query_file)
-                .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
-            findings.extend(run_security_rules_over_sql(
-                query_file,
-                &content,
-                &sql_dialect,
-                &catalog,
-                &rules,
-                ignore_suppressions,
-                parse_severities,
-            ));
+        let BlockSources { query_files, sources } = load_block_sources(
+            &sql_config.name,
+            &sql_config.queries,
+            &sql_config.fragments,
+            base_dir,
+            sql_dialect,
+        )?;
+        for file in &sources.files {
+            findings.extend(audit_query_file(&sources.library, file, &run)?);
         }
 
         eprintln!(
@@ -707,19 +708,87 @@ pub(crate) fn audit_explicit_files(
     if let Some(finding) = no_rules_finding {
         findings.push(finding);
     }
-    for path in files {
-        let content = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
-        findings.extend(run_security_rules_over_sql(
-            path,
-            &content,
-            &sql_dialect,
-            &catalog,
-            &rules,
-            ignore_suppressions,
-            parse_severities,
-        ));
+    let contents = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let fragments = collect_explicit_fragments(files, &contents, sql_dialect);
+    let run = AuditRun {
+        dialect: sql_dialect,
+        catalog: &catalog,
+        rules: &rules,
+        ignore_suppressions,
+        parse_severities,
+    };
+    for (path, resolved) in files.iter().zip(fragments) {
+        let (library, content) = resolved?;
+        let file = QueryFileText {
+            path: path.clone(),
+            content,
+        };
+        findings.extend(audit_query_file(&library, &file, &run)?);
     }
     Ok(findings)
+}
+
+/// What one audit run checks every file with.
+pub(crate) struct AuditRun<'a> {
+    dialect: SqlDialect,
+    catalog: &'a Catalog,
+    rules: &'a [(&'a dyn LintRule, Severity)],
+    ignore_suppressions: bool,
+    parse_severities: ParseSeverities,
+}
+
+// Audit one query file after fragment and variant expansion (see
+// [`expand_for_audit`]); findings carry the lines of the file as written.
+//
+// Every combination of every `-- @variants` block is audited. A finding that
+// every combination produces is reported once; one that only some produce
+// carries ` (variant: <combination>)` in its message.
+//
+// A bad `-- @include` is an error, as it is for `generate` and `check`: the
+// block cannot be examined, and reporting a clean audit over it would hide
+// that.
+fn audit_query_file(
+    library: &FragmentLibrary,
+    file: &QueryFileText,
+    run: &AuditRun<'_>,
+) -> Result<Vec<Finding>, Box<dyn std::error::Error>> {
+    let texts = expand_for_audit(library, file, run.dialect)?;
+    let per_text: Vec<(&AuditText, Vec<Finding>)> = texts
+        .iter()
+        .map(|audited| {
+            let findings =
+                run_security_rules_over_sql(&file.path, &audited.text, run, &|line| audited.original_line(line));
+            (audited, findings)
+        })
+        .collect();
+    Ok(merge_text_findings(&per_text))
+}
+
+// Fold the findings of the per-combination texts: a finding (same rule, line
+// and message) every text produced is kept once, any other is kept once per
+// distinct combination of the variant block it is in, with that combination
+// named in its message.
+fn merge_text_findings(per_text: &[(&AuditText, Vec<Finding>)]) -> Vec<Finding> {
+    let same = |a: &Finding, b: &Finding| a.rule_id == b.rule_id && a.line == b.line && a.message == b.message;
+    let mut merged: Vec<Finding> = Vec::new();
+    for (audited, findings) in per_text {
+        for finding in findings {
+            let in_every_text = per_text
+                .iter()
+                .all(|(_, other)| other.iter().any(|candidate| same(candidate, finding)));
+            let mut kept = finding.clone();
+            if !in_every_text && let Some(label) = finding.line.and_then(|line| audited.variant_label(line)) {
+                kept.message = format!("{} (variant: {label})", finding.message);
+            }
+            if !merged.iter().any(|seen| same(seen, &kept)) {
+                merged.push(kept);
+            }
+        }
+    }
+    merged
 }
 
 // The starting line is approximate: it is the line of the statement's first token.
@@ -1091,15 +1160,26 @@ impl<'a> LineIndex<'a> {
 /// parser's own token positions. This avoids re-splitting on `;` (which is
 /// quote-unsafe) and gives accurate 1-based line numbers even for multi-line
 /// statements.
+///
+/// # Expanded text
+///
+/// `original_line` maps a 1-based line of `sql` to the line it stands for in
+/// the file `path`, for text that was expanded before auditing; findings and
+/// parse warnings report the mapped line.
 pub(crate) fn run_security_rules_over_sql(
     path: &str,
     sql: &str,
-    dialect: &SqlDialect,
-    catalog: &Catalog,
-    rules: &[(&dyn scythe_lint::LintRule, Severity)],
-    ignore_suppressions: bool,
-    parse_severities: ParseSeverities,
+    run: &AuditRun<'_>,
+    original_line: &dyn Fn(usize) -> usize,
 ) -> Vec<Finding> {
+    let AuditRun {
+        dialect,
+        catalog,
+        rules,
+        ignore_suppressions,
+        parse_severities,
+    } = run;
+    let (ignore_suppressions, parse_severities) = (*ignore_suppressions, *parse_severities);
     let mut findings = Vec::new();
 
     let LenientParse {
@@ -1110,9 +1190,10 @@ pub(crate) fn run_security_rules_over_sql(
     let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
 
     for failure in &failures {
+        let line = original_line(failure.line);
         eprintln!(
             "warning: failed to parse a statement in '{}' at line {}: {}",
-            path, failure.line, failure.message
+            path, line, failure.message
         );
         findings.push(Finding {
             file: path.to_string(),
@@ -1121,11 +1202,8 @@ pub(crate) fn run_security_rules_over_sql(
             rule_name: Some(UnparseableQuery.name().to_string()),
             rule_description: Some(UnparseableQuery.description().to_string()),
             severity: parse_severities.unparseable,
-            message: format!(
-                "failed to parse statement at line {}: {}",
-                failure.line, failure.message
-            ),
-            line: Some(failure.line),
+            message: format!("failed to parse statement at line {}: {}", line, failure.message),
+            line: Some(line),
             column: None,
             cwe: Vec::new(),
             source: Some("audit".to_string()),
@@ -1137,7 +1215,7 @@ pub(crate) fn run_security_rules_over_sql(
 
     for statement in &statements {
         let idx = statement.index;
-        let stmt_line = statement.line;
+        let stmt_line = original_line(statement.line);
 
         let (stmt, rule_sql) = match &statement.body {
             StatementBody::Parsed(stmt) => (stmt, sql),
@@ -1158,7 +1236,7 @@ pub(crate) fn run_security_rules_over_sql(
             }
         };
 
-        for (rule, severity) in rules {
+        for (rule, severity) in *rules {
             let violations = rule.check_query(&LintContext {
                 sql: rule_sql,
                 stmt,
@@ -1241,15 +1319,14 @@ mod tests {
         parse_severities: ParseSeverities,
     ) -> Vec<Finding> {
         let catalog = Catalog::from_ddl(&[]).unwrap();
-        run_security_rules_over_sql(
-            "m.sql",
-            sql,
-            &dialect,
-            &catalog,
-            &[],
+        let run = AuditRun {
+            dialect,
+            catalog: &catalog,
+            rules: &[],
             ignore_suppressions,
             parse_severities,
-        )
+        };
+        run_security_rules_over_sql("m.sql", sql, &run, &|line| line)
     }
 
     #[test]
@@ -1449,14 +1526,18 @@ mod tests {
     fn leftover_tokens_are_one_parse_failure_and_later_statements_are_still_audited() {
         let registry = default_registry();
         let rules = registry.active_rules();
+        let run = AuditRun {
+            dialect: SqlDialect::PostgreSQL,
+            catalog: &Catalog::from_ddl(&[]).unwrap(),
+            rules: &rules,
+            ignore_suppressions: false,
+            parse_severities: parse_severities_with(None),
+        };
         let findings = run_security_rules_over_sql(
             "m.sql",
             "SELECT id FROM t FOR UPDATE garbage;\nGRANT ALL ON a TO bob;",
-            &SqlDialect::PostgreSQL,
-            &Catalog::from_ddl(&[]).unwrap(),
-            &rules,
-            false,
-            parse_severities_with(None),
+            &run,
+            &|line| line,
         );
 
         let parse: Vec<&Finding> = findings

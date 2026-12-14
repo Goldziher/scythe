@@ -18,7 +18,7 @@ use crate::backends::typescript_common::{
     generate_ts_many_row_remap, generate_ts_nested_interface, generate_ts_one_row_remap, generate_ts_union_row_struct,
     generate_zod_enum, generate_zod_grouped_structs, generate_zod_row_struct, generate_zod_union_row_struct,
     js_fn_signature_line, limit_offset_param_positions, parse_bool_option, ts_member_access, ts_property_key,
-    ts_row_not_found_throw, wrap_final_return_in_parse,
+    ts_row_not_found_throw, ts_variant_query, wrap_final_return_in_parse,
 };
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-pg.toml");
@@ -768,6 +768,10 @@ impl CodegenBackend for TypescriptPgBackend {
         Ok(generate_ts_interface_row_struct(struct_name, query_name, columns))
     }
 
+    fn supports_sql_variants(&self) -> bool {
+        true
+    }
+
     fn generate_query_fn(
         &self,
         analyzed: &AnalyzedQuery,
@@ -785,13 +789,16 @@ impl CodegenBackend for TypescriptPgBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
-
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
-            &analyzed.sql,
-            &analyzed.optional_params,
-            &analyzed.params,
-        )?);
+        let variant = ts_variant_query(
+            analyzed,
+            &super::clean_sql_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?,
+            self.sql_dialect(),
+            true,
+            ("client", TS_CLIENT_TYPE),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
         let encode_param = |param: &ResolvedParam, member: String| {
             let Some(neutral_type) = analyzed
@@ -831,10 +838,11 @@ impl CodegenBackend for TypescriptPgBackend {
             encode_param(param, member)
         };
 
-        let query_sig_params: Vec<(String, String)> =
-            std::iter::once(("client".to_string(), TS_CLIENT_TYPE.to_string()))
-                .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
-                .collect();
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
+            .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
+            .collect();
 
         let write_typed_query =
             |out: &mut String, prefix: &str, type_name: &str, sql: &str, params: &[ResolvedParam]| {
@@ -1471,15 +1479,20 @@ impl TypescriptPgBackend {
         const CLIENT_TYPE: &str = JS_CLIENT_TYPE;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
+        let variant = ts_variant_query(
+            analyzed,
+            &super::clean_sql_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?,
+            self.sql_dialect(),
+            false,
+            ("client", CLIENT_TYPE),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
-            &analyzed.sql,
-            &analyzed.optional_params,
-            &analyzed.params,
-        )?);
-
-        let query_sig_params: Vec<(String, String)> = std::iter::once(("client".to_string(), CLIENT_TYPE.to_string()))
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
             .collect();
 

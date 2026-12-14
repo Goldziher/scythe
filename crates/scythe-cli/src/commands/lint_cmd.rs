@@ -9,8 +9,9 @@ use scythe_lint::{SuppressionSet, emit_findings};
 
 use super::inspect::{build_driver_with_config, build_registry};
 use super::shared::{
-    MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource, config_dir, engine_to_sqruff_dialect,
-    resolve_and_load_schema, resolve_globs, split_query_file, validate_dialect, validate_schema_source,
+    BlockSources, MigrationFormat, ParseSeverities, QueryFileText, SchemaBlock, SchemaSource,
+    collect_explicit_fragments, config_dir, engine_to_sqruff_dialect, expand_blocks_lenient, lint_report,
+    load_block_sources, resolve_and_load_schema, validate_dialect, validate_schema_source,
 };
 
 /// A combined lint violation that can come from either scythe rules, sqruff,
@@ -30,6 +31,31 @@ struct FileViolation {
     /// Empty for sqruff, inspect, and parse/analyze failures, none of which
     /// map to a CWE.
     cwe: Vec<String>,
+}
+
+// A finding that a query could not be examined (`SC-PARSE01` when it does
+// not parse or expand, `SC-PARSE02` when it does not analyze), so no lint rule
+// ran on it. `line_no` is the query's first line when the failure belongs to a
+// query that declares `-- @variants`.
+fn unexaminable(
+    file: &str,
+    rule_id: &'static str,
+    severity: Severity,
+    query_name: Option<String>,
+    message: String,
+    line_no: Option<usize>,
+) -> FileViolation {
+    FileViolation {
+        file: file.to_string(),
+        query_name,
+        rule_id: Cow::Borrowed(rule_id),
+        severity,
+        message: format!("{message} — no lint rule could examine it"),
+        line_no,
+        line_pos: None,
+        source: None,
+        cwe: Vec::new(),
+    }
 }
 
 /// Inputs to [`run_lint`]. Mirrors the clap `Commands::Lint` shape.
@@ -284,7 +310,6 @@ fn lint_files(
 ) -> Result<Vec<FileViolation>, Box<dyn std::error::Error>> {
     use scythe_core::analyzer::analyze;
     use scythe_core::parser::parse_query_with_dialect;
-    use scythe_lint::LintContext;
 
     let mut all_violations: Vec<FileViolation> = Vec::new();
 
@@ -306,9 +331,8 @@ fn lint_files(
     let native = load_native_lint_context(config_path)?;
 
     /// One query that parsed and analyzed against the native context's
-    /// catalog, kept alive so `LintEngine::build_report` can borrow every
-    /// `LintContext` at once -- mirrors `lint_from_config`'s own
-    /// `PreparedQuery`.
+    /// catalog, kept alive so `lint_report` sees the full set at once --
+    /// mirrors `lint_from_config`'s own `PreparedQuery`.
     struct PreparedQuery {
         file: String,
         query: scythe_core::parser::Query,
@@ -317,12 +341,24 @@ fn lint_files(
     }
     let mut prepared: Vec<PreparedQuery> = Vec::new();
 
-    for path in files {
-        let sql = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+    // Every file is read before any is fixed, so the fragments they define
+    // are visible to all of them (as for `scythe audit`): `scythe lint
+    // queries.sql fragments.sql` resolves the includes of one against the
+    // definitions of the other.
+    let texts = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let fragments = native
+        .as_ref()
+        .map(|ctx| collect_explicit_fragments(files, &texts, ctx.sql_dialect));
+
+    for (index, path) in files.iter().enumerate() {
+        let sql = texts[index].as_str();
 
         if fix {
             let (_pre_fix_violations, fixed) = linter
-                .lint_and_fix(&sql)
+                .lint_and_fix(sql)
                 .map_err(|e| format!("sqruff error on '{}': {}", path, e))?;
             if fixed != sql {
                 std::fs::write(path, &fixed).map_err(|e| format!("failed to write '{}': {}", path, e))?;
@@ -368,7 +404,7 @@ fn lint_files(
             }
         } else {
             let violations = linter
-                .lint(&sql)
+                .lint(sql)
                 .map_err(|e| format!("sqruff error on '{}': {}", path, e))?;
             for sv in &violations {
                 all_violations.push(FileViolation {
@@ -393,44 +429,69 @@ fn lint_files(
             // arbitrary SQL (a bare schema file, a snippet), and it must
             // keep doing that even when a `scythe.toml` happens to sit
             // alongside it.
-            for block in split_query_file(&sql) {
-                match parse_query_with_dialect(&block, &ctx.sql_dialect) {
+            let fragments_of_file = fragments
+                .as_ref()
+                .expect("fragments are collected whenever a native lint context exists");
+            let (library, stripped) = match &fragments_of_file[index] {
+                Ok(visible) => visible,
+                Err(message) => {
+                    all_violations.push(unexaminable(
+                        path,
+                        "SC-PARSE01",
+                        ctx.parse_severities.unparseable,
+                        None,
+                        message.clone(),
+                        None,
+                    ));
+                    continue;
+                }
+            };
+            let file = QueryFileText {
+                path: path.clone(),
+                content: stripped.clone(),
+            };
+            let expanded = expand_blocks_lenient(library, &file, ctx.sql_dialect);
+            // The error already names its file and line.
+            for error in &expanded.errors {
+                all_violations.push(unexaminable(
+                    path,
+                    "SC-PARSE01",
+                    ctx.parse_severities.unparseable,
+                    None,
+                    error.message.clone(),
+                    None,
+                ));
+            }
+            for block in expanded.blocks {
+                match parse_query_with_dialect(&block.text, &ctx.sql_dialect) {
                     Ok(parsed) => match analyze(&ctx.catalog, &parsed) {
                         Ok(analyzed) => prepared.push(PreparedQuery {
                             file: path.clone(),
-                            suppressions: SuppressionSet::parse_with_dialect(&block, &ctx.sql_dialect),
+                            suppressions: SuppressionSet::parse_with_dialect(&block.text, &ctx.sql_dialect),
                             query: parsed,
                             analyzed,
                         }),
                         Err(e) => {
                             let name = parsed.annotations.name.clone();
-                            all_violations.push(FileViolation {
-                                file: path.clone(),
-                                query_name: Some(name.clone()),
-                                rule_id: Cow::Borrowed("SC-PARSE02"),
-                                severity: ctx.parse_severities.unanalyzable,
-                                message: format!(
-                                    "failed to analyze query '{name}': {e} — no lint rule could examine it"
-                                ),
-                                line_no: None,
-                                line_pos: None,
-                                source: None,
-                                cwe: Vec::new(),
-                            });
+                            all_violations.push(unexaminable(
+                                path,
+                                "SC-PARSE02",
+                                ctx.parse_severities.unanalyzable,
+                                Some(name.clone()),
+                                format!("failed to analyze query '{name}': {e}"),
+                                block.variants_line(),
+                            ));
                         }
                     },
                     Err(e) => {
-                        all_violations.push(FileViolation {
-                            file: path.clone(),
-                            query_name: None,
-                            rule_id: Cow::Borrowed("SC-PARSE01"),
-                            severity: ctx.parse_severities.unparseable,
-                            message: format!("failed to parse query: {e} — no lint rule could examine it"),
-                            line_no: None,
-                            line_pos: None,
-                            source: None,
-                            cwe: Vec::new(),
-                        });
+                        all_violations.push(unexaminable(
+                            path,
+                            "SC-PARSE01",
+                            ctx.parse_severities.unparseable,
+                            None,
+                            format!("failed to parse query: {e}"),
+                            block.variants_line(),
+                        ));
                     }
                 }
             }
@@ -438,22 +499,16 @@ fn lint_files(
     }
 
     if let Some(ctx) = native {
-        // `build_report`, not a hand-rolled `check_query` loop: the
-        // engine's own report is the one place that also runs the
-        // cross-query checks (duplicate `@name` detection, SC-C03),
-        // matching `lint_from_config`.
-        let contexts: Vec<LintContext<'_>> = prepared
-            .iter()
-            .map(|p| LintContext {
-                sql: &p.query.sql,
-                stmt: &p.query.stmt,
-                analyzed: &p.analyzed,
-                catalog: &ctx.catalog,
-                annotations: &p.query.annotations,
-                dialect: ctx.sql_dialect,
-            })
-            .collect();
-        let report = ctx.engine.build_report(contexts.into_iter(), &ctx.catalog);
+        // `lint_report`, not a hand-rolled `check_query` loop: it is the one
+        // place that also runs the cross-query checks (duplicate `@name`
+        // detection, SC-C03) and evaluates a variant query's rules on every
+        // combination, matching `lint_from_config`.
+        let report = lint_report(
+            &ctx.engine,
+            prepared.iter().map(|p| (&p.query, &p.analyzed)),
+            &ctx.catalog,
+            ctx.sql_dialect,
+        )?;
 
         eprintln!(
             "[native] checked {} query(ies) against {} active rule(s)",
@@ -516,12 +571,11 @@ fn lint_from_config(
     use scythe_core::analyzer::analyze;
     use scythe_core::dialect::SqlDialect;
     use scythe_core::parser::parse_query_with_dialect;
-    use scythe_lint::{LintContext, LintEngine, default_registry};
+    use scythe_lint::{LintEngine, default_registry};
 
     /// One query that parsed and analyzed, kept alive for the whole
-    /// `[[sql]]` block so [`LintEngine::build_report`] can borrow every
-    /// [`LintContext`] at once -- it needs the full set in one call to make
-    /// its cross-query checks (duplicate `@name`, SC-C03).
+    /// `[[sql]]` block so [`lint_report`] sees the full set in one call and can
+    /// make its cross-query checks (duplicate `@name`, SC-C03).
     struct PreparedQuery {
         file: String,
         query: scythe_core::parser::Query,
@@ -545,6 +599,8 @@ fn lint_from_config(
         name: String,
         schema: Vec<String>,
         queries: Vec<String>,
+        #[serde(default)]
+        fragments: Vec<String>,
         #[allow(dead_code)]
         #[serde(default)]
         engine: String,
@@ -705,20 +761,26 @@ fn lint_from_config(
         .loaded
         .catalog;
 
-        let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
+        let BlockSources { query_files, sources } = load_block_sources(
+            &sql_config.name,
+            &sql_config.queries,
+            &sql_config.fragments,
+            base_dir,
+            sql_dialect,
+        )?;
 
         // Every query in this block, held until the whole block has been
-        // read: `build_report` takes the complete set in one call so it can
+        // read: `lint_report` takes the complete set in one call so it can
         // run its cross-query checks. Reading the file with the sqruff pass
         // and linting it immediately, as this used to, made those checks
         // unreachable.
         let mut prepared: Vec<PreparedQuery> = Vec::new();
 
-        for query_file in &query_files {
+        for (query_file, source_file) in query_files.iter().zip(&sources.files) {
             let content = std::fs::read_to_string(query_file)
                 .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
 
-            if super::shared::has_unannotated_sql(&content) {
+            if super::shared::has_unannotated_sql(&source_file.content) {
                 return Err(format!(
                     "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
                      that content is silently skipped, not linted. Add an annotation above every statement \
@@ -802,8 +864,18 @@ fn lint_from_config(
                 }
             }
 
-            let blocks = split_query_file(&content);
-            for block in &blocks {
+            let expanded = expand_blocks_lenient(&sources.library, source_file, sql_dialect);
+            for error in &expanded.errors {
+                all_violations.push(unexaminable(
+                    query_file,
+                    "SC-PARSE01",
+                    parse_severities.unparseable,
+                    None,
+                    error.message.clone(),
+                    None,
+                ));
+            }
+            for block in &expanded.blocks {
                 // A parse or analyze failure is an error-severity finding,
                 // not a `continue`. Skipping meant every query-level rule --
                 // security, safety, performance, naming -- was silently
@@ -813,20 +885,17 @@ fn lint_from_config(
                 // though `scythe check` on the same project exited 1 (#158).
                 // The rule ids match the ones `scythe check` already uses for
                 // the same two failures, so the two commands agree.
-                let parsed = match parse_query_with_dialect(block, &sql_dialect) {
+                let parsed = match parse_query_with_dialect(&block.text, &sql_dialect) {
                     Ok(p) => p,
                     Err(e) => {
-                        all_violations.push(FileViolation {
-                            file: query_file.clone(),
-                            query_name: None,
-                            rule_id: Cow::Borrowed("SC-PARSE01"),
-                            severity: parse_severities.unparseable,
-                            message: format!("failed to parse query: {e} — no lint rule could examine it"),
-                            line_no: None,
-                            line_pos: None,
-                            source: None,
-                            cwe: Vec::new(),
-                        });
+                        all_violations.push(unexaminable(
+                            query_file,
+                            "SC-PARSE01",
+                            parse_severities.unparseable,
+                            None,
+                            format!("failed to parse query: {e}"),
+                            block.variants_line(),
+                        ));
                         continue;
                     }
                 };
@@ -834,49 +903,38 @@ fn lint_from_config(
                     Ok(a) => a,
                     Err(e) => {
                         let name = parsed.annotations.name.clone();
-                        all_violations.push(FileViolation {
-                            file: query_file.clone(),
-                            query_name: Some(name.clone()),
-                            rule_id: Cow::Borrowed("SC-PARSE02"),
-                            severity: parse_severities.unanalyzable,
-                            message: format!("failed to analyze query '{name}': {e} — no lint rule could examine it"),
-                            line_no: None,
-                            line_pos: None,
-                            source: None,
-                            cwe: Vec::new(),
-                        });
+                        all_violations.push(unexaminable(
+                            query_file,
+                            "SC-PARSE02",
+                            parse_severities.unanalyzable,
+                            Some(name.clone()),
+                            format!("failed to analyze query '{name}': {e}"),
+                            block.variants_line(),
+                        ));
                         continue;
                     }
                 };
 
                 prepared.push(PreparedQuery {
                     file: query_file.clone(),
-                    suppressions: SuppressionSet::parse_with_dialect(block, &sql_dialect),
+                    suppressions: SuppressionSet::parse_with_dialect(&block.text, &sql_dialect),
                     query: parsed,
                     analyzed,
                 });
             }
         }
 
-        // `build_report`, not a hand-rolled `check_query` loop plus a
-        // separate `check_catalog` call: the engine's own report is the one
-        // place that also runs the cross-query checks -- duplicate `@name`
-        // detection (SC-C03), routed through the registry's configured
-        // severity. Deriving the same walk here left `build_report` with no
-        // caller at all and left `scythe lint` unable to report a duplicate
-        // query name that `scythe check` fails on.
-        let contexts: Vec<LintContext<'_>> = prepared
-            .iter()
-            .map(|p| LintContext {
-                sql: &p.query.sql,
-                stmt: &p.query.stmt,
-                analyzed: &p.analyzed,
-                catalog: &catalog,
-                annotations: &p.query.annotations,
-                dialect: sql_dialect,
-            })
-            .collect();
-        let report = engine.build_report(contexts.into_iter(), &catalog);
+        // `lint_report`, not a hand-rolled `check_query` loop plus a separate
+        // `check_catalog` call: it is the one place that also runs the
+        // cross-query checks -- duplicate `@name` detection (SC-C03), routed
+        // through the registry's configured severity -- and evaluates a
+        // variant query's rules on every combination.
+        let report = lint_report(
+            &engine,
+            prepared.iter().map(|p| (&p.query, &p.analyzed)),
+            &catalog,
+            sql_dialect,
+        )?;
 
         // Printed unconditionally so an empty rule set (every rule
         // configured `off`) or an empty query set cannot look like a clean

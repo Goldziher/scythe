@@ -1,0 +1,21 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A {{marker}} with no @variants declaration is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "no `-- @variants order"
+    },
+    "success": false
+  },
+  "name": "variants_marker_not_declared",
+  "query_sql": "-- @name ListUsers\n-- @returns :many\nSELECT id FROM users ORDER BY {{order}};",
+  "schema_sql": [
+    "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "variants", "marker"]
+}

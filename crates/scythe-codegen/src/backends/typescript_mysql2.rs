@@ -15,7 +15,7 @@ use crate::backends::typescript_common::{
     generate_ts_grouped_fold_body, generate_ts_interface_row_struct_with_base, generate_ts_many_row_remap,
     generate_ts_one_row_remap, generate_ts_union_row_struct, generate_zod_enum, generate_zod_grouped_structs,
     generate_zod_row_struct, generate_zod_union_row_struct, js_fn_signature_line, js_type_cast, parse_bool_option,
-    ts_member_access, ts_property_key, ts_row_not_found_throw,
+    ts_member_access, ts_property_key, ts_row_not_found_throw, ts_variant_query,
 };
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-mysql2.toml");
@@ -218,6 +218,10 @@ impl CodegenBackend for TypescriptMysql2Backend {
         ))
     }
 
+    fn supports_sql_variants(&self) -> bool {
+        true
+    }
+
     fn generate_query_fn(
         &self,
         analyzed: &AnalyzedQuery,
@@ -233,14 +237,21 @@ impl CodegenBackend for TypescriptMysql2Backend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
-
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
-            &analyzed.sql,
+        let variant = ts_variant_query(
+            analyzed,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
-            &analyzed.optional_params,
-            &analyzed.params,
-        )?);
+            true,
+            ("pool", "Pool"),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
         let write_fn_sig = |out: &mut String, name: &str, sig_params: &[(String, String)], ret: &str| {
             let params_inline = sig_params
@@ -260,7 +271,9 @@ impl CodegenBackend for TypescriptMysql2Backend {
             }
         };
 
-        let query_sig_params: Vec<(String, String)> = std::iter::once(("pool".to_string(), "Pool".to_string()))
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
             .collect();
 
@@ -677,16 +690,25 @@ impl TypescriptMysql2Backend {
         const POOL_TYPE: &str = "import(\"mysql2/promise\").Pool";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
-
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
-            &analyzed.sql,
+        let variant = ts_variant_query(
+            analyzed,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
-            &analyzed.optional_params,
-            &analyzed.params,
-        )?);
+            false,
+            ("pool", POOL_TYPE),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
-        let query_sig_params: Vec<(String, String)> = std::iter::once(("pool".to_string(), POOL_TYPE.to_string()))
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
             .collect();
 

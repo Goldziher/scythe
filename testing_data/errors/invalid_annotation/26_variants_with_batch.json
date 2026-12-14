@@ -1,0 +1,21 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "@variants cannot be combined with :batch",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "batch"
+    },
+    "success": false
+  },
+  "name": "variants_with_batch",
+  "query_sql": "-- @name ListUsers\n-- @returns :batch\n-- @variants order = id | email\nSELECT id FROM users WHERE id = $1 ORDER BY {{order}};",
+  "schema_sql": [
+    "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "variants", "batch"]
+}

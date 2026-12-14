@@ -59,6 +59,7 @@ style = "off"
 | `engine` | string | yes | Database dialect. |
 | `schema` | string[] | yes | Glob patterns for schema DDL files. |
 | `queries` | string[] | yes | Glob patterns for annotated query files. |
+| `fragments` | string[] | no | Glob patterns for files that define `-- @fragment`s. Their fragments are visible to every query file of the block. A file listed only here may hold nothing but fragment definitions. |
 | `output` | string | no | **Legacy.** Default output directory for the legacy `[sql.gen.<lang>]` table form only -- ignored by `[[sql.gen]]` array entries, which each need their own `output` key. |
 | `gen` | array | no | Code generation backend configurations. |
 | `type_overrides` | array | no | Type mapping overrides. |

@@ -15,12 +15,14 @@ use scythe_codegen::{
 use scythe_core::analyzer::{AnalyzedQuery, EnumInfo, analyze};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
-use scythe_core::parser::{Query, QueryCommand, parse_query_with_dialect};
-use scythe_lint::{LintContext, LintEngine, QueryViolation, RuleRegistry, Severity, Violation, default_registry};
+use scythe_core::parser::{QueryCommand, parse_query_with_dialect};
+use scythe_lint::{LintEngine, QueryViolation, RuleRegistry, Severity, default_registry};
 
 use super::shared::{
-    MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource, config_dir, has_unannotated_sql, redact_url_password,
-    resolve_and_load_schema, resolve_contained_output, resolve_globs, split_query_file, validate_schema_source,
+    BlockSources, FragmentDefinitionError, LocatedBlock, MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource,
+    config_dir, expand_blocks_lenient, expanded_query_blocks, has_unannotated_sql, load_block_sources,
+    query_rule_violations, redact_url_password, resolve_and_load_schema, resolve_contained_output, resolve_globs,
+    validate_schema_source,
 };
 use super::ts_modules::{exported_names, import_shared_declarations, prune_unused_imports};
 
@@ -71,6 +73,9 @@ struct SqlConfig {
     migration_format: MigrationFormat,
     schema: Vec<String>,
     queries: Vec<String>,
+    /// Extra files that define `-- @fragment`s; their fragments are visible to
+    /// every query of this block (see `FragmentLibrary`).
+    fragments: Vec<String>,
     /// Legacy: output directory, used as the default when no `[[sql.gen]]`
     /// array targets are configured (i.e. `gen` is absent, or is the legacy
     /// `[sql.gen.<lang>]` table form). Ignored for `[[sql.gen]]` array
@@ -94,7 +99,7 @@ struct SqlConfig {
 /// `#[serde(deny_unknown_fields)]` is safe here specifically because this
 /// struct's field list is already the complete, documented `[[sql]]` schema
 /// (see the Fields table for `[[sql]]` in `configuration.md`): `name`,
-/// `engine`, `schema_source`, `schema`, `queries`, `output`, `gen`,
+/// `engine`, `schema_source`, `schema`, `queries`, `fragments`, `output`, `gen`,
 /// `type_overrides`. It is deliberately *not* applied to `ScytheConfig` (the
 /// enclosing top-level struct) or to the separate, narrower `SqlConfig`
 /// copies in `audit.rs`, `lint_cmd.rs`, and `fmt.rs`: those are intentionally
@@ -113,6 +118,8 @@ struct RawSqlConfig {
     migration_format: MigrationFormat,
     schema: Vec<String>,
     queries: Vec<String>,
+    #[serde(default)]
+    fragments: Vec<String>,
     #[serde(default)]
     output: Option<String>,
     #[serde(default, rename = "gen")]
@@ -137,6 +144,7 @@ impl TryFrom<RawSqlConfig> for SqlConfig {
             migration_format: raw.migration_format,
             schema: raw.schema,
             queries: raw.queries,
+            fragments: raw.fragments,
             output: raw.output,
             gen_config,
             type_overrides: raw.type_overrides,
@@ -1318,24 +1326,6 @@ fn build_lint_engine(lint: Option<&scythe_lint::types::LintConfig>) -> LintEngin
     LintEngine::new(registry)
 }
 
-/// Run the query rules over one analyzed query.
-fn lint_query(
-    engine: &LintEngine,
-    parsed: &Query,
-    analyzed: &AnalyzedQuery,
-    catalog: &Catalog,
-    dialect: SqlDialect,
-) -> Vec<(Violation, Severity)> {
-    engine.check_query(&LintContext {
-        sql: &parsed.sql,
-        stmt: &parsed.stmt,
-        analyzed,
-        catalog,
-        annotations: &parsed.annotations,
-        dialect,
-    })
-}
-
 /// Read one `[[sql]]` block's schema and queries and analyze every query.
 ///
 /// With a lint `engine`, also appends the error-severity findings of its query
@@ -1370,25 +1360,29 @@ fn prepare_block<'a>(
 
     let schema_fingerprint = catalog.fingerprint();
 
-    let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
+    let BlockSources { query_files, sources } = load_block_sources(
+        &sql_config.name,
+        &sql_config.queries,
+        &sql_config.fragments,
+        base_dir,
+        dialect,
+    )?;
 
     let query_root = module_root(&sql_config.queries, base_dir, &query_files);
 
     let mut all_query_blocks = Vec::new();
     let mut query_file_of: Vec<usize> = Vec::new();
-    for (file_index, query_file) in query_files.iter().enumerate() {
-        let content = std::fs::read_to_string(query_file)
-            .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
-        if has_unannotated_sql(&content) {
+    for (file_index, file) in sources.files.iter().enumerate() {
+        if has_unannotated_sql(&file.content) {
             return Err(format!(
                 "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
                  that content is silently dropped, not generated. Add an annotation above every statement \
                  (e.g. `-- name: MyQuery :one`), or move non-query SQL out of the `queries` glob",
-                sql_config.name, query_file
+                sql_config.name, file.path
             )
             .into());
         }
-        let blocks = split_query_file(&content);
+        let blocks = expanded_query_blocks(&sources.library, file, dialect)?;
         query_file_of.extend(std::iter::repeat_n(file_index, blocks.len()));
         all_query_blocks.extend(blocks);
     }
@@ -1397,11 +1391,12 @@ fn prepare_block<'a>(
 
     let mut analyzed_queries: Vec<AnalyzedQuery> = Vec::new();
     for block in &all_query_blocks {
-        let parsed = parse_query_with_dialect(block, &dialect)?;
-        let analyzed = analyze(&catalog, &parsed)?;
+        let parsed = parse_query_with_dialect(&block.text, &dialect).map_err(|error| block.locate(error))?;
+        let analyzed = analyze(&catalog, &parsed).map_err(|error| block.locate(error))?;
         if let Some(engine) = engine {
             findings.extend(
-                lint_query(engine, &parsed, &analyzed, &catalog, dialect)
+                query_rule_violations(engine, &parsed, &analyzed, &catalog, dialect)
+                    .map_err(|error| block.locate(error))?
                     .into_iter()
                     .filter(|(_, severity)| matches!(severity, Severity::Error))
                     .map(|(violation, _)| {
@@ -2497,6 +2492,7 @@ fn generate_for_backend(
     validate_output: bool,
 ) -> Result<TargetOutcome, Box<dyn std::error::Error>> {
     reject_conflicting_nested_structs(analyzed_queries)?;
+    reject_clashing_variant_selectors(backend, analyzed_queries, output)?;
     let results = build_query_results(config_name, backend, analyzed_queries, overrides)?;
 
     let modules = match output.layout {
@@ -2533,6 +2529,31 @@ fn generate_for_backend(
     generate_rbs_if_supported(config_name, backend, analyzed_queries, overrides, out_path, provenance)?;
 
     Ok(outcome)
+}
+
+// Reject two queries whose `@variants` would generate a module-level function of the same name
+// in one output file. A variant selector is private to its module, so under `per_file` a name may
+// repeat across files and only the queries each file holds are compared.
+fn reject_clashing_variant_selectors(
+    backend: &dyn CodegenBackend,
+    analyzed_queries: &[AnalyzedQuery],
+    output: &OutputTarget<'_>,
+) -> Result<(), scythe_core::errors::ScytheError> {
+    if output.layout == OutputLayout::Single {
+        return scythe_codegen::backends::reject_variant_selector_conflicts(analyzed_queries, backend);
+    }
+    let file_of_query = output.sources.file_of_query;
+    let mut start = 0;
+    while start < file_of_query.len() {
+        let file = file_of_query[start];
+        let len = file_of_query[start..]
+            .iter()
+            .take_while(|&&other| other == file)
+            .count();
+        scythe_codegen::backends::reject_variant_selector_conflicts(&analyzed_queries[start..start + len], backend)?;
+        start += len;
+    }
+    Ok(())
 }
 
 // Reject two queries whose nested-aggregate structs derive one name from different shapes.
@@ -3109,21 +3130,48 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             provenance_severities.gen_target_invalid,
         ));
 
-        let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-        let mut all_query_blocks: Vec<(String, String, usize)> = Vec::new();
-        for (file_index, query_file) in query_files.iter().enumerate() {
-            let content = std::fs::read_to_string(query_file)
-                .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
-            if has_unannotated_sql(&content) {
+        // A fragment definition that cannot be used (a duplicate, a cycle, an
+        // unclosed body) leaves this block's queries without a library to
+        // expand against, so none of them can be examined: that is one
+        // finding, the block is skipped (no verification, no "All queries
+        // valid."), and the run goes on with the other blocks and the report,
+        // as it does for a query that does not parse. A file that cannot be read or a glob that
+        // matches nothing is still a failed run.
+        let block_sources = match load_block_sources(
+            &sql_config.name,
+            &sql_config.queries,
+            &sql_config.fragments,
+            base_dir,
+            dialect,
+        ) {
+            Ok(loaded) => loaded.sources,
+            Err(error) => match error.downcast_ref::<FragmentDefinitionError>() {
+                Some(definition) => {
+                    all_violations.push(QueryViolation {
+                        query_name: String::new(),
+                        rule_id: Cow::Borrowed("SC-PARSE01"),
+                        severity: parse_severities.unparseable,
+                        message: definition.to_string(),
+                    });
+                    eprintln!("[{}] skipped: fragment definition error.", sql_config.name);
+                    continue;
+                }
+                None => return Err(error),
+            },
+        };
+        let mut all_query_blocks: Vec<(LocatedBlock, usize)> = Vec::new();
+        for (file_index, file) in block_sources.files.iter().enumerate() {
+            let sources = &block_sources;
+            if has_unannotated_sql(&file.content) {
                 return Err(format!(
                     "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
                      that content is silently dropped, not checked. Add an annotation above every statement \
                      (e.g. `-- name: MyQuery :one`), or move non-query SQL out of the `queries` glob",
-                    sql_config.name, query_file
+                    sql_config.name, file.path
                 )
                 .into());
             }
-            let blocks = split_query_file(&content);
+            let expanded = expand_blocks_lenient(&sources.library, file, dialect);
             // A file with real content (a license header, a query commented
             // out by hand, a mistyped annotation like `--name:`) that still
             // yields zero blocks is, from here, indistinguishable from one
@@ -3132,7 +3180,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // to the unconditional "All queries valid." below (#186). A
             // genuinely empty (or whitespace-only) file is left alone: there
             // is nothing there that could have been misrecognised.
-            if blocks.is_empty() && !content.trim().is_empty() {
+            if expanded.blocks.is_empty() && expanded.errors.is_empty() && !file.content.trim().is_empty() {
                 all_violations.push(QueryViolation {
                     query_name: String::new(),
                     rule_id: Cow::Borrowed("SC-PRV10"),
@@ -3141,13 +3189,22 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                         "[{}] query file '{}' has content but produced zero `-- name:` / `-- @name` query \
                          blocks; nothing in this file was checked. If every statement here is intentionally \
                          commented out, or this file has no queries, remove it from the `queries` glob",
-                        sql_config.name, query_file
+                        sql_config.name, file.path
                     ),
                 });
             }
-            for block in blocks {
-                all_query_blocks.push((query_file.clone(), block, file_index));
+            // A bad `-- @include` is a finding on that query, like a query that
+            // does not parse: the rest of the file is still checked. The
+            // error already names its file and line.
+            for error in &expanded.errors {
+                all_violations.push(QueryViolation {
+                    query_name: String::new(),
+                    rule_id: Cow::Borrowed("SC-PARSE01"),
+                    severity: parse_severities.unparseable,
+                    message: error.message.clone(),
+                });
             }
+            all_query_blocks.extend(expanded.blocks.into_iter().map(|block| (block, file_index)));
         }
 
         eprintln!("[{}] Checking {} queries...", sql_config.name, all_query_blocks.len());
@@ -3156,7 +3213,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         let mut analyzed_queries: Vec<scythe_core::analyzer::AnalyzedQuery> = Vec::new();
         let mut query_file_of: Vec<usize> = Vec::new();
 
-        for (query_file, block, file_index) in &all_query_blocks {
+        for (block, file_index) in &all_query_blocks {
+            let query_file = &block.path;
             // A parse or analyze failure used to propagate via `?`, aborting
             // `run_check` before `emit_findings` and discarding every
             // finding already collected -- for `check --output r.json` that
@@ -3165,14 +3223,14 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // treats an unconstructible backend: unable to fully validate
             // this one query is not the same as nothing being wrong with
             // the rest of the file. See #209, item 4.
-            let parsed = match parse_query_with_dialect(block, &dialect) {
+            let parsed = match parse_query_with_dialect(&block.text, &dialect) {
                 Ok(p) => p,
                 Err(e) => {
                     all_violations.push(QueryViolation {
                         query_name: String::new(),
                         rule_id: Cow::Borrowed("SC-PARSE01"),
                         severity: parse_severities.unparseable,
-                        message: format!("{query_file}: failed to parse query: {e}"),
+                        message: format!("{}: failed to parse query: {e}", block.origin()),
                     });
                     continue;
                 }
@@ -3185,7 +3243,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                         rule_id: Cow::Borrowed("SC-PARSE02"),
                         severity: parse_severities.unanalyzable,
                         message: format!(
-                            "{query_file}: failed to analyze query '{}': {e}",
+                            "{}: failed to analyze query '{}': {e}",
+                            block.origin(),
                             parsed.annotations.name
                         ),
                     });
@@ -3196,7 +3255,22 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             query_names.push(analyzed.name.clone());
             query_file_by_name.insert(analyzed.name.clone(), query_file.clone());
 
-            let violations = lint_query(&engine, &parsed, &analyzed, &catalog, dialect);
+            let violations = match query_rule_violations(&engine, &parsed, &analyzed, &catalog, dialect) {
+                Ok(violations) => violations,
+                Err(e) => {
+                    all_violations.push(QueryViolation {
+                        query_name: parsed.annotations.name.clone(),
+                        rule_id: Cow::Borrowed("SC-PARSE02"),
+                        severity: parse_severities.unanalyzable,
+                        message: format!(
+                            "{}: failed to lint query '{}': {e}",
+                            block.origin(),
+                            parsed.annotations.name
+                        ),
+                    });
+                    Vec::new()
+                }
+            };
             for (v, sev) in violations {
                 all_violations.push(QueryViolation {
                     query_name: analyzed.name.clone(),
@@ -4392,6 +4466,7 @@ fn report_rust_format_outcome(
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared::split_query_blocks;
     use super::*;
 
     /// A real tool that finds a genuine problem must make
@@ -4566,7 +4641,7 @@ mod tests {
     }
 
     #[test]
-    fn test_split_query_file_basic() {
+    fn test_split_query_blocks_basic() {
         let content = "\
 -- name: GetUser :one
 SELECT * FROM users WHERE id = $1;
@@ -4574,14 +4649,16 @@ SELECT * FROM users WHERE id = $1;
 -- name: ListUsers :many
 SELECT * FROM users;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 2);
-        assert!(blocks[0].contains("GetUser"));
-        assert!(blocks[1].contains("ListUsers"));
+        assert_eq!(blocks[0].0, 1);
+        assert!(blocks[0].1.contains("GetUser"));
+        assert_eq!(blocks[1].0, 4);
+        assert!(blocks[1].1.contains("ListUsers"));
     }
 
     #[test]
-    fn test_split_query_file_with_preamble() {
+    fn test_split_query_blocks_with_preamble() {
         let content = "\
 -- This is a comment at the top
 -- Another comment
@@ -4589,26 +4666,28 @@ SELECT * FROM users;
 -- name: GetUser :one
 SELECT * FROM users WHERE id = $1;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 1);
-        assert!(blocks[0].contains("GetUser"));
+        assert_eq!(blocks[0].0, 4);
+        assert!(blocks[0].1.contains("GetUser"));
     }
 
     #[test]
-    fn test_split_query_file_at_annotation() {
+    fn test_split_query_blocks_at_annotation() {
         let content = "\
 -- @name GetUser :one
 SELECT * FROM users WHERE id = $1;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 1);
-        assert!(blocks[0].contains("GetUser"));
+        assert_eq!(blocks[0].0, 1);
+        assert!(blocks[0].1.contains("GetUser"));
     }
 
     #[test]
-    fn test_split_query_file_empty() {
+    fn test_split_query_blocks_empty() {
         let content = "-- just a comment\n";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 0);
     }
 
@@ -6269,6 +6348,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: Some(output_dir.to_string_lossy().into_owned()),
             gen_config: None,
             type_overrides: None,
@@ -6481,6 +6561,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "rust-sqlx".to_string(),
@@ -6590,6 +6671,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "rust-sqlx".to_string(),
@@ -6803,6 +6885,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "sqlx".to_string(),
@@ -6975,6 +7058,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: Some(dir.path().to_string_lossy().into_owned()),
             gen_config: None,
             type_overrides: None,
@@ -7024,6 +7108,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "rust-sqlx-typo".to_string(),
@@ -7210,6 +7295,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "ruby-pg".to_string(),
@@ -7434,7 +7520,7 @@ backend = \"rust-sqlx\"
         )
         .unwrap();
         // Real content, but every line is a plain comment -- zero `-- name:`
-        // / `-- @name` blocks come out of `split_query_file`, and
+        // / `-- @name` blocks come out of `split_query_blocks`, and
         // `has_unannotated_sql` does not treat a comment-only file as
         // unannotated SQL, so this reaches the SC-PRV10 check rather than
         // the hard config error `has_unannotated_sql` would raise for real
@@ -7604,6 +7690,7 @@ backend = \"rust-sqlx\"
                 migration_format: MigrationFormat::Plain,
                 schema: Vec::new(),
                 queries: Vec::new(),
+                fragments: Vec::new(),
                 output: None,
                 gen_config: Some(GenTargets::Array(vec![GenTarget {
                     backend: "rust-sqlx-typo".to_string(),
@@ -7658,6 +7745,7 @@ backend = \"rust-sqlx\"
                     options: std::collections::HashMap::new(),
                 }])),
                 type_overrides: None,
+                fragments: Vec::new(),
             },
             std::path::Path::new("proj"),
             scythe_lint::Severity::Error,

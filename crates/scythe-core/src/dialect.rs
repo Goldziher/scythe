@@ -10,14 +10,26 @@ pub enum SqlDialect {
     Snowflake,
 }
 
-/// Engine names that are PostgreSQL or speak its wire protocol and SQL
-/// (CockroachDB). `duckdb` and `redshift` parse as PostgreSQL but are not here:
-/// they lack PostgreSQL features such as `json_agg`.
-const POSTGRESQL_ENGINES: [&str; 5] = ["postgresql", "postgres", "pg", "cockroachdb", "crdb"];
+/// Engines that parse as PostgreSQL without being PostgreSQL or wire-compatible with
+/// it: they lack PostgreSQL features such as `json_agg`.
+const POSTGRESQL_PARSING_ONLY_ENGINES: [&str; 2] = ["duckdb", "redshift"];
+
+/// Every engine name that parses as [`SqlDialect::PostgreSQL`]: PostgreSQL and its
+/// wire-compatible engines plus `duckdb` and `redshift`. These are the engines whose
+/// queries take `$N` placeholders.
+pub const POSTGRESQL_DIALECT_ENGINES: [&str; 7] = [
+    "postgresql",
+    "postgres",
+    "pg",
+    "cockroachdb",
+    "crdb",
+    "duckdb",
+    "redshift",
+];
 
 /// Whether `engine` is PostgreSQL proper or a wire-compatible engine.
 pub fn is_postgresql_engine(engine: &str) -> bool {
-    POSTGRESQL_ENGINES.contains(&engine)
+    POSTGRESQL_DIALECT_ENGINES.contains(&engine) && !POSTGRESQL_PARSING_ONLY_ENGINES.contains(&engine)
 }
 
 impl SqlDialect {
@@ -38,10 +50,9 @@ impl SqlDialect {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
-            name if is_postgresql_engine(name) => Some(Self::PostgreSQL),
+            name if POSTGRESQL_DIALECT_ENGINES.contains(&name) => Some(Self::PostgreSQL),
             "mysql" | "mariadb" => Some(Self::MySQL),
             "sqlite" | "sqlite3" => Some(Self::SQLite),
-            "duckdb" | "redshift" => Some(Self::PostgreSQL),
             "mssql" | "sqlserver" | "tsql" => Some(Self::MsSql),
             "oracle" => Some(Self::Oracle),
             "snowflake" => Some(Self::Snowflake),
@@ -118,6 +129,13 @@ mod tests {
     fn test_from_str_mariadb() {
         assert_eq!(SqlDialect::from_str("mariadb"), Some(SqlDialect::MySQL));
         assert_eq!(SqlDialect::from_str("MariaDB"), Some(SqlDialect::MySQL));
+    }
+
+    #[test]
+    fn every_postgresql_dialect_engine_parses_as_postgresql() {
+        for engine in POSTGRESQL_DIALECT_ENGINES {
+            assert_eq!(SqlDialect::from_str(engine), Some(SqlDialect::PostgreSQL), "{engine}");
+        }
     }
 
     #[test]

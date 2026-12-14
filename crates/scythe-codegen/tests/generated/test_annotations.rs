@@ -6655,3 +6655,205 @@ fn test_returns_one() {
         }
     }
 }
+
+#[test]
+fn test_variants_order_by_allowlist() {
+    // From: testing_data/annotations/variants/01_order_by_allowlist.json
+    // "@variants selects ORDER BY column and direction from an allowlist; every combination has the same row type, and only backends with run-time SQL selection generate code"
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email | created_at\n-- @variants dir = ASC | DESC\nSELECT id, email FROM users ORDER BY {{order}} {{dir}};";
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
+
+    assert_eq!(analyzed.name, "ListUsers", "query name");
+    assert_eq!(analyzed.command.to_string(), "many", "query command");
+    assert_eq!(analyzed.columns.len(), 2, "column count");
+    assert_eq!(analyzed.columns[0].name, "id", "column name");
+    assert_eq!(analyzed.columns[0].neutral_type, "int32", "column neutral_type for id");
+    assert!(!analyzed.columns[0].nullable, "column nullable for id");
+    assert_eq!(analyzed.columns[1].name, "email", "column name");
+    assert_eq!(
+        analyzed.columns[1].neutral_type, "string",
+        "column neutral_type for email"
+    );
+    assert!(!analyzed.columns[1].nullable, "column nullable for email");
+
+    // Codegen verification: every backend that supports this fixture's engine
+    // should produce valid output. The list below is derived at generation
+    // time from the fixture's engine via the real `get_backend` registry, so
+    // every entry here is expected to construct -- a construction failure
+    // below is a real regression, not an expected engine mismatch. See #156.
+    let engine = "postgresql";
+    let all_backends = [
+        "rust-sqlx",
+        "rust-tokio-postgres",
+        "python-psycopg3",
+        "python-asyncpg",
+        "typescript-postgres",
+        "typescript-pg",
+        "typescript-kysely",
+        "go-pgx",
+        "java-jdbc",
+        "java-r2dbc",
+        "kotlin-exposed",
+        "kotlin-jdbc",
+        "kotlin-r2dbc",
+        "csharp-npgsql",
+        "elixir-postgrex",
+        "elixir-ecto",
+        "ruby-pg",
+        "php-pdo",
+        "php-amphp",
+    ];
+    for backend_name in &all_backends {
+        let backend = match scythe_codegen::get_backend(backend_name, engine) {
+            Ok(b) => b,
+            Err(e) => panic!(
+                "backend {} failed to construct for engine {} in fixture {}: {}",
+                backend_name, engine, "variants_order_by_allowlist", e
+            ),
+        };
+        let declared_codegen_failure: Option<&str> = match *backend_name {
+            "csharp-npgsql" => Some("@variants is not supported by backend 'csharp-npgsql'"),
+            "elixir-ecto" => Some("@variants is not supported by backend 'elixir-ecto'"),
+            "elixir-postgrex" => Some("@variants is not supported by backend 'elixir-postgrex'"),
+            "go-pgx" => Some("@variants is not supported by backend 'go-pgx'"),
+            "java-jdbc" => Some("@variants is not supported by backend 'java-jdbc'"),
+            "java-r2dbc" => Some("@variants is not supported by backend 'java-r2dbc'"),
+            "kotlin-exposed" => Some("@variants is not supported by backend 'kotlin-exposed'"),
+            "kotlin-jdbc" => Some("@variants is not supported by backend 'kotlin-jdbc'"),
+            "kotlin-r2dbc" => Some("@variants is not supported by backend 'kotlin-r2dbc'"),
+            "php-amphp" => Some("@variants is not supported by backend 'php-amphp'"),
+            "php-pdo" => Some("@variants is not supported by backend 'php-pdo'"),
+            "python-asyncpg" => Some("@variants is not supported by backend 'python-asyncpg'"),
+            "python-psycopg3" => Some("@variants is not supported by backend 'python-psycopg3'"),
+            "ruby-pg" => Some("@variants is not supported by backend 'ruby-pg'"),
+            "rust-sqlx" => Some("@variants is not supported by backend 'rust-sqlx'"),
+            "rust-tokio-postgres" => Some("@variants is not supported by backend 'rust-tokio-postgres'"),
+            "typescript-kysely" => Some("@variants is not supported by backend 'typescript-kysely'"),
+            "typescript-postgres" => Some("@variants is not supported by backend 'typescript-postgres'"),
+            _ => None,
+        };
+        match scythe_codegen::generate_with_backend(&analyzed, &*backend) {
+            Ok(generated) => {
+                if let Some(expected_message) = declared_codegen_failure {
+                    panic!(
+                        "backend {} was declared under expected.codegen_errors to fail codegen for fixture {} (declared message {:?}), but codegen succeeded -- delete the stale entry",
+                        backend_name, "variants_order_by_allowlist", expected_message
+                    );
+                }
+                let preamble = backend.file_preamble();
+                let header = backend.file_header();
+                let mut body = String::new();
+                if header.is_empty() {
+                    body.push_str("#![allow(dead_code, unused_imports)]\n");
+                } else {
+                    body.push_str(&header);
+                    body.push('\n');
+                }
+                if let Some(ref s) = generated.enum_def {
+                    body.push_str(s);
+                    body.push('\n');
+                }
+                for def in &generated.nested_struct_defs {
+                    body.push_str(&def.code);
+                    body.push('\n');
+                }
+                if let Some(ref s) = generated.model_struct {
+                    body.push_str(s);
+                    body.push('\n');
+                }
+                if let Some(ref s) = generated.row_struct {
+                    body.push_str(s);
+                    body.push('\n');
+                }
+                if let Some(ref s) = generated.query_fn {
+                    body.push_str(s);
+                    body.push('\n');
+                }
+                let code = scythe_codegen::provenance::assemble_file(
+                    &preamble,
+                    &scythe_codegen::provenance::header_line(
+                        &*backend,
+                        env!("CARGO_PKG_VERSION"),
+                        engine,
+                        "sch1:0123456789abcdef",
+                        "q1:fedcba9876543210",
+                    ),
+                    &body,
+                );
+                if body.lines().count() > 1 {
+                    // Only validate Rust syntax with syn for Rust backends
+                    if matches!(
+                        *backend_name,
+                        "rust-sqlx" | "rust-tokio-postgres" | "rust-tiberius" | "rust-sibyl"
+                    ) {
+                        assert!(
+                            syn::parse_file(&code).is_ok(),
+                            "backend {} generated invalid Rust for {}",
+                            backend_name,
+                            "variants_order_by_allowlist"
+                        );
+                    } else {
+                        // Structural validation for non-Rust backends
+                        let errors = scythe_codegen::validation::validate_structural(&code, backend_name);
+                        assert!(
+                            errors.is_empty(),
+                            "backend {} structural validation failed for {}: {:?}",
+                            backend_name,
+                            "variants_order_by_allowlist",
+                            errors
+                        );
+                    }
+                }
+                assert!(
+                    generated.row_struct.is_some() || generated.model_struct.is_some(),
+                    "backend {} should produce a struct for {}",
+                    backend_name,
+                    "variants_order_by_allowlist"
+                );
+                assert!(
+                    generated.query_fn.is_some(),
+                    "backend {} should produce query_fn for {}",
+                    backend_name,
+                    "variants_order_by_allowlist"
+                );
+                if *backend_name == "typescript-pg" {
+                    let actual = generated.query_fn.clone().unwrap_or_default();
+                    assert!(
+                        normalize_whitespace(&actual).contains(&normalize_whitespace(
+                            "ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)}"
+                        )),
+                        "backend {} query_fn mismatch for {}\n--- expected (substring) ---\n{}\n--- actual ---\n{}",
+                        backend_name,
+                        "variants_order_by_allowlist",
+                        "ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)}",
+                        actual
+                    );
+                }
+            }
+            Err(e) => match declared_codegen_failure {
+                Some(expected_message) => {
+                    let message = e.to_string();
+                    assert!(
+                        message.contains(expected_message),
+                        "backend {} codegen error for fixture {} did not match the declared expected.codegen_errors message\n--- expected (substring) ---\n{}\n--- actual ---\n{}",
+                        backend_name,
+                        "variants_order_by_allowlist",
+                        expected_message,
+                        message
+                    );
+                }
+                None => panic!(
+                    "backend {} failed to generate code for engine {} in fixture {}: {}",
+                    backend_name, engine, "variants_order_by_allowlist", e
+                ),
+            },
+        }
+    }
+}

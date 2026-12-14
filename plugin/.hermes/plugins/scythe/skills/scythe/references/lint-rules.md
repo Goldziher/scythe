@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:68281f72e2fd87282c2da26d98223eb7f1cc0b5e45036483e4b8083cf9b29b27
-Source-Hash: blake3:f1ad2b1a5c9701f8ef8e9ffb8963f66dc95a721c57a5df017a9e94920d1434f2
+Content-Hash: blake3:fc087f321124ad0ba831e5f910aaaf5da5960e4383686333c0db1d60fd21499f
+Source-Hash: blake3:c2bdf1e4684eeccb1c87dd32d8857bcc52d3bb4b4d056de8282b4b654679efc2
 Schema-Version: v1
 -->
 
@@ -164,5 +164,8 @@ Severity values: `"error"` (fails findings checks), `"warn"` (reports only), `"o
 ## Annotation spelling
 
 `SC-PARSE03` warns when an unrecognized annotation resembles a supported annotation.
+The supported annotations include `@fragment`, `@include` and `@variants`, so `-- @inlcude` and
+`-- @varients` get a suggestion instead of being read as custom annotations. The singular or plural of
+those three (`@variant`, `@fragments`, `@includes`) is taken as a custom annotation and not flagged.
 It belongs to the default registry (unlike SC-PARSE01/02), and can be configured
 through `[lint.rules]` or `[lint.categories]`.

@@ -1,6 +1,6 @@
 //! Regression tests for issue #204: a query file with real SQL content but
 //! no `-- name:`/`-- @name` annotation used to be silently reduced to zero
-//! query blocks by `split_query_file` -- `scythe generate` wrote an empty
+//! query blocks by `split_query_blocks` -- `scythe generate` wrote an empty
 //! (or incomplete) output file and exited 0, and `scythe check` reported
 //! "All queries valid." on a file `scythe audit` found real findings in.
 //!

@@ -3,6 +3,7 @@ use sqlparser::parser::Parser;
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 use crate::sql_scan::{LexOptions, code_mask, code_tokens, is_word_byte};
+use crate::variants::{self, VariantSpec};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -143,6 +144,33 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "nullable_elements",
 ];
 
+// Keywords read before the query parser runs (fragment expansion and `@variants`), so a
+// misspelling of one is as silent as a misspelled native keyword. They are only typo
+// candidates: [`is_known_annotation_keyword`] does not list them. `@end` is left out because
+// it is short enough to be within edit distance 2 of unrelated custom names (`id`, `and`).
+// The singular or plural of one (`@variant`, `@fragments`, `@includes`) is ordinary vocabulary
+// for a custom annotation, so it is never suggested. Neither is a name with another first
+// letter (`@exclude`, `@invariants`): a typo rarely changes it, and these are common words.
+const STRUCTURAL_KEYWORD_TYPO_CANDIDATES: &[&str] = &["fragment", "include", "variants"];
+
+/// Whether `keyword` (lowercased, without the `@`) is one of the annotation keywords the
+/// parser recognises natively, as opposed to a custom annotation.
+pub fn is_known_annotation_keyword(keyword: &str) -> bool {
+    KNOWN_ANNOTATION_KEYWORDS.contains(&keyword)
+}
+
+/// Read a `-- @keyword value` comment line as `(lowercased keyword, trimmed value)`, or `None`
+/// for any other line. The one reader of the annotation line shape: the query parser, fragment
+/// expansion and the CLI all use it.
+pub fn read_annotation(line: &str) -> Option<(String, &str)> {
+    let body = line.trim().strip_prefix("--")?.trim_start().strip_prefix('@')?;
+    let (keyword, value) = match body.find(char::is_whitespace) {
+        Some(position) => (&body[..position], body[position..].trim()),
+        None => (body, ""),
+    };
+    Some((keyword.to_ascii_lowercase(), value))
+}
+
 /// Maximum Levenshtein edit distance at which an unrecognised annotation name is flagged as a
 /// likely typo of a known keyword. Matches the threshold `scythe-codegen::backend_options` and
 /// `scythe-backend::manifest` already use for "did you mean" suggestions on unknown option/type
@@ -160,12 +188,21 @@ fn suggest_known_keyword(name: &str) -> Option<&'static str> {
     if KNOWN_ANNOTATION_KEYWORDS.contains(&name) {
         return None;
     }
+    let structural = STRUCTURAL_KEYWORD_TYPO_CANDIDATES
+        .iter()
+        .filter(|&&candidate| !is_number_variant(name, candidate) && name.chars().next() == candidate.chars().next());
     KNOWN_ANNOTATION_KEYWORDS
         .iter()
+        .chain(structural)
         .map(|&candidate| (candidate, annotation_levenshtein_distance(name, candidate)))
         .filter(|&(_, distance)| (1..=ANNOTATION_TYPO_DISTANCE_THRESHOLD).contains(&distance))
         .min_by_key(|&(_, distance)| distance)
         .map(|(candidate, _)| candidate)
+}
+
+// Whether `name` and `candidate` differ only by a trailing `s` (`variant` / `variants`).
+fn is_number_variant(name: &str, candidate: &str) -> bool {
+    name.strip_suffix('s').unwrap_or(name) == candidate.strip_suffix('s').unwrap_or(candidate)
 }
 
 /// Levenshtein edit distance between two strings, used by [`suggest_known_keyword`].
@@ -225,13 +262,34 @@ impl Annotations {
     }
 }
 
+/// The marker form of a query that declares `-- @variants`.
+///
+/// [`Query::sql`] and [`Query::stmt`] hold the first combination, so every
+/// consumer that does not care about variants sees an ordinary statement; this
+/// keeps what the analyzer needs to analyze every combination and what codegen
+/// needs to select among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantTemplate {
+    /// The declared variants, in declaration order.
+    pub specs: Vec<VariantSpec>,
+    /// The query SQL with `{{name}}` markers, as written (before dialect preprocessing).
+    pub raw_sql: String,
+    /// `raw_sql` as generated code runs it (see [`codegen_sql`]), markers intact.
+    pub sql: String,
+    /// The dialect `raw_sql` is lexed and parsed under.
+    pub dialect: SqlDialect,
+}
+
 #[derive(Debug)]
 pub struct Query {
     pub name: String,
     pub command: QueryCommand,
+    /// The SQL generated code runs; for a variant query, its first combination.
     pub sql: String,
     pub stmt: sqlparser::ast::Statement,
     pub annotations: Annotations,
+    /// Set when the query declares `-- @variants`.
+    pub variants: Option<VariantTemplate>,
 }
 
 /// Name of the custom annotation that names a query's row type (`-- @row UserRow`).
@@ -421,24 +479,11 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
 
     let mut sql_lines = Vec::new();
 
+    let annotations = crate::fragments::live_annotations(query_sql, *dialect);
     for (line_idx, line) in query_sql.lines().enumerate() {
         let line_no = line_idx + 1;
-        let trimmed = line.trim();
-
-        let annotation_body = if let Some(rest) = trimmed.strip_prefix("--") {
-            let rest = rest.trim_start();
-            rest.strip_prefix('@')
-        } else {
-            None
-        };
-
-        if let Some(body) = annotation_body {
-            let (keyword, value) = match body.find(|c: char| c.is_whitespace()) {
-                Some(pos) => (&body[..pos], body[pos..].trim()),
-                None => (body, ""),
-            };
-
-            match keyword.to_ascii_lowercase().as_str() {
+        if let Some((keyword, value)) = annotations.get(line_idx).cloned().flatten() {
+            match keyword.as_str() {
                 "name" => {
                     name = Some(value.to_string());
                 }
@@ -559,14 +604,16 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
         return Err(ScytheError::syntax("empty SQL body"));
     }
 
-    let parse_sql = preprocess_for_parse(&sql, dialect);
-    let sql = match dialect {
-        SqlDialect::Oracle => parse_sql.clone(),
-        SqlDialect::MsSql => convert_mssql_placeholders(&sql),
-        _ => sql,
+    let variant_specs = variants::parse_specs(&custom).map_err(|error| error.in_query(&name))?;
+    variants::validate_markers(&sql, *dialect, &variant_specs).map_err(|error| error.in_query(&name))?;
+    let (first_sql, variant_info) = if variant_specs.is_empty() {
+        (sql, None)
+    } else {
+        let parts = variant_template(&name, &command, &optional_params, sql, dialect, variant_specs)?;
+        (parts.first_sql, Some(parts.template))
     };
 
-    let stmt = parse_single_statement(&parse_sql, dialect)?;
+    let (sql, stmt) = parse_sql_statement(&first_sql, dialect)?;
 
     let annotations = Annotations {
         name: name.clone(),
@@ -588,6 +635,7 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
         sql,
         stmt,
         annotations,
+        variants: variant_info,
     })
 }
 
@@ -724,6 +772,76 @@ fn preprocess_for_parse(sql: &str, dialect: &SqlDialect) -> String {
         SqlDialect::PostgreSQL => preprocess_postgres_sql(sql),
         _ => sql.to_string(),
     }
+}
+
+// A variant query's marker template together with its first combination.
+struct VariantParts {
+    template: VariantTemplate,
+    first_sql: String,
+}
+
+// Validate a query's `@variants` against its SQL and build its template.
+//
+// `:batch` and `:grouped` queries are rejected: a batch replays one statement
+// per item and a grouped query folds rows by a fixed column set, and neither
+// has a place to choose between statements. `@optional` is rejected too: it
+// rewrites predicates of the one statement the analyzer sees, which a
+// template whose text differs per combination has no single form of.
+fn variant_template(
+    query_name: &str,
+    command: &QueryCommand,
+    optional_params: &[String],
+    sql: String,
+    dialect: &SqlDialect,
+    specs: Vec<VariantSpec>,
+) -> Result<VariantParts, ScytheError> {
+    if matches!(command, QueryCommand::Batch | QueryCommand::Grouped) {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@variants cannot be combined with `@returns :{command}`: that command has a single fixed statement"
+        ))
+        .in_query(query_name));
+    }
+    if !optional_params.is_empty() {
+        return Err(ScytheError::invalid_annotation(
+            "@variants cannot be combined with @optional: the optional rewrite is applied to one fixed statement, \
+             and a variant query has one statement per combination. Write one query per case instead",
+        )
+        .in_query(query_name));
+    }
+    let first_sql = variants::expand(&sql, *dialect, &specs, &vec![0; specs.len()]);
+    Ok(VariantParts {
+        first_sql,
+        template: VariantTemplate {
+            sql: codegen_sql(&sql, dialect),
+            raw_sql: sql,
+            specs,
+            dialect: *dialect,
+        },
+    })
+}
+
+/// The SQL text generated code runs: `sql` with the dialect's placeholder
+/// syntax normalized (Oracle `:N` and MSSQL `@pN` become `$N`).
+pub fn codegen_sql(sql: &str, dialect: &SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Oracle => preprocess_oracle_sql(sql),
+        SqlDialect::MsSql => convert_mssql_placeholders(sql),
+        _ => sql.to_string(),
+    }
+}
+
+/// Parse one SQL statement under `dialect`, returning the SQL text generated
+/// code runs (see [`codegen_sql`]) alongside the statement.
+///
+/// The text handed to sqlparser is not always the codegen text: PostgreSQL's
+/// `ON CONFLICT (cols) WHERE ...` and MSSQL's `OUTPUT` clause are lifted out
+/// for the parser and stay in the codegen text.
+pub fn parse_sql_statement(
+    sql: &str,
+    dialect: &SqlDialect,
+) -> Result<(String, sqlparser::ast::Statement), ScytheError> {
+    let stmt = parse_statement(sql, dialect)?;
+    Ok((codegen_sql(sql, dialect), stmt))
 }
 
 /// Strip the `WHERE …` predicate that PostgreSQL allows between
@@ -1030,6 +1148,52 @@ mod tests {
     }
 
     #[test]
+    fn read_annotation_splits_keyword_and_value() {
+        let cases = [
+            ("-- @name GetUsers", Some(("name", "GetUsers"))),
+            ("   --   @Returns   :many  ", Some(("returns", ":many"))),
+            ("-- @end", Some(("end", ""))),
+            ("-- @param $1 id: the id", Some(("param", "$1 id: the id"))),
+            ("-- plain comment", None),
+            ("SELECT 1 -- @name X", None),
+        ];
+        for (line, expected) in cases {
+            let expected = expected.map(|(keyword, value)| (keyword.to_string(), value));
+            assert_eq!(read_annotation(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn known_annotation_keywords_exclude_custom_ones() {
+        for keyword in ["name", "returns", "param", "optional", "type", "nullable_elements"] {
+            assert!(is_known_annotation_keyword(keyword), "{keyword}");
+        }
+        for keyword in ["http", "variants", "fragment", "include", "end", "Name"] {
+            assert!(!is_known_annotation_keyword(keyword), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn misspelled_structural_keywords_get_a_suggestion() {
+        let cases = [
+            ("inlcude", Some("include")),
+            ("varients", Some("variants")),
+            ("fragmnt", Some("fragment")),
+            ("include", None),
+            ("variants", None),
+            ("fragment", None),
+            ("variant", None),
+            ("fragments", None),
+            ("includes", None),
+            ("exclude", None),
+            ("invariants", None),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(suggest_known_keyword(name), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn test_basic_parse() {
         let input = "-- @name GetUsers\n-- @returns :many\nSELECT * FROM users;";
         let q = parse(input).unwrap();
@@ -1250,6 +1414,28 @@ SELECT id, name, email FROM users WHERE id = $1";
         assert!(q.annotations.nullable_overrides.is_empty());
         assert!(q.annotations.optional_params.is_empty());
         assert!(q.annotations.nonnull_overrides.is_empty());
+    }
+
+    /// A misspelled `@include` or `@variants` survives expansion as a custom annotation, so it
+    /// must carry a suggestion for the lint warning.
+    #[test]
+    fn test_misspelled_structural_annotations_are_flagged() {
+        let input = "-- @name GetUser
+-- @returns :one
+-- @inlcude visible
+-- @varients order = a | b
+SELECT id FROM users";
+        let q = parse(input).unwrap();
+        let suggestions: Vec<(&str, Option<&str>)> = q
+            .annotations
+            .custom
+            .iter()
+            .map(|annotation| (annotation.name.as_str(), annotation.suggested_keyword.as_deref()))
+            .collect();
+        assert_eq!(
+            suggestions,
+            vec![("inlcude", Some("include")), ("varients", Some("variants"))]
+        );
     }
 
     /// A genuinely consumer-defined annotation vocabulary (`@http`, `@http_auth`, ...) must not

@@ -1,4 +1,5 @@
 use crate::parser::{CustomAnnotation, QueryCommand};
+use crate::variants::VariantSpec;
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -60,6 +61,15 @@ pub struct AnalyzedQuery {
     /// field existed keep deserializing.
     #[cfg_attr(feature = "serde", serde(default))]
     pub weak_params: Vec<WeakParam>,
+    /// The `-- @variants` the query declares, empty for an ordinary query.
+    ///
+    /// When non-empty, `sql` is the template whose `{{name}}` markers a backend
+    /// replaces with the option chosen for the same-named variant, and every
+    /// combination has been analyzed to the identical `columns` and `params`.
+    ///
+    /// `#[serde(default)]` for the same reason as `nested_structs`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub variants: Vec<VariantSpec>,
 }
 
 /// A parameter whose type is a guess: the only evidence for it is the default

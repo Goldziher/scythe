@@ -1,0 +1,112 @@
+{
+  "category": "annotations/variants",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "@variants selects ORDER BY column and direction from an allowlist; every combination has the same row type, and only backends with run-time SQL selection generate code",
+  "expected": {
+    "codegen_errors": {
+      "csharp-npgsql": {
+        "message_contains": "@variants is not supported by backend 'csharp-npgsql'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "elixir-ecto": {
+        "message_contains": "@variants is not supported by backend 'elixir-ecto'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "elixir-postgrex": {
+        "message_contains": "@variants is not supported by backend 'elixir-postgrex'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "go-pgx": {
+        "message_contains": "@variants is not supported by backend 'go-pgx'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "java-jdbc": {
+        "message_contains": "@variants is not supported by backend 'java-jdbc'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "java-r2dbc": {
+        "message_contains": "@variants is not supported by backend 'java-r2dbc'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "kotlin-exposed": {
+        "message_contains": "@variants is not supported by backend 'kotlin-exposed'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "kotlin-jdbc": {
+        "message_contains": "@variants is not supported by backend 'kotlin-jdbc'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "kotlin-r2dbc": {
+        "message_contains": "@variants is not supported by backend 'kotlin-r2dbc'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "php-amphp": {
+        "message_contains": "@variants is not supported by backend 'php-amphp'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "php-pdo": {
+        "message_contains": "@variants is not supported by backend 'php-pdo'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "python-asyncpg": {
+        "message_contains": "@variants is not supported by backend 'python-asyncpg'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "python-psycopg3": {
+        "message_contains": "@variants is not supported by backend 'python-psycopg3'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "ruby-pg": {
+        "message_contains": "@variants is not supported by backend 'ruby-pg'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "rust-sqlx": {
+        "message_contains": "@variants is not supported by backend 'rust-sqlx'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "rust-tokio-postgres": {
+        "message_contains": "@variants is not supported by backend 'rust-tokio-postgres'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "typescript-kysely": {
+        "message_contains": "@variants is not supported by backend 'typescript-kysely'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      },
+      "typescript-postgres": {
+        "message_contains": "@variants is not supported by backend 'typescript-postgres'",
+        "reason": "SQL variants are selected at run time by a lookup table, which only the TypeScript and JavaScript backends over pg, mysql2, sqlite, duckdb and snowflake emit"
+      }
+    },
+    "generated_code": {
+      "typescript-pg": {
+        "query_fn": "ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)}"
+      }
+    },
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "email",
+          "nullable": false,
+          "type": "string"
+        }
+      ],
+      "command": "many",
+      "name": "ListUsers"
+    },
+    "success": true
+  },
+  "name": "variants_order_by_allowlist",
+  "query_sql": "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email | created_at\n-- @variants dir = ASC | DESC\nSELECT id, email FROM users ORDER BY {{order}} {{dir}};",
+  "schema_sql": [
+    "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "variants", "order_by"]
+}

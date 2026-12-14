@@ -42,6 +42,18 @@ A statement is recognised by its leading keywords, so a syntax error in the rest
 
 Inline `-- scythe-audit: ignore[...]` annotations attach to the next statement the audit read, in file order, and the statement must start on the next code line, at its first code byte: comment-only lines (`--` lines and `/* ... */` blocks) may sit between the annotation and the statement, but one inside a multi-line statement, a line that ends an earlier statement before the annotated one starts, or a blank line between them, suppresses nothing. Statements are numbered as the parser reads them, so an empty statement (`;;`), a `;` inside a string, comment or `$$ ... $$` body (a `DO` block is one statement), a statement that failed to parse, and a dialect's own quoting cannot move an annotation onto the wrong statement. An annotation line inside a string or a dollar-quoted body is part of that text, not an annotation. Where a dialect's quoting decides which text is a string or comment, the audited dialect's rules apply: backslash escapes in MySQL strings, `#` comments and backtick identifiers in MySQL (where `--` opens a comment only before whitespace), `[...]` identifiers in SQL Server and SQLite.
 
+## Fragments and variants
+
+Query files that use [`-- @fragment` / `-- @include`](/guide/annotations/#fragment-and-include) are audited
+after expansion, so the rules see the SQL each query runs: a fragment's SQL is examined once per query
+that includes it, and the `fragments` files of a `[[sql]]` block are read. A query that declares
+`-- @variants` is audited on every combination, so a finding that only one option produces (a table
+name that is a PII table, a `FOR UPDATE` lock) is not missed. A finding every combination produces is
+reported once; one that only some produce carries `(variant: <combination>)` in its message. A finding
+reports the line of the statement in the file as written. With explicit files (`scythe audit queries.sql fragments.sql`), fragments defined in any
+of the files are visible to all of them; files of different `[[sql]]` blocks may define the same fragment name, as for `scythe lint`. An unknown fragment or a bad `-- @include` stops the audit with the
+file and line, because the query cannot be examined.
+
 ## Cluster-scope gate
 
 `scythe audit --cluster-scope <file>...` is a fail-closed gate for planned PostgreSQL schema

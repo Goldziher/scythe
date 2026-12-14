@@ -456,6 +456,148 @@ SELECT id, name FROM users WHERE id = $1;
 
 In Rust, this generates `#[deprecated(note = "Use GetUserV2 instead")]` on the function.
 
+## @fragment and @include
+
+A fragment is a named piece of SQL that several queries share, such as a tenant filter or a soft-delete
+predicate. `-- @include` pastes it into a query before the query is analyzed, so the generated code sees
+ordinary SQL.
+
+```sql
+-- @fragment tenant_scope(@tenant)
+tenant_id = @tenant AND deleted_at IS NULL
+-- @end
+
+-- @name ListOrders
+-- @returns :many
+SELECT id, total FROM orders
+WHERE status = $1 AND
+-- @include tenant_scope
+;
+```
+
+`ListOrders` is analyzed as `... WHERE status = $1 AND tenant_id = $2 AND deleted_at IS NULL`, and the
+generated function takes `status` and `tenant`.
+
+- A fragment is `-- @fragment name(@a, @b)` up to `-- @end`. The body holds SQL, plain comments and
+  `-- @include` lines. The parameter list is optional for a fragment without parameters. Any other
+  `-- @word` line (`@name`, `@returns`, `@param`, `@variants`, a custom annotation, ...) is an error
+  naming the fragment and the line: after expansion it would be an annotation of every query that
+  includes the fragment. Write a note as a plain `-- comment`.
+- `-- @include name` goes on its own line, inside the query. A `-- @fragment`, `-- @end` or
+  `-- @include` line inside a block comment or a multi-line string literal is text, not an annotation.
+- Fragments are visible to every query file of the `[[sql]]` block when they sit in a query file, and
+  to all blocks that list the file under `fragments = [...]` (see [Configuration](/guide/configuration/)).
+- A fragment may include other fragments. Cycles, unknown names and duplicate names are errors, and an
+  error names the file and line of the include (or of the fragment definition).
+- Named parameters (`@tenant`) are renumbered to the next free `$N` after the query's own placeholders
+  and its `-- @param $N name` lines. The same name always maps to the same `$N`, and a name matching a
+  `@param $N name` takes that number, so a query and its fragments can share a parameter.
+- A body must not use `$N` placeholders. A declared parameter that the body does not use is an error.
+- Parameters are supported for every engine that takes `$N` placeholders: `postgresql` (`postgres`,
+  `pg`), `cockroachdb` (`crdb`), `redshift` and `duckdb`. On other engines a fragment with parameters is rejected at the include; a
+  fragment without parameters works on every engine.
+- A file listed under both `queries` and `fragments` is read once. A file listed only under `fragments`
+  may hold nothing but definitions: a query block in it is an error naming the file and line.
+- `scythe check` and `scythe lint` report an unknown fragment or a bad `-- @include` as an `SC-PARSE01`
+  finding, naming the file and line once, and keep checking the remaining queries. An error in a
+  fragment definition (a duplicate name, a cycle, an unclosed fragment, an unused parameter, a fragment that
+  expands to more than 256 KiB or nests includes more than 16 levels deep) stops
+  `generate`, `lint` and `audit` with the file and line of the definition. `scythe check` reports it as
+  an `SC-PARSE01` finding too, skips the queries of that `[[sql]]` block (none can be expanded) and
+  carries on with the other blocks and the report, so `--output` still gets its file. The skipped block
+  prints `skipped: fragment definition error.` instead of "All queries valid.", whatever severity
+  `SC-PARSE01` has, and is not verified with `--database-url`.
+- `scythe audit` expands fragments before running the security rules, so each query is examined as it
+  runs, and audits every combination of a `-- @variants` query. Findings carry the lines of the
+  file as written. An unknown fragment or a bad `-- @include` stops the audit with the file and line.
+- `scythe lint queries.sql fragments.sql` shares the fragments of every file given, like
+  `scythe audit`; a file named alone sees only its own fragments. When two of the files define the
+  same fragment name, each file with queries sees its own fragments and those of the files without
+  queries; a name defined in two files that one query would see is an `SC-PARSE01` finding on that file.
+- `scythe fmt` formats a query file as plain SQL, including the fragment definitions in it, and does not
+  read the files under `fragments`.
+- Style linting with sqruff reads the query file as written, so a file with `-- @include` lines can
+  report style findings on the unexpanded text.
+
+## @variants
+
+`-- @variants` selects an identifier, such as an `ORDER BY` column, a sort direction, a lock mode or a
+table name, from a fixed list when the query runs. The caller never supplies SQL text.
+
+```sql
+-- @name ListUsers
+-- @returns :many
+-- @variants order = id | email | created_at
+-- @variants dir = ASC | DESC
+SELECT id, email FROM users ORDER BY {{order}} {{dir}} LIMIT $1;
+```
+
+- `-- @variants name = option | option ...` declares at least two unique options. An option is plain SQL
+  words (`created_at`, `public.users`, `FOR UPDATE`): letters, digits and underscores joined by `.` or a
+  single space. Quotes, placeholders and other punctuation are rejected.
+- `{{name}}` marks where the option goes. Every marker needs a declaration and every declaration needs a
+  marker. Markers inside string literals, quoted identifiers and comments are left alone, in analysis,
+  in `check --database-url` and in generated code alike.
+- Every combination is analyzed. All combinations must return the same columns and take the same
+  parameters (types, nullability and positions), otherwise the query fails and names the
+  combination that differs. Parameter names may differ, as with `{{col}} = $1`; the first
+  combination's names are used.
+- At most 32 combinations (the product of the option counts). `@variants` cannot be combined with
+  `:batch`, `:grouped` or `@optional`.
+- The query rules of `scythe lint`, `scythe check` and `scythe generate --strict` run on every
+  combination. A finding that every combination produces is reported once; one that only some produce
+  is reported per combination with `(variant: order = email)` appended, so a rule that fires on a single
+  option is neither lost nor blamed on the whole query. `scythe audit` examines every combination too,
+  with the same reporting.
+- A variant becomes a function argument, so its name must differ, after case conversion, from the
+  other variants, from the query's parameters and from the connection argument of the backend
+  (`client`, `pool`, `db` or `conn`). Two queries in one output file must not produce the same
+  `QUERY_VARIANT` function name.
+- An error in a variant declaration or in one combination names the file and the first line of the query.
+
+The generated function takes one union-typed argument per variant and picks the SQL with a module-level
+function that returns the fixed text of the matching option and throws on any other value, so no caller
+input is concatenated:
+
+```ts
+function LIST_USERS_ORDER(key: "id" | "email" | "created_at"): string {
+  switch (key) {
+    case "id":
+      return "id";
+    case "email":
+      return "email";
+    case "created_at":
+      return "created_at";
+    default:
+      throw new Error("scythe: invalid order value");
+  }
+}
+// LIST_USERS_DIR is generated the same way
+
+export async function listUsers(
+  client: Queryable,
+  order: "id" | "email" | "created_at",
+  dir: "ASC" | "DESC",
+  limit: number,
+) { /* SELECT ... ORDER BY ${LIST_USERS_ORDER(order)} ${LIST_USERS_DIR(dir)} LIMIT $1 */ }
+```
+
+The JavaScript output has the same functions without the types. A value outside the declared options,
+which only an untyped caller can pass, throws `Error("scythe: invalid <variant> value")` before the
+query runs.
+
+### Backends
+
+Variants are generated by the backends that build the SQL as a template literal:
+`typescript-pg` (also used for Redshift), `typescript-mysql2`, `typescript-better-sqlite3`,
+`typescript-node-sqlite`, `typescript-wasm-sqlite`, `typescript-duckdb` and `typescript-snowflake`, and
+their `javascript-*` forms. Every other backend rejects a query with `@variants` and names the backend in
+the error, for example `typescript-postgres` (its tagged template binds `${}` as a parameter),
+`typescript-kysely`, `typescript-mssql`, `typescript-oracledb` and all non-TypeScript backends. Write one
+query per variant for those.
+
+With `scythe check --database-url`, every combination is prepared against the database.
+
 ## Complete Example
 
 ```sql

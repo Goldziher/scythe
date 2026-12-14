@@ -19,6 +19,7 @@ mod scope;
 mod statements;
 mod type_conversion;
 mod types;
+mod variant_analysis;
 
 pub use helpers::{neutral_to_sql_label, strip_nullable};
 pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
@@ -149,7 +150,19 @@ fn param_type_overrides(
 ///
 /// A quoted column named `$1` (`"$1"`, or `` `$1` `` on MySQL) cannot take a
 /// `@type` override, because `@type $N` always targets the numbered parameter.
+///
+/// A query that declares `-- @variants` is analyzed once per combination, each
+/// as an ordinary static query, and every combination must produce the same
+/// columns and parameters; see [`variant_analysis::analyze_variants`].
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
+    match &query.variants {
+        Some(template) => variant_analysis::analyze_variants(catalog, query, template),
+        None => analyze_single(catalog, query),
+    }
+}
+
+/// Analyze `query` as one static statement.
+fn analyze_single(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
     if catalog.dialect() == SqlDialect::MySQL {
         reject_numbered_placeholders_as_identifiers(&query.name, &query.stmt)?;
     }
@@ -543,6 +556,7 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         nested_structs,
         row_name: query.annotations.row_name().map(str::to_string),
         weak_params,
+        variants: Vec::new(),
     })
 }
 

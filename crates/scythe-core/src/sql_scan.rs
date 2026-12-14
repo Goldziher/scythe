@@ -524,6 +524,21 @@ pub fn char_kinds(sql: &str, dialect: SqlDialect) -> Vec<SqlSpanKind> {
         .collect()
 }
 
+/// Whether `c` may continue an identifier: an ASCII letter, digit or `_`.
+pub(crate) fn is_identifier_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Whether `text` is an identifier every target language can spell: an ASCII
+/// letter or `_` followed by ASCII letters, digits and `_`.
+pub(crate) fn is_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(is_identifier_char)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +939,23 @@ mod tests {
         assert!(tokens[0].is_keyword(sql, "DROP"));
         assert!(!tokens[1].is_keyword(sql, "DROP"));
         assert!(tokens[0].is_name() && tokens[1].is_name() && !tokens[2].is_name());
+    }
+
+    #[test]
+    fn identifiers_start_with_a_letter_or_underscore() {
+        let cases = [
+            ("a", true),
+            ("_a1", true),
+            ("Order_By2", true),
+            ("", false),
+            ("1a", false),
+            ("a-b", false),
+            ("a b", false),
+            ("é", false),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(is_identifier(text), expected, "{text:?}");
+        }
     }
 
     fn opaque(sql: &str, dialect: SqlDialect) -> String {

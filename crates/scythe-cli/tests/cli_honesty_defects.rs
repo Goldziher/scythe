@@ -211,7 +211,7 @@ fn fmt_check_operational_failure_still_exits_one() {
 /// Before the fix: `has_unannotated_sql` returns `false` for this content
 /// (by design -- see its doc comment, "a comment-only file ... has nothing
 /// to silently drop"), so `run_check` never took the `has_unannotated_sql`
-/// error path at all; `split_query_file` then produced zero blocks for this
+/// error path at all; `split_query_blocks` then produced zero blocks for this
 /// file, and with nothing else in the config to raise an error-severity
 /// finding, `check` printed `[main] All queries valid.` to stderr and
 /// exited 0 -- a config whose entire query file never got recognised as

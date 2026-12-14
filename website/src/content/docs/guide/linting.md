@@ -34,6 +34,18 @@ Both invocation modes also resolve a database URL the same way `scythe inspect` 
 if one is found, connect and run the live `SC-INS*` checks alongside the static rules. If no URL
 resolves, the live checks are silently skipped — no error, no warning.
 
+### Fragments and variants
+
+`scythe lint` expands [`-- @include`](/guide/annotations/#fragment-and-include) before it runs the
+scythe rules, so they see the SQL each query runs, and reads the `fragments` files of the `[[sql]]` block.
+With explicit files, fragments defined in any file given are visible to all of them. A query that
+declares [`-- @variants`](/guide/annotations/#variants) is checked on every combination: a finding that
+every combination produces is reported once, and one that only some produce is reported per combination
+with `(variant: name = option)` appended. `scythe check` and `generate --strict` do the same. A bad
+include is an `SC-PARSE01` finding that names the file and line once; a variant error is reported at the
+first line of the query. sqruff reads the query file as written, `{{marker}}` and `-- @include` lines
+included.
+
 ## Scythe Rules
 
 ### Safety
