@@ -40,7 +40,7 @@ audit pipeline because they require live catalog state are implemented in the
 |---|---|---|
 | SC-INS01 missing-fk-index | 0001_unindexed_foreign_keys | `pg_constraint` + `pg_index` join, grouping FK columns and asserting a covering index: valid, not partial, btree or hash, with the FK columns as its first key columns in any order. |
 | SC-INS02 policy-exists-rls-disabled | 0007_policy_exists_rls_disabled | `pg_class` + `pg_policy` join filtering `NOT relrowsecurity`. Splinter's same shape. |
-| SC-INS03 duplicate-index | 0009_duplicate_index | `pg_indexes` group-by on `regexp_replace`-normalised `indexdef`, HAVING `count(*) > 1`. Splinter's same shape. |
+| SC-INS03 duplicate-index | 0009_duplicate_index | `pg_index` rows grouped by table, access method, key columns, operator classes, collations, options, uniqueness, expressions, predicate and storage parameters (not by name), HAVING `count(*) > 1`. Skips partition-inherited indexes and tables owned by an extension. Splinter's same shape. |
 | SC-INS04 no-primary-key | 0004_no_primary_key | `pg_class` WHERE no `pg_index.indisprimary` exists. Skips inheritance children (`pg_inherits`) and partitioned parents (`relkind = 'p'`). Splinter's same detection shape. |
 | SC-INS05 rls-enabled-no-policy | 0008_rls_enabled_no_policy | `pg_class` WHERE `relrowsecurity = true` AND no `pg_policy.polrelid` exists. Mirror of SC-INS02. Splinter's same shape. |
 | SC-INS06 multiple-permissive-policies | 0006_multiple_permissive_policies | `pg_policy` GROUP BY (schema, table, role via `unnest(polroles)`, command `polcmd`) HAVING `count(*) > 1` WHERE `polpermissive = true`. Public-role case handled via `'{0}'::oid[]` sentinel. |
