@@ -1,8 +1,8 @@
 //! Matcher `"policy_references_user_metadata"` — SC-RLS01.
 //!
 //! Takes no `matcher_args`. Fires on `CREATE POLICY` statements whose USING or
-//! WITH CHECK expression references `user_metadata` — Supabase's
-//! end-user-editable JWT claim bag. Trusting `user_metadata` for
+//! WITH CHECK expression references `user_metadata` — the end-user-editable
+//! JWT claim bag. Trusting `user_metadata` for
 //! authorization lets any signed-in user rewrite their own permissions; the
 //! safe path uses `app_metadata` (set only by server-side trusted code).
 //!
@@ -13,23 +13,18 @@
 //! `auth.jwt() -> 'user_metadata'` and
 //! `current_setting('request.jwt.claims') -> 'user_metadata'` shapes.
 
-use sqlparser::ast::{Expr, Statement};
+use sqlparser::ast::Statement;
 
+use crate::audit::policy_expr::mentions_user_metadata;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
-
-const USER_METADATA: &str = "user_metadata";
-
-fn expr_mentions_user_metadata(expr: &Expr) -> bool {
-    expr.to_string().to_ascii_lowercase().contains(USER_METADATA)
-}
 
 pub fn match_policy_references_user_metadata(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     let Statement::CreatePolicy(policy) = ctx.stmt else {
         return Vec::new();
     };
-    let mentions = policy.using.as_ref().is_some_and(expr_mentions_user_metadata)
-        || policy.with_check.as_ref().is_some_and(expr_mentions_user_metadata);
+    let mentions = policy.using.as_ref().is_some_and(mentions_user_metadata)
+        || policy.with_check.as_ref().is_some_and(mentions_user_metadata);
     if !mentions {
         return Vec::new();
     }

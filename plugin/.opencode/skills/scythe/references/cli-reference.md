@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:59536345308e4b11a41bb8250d326f856807980b54184217af6eaa3e322f832f
-Source-Hash: blake3:574fe744bffb3abdd650bb822693c315a3438f60e19a65491e7c5cea356c5aea
+Content-Hash: blake3:d0224dbe433120012f6d1331c9fa733069673f6d7c1d254f602286d1de6179b8
+Source-Hash: blake3:f08437b16fb8d65b2f94e5e2a73961306479373ecb66fe8c53f68b1c58c47cc9
 Schema-Version: v1
 -->
 
@@ -105,7 +105,7 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 
 Check a live database for operational issues: foreign keys without covering
 indexes, tables carrying policies while RLS is disabled, duplicate indexes.
-PostgreSQL (13 checks) and MySQL/MariaDB (4 checks); any other engine has no
+PostgreSQL (27 checks) and MySQL/MariaDB (4 checks); any other engine has no
 `scythe inspect` driver.
 
 ```bash

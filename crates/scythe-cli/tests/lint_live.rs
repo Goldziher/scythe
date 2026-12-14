@@ -286,3 +286,46 @@ fn lint_with_misconfigured_db_url_does_not_fail() {
         );
     }
 }
+
+/// A check that cannot run against this database (here, it needs an extension
+/// that is not installed) is reported on stderr: a clean lint run must not read
+/// as having looked at what the check covers.
+#[test]
+fn lint_reports_a_skipped_inspect_check_on_stderr() {
+    let url = url();
+    let dir = TempDir::new().expect("tempdir");
+    let config_path = write_fixture_with_inspect_url(&dir, &url);
+    let mut config = fs::read_to_string(&config_path).expect("read scythe.toml");
+    config.push_str(
+        r#"
+[[inspect.check]]
+id = "USER-INS-LINT-SKIP"
+name = "needs-missing-extension"
+category = "schema"
+severity = "warn"
+engines = ["postgres"]
+description = "never runs"
+message = "ran {marker}"
+requires_extension = "sc_no_such_extension"
+sql = "SELECT 1 AS marker"
+"#,
+    );
+    fs::write(&config_path, config).expect("write scythe.toml");
+
+    let output = Command::cargo_bin("scythe")
+        .expect("scythe binary")
+        .args(["lint", "--config", &config_path])
+        .env_remove("DATABASE_URL")
+        .env_remove("SCYTHE_DATABASE_URL")
+        .output()
+        .expect("spawn scythe lint");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "scythe lint: note: USER-INS-LINT-SKIP skipped: \
+             the `sc_no_such_extension` extension is not installed in the inspected database"
+        ),
+        "a skipped inspect check must be noted on stderr; stderr: {stderr}"
+    );
+}

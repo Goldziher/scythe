@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use scythe_inspect::parse_inspect_section;
+use scythe_inspect::{parse_inspect_section, skipped_notes};
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::sqruff_adapter;
 use scythe_lint::types::Severity;
@@ -1024,6 +1024,10 @@ fn lint_from_config(
 /// brings `lint` in line with it.
 ///
 /// Still intentionally infallible given a URL:
+/// - If the `[inspect]` section does not parse, print an `eprintln!` warning
+///   naming the problem and skip the live inspect pass, so no connection is
+///   attempted with settings the user did not mean (`scythe inspect` fails
+///   instead).
 /// - If no database URL is configured (the common case), emit one
 ///   `tracing::debug!` line and return an empty vec.
 /// - If a URL is found but the connection fails, print an `eprintln!`
@@ -1034,10 +1038,13 @@ fn lint_from_config(
 /// Inspect findings that do come back carry `source: Some("inspect")` so
 /// mixed output is distinguishable.
 fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_override: Option<&str>) -> Vec<FileViolation> {
-    let inspect_config = parse_inspect_section(Path::new(config_path)).unwrap_or_else(|e| {
-        tracing::debug!("scythe lint: could not parse [inspect] config: {e}");
-        None
-    });
+    let inspect_config = match parse_inspect_section(Path::new(config_path)) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("scythe lint: warning: could not parse [inspect] config: {e}");
+            return Vec::new();
+        }
+    };
 
     // Explicit sources only: `--database-url`, then `[inspect].database_url`.
     // No `$DATABASE_URL`/`$SCYTHE_DATABASE_URL` fallback -- see this
@@ -1063,7 +1070,13 @@ fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_overrid
         }
     };
 
-    let mut driver = build_driver_with_config(engine, registry, &inspect_config);
+    let mut driver = match build_driver_with_config(engine, registry, &inspect_config) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("scythe lint: warning: failed to configure the inspect driver: {e}");
+            return Vec::new();
+        }
+    };
 
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(r) => r,
@@ -1085,7 +1098,14 @@ fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_overrid
             return Vec::new();
         }
         match driver.run_all().await {
-            Ok(f) => f,
+            Ok(f) => {
+                // A skipped check found nothing because it did not look; say so
+                // on stderr, as `scythe inspect` does.
+                for note in skipped_notes(driver.skipped_checks()) {
+                    eprintln!("scythe lint: note: {note}");
+                }
+                f
+            }
             Err(e) => {
                 eprintln!("scythe lint: warning: inspect checks failed: {e}");
                 Vec::new()

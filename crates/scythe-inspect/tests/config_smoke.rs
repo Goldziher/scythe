@@ -38,7 +38,9 @@ fn severity_override_off_silences_check() {
         .expect("must have [inspect] block");
 
     let mut registry = CheckRegistry::canonical();
-    registry.apply_severity_overrides(&cfg.severity_overrides);
+    registry
+        .apply_severity_overrides(&cfg.severity_overrides)
+        .expect("every override names a known check");
 
     assert!(
         registry.get("SC-INS04").is_none(),
@@ -70,7 +72,9 @@ fn severity_override_warn_to_error_changes_severity() {
         .expect("must have [inspect] block");
 
     let mut registry = CheckRegistry::canonical();
-    registry.apply_severity_overrides(&cfg.severity_overrides);
+    registry
+        .apply_severity_overrides(&cfg.severity_overrides)
+        .expect("every override names a known check");
 
     let spec = registry
         .get("SC-INS01")
@@ -235,7 +239,9 @@ fn multiple_overrides_applied_together() {
     }
 
     let mut registry = CheckRegistry::canonical();
-    registry.apply_severity_overrides(&overrides);
+    registry
+        .apply_severity_overrides(&overrides)
+        .expect("every override names a known check");
 
     assert_eq!(
         registry.get("SC-INS01").map(|s| s.severity),

@@ -98,7 +98,7 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 
 Check a live database for operational issues: foreign keys without covering
 indexes, tables carrying policies while RLS is disabled, duplicate indexes.
-PostgreSQL (13 checks) and MySQL/MariaDB (4 checks); any other engine has no
+PostgreSQL (27 checks) and MySQL/MariaDB (4 checks); any other engine has no
 `scythe inspect` driver.
 
 ```bash

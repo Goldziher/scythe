@@ -16,6 +16,7 @@ pub mod plpgsql_assignments;
 pub mod plpgsql_procedure;
 pub mod plpgsql_routine;
 pub mod plpgsql_scan;
+pub mod policy_expr;
 pub mod registry;
 pub mod spec;
 pub mod suppression;

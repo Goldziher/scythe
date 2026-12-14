@@ -13,10 +13,13 @@
 
 #![cfg(feature = "live-tests")]
 
+mod common;
+
+use common::probe_check;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts};
-use scythe_inspect::MySqlCatalogSource;
 use scythe_inspect::schema_diff::SchemaCatalogDriver;
+use scythe_inspect::{CheckRegistry, CheckSpec, DbDriver, MySqlCatalogSource, MySqlDriver};
 
 fn admin_url() -> String {
     std::env::var("SCYTHE_TEST_MYSQL_DATABASE_URL").expect(
@@ -180,4 +183,114 @@ async fn fetch_schema_without_connect_errors() {
         error,
         scythe_inspect::InspectError::NotConnected { engine: "mysql" }
     ));
+}
+
+fn user_check(id: &str, sql: &str, message: &str) -> CheckSpec {
+    probe_check(id, "mysql", sql, message)
+}
+
+/// A user check that writes is refused by the server, leaves the data
+/// untouched, and does not stop the next check from running.
+#[tokio::test]
+async fn a_check_that_writes_is_refused_and_the_next_check_still_runs() {
+    let (database, source) = source_for("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    drop(source);
+    let mut url = admin_url();
+    if !url.ends_with('/') {
+        url.push('/');
+    }
+    url.push_str(&database);
+
+    let registry = CheckRegistry::canonical().with_inline_checks(vec![
+        user_check("USER-INS-RO-WRITE", "DELETE FROM t", "deleted"),
+        user_check("USER-INS-RO-AFTER", "SELECT 'one' AS marker", "ran {marker}"),
+    ]);
+    let mut driver = MySqlDriver::with_registry(registry);
+    driver.connect(&url).await.expect("driver connect");
+
+    let findings = driver.run_all().await.expect("driver run_all");
+
+    let failed: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "USER-INS-RO-WRITE" && f.message.contains("could not be executed"))
+        .collect();
+    assert_eq!(failed.len(), 1, "got {failed:?}");
+    assert!(
+        failed[0].message.to_uppercase().contains("READ ONLY"),
+        "the write must be refused by the server: {}",
+        failed[0].message
+    );
+    let after: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "USER-INS-RO-AFTER" && f.message == "ran one")
+        .collect();
+    assert_eq!(
+        after.len(),
+        1,
+        "a failed check must not stop the next one: {findings:?}"
+    );
+
+    let opts = Opts::from_url(&url).expect("parse url");
+    let mut admin = Conn::new(opts).await.expect("connect");
+    let rows: Vec<u32> = admin.query("SELECT id FROM t").await.expect("select");
+    assert_eq!(rows, vec![1], "the refused DELETE must leave the row in place");
+
+    drop_database(&database).await;
+}
+
+/// A user check that chains `COMMIT` and a write after its query is rejected as
+/// a whole: the prepared statement the check runs as takes one statement, so
+/// nothing is committed or written and the next check still runs.
+#[tokio::test]
+async fn a_multi_statement_check_is_rejected_and_writes_nothing() {
+    let (database, source) = source_for("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    drop(source);
+    let mut url = admin_url();
+    if !url.ends_with('/') {
+        url.push('/');
+    }
+    url.push_str(&database);
+
+    let registry = CheckRegistry::canonical().with_inline_checks(vec![
+        user_check(
+            "USER-INS-RO-MULTI",
+            "SELECT 1 AS marker; COMMIT; SET SESSION TRANSACTION READ WRITE; DELETE FROM t",
+            "multi {marker}",
+        ),
+        user_check("USER-INS-RO-AFTER", "SELECT 'one' AS marker", "ran {marker}"),
+    ]);
+    let mut driver = MySqlDriver::with_registry(registry);
+    driver.connect(&url).await.expect("driver connect");
+
+    let findings = driver.run_all().await.expect("driver run_all");
+
+    let rejected: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule_id == "USER-INS-RO-MULTI" && f.message.contains("could not be executed"))
+        .collect();
+    assert_eq!(rejected.len(), 1, "got {findings:?}");
+    assert!(
+        rejected[0].message.contains("a check must be a single statement"),
+        "the rejection must say why: {}",
+        rejected[0].message
+    );
+    assert!(
+        findings.iter().all(|f| f.message != "multi 1"),
+        "no statement of the check may run: {findings:?}"
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.rule_id == "USER-INS-RO-AFTER" && f.message == "ran one")
+            .count(),
+        1,
+        "a rejected check must not stop the next one: {findings:?}"
+    );
+
+    let opts = Opts::from_url(&url).expect("parse url");
+    let mut admin = Conn::new(opts).await.expect("connect");
+    let rows: Vec<u32> = admin.query("SELECT id FROM t").await.expect("select");
+    assert_eq!(rows, vec![1], "the rejected check must leave the row in place");
+
+    drop_database(&database).await;
 }

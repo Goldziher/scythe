@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:52105cb065faf34bdf8c9704da679a8f87f9cb1f0f5da464e18e2837504c1b6c
-Source-Hash: blake3:574fe744bffb3abdd650bb822693c315a3438f60e19a65491e7c5cea356c5aea
+Content-Hash: blake3:c60f50e72e2ef1e0b5e23b407b2e79cd49a8cb098780e0eb26f18a90aee9681e
+Source-Hash: blake3:f08437b16fb8d65b2f94e5e2a73961306479373ecb66fe8c53f68b1c58c47cc9
 Schema-Version: v1
 -->
 
@@ -160,6 +160,25 @@ ignore_objects = ["other_tool_*", "queue.*"]
 | `column` | string | Target a specific column (`table.column`). Mutually exclusive with `db_type`. |
 | `db_type` | string | Target all columns with this database type. Mutually exclusive with `column`. |
 | `type` | string | Neutral type to use (e.g. `string`, `json`, `int64`). |
+
+### `[inspect]`
+
+Optional. Settings for `scythe inspect` and for the live-database pass of `scythe lint`.
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `database_url` | string | Connection URL. Lowest precedence after `--database-url` and, for `scythe inspect`, the environment. `scythe lint` connects only when this or `--database-url` is set. |
+| `api_schemas` | string list | Schemas treated as the API surface by SC-INS10, SC-INS22, SC-INS23 and SC-INS26. Default `["public"]`. |
+| `extra_rules` | string list | Paths to extra check TOML files, relative to `scythe.toml`. |
+| `unused_index_min_size_bytes`, `unused_index_min_stats_age_days` | integer | SC-INS15 thresholds (defaults 1 MiB and 7; at most 36500 days). |
+| `table_bloat_min_size_bytes`, `table_bloat_min_dead_percent` | integer | SC-INS25 thresholds (defaults 10 MiB and 20; at most 100). |
+| `sensitive_column_patterns` | string list | Column-name words SC-INS26 treats as sensitive. |
+| `[inspect.plpgsql_check]` | table | `enabled`, `schemas`, `exclude_functions`, `extra_warnings`, `performance_warnings` for SC-INS20 and SC-INS21. |
+| `[inspect.severity_overrides]` | table | Check ID to `warn`, `error` or `off`. An ID that matches no check is an error. |
+| `[[inspect.suppression]]` | array | `rule` (required) plus optional `schema` and `object` to suppress matching findings. |
+| `[[inspect.check]]` | array | Inline user checks; IDs start with `USER-INS-`. |
+
+Every table in `[inspect]` rejects a key it does not define, naming it. `scythe inspect` exits 1 with that error before it connects. `scythe lint` prints it as a warning on standard error and skips the live inspection for that run without connecting. Checks skipped because an extension is missing or the server is too old print a note on standard error (`scythe-inspect: note:` from `inspect`, `scythe lint: note:` from `lint`).
 
 ### Engine Aliases
 
