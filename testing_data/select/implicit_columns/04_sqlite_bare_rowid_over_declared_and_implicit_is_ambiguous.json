@@ -1,0 +1,22 @@
+{
+  "category": "select/implicit_columns",
+  "config": {
+    "engine": "sqlite"
+  },
+  "description": "A bare rowid that one table declares and another provides implicitly is ambiguous",
+  "expected": {
+    "error": {
+      "code": "AMBIGUOUS_COLUMN",
+      "message_contains": "ambiguous"
+    },
+    "success": false
+  },
+  "name": "sqlite_bare_rowid_over_declared_and_implicit_is_ambiguous",
+  "query_sql": "-- @name GetRowId\n-- @returns :many\nSELECT rowid FROM labelled JOIN docs ON docs.v = labelled.v;",
+  "schema_sql": [
+    "CREATE TABLE labelled (rowid TEXT NOT NULL, v INTEGER NOT NULL);",
+    "CREATE TABLE docs (v INTEGER NOT NULL);"
+  ],
+  "source": "original",
+  "tags": ["error", "ambiguous", "rowid", "sqlite"]
+}

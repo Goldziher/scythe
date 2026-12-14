@@ -1,0 +1,21 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A @variants declaration needs at least two options",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "needs at least two options"
+    },
+    "success": false
+  },
+  "name": "variants_single_option",
+  "query_sql": "-- @name ListUsers\n-- @returns :many\n-- @variants order = id\nSELECT id FROM users ORDER BY {{order}};",
+  "schema_sql": [
+    "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "variants", "options"]
+}

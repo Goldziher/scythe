@@ -1,0 +1,15 @@
+{
+  "name": "add_json_column_clean",
+  "description": "CREATE TABLE with a jsonb column should not trigger SC-MIG38",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "add-json-column"],
+  "schema_sql": [],
+  "query_sql": "-- @name CreateAuditTable\n-- @returns :exec\nCREATE TABLE audit (id bigint PRIMARY KEY, payload jsonb)",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

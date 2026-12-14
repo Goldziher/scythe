@@ -1,0 +1,24 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional is rejected beside $N IS NOT NULL: it is not a guard, so a NULL argument would still match nothing",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "`$1` is inside an IS NOT NULL test"
+    },
+    "success": false
+  },
+  "name": "optional_under_is_not_null",
+  "query_sql": "-- @name Since\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE $1::timestamptz IS NOT NULL AND created_at > $1::timestamptz;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["error", "annotation", "optional", "guard"]
+}

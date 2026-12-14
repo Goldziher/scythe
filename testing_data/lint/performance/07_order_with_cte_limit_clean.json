@@ -1,0 +1,15 @@
+{
+  "name": "order_with_cte_limit_clean",
+  "description": "ORDER BY over a CTE bounded by LIMIT should not trigger SC-P01",
+  "category": "lint/performance",
+  "tags": ["lint", "performance", "order_by", "limit", "cte"],
+  "schema_sql": ["CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT);"],
+  "query_sql": "-- @name ListRecentUsers\n-- @returns :many\nWITH recent AS (SELECT id, email FROM users ORDER BY name DESC LIMIT 10) SELECT id, email FROM recent ORDER BY email;",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

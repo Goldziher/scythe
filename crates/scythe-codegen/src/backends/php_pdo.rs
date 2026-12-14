@@ -3,6 +3,7 @@ use scythe_backend::naming::{enum_type_name, enum_variant_name, fn_name};
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -243,6 +244,10 @@ impl CodegenBackend for PhpPdoBackend {
         ]
     }
 
+    fn binds_each_placeholder_once(&self) -> bool {
+        self.sql_dialect() == SqlDialect::MySQL
+    }
+
     fn apply_options(&mut self, options: &HashMap<String, String>) -> Result<(), ScytheError> {
         reject_unknown_options(&["namespace"], options)?;
 
@@ -317,8 +322,12 @@ impl CodegenBackend for PhpPdoBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
             &cleaned_sql,
             self.sql_dialect(),
@@ -546,8 +555,12 @@ impl CodegenBackend for PhpPdoBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
             &cleaned_sql,
             self.sql_dialect(),

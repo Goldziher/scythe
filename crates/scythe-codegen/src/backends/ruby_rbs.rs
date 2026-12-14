@@ -198,6 +198,10 @@ fn neutral_to_rbs(neutral_type: &str, nullable: bool, manifest: &BackendManifest
             format!("Array[{}]", inner_rbs)
         };
     }
+    // An array element that accepts NULL (`array<nullable<int32>>`) is `Integer?` inside the array.
+    if let Some(inner) = scythe_core::analyzer::strip_nullable(neutral_type) {
+        return neutral_to_rbs(inner, true, manifest);
+    }
     if neutral_type.starts_with("enum::") {
         return if nullable {
             "String?".to_string()
@@ -594,6 +598,17 @@ mod tests {
         let m = manifest();
         assert_eq!(neutral_to_rbs("array<int32>", false, &m), "Array[Integer]");
         assert_eq!(neutral_to_rbs("array<string>", true, &m), "Array[String]?");
+    }
+
+    #[test]
+    fn test_neutral_to_rbs_array_with_nullable_elements() {
+        let m = manifest();
+        assert_eq!(neutral_to_rbs("array<nullable<int32>>", false, &m), "Array[Integer?]");
+        assert_eq!(neutral_to_rbs("array<nullable<string>>", true, &m), "Array[String?]?");
+        assert_eq!(
+            neutral_to_rbs("array<nullable<enum::status>>", false, &m),
+            "Array[String?]"
+        );
     }
 
     /// `array<...>` is the spelling `type_conversion.rs` emits for every array

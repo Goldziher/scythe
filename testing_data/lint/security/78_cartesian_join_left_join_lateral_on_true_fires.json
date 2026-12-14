@@ -1,0 +1,22 @@
+{
+  "name": "cartesian_join_left_join_lateral_on_true_fires",
+  "description": "LEFT JOIN LATERAL over a subquery that does not reference the outer row, joined ON true, should trigger SC-SEC08",
+  "category": "lint/security",
+  "tags": ["lint", "security", "cartesian", "lateral"],
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "query_sql": "-- @name ListWithLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u LEFT JOIN LATERAL (SELECT max(created_at) AS at FROM users x) l ON true;",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-SEC08",
+          "message_contains": "cartesian"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

@@ -130,12 +130,45 @@ pub trait CodegenBackend: Send + Sync {
     /// turns that into a compile error.
     fn manifest_mut(&mut self) -> &mut scythe_backend::manifest::BackendManifest;
 
-    /// The SQL dialect of the engine this backend was built for, read from its
-    /// manifest. The code generators lex the query text under it, so it decides
-    /// what counts as a bare `?` placeholder. An engine scythe has no dialect
-    /// for lexes as PostgreSQL.
+    /// The SQL dialect of the engine this backend was built for, from its
+    /// manifest.
+    ///
+    /// The one place a backend learns its dialect, so cleaning and rewriting
+    /// the query text reads the same backticks, brackets and comments the
+    /// analysis read (`catalog.dialect()`), and it decides what counts as a
+    /// bare `?` placeholder. An engine scythe has no dialect for lexes as
+    /// PostgreSQL.
     fn sql_dialect(&self) -> SqlDialect {
         SqlDialect::from_str(&self.manifest().backend.engine).unwrap_or_default()
+    }
+
+    /// Whether the generated call binds each declared parameter once, though
+    /// the SQL writes the parameter's placeholder anonymously (`?`, `%s`) or as
+    /// `$N` on an engine without that placeholder (MySQL, MariaDB), or repeats
+    /// a named placeholder the driver cannot rebind.
+    ///
+    /// `@optional` writes a parameter's placeholder twice (`$1 IS NULL OR col =
+    /// $1`), so on such a backend the call would pass too few values and
+    /// generation rejects the query. Backends that bind every placeholder
+    /// occurrence, or whose placeholders are numbered or named, keep the
+    /// default. Answers for the engine the backend was built for.
+    fn binds_each_placeholder_once(&self) -> bool {
+        false
+    }
+
+    /// Whether the backend renders a query that declares `-- @variants`: one
+    /// function with a typed argument per variant that selects among the fixed
+    /// SQL texts the variant allows.
+    ///
+    /// Defaults to `false`; generation then rejects such a query instead of
+    /// emitting a function that runs the unexpanded `{{name}}` template. A
+    /// backend that returns `true` must emit the variant arguments, select the
+    /// SQL by matching the argument against the fixed strings (never by
+    /// concatenating caller input) and reject any other value at run time, and
+    /// must not be one whose SQL string cannot carry the selection (a
+    /// tagged-template driver binds `${}` as a parameter).
+    fn supports_sql_variants(&self) -> bool {
+        false
     }
 
     /// The file extension for this backend's generated output, without a
@@ -305,6 +338,34 @@ pub trait CodegenBackend: Send + Sync {
     /// composite type reachable from a nested aggregate's field list.
     fn generate_composite_def_for_nested(&self, composite: &CompositeInfo) -> Result<String, ScytheError> {
         self.generate_composite_def(composite)
+    }
+
+    /// Generate declarations a query's generated code depends on that are not a type of its
+    /// own: a runtime helper function, for example.
+    ///
+    /// Each [`crate::NestedStructDef`] is keyed by `name`, and the file writer emits one
+    /// declaration per name however many queries return it, so every query that needs a
+    /// helper can simply carry it. Returns nothing by default; backends may override.
+    fn generate_support_defs(
+        &self,
+        analyzed: &AnalyzedQuery,
+        columns: &[ResolvedColumn],
+        params: &[ResolvedParam],
+    ) -> Result<Vec<crate::NestedStructDef>, ScytheError> {
+        let _ = (analyzed, columns, params);
+        Ok(Vec::new())
+    }
+
+    /// Whether the backend can write one module per query file
+    /// (`output_layout = "per_file"`).
+    ///
+    /// True for the TypeScript backends: the shared declarations move to a common module and
+    /// every other module imports what it uses with an ES module specifier. The
+    /// `javascript-*` JSDoc mode is excluded -- it has no `import type`, so a type shared
+    /// across modules would need a `@typedef` import per use -- and recognised by its `.js`
+    /// extension, the one thing [`Self::output_extension`] already decides.
+    fn supports_per_file_output(&self) -> bool {
+        self.manifest().backend.language == "typescript" && self.output_extension() == "ts"
     }
 
     /// Generate a file-level header (imports, docstring, etc).

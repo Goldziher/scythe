@@ -15,13 +15,16 @@ use scythe_codegen::{
 use scythe_core::analyzer::{AnalyzedQuery, EnumInfo, analyze};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
-use scythe_core::parser::{Query, QueryCommand, parse_query_with_dialect};
-use scythe_lint::{LintContext, LintEngine, QueryViolation, RuleRegistry, Severity, Violation, default_registry};
+use scythe_core::parser::{QueryCommand, parse_query_with_dialect};
+use scythe_lint::{LintEngine, QueryViolation, RuleRegistry, Severity, default_registry};
 
 use super::shared::{
-    MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource, config_dir, has_unannotated_sql, redact_url_password,
-    resolve_and_load_schema, resolve_contained_output, resolve_globs, split_query_file, validate_schema_source,
+    BlockSources, FragmentDefinitionError, LocatedBlock, MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource,
+    config_dir, describe_connection, expand_blocks_lenient, expanded_query_blocks, has_unannotated_sql,
+    load_block_sources, query_rule_violations, resolve_and_load_schema, resolve_contained_output, resolve_globs,
+    validate_schema_source,
 };
+use super::ts_modules::{exported_names, import_shared_declarations, prune_unused_imports};
 
 #[derive(Debug, Deserialize)]
 struct ScytheConfig {
@@ -33,19 +36,20 @@ struct ScytheConfig {
     check: CheckConfig,
 }
 
-/// The `[check]` table of `scythe.toml`.
+// The `[check]` table of `scythe.toml`.
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CheckConfig {
+pub(crate) struct CheckConfig {
     /// Globs of live database objects the drift check (`--database-url`)
     /// leaves out, matched against `schema.name` or the bare `name`.
+    /// `scythe snapshot` leaves the same objects out of a snapshot.
     #[serde(default)]
-    ignore_objects: Vec<String>,
+    pub(crate) ignore_objects: Vec<String>,
 }
 
 impl CheckConfig {
     /// The `ignore_objects` globs as the matcher the drift check applies.
-    fn ignore_objects(&self) -> Result<scythe_inspect::IgnoreObjects, String> {
+    pub(crate) fn ignore_objects(&self) -> Result<scythe_inspect::IgnoreObjects, String> {
         scythe_inspect::IgnoreObjects::new(&self.ignore_objects)
             .map_err(|error| format!("invalid [check] ignore_objects: {error}"))
     }
@@ -70,6 +74,9 @@ struct SqlConfig {
     migration_format: MigrationFormat,
     schema: Vec<String>,
     queries: Vec<String>,
+    /// Extra files that define `-- @fragment`s; their fragments are visible to
+    /// every query of this block (see `FragmentLibrary`).
+    fragments: Vec<String>,
     /// Legacy: output directory, used as the default when no `[[sql.gen]]`
     /// array targets are configured (i.e. `gen` is absent, or is the legacy
     /// `[sql.gen.<lang>]` table form). Ignored for `[[sql.gen]]` array
@@ -93,7 +100,7 @@ struct SqlConfig {
 /// `#[serde(deny_unknown_fields)]` is safe here specifically because this
 /// struct's field list is already the complete, documented `[[sql]]` schema
 /// (see the Fields table for `[[sql]]` in `configuration.md`): `name`,
-/// `engine`, `schema_source`, `schema`, `queries`, `output`, `gen`,
+/// `engine`, `schema_source`, `schema`, `queries`, `fragments`, `output`, `gen`,
 /// `type_overrides`. It is deliberately *not* applied to `ScytheConfig` (the
 /// enclosing top-level struct) or to the separate, narrower `SqlConfig`
 /// copies in `audit.rs`, `lint_cmd.rs`, and `fmt.rs`: those are intentionally
@@ -112,6 +119,8 @@ struct RawSqlConfig {
     migration_format: MigrationFormat,
     schema: Vec<String>,
     queries: Vec<String>,
+    #[serde(default)]
+    fragments: Vec<String>,
     #[serde(default)]
     output: Option<String>,
     #[serde(default, rename = "gen")]
@@ -136,6 +145,7 @@ impl TryFrom<RawSqlConfig> for SqlConfig {
             migration_format: raw.migration_format,
             schema: raw.schema,
             queries: raw.queries,
+            fragments: raw.fragments,
             output: raw.output,
             gen_config,
             type_overrides: raw.type_overrides,
@@ -453,6 +463,297 @@ fn resolve_gen_targets(sql_config: &SqlConfig) -> Result<Vec<ResolvedGenTarget>,
     }
 }
 
+// `[[sql.gen]]` key choosing how a target's generated code is split across files.
+//
+// Read by `scythe` itself, never handed to a backend: the layout is a property of the writer,
+// not of one language's emitter. It still takes part in the options fingerprint, so changing
+// it reports drift like any other option.
+const OUTPUT_LAYOUT_OPTION: &str = "output_layout";
+
+// How one target's generated code is split across files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputLayout {
+    /// One `queries.<ext>` per target.
+    Single,
+    /// One module per query file, mirroring the query files' layout, plus a [`SHARED_MODULE_STEM`]
+    /// module holding the declarations several modules share.
+    PerFile,
+}
+
+impl OutputLayout {
+    fn from_option(value: &str) -> Result<Self, String> {
+        match value {
+            "single" => Ok(Self::Single),
+            "per_file" => Ok(Self::PerFile),
+            other => Err(format!(
+                "{OUTPUT_LAYOUT_OPTION} must be \"single\" or \"per_file\", got '{other}'"
+            )),
+        }
+    }
+}
+
+// The layout `target` selects; [`OutputLayout::Single`] when the option is absent.
+fn output_layout(target: &ResolvedGenTarget) -> Result<OutputLayout, String> {
+    target
+        .options
+        .get(OUTPUT_LAYOUT_OPTION)
+        .map_or(Ok(OutputLayout::Single), |value| OutputLayout::from_option(value))
+        .map_err(|e| format!("backend '{}': {e}", target.backend))
+}
+
+// `target`'s options minus the ones `scythe` consumes itself, ready for
+// [`CodegenBackend::apply_options`].
+fn backend_options(target: &ResolvedGenTarget) -> std::collections::HashMap<String, String> {
+    target
+        .options
+        .iter()
+        .filter(|(key, _)| key.as_str() != OUTPUT_LAYOUT_OPTION)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+// Reject a layout `backend` cannot write.
+fn ensure_layout_supported(
+    backend: &dyn CodegenBackend,
+    target: &ResolvedGenTarget,
+    layout: OutputLayout,
+) -> Result<(), String> {
+    if layout == OutputLayout::PerFile && !backend.supports_per_file_output() {
+        return Err(format!(
+            "backend '{}' does not support {OUTPUT_LAYOUT_OPTION} = \"per_file\": only the TypeScript \
+             backends (not javascript-*) can write one module per query file",
+            target.backend
+        ));
+    }
+    Ok(())
+}
+
+// Stem of the module a per-file layout puts shared declarations in (enums, composites,
+// `SELECT *` models, named row types and runtime helpers).
+const SHARED_MODULE_STEM: &str = "_common";
+
+// Extension used in the relative ES module specifier a per-file module imports the shared module
+// through. `.js` is what TypeScript resolves to the `.ts` source under `node16`, `nodenext` and
+// `bundler` module resolution alike.
+const ESM_SPECIFIER_EXTENSION: &str = "js";
+
+// Where a per-file layout writes its modules, relative to the target's output directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModulePaths {
+    // The shared module.
+    shared: std::path::PathBuf,
+    // One module per query file, index-aligned with the query files they were derived from.
+    per_file: Vec<std::path::PathBuf>,
+}
+
+impl ModulePaths {
+    // The shared module followed by every per-file module.
+    fn all(&self) -> Vec<std::path::PathBuf> {
+        std::iter::once(self.shared.clone())
+            .chain(self.per_file.iter().cloned())
+            .collect()
+    }
+}
+
+// The deepest directory every query file lives under.
+fn common_parent(query_files: &[String]) -> std::path::PathBuf {
+    let mut parents = query_files
+        .iter()
+        .map(|file| Path::new(file).parent().unwrap_or_else(|| Path::new("")));
+    let Some(first) = parents.next() else {
+        return std::path::PathBuf::new();
+    };
+    let mut common: Vec<std::path::Component<'_>> = first.components().collect();
+    for parent in parents {
+        let shared = common
+            .iter()
+            .zip(parent.components())
+            .take_while(|(left, right)| *left == right)
+            .count();
+        common.truncate(shared);
+    }
+    common.iter().collect()
+}
+
+// The directory of `pattern` before its first wildcard component, under `base_dir`:
+// `queries/**/*.sql` -> `<base_dir>/queries`. A pattern without a wildcard names one file, so its
+// directory is its parent.
+//
+// The prefix is taken from the pattern alone: `base_dir` is a literal path, so a `[` or `*` in it
+// is no wildcard.
+fn static_glob_prefix(pattern: &str, base_dir: &Path) -> std::path::PathBuf {
+    const WILDCARDS: [char; 3] = ['*', '?', '['];
+    let pattern_path = Path::new(pattern);
+    let components: Vec<std::path::Component<'_>> = pattern_path.components().collect();
+    let fixed = components
+        .iter()
+        .take_while(|component| !component.as_os_str().to_string_lossy().contains(WILDCARDS))
+        .count();
+    let fixed = if fixed == components.len() {
+        fixed.saturating_sub(1)
+    } else {
+        fixed
+    };
+    let prefix: std::path::PathBuf = components[..fixed].iter().collect();
+    if pattern_path.has_root() || base_dir.as_os_str().is_empty() || base_dir == Path::new(".") {
+        prefix
+    } else {
+        base_dir.join(prefix)
+    }
+}
+
+// The directory a per-file layout's module paths are relative to.
+//
+// It is the static prefix of the configured query globs (`queries/**/*.sql` -> `queries`), so a
+// module keeps its path when a query file is added in a directory beside the existing ones --
+// the common parent of the files found would move up and rename every module. When the globs
+// have different prefixes there is no single configured root, and the deepest directory the
+// found files share is used instead.
+fn module_root(patterns: &[String], base_dir: &Path, query_files: &[String]) -> std::path::PathBuf {
+    let mut prefixes = patterns.iter().map(|pattern| static_glob_prefix(pattern, base_dir));
+    match prefixes.next() {
+        Some(first) if prefixes.all(|prefix| prefix == first) => first,
+        _ => common_parent(query_files),
+    }
+}
+
+// Mirror `query_files` into module paths: each file keeps its directory relative to `root`
+// (see [`module_root`]), with the backend's extension (`queries/users.sql` -> `users.ts`).
+//
+// Fails when two query files would write the same module (`users.sql` and `users.psql`) or one
+// would overwrite the shared module, instead of letting the later file silently replace the
+// earlier. Modules are compared case-insensitively (`Users.sql` and `users.sql`), since they
+// are one file on a case-insensitive file system.
+fn per_file_module_paths(query_files: &[String], root: &Path, extension: &str) -> Result<ModulePaths, String> {
+    let shared = std::path::PathBuf::from(format!("{SHARED_MODULE_STEM}.{extension}"));
+    let mut owners: AHashMap<String, &str> = AHashMap::new();
+    let mut per_file = Vec::with_capacity(query_files.len());
+    for file in query_files {
+        let relative = Path::new(file).strip_prefix(root).map_err(|_| {
+            format!(
+                "query file '{file}' lies outside '{}', the directory its module path is relative to",
+                root.display()
+            )
+        })?;
+        let module = relative.with_extension(extension);
+        let folded = module.to_string_lossy().to_lowercase();
+        if folded == shared.to_string_lossy().to_lowercase() {
+            return Err(format!(
+                "query file '{file}' would write '{}', the module reserved for shared declarations; rename \
+                 the query file",
+                module.display()
+            ));
+        }
+        if let Some(other) = owners.insert(folded, file.as_str()) {
+            return Err(format!(
+                "query files '{other}' and '{file}' both map to module '{}'; rename one of them so each \
+                 query file gets its own module",
+                module.display()
+            ));
+        }
+        per_file.push(module);
+    }
+    Ok(ModulePaths { shared, per_file })
+}
+
+// Where `path` lands on disk, whether or not it exists yet: absolute, with `.` and `..` applied
+// and every symlink along its existing part resolved. Two spellings of one destination
+// (`gen` and `gen/sub/..`) give equal results, so output claims compare destinations rather than
+// strings.
+//
+// A `..` is applied after resolving what precedes it, since a symlink may lead elsewhere than
+// the lexical parent. A part that cannot be resolved (it does not exist, or is not a directory)
+// stays as written.
+fn destination_identity(path: &Path) -> std::path::PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut resolved = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                resolved = resolve_existing_prefix(&resolved);
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolve_existing_prefix(&resolved)
+}
+
+// `path` with its longest existing prefix canonicalized (symlinks resolved) and the rest, which
+// has no file system entry yet, appended unchanged.
+fn resolve_existing_prefix(path: &Path) -> std::path::PathBuf {
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            return missing
+                .iter()
+                .rev()
+                .fold(canonical, |resolved, name| resolved.join(name));
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+// The label a target's output claims carry in a conflict message.
+fn target_claimant(config_name: &str, backend: &str) -> String {
+    format!("[{config_name}] target '{backend}'")
+}
+
+// Record that `claimant` writes `full_path` in `claims`, failing when another target already
+// claimed the same destination.
+//
+// Shared by generation's preflight and `scythe check`, so both reject the same colliding targets.
+fn claim_destination(
+    claims: &mut AHashMap<std::path::PathBuf, String>,
+    full_path: &Path,
+    claimant: &str,
+) -> Result<(), String> {
+    match claims.insert(destination_identity(full_path), claimant.to_string()) {
+        Some(existing) => Err(format!(
+            "{existing} and {claimant} both write '{}'; give one of them a distinct \
+             `output` directory so neither silently overwrites the other's generated code",
+            full_path.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+// The relative ES module specifier `module` imports the shared module through.
+fn shared_module_specifier(module: &Path) -> String {
+    let depth = module.components().count().saturating_sub(1);
+    let prefix = if depth == 0 {
+        "./".to_string()
+    } else {
+        "../".repeat(depth)
+    };
+    format!("{prefix}{SHARED_MODULE_STEM}.{ESM_SPECIFIER_EXTENSION}")
+}
+
+// The module files a target writes, relative to its output directory, for the output-collision
+// check. It omits `queries.rbs`; `scythe check` lists a target's files through
+// `target_artifact_paths`, which includes it.
+fn target_module_paths(
+    backend: &dyn CodegenBackend,
+    layout: OutputLayout,
+    query_files: &[String],
+    root: &Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    match layout {
+        OutputLayout::Single => Ok(vec![std::path::PathBuf::from(output_filename(backend))]),
+        OutputLayout::PerFile => {
+            per_file_module_paths(query_files, root, backend.output_extension()).map(|paths| paths.all())
+        }
+    }
+}
+
 /// Reject a `column = "table.col"` override whose target names no column or parameter
 /// present in any of `analyzed_queries` -- almost always a typo'd table or column name.
 ///
@@ -582,6 +883,12 @@ fn run_generate_inner(
 
     let base_dir = config_dir(config_path);
 
+    let mut per_file_outputs: Vec<PerFileOutput> = Vec::new();
+    // Across every `[[sql]]` block: two blocks writing one file clobber each other just like two
+    // targets of one block. Each destination (see `destination_identity`) maps to the block and
+    // backend that claimed it.
+    let mut seen_paths: AHashMap<std::path::PathBuf, String> = AHashMap::new();
+
     // Built from the same `[lint]` table `scythe check` reads, so a rule has one
     // severity whichever command evaluates it.
     let strict_engine = (strict || config.scythe.strict).then(|| build_lint_engine(config.lint.as_ref()));
@@ -609,142 +916,367 @@ fn run_generate_inner(
         return Err(Box::new(StrictFindings(strict_findings)));
     }
 
-    for PreparedBlock {
-        sql_config,
-        schema_fingerprint,
-        analyzed_queries,
-    } in &prepared
+    // Every target of every block is resolved, and every destination claimed, before the first
+    // file is written, so a clash or a misconfigured target in a later block leaves nothing
+    // behind from an earlier one.
+    let mut resolved_blocks: Vec<ResolvedBlock> = Vec::new();
+    for block in &prepared {
+        resolved_blocks.push(resolve_block(block, base_dir, allow_output_escape, &mut seen_paths)?);
+    }
+
+    for (
+        PreparedBlock {
+            sql_config,
+            schema_fingerprint,
+            analyzed_queries,
+            query_files,
+            query_root,
+            query_file_of,
+        },
+        ResolvedBlock { overrides, outputs },
+    ) in prepared.iter().zip(&resolved_blocks)
     {
         // Computed once per `[[sql]]` block, not per target, exactly like
         // `schema_fingerprint` and for the same reason: every target
         // under one block shares the same analyzed query set, and
         // `verify_provenance` recomputes the identical value from the same
-        // inputs when checking these same artifacts later (#94).
-        let queries_fingerprint = AnalyzedQuery::fingerprint_set(analyzed_queries);
+        // inputs when checking these same artifacts later (#94). Each target
+        // picks the variant its backend's behaviour is sensitive to.
+        let queries_fingerprints = QueryFingerprints::of(analyzed_queries, query_file_of);
 
-        let overrides: Vec<TypeOverride> = sql_config
-            .type_overrides
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|o| TypeOverride {
-                column: o.column.clone(),
-                db_type: o.db_type.clone(),
-                neutral_type: o.neutral_type.clone(),
-            })
-            .collect();
-
-        // A `column = "table.col"` override that names no relation/column pair present in
-        // any query this block resolves is a config mistake -- almost always a typo'd table
-        // or column name -- that would otherwise stay completely silent: it simply never
-        // gets a chance to fire (#189). Checked once per block, before any target is
-        // generated -- a hard error rather than a warning, the same severity this file
-        // already gives a config mistake that can never be correct (e.g. two targets
-        // colliding on one output path, an unannotated SQL block): a warning would compete
-        // with the other `eprintln!` progress lines and is easy to miss in CI.
-        check_type_overrides_resolve(&sql_config.name, analyzed_queries, &overrides)?;
-
-        let gen_targets = resolve_gen_targets(sql_config)?;
-
-        // Resolve every target's backend and output directory before writing
-        // any of them. This does two things a single combined loop cannot:
-        // (1) it lets a containment violation or a filename collision on the
-        // *last* target abort before the *first* target's files are written,
-        // and (2) it makes the collision check below possible at all, since
-        // detecting "two targets write the same file" requires knowing every
-        // target's resolved (output_dir, filename) up front.
-        let mut resolved: Vec<(&ResolvedGenTarget, Box<dyn CodegenBackend>, String)> = Vec::new();
-        for target in &gen_targets {
-            let mut backend = get_backend(&target.backend, &sql_config.engine).map_err(|e| {
-                format!(
-                    "backend '{}' with engine '{}': {}",
-                    target.backend, sql_config.engine, e
-                )
-            })?;
-
-            // Merged before `apply_options`, not after: some backends derive
-            // state from the manifest inside `apply_options` (python-psycopg3
-            // computes its import set from the scalar mappings), so the
-            // overlay has to already be in place or those derivations would
-            // be based on the mappings the user just replaced.
-            if let Some(ref manifest_path) = target.manifest_override {
-                apply_manifest_override(backend.manifest_mut(), &target.backend, manifest_path, base_dir)?;
-            }
-
-            if !target.options.is_empty() {
-                backend
-                    .apply_options(&target.options)
-                    .map_err(|e| format!("backend '{}' apply_options failed: {}", target.backend, e))?;
-            }
-
-            // ~keep `output` is a path, not a glob pattern, so it is resolved via
-            // plain `Path::join` (not `rebase_pattern`/`glob::Pattern::escape`)
-            // — an output directory literally named `a[1]` must not be
-            // mangled. `PathBuf::push` (which `join` uses internally) leaves
-            // an already-absolute `target.output` unchanged: pushing an
-            // absolute path replaces the buffer instead of appending to it.
-            //
-            // Rejected by default when the resolved directory escapes
-            // `base_dir` (`../` traversal, or an absolute path) -- `scythe
-            // generate` running in CI against a PR-modified `scythe.toml` is
-            // otherwise an arbitrary directory-create-and-write primitive.
-            // See #207.
-            let output_dir = resolve_contained_output(base_dir, &target.output, &target.backend, allow_output_escape)?
-                .to_string_lossy()
-                .into_owned();
-
-            resolved.push((target, backend, output_dir));
-        }
-
-        // Two targets whose (output directory, filename) coincide would
-        // otherwise silently clobber each other -- the second one to write
-        // wins and the first target's generated code simply vanishes with
-        // no error. Detected up front (before either is written) rather
-        // than left for `scythe check`'s SC-PRV03 to notice after the fact.
-        // See #207.
-        let mut seen_paths: AHashMap<String, &str> = AHashMap::new();
-        for (target, backend, output_dir) in &resolved {
-            let filename = output_filename(backend.as_ref());
-            let full_path = Path::new(output_dir).join(&filename).to_string_lossy().into_owned();
-            if let Some(existing_backend) = seen_paths.insert(full_path.clone(), target.backend.as_str()) {
-                return Err(format!(
-                    "[{}] targets '{}' and '{}' both write '{}'; give one of them a distinct `output` \
-                     directory so neither silently overwrites the other's generated code",
-                    sql_config.name, existing_backend, target.backend, full_path
-                )
-                .into());
-            }
-        }
-
-        for (target, backend, output_dir) in &resolved {
+        let sources = QuerySources {
+            files: query_files,
+            root: query_root,
+            file_of_query: query_file_of,
+        };
+        for ResolvedOutput {
+            target,
+            backend,
+            output_dir,
+            layout,
+        } in outputs
+        {
             let options_fingerprint = resolve_options_fingerprint(target, base_dir)?;
-            let target_validation_failed = generate_for_backend(
+            let outcome = generate_for_backend(
                 &sql_config.name,
                 backend.as_ref(),
                 analyzed_queries,
-                output_dir,
-                &overrides,
+                &OutputTarget {
+                    dir: output_dir,
+                    layout: *layout,
+                    sources,
+                },
+                overrides,
                 ProvenanceFields {
                     engine: &sql_config.engine,
                     schema: schema_fingerprint,
-                    queries: &queries_fingerprint,
+                    queries: queries_fingerprints.for_backend(backend.as_ref()),
                     options: &options_fingerprint,
+                    fingerprints: &queries_fingerprints,
                 },
                 validate_output,
             )?;
-            if target_validation_failed {
+            if outcome.validation_failed {
                 *validation_failed = true;
             }
-            written.push(
-                Path::new(output_dir)
-                    .join(output_filename(backend.as_ref()))
-                    .display()
-                    .to_string(),
-            );
+            written.extend(outcome.written);
+            if *layout == OutputLayout::PerFile {
+                per_file_outputs.push(PerFileOutput {
+                    dir: std::path::PathBuf::from(output_dir),
+                    extension: backend.output_extension().to_string(),
+                    backend: backend.name().to_string(),
+                    engine: scythe_codegen::provenance::sanitize_field(&sql_config.engine).into_owned(),
+                });
+            }
         }
     }
 
+    // After every block has written: a file another target of this run wrote is never an orphan,
+    // wherever it sits relative to this target's directory.
+    let written_paths: AHashSet<std::path::PathBuf> = written
+        .iter()
+        .map(|path| destination_identity(Path::new(path)))
+        .collect();
+    remove_stale_modules(&per_file_outputs, &written_paths, *validation_failed)?;
+
     Ok(())
+}
+
+// One `[[sql.gen]]` target of a block with its backend constructed and its output directory
+// resolved.
+struct ResolvedOutput {
+    target: ResolvedGenTarget,
+    backend: Box<dyn CodegenBackend>,
+    output_dir: String,
+    layout: OutputLayout,
+}
+
+// A prepared block's type overrides and targets, ready to be written.
+struct ResolvedBlock {
+    overrides: Vec<TypeOverride>,
+    outputs: Vec<ResolvedOutput>,
+}
+
+// Resolve every target of `block` and claim each file it writes in `seen_paths`, without writing
+// anything.
+//
+// This lets a containment violation, a misconfigured target or a filename collision on the *last*
+// target of the *last* block abort before the first file is written. Two targets whose
+// destinations coincide would otherwise silently clobber each other -- the second to write wins
+// and the first target's generated code vanishes with no error -- whether they share a block or
+// not. A file is identified by where it lands on disk, not by how its path is spelled. See #207.
+fn resolve_block(
+    block: &PreparedBlock<'_>,
+    base_dir: &Path,
+    allow_output_escape: bool,
+    seen_paths: &mut AHashMap<std::path::PathBuf, String>,
+) -> Result<ResolvedBlock, Box<dyn std::error::Error>> {
+    let sql_config = block.sql_config;
+    let overrides: Vec<TypeOverride> = sql_config
+        .type_overrides
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|o| TypeOverride {
+            column: o.column.clone(),
+            db_type: o.db_type.clone(),
+            neutral_type: o.neutral_type.clone(),
+        })
+        .collect();
+
+    // A `column = "table.col"` override that names no relation/column pair present in
+    // any query this block resolves is a config mistake -- almost always a typo'd table
+    // or column name -- that would otherwise stay completely silent: it simply never
+    // gets a chance to fire (#189). A hard error rather than a warning, the same severity
+    // this file gives a config mistake that can never be correct (e.g. two targets
+    // colliding on one output path): a warning would compete with the other `eprintln!`
+    // progress lines and is easy to miss in CI.
+    check_type_overrides_resolve(&sql_config.name, &block.analyzed_queries, &overrides)?;
+
+    let mut outputs = Vec::new();
+    for target in resolve_gen_targets(sql_config)? {
+        let mut backend = get_backend(&target.backend, &sql_config.engine).map_err(|e| {
+            format!(
+                "backend '{}' with engine '{}': {}",
+                target.backend, sql_config.engine, e
+            )
+        })?;
+
+        // Merged before `apply_options`, not after: some backends derive
+        // state from the manifest inside `apply_options` (python-psycopg3
+        // computes its import set from the scalar mappings), so the
+        // overlay has to already be in place or those derivations would
+        // be based on the mappings the user just replaced.
+        if let Some(ref manifest_path) = target.manifest_override {
+            apply_manifest_override(backend.manifest_mut(), &target.backend, manifest_path, base_dir)?;
+        }
+
+        let backend_options = backend_options(&target);
+        if !backend_options.is_empty() {
+            backend
+                .apply_options(&backend_options)
+                .map_err(|e| format!("backend '{}' apply_options failed: {}", target.backend, e))?;
+        }
+
+        let layout = output_layout(&target)?;
+        ensure_layout_supported(backend.as_ref(), &target, layout)?;
+
+        // ~keep `output` is a path, not a glob pattern, so it is resolved via
+        // plain `Path::join` (not `rebase_pattern`/`glob::Pattern::escape`)
+        // — an output directory literally named `a[1]` must not be
+        // mangled. `PathBuf::push` (which `join` uses internally) leaves
+        // an already-absolute `target.output` unchanged: pushing an
+        // absolute path replaces the buffer instead of appending to it.
+        //
+        // Rejected by default when the resolved directory escapes
+        // `base_dir` (`../` traversal, or an absolute path) -- `scythe
+        // generate` running in CI against a PR-modified `scythe.toml` is
+        // otherwise an arbitrary directory-create-and-write primitive.
+        // See #207.
+        let output_dir = resolve_contained_output(base_dir, &target.output, &target.backend, allow_output_escape)?
+            .to_string_lossy()
+            .into_owned();
+
+        let claimant = target_claimant(&sql_config.name, &target.backend);
+        for module in target_module_paths(backend.as_ref(), layout, &block.query_files, &block.query_root)? {
+            claim_destination(seen_paths, &Path::new(&output_dir).join(&module), &claimant)?;
+        }
+
+        outputs.push(ResolvedOutput {
+            target,
+            backend,
+            output_dir,
+            layout,
+        });
+    }
+
+    Ok(ResolvedBlock { overrides, outputs })
+}
+
+// Delete the generated modules of every per-file target that this run did not write, reporting
+// each one removed.
+//
+// A run whose output failed `--validate-output` deletes nothing: the files it did not write may be
+// all that is left of a working build.
+fn remove_stale_modules(
+    per_file_outputs: &[PerFileOutput],
+    written: &AHashSet<std::path::PathBuf>,
+    validation_failed: bool,
+) -> Result<(), String> {
+    if validation_failed {
+        return Ok(());
+    }
+    for output in per_file_outputs {
+        for removed in remove_orphaned_modules(output, written)? {
+            eprintln!("removed stale generated file {}", removed.display());
+        }
+    }
+    Ok(())
+}
+
+// A `[[sql.gen]]` target that writes `output_layout = "per_file"`: where, and which of the files
+// there are its own to clean up.
+struct PerFileOutput {
+    dir: std::path::PathBuf,
+    // The backend's module extension (`ts`).
+    extension: String,
+    // The backend's name, as its provenance header records it.
+    backend: String,
+    // The block's engine, as its provenance header records it (sanitized).
+    engine: String,
+}
+
+// Delete from a per-file target's output directory the generated modules this run did not write:
+// the shared module once nothing is shared, the modules of removed query files, and the
+// single-layout file of an earlier configuration. Returns the paths deleted.
+//
+// Only a file is deleted that [`find_orphaned_modules`] lists. Directories left empty by a
+// deletion are removed; the output directory itself is not.
+fn remove_orphaned_modules(
+    output: &PerFileOutput,
+    written: &AHashSet<std::path::PathBuf>,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let orphans = find_orphaned_modules(output, written)?;
+    for path in &orphans {
+        std::fs::remove_file(path)
+            .map_err(|e| format!("failed to remove stale generated file '{}': {e}", path.display()))?;
+        for directory in path
+            .ancestors()
+            .skip(1)
+            .take_while(|ancestor| *ancestor != output.dir.as_path())
+        {
+            if !remove_dir_if_empty(directory)? {
+                break;
+            }
+        }
+    }
+    Ok(orphans)
+}
+
+// The generated modules under a per-file target's output directory that `written` does not list.
+// `written` holds [`destination_identity`] values.
+//
+// Only a file with the target's extension that carries a complete scythe provenance header
+// naming the target's backend and engine is listed. A file without it, or one that cannot be
+// read as text, was not generated by scythe and is never touched. Dot directories and
+// `node_modules` are not entered, and a symlink is neither followed nor listed.
+//
+// A file written by another configuration for the same backend and engine into a directory below
+// this output directory cannot be told apart from this target's own stale file: give each
+// configuration an output directory that does not contain another's.
+fn find_orphaned_modules(
+    output: &PerFileOutput,
+    written: &AHashSet<std::path::PathBuf>,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut found = Vec::new();
+    collect_orphans_under(&output.dir, output, written, &mut found)?;
+    Ok(found)
+}
+
+// Directory names never searched for stale files: dependency trees and tool state, which may
+// hold copies of generated files that are not this target's.
+fn is_skipped_directory(name: &std::ffi::OsStr) -> bool {
+    name == "node_modules" || name.to_string_lossy().starts_with('.')
+}
+
+fn collect_orphans_under(
+    dir: &Path,
+    output: &PerFileOutput,
+    written: &AHashSet<std::path::PathBuf>,
+    found: &mut Vec<std::path::PathBuf>,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "failed to list '{}' for stale generated files: {e}",
+                dir.display()
+            ));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to list '{}' for stale generated files: {e}", dir.display()))?;
+        let path = entry.path();
+        // `file_type` does not follow symlinks, so a link is neither descended into nor listed.
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect '{}': {e}", path.display()))?;
+        if kind.is_dir() {
+            if !is_skipped_directory(&entry.file_name()) {
+                collect_orphans_under(&path, output, written, found)?;
+            }
+        } else if kind.is_file() && is_orphaned_module(&path, output, written) {
+            found.push(path);
+        }
+    }
+    Ok(())
+}
+
+// Whether `path` is a file of `output`'s own that this run no longer writes.
+//
+// `written` holds the [`destination_identity`] of every file the run writes, and `path` is
+// compared by its identity too, so two spellings of one file (`gen/sub/../queries.ts` and
+// `gen/queries.ts`) are one file.
+//
+// Reads only the lines a provenance header can sit in ([`PROVENANCE_SCAN_LINES`]); a file that
+// cannot be opened or read as text is not one scythe generated. The header must carry every
+// field `scythe check` requires: a file that merely mentions the sentinel with a few of them is
+// not scythe's to delete.
+fn is_orphaned_module(path: &Path, output: &PerFileOutput, written: &AHashSet<std::path::PathBuf>) -> bool {
+    if path
+        .extension()
+        .is_none_or(|extension| extension != output.extension.as_str())
+        || written.contains(&destination_identity(path))
+    {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let leading: Result<Vec<String>, _> = std::io::BufRead::lines(std::io::BufReader::new(file))
+        .take(PROVENANCE_SCAN_LINES)
+        .collect();
+    let Ok(leading) = leading else {
+        return false;
+    };
+    parse_provenance_header(&leading.join("\n")).is_some_and(|header| {
+        header.is_complete()
+            && header.backend.as_deref() == Some(output.backend.as_str())
+            && header.engine.as_deref() == Some(output.engine.as_str())
+    })
+}
+
+// Remove `dir` when it holds nothing. Returns whether it was empty.
+fn remove_dir_if_empty(dir: &Path) -> Result<bool, String> {
+    let is_empty = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to list '{}': {e}", dir.display()))?
+        .next()
+        .is_none();
+    if is_empty {
+        std::fs::remove_dir(dir).map_err(|e| format!("failed to remove empty directory '{}': {e}", dir.display()))?;
+    }
+    Ok(is_empty)
 }
 
 /// A `[[sql]]` block read, analyzed and (under `--strict`) linted, ready to be
@@ -756,6 +1288,13 @@ struct PreparedBlock<'a> {
     /// value from the identical catalog when checking these same artifacts.
     schema_fingerprint: String,
     analyzed_queries: Vec<AnalyzedQuery>,
+    // The block's resolved query files, in the order their queries are analyzed.
+    query_files: Vec<String>,
+    // The directory `output_layout = "per_file"` module paths are relative to (see [`module_root`]).
+    query_root: std::path::PathBuf,
+    // The index into `query_files` of the file each analyzed query came from, parallel to
+    // `analyzed_queries`.
+    query_file_of: Vec<usize>,
 }
 
 /// The error-severity `check` findings that stop `generate --strict`, one line
@@ -786,24 +1325,6 @@ fn build_lint_engine(lint: Option<&scythe_lint::types::LintConfig>) -> LintEngin
         registry.apply_config(lint_config);
     }
     LintEngine::new(registry)
-}
-
-/// Run the query rules over one analyzed query.
-fn lint_query(
-    engine: &LintEngine,
-    parsed: &Query,
-    analyzed: &AnalyzedQuery,
-    catalog: &Catalog,
-    dialect: SqlDialect,
-) -> Vec<(Violation, Severity)> {
-    engine.check_query(&LintContext {
-        sql: &parsed.sql,
-        stmt: &parsed.stmt,
-        analyzed,
-        catalog,
-        annotations: &parsed.annotations,
-        dialect,
-    })
 }
 
 /// Read one `[[sql]]` block's schema and queries and analyze every query.
@@ -840,33 +1361,43 @@ fn prepare_block<'a>(
 
     let schema_fingerprint = catalog.fingerprint();
 
-    let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
+    let BlockSources { query_files, sources } = load_block_sources(
+        &sql_config.name,
+        &sql_config.queries,
+        &sql_config.fragments,
+        base_dir,
+        dialect,
+    )?;
+
+    let query_root = module_root(&sql_config.queries, base_dir, &query_files);
 
     let mut all_query_blocks = Vec::new();
-    for query_file in &query_files {
-        let content = std::fs::read_to_string(query_file)
-            .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
-        if has_unannotated_sql(&content) {
+    let mut query_file_of: Vec<usize> = Vec::new();
+    for (file_index, file) in sources.files.iter().enumerate() {
+        if has_unannotated_sql(&file.content) {
             return Err(format!(
                 "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
                  that content is silently dropped, not generated. Add an annotation above every statement \
                  (e.g. `-- name: MyQuery :one`), or move non-query SQL out of the `queries` glob",
-                sql_config.name, query_file
+                sql_config.name, file.path
             )
             .into());
         }
-        all_query_blocks.extend(split_query_file(&content));
+        let blocks = expanded_query_blocks(&sources.library, file, dialect)?;
+        query_file_of.extend(std::iter::repeat_n(file_index, blocks.len()));
+        all_query_blocks.extend(blocks);
     }
 
     eprintln!("[{}] Analyzing {} queries...", sql_config.name, all_query_blocks.len());
 
     let mut analyzed_queries: Vec<AnalyzedQuery> = Vec::new();
     for block in &all_query_blocks {
-        let parsed = parse_query_with_dialect(block, &dialect)?;
-        let analyzed = analyze(&catalog, &parsed)?;
+        let parsed = parse_query_with_dialect(&block.text, &dialect).map_err(|error| block.locate(error))?;
+        let analyzed = analyze(&catalog, &parsed).map_err(|error| block.locate(error))?;
         if let Some(engine) = engine {
             findings.extend(
-                lint_query(engine, &parsed, &analyzed, &catalog, dialect)
+                query_rule_violations(engine, &parsed, &analyzed, &catalog, dialect)
+                    .map_err(|error| block.locate(error))?
                     .into_iter()
                     .filter(|(_, severity)| matches!(severity, Severity::Error))
                     .map(|(violation, _)| {
@@ -898,6 +1429,9 @@ fn prepare_block<'a>(
         sql_config,
         schema_fingerprint,
         analyzed_queries,
+        query_files,
+        query_root,
+        query_file_of,
     })
 }
 
@@ -1112,8 +1646,9 @@ fn validate_gen_targets_constructible(
             continue;
         }
 
-        if !target.options.is_empty()
-            && let Err(e) = backend.apply_options(&target.options)
+        let backend_options = backend_options(target);
+        if !backend_options.is_empty()
+            && let Err(e) = backend.apply_options(&backend_options)
         {
             violations.push(QueryViolation {
                 query_name: target_label.clone(),
@@ -1122,6 +1657,15 @@ fn validate_gen_targets_constructible(
                 message: format!(
                     "backend options could not be applied: {e} (run `scythe generate` for the full diagnosis)"
                 ),
+            });
+        }
+
+        if let Err(e) = output_layout(target).and_then(|layout| ensure_layout_supported(&*backend, target, layout)) {
+            violations.push(QueryViolation {
+                query_name: target_label.clone(),
+                rule_id: Cow::Borrowed("SC-PRV09"),
+                severity,
+                message: format!("{e} (run `scythe generate` for the full diagnosis)"),
             });
         }
 
@@ -1242,7 +1786,8 @@ fn check_file_level_type_name_collisions(
     results: &[QueryResult],
     backend: &dyn CodegenBackend,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let naming = &backend.manifest().naming;
+    let naming_manifest = backend.manifest();
+    let naming = &naming_manifest.naming;
     let mut declared: AHashMap<String, (String, String)> = AHashMap::new();
     let mut declared_fns: AHashMap<String, (String, String)> = AHashMap::new();
     let nested_enum_names: AHashSet<&str> = results
@@ -1251,7 +1796,17 @@ fn check_file_level_type_name_collisions(
         .collect();
 
     for (analyzed, result) in analyzed_queries.iter().zip(results) {
-        if let Some(ref table_name) = analyzed.source_table {
+        if let Some(row_name) = scythe_codegen::named_row_type(analyzed, naming_manifest) {
+            if let Some(ref body) = result.code.row_struct {
+                record_type_declaration(
+                    &mut declared,
+                    row_name,
+                    format!("query '{}'", analyzed.name),
+                    body,
+                    "@row, or make both queries return the same columns",
+                )?;
+            }
+        } else if let Some(ref table_name) = analyzed.source_table {
             if let Some(ref body) = result.code.model_struct {
                 let name = scythe_codegen::model_struct_name(table_name, naming);
                 record_type_declaration(
@@ -1273,6 +1828,53 @@ fn check_file_level_type_name_collisions(
             )?;
         }
 
+        // A row type can declare values as well as a type (`row_type = "zod"` adds
+        // `export const <Row>Schema`); they share a namespace with the query functions.
+        if let Some(ref body) = result.code.row_struct {
+            for (name, is_type) in exported_names(body) {
+                if is_type {
+                    continue;
+                }
+                record_type_declaration(
+                    &mut declared_fns,
+                    name,
+                    format!("the row type of query '{}'", analyzed.name),
+                    body,
+                    "@row or @name",
+                )?;
+            }
+        }
+
+        if let Some(ref body) = result.code.model_struct {
+            // The composite types a query reaches are declared next to its model: a type of the
+            // same name from another query (`@row Address` against a composite `address`) would
+            // merge into one interface instead of failing here. The model's own name is recorded
+            // above, with its body, and is skipped.
+            let own_model = scythe_codegen::named_row_type(analyzed, naming_manifest)
+                .is_none()
+                .then(|| {
+                    analyzed
+                        .source_table
+                        .as_deref()
+                        .map(|table| scythe_codegen::model_struct_name(table, naming))
+                })
+                .flatten();
+            for (name, is_type) in exported_names(body) {
+                if is_type && own_model.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
+                let declarations = if is_type { &mut declared } else { &mut declared_fns };
+                let marker = format!("model declaration {name}");
+                record_type_declaration(
+                    declarations,
+                    name,
+                    format!("the composite types and model of query '{}'", analyzed.name),
+                    &marker,
+                    "@name, @row, or the composite type's name",
+                )?;
+            }
+        }
+
         if let Some(ref body) = result.code.query_fn {
             let name = fn_name(&analyzed.name, naming);
             record_type_declaration(
@@ -1282,6 +1884,19 @@ fn check_file_level_type_name_collisions(
                 body,
                 "@name",
             )?;
+        }
+
+        for def in &result.code.support_defs {
+            for (name, is_type) in exported_names(&def.code) {
+                let declarations = if is_type { &mut declared } else { &mut declared_fns };
+                record_type_declaration(
+                    declarations,
+                    name,
+                    format!("the generated '{}' helper", def.name),
+                    &def.code,
+                    "@name or @row, whichever names it",
+                )?;
+            }
         }
 
         for info in &result.enums {
@@ -1441,6 +2056,17 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
         output_parts.push(def.clone());
     }
 
+    // Backend support declarations (a runtime helper function) are keyed by name like nested
+    // structs: every query that needs one carries it, and the file declares it once.
+    let mut seen_support = AHashSet::new();
+    for result in results {
+        for def in &result.code.support_defs {
+            if seen_support.insert(def.name.as_str()) {
+                output_parts.push(def.code.clone());
+            }
+        }
+    }
+
     // `model_struct` carries a table's `SELECT *` model and/or the composite
     // type declarations reachable from this query, rendered as one text blob
     // per query (see `generate_with_backend_and_overrides` in
@@ -1456,6 +2082,12 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
     // `record ... is already defined`, Kotlin's `redeclaration:`, plus Rust,
     // Go, C#, and PHP, which reject a duplicate struct/type/record/class the
     // same way -- from ever seeing this file (board #166).
+    //
+    // A row struct is deduplicated on its rendered text the same way: queries that name one row
+    // type (`-- @row`) each carry the identical declaration, and the file declares it once.
+    // `check_file_level_type_name_collisions` has already rejected two *different* bodies under
+    // one name, so text equality here cannot merge two distinct types.
+    let mut seen_row_structs: AHashSet<&str> = AHashSet::new();
     let class_header = backend.query_class_header();
     if class_header.is_empty() {
         for result in results {
@@ -1465,7 +2097,9 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
             {
                 output_parts.push(s.clone());
             }
-            if let Some(ref s) = result.code.row_struct {
+            if let Some(ref s) = result.code.row_struct
+                && seen_row_structs.insert(s.as_str())
+            {
                 output_parts.push(s.clone());
             }
             if let Some(ref s) = result.code.query_fn {
@@ -1480,7 +2114,9 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
             {
                 output_parts.push(s.clone());
             }
-            if let Some(ref s) = result.code.row_struct {
+            if let Some(ref s) = result.code.row_struct
+                && seen_row_structs.insert(s.as_str())
+            {
                 output_parts.push(s.clone());
             }
         }
@@ -1507,6 +2143,147 @@ fn assemble_body(backend: &dyn CodegenBackend, results: &[QueryResult]) -> Strin
     } else {
         output_parts.join("\n\n") + "\n"
     }
+}
+
+// The result for the shared module of a per-file layout: only what several modules may use --
+// enums, composites and `SELECT *` models, nested structs, runtime helpers, and row types
+// declared with `@row`. A query's own row type and function stay in its module.
+fn shared_view(result: &QueryResult, named_row: bool) -> QueryResult {
+    let mut code = result.code.clone();
+    code.query_fn = None;
+    if !named_row {
+        code.row_struct = None;
+    }
+    QueryResult {
+        code,
+        enums: result.enums.clone(),
+        nested_enum_names: result.nested_enum_names.clone(),
+    }
+}
+
+// The result for one query file's module: [`shared_view`]'s complement.
+fn file_view(result: &QueryResult, named_row: bool) -> QueryResult {
+    let mut code = result.code.clone();
+    code.model_struct = None;
+    code.nested_struct_defs.clear();
+    code.support_defs.clear();
+    if named_row {
+        code.row_struct = None;
+    }
+    QueryResult {
+        code,
+        enums: Vec::new(),
+        nested_enum_names: Vec::new(),
+    }
+}
+
+// Whether `result` contributes anything to the shared module.
+fn has_shared_declarations(result: &QueryResult) -> bool {
+    !result.enums.is_empty()
+        || result.code.model_struct.is_some()
+        || result.code.row_struct.is_some()
+        || !result.code.nested_struct_defs.is_empty()
+        || !result.code.support_defs.is_empty()
+}
+
+// Prepend the preamble and provenance header line to a module body.
+fn with_provenance(backend: &dyn CodegenBackend, body: &str, provenance: ProvenanceFields<'_>) -> String {
+    let ProvenanceFields {
+        engine,
+        schema,
+        queries,
+        options,
+        ..
+    } = provenance;
+    scythe_codegen::provenance::assemble_file(
+        &backend.file_preamble(),
+        &provenance_header_line(backend, engine, schema, queries, options),
+        body,
+    )
+}
+
+// Split a block's results across one module per query file plus a shared module, and render
+// each with its own provenance header (`output_layout = "per_file"`).
+//
+// The shared module carries the `queries=` fingerprint of the whole analyzed query set, so editing
+// any query file reports drift on it. A query file's module carries that fingerprint combined
+// with the queries the file holds, so editing any query file reports drift on every module, and
+// so does moving a query to another file. Collisions are checked where the names live: shared
+// declarations across the whole block, a query's own row type and function within its module.
+fn assemble_per_file_modules(
+    backend: &dyn CodegenBackend,
+    analyzed_queries: &[AnalyzedQuery],
+    results: &[QueryResult],
+    sources: QuerySources<'_>,
+    provenance: ProvenanceFields<'_>,
+) -> Result<Vec<OutputModule>, Box<dyn std::error::Error>> {
+    let paths = per_file_module_paths(sources.files, sources.root, backend.output_extension())?;
+    let manifest = backend.manifest();
+    let named: Vec<bool> = analyzed_queries
+        .iter()
+        .map(|analyzed| scythe_codegen::named_row_type(analyzed, manifest).is_some())
+        .collect();
+
+    let shared: Vec<QueryResult> = results
+        .iter()
+        .zip(&named)
+        .map(|(result, named_row)| shared_view(result, *named_row))
+        .collect();
+    check_file_level_type_name_collisions(analyzed_queries, &shared, backend)?;
+
+    let mut modules = Vec::new();
+    let mut shared_exports: Vec<(String, bool)> = Vec::new();
+    if shared.iter().any(has_shared_declarations) {
+        let body = prune_unused_imports(&assemble_body(backend, &shared));
+        shared_exports = exported_names(&body);
+        modules.push(OutputModule {
+            relative: paths.shared.clone(),
+            content: with_provenance(backend, &body, provenance),
+        });
+    }
+
+    for (file_index, relative) in paths.per_file.iter().enumerate() {
+        let Some(start) = sources.file_of_query.iter().position(|file| *file == file_index) else {
+            continue;
+        };
+        let end = sources
+            .file_of_query
+            .iter()
+            .rposition(|file| *file == file_index)
+            .map_or(start, |last| last + 1);
+
+        let file_results: Vec<QueryResult> = results[start..end]
+            .iter()
+            .zip(&named[start..end])
+            .map(|(result, named_row)| file_view(result, *named_row))
+            .collect();
+        check_file_level_type_name_collisions(&analyzed_queries[start..end], &file_results, backend)?;
+
+        let body = prune_unused_imports(&assemble_body(backend, &file_results));
+        if let Some((name, _)) = exported_names(&body)
+            .iter()
+            .find(|(local, _)| shared_exports.iter().any(|(shared_name, _)| shared_name == local))
+        {
+            return Err(format!(
+                "module '{}' declares '{name}', which the shared module '{}' also declares; rename the \
+                 query (@name) or the row type (@row) so the names differ",
+                relative.display(),
+                paths.shared.display()
+            )
+            .into());
+        }
+        let body = import_shared_declarations(&body, &shared_exports, &shared_module_specifier(relative));
+        let module_provenance = ProvenanceFields {
+            queries: provenance.fingerprints.for_module(backend, file_index),
+            ..provenance
+        };
+        modules.push(OutputModule {
+            relative: relative.clone(),
+            content: with_provenance(backend, &body, module_provenance),
+        });
+    }
+
+    Ok(modules)
 }
 
 /// The output filename for a backend's generated queries file. Extracted so
@@ -1574,12 +2351,135 @@ struct ProvenanceFields<'a> {
     /// options), which is why it is computed alongside the other three
     /// inside the per-target loop rather than once per block.
     options: &'a str,
+    // Every fingerprint of the block's query set, for the per-file layout's modules, whose
+    // `queries=` field also follows which queries each one holds.
+    fingerprints: &'a QueryFingerprints,
+}
+
+// The `queries=` fingerprints of one `[[sql]]` block's analyzed queries.
+//
+// `-- @row` renames a generated type only for the backends that honour it
+// ([`scythe_codegen::honours_named_rows`]). The fingerprint of any other backend leaves the
+// name out, so adding or changing an `@row` never reports drift on output it cannot change.
+struct QueryFingerprints {
+    with_row_names: String,
+    without_row_names: String,
+    // Per query file (by index into the block's query files), the fingerprints of the queries it
+    // holds, as a per-file layout's module records them. A file without queries has no entry.
+    modules: AHashMap<usize, ModuleFingerprints>,
+}
+
+// The `queries=` fingerprint of one per-file module, in both `@row` variants.
+struct ModuleFingerprints {
+    with_row_names: String,
+    without_row_names: String,
+}
+
+impl QueryFingerprints {
+    // `file_of_query` is parallel to `queries`: the index of the query file each one came from.
+    fn of(queries: &[AnalyzedQuery], file_of_query: &[usize]) -> Self {
+        let with_row_names = AnalyzedQuery::fingerprint_set(queries);
+        let unnamed: Vec<AnalyzedQuery> = queries
+            .iter()
+            .cloned()
+            .map(|mut query| {
+                query.row_name = None;
+                query
+            })
+            .collect();
+        let without_row_names = if queries.iter().any(|query| query.row_name.is_some()) {
+            AnalyzedQuery::fingerprint_set(&unnamed)
+        } else {
+            with_row_names.clone()
+        };
+
+        let mut assigned: AHashMap<usize, Vec<usize>> = AHashMap::new();
+        for (query_index, file_index) in file_of_query.iter().enumerate() {
+            assigned.entry(*file_index).or_default().push(query_index);
+        }
+        let modules = assigned
+            .into_iter()
+            .map(|(file_index, indices)| {
+                let fingerprints = ModuleFingerprints {
+                    with_row_names: AnalyzedQuery::fingerprint_module(
+                        &with_row_names,
+                        indices.iter().map(|index| &queries[*index]),
+                    ),
+                    without_row_names: AnalyzedQuery::fingerprint_module(
+                        &without_row_names,
+                        indices.iter().map(|index| &unnamed[*index]),
+                    ),
+                };
+                (file_index, fingerprints)
+            })
+            .collect();
+        Self {
+            with_row_names,
+            without_row_names,
+            modules,
+        }
+    }
+
+    // The fingerprint `backend` writes into its header.
+    fn for_backend(&self, backend: &dyn CodegenBackend) -> &str {
+        if scythe_codegen::honours_named_rows(backend.manifest()) {
+            &self.with_row_names
+        } else {
+            &self.without_row_names
+        }
+    }
+
+    // The fingerprint `backend` writes into the module of query file `file_index`: the block's
+    // fingerprint combined with the queries the file holds, so moving a query between files
+    // moves it. The block's own fingerprint for a file that holds no query.
+    fn for_module(&self, backend: &dyn CodegenBackend, file_index: usize) -> &str {
+        let Some(module) = self.modules.get(&file_index) else {
+            return self.for_backend(backend);
+        };
+        if scythe_codegen::honours_named_rows(backend.manifest()) {
+            &module.with_row_names
+        } else {
+            &module.without_row_names
+        }
+    }
+}
+
+// The resolved query files of a `[[sql]]` block and, per analyzed query, the index of the file
+// it came from -- what `output_layout = "per_file"` splits the generated code by.
+#[derive(Clone, Copy)]
+struct QuerySources<'a> {
+    files: &'a [String],
+    // The directory the per-file modules' paths are relative to (see [`module_root`]).
+    root: &'a Path,
+    // Parallel to the block's analyzed queries and non-decreasing: a file's queries are
+    // contiguous.
+    file_of_query: &'a [usize],
+}
+
+// Where one target writes its generated code and how it splits it across files.
+struct OutputTarget<'a> {
+    dir: &'a str,
+    layout: OutputLayout,
+    sources: QuerySources<'a>,
+}
+
+// One file a target writes: its path relative to the output directory and its full content.
+struct OutputModule {
+    relative: std::path::PathBuf,
+    content: String,
+}
+
+// What [`generate_for_backend`] did: whether `--validate-output` failed for any file, and every
+// file written.
+struct TargetOutcome {
+    validation_failed: bool,
+    written: Vec<String>,
 }
 
 /// Generate output for a single backend target.
 ///
 /// `provenance` is threaded through to [`assemble_output`] for the header
-/// line every generated file now carries. Returns whether
+/// line every generated file now carries. The outcome reports whether
 /// `--validate-output` (`validate_output`) found a real problem in this
 /// target's generated code -- `false` whenever `validate_output` is `false`,
 /// since nothing was checked to fail.
@@ -1587,17 +2487,78 @@ fn generate_for_backend(
     config_name: &str,
     backend: &dyn CodegenBackend,
     analyzed_queries: &[AnalyzedQuery],
-    output_dir: &str,
+    output: &OutputTarget<'_>,
     overrides: &[TypeOverride],
     provenance: ProvenanceFields<'_>,
     validate_output: bool,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let ProvenanceFields {
-        engine,
-        schema,
-        queries,
-        options,
-    } = provenance;
+) -> Result<TargetOutcome, Box<dyn std::error::Error>> {
+    reject_conflicting_nested_structs(analyzed_queries)?;
+    reject_clashing_variant_selectors(backend, analyzed_queries, output)?;
+    let results = build_query_results(config_name, backend, analyzed_queries, overrides)?;
+
+    let modules = match output.layout {
+        OutputLayout::Single => {
+            check_file_level_type_name_collisions(analyzed_queries, &results, backend)?;
+            let ProvenanceFields {
+                engine,
+                schema,
+                queries,
+                options,
+                ..
+            } = provenance;
+            vec![OutputModule {
+                relative: std::path::PathBuf::from(output_filename(backend)),
+                content: assemble_output(backend, &results, engine, schema, queries, options),
+            }]
+        }
+        OutputLayout::PerFile => {
+            assemble_per_file_modules(backend, analyzed_queries, &results, output.sources, provenance)?
+        }
+    };
+
+    let out_path = Path::new(output.dir);
+    let mut outcome = TargetOutcome {
+        validation_failed: false,
+        written: Vec::new(),
+    };
+    for module in &modules {
+        let (written, failed) = write_module(config_name, backend, out_path, module, validate_output)?;
+        outcome.validation_failed |= failed;
+        outcome.written.push(written);
+    }
+
+    generate_rbs_if_supported(config_name, backend, analyzed_queries, overrides, out_path, provenance)?;
+
+    Ok(outcome)
+}
+
+// Reject two queries whose `@variants` would generate a module-level function of the same name
+// in one output file. A variant selector is private to its module, so under `per_file` a name may
+// repeat across files and only the queries each file holds are compared.
+fn reject_clashing_variant_selectors(
+    backend: &dyn CodegenBackend,
+    analyzed_queries: &[AnalyzedQuery],
+    output: &OutputTarget<'_>,
+) -> Result<(), scythe_core::errors::ScytheError> {
+    if output.layout == OutputLayout::Single {
+        return scythe_codegen::backends::reject_variant_selector_conflicts(analyzed_queries, backend);
+    }
+    let file_of_query = output.sources.file_of_query;
+    let mut start = 0;
+    while start < file_of_query.len() {
+        let file = file_of_query[start];
+        let len = file_of_query[start..]
+            .iter()
+            .take_while(|&&other| other == file)
+            .count();
+        scythe_codegen::backends::reject_variant_selector_conflicts(&analyzed_queries[start..start + len], backend)?;
+        start += len;
+    }
+    Ok(())
+}
+
+// Reject two queries whose nested-aggregate structs derive one name from different shapes.
+fn reject_conflicting_nested_structs(analyzed_queries: &[AnalyzedQuery]) -> Result<(), Box<dyn std::error::Error>> {
     // ~keep Nested struct names are deduplicated by (name, shape) only *within*
     // one analyze() call, so two queries in the same file can each derive
     // the same name -- `to_snake_case` collapses `GetUserPosts` and
@@ -1623,7 +2584,16 @@ fn generate_for_backend(
             }
         }
     }
+    Ok(())
+}
 
+// Generate every query's code once, with the enums and nested types it reaches.
+fn build_query_results(
+    config_name: &str,
+    backend: &dyn CodegenBackend,
+    analyzed_queries: &[AnalyzedQuery],
+    overrides: &[TypeOverride],
+) -> Result<Vec<QueryResult>, Box<dyn std::error::Error>> {
     let initial_codes: Vec<scythe_codegen::GeneratedCode> = analyzed_queries
         .iter()
         .map(|analyzed| generate_with_backend_and_overrides(analyzed, backend, overrides))
@@ -1715,17 +2685,24 @@ fn generate_for_backend(
         });
     }
 
-    check_file_level_type_name_collisions(analyzed_queries, &results, backend)?;
+    Ok(results)
+}
 
-    let mut output_content = assemble_output(backend, &results, engine, schema, queries, options);
+// Write one module, creating its directory first, and report whether `--validate-output`
+// failed for it. Returns the path written.
+fn write_module(
+    config_name: &str,
+    backend: &dyn CodegenBackend,
+    out_path: &Path,
+    module: &OutputModule,
+    validate_output: bool,
+) -> Result<(String, bool), Box<dyn std::error::Error>> {
+    let output_file = out_path.join(&module.relative);
+    let output_dir = output_file.parent().unwrap_or(out_path);
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("failed to create output dir '{}': {}", output_dir.display(), e))?;
 
-    let filename = output_filename(backend);
-
-    let out_path = Path::new(output_dir);
-    std::fs::create_dir_all(out_path).map_err(|e| format!("failed to create output dir '{}': {}", output_dir, e))?;
-
-    let output_file = out_path.join(&filename);
-
+    let mut output_content = module.content.clone();
     let mut format_validation_failed = false;
     if backend.manifest().backend.file_extension == "rs" {
         let (formatted, failed) = apply_rust_formatting(config_name, &output_file, &output_content, validate_output);
@@ -1748,11 +2725,11 @@ fn generate_for_backend(
     } else {
         false
     };
-    let validation_failed = output_validation_failed || format_validation_failed;
 
-    generate_rbs_if_supported(config_name, backend, analyzed_queries, overrides, out_path, provenance)?;
-
-    Ok(validation_failed)
+    Ok((
+        output_file.display().to_string(),
+        output_validation_failed || format_validation_failed,
+    ))
 }
 
 /// Report the outcome of validating one target's generated output against
@@ -1880,6 +2857,7 @@ fn generate_rbs_if_supported(
         schema,
         queries,
         options,
+        ..
     } = provenance;
 
     let manifest = backend.manifest();
@@ -2038,7 +3016,7 @@ pub struct RunCheckOpts {
     /// prepared server-side and the reported shape is diffed against static
     /// inference. When absent, `check` needs no database at all.
     pub database_url: Option<String>,
-    /// Reporter format string (human / sarif / json).
+    /// Reporter format string (human / sarif / json / github / junit / gitlab / gcc).
     pub format: String,
     /// Output path; `None` means stdout.
     pub output: Option<String>,
@@ -2052,8 +3030,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
 
     let config_path = opts.config_path.as_str();
 
-    let format = Format::parse(&opts.format)
-        .ok_or_else(|| format!("unknown --format '{}' (expected human|sarif|json)", opts.format))?;
+    let format = Format::parse_arg(&opts.format)?;
 
     let config_str =
         std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{}': {}", config_path, e))?;
@@ -2069,8 +3046,9 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
 
     // The `SC-PRV*` rules are kept out of `default_registry` (they implement
     // neither `check_query` nor `check_catalog`, so `scythe lint` and
-    // `scythe audit --list-rules` would advertise rules they can never
-    // emit). They still need the user's `[lint]` table applied to them, and
+    // `scythe audit --list-rules`, which read it, would advertise rules they
+    // can never emit; audit lists only the parse rules it emits, through
+    // `audit_parse_registry`). They still need the user's `[lint]` table applied to them, and
     // it must be the *same* table, so that one `[lint.rules]` /
     // `[lint.categories]` block governs SQL rules and provenance rules
     // alike.
@@ -2085,7 +3063,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
     // `LintContext`, so these two also cannot pick up severity through
     // `default_registry`'s `active_rules`. `scythe lint` and `scythe audit`
     // each build this same registry from their own parsed `[lint]` table, so
-    // all three commands agree on severity.
+    // all three commands agree on severity (`SC-PARSE04` is audit-only and
+    // `SC-PARSE02` is never emitted by audit).
     let mut parse_rules = scythe_lint::parse_registry();
     if let Some(ref lint_config) = config.lint {
         parse_rules.apply_config(lint_config);
@@ -2152,21 +3131,48 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             provenance_severities.gen_target_invalid,
         ));
 
-        let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))?;
-        let mut all_query_blocks: Vec<(String, String)> = Vec::new();
-        for query_file in &query_files {
-            let content = std::fs::read_to_string(query_file)
-                .map_err(|e| format!("failed to read query file '{}': {}", query_file, e))?;
-            if has_unannotated_sql(&content) {
+        // A fragment definition that cannot be used (a duplicate, a cycle, an
+        // unclosed body) leaves this block's queries without a library to
+        // expand against, so none of them can be examined: that is one
+        // finding, the block is skipped (no verification, no "All queries
+        // valid."), and the run goes on with the other blocks and the report,
+        // as it does for a query that does not parse. A file that cannot be read or a glob that
+        // matches nothing is still a failed run.
+        let block_sources = match load_block_sources(
+            &sql_config.name,
+            &sql_config.queries,
+            &sql_config.fragments,
+            base_dir,
+            dialect,
+        ) {
+            Ok(loaded) => loaded.sources,
+            Err(error) => match error.downcast_ref::<FragmentDefinitionError>() {
+                Some(definition) => {
+                    all_violations.push(QueryViolation {
+                        query_name: String::new(),
+                        rule_id: Cow::Borrowed("SC-PARSE01"),
+                        severity: parse_severities.unparseable,
+                        message: definition.to_string(),
+                    });
+                    eprintln!("[{}] skipped: fragment definition error.", sql_config.name);
+                    continue;
+                }
+                None => return Err(error),
+            },
+        };
+        let mut all_query_blocks: Vec<(LocatedBlock, usize)> = Vec::new();
+        for (file_index, file) in block_sources.files.iter().enumerate() {
+            let sources = &block_sources;
+            if has_unannotated_sql(&file.content) {
                 return Err(format!(
                     "[{}] query file '{}' has SQL content with no `-- name:` / `-- @name` annotation above it; \
                      that content is silently dropped, not checked. Add an annotation above every statement \
                      (e.g. `-- name: MyQuery :one`), or move non-query SQL out of the `queries` glob",
-                    sql_config.name, query_file
+                    sql_config.name, file.path
                 )
                 .into());
             }
-            let blocks = split_query_file(&content);
+            let expanded = expand_blocks_lenient(&sources.library, file, dialect);
             // A file with real content (a license header, a query commented
             // out by hand, a mistyped annotation like `--name:`) that still
             // yields zero blocks is, from here, indistinguishable from one
@@ -2175,7 +3181,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // to the unconditional "All queries valid." below (#186). A
             // genuinely empty (or whitespace-only) file is left alone: there
             // is nothing there that could have been misrecognised.
-            if blocks.is_empty() && !content.trim().is_empty() {
+            if expanded.blocks.is_empty() && expanded.errors.is_empty() && !file.content.trim().is_empty() {
                 all_violations.push(QueryViolation {
                     query_name: String::new(),
                     rule_id: Cow::Borrowed("SC-PRV10"),
@@ -2184,21 +3190,32 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                         "[{}] query file '{}' has content but produced zero `-- name:` / `-- @name` query \
                          blocks; nothing in this file was checked. If every statement here is intentionally \
                          commented out, or this file has no queries, remove it from the `queries` glob",
-                        sql_config.name, query_file
+                        sql_config.name, file.path
                     ),
                 });
             }
-            for block in blocks {
-                all_query_blocks.push((query_file.clone(), block));
+            // A bad `-- @include` is a finding on that query, like a query that
+            // does not parse: the rest of the file is still checked. The
+            // error already names its file and line.
+            for error in &expanded.errors {
+                all_violations.push(QueryViolation {
+                    query_name: String::new(),
+                    rule_id: Cow::Borrowed("SC-PARSE01"),
+                    severity: parse_severities.unparseable,
+                    message: error.message.clone(),
+                });
             }
+            all_query_blocks.extend(expanded.blocks.into_iter().map(|block| (block, file_index)));
         }
 
         eprintln!("[{}] Checking {} queries...", sql_config.name, all_query_blocks.len());
 
         let mut query_names: Vec<String> = Vec::new();
         let mut analyzed_queries: Vec<scythe_core::analyzer::AnalyzedQuery> = Vec::new();
+        let mut query_file_of: Vec<usize> = Vec::new();
 
-        for (query_file, block) in &all_query_blocks {
+        for (block, file_index) in &all_query_blocks {
+            let query_file = &block.path;
             // A parse or analyze failure used to propagate via `?`, aborting
             // `run_check` before `emit_findings` and discarding every
             // finding already collected -- for `check --output r.json` that
@@ -2207,14 +3224,14 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // treats an unconstructible backend: unable to fully validate
             // this one query is not the same as nothing being wrong with
             // the rest of the file. See #209, item 4.
-            let parsed = match parse_query_with_dialect(block, &dialect) {
+            let parsed = match parse_query_with_dialect(&block.text, &dialect) {
                 Ok(p) => p,
                 Err(e) => {
                     all_violations.push(QueryViolation {
                         query_name: String::new(),
                         rule_id: Cow::Borrowed("SC-PARSE01"),
                         severity: parse_severities.unparseable,
-                        message: format!("{query_file}: failed to parse query: {e}"),
+                        message: format!("{}: failed to parse query: {e}", block.origin()),
                     });
                     continue;
                 }
@@ -2227,7 +3244,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                         rule_id: Cow::Borrowed("SC-PARSE02"),
                         severity: parse_severities.unanalyzable,
                         message: format!(
-                            "{query_file}: failed to analyze query '{}': {e}",
+                            "{}: failed to analyze query '{}': {e}",
+                            block.origin(),
                             parsed.annotations.name
                         ),
                     });
@@ -2238,7 +3256,22 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             query_names.push(analyzed.name.clone());
             query_file_by_name.insert(analyzed.name.clone(), query_file.clone());
 
-            let violations = lint_query(&engine, &parsed, &analyzed, &catalog, dialect);
+            let violations = match query_rule_violations(&engine, &parsed, &analyzed, &catalog, dialect) {
+                Ok(violations) => violations,
+                Err(e) => {
+                    all_violations.push(QueryViolation {
+                        query_name: parsed.annotations.name.clone(),
+                        rule_id: Cow::Borrowed("SC-PARSE02"),
+                        severity: parse_severities.unanalyzable,
+                        message: format!(
+                            "{}: failed to lint query '{}': {e}",
+                            block.origin(),
+                            parsed.annotations.name
+                        ),
+                    });
+                    Vec::new()
+                }
+            };
             for (v, sev) in violations {
                 all_violations.push(QueryViolation {
                     query_name: analyzed.name.clone(),
@@ -2258,13 +3291,14 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // still conditional; only the always-needed part (holding
             // `analyzed` long enough to fingerprint it) is not.
             analyzed_queries.push(analyzed);
+            query_file_of.push(*file_index);
         }
 
         // ~keep Computed from every analyzed query in this block, exactly as
         // `run_generate` computes the same value -- see
         // `AnalyzedQuery::fingerprint_set` for what participates. Read
         // before the possible move into `VerifiableBlock` just below.
-        let queries_fingerprint = AnalyzedQuery::fingerprint_set(&analyzed_queries);
+        let queries_fingerprints = QueryFingerprints::of(&analyzed_queries, &query_file_of);
 
         if should_retain_for_verification(opts.database_url.as_deref()) {
             verifiable.push(VerifiableBlock {
@@ -2304,7 +3338,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
         all_violations.extend(verify_provenance(
             sql_config,
             &catalog,
-            &queries_fingerprint,
+            &queries_fingerprints,
             base_dir,
             provenance_severities,
         ));
@@ -2326,6 +3360,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[{}] All queries valid.", sql_config.name);
         }
     }
+
+    all_violations.extend(verify_stale_modules(&config.sql, base_dir, provenance_severities));
 
     let mut findings: Vec<Finding> = all_violations
         .iter()
@@ -2507,7 +3543,7 @@ fn verify_against_database(
             .map_err(|e| {
                 format!(
                     "failed to connect to '{}': {}",
-                    redact_url_password(url),
+                    describe_connection(url),
                     scythe_inspect::error::error_chain(&e)
                 )
             })?;
@@ -2677,7 +3713,8 @@ fn parse_provenance_header(content: &str) -> Option<ProvenanceHeader> {
 /// their severity the way a SQL rule does, by being iterated out of
 /// [`scythe_lint::RuleRegistry::active_rules`]. That is also why they are
 /// kept out of `default_registry`: `scythe lint` and `scythe audit
-/// --list-rules` would otherwise advertise eleven rules neither can emit.
+/// --list-rules`, which read it, would otherwise advertise eleven rules
+/// neither can emit.
 /// Resolving them here through
 /// [`scythe_lint::RuleRegistry::effective_severity`] -- the same call every
 /// SQL rule's severity goes through, against a registry the same `[lint]`
@@ -2839,7 +3876,7 @@ struct ProvenanceExpectation<'a> {
 fn verify_provenance(
     sql_config: &SqlConfig,
     catalog: &Catalog,
-    current_queries: &str,
+    current_queries: &QueryFingerprints,
     base_dir: &Path,
     severities: ProvenanceSeverities,
 ) -> Vec<QueryViolation> {
@@ -2902,23 +3939,128 @@ fn verify_provenance(
             }
         };
 
-        let expected = ProvenanceExpectation {
-            target_label: &target_label,
-            backend_name: backend.name(),
-            engine: sanitized_engine.as_ref(),
-            schema: &current_schema,
-            queries: current_queries,
-            options: &options_fingerprint,
-            version: env!("CARGO_PKG_VERSION"),
-            severities,
-        };
-
         let output_dir = base_dir.join(&target.output);
-        for artifact_path in artifact_paths(&*backend, &output_dir) {
-            violations.extend(verify_artifact(&artifact_path, &expected));
+        let artifacts = match target_artifact_paths(sql_config, base_dir, &target, &*backend, &output_dir) {
+            Ok(paths) => paths,
+            Err(e) => {
+                violations.push(QueryViolation {
+                    query_name: target_label.clone(),
+                    rule_id: Cow::Borrowed("SC-PRV07"),
+                    severity: severities.unverifiable,
+                    message: format!("cannot verify provenance: {e} (run `scythe generate` for the full diagnosis)"),
+                });
+                continue;
+            }
+        };
+        for artifact in artifacts {
+            let queries = artifact.query_file.map_or_else(
+                || current_queries.for_backend(&*backend),
+                |file_index| current_queries.for_module(&*backend, file_index),
+            );
+            let expected = ProvenanceExpectation {
+                target_label: &target_label,
+                backend_name: backend.name(),
+                engine: sanitized_engine.as_ref(),
+                schema: &current_schema,
+                queries,
+                options: &options_fingerprint,
+                version: env!("CARGO_PKG_VERSION"),
+                severities,
+            };
+            violations.extend(verify_artifact(&artifact.path, &expected));
         }
     }
 
+    violations
+}
+
+// Report the generated modules that sit in a per-file target's output directory but that no
+// target of any `[[sql]]` block in `configs` writes any more.
+//
+// A query file that moves keeps its fingerprint, so its old module still verifies against the
+// current queries and the missing module at the new path is skipped like any absent artifact:
+// without this, the stale module would sit beside the real ones with no drift signal at all.
+// Reported as query drift (SC-PRV08): the generated output no longer matches the query set.
+// Every block is consulted because two blocks may write modules into one directory.
+//
+// Like [`verify_provenance`], this returns findings rather than failing: a target that cannot be
+// resolved here is already reported there.
+fn verify_stale_modules(
+    configs: &[SqlConfig],
+    base_dir: &Path,
+    severities: ProvenanceSeverities,
+) -> Vec<QueryViolation> {
+    let mut current: AHashSet<std::path::PathBuf> = AHashSet::new();
+    let mut per_file_targets: Vec<(String, PerFileOutput)> = Vec::new();
+    let mut claims: AHashMap<std::path::PathBuf, String> = AHashMap::new();
+    let mut violations = Vec::new();
+    for sql_config in configs {
+        let Ok(targets) = resolve_gen_targets(sql_config) else {
+            continue;
+        };
+        for target in targets {
+            let Ok(backend) = get_backend(&target.backend, &sql_config.engine) else {
+                continue;
+            };
+            let output_dir = base_dir.join(&target.output);
+            let Ok(artifacts) = target_artifact_paths(sql_config, base_dir, &target, &*backend, &output_dir) else {
+                continue;
+            };
+            let claimant = target_claimant(&sql_config.name, &target.backend);
+            for artifact in &artifacts {
+                if let Err(message) = claim_destination(&mut claims, &artifact.path, &claimant) {
+                    // `generate` refuses this configuration before writing, so
+                    // `check` fails on it whatever severity SC-PRV07 has.
+                    violations.push(QueryViolation {
+                        query_name: claimant.clone(),
+                        rule_id: Cow::Borrowed("SC-PRV07"),
+                        severity: Severity::Error,
+                        message,
+                    });
+                }
+            }
+            current.extend(
+                artifacts
+                    .into_iter()
+                    .map(|artifact| destination_identity(&artifact.path)),
+            );
+            if uses_per_file_layout(&target, &*backend).unwrap_or(false) {
+                per_file_targets.push((
+                    format!("{}:{}", sql_config.name, target.backend),
+                    PerFileOutput {
+                        dir: output_dir,
+                        extension: backend.output_extension().to_string(),
+                        backend: backend.name().to_string(),
+                        engine: scythe_codegen::provenance::sanitize_field(&sql_config.engine).into_owned(),
+                    },
+                ));
+            }
+        }
+    }
+
+    let mut reported: AHashSet<std::path::PathBuf> = AHashSet::new();
+    for (label, output) in &per_file_targets {
+        match find_orphaned_modules(output, &current) {
+            Ok(orphans) => violations.extend(orphans.into_iter().filter(|path| reported.insert(path.clone())).map(
+                |path| QueryViolation {
+                    query_name: label.clone(),
+                    rule_id: Cow::Borrowed("SC-PRV08"),
+                    severity: severities.query_drift,
+                    message: format!(
+                        "{}: stale generated module -- no current query file maps to it (a query file was \
+                         moved, renamed or removed); run `scythe generate` to refresh and remove it",
+                        path.display()
+                    ),
+                },
+            )),
+            Err(e) => violations.push(QueryViolation {
+                query_name: label.clone(),
+                rule_id: Cow::Borrowed("SC-PRV07"),
+                severity: severities.unverifiable,
+                message: format!("cannot verify provenance: {e} (run `scythe generate` for the full diagnosis)"),
+            }),
+        }
+    }
     violations
 }
 
@@ -2937,6 +4079,64 @@ fn artifact_paths(backend: &dyn CodegenBackend, output_dir: &Path) -> Vec<std::p
         paths.push(output_dir.join(RBS_FILENAME));
     }
     paths
+}
+
+// Whether `target` writes `output_layout = "per_file"` on a backend that supports it.
+fn uses_per_file_layout(target: &ResolvedGenTarget, backend: &dyn CodegenBackend) -> Result<bool, String> {
+    Ok(output_layout(target)? == OutputLayout::PerFile && backend.supports_per_file_output())
+}
+
+// A file `scythe check` verifies: where it is, and the query file whose module it is under a
+// per-file layout.
+struct TargetArtifact {
+    path: std::path::PathBuf,
+    // The index into the block's query files of the file this module holds the queries of; `None`
+    // for every other artifact, including the shared module.
+    query_file: Option<usize>,
+}
+
+// Every file `target` writes, for provenance verification: [`artifact_paths`] under the
+// default layout, and under `output_layout = "per_file"` the shared module plus one module per
+// query file -- the same set [`per_file_module_paths`] gives generation.
+//
+// A module whose query file produced no queries is never written; verification skips a missing
+// artifact, so listing it here is harmless.
+fn target_artifact_paths(
+    sql_config: &SqlConfig,
+    base_dir: &Path,
+    target: &ResolvedGenTarget,
+    backend: &dyn CodegenBackend,
+    output_dir: &Path,
+) -> Result<Vec<TargetArtifact>, String> {
+    if !uses_per_file_layout(target, backend)? {
+        return Ok(artifact_paths(backend, output_dir)
+            .into_iter()
+            .map(|path| TargetArtifact { path, query_file: None })
+            .collect());
+    }
+    let query_files = resolve_globs(&sql_config.queries, base_dir, &format!("[{}] queries", sql_config.name))
+        .map_err(|e| e.to_string())?;
+    let modules = per_file_module_paths(
+        &query_files,
+        &module_root(&sql_config.queries, base_dir, &query_files),
+        backend.output_extension(),
+    )?;
+    let shared = TargetArtifact {
+        path: output_dir.join(&modules.shared),
+        query_file: None,
+    };
+    Ok(std::iter::once(shared)
+        .chain(
+            modules
+                .per_file
+                .iter()
+                .enumerate()
+                .map(|(index, module)| TargetArtifact {
+                    path: output_dir.join(module),
+                    query_file: Some(index),
+                }),
+        )
+        .collect())
 }
 
 /// Check one generated file's provenance header against `expected`.
@@ -3267,6 +4467,7 @@ fn report_rust_format_outcome(
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared::split_query_blocks;
     use super::*;
 
     /// A real tool that finds a genuine problem must make
@@ -3441,7 +4642,7 @@ mod tests {
     }
 
     #[test]
-    fn test_split_query_file_basic() {
+    fn test_split_query_blocks_basic() {
         let content = "\
 -- name: GetUser :one
 SELECT * FROM users WHERE id = $1;
@@ -3449,14 +4650,16 @@ SELECT * FROM users WHERE id = $1;
 -- name: ListUsers :many
 SELECT * FROM users;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 2);
-        assert!(blocks[0].contains("GetUser"));
-        assert!(blocks[1].contains("ListUsers"));
+        assert_eq!(blocks[0].0, 1);
+        assert!(blocks[0].1.contains("GetUser"));
+        assert_eq!(blocks[1].0, 4);
+        assert!(blocks[1].1.contains("ListUsers"));
     }
 
     #[test]
-    fn test_split_query_file_with_preamble() {
+    fn test_split_query_blocks_with_preamble() {
         let content = "\
 -- This is a comment at the top
 -- Another comment
@@ -3464,26 +4667,28 @@ SELECT * FROM users;
 -- name: GetUser :one
 SELECT * FROM users WHERE id = $1;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 1);
-        assert!(blocks[0].contains("GetUser"));
+        assert_eq!(blocks[0].0, 4);
+        assert!(blocks[0].1.contains("GetUser"));
     }
 
     #[test]
-    fn test_split_query_file_at_annotation() {
+    fn test_split_query_blocks_at_annotation() {
         let content = "\
 -- @name GetUser :one
 SELECT * FROM users WHERE id = $1;
 ";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 1);
-        assert!(blocks[0].contains("GetUser"));
+        assert_eq!(blocks[0].0, 1);
+        assert!(blocks[0].1.contains("GetUser"));
     }
 
     #[test]
-    fn test_split_query_file_empty() {
+    fn test_split_query_blocks_empty() {
         let content = "-- just a comment\n";
-        let blocks = split_query_file(content);
+        let blocks = split_query_blocks(content);
         assert_eq!(blocks.len(), 0);
     }
 
@@ -5144,6 +6349,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: Some(output_dir.to_string_lossy().into_owned()),
             gen_config: None,
             type_overrides: None,
@@ -5169,7 +6375,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5195,7 +6401,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5234,7 +6440,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:does-not-matter",
+            &fingerprints("q1:does-not-matter"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5263,7 +6469,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:fedcba9876543210",
+            &fingerprints("q1:fedcba9876543210"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5293,7 +6499,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:fedcba9876543210",
+            &fingerprints("q1:fedcba9876543210"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5332,7 +6538,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5356,6 +6562,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "rust-sqlx".to_string(),
@@ -5386,7 +6593,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5429,7 +6636,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5465,6 +6672,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "rust-sqlx".to_string(),
@@ -5499,7 +6707,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             dir.path(),
             default_severities(),
         );
@@ -5581,7 +6789,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5609,7 +6817,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5645,7 +6853,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5678,6 +6886,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "sqlx".to_string(),
@@ -5700,7 +6909,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5729,7 +6938,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5757,7 +6966,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5785,7 +6994,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5817,7 +7026,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5850,6 +7059,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: Some(dir.path().to_string_lossy().into_owned()),
             gen_config: None,
             type_overrides: None,
@@ -5866,7 +7076,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5899,6 +7109,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "rust-sqlx-typo".to_string(),
@@ -5912,7 +7123,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5946,7 +7157,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -5976,7 +7187,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -6021,7 +7232,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             ProvenanceSeverities::from_registry(&registry),
         );
@@ -6085,6 +7296,7 @@ backend = \"rust-sqlx\"
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
             queries: Vec::new(),
+            fragments: Vec::new(),
             output: None,
             gen_config: Some(GenTargets::Array(vec![GenTarget {
                 backend: "ruby-pg".to_string(),
@@ -6109,7 +7321,7 @@ backend = \"rust-sqlx\"
         let violations = verify_provenance(
             &sql_config,
             &catalog,
-            "q1:0000000000000000",
+            &fingerprints("q1:0000000000000000"),
             std::path::Path::new("."),
             default_severities(),
         );
@@ -6309,7 +7521,7 @@ backend = \"rust-sqlx\"
         )
         .unwrap();
         // Real content, but every line is a plain comment -- zero `-- name:`
-        // / `-- @name` blocks come out of `split_query_file`, and
+        // / `-- @name` blocks come out of `split_query_blocks`, and
         // `has_unannotated_sql` does not treat a comment-only file as
         // unannotated SQL, so this reaches the SC-PRV10 check rather than
         // the hard config error `has_unannotated_sql` would raise for real
@@ -6479,6 +7691,7 @@ backend = \"rust-sqlx\"
                 migration_format: MigrationFormat::Plain,
                 schema: Vec::new(),
                 queries: Vec::new(),
+                fragments: Vec::new(),
                 output: None,
                 gen_config: Some(GenTargets::Array(vec![GenTarget {
                     backend: "rust-sqlx-typo".to_string(),
@@ -6533,6 +7746,7 @@ backend = \"rust-sqlx\"
                     options: std::collections::HashMap::new(),
                 }])),
                 type_overrides: None,
+                fragments: Vec::new(),
             },
             std::path::Path::new("proj"),
             scythe_lint::Severity::Error,
@@ -6550,6 +7764,424 @@ backend = \"rust-sqlx\"
             violations[0].message.contains("escapes the project root"),
             "message should explain the containment rejection: {}",
             violations[0].message
+        );
+    }
+
+    fn files(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| (*path).to_string()).collect()
+    }
+
+    fn patterns(globs: &[&str]) -> Vec<String> {
+        files(globs)
+    }
+
+    #[test]
+    fn per_file_modules_mirror_the_query_files_below_their_root() {
+        let paths = per_file_module_paths(
+            &files(&["queries/users.sql", "queries/billing/invoices.sql"]),
+            Path::new("queries"),
+            "ts",
+        )
+        .expect("distinct files map to distinct modules");
+
+        assert_eq!(
+            paths.per_file,
+            vec![
+                std::path::PathBuf::from("users.ts"),
+                std::path::PathBuf::from("billing/invoices.ts")
+            ]
+        );
+        assert_eq!(paths.shared, std::path::PathBuf::from("_common.ts"));
+        assert_eq!(paths.all().len(), 3);
+    }
+
+    #[test]
+    fn per_file_modules_reject_colliding_reserved_and_outside_names() {
+        let collision =
+            per_file_module_paths(&files(&["q/users.sql", "q/users.psql"]), Path::new("q"), "ts").unwrap_err();
+        assert!(collision.contains("both map to module 'users.ts'"), "{collision}");
+
+        let reserved = per_file_module_paths(&files(&["q/_common.sql"]), Path::new("q"), "ts").unwrap_err();
+        assert!(reserved.contains("reserved for shared declarations"), "{reserved}");
+
+        let outside = per_file_module_paths(&files(&["other/users.sql"]), Path::new("q"), "ts").unwrap_err();
+        assert!(outside.contains("lies outside 'q'"), "{outside}");
+    }
+
+    #[test]
+    fn per_file_modules_reject_names_that_differ_only_in_case() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["q/Users.sql", "q/users.sql"], "both map to module"),
+            (
+                &["q/billing/Invoices.sql", "q/Billing/invoices.sql"],
+                "both map to module",
+            ),
+            (&["q/_Common.sql"], "reserved for shared declarations"),
+        ];
+        for (query_files, expected) in cases {
+            let error = per_file_module_paths(&files(query_files), Path::new("q"), "ts").unwrap_err();
+            assert!(error.contains(expected), "{query_files:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn module_root_is_the_static_prefix_of_the_query_globs() {
+        let cases: &[(&[&str], &str, &[&str], &str)] = &[
+            (&["queries/**/*.sql"], ".", &["queries/users.sql"], "queries"),
+            (
+                &["queries/**/*.sql"],
+                "",
+                &["queries/a/users.sql", "queries/b/c/x.sql"],
+                "queries",
+            ),
+            (
+                &["queries/*.sql"],
+                "/proj",
+                &["/proj/queries/users.sql"],
+                "/proj/queries",
+            ),
+            (
+                &["queries/users.sql"],
+                "/proj",
+                &["/proj/queries/users.sql"],
+                "/proj/queries",
+            ),
+            (
+                &["db/queries/user*.sql"],
+                "/proj",
+                &["/proj/db/queries/users.sql"],
+                "/proj/db/queries",
+            ),
+            (&["/abs/q/**/*.sql"], "/proj", &["/abs/q/users.sql"], "/abs/q"),
+            (
+                &["queries/**/*.sql"],
+                "/pro[j]/cfg*",
+                &["/pro[j]/cfg*/queries/users.sql"],
+                "/pro[j]/cfg*/queries",
+            ),
+            (
+                &["queries/*.sql"],
+                "/pro{j}",
+                &["/pro{j}/queries/users.sql"],
+                "/pro{j}/queries",
+            ),
+            (&["q{a}/*.sql"], "/proj", &["/proj/q{a}/users.sql"], "/proj/q{a}"),
+            (
+                &["a/*.sql", "b/*.sql"],
+                "/proj",
+                &["/proj/a/users.sql", "/proj/b/invoices.sql"],
+                "/proj",
+            ),
+        ];
+        for (globs, base, found, expected) in cases {
+            assert_eq!(
+                module_root(&patterns(globs), Path::new(base), &files(found)),
+                std::path::PathBuf::from(expected),
+                "{globs:?} under {base:?}"
+            );
+        }
+    }
+
+    // Adding a query file in a directory beside the existing ones must not rename any module.
+    #[test]
+    fn module_paths_do_not_move_when_a_sibling_directory_gains_a_query_file() {
+        let globs = patterns(&["queries/**/*.sql"]);
+        let before = files(&["queries/billing/invoices.sql"]);
+        let after = files(&["queries/billing/invoices.sql", "queries/reports/monthly.sql"]);
+
+        let module_paths = |found: &[String]| {
+            per_file_module_paths(found, &module_root(&globs, Path::new(""), found), "ts")
+                .unwrap()
+                .per_file
+        };
+
+        assert_eq!(
+            module_paths(&before),
+            vec![std::path::PathBuf::from("billing/invoices.ts")]
+        );
+        assert_eq!(
+            module_paths(&after),
+            vec![
+                std::path::PathBuf::from("billing/invoices.ts"),
+                std::path::PathBuf::from("reports/monthly.ts")
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_module_specifier_climbs_one_level_per_directory() {
+        for (module, expected) in [
+            ("users.ts", "./_common.js"),
+            ("billing/invoices.ts", "../_common.js"),
+            ("a/b/c.ts", "../../_common.js"),
+        ] {
+            assert_eq!(shared_module_specifier(Path::new(module)), expected, "{module}");
+        }
+    }
+
+    #[test]
+    fn output_layout_parses_the_documented_values_only() {
+        assert_eq!(OutputLayout::from_option("single"), Ok(OutputLayout::Single));
+        assert_eq!(OutputLayout::from_option("per_file"), Ok(OutputLayout::PerFile));
+        let err = OutputLayout::from_option("per-file").unwrap_err();
+        assert!(err.contains("got 'per-file'"), "{err}");
+    }
+
+    const GENERATED_TS: &str = "// scythe:provenance v=0.0.0 backend=typescript-pg engine=postgresql schema=s1:0 queries=q1:0 options=opt1:0\nexport const x = 1;\n";
+
+    fn per_file_output(dir: &Path) -> PerFileOutput {
+        PerFileOutput {
+            dir: dir.to_path_buf(),
+            extension: "ts".to_string(),
+            backend: "typescript-pg".to_string(),
+            engine: "postgresql".to_string(),
+        }
+    }
+
+    fn write_file(dir: &Path, relative: &str, content: &str) {
+        let path = dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn orphaned_modules_removes_only_unwritten_files_with_this_backends_header() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "users.ts", GENERATED_TS);
+        write_file(dir.path(), "_common.ts", GENERATED_TS);
+        write_file(dir.path(), "billing/invoices.ts", GENERATED_TS);
+        write_file(dir.path(), "hand_written.ts", "export const mine = 1;\n");
+        write_file(dir.path(), "notes.md", GENERATED_TS);
+        write_file(
+            dir.path(),
+            "other_backend.ts",
+            &GENERATED_TS.replace("typescript-pg", "typescript-mysql"),
+        );
+        let written: AHashSet<std::path::PathBuf> = [destination_identity(&dir.path().join("users.ts"))]
+            .into_iter()
+            .collect();
+
+        let mut removed = remove_orphaned_modules(&per_file_output(dir.path()), &written).unwrap();
+        removed.sort();
+
+        assert_eq!(
+            removed,
+            vec![dir.path().join("_common.ts"), dir.path().join("billing/invoices.ts")]
+        );
+        for kept in ["users.ts", "hand_written.ts", "notes.md", "other_backend.ts"] {
+            assert!(dir.path().join(kept).exists(), "{kept} must survive");
+        }
+        assert!(!dir.path().join("billing").exists(), "an emptied directory is removed");
+        assert!(dir.path().exists());
+    }
+
+    #[test]
+    fn orphan_detection_compares_destinations_not_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "sub/placeholder.txt", "x");
+        write_file(dir.path(), "queries.ts", GENERATED_TS);
+        let written: AHashSet<std::path::PathBuf> = [destination_identity(&dir.path().join("sub/../queries.ts"))]
+            .into_iter()
+            .collect();
+
+        assert!(!is_orphaned_module(
+            &dir.path().join("queries.ts"),
+            &per_file_output(dir.path()),
+            &written
+        ));
+        assert!(is_orphaned_module(
+            &dir.path().join("queries.ts"),
+            &per_file_output(dir.path()),
+            &AHashSet::new()
+        ));
+    }
+
+    #[test]
+    fn orphaned_modules_keeps_a_directory_that_still_holds_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "billing/old.ts", GENERATED_TS);
+        write_file(dir.path(), "billing/kept.ts", GENERATED_TS);
+        let written: AHashSet<std::path::PathBuf> = [destination_identity(&dir.path().join("billing/kept.ts"))]
+            .into_iter()
+            .collect();
+
+        remove_orphaned_modules(&per_file_output(dir.path()), &written).unwrap();
+
+        assert!(!dir.path().join("billing/old.ts").exists());
+        assert!(dir.path().join("billing/kept.ts").exists());
+    }
+
+    #[test]
+    fn orphaned_modules_accepts_a_missing_output_directory() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let removed = remove_orphaned_modules(&per_file_output(&dir.path().join("absent")), &AHashSet::new()).unwrap();
+
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn orphaned_modules_never_enter_node_modules_or_dot_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "old.ts", GENERATED_TS);
+        write_file(dir.path(), "node_modules/pkg/old.ts", GENERATED_TS);
+        write_file(dir.path(), ".cache/old.ts", GENERATED_TS);
+        write_file(dir.path(), "nested/.git/old.ts", GENERATED_TS);
+
+        let removed = remove_orphaned_modules(&per_file_output(dir.path()), &AHashSet::new()).unwrap();
+
+        assert_eq!(removed, vec![dir.path().join("old.ts")]);
+        for kept in ["node_modules/pkg/old.ts", ".cache/old.ts", "nested/.git/old.ts"] {
+            assert!(dir.path().join(kept).exists(), "{kept} must survive");
+        }
+    }
+
+    #[test]
+    fn orphaned_modules_leave_files_generated_for_another_engine_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "old.ts", GENERATED_TS);
+        write_file(
+            dir.path(),
+            "other_config/old.ts",
+            &GENERATED_TS.replace("engine=postgresql", "engine=cockroachdb"),
+        );
+
+        let removed = remove_orphaned_modules(&per_file_output(dir.path()), &AHashSet::new()).unwrap();
+
+        assert_eq!(removed, vec![dir.path().join("old.ts")]);
+        assert!(dir.path().join("other_config/old.ts").exists());
+    }
+
+    #[test]
+    fn orphaned_modules_skip_files_that_cannot_be_read_as_text_without_aborting() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "a_old.ts", GENERATED_TS);
+        std::fs::write(dir.path().join("binary.ts"), [0xff_u8, 0xfe, 0x00, 0x9f, b'\n']).unwrap();
+        std::fs::write(
+            dir.path().join("late_header.ts"),
+            format!("{}{}", "// filler\n".repeat(PROVENANCE_SCAN_LINES), GENERATED_TS),
+        )
+        .unwrap();
+        write_file(dir.path(), "z_old.ts", GENERATED_TS);
+
+        let mut removed = remove_orphaned_modules(&per_file_output(dir.path()), &AHashSet::new()).unwrap();
+        removed.sort();
+
+        assert_eq!(removed, vec![dir.path().join("a_old.ts"), dir.path().join("z_old.ts")]);
+        assert!(dir.path().join("binary.ts").exists());
+        assert!(dir.path().join("late_header.ts").exists());
+    }
+
+    // Fingerprints that are `queries` for every backend.
+    fn fingerprints(queries: &str) -> QueryFingerprints {
+        QueryFingerprints {
+            with_row_names: queries.to_string(),
+            without_row_names: queries.to_string(),
+            modules: AHashMap::new(),
+        }
+    }
+
+    fn query_with_row_name(row_name: Option<&str>) -> AnalyzedQuery {
+        AnalyzedQuery::build(|q| {
+            q.name = "GetUser".to_string();
+            q.sql = "SELECT id FROM users".to_string();
+            q.row_name = row_name.map(str::to_string);
+        })
+    }
+
+    #[test]
+    fn row_names_change_the_queries_fingerprint_only_for_backends_that_honour_them() {
+        let typescript = get_backend("typescript-pg", "postgresql").unwrap();
+        let rust = get_backend("rust-sqlx", "postgresql").unwrap();
+        let plain = QueryFingerprints::of(&[query_with_row_name(None)], &[0]);
+        let named = QueryFingerprints::of(&[query_with_row_name(Some("UserRow"))], &[0]);
+
+        assert_ne!(
+            plain.for_backend(typescript.as_ref()),
+            named.for_backend(typescript.as_ref()),
+            "typescript renames its row type, so its output depends on @row"
+        );
+        assert_eq!(
+            plain.for_backend(rust.as_ref()),
+            named.for_backend(rust.as_ref()),
+            "rust ignores @row, so its fingerprint must not move"
+        );
+    }
+
+    const COMPLETE_TS_HEADER: &str =
+        "// scythe:provenance v=1.0.0 backend=typescript-pg engine=postgresql schema=sch1:0123456789abcdef\n";
+
+    fn typescript_pg_output(dir: &Path) -> PerFileOutput {
+        PerFileOutput {
+            dir: dir.to_path_buf(),
+            extension: "ts".to_string(),
+            backend: "typescript-pg".to_string(),
+            engine: "postgresql".to_string(),
+        }
+    }
+
+    #[test]
+    fn remove_stale_modules_deletes_nothing_after_a_failed_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("stale.ts");
+        std::fs::write(&stale, format!("{COMPLETE_TS_HEADER}export const x = 1;\n")).unwrap();
+        let outputs = [typescript_pg_output(dir.path())];
+
+        remove_stale_modules(&outputs, &AHashSet::new(), true).unwrap();
+        assert!(stale.exists(), "a run that failed validation must not delete");
+
+        remove_stale_modules(&outputs, &AHashSet::new(), false).unwrap();
+        assert!(!stale.exists(), "a clean run deletes the stale module");
+    }
+
+    #[test]
+    fn orphan_detection_needs_a_complete_provenance_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = typescript_pg_output(dir.path());
+        let partial = "// scythe:provenance backend=typescript-pg engine=postgresql\nexport const x = 1;\n";
+        let complete = format!("{COMPLETE_TS_HEADER}export const x = 1;\n");
+        for (name, content, is_orphan) in [("partial.ts", partial, false), ("complete.ts", complete.as_str(), true)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(
+                is_orphaned_module(&path, &output, &AHashSet::new()),
+                is_orphan,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn destination_identity_equates_spellings_of_one_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("gen/sub")).unwrap();
+        let direct = destination_identity(&dir.path().join("gen/_common.ts"));
+
+        for spelling in [
+            "gen/sub/../_common.ts",
+            "gen/./_common.ts",
+            "gen/missing/../_common.ts",
+            "gen/missing/deeper/../../_common.ts",
+        ] {
+            assert_eq!(destination_identity(&dir.path().join(spelling)), direct, "{spelling}");
+        }
+        assert_ne!(destination_identity(&dir.path().join("gen/sub/_common.ts")), direct);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_identity_follows_symlinks_before_applying_parent_components() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("real/inner")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real/inner"), dir.path().join("link")).unwrap();
+
+        assert_eq!(
+            destination_identity(&dir.path().join("link/../out.ts")),
+            destination_identity(&dir.path().join("real/out.ts")),
+        );
+        assert_eq!(
+            destination_identity(&dir.path().join("link/out.ts")),
+            destination_identity(&dir.path().join("real/inner/out.ts")),
         );
     }
 

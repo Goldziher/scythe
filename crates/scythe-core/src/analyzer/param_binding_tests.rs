@@ -26,10 +26,10 @@ fn catalog() -> Catalog {
     .unwrap()
 }
 
-fn mysql_catalog() -> Catalog {
+fn dialect_catalog(dialect: SqlDialect) -> Catalog {
     Catalog::from_ddl_with_dialect(
         &["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email VARCHAR(255) NOT NULL, name VARCHAR(255));"],
-        &SqlDialect::MySQL,
+        &dialect,
     )
     .unwrap()
 }
@@ -40,6 +40,10 @@ fn sqlite_catalog() -> Catalog {
         &SqlDialect::SQLite,
     )
     .unwrap()
+}
+
+fn mysql_catalog() -> Catalog {
+    dialect_catalog(SqlDialect::MySQL)
 }
 
 fn query_source(body: &str) -> String {
@@ -81,6 +85,32 @@ fn expected(params: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
         .iter()
         .map(|(name, neutral_type, nullable)| ((*name).to_string(), (*neutral_type).to_string(), *nullable))
         .collect()
+}
+
+/// The subquery of a quantified comparison binds its own placeholders, as under `IN (SELECT ...)`.
+#[test]
+fn a_placeholder_in_a_quantified_subquery_is_bound() {
+    for sql in [
+        "SELECT id FROM users WHERE id = ANY (SELECT u.id FROM users u WHERE u.email = $1);",
+        "SELECT id FROM users WHERE id <> ALL (SELECT u.id FROM users u WHERE u.email = $1);",
+        "SELECT id FROM users WHERE id = SOME (SELECT u.id FROM users u WHERE u.email = $1);",
+    ] {
+        assert_eq!(bound_params(sql), expected(&[("email", "string", false)]), "{sql}");
+    }
+}
+
+/// A placeholder written inside a quantified subquery and again outside it is one
+/// parameter, under `AND` and under `NOT` alike.
+#[test]
+fn a_placeholder_repeated_around_a_quantified_subquery_is_one_parameter() {
+    for sql in [
+        "SELECT id FROM users WHERE email = $1 AND id = ANY (SELECT u.id FROM users u WHERE u.email = $1);",
+        "SELECT id FROM users WHERE id = ANY (SELECT u.id FROM users u WHERE u.email = $1) AND email = $1;",
+        "SELECT id FROM users WHERE NOT (id = ANY (SELECT u.id FROM users u WHERE u.email = $1)) AND email = $1;",
+        "SELECT id FROM users WHERE email = $1 AND NOT (id <> ALL (SELECT u.id FROM users u WHERE u.email = $1));",
+    ] {
+        assert_eq!(bound_params(sql), expected(&[("email", "string", false)]), "{sql}");
+    }
 }
 
 #[test]
@@ -1119,6 +1149,87 @@ fn type_annotation_matching_the_explicit_cast_is_accepted() {
     );
 }
 
+/// MySQL and MariaDB lex `$1` as an identifier, so it must fail loudly instead of
+/// analyzing as a query with no parameter. Each clause a placeholder can sit in.
+const NUMBERED_PLACEHOLDER_CLAUSES: [&str; 22] = [
+    "SELECT $1 FROM users",
+    "SELECT id FROM users WHERE id = $1",
+    "SELECT id FROM users WHERE name LIKE $1",
+    "SELECT id FROM users WHERE id IN ($1, 2)",
+    "SELECT id FROM users WHERE id BETWEEN $1 AND 9",
+    "SELECT id FROM users WHERE id = (SELECT max(id) FROM users WHERE name = $1)",
+    "SELECT id FROM users WHERE LOWER(name) = LOWER($1)",
+    "SELECT CASE WHEN id = 1 THEN $1 ELSE name END FROM users",
+    "SELECT u.id FROM users u JOIN users v ON v.id = $1",
+    "SELECT name FROM users GROUP BY name HAVING count(*) > $1",
+    "SELECT id FROM users ORDER BY $1",
+    "SELECT id FROM users GROUP BY $1",
+    "SELECT id FROM users LIMIT $1",
+    "SELECT id FROM users LIMIT 10 OFFSET $1",
+    "WITH s AS (SELECT id FROM users WHERE name = $1) SELECT id FROM s",
+    "INSERT INTO users (id, email) VALUES (1, $1)",
+    "INSERT INTO users (id, email) VALUES (1, 'a') ON DUPLICATE KEY UPDATE email = $1",
+    "INSERT INTO users (id, email) SELECT id, email FROM users WHERE id = $1",
+    "UPDATE users SET name = $1 WHERE id = 1",
+    "UPDATE users SET name = 'a' WHERE id = $1",
+    "DELETE FROM users WHERE id = $1",
+    "DELETE FROM users WHERE id IN (SELECT id FROM users WHERE email = $1)",
+];
+
+#[test]
+fn numbered_placeholder_is_rejected_on_mysql_and_mariadb_in_every_clause() {
+    for engine in ["mysql", "mariadb"] {
+        let catalog = mysql_catalog().with_engine(engine);
+        for body in NUMBERED_PLACEHOLDER_CLAUSES {
+            let query = parse_query_with_dialect(&query_source(body), &SqlDialect::MySQL).unwrap();
+            let err = analyze(&catalog, &query).expect_err(body);
+            assert_eq!(err.code, ErrorCode::TypeMismatch, "{engine} {body}: {err}");
+            assert!(
+                err.message
+                    .starts_with("query \"Q\": unsupported placeholder \"$1\" at line 1, column "),
+                "{engine} {body}: {err}"
+            );
+            assert!(
+                err.message
+                    .ends_with("MySQL and MariaDB use `?` placeholders, not numbered `$N` ones")
+            );
+        }
+    }
+}
+
+#[test]
+fn numbered_placeholder_error_names_the_position() {
+    let catalog = mysql_catalog().with_engine("mariadb");
+    let source = "-- @name InsertUser\n-- @returns :one\nINSERT INTO users (id, email) VALUES (1, $1) RETURNING id;";
+    let query = parse_query_with_dialect(source, &SqlDialect::MySQL).unwrap();
+    let err = analyze(&catalog, &query).expect_err("$1 is not a MariaDB placeholder");
+    assert_eq!(
+        err.to_string(),
+        "TYPE_MISMATCH: query \"InsertUser\": unsupported placeholder \"$1\" at line 1, column 42: MySQL and \
+         MariaDB use `?` placeholders, not numbered `$N` ones"
+    );
+}
+
+#[test]
+fn a_quoted_dollar_digits_identifier_and_question_marks_stay_valid_on_mysql() {
+    let catalog = Catalog::from_ddl_with_dialect(
+        &["CREATE TABLE t (id INT NOT NULL PRIMARY KEY, label VARCHAR(20) NOT NULL, `$1` INT NOT NULL);"],
+        &SqlDialect::MySQL,
+    )
+    .unwrap()
+    .with_engine("mariadb");
+    for (body, params) in [
+        ("SELECT `$1` FROM t", 0),
+        ("SELECT id FROM t WHERE `$1` = ?", 1),
+        ("SELECT id FROM t WHERE label = '$1'", 0),
+        ("SELECT id AS `$2` FROM t", 0),
+    ] {
+        let query = parse_query_with_dialect(&query_source(body), &SqlDialect::MySQL).unwrap();
+        let analyzed = analyze(&catalog, &query).unwrap_or_else(|err| panic!("{body}: {err}"));
+        assert_eq!(analyzed.params.len(), params, "{body}");
+    }
+}
+
 #[test]
 fn type_annotation_types_a_directly_projected_placeholder() {
     assert_eq!(
@@ -1329,11 +1440,15 @@ fn a_case_condition_placeholder_does_not_take_the_written_columns_name_or_type()
     let cases: &[ParamCase] = &[
         (
             "UPDATE users SET email = CASE WHEN $1::int > 0 THEN $2 ELSE email END WHERE id = $3;",
-            &[("p1", "int32", true), ("email", "string", true), ("id", "int32", false)],
+            &[
+                ("p1", "int32", true),
+                ("email", "string", false),
+                ("id", "int32", false),
+            ],
         ),
         (
             "INSERT INTO users (id, email) VALUES ($1, CASE WHEN $2::bool THEN $3 ELSE 'x' END);",
-            &[("id", "int32", false), ("p2", "bool", true), ("email", "string", true)],
+            &[("id", "int32", false), ("p2", "bool", true), ("email", "string", false)],
         ),
     ];
     for (sql, params) in cases {
@@ -1521,12 +1636,27 @@ fn a_placeholder_whose_null_the_written_expression_absorbs_is_not_required() {
             &[("email", "string", true), ("id", "int32", false)],
         ),
         (
-            "UPDATE users SET email = CASE WHEN $1::text = '' THEN email ELSE $1 END WHERE id = $2;",
+            "UPDATE users SET email = CASE WHEN $1 IS NULL THEN email ELSE $1 END WHERE id = $2;",
+            &[("email", "string", true), ("id", "int32", false)],
+        ),
+        (
+            "UPDATE users SET email = CASE WHEN $1::text IS NOT DISTINCT FROM email THEN 'x' ELSE $1 END WHERE id = $2;",
             &[("email", "string", true), ("id", "int32", false)],
         ),
     ];
     for (sql, params) in cases {
         assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn a_case_result_without_a_null_test_keeps_a_written_placeholder_required() {
+    for sql in [
+        "UPDATE users SET email = CASE WHEN $1::text = '' THEN email ELSE $1 END WHERE id = $2;",
+        "UPDATE users SET email = CASE WHEN id > 0 THEN $1 ELSE email END WHERE id = $2;",
+        "UPDATE users SET email = CASE WHEN $2 IS NULL THEN email ELSE $1 END WHERE id = $2;",
+    ] {
+        assert!(!bound_params(sql)[0].2, "{sql}");
     }
 }
 
@@ -1557,7 +1687,6 @@ fn a_placeholder_written_through_a_null_absorbing_expression_is_nullable() {
         "COALESCE(lower($1), email)",
         "lower(COALESCE($1, 'x'))",
         "CASE WHEN $1 IS NULL THEN 'x' ELSE $1 END",
-        "CASE WHEN id > 0 THEN $1 ELSE email END",
         "NULLIF('x', $1)",
         "concat($1, 'x')",
         "iif(id > 0, $1, 'y')",
@@ -1574,6 +1703,39 @@ fn a_placeholder_written_through_a_null_absorbing_expression_is_nullable() {
             "{sql}"
         );
     }
+}
+
+/// Nullability of the first parameter of a MySQL query, which writes it to `email NOT NULL`.
+fn mysql_written_nullability(written: &str) -> bool {
+    let sql = format!("UPDATE users SET email = {written} WHERE id = ?;");
+    let query = parse_query_with_dialect(&query_source(&sql), &SqlDialect::MySQL).unwrap();
+    let analyzed = analyze(&mysql_catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    analyzed.params[0].nullable
+}
+
+#[test]
+fn mysql_functions_that_return_null_for_a_null_argument_keep_a_written_placeholder_required() {
+    for written in [
+        "CONCAT(?, '@x.com')",
+        "GREATEST(?, 'a')",
+        "LEAST(?, 'a')",
+        "CONCAT_WS(?, 'a', 'b')",
+    ] {
+        assert!(!mysql_written_nullability(written), "{written}");
+    }
+}
+
+#[test]
+fn mysql_functions_that_absorb_a_null_argument_make_a_written_placeholder_nullable() {
+    for written in ["COALESCE(?, 'x')", "IFNULL(?, 'x')", "CONCAT_WS(',', ?, 'b')"] {
+        assert!(mysql_written_nullability(written), "{written}");
+    }
+}
+
+#[test]
+fn a_null_concat_ws_separator_keeps_a_written_placeholder_required() {
+    let sql = "UPDATE users SET email = concat_ws($1, 'a', 'b') WHERE id = $2;";
+    assert!(!bound_params(sql)[0].2, "{sql}");
 }
 
 #[test]
@@ -1774,4 +1936,172 @@ fn named_placeholder_spellings_are_rejected() {
             );
         }
     }
+}
+
+#[test]
+fn numbered_question_placeholder_is_rejected_on_sqlite_and_mysql() {
+    for dialect in [SqlDialect::SQLite, SqlDialect::MySQL] {
+        let catalog = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email VARCHAR(255) NOT NULL);"],
+            &dialect,
+        )
+        .unwrap();
+        let query = parse_query_with_dialect(&query_source("SELECT id FROM users WHERE id = ?1;"), &dialect).unwrap();
+        let err = analyze(&catalog, &query).expect_err("?1 cannot be bound");
+        assert_eq!(err.code, ErrorCode::TypeMismatch, "{dialect:?}: {err}");
+        assert!(
+            err.message.contains("unsupported placeholder \"?1\""),
+            "{dialect:?}: {err}"
+        );
+    }
+}
+
+/// `(position, literal)` of every parameter typed only from a literal.
+fn weak_params(sql: &str) -> Vec<(i64, String)> {
+    let query = parse_query(&query_source(sql)).unwrap();
+    let analyzed = analyze(&catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    analyzed
+        .weak_params
+        .into_iter()
+        .map(|weak| (weak.position, weak.literal))
+        .collect()
+}
+
+#[test]
+fn parameter_typed_only_from_a_literal_is_weak() {
+    let cases: &[(&str, &[(i64, &str)])] = &[
+        ("SELECT id FROM users WHERE $1 > 0;", &[(1, "0")]),
+        ("SELECT id FROM users WHERE 'x' = $1;", &[(1, "'x'")]),
+        ("SELECT id FROM users WHERE $1 = ('x');", &[(1, "'x'")]),
+        ("SELECT id FROM users WHERE $1 = true;", &[(1, "true")]),
+        ("SELECT COALESCE($1, 0) AS total;", &[(1, "0")]),
+        ("SELECT COALESCE($1, $2, 'a') AS label;", &[(1, "'a'"), (2, "'a'")]),
+        ("SELECT id FROM users WHERE $2 = 1 AND id = $1;", &[(2, "1")]),
+        ("SELECT id FROM users WHERE $1 > -1;", &[(1, "-1")]),
+        ("SELECT id FROM users WHERE $1 < +1.5;", &[(1, "+1.5")]),
+        ("SELECT id FROM users WHERE -1 < $1;", &[(1, "-1")]),
+        ("SELECT id FROM users WHERE $1 = (-1);", &[(1, "-1")]),
+        ("SELECT COALESCE($1, -1) AS total;", &[(1, "-1")]),
+        ("SELECT COALESCE($1, NULL, 0) AS total;", &[(1, "0")]),
+        ("SELECT COALESCE(NULL, $1, 'a') AS label;", &[(1, "'a'")]),
+        ("SELECT id FROM users WHERE $1 = NULL AND $1 > 0;", &[(1, "0")]),
+    ];
+    for (sql, expected) in cases {
+        let expected: Vec<(i64, String)> = expected.iter().map(|(p, l)| (*p, l.to_string())).collect();
+        assert_eq!(weak_params(sql), expected, "{sql}");
+    }
+}
+
+/// `(position, placeholder)` of every weak parameter of `sql` under `dialect`.
+fn weak_placeholders(dialect: SqlDialect, catalog: &Catalog, sql: &str) -> Vec<(i64, String)> {
+    let query = parse_query_with_dialect(&query_source(sql), &dialect).unwrap();
+    analyze(catalog, &query)
+        .unwrap_or_else(|err| panic!("{sql}: {err}"))
+        .weak_params
+        .into_iter()
+        .map(|weak| (weak.position, weak.placeholder))
+        .collect()
+}
+
+#[test]
+fn weak_parameter_records_the_placeholder_as_the_query_writes_it() {
+    let cases = [
+        (
+            SqlDialect::PostgreSQL,
+            catalog(),
+            "SELECT id FROM users WHERE id = $1 AND $2 > 0;",
+            vec![(2, "$2")],
+        ),
+        (
+            SqlDialect::MySQL,
+            mysql_catalog(),
+            "SELECT id FROM users WHERE id = ? AND ? > 0;",
+            vec![(2, "?")],
+        ),
+        (
+            SqlDialect::MySQL,
+            mysql_catalog(),
+            "SELECT COALESCE(?, 'x') AS label;",
+            vec![(1, "?")],
+        ),
+        (
+            SqlDialect::SQLite,
+            dialect_catalog(SqlDialect::SQLite),
+            "SELECT id FROM users WHERE id = ? AND ? > 0;",
+            vec![(2, "?")],
+        ),
+        (
+            SqlDialect::MsSql,
+            dialect_catalog(SqlDialect::MsSql),
+            "SELECT id FROM users WHERE id = @p1 AND @p2 > 0;",
+            vec![(2, "$2")],
+        ),
+        (
+            SqlDialect::Oracle,
+            dialect_catalog(SqlDialect::Oracle),
+            "SELECT id FROM users WHERE id = :1 AND :2 > 0;",
+            vec![(2, "$2")],
+        ),
+        (
+            SqlDialect::Snowflake,
+            dialect_catalog(SqlDialect::Snowflake),
+            "SELECT id FROM users WHERE id = ? AND ? > 0;",
+            vec![(2, "?")],
+        ),
+    ];
+    for (dialect, catalog, sql, expected) in cases {
+        let expected: Vec<(i64, String)> = expected.into_iter().map(|(p, t)| (p, t.to_string())).collect();
+        assert_eq!(weak_placeholders(dialect, &catalog, sql), expected, "{dialect:?} {sql}");
+    }
+}
+
+#[test]
+fn parameter_with_a_column_cast_or_annotation_is_not_weak() {
+    for sql in [
+        "SELECT id FROM users WHERE id = $1;",
+        "SELECT id FROM users WHERE $1 = 0 AND id = $1;",
+        "SELECT id FROM users WHERE id = $1 AND $1 > 0;",
+        "SELECT id FROM users WHERE $1::bigint > 0;",
+        "SELECT COALESCE($1, email) AS label FROM users;",
+        "SELECT COALESCE($1, email, 'none') AS label FROM users;",
+        "SELECT COALESCE($1, NULL, email) AS label FROM users;",
+        "SELECT COALESCE($1, -1, id) AS total FROM users;",
+        "SELECT id FROM users WHERE id > -1 AND $1 = id;",
+        "UPDATE users SET email = $1 WHERE id = $2;",
+    ] {
+        assert!(weak_params(sql).is_empty(), "{sql}");
+    }
+    let annotated = "-- @name Q\n-- @returns :many\n-- @type $1 = int32\nSELECT id FROM users WHERE $1 > 0;";
+    let query = parse_query(annotated).unwrap();
+    assert!(analyze(&catalog(), &query).unwrap().weak_params.is_empty());
+}
+
+#[test]
+fn a_typed_binding_replaces_the_type_a_literal_gave_a_parameter_in_either_order() {
+    let cases = [
+        ("SELECT id FROM users WHERE $1 = 'x' AND id = $1;", "int32"),
+        ("SELECT id FROM users WHERE id = $1 AND $1 = 'x';", "int32"),
+        ("SELECT id FROM users WHERE $1 > 0 AND email = $1;", "string"),
+        ("SELECT id FROM users WHERE email = $1 AND $1 > 0;", "string"),
+        ("SELECT id FROM users WHERE $1 < 1.5 AND id = $1;", "int32"),
+        ("SELECT id FROM users WHERE $1 = 'x' AND $1::bigint = id;", "int64"),
+        ("SELECT COALESCE($1, 0) AS total FROM users WHERE email = $1;", "string"),
+    ];
+    for (sql, expected) in cases {
+        let query = parse_query(&query_source(sql)).unwrap();
+        let analyzed = analyze(&catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let types: Vec<&str> = analyzed.params.iter().map(|p| p.neutral_type.as_str()).collect();
+        assert_eq!(types, [expected], "{sql}");
+        assert!(analyzed.weak_params.is_empty(), "{sql}: {:?}", analyzed.weak_params);
+    }
+}
+
+#[test]
+fn a_second_literal_does_not_replace_the_type_of_the_first() {
+    let query = parse_query(&query_source("SELECT id FROM users WHERE $1 > 0 AND $1 < 'x';")).unwrap();
+    let analyzed = analyze(&catalog(), &query).unwrap();
+    let types: Vec<&str> = analyzed.params.iter().map(|p| p.neutral_type.as_str()).collect();
+    assert_eq!(types, ["int32"]);
+    let literals: Vec<&str> = analyzed.weak_params.iter().map(|w| w.literal.as_str()).collect();
+    assert_eq!(literals, ["0"]);
 }

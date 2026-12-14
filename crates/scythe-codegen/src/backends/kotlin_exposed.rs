@@ -515,7 +515,7 @@ impl CodegenBackend for KotlinExposedBackend {
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) =
             super::rewrite_pg_typed_placeholders(&cleaned_sql, &analyzed.params, params, true, |_| "?".to_string());
         let sql = crate::sql_literal::escape_kotlin_string(&rewritten_sql);
@@ -943,7 +943,7 @@ impl CodegenBackend for KotlinExposedBackend {
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) =
             super::rewrite_pg_typed_placeholders(&cleaned_sql, &analyzed.params, params, true, |_| "?".to_string());
         let sql = crate::sql_literal::escape_kotlin_string(&rewritten_sql);

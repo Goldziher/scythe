@@ -20,7 +20,7 @@
     "success": true
   },
   "name": "mariadb_insert_returning",
-  "query_sql": "-- @name InsertUser\n-- @returns :one\nINSERT INTO users (name) VALUES ($1) RETURNING id, name;",
+  "query_sql": "-- @name InsertUser\n-- @returns :one\nINSERT INTO users (name) VALUES (?) RETURNING id, name;",
   "schema_sql": ["CREATE TABLE users (id UUID DEFAULT UUID() PRIMARY KEY, name VARCHAR(255) NOT NULL);"],
   "source": "original",
   "tags": ["mariadb", "insert", "returning"]

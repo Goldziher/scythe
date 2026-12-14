@@ -287,7 +287,12 @@ impl CodegenBackend for TypescriptOracledbBackend {
         // `sql` here goes into a double-quoted JS string, not a template
         // literal, so it needs double-quote escaping.
         let sql = escape_ts_double_quoted_literal(&super::rewrite_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));
@@ -549,8 +554,12 @@ impl CodegenBackend for TypescriptOracledbBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         // Unlike `generate_query_fn` above, this splices `sql` into a
         // backtick template literal, so it needs
         // `escape_ts_template_literal` rather than double-quote escaping.
@@ -701,7 +710,12 @@ impl TypescriptOracledbBackend {
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = escape_ts_double_quoted_literal(&super::rewrite_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));
@@ -947,8 +961,12 @@ impl TypescriptOracledbBackend {
         const CONN_TYPE: &str = "oracledb.Connection";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql_clean =
-            super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let sql_clean = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         let sql = escape_ts_template_literal(&super::rewrite_placeholders(&sql_clean, self.sql_dialect(), |n| {
             format!(":{n}")
         }));
@@ -1041,7 +1059,7 @@ impl TypescriptOracledbBackend {
 mod tests {
     use super::TypescriptOracledbBackend;
     use crate::backend_trait::CodegenBackend;
-    use crate::backends::test_support::id_param;
+    use crate::backends::test_support::{id_param, params_for};
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1056,7 +1074,7 @@ mod tests {
                 nullable: false,
                 ..Default::default()
             }];
-            aq.params = vec![];
+            aq.params = params_for(sql);
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];

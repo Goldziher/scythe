@@ -1,0 +1,20 @@
+{
+  "name": "ban_drop_constraint_fires",
+  "description": "ALTER TABLE DROP CONSTRAINT should trigger SC-MIG34",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "ban-drop-constraint"],
+  "schema_sql": ["CREATE TABLE users (id bigint PRIMARY KEY, email text)"],
+  "query_sql": "-- @name UpdateUsersDropEmailUnique\n-- @returns :exec\nALTER TABLE users DROP CONSTRAINT users_email_uniq",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG34",
+          "message_contains": "DROP CONSTRAINT `users_email_uniq`"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

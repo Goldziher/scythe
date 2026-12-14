@@ -273,7 +273,7 @@ jobs:
 
       - name: Test java-jdbc
         working-directory: integration_tests/java-jdbc
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc
         working-directory: integration_tests/kotlin-jdbc
@@ -281,7 +281,7 @@ jobs:
 
       - name: Test java-r2dbc
         working-directory: integration_tests/java-r2dbc
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-r2dbc
         working-directory: integration_tests/kotlin-r2dbc
@@ -460,7 +460,7 @@ jobs:
 
       - name: Test java-jdbc-mysql
         working-directory: integration_tests/java-jdbc-mysql
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc-mysql
         working-directory: integration_tests/kotlin-jdbc-mysql
@@ -618,7 +618,7 @@ jobs:
 
       - name: Test java-jdbc-mariadb
         working-directory: integration_tests/java-jdbc-mariadb
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc-mariadb
         working-directory: integration_tests/kotlin-jdbc-mariadb
@@ -765,7 +765,7 @@ jobs:
 
       - name: Test java-jdbc-oracle
         working-directory: integration_tests/java-jdbc-oracle
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc-oracle
         working-directory: integration_tests/kotlin-jdbc-oracle
@@ -930,7 +930,7 @@ jobs:
 
       - name: Test java-jdbc-mssql
         working-directory: integration_tests/java-jdbc-mssql
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc-mssql
         working-directory: integration_tests/kotlin-jdbc-mssql
@@ -1008,7 +1008,7 @@ jobs:
 
       - name: Test java-jdbc-duckdb
         working-directory: integration_tests/java-jdbc-duckdb
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc-duckdb
         working-directory: integration_tests/kotlin-jdbc-duckdb
@@ -1134,7 +1134,7 @@ jobs:
 
       - name: Test java-jdbc-sqlite
         working-directory: integration_tests/java-jdbc-sqlite
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc-sqlite
         working-directory: integration_tests/kotlin-jdbc-sqlite
@@ -1293,7 +1293,7 @@ jobs:
 
       - name: Test java-jdbc-redshift
         working-directory: integration_tests/java-jdbc-redshift
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc-redshift
         working-directory: integration_tests/kotlin-jdbc-redshift
@@ -1419,7 +1419,7 @@ jobs:
         working-directory: integration_tests/java-jdbc-snowflake
         env:
           SNOWFLAKE_URL: snowflake://fake:snow@127.0.0.1:64616/testdb/public?account=fakesnow&protocol=http
-        run: mvn -q compile exec:java
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/maven-run.sh"
 
       - name: Test kotlin-jdbc-snowflake
         working-directory: integration_tests/kotlin-jdbc-snowflake

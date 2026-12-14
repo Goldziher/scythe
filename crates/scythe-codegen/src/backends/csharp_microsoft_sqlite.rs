@@ -12,35 +12,6 @@ use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, Resol
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/csharp-microsoft-sqlite.toml");
 
-/// Convert SQLite's unnamed ? placeholders to ?1, ?2, etc.
-fn rewrite_sqlite_placeholders(sql: &str) -> String {
-    let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    let mut placeholder_count = 0u32;
-
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            result.push(ch);
-            while let Some(inner) = chars.next() {
-                result.push(inner);
-                if inner == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        result.push(chars.next().unwrap());
-                    } else {
-                        break;
-                    }
-                }
-            }
-        } else if ch == '?' && !chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-            placeholder_count += 1;
-            result.push_str(&format!("?{placeholder_count}"));
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-
 pub struct CsharpMicrosoftSqliteBackend {
     manifest: BackendManifest,
 }
@@ -152,12 +123,15 @@ impl CodegenBackend for CsharpMicrosoftSqliteBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_csharp_verbatim_string(&rewrite_sqlite_placeholders(
-            &super::rewrite_placeholders(
-                &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_placeholders(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
                 self.sql_dialect(),
-                |n| format!("?{n}"),
-            ),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
+            |n| format!("?{n}"),
         ));
         let mut out = String::new();
 
@@ -370,12 +344,15 @@ impl CodegenBackend for CsharpMicrosoftSqliteBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_csharp_verbatim_string(&rewrite_sqlite_placeholders(
-            &super::rewrite_placeholders(
-                &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let sql = crate::sql_literal::escape_csharp_verbatim_string(&super::rewrite_placeholders(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
                 self.sql_dialect(),
-                |n| format!("?{n}"),
-            ),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
+            |n| format!("?{n}"),
         ));
 
         let mut out = String::new();

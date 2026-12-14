@@ -3,7 +3,7 @@
 //! Connects to a running database via a connection URL, runs a set of
 //! catalog/operational checks, and surfaces issues as
 //! [`scythe_lint::reporters::Finding`] values that can be emitted through the
-//! same reporters used by `scythe audit` (human / SARIF / JSON).
+//! same reporters used by `scythe audit` (human, SARIF, JSON, GitHub, JUnit, GitLab or GCC).
 //!
 //! ## Engines
 //!
@@ -46,25 +46,27 @@ pub mod neutral;
 pub mod postgres;
 pub mod registry;
 pub mod schema_diff;
+pub mod snapshot;
 pub mod spec;
 pub mod sqlite;
 pub mod suppression;
 pub mod unsupported;
 pub mod verify;
 
-pub use config::{InspectConfig, SuppressionRule, parse_inspect_section};
-pub use driver::{CheckCatalogEntry, DbDriver};
+pub use config::{InspectConfig, PlpgsqlCheckConfig, SuppressionRule, parse_inspect_section};
+pub use driver::{CheckCatalogEntry, DbDriver, SkippedCheck, skipped_notes};
 pub use duckdb::execute_duckdb_schema_files;
 pub use error::{InspectError, SchemaExecutionErrorCategory};
 pub use mysql::{MySqlCatalogSource, MySqlDriver};
 pub use neutral::normalize_neutral_type;
-pub use postgres::PostgresDriver;
+pub use postgres::{InspectSettings, PostgresDriver};
 pub use registry::CheckRegistry;
 pub use schema_diff::{
     CompositeDescription, CompositeFieldDescription, DriftReport, DriftSeverities, IgnoreObjects, InvalidGlob,
     PostgresCatalogSource, SchemaCatalogDriver, SchemaDescription, describe_catalog, diff_schemas, drift_findings,
     drift_findings_ignoring, fetch_live_catalog, fetch_live_schema,
 };
+pub use snapshot::{Snapshot, SnapshotOptions, snapshot_schema};
 pub use spec::{CheckCategory, CheckSpec, ConfigError, load_checks_from_file, parse_check_file};
 pub use sqlite::{SqliteCatalogSource, execute_sqlite_schema_files};
 pub use suppression::SuppressionEngine;

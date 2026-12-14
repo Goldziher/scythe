@@ -30,8 +30,8 @@ ignore_objects = {ignore_objects}
     )
 }
 
-/// Runs `scythe check` in a project whose `[check] ignore_objects` is
-/// `ignore_objects`, with `extra_args` after the config option.
+// Runs `scythe check` in a project whose `[check] ignore_objects` is
+// `ignore_objects`, with `extra_args` after the config option.
 fn run_check(ignore_objects: &str, extra_args: &[&str]) -> std::process::Output {
     let project = TempDir::new().unwrap();
     std::fs::write(project.path().join("schema.sql"), SCHEMA).unwrap();

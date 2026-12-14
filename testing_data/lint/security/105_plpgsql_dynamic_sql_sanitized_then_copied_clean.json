@@ -1,0 +1,15 @@
+{
+  "name": "plpgsql_dynamic_sql_sanitized_then_copied_clean",
+  "description": "A parameter sanitised in place and then copied into a local variable keeps the copy clean, so SC-SEC13 does not fire",
+  "category": "lint/security",
+  "tags": ["lint", "security", "plpgsql", "sql-injection"],
+  "schema_sql": [],
+  "query_sql": "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ DECLARE target text; BEGIN tbl := quote_ident(tbl); target := tbl; EXECUTE 'DROP TABLE ' || target; END $$",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

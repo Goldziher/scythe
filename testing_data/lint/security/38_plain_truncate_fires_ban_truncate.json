@@ -1,0 +1,21 @@
+{
+  "name": "plain_truncate_fires_ban_truncate",
+  "description": "TRUNCATE without CASCADE fires SC-MIG33 and not SC-MIG08; the fixture asserts that SC-MIG33 is among the violations and that SC-MIG08 is absent",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "ban-truncate"],
+  "schema_sql": [],
+  "query_sql": "-- @name DeleteAllUsers\n-- @returns :exec\nTRUNCATE TABLE users",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG33",
+          "message_contains": "TRUNCATE"
+        }
+      ],
+      "absent_rules": ["SC-MIG08"]
+    }
+  },
+  "source": "original"
+}

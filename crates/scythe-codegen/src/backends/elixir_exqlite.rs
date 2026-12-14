@@ -96,11 +96,12 @@ impl CodegenBackend for ElixirExqliteBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = crate::sql_literal::escape_elixir_double_quoted(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::escape_elixir_double_quoted(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
         let mut out = String::new();
 
         let param_list = params
@@ -514,11 +515,12 @@ impl CodegenBackend for ElixirExqliteBackend {
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let key_field = to_snake_case(key_column);
-        let sql = crate::sql_literal::escape_elixir_double_quoted(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::escape_elixir_double_quoted(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
         let mut out = String::new();
 
         let param_list = params

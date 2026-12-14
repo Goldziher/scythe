@@ -90,7 +90,7 @@ fn ts_encode_composite_helper(composite: &CompositeInfo, naming: &scythe_backend
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "function encode{name}(value: {name} | null): string | null {{\n\
+        "export function encode{name}(value: {name} | null): string | null {{\n\
 \tif (value === null) return null;\n\
 \tconst encode = (field: unknown): string => {{\n\
 \t\tif (field === null || field === undefined) return \"\";\n\
@@ -225,8 +225,8 @@ const DEFAULT_MANIFEST_MSSQL: &str = include_str!("../../manifests/typescript-ky
 /// (matching what the underlying driver naturally returns), never the SQL
 /// placeholder text: scythe's analyzer already normalizes every engine's
 /// native placeholder syntax (`$N` for PostgreSQL/Redshift, bare `?` for
-/// MySQL/SQLite, and `@pN` rewritten to `?` for MSSQL — see
-/// `convert_mssql_placeholders` in `scythe-core`) down to positional
+/// MySQL/SQLite, and `@pN` rewritten to `$N` for MSSQL — see
+/// `convert_mssql_placeholders` in `scythe-core`) down to `$N` or bare `?`
 /// placeholders before any backend sees the SQL, so a single interpolation
 /// pass handles all five engines identically. Redshift is wire-compatible
 /// with PostgreSQL over `pg` (Kysely's `PostgresDialect` works against it
@@ -341,7 +341,7 @@ impl TypescriptKyselyBackend {
 /// generated call site and defeat the entire point of targeting Kysely.
 ///
 /// A single pass suffices for every supported engine: `analyzed.sql` (which
-/// this receives after [`super::clean_sql_with_optional`]) always carries
+/// this receives after [`super::clean_sql_with_optional_dialect`]) always carries
 /// scythe's canonical placeholder form by the time it reaches a backend —
 /// MSSQL's native `@pN` is already rewritten to `$N` by the core parser,
 /// MySQL/SQLite queries use bare `?` natively, and PostgreSQL keeps `$N`.
@@ -470,7 +470,12 @@ impl CodegenBackend for TypescriptKyselyBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let mut out = String::new();
 
-        let cleaned = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         // Escape the user's SQL before any of scythe's own `${}` bindings
         // are interpolated into it (see `interpolate_kysely_params` doc).
         let escaped = escape_ts_template_literal(&cleaned);
@@ -732,7 +737,12 @@ impl CodegenBackend for TypescriptKyselyBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned = super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params);
+        let cleaned = super::clean_sql_with_optional_dialect(
+            &analyzed.sql,
+            self.sql_dialect(),
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         let escaped = escape_ts_template_literal(&cleaned);
         let exprs: Vec<String> = params
             .iter()
@@ -1216,10 +1226,10 @@ mod tests {
         );
     }
 
-    /// Bare `?` covers MySQL and SQLite queries natively, and MSSQL too: the
-    /// core parser rewrites `@pN` down to bare `?` before any backend sees
-    /// the SQL (see `convert_mssql_placeholders` in scythe-core), so the
-    /// same interpolation pass must handle all three.
+    /// Bare `?` is the placeholder MySQL and SQLite queries carry natively, so
+    /// the interpolation pass must handle it under every engine's manifest
+    /// (MSSQL's `@pN` reaches the backend as `$N`, see
+    /// `convert_mssql_placeholders` in scythe-core).
     #[test]
     fn test_query_fn_interpolates_bare_placeholders_for_mysql_sqlite_and_mssql() {
         // (engine, bool, decimal, datetime, json) -- the manifests genuinely
@@ -2049,7 +2059,7 @@ mod tests {
             )]))
             .unwrap();
 
-        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![]);
+        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
 
         assert_eq!(
@@ -2087,7 +2097,7 @@ mod tests {
     #[test]
     fn test_structs_only_unset_leaves_query_fn_present() {
         let backend = TypescriptKyselyBackend::new("postgresql").unwrap();
-        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![]);
+        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
 
         assert!(
@@ -2117,7 +2127,7 @@ mod tests {
             ]))
             .unwrap();
 
-        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![]);
+        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
 
         assert_eq!(result.query_fn.as_deref(), Some(""));

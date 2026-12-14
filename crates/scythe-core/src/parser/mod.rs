@@ -2,6 +2,8 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
+use crate::sql_scan::{LexOptions, SqlSpanKind, Token, TokenKind, code_mask, code_tokens, is_word_byte, tokenize_sql};
+use crate::variants::{self, VariantSpec};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -85,9 +87,11 @@ pub struct JsonMapping {
 /// A custom (non-native) annotation captured verbatim from the SQL source.
 ///
 /// Scythe parses its known annotations (`@name`, `@returns`, `@param`, `@nullable`,
-/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`) into typed fields.
-/// `@type` is captured here as a custom annotation and applied by the analyzer, rather than
-/// adding a field every downstream `Annotations { .. }` literal would have to spell out.
+/// `@nonnull`, `@json`, `@optional`, `@group_by`, `@deprecated`, `@type`, `@row`,
+/// `@nullable_elements`) into typed fields. `@type`, `@row` and `@nullable_elements` are
+/// captured here as custom annotations and applied by the analyzer, rather than adding fields
+/// every downstream `Annotations { .. }` literal would have to spell out; [`Annotations::row_name`]
+/// reads the validated `@row` value.
 /// Any other `-- @<name> <value>` line is captured here as an opaque triple and
 /// exposed to crate consumers, who can layer their own annotation vocabulary on
 /// top of scythe without coupling scythe to their domain.
@@ -136,7 +140,36 @@ const KNOWN_ANNOTATION_KEYWORDS: &[&str] = &[
     "group_by",
     "optional",
     "type",
+    "row",
+    "nullable_elements",
 ];
+
+// Keywords read before the query parser runs (fragment expansion and `@variants`), so a
+// misspelling of one is as silent as a misspelled native keyword. They are only typo
+// candidates: [`is_known_annotation_keyword`] does not list them. `@end` is left out because
+// it is short enough to be within edit distance 2 of unrelated custom names (`id`, `and`).
+// The singular or plural of one (`@variant`, `@fragments`, `@includes`) is ordinary vocabulary
+// for a custom annotation, so it is never suggested. Neither is a name with another first
+// letter (`@exclude`, `@invariants`): a typo rarely changes it, and these are common words.
+const STRUCTURAL_KEYWORD_TYPO_CANDIDATES: &[&str] = &["fragment", "include", "variants"];
+
+/// Whether `keyword` (lowercased, without the `@`) is one of the annotation keywords the
+/// parser recognises natively, as opposed to a custom annotation.
+pub fn is_known_annotation_keyword(keyword: &str) -> bool {
+    KNOWN_ANNOTATION_KEYWORDS.contains(&keyword)
+}
+
+/// Read a `-- @keyword value` comment line as `(lowercased keyword, trimmed value)`, or `None`
+/// for any other line. The one reader of the annotation line shape: the query parser, fragment
+/// expansion and the CLI all use it.
+pub fn read_annotation(line: &str) -> Option<(String, &str)> {
+    let body = line.trim().strip_prefix("--")?.trim_start().strip_prefix('@')?;
+    let (keyword, value) = match body.find(char::is_whitespace) {
+        Some(position) => (&body[..position], body[position..].trim()),
+        None => (body, ""),
+    };
+    Some((keyword.to_ascii_lowercase(), value))
+}
 
 /// Maximum Levenshtein edit distance at which an unrecognised annotation name is flagged as a
 /// likely typo of a known keyword. Matches the threshold `scythe-codegen::backend_options` and
@@ -147,13 +180,29 @@ const ANNOTATION_TYPO_DISTANCE_THRESHOLD: usize = 2;
 
 /// Suggest a known annotation keyword for an unrecognised annotation `name`, if one is within
 /// [`ANNOTATION_TYPO_DISTANCE_THRESHOLD`] edits.
+///
+/// An exact match is never a typo: `@type`, `@row` and `@nullable_elements` are known keywords
+/// kept as custom annotations (read by the analyzer), so they must not be flagged as
+/// misspellings of themselves.
 fn suggest_known_keyword(name: &str) -> Option<&'static str> {
+    if KNOWN_ANNOTATION_KEYWORDS.contains(&name) {
+        return None;
+    }
+    let structural = STRUCTURAL_KEYWORD_TYPO_CANDIDATES
+        .iter()
+        .filter(|&&candidate| !is_number_variant(name, candidate) && name.chars().next() == candidate.chars().next());
     KNOWN_ANNOTATION_KEYWORDS
         .iter()
+        .chain(structural)
         .map(|&candidate| (candidate, annotation_levenshtein_distance(name, candidate)))
-        .filter(|&(_, distance)| distance <= ANNOTATION_TYPO_DISTANCE_THRESHOLD)
+        .filter(|&(_, distance)| (1..=ANNOTATION_TYPO_DISTANCE_THRESHOLD).contains(&distance))
         .min_by_key(|&(_, distance)| distance)
         .map(|(candidate, _)| candidate)
+}
+
+// Whether `name` and `candidate` differ only by a trailing `s` (`variant` / `variants`).
+fn is_number_variant(name: &str, candidate: &str) -> bool {
+    name.strip_suffix('s').unwrap_or(name) == candidate.strip_suffix('s').unwrap_or(candidate)
 }
 
 /// Levenshtein edit distance between two strings, used by [`suggest_known_keyword`].
@@ -199,53 +248,213 @@ pub struct Annotations {
     pub custom: Vec<CustomAnnotation>,
 }
 
+impl Annotations {
+    /// The `-- @row <TypeName>` value naming the row type this query returns, if any.
+    ///
+    /// Queries that declare the same name share one generated row type. The value is
+    /// validated as an identifier at parse time, so a `Some` here is always usable as one.
+    #[must_use]
+    pub fn row_name(&self) -> Option<&str> {
+        self.custom
+            .iter()
+            .find(|annotation| annotation.name == ROW_ANNOTATION)
+            .map(|annotation| annotation.value.as_str())
+    }
+}
+
+/// The marker form of a query that declares `-- @variants`.
+///
+/// [`Query::sql`] and [`Query::stmt`] hold the first combination, so every
+/// consumer that does not care about variants sees an ordinary statement; this
+/// keeps what the analyzer needs to analyze every combination and what codegen
+/// needs to select among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantTemplate {
+    /// The declared variants, in declaration order.
+    pub specs: Vec<VariantSpec>,
+    /// The query SQL with `{{name}}` markers, as written (before dialect preprocessing).
+    pub raw_sql: String,
+    /// `raw_sql` as generated code runs it (see [`codegen_sql`]), markers intact.
+    pub sql: String,
+    /// The dialect `raw_sql` is lexed and parsed under.
+    pub dialect: SqlDialect,
+}
+
 #[derive(Debug)]
 pub struct Query {
     pub name: String,
     pub command: QueryCommand,
+    /// The SQL generated code runs; for a variant query, its first combination.
     pub sql: String,
     pub stmt: sqlparser::ast::Statement,
     pub annotations: Annotations,
+    /// Set when the query declares `-- @variants`.
+    pub variants: Option<VariantTemplate>,
 }
 
-/// Reject an `@name` value that cannot become an identifier in generated
+/// Name of the custom annotation that names a query's row type (`-- @row UserRow`).
+const ROW_ANNOTATION: &str = "row";
+
+/// Reject an annotation value (`@name`, `@row`) that cannot become an identifier in generated
 /// code.
 ///
 /// Every backend uses this value verbatim (after case conversion) as the
-/// generated function's name and as the stem of its row type, so anything
-/// that is not an identifier produces a file that does not compile -- and
-/// says so nowhere. `-- @name` with no value was accepted outright until
-/// #174: it emitted `async def (conn):` in Python and collapsed the row type
-/// to a bare `Row` that collides with every other unnamed query in the file,
-/// at exit code 0.
+/// generated function's name or row type name, so anything that is not an
+/// identifier produces a file that does not compile -- and says so nowhere.
+/// `-- @name` with no value was accepted outright until #174: it emitted
+/// `async def (conn):` in Python and collapsed the row type to a bare `Row`
+/// that collides with every other unnamed query in the file, at exit code 0.
 ///
 /// The accepted set is deliberately the intersection every target language
 /// can spell: an ASCII letter or `_` followed by ASCII letters, digits and
 /// `_`. A dot, dash, space or quote in the value is a mistake in every one of
 /// them.
-fn validate_query_name(name: &str) -> Result<(), ScytheError> {
-    if name.is_empty() {
-        return Err(ScytheError::invalid_annotation(
-            "@name requires a value (e.g. `-- @name GetUser`)",
-        ));
+///
+/// `annotation` is the keyword with its `@` (`"@name"`), and `example` the
+/// usage hint shown when the value is missing.
+fn validate_identifier_value(annotation: &str, value: &str, example: &str) -> Result<(), ScytheError> {
+    if value.is_empty() {
+        return Err(ScytheError::invalid_annotation(format!(
+            "{annotation} requires a value (e.g. `{example}`)"
+        )));
     }
 
-    let mut chars = name.chars();
-    let first = chars.next().expect("name is non-empty");
+    let mut chars = value.chars();
+    let first = chars.next().expect("value is non-empty");
     if !first.is_ascii_alphabetic() && first != '_' {
         return Err(ScytheError::invalid_annotation(format!(
-            "@name \"{name}\" must start with an ASCII letter or underscore to be a valid \
+            "{annotation} \"{value}\" must start with an ASCII letter or underscore to be a valid \
              identifier in generated code"
         )));
     }
     if let Some(invalid) = chars.find(|c| !c.is_ascii_alphanumeric() && *c != '_') {
         return Err(ScytheError::invalid_annotation(format!(
-            "@name \"{name}\" contains '{invalid}'; only ASCII letters, digits and underscores \
+            "{annotation} \"{value}\" contains '{invalid}'; only ASCII letters, digits and underscores \
              are valid in generated code"
         )));
     }
 
     Ok(())
+}
+
+fn validate_query_name(name: &str) -> Result<(), ScytheError> {
+    validate_identifier_value("@name", name, "-- @name GetUser")
+}
+
+/// Validate every `-- @row <TypeName>` annotation against the query's command.
+///
+/// A row type only exists for `:one`, `:opt` and `:many` (a `:grouped` query declares its own
+/// parent/child pair, and `:exec`/`:batch` return no rows), and one query declares at most one,
+/// so a second `@row` is an error rather than a silent last-wins.
+fn validate_row_annotations(custom: &[CustomAnnotation], command: &QueryCommand) -> Result<(), ScytheError> {
+    let mut row_annotations = custom.iter().filter(|annotation| annotation.name == ROW_ANNOTATION);
+    let Some(first) = row_annotations.next() else {
+        return Ok(());
+    };
+    if row_annotations.next().is_some() {
+        return Err(ScytheError::invalid_annotation(
+            "@row may appear at most once per query",
+        ));
+    }
+    validate_identifier_value("@row", &first.value, "-- @row UserRow")?;
+    if !matches!(command, QueryCommand::One | QueryCommand::Opt | QueryCommand::Many) {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@row requires `@returns :one`, `:opt` or `:many` (found `:{command}`): other commands do not \
+             return a row type to name"
+        )));
+    }
+    Ok(())
+}
+
+/// Parse the value of `@json <target> = <Type>`.
+///
+/// Fails when the value has no `=`, when either side is empty, or when the type
+/// is not a type name (see [`validate_json_type_name`]). The type is checked
+/// here, once, so it is a name whatever the target is: a parameter or an
+/// output column.
+fn parse_json_mapping(value: &str) -> Result<JsonMapping, ScytheError> {
+    let shape_error = || ScytheError::invalid_annotation(format!("@json {value}: expected `@json <target> = <Type>`"));
+    let (column, rust_type) = value.split_once('=').ok_or_else(shape_error)?;
+    let (column, rust_type) = (column.trim(), rust_type.trim());
+    if column.is_empty() || rust_type.is_empty() {
+        return Err(shape_error());
+    }
+    validate_json_type_name(column, rust_type)?;
+    Ok(JsonMapping {
+        column: column.to_string(),
+        rust_type: rust_type.to_string(),
+    })
+}
+
+/// A `@json` type is written the way the target language spells a type, and
+/// pasted into generated code as written, so only that spelling is accepted:
+/// identifiers joined by `.` or `::` (`Payload`, `models.Payload`,
+/// `crate::models::Payload`), optionally with generic arguments (`Vec<Item>`,
+/// `Map<String, Item>`) and `[]` array markers on either side (`Item[]`,
+/// `[]Item`). Whitespace other than after a generic argument's comma, and
+/// every other punctuation, is rejected.
+fn validate_json_type_name(target: &str, type_name: &str) -> Result<(), ScytheError> {
+    if type_expression_rest(type_name) == Some("") {
+        return Ok(());
+    }
+    Err(ScytheError::invalid_annotation(format!(
+        "@json {target} = {type_name}: the type must be a type name (identifiers joined by `.` or `::`, with \
+         optional generic arguments and `[]` array markers, e.g. `Payload`, `models.Payload`, \
+         `crate::models::Payload`, `Vec<Item>`, `Item[]` or `[]Item`)"
+    )))
+}
+
+/// Consume one type expression from the front of `s` and return what follows
+/// it, or `None` when `s` does not start with one:
+/// `[]* path [ '<' type { ',' ' '* type } '>' ] []*`.
+fn type_expression_rest(s: &str) -> Option<&str> {
+    let mut rest = s;
+    while let Some(after) = rest.strip_prefix("[]") {
+        rest = after;
+    }
+    rest = type_path_rest(rest)?;
+    if let Some(args) = rest.strip_prefix('<') {
+        rest = type_arguments_rest(args)?;
+    }
+    while let Some(after) = rest.strip_prefix("[]") {
+        rest = after;
+    }
+    Some(rest)
+}
+
+/// Consume `ident { ('.' | '::') ident }`.
+fn type_path_rest(s: &str) -> Option<&str> {
+    let mut rest = identifier_rest(s)?;
+    while let Some(after) = rest.strip_prefix("::").or_else(|| rest.strip_prefix('.')) {
+        rest = identifier_rest(after)?;
+    }
+    Some(rest)
+}
+
+/// Consume `type { ',' ' '* type } '>'`, the inside of a generic argument list
+/// and its closing bracket.
+fn type_arguments_rest(s: &str) -> Option<&str> {
+    let mut rest = s;
+    loop {
+        rest = type_expression_rest(rest)?;
+        if let Some(after) = rest.strip_prefix('>') {
+            return Some(after);
+        }
+        rest = rest.strip_prefix(',')?.trim_start_matches(' ');
+    }
+}
+
+/// Consume `[A-Za-z_][A-Za-z0-9_]*`.
+fn identifier_rest(s: &str) -> Option<&str> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return None;
+    }
+    let end = chars
+        .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '_')
+        .map_or(s.len(), |(index, _)| index);
+    Some(&s[end..])
 }
 
 /// Parse a single annotated SQL query into a `Query` using the PostgreSQL dialect.
@@ -264,29 +473,17 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     let mut json_mappings = Vec::new();
     let mut deprecated: Option<String> = None;
     let mut optional_params = Vec::new();
+    let mut json_errors: Vec<ScytheError> = Vec::new();
     let mut group_by: Option<String> = None;
     let mut custom: Vec<CustomAnnotation> = Vec::new();
 
     let mut sql_lines = Vec::new();
 
+    let annotations = crate::fragments::live_annotations(query_sql, *dialect);
     for (line_idx, line) in query_sql.lines().enumerate() {
         let line_no = line_idx + 1;
-        let trimmed = line.trim();
-
-        let annotation_body = if let Some(rest) = trimmed.strip_prefix("--") {
-            let rest = rest.trim_start();
-            rest.strip_prefix('@')
-        } else {
-            None
-        };
-
-        if let Some(body) = annotation_body {
-            let (keyword, value) = match body.find(|c: char| c.is_whitespace()) {
-                Some(pos) => (&body[..pos], body[pos..].trim()),
-                None => (body, ""),
-            };
-
-            match keyword.to_ascii_lowercase().as_str() {
+        if let Some((keyword, value)) = annotations.get(line_idx).cloned().flatten() {
+            match keyword.as_str() {
                 "name" => {
                     name = Some(value.to_string());
                 }
@@ -354,13 +551,10 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
                         }
                     }
                 }
-                "json" => {
-                    if let Some(eq_pos) = value.find('=') {
-                        let column = value[..eq_pos].trim().to_string();
-                        let rust_type = value[eq_pos + 1..].trim().to_string();
-                        json_mappings.push(JsonMapping { column, rust_type });
-                    }
-                }
+                "json" => match parse_json_mapping(value) {
+                    Ok(mapping) => json_mappings.push(mapping),
+                    Err(error) => json_errors.push(error),
+                },
                 "deprecated" => {
                     deprecated = Some(value.to_string());
                 }
@@ -392,6 +586,11 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
     let name = name.ok_or_else(|| ScytheError::missing_annotation("name"))?;
     validate_query_name(&name)?;
     let command = command.ok_or_else(|| ScytheError::missing_annotation("returns"))?;
+    validate_row_annotations(&custom, &command)?;
+
+    if let Some(error) = json_errors.into_iter().next() {
+        return Err(error.in_query(&name));
+    }
 
     if command == QueryCommand::Grouped && group_by.is_none() {
         return Err(ScytheError::invalid_annotation(
@@ -405,59 +604,16 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
         return Err(ScytheError::syntax("empty SQL body"));
     }
 
-    let (sql, parse_sql) = if *dialect == SqlDialect::Oracle {
-        let processed = preprocess_oracle_sql(&sql);
-        (processed.clone(), processed)
-    } else if *dialect == SqlDialect::MsSql {
-        let codegen_sql = convert_mssql_placeholders(&sql);
-        let parse_sql = preprocess_mssql_sql(&sql);
-        (codegen_sql, parse_sql)
-    } else if *dialect == SqlDialect::PostgreSQL {
-        let parse_sql = preprocess_postgres_sql(&sql);
-        (sql.clone(), parse_sql)
+    let variant_specs = variants::parse_specs(&custom).map_err(|error| error.in_query(&name))?;
+    variants::validate_markers(&sql, *dialect, &variant_specs).map_err(|error| error.in_query(&name))?;
+    let (first_sql, variant_info) = if variant_specs.is_empty() {
+        (sql, None)
     } else {
-        (sql.clone(), sql)
+        let parts = variant_template(&name, &command, &optional_params, sql, dialect, variant_specs)?;
+        (parts.first_sql, Some(parts.template))
     };
 
-    let parser_dialect = dialect.to_sqlparser_dialect();
-    let statements = Parser::parse_sql(parser_dialect.as_ref(), &parse_sql)
-        .map_err(|e| ScytheError::syntax(format!("syntax error: {}", e)))?;
-
-    if statements.len() != 1 {
-        let non_empty: Vec<_> = statements
-            .into_iter()
-            .filter(|s| !matches!(s, sqlparser::ast::Statement::Flush { .. }) && format!("{s}") != "")
-            .collect();
-        if non_empty.len() != 1 {
-            return Err(ScytheError::syntax("expected exactly one SQL statement"));
-        }
-        let stmt = non_empty.into_iter().next().expect("filtered to exactly one statement");
-        let annotations = Annotations {
-            name: name.clone(),
-            command: command.clone(),
-            param_docs,
-            positional_param_docs: positional_param_docs.clone(),
-            nullable_overrides,
-            nonnull_overrides,
-            json_mappings,
-            deprecated,
-            optional_params,
-            group_by: group_by.clone(),
-            custom,
-        };
-        return Ok(Query {
-            name,
-            command,
-            sql,
-            stmt,
-            annotations,
-        });
-    }
-
-    let stmt = statements
-        .into_iter()
-        .next()
-        .expect("filtered to exactly one statement");
+    let (sql, stmt) = parse_sql_statement(&first_sql, dialect)?;
 
     let annotations = Annotations {
         name: name.clone(),
@@ -479,7 +635,213 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
         sql,
         stmt,
         annotations,
+        variants: variant_info,
     })
+}
+
+/// Rewrite PostgreSQL-only syntax that sqlparser cannot parse into an
+/// equivalent form it can, for the parser only. The caller keeps the original
+/// SQL for codegen + runtime, where Postgres validates it.
+fn preprocess_postgres_sql(sql: &str) -> String {
+    rewrite_postgres_row_locks(&strip_conflict_target_where(sql))
+}
+
+/// Make the PostgreSQL-only row-lock strengths `FOR NO KEY UPDATE` and
+/// `FOR KEY SHARE` readable by sqlparser, which accepts only `FOR UPDATE` and
+/// `FOR SHARE`: the leading `NO KEY` / `KEY` words are blanked out. The
+/// strengths differ only in which concurrent locks they block, which does not
+/// affect result columns or parameters. `OF table`, `NOWAIT` and `SKIP LOCKED`
+/// follow the strength and are left untouched.
+///
+/// Only code is rewritten: the text of string literals, quoted identifiers,
+/// comments and dollar-quoted bodies is never touched. Blanking keeps the
+/// text's byte length and line breaks, so a byte offset or line found in the
+/// result is also valid in `sql`. A column counts characters and a multibyte
+/// character in a blanked comment becomes several spaces, so resolve a
+/// line/column location against the result, not `sql`. For parsing only:
+/// callers keep the original SQL for codegen and runtime.
+pub fn rewrite_postgres_row_locks(sql: &str) -> String {
+    let mask = code_mask(sql, LexOptions::POSTGRESQL);
+    let mut result = String::with_capacity(sql.len());
+    let mut last = 0;
+    let mut search_from = 0;
+    while let Some(rel) = find_keyword(&mask[search_from..], "FOR") {
+        let after_for = search_from + rel + "FOR".len();
+        search_from = after_for;
+        let Some(strength) = row_lock_strength(sql, &mask, after_for) else {
+            continue;
+        };
+        result.push_str(&sql[last..strength.blank.start]);
+        for c in sql[strength.blank.clone()].chars() {
+            if c.is_ascii_whitespace() {
+                result.push(c);
+            } else {
+                result.push_str(&" ".repeat(c.len_utf8()));
+            }
+        }
+        last = strength.blank.end;
+        search_from = strength.end;
+    }
+    result.push_str(&sql[last..]);
+    result
+}
+
+/// A row-lock strength found after `FOR`.
+struct RowLockStrength {
+    /// Range of the words sqlparser does not know (`NO KEY` / `KEY`), up to
+    /// the start of the final word.
+    blank: std::ops::Range<usize>,
+    /// Byte offset just past the final word (`UPDATE` / `SHARE`).
+    end: usize,
+}
+
+/// If the words after `FOR` (starting at `from`) spell `NO KEY UPDATE` or
+/// `KEY SHARE`, locate them. Only whitespace and comments may sit between the
+/// words: a literal or quoted identifier there (`FOR NO 'x' KEY UPDATE`) is not
+/// a row-lock strength and is left for the parser to reject.
+fn row_lock_strength(sql: &str, mask: &str, from: usize) -> Option<RowLockStrength> {
+    const STRENGTHS: &[&[&str]] = &[&["NO", "KEY", "UPDATE"], &["KEY", "SHARE"]];
+    STRENGTHS.iter().find_map(|words| {
+        let mut cursor = from;
+        let mut starts = Vec::with_capacity(words.len());
+        for word in *words {
+            let (start, end) = next_word(mask, cursor)?;
+            if holds_literal(sql, cursor, start) || &mask[start..end] != *word {
+                return None;
+            }
+            starts.push(start);
+            cursor = end;
+        }
+        Some(RowLockStrength {
+            blank: starts[0]..*starts.last()?,
+            end: cursor,
+        })
+    })
+}
+
+/// Whether `sql[from..to]`, which the code mask shows as blank, holds a string
+/// literal or quoted identifier rather than only whitespace and comments.
+fn holds_literal(sql: &str, from: usize, to: usize) -> bool {
+    !code_tokens(&sql[from..to], LexOptions::POSTGRESQL).is_empty()
+}
+
+/// Byte range of the next identifier-like word in `mask` at or after `from`,
+/// skipping whitespace. `None` if something else comes first.
+fn next_word(mask: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = mask.as_bytes();
+    let start = from + bytes[from..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let len = bytes[start..]
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count();
+    (len > 0).then_some((start, start + len))
+}
+
+/// Parse `sql` (already preprocessed for `dialect`) into its one statement.
+fn parse_single_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::ast::Statement, ScytheError> {
+    let parser_dialect = dialect.to_sqlparser_dialect();
+    let statements = Parser::parse_sql(parser_dialect.as_ref(), sql)
+        .map_err(|e| ScytheError::syntax(format!("syntax error: {}", e)))?;
+
+    if statements.len() == 1 {
+        return Ok(statements.into_iter().next().expect("length checked"));
+    }
+    let mut non_empty = statements
+        .into_iter()
+        .filter(|s| !matches!(s, sqlparser::ast::Statement::Flush { .. }) && format!("{s}") != "");
+    match (non_empty.next(), non_empty.next()) {
+        (Some(stmt), None) => Ok(stmt),
+        _ => Err(ScytheError::syntax("expected exactly one SQL statement")),
+    }
+}
+
+/// Parse the SQL text of one query body, as [`parse_query_with_dialect`] does
+/// after it has stripped the annotations: the dialect's placeholder and
+/// statement preprocessing first, then the parser.
+pub(crate) fn parse_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::ast::Statement, ScytheError> {
+    let parse_sql = preprocess_for_parse(sql, dialect);
+    parse_single_statement(&parse_sql, dialect)
+}
+
+// The text handed to the parser: the dialect's placeholder and statement
+// preprocessing applied to `sql`.
+fn preprocess_for_parse(sql: &str, dialect: &SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Oracle => preprocess_oracle_sql(sql),
+        SqlDialect::MsSql => preprocess_mssql_sql(sql),
+        SqlDialect::PostgreSQL => preprocess_postgres_sql(sql),
+        _ => sql.to_string(),
+    }
+}
+
+// A variant query's marker template together with its first combination.
+struct VariantParts {
+    template: VariantTemplate,
+    first_sql: String,
+}
+
+// Validate a query's `@variants` against its SQL and build its template.
+//
+// `:batch` and `:grouped` queries are rejected: a batch replays one statement
+// per item and a grouped query folds rows by a fixed column set, and neither
+// has a place to choose between statements. `@optional` is rejected too: it
+// rewrites predicates of the one statement the analyzer sees, which a
+// template whose text differs per combination has no single form of.
+fn variant_template(
+    query_name: &str,
+    command: &QueryCommand,
+    optional_params: &[String],
+    sql: String,
+    dialect: &SqlDialect,
+    specs: Vec<VariantSpec>,
+) -> Result<VariantParts, ScytheError> {
+    if matches!(command, QueryCommand::Batch | QueryCommand::Grouped) {
+        return Err(ScytheError::invalid_annotation(format!(
+            "@variants cannot be combined with `@returns :{command}`: that command has a single fixed statement"
+        ))
+        .in_query(query_name));
+    }
+    if !optional_params.is_empty() {
+        return Err(ScytheError::invalid_annotation(
+            "@variants cannot be combined with @optional: the optional rewrite is applied to one fixed statement, \
+             and a variant query has one statement per combination. Write one query per case instead",
+        )
+        .in_query(query_name));
+    }
+    let first_sql = variants::expand(&sql, *dialect, &specs, &vec![0; specs.len()]);
+    Ok(VariantParts {
+        first_sql,
+        template: VariantTemplate {
+            sql: codegen_sql(&sql, dialect),
+            raw_sql: sql,
+            specs,
+            dialect: *dialect,
+        },
+    })
+}
+
+/// The SQL text generated code runs: `sql` with the dialect's placeholder
+/// syntax normalized (Oracle `:N` and MSSQL `@pN` become `$N`).
+pub fn codegen_sql(sql: &str, dialect: &SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Oracle => preprocess_oracle_sql(sql),
+        SqlDialect::MsSql => convert_mssql_placeholders(sql),
+        _ => sql.to_string(),
+    }
+}
+
+/// Parse one SQL statement under `dialect`, returning the SQL text generated
+/// code runs (see [`codegen_sql`]) alongside the statement.
+///
+/// The text handed to sqlparser is not always the codegen text: PostgreSQL's
+/// `ON CONFLICT (cols) WHERE ...` and MSSQL's `OUTPUT` clause are lifted out
+/// for the parser and stay in the codegen text.
+pub fn parse_sql_statement(
+    sql: &str,
+    dialect: &SqlDialect,
+) -> Result<(String, sqlparser::ast::Statement), ScytheError> {
+    let stmt = parse_statement(sql, dialect)?;
+    Ok((codegen_sql(sql, dialect), stmt))
 }
 
 /// Strip the `WHERE …` predicate that PostgreSQL allows between
@@ -487,134 +849,70 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
 /// unique indexes). sqlparser-rs through 0.61 does not parse this construct;
 /// we lift it out for the parser and let the caller keep the original SQL
 /// for codegen + runtime, where Postgres validates it.
-fn preprocess_postgres_sql(sql: &str) -> String {
-    let mask = mask_postgres_for_scan(sql);
-    let mask_bytes = mask.as_bytes();
-    let bytes = sql.as_bytes();
-    let mut search_from = 0;
+fn strip_conflict_target_where(sql: &str) -> String {
+    let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
+    let is_symbol =
+        |token: &Token, symbol: char| token.kind == TokenKind::Symbol && sql[token.span.clone()].starts_with(symbol);
     let mut result = String::with_capacity(sql.len());
     let mut last = 0;
-    while let Some(rel) = find_keyword(&mask[search_from..], "ON CONFLICT") {
-        let on_conflict_pos = search_from + rel;
-        let after_on_conflict = on_conflict_pos + "ON CONFLICT".len();
-        let mut idx = after_on_conflict;
-        while idx < mask_bytes.len() && mask_bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx >= mask_bytes.len() || mask_bytes[idx] != b'(' {
-            search_from = after_on_conflict;
+    let mut index = 0;
+    while index + 2 < tokens.len() {
+        let opens_target = tokens[index].is_keyword(sql, "ON")
+            && tokens[index + 1].is_keyword(sql, "CONFLICT")
+            && is_symbol(&tokens[index + 2], '(');
+        if !opens_target {
+            index += 1;
             continue;
         }
         let mut depth = 0i32;
-        let mut close = idx;
-        while close < mask_bytes.len() {
-            match mask_bytes[close] {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
+        let mut close = None;
+        for (offset, token) in tokens[index + 2..].iter().enumerate() {
+            if is_symbol(token, '(') {
+                depth += 1;
+            } else if is_symbol(token, ')') {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(index + 2 + offset);
+                    break;
                 }
-                _ => {}
             }
-            close += 1;
         }
-        if depth != 0 {
+        let Some(close) = close else {
             return sql.to_string();
-        }
-        let mut after_cols = close + 1;
-        while after_cols < mask_bytes.len() && mask_bytes[after_cols].is_ascii_whitespace() {
-            after_cols += 1;
-        }
-        if mask[after_cols..].starts_with("WHERE")
-            && let Some(do_rel) = find_keyword(&mask[after_cols + "WHERE".len()..], "DO")
+        };
+        let where_index = close + 1;
+        if tokens
+            .get(where_index)
+            .is_some_and(|token| token.is_keyword(sql, "WHERE"))
+            && let Some(do_offset) = tokens[where_index + 1..]
+                .iter()
+                .position(|token| token.is_keyword(sql, "DO"))
         {
-            let do_abs = after_cols + "WHERE".len() + do_rel;
-            result.push_str(std::str::from_utf8(&bytes[last..after_cols]).unwrap_or(""));
-            last = do_abs;
-            search_from = do_abs;
+            let do_index = where_index + 1 + do_offset;
+            result.push_str(&sql[last..tokens[where_index].span.start]);
+            last = tokens[do_index].span.start;
+            index = do_index;
             continue;
         }
-        search_from = close + 1;
+        index = where_index;
     }
-    result.push_str(std::str::from_utf8(&bytes[last..]).unwrap_or(""));
+    result.push_str(&sql[last..]);
     result
 }
 
-/// Build an ASCII-uppercase, fixed-byte-offset mask of `sql` where `--` line
-/// comments, `/* … */` block comments, and `'…'` / `$$…$$` string literals are
-/// replaced with spaces. Multi-byte UTF-8 is collapsed to ASCII spaces of the
-/// same byte length so positions in the mask line up with the original `sql`.
-fn mask_postgres_for_scan(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = vec![b' '; bytes.len()];
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                out[i] = b' ';
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                i += 2;
-            }
-            continue;
-        }
-        if b == b'\'' {
-            out[i] = b' ';
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        out[i] = b' ';
-                        out[i + 1] = b' ';
-                        i += 2;
-                        continue;
-                    }
-                    out[i] = b' ';
-                    i += 1;
-                    break;
-                }
-                out[i] = b' ';
-                i += 1;
-            }
-            continue;
-        }
-        if b.is_ascii() {
-            out[i] = b.to_ascii_uppercase();
-        } else {
-            out[i] = b' ';
-        }
-        i += 1;
-    }
-    String::from_utf8(out).expect("mask is ASCII by construction")
-}
-
 /// Locate a whitespace-separated keyword in an uppercase haystack. Returns the
-/// byte offset of the keyword's start, or None if not found.
+/// byte offset of the keyword's start, or None if not found. A match must not
+/// touch an identifier byte (`A-Z`, `0-9`, `_`, `$`), so `x_for` and `for$1`
+/// do not contain `FOR`.
 fn find_keyword(haystack: &str, keyword: &str) -> Option<usize> {
     let bytes = haystack.as_bytes();
     let key = keyword.as_bytes();
     let mut i = 0;
     while i + key.len() <= bytes.len() {
         if &bytes[i..i + key.len()] == key {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let prev_ok = i == 0 || !is_word_byte(bytes[i - 1]);
             let next = i + key.len();
-            let next_ok = next >= bytes.len() || !bytes[next].is_ascii_alphanumeric();
+            let next_ok = next >= bytes.len() || !is_word_byte(bytes[next]);
             if prev_ok && next_ok {
                 return Some(i);
             }
@@ -645,29 +943,54 @@ fn find_keyword(haystack: &str, keyword: &str) -> Option<usize> {
 /// treats Oracle and PostgreSQL identically as "`$N`-style" dialects.
 fn preprocess_oracle_sql(sql: &str) -> String {
     let sql = strip_returning_into(sql);
+    rewrite_placeholders(&sql, SqlDialect::Oracle, oracle_placeholder_prefix)
+}
 
+// The length of the `:` before the digits of an Oracle `:N` placeholder at
+// the start of `code`, or 0 when `code` does not start one.
+fn oracle_placeholder_prefix(code: &[u8]) -> usize {
+    match code {
+        [b':', digit, ..] if digit.is_ascii_digit() => 1,
+        _ => 0,
+    }
+}
+
+// The length of the `@p` before the digits of an MSSQL `@pN` placeholder at
+// the start of `code`, or 0 when `code` does not start one.
+fn mssql_placeholder_prefix(code: &[u8]) -> usize {
+    match code {
+        [b'@', b'p' | b'P', digit, ..] if digit.is_ascii_digit() => 2,
+        _ => 0,
+    }
+}
+
+// Rewrite each positional placeholder in the code of `sql` to `$N`.
+// `prefix_len` gives the length of a placeholder's non-digit prefix at a
+// position, or 0 when none starts there. Strings, quoted identifiers and
+// comments are copied unchanged.
+fn rewrite_placeholders(sql: &str, dialect: SqlDialect, prefix_len: fn(&[u8]) -> usize) -> String {
     let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            result.push(ch);
-            while let Some(inner) = chars.next() {
-                result.push(inner);
-                if inner == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        result.push(chars.next().unwrap());
-                    } else {
-                        break;
-                    }
-                }
+    for (kind, text) in tokenize_sql(sql, dialect) {
+        if kind != SqlSpanKind::Code {
+            result.push_str(&text);
+            continue;
+        }
+        let bytes = text.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            let prefix = prefix_len(&bytes[index..]);
+            if prefix == 0 {
+                let next = text[index..].chars().next().map_or(1, char::len_utf8);
+                result.push_str(&text[index..index + next]);
+                index += next;
+                continue;
             }
-        } else if ch == ':' && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
             result.push('$');
-            while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                result.push(chars.next().unwrap());
+            index += prefix;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                result.push(bytes[index] as char);
+                index += 1;
             }
-        } else {
-            result.push(ch);
         }
     }
     result
@@ -683,38 +1006,7 @@ fn preprocess_oracle_sql(sql: &str) -> String {
 /// start, so `@p1` would otherwise become an identifier rather than a
 /// `Placeholder` token.
 fn convert_mssql_placeholders(sql: &str) -> String {
-    let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            result.push(ch);
-            while let Some(inner) = chars.next() {
-                result.push(inner);
-                if inner == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        result.push(chars.next().unwrap());
-                    } else {
-                        break;
-                    }
-                }
-            }
-        } else if ch == '@' && chars.peek().is_some_and(|c| *c == 'p' || *c == 'P') {
-            let mut lookahead = chars.clone();
-            lookahead.next();
-            if lookahead.peek().is_some_and(|c| c.is_ascii_digit()) {
-                chars.next();
-                result.push('$');
-                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    result.push(chars.next().unwrap());
-                }
-            } else {
-                result.push(ch);
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
+    rewrite_placeholders(sql, SqlDialect::MsSql, mssql_placeholder_prefix)
 }
 
 /// Preprocess MSSQL SQL before parsing:
@@ -733,70 +1025,32 @@ fn preprocess_mssql_sql(sql: &str) -> String {
 /// becomes:
 ///   INSERT INTO table (cols) VALUES (...) RETURNING col1, col2, ...
 fn strip_and_convert_mssql_output(sql: &str) -> String {
-    let upper = sql.to_uppercase();
-
-    if !upper.contains("INSERT") || !upper.contains("OUTPUT") {
+    let tokens = code_tokens(sql, LexOptions::for_dialect(&SqlDialect::MsSql));
+    let Some(output) = tokens.iter().position(|token| token.is_keyword(sql, "OUTPUT")) else {
+        return sql.to_string();
+    };
+    if !tokens[..output].iter().any(|token| token.is_keyword(sql, "INSERT")) {
         return sql.to_string();
     }
-
-    if let Some(output_pos) = find_word_position(&upper, "OUTPUT") {
-        let before_output = &upper[..output_pos];
-        if !before_output.contains("INSERT") {
-            return sql.to_string();
-        }
-
-        let after_output = &upper[output_pos + "OUTPUT".len()..];
-        if let Some(values_offset) = find_word_position(after_output, "VALUES") {
-            let values_pos = output_pos + "OUTPUT".len() + values_offset;
-
-            let output_cols_str = &sql[output_pos + "OUTPUT".len()..values_pos];
-
-            let cols = parse_inserted_columns(output_cols_str);
-
-            if !cols.is_empty() {
-                let before_output_sql = sql[..output_pos].trim_end();
-                let after_values = sql[values_pos..].trim_end();
-                let (values_body, trailing) = if let Some(stripped) = after_values.strip_suffix(';') {
-                    (stripped, ";")
-                } else {
-                    (after_values, "")
-                };
-
-                return format!("{}\n{} RETURNING {}{}", before_output_sql, values_body, cols, trailing);
-            }
-        }
+    let Some(values) = tokens[output + 1..]
+        .iter()
+        .find(|token| token.is_keyword(sql, "VALUES"))
+    else {
+        return sql.to_string();
+    };
+    let output_pos = tokens[output].span.start;
+    let values_pos = values.span.start;
+    let cols = parse_inserted_columns(&sql[tokens[output].span.end..values_pos]);
+    if cols.is_empty() {
+        return sql.to_string();
     }
-
-    sql.to_string()
-}
-
-/// Find the position of a word (case-insensitive) in the text.
-/// The word must be a separate word, not part of another identifier.
-fn find_word_position(text: &str, word: &str) -> Option<usize> {
-    let mut pos = 0;
-    let word_len = word.len();
-    while let Some(idx) = text[pos..].find(word) {
-        let abs_idx = pos + idx;
-
-        let before_ok = abs_idx == 0
-            || !text
-                .as_bytes()
-                .get(abs_idx - 1)
-                .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
-
-        let after_idx = abs_idx + word_len;
-        let after_ok = after_idx >= text.len()
-            || !text
-                .as_bytes()
-                .get(after_idx)
-                .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
-
-        if before_ok && after_ok {
-            return Some(abs_idx);
-        }
-        pos = abs_idx + 1;
-    }
-    None
+    let before_output_sql = sql[..output_pos].trim_end();
+    let after_values = sql[values_pos..].trim_end();
+    let (values_body, trailing) = match after_values.strip_suffix(';') {
+        Some(stripped) => (stripped, ";"),
+        None => (after_values, ""),
+    };
+    format!("{}\n{} RETURNING {}{}", before_output_sql, values_body, cols, trailing)
 }
 
 /// Parse INSERTED.col1, INSERTED.col2, ... and extract column names as "col1, col2, ..."
@@ -824,16 +1078,17 @@ fn parse_inserted_columns(output_str: &str) -> String {
 
 /// Strip the `INTO :N, :N, ...` suffix from an Oracle `RETURNING ... INTO` clause.
 fn strip_returning_into(sql: &str) -> String {
-    let upper = sql.to_uppercase();
-    if let Some(ret_pos) = upper.rfind("RETURNING") {
-        let after_returning = &upper[ret_pos + "RETURNING".len()..];
-        if let Some(into_offset) = after_returning.find("INTO") {
-            let into_pos = ret_pos + "RETURNING".len() + into_offset;
-            let trimmed = sql[..into_pos].trim_end();
-            return trimmed.to_string();
-        }
+    let tokens = code_tokens(sql, LexOptions::for_dialect(&SqlDialect::Oracle));
+    let Some(returning) = tokens.iter().rposition(|token| token.is_keyword(sql, "RETURNING")) else {
+        return sql.to_string();
+    };
+    match tokens[returning + 1..]
+        .iter()
+        .find(|token| token.is_keyword(sql, "INTO"))
+    {
+        Some(into) => sql[..into.span.start].trim_end().to_string(),
+        None => sql.to_string(),
     }
-    sql.to_string()
 }
 
 #[cfg(test)]
@@ -843,6 +1098,52 @@ mod tests {
 
     fn parse(sql: &str) -> Result<Query, ScytheError> {
         parse_query(sql)
+    }
+
+    #[test]
+    fn read_annotation_splits_keyword_and_value() {
+        let cases = [
+            ("-- @name GetUsers", Some(("name", "GetUsers"))),
+            ("   --   @Returns   :many  ", Some(("returns", ":many"))),
+            ("-- @end", Some(("end", ""))),
+            ("-- @param $1 id: the id", Some(("param", "$1 id: the id"))),
+            ("-- plain comment", None),
+            ("SELECT 1 -- @name X", None),
+        ];
+        for (line, expected) in cases {
+            let expected = expected.map(|(keyword, value)| (keyword.to_string(), value));
+            assert_eq!(read_annotation(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn known_annotation_keywords_exclude_custom_ones() {
+        for keyword in ["name", "returns", "param", "optional", "type", "nullable_elements"] {
+            assert!(is_known_annotation_keyword(keyword), "{keyword}");
+        }
+        for keyword in ["http", "variants", "fragment", "include", "end", "Name"] {
+            assert!(!is_known_annotation_keyword(keyword), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn misspelled_structural_keywords_get_a_suggestion() {
+        let cases = [
+            ("inlcude", Some("include")),
+            ("varients", Some("variants")),
+            ("fragmnt", Some("fragment")),
+            ("include", None),
+            ("variants", None),
+            ("fragment", None),
+            ("variant", None),
+            ("fragments", None),
+            ("includes", None),
+            ("exclude", None),
+            ("invariants", None),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(suggest_known_keyword(name), expected, "{name}");
+        }
     }
 
     #[test]
@@ -1068,6 +1369,28 @@ SELECT id, name, email FROM users WHERE id = $1";
         assert!(q.annotations.nonnull_overrides.is_empty());
     }
 
+    /// A misspelled `@include` or `@variants` survives expansion as a custom annotation, so it
+    /// must carry a suggestion for the lint warning.
+    #[test]
+    fn test_misspelled_structural_annotations_are_flagged() {
+        let input = "-- @name GetUser
+-- @returns :one
+-- @inlcude visible
+-- @varients order = a | b
+SELECT id FROM users";
+        let q = parse(input).unwrap();
+        let suggestions: Vec<(&str, Option<&str>)> = q
+            .annotations
+            .custom
+            .iter()
+            .map(|annotation| (annotation.name.as_str(), annotation.suggested_keyword.as_deref()))
+            .collect();
+        assert_eq!(
+            suggestions,
+            vec![("inlcude", Some("include")), ("varients", Some("variants"))]
+        );
+    }
+
     /// A genuinely consumer-defined annotation vocabulary (`@http`, `@http_auth`, ...) must not
     /// be flagged -- `suggested_keyword` is a typo signal, not a closed-vocabulary rejection; see
     /// the `CustomAnnotation` doc comment for why an unrecognised annotation is never a hard
@@ -1088,6 +1411,128 @@ SELECT id FROM users WHERE id = $1";
                 "{:?} must not be flagged as a typo of a known keyword",
                 annotation.name
             );
+        }
+    }
+
+    /// `@type` and `@nullable_elements` are read from the custom-annotation list, so they are
+    /// known keywords that never reach a native match arm. They must not be flagged as a
+    /// misspelling of themselves, while a near miss still is.
+    #[test]
+    fn test_known_custom_keywords_are_not_flagged_as_typos() {
+        let input = "-- @name GetUser
+-- @returns :one
+-- @type id = int64
+-- @nullable_elements ids
+-- @nullable_element ids
+-- @types id = int64
+SELECT id FROM users WHERE id = $1";
+        let q = parse(input).unwrap();
+        let suggestions: Vec<(&str, Option<&str>)> = q
+            .annotations
+            .custom
+            .iter()
+            .map(|annotation| (annotation.name.as_str(), annotation.suggested_keyword.as_deref()))
+            .collect();
+        assert_eq!(
+            suggestions,
+            vec![
+                ("type", None),
+                ("nullable_elements", None),
+                ("nullable_element", Some("nullable_elements")),
+                ("types", Some("type")),
+            ]
+        );
+    }
+
+    /// `@json` without `<target> = <Type>` used to be dropped silently.
+    #[test]
+    fn test_malformed_json_annotation_is_rejected() {
+        for value in ["", "data", "data =", "= EventData", " = "] {
+            let input = format!("-- @name Foo\n-- @returns :one\n-- @json {value}\nSELECT 1");
+            let error = parse(&input).expect_err(value);
+            assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{value:?}: {error}");
+            assert!(
+                error.to_string().contains("query \"Foo\": @json")
+                    && error.to_string().contains("expected `@json <target> = <Type>`"),
+                "{value:?}: {error}"
+            );
+        }
+    }
+
+    /// The type of `@json` is checked once, at parse time, whatever the target
+    /// is: an output column (`data`) or a parameter (`$1`).
+    #[test]
+    fn test_json_type_that_is_not_a_type_name_is_rejected_for_every_target() {
+        for target in ["data", "$1"] {
+            for invalid in [
+                "Foo Bar",
+                "Foo<",
+                "Foo<>",
+                "Foo<Bar",
+                "Foo>",
+                "Foo<Bar>>",
+                "Foo<Bar Baz>",
+                "Foo<,Bar>",
+                "Foo<Bar,>",
+                "Foo); drop(",
+                "2Foo",
+                "Foo.",
+                ".Foo",
+                "Foo..Bar",
+                "Foo::",
+                "Foo:Bar",
+                "Foo-Bar",
+                "Foo[",
+                "Foo[]]",
+                "Foo[0]",
+                "Foo<Bar>Baz",
+                "Foo'Bar",
+                "Fo\u{f6}",
+            ] {
+                let input = format!("-- @name Foo\n-- @returns :one\n-- @json {target} = {invalid}\nSELECT 1");
+                let error = parse(&input).expect_err(&input);
+                assert_eq!(error.code, ErrorCode::InvalidAnnotation, "{input:?}: {error}");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "INVALID_ANNOTATION: query \"Foo\": @json {target} = {invalid}: the type must be a type \
+                         name (identifiers joined by `.` or `::`, with optional generic arguments and `[]` array \
+                         markers, e.g. `Payload`, `models.Payload`, `crate::models::Payload`, `Vec<Item>`, \
+                         `Item[]` or `[]Item`)"
+                    ),
+                    "{input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_json_type_that_is_a_type_name_is_accepted() {
+        for valid in [
+            "Payload",
+            "payload",
+            "_Payload",
+            "Payload2",
+            "models.Payload",
+            "a.b.C",
+            "crate::models::Payload",
+            "Vec<Item>",
+            "Option<Vec<Item>>",
+            "HashMap<String, Item>",
+            "HashMap<String,Item>",
+            "Map<string, models.Item>",
+            "std::collections::HashMap<String, Vec<Item>>",
+            "Item[]",
+            "Item[][]",
+            "[]Item",
+            "[][]Item",
+            "[]models.Item",
+            "Array<Item>[]",
+        ] {
+            let input = format!("-- @name Foo\n-- @returns :one\n-- @json data = {valid}\nSELECT 1");
+            let q = parse(&input).expect(valid);
+            assert_eq!(q.annotations.json_mappings.len(), 1, "{valid}");
+            assert_eq!(q.annotations.json_mappings[0].rust_type, valid);
         }
     }
 
@@ -1232,6 +1677,64 @@ SELECT id FROM users WHERE id = $1";
         let q = parse(input).unwrap();
         assert_eq!(q.command, QueryCommand::Many);
         assert_eq!(q.annotations.group_by, Some("users.id".to_string()));
+    }
+
+    #[test]
+    fn test_row_annotation_names_the_row_type() {
+        for command in ["one", "opt", "many"] {
+            let input = format!("-- @name GetUser\n-- @returns :{command}\n-- @row UserRow\nSELECT id FROM users");
+            let q = parse(&input).unwrap_or_else(|e| panic!("@row with :{command} must parse; got: {e}"));
+            assert_eq!(q.annotations.row_name(), Some("UserRow"), "command :{command}");
+        }
+    }
+
+    #[test]
+    fn test_row_name_is_none_without_the_annotation() {
+        let q = parse("-- @name GetUser\n-- @returns :one\nSELECT id FROM users").unwrap();
+        assert_eq!(q.annotations.row_name(), None);
+    }
+
+    #[test]
+    fn test_row_annotation_is_not_flagged_as_a_typo() {
+        let q = parse("-- @name GetUser\n-- @returns :one\n-- @row UserRow\nSELECT id FROM users").unwrap();
+        assert_eq!(q.annotations.custom.len(), 1);
+        assert_eq!(q.annotations.custom[0].suggested_keyword, None);
+    }
+
+    #[test]
+    fn test_row_annotation_typo_suggests_row() {
+        let q = parse("-- @name GetUser\n-- @returns :one\n-- @rows UserRow\nSELECT id FROM users").unwrap();
+        assert_eq!(q.annotations.custom[0].suggested_keyword.as_deref(), Some("row"));
+        assert_eq!(q.annotations.row_name(), None);
+    }
+
+    #[test]
+    fn test_invalid_row_annotations_are_rejected() {
+        let cases = [
+            ("-- @returns :one\n-- @row", "@row requires a value"),
+            (
+                "-- @returns :one\n-- @row 1User",
+                "@row \"1User\" must start with an ASCII letter",
+            ),
+            ("-- @returns :one\n-- @row User-Row", "@row \"User-Row\" contains '-'"),
+            ("-- @returns :one\n-- @row A\n-- @row B", "@row may appear at most once"),
+            ("-- @returns :exec\n-- @row UserRow", "@row requires `@returns :one`"),
+            ("-- @returns :batch\n-- @row UserRow", "@row requires `@returns :one`"),
+        ];
+        for (annotations, expected) in cases {
+            let input = format!("-- @name GetUser\n{annotations}\nSELECT id FROM users");
+            let err = parse(&input).expect_err("an invalid @row must be rejected");
+            assert_eq!(err.code, ErrorCode::InvalidAnnotation, "{annotations}");
+            assert!(err.message.contains(expected), "{annotations}: got {}", err.message);
+        }
+    }
+
+    #[test]
+    fn test_row_annotation_rejects_grouped_queries() {
+        let input = "-- @name Foo\n-- @returns :grouped\n-- @group_by users.id\n-- @row UserRow\nSELECT 1";
+        let err = parse(input).expect_err("@row on :grouped must be rejected");
+        assert_eq!(err.code, ErrorCode::InvalidAnnotation);
+        assert!(err.message.contains("@row requires"), "got {}", err.message);
     }
 
     #[test]
@@ -1482,5 +1985,251 @@ SELECT id FROM users WHERE id = $1";
         let result = preprocess_mssql_sql(sql);
         assert!(result.contains("RETURNING id, name"), "got: {}", result);
         assert!(result.contains("VALUES ($1, $2)"), "got: {}", result);
+    }
+
+    #[test]
+    fn test_parse_query_accepts_postgres_row_lock_strengths_and_keeps_original_sql() {
+        let cases = [
+            "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE",
+            "SELECT id FROM users WHERE id = $1 FOR KEY SHARE",
+            "SELECT id FROM users WHERE id = $1 for no key update",
+            "SELECT id FROM users WHERE id = $1 FOR\n  NO   KEY\tUPDATE",
+            "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE OF users NOWAIT",
+            "SELECT id FROM users WHERE id = $1 FOR KEY SHARE OF users SKIP LOCKED",
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            "SELECT id FROM users WHERE id = $1 FOR SHARE",
+        ];
+        for body in cases {
+            let input = format!("-- @name LockUser\n-- @returns :opt\n{body}");
+            let query = parse(&input).unwrap_or_else(|e| panic!("{body}: {e}"));
+            assert_eq!(query.sql, body, "generated SQL must keep the original clause");
+        }
+    }
+
+    #[test]
+    fn test_preprocess_postgres_rewrites_only_row_lock_strengths() {
+        let blank = |count: usize| " ".repeat(count);
+        let rewritten = [
+            (
+                "SELECT 1 FOR NO KEY UPDATE".to_string(),
+                format!("SELECT 1 FOR {}UPDATE", blank(7)),
+            ),
+            (
+                "SELECT 1 FOR KEY SHARE".to_string(),
+                format!("SELECT 1 FOR {}SHARE", blank(4)),
+            ),
+            (
+                "SELECT 1 FOR NO KEY UPDATE OF t NOWAIT".to_string(),
+                format!("SELECT 1 FOR {}UPDATE OF t NOWAIT", blank(7)),
+            ),
+            (
+                "SELECT 1 FROM (SELECT 1 FOR KEY SHARE) s FOR NO KEY UPDATE SKIP LOCKED".to_string(),
+                format!(
+                    "SELECT 1 FROM (SELECT 1 FOR {}SHARE) s FOR {}UPDATE SKIP LOCKED",
+                    blank(4),
+                    blank(7)
+                ),
+            ),
+            (
+                "SELECT x_for FROM t FOR KEY SHARE".to_string(),
+                format!("SELECT x_for FROM t FOR {}SHARE", blank(4)),
+            ),
+        ];
+        for (input, expected) in rewritten {
+            assert_eq!(preprocess_postgres_sql(&input), expected, "{input}");
+        }
+
+        let untouched = [
+            "SELECT 'FOR NO KEY UPDATE' FROM t",
+            "SELECT 1 -- FOR KEY SHARE\n",
+            r#"SELECT "for key share" FROM t"#,
+            "SELECT $$ FOR NO KEY UPDATE $$",
+            "SELECT $a$ FOR KEY SHARE $a$",
+            "SELECT 1 /* FOR KEY SHARE */",
+            "SELECT 1 /* a /* FOR KEY SHARE */ FOR NO KEY UPDATE */",
+            r"SELECT E'it\'s FOR KEY SHARE' FROM t",
+            "SELECT x_for, for$1 FROM t",
+            "SELECT x$for key share FROM t",
+            "SELECT 1 FOR UPDATE",
+            "SELECT 1 FOR NO",
+            "SELECT 1 FOR KEYS",
+            "SELECT id FROM t FOR NO 'x' KEY UPDATE",
+            "SELECT id FROM t FOR NO KEY 'x' UPDATE",
+            "SELECT id FROM t FOR KEY 'x' SHARE",
+            "SELECT id FROM t FOR \"x\" NO KEY UPDATE",
+            "SELECT id FROM t FOR NO $$x$$ KEY UPDATE",
+            "SELECT id FROM t FOR NO /* c */ 'x' KEY UPDATE",
+        ];
+        for input in untouched {
+            assert_eq!(preprocess_postgres_sql(input), input);
+        }
+    }
+
+    #[test]
+    fn test_row_lock_rewrite_preserves_line_breaks() {
+        let sql = "SELECT 1 FOR NO\nKEY\nUPDATE";
+        assert_eq!(rewrite_postgres_row_locks(sql), "SELECT 1 FOR   \n   \nUPDATE");
+    }
+
+    #[test]
+    fn test_row_lock_strengths_are_postgres_only() {
+        let result = parse_query_with_dialect(
+            "-- @name Q\n-- @returns :opt\nSELECT id FROM users FOR NO KEY UPDATE",
+            &SqlDialect::MySQL,
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::SyntaxError);
+        assert!(err.message.starts_with("syntax error:"), "{}", err.message);
+    }
+
+    #[test]
+    fn test_row_lock_rewrite_blanks_exactly_the_unknown_words() {
+        let spaces = |count: usize| " ".repeat(count);
+        let cases = [
+            (
+                "SELECT id FROM t FOR NO /*c*/ KEY UPDATE".to_string(),
+                format!("SELECT id FROM t FOR {}UPDATE", spaces(13)),
+            ),
+            (
+                "SELECT id FROM t FOR NO /* \u{e9} */ KEY UPDATE".to_string(),
+                format!("SELECT id FROM t FOR {}UPDATE", spaces(16)),
+            ),
+            (
+                "(SELECT id FROM t FOR NO KEY UPDATE) UNION (SELECT id FROM u FOR KEY SHARE)".to_string(),
+                format!(
+                    "(SELECT id FROM t FOR {}UPDATE) UNION (SELECT id FROM u FOR {}SHARE)",
+                    spaces(7),
+                    spaces(4)
+                ),
+            ),
+            (
+                "WITH l AS (SELECT id FROM t FOR KEY SHARE) SELECT id FROM l FOR NO KEY UPDATE OF l".to_string(),
+                format!(
+                    "WITH l AS (SELECT id FROM t FOR {}SHARE) SELECT id FROM l FOR {}UPDATE OF l",
+                    spaces(4),
+                    spaces(7)
+                ),
+            ),
+        ];
+        for (input, expected) in cases {
+            let rewritten = rewrite_postgres_row_locks(&input);
+            assert_eq!(rewritten, expected, "{input}");
+            assert_eq!(rewritten.len(), input.len(), "{input}");
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &rewritten)
+                .unwrap_or_else(|e| panic!("{input}: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_conflict_target_where_ignores_quoted_identifiers() {
+        let cases = [
+            (
+                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT ("where") WHERE a IS NOT NULL DO NOTHING"#,
+                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT ("where") DO NOTHING"#,
+            ),
+            (
+                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE a <> "do" DO NOTHING"#,
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
+            ),
+            (
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE a <> $$ DO $$ DO NOTHING",
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
+            ),
+            (
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE do$x IS NULL DO NOTHING",
+                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(strip_conflict_target_where(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_oracle_placeholders_ignore_comments_and_quoted_identifiers() {
+        let cases = [
+            (
+                "-- @name Q\n-- don't filter archived\nSELECT id FROM t WHERE a = :1 AND b = :2",
+                "-- @name Q\n-- don't filter archived\nSELECT id FROM t WHERE a = $1 AND b = $2",
+            ),
+            (
+                "SELECT /* :1 */ id FROM t WHERE a = :1",
+                "SELECT /* :1 */ id FROM t WHERE a = $1",
+            ),
+            (
+                r#"SELECT "col:1" FROM t WHERE a = :1"#,
+                r#"SELECT "col:1" FROM t WHERE a = $1"#,
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(preprocess_oracle_sql(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_mssql_placeholders_ignore_comments_and_quoted_identifiers() {
+        let cases = [
+            (
+                "-- don't filter archived\nSELECT id FROM t WHERE a = @p1 AND b = @p2",
+                "-- don't filter archived\nSELECT id FROM t WHERE a = $1 AND b = $2",
+            ),
+            (
+                "SELECT /* @p1 */ id FROM t WHERE a = @p1",
+                "SELECT /* @p1 */ id FROM t WHERE a = $1",
+            ),
+            (
+                "SELECT [a@p1] FROM t WHERE a = @p1",
+                "SELECT [a@p1] FROM t WHERE a = $1",
+            ),
+            (
+                r#"SELECT "a@p1" FROM t WHERE a = @p1"#,
+                r#"SELECT "a@p1" FROM t WHERE a = $1"#,
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(preprocess_mssql_sql(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_oracle_returning_into_needs_the_into_word() {
+        assert_eq!(
+            preprocess_oracle_sql("INSERT INTO t (a) VALUES (:1) RETURNING id, printout"),
+            "INSERT INTO t (a) VALUES ($1) RETURNING id, printout"
+        );
+        assert_eq!(
+            preprocess_oracle_sql("INSERT INTO t (a) VALUES (:1) RETURNING id, printout INTO :2, :3"),
+            "INSERT INTO t (a) VALUES ($1) RETURNING id, printout"
+        );
+        assert_eq!(
+            preprocess_oracle_sql("-- RETURNING x INTO\nINSERT INTO t (a) VALUES (:1) RETURNING 'into' INTO :2"),
+            "-- RETURNING x INTO\nINSERT INTO t (a) VALUES ($1) RETURNING 'into'"
+        );
+    }
+
+    #[test]
+    fn test_mssql_output_survives_non_ascii_text_before_the_keyword() {
+        let sql = "-- Stra\u{df}e \u{131}\nINSERT INTO t (a) OUTPUT INSERTED.id VALUES (@p1)";
+        assert_eq!(
+            preprocess_mssql_sql(sql),
+            "-- Stra\u{df}e \u{131}\nINSERT INTO t (a)\nVALUES ($1) RETURNING id"
+        );
+    }
+
+    #[test]
+    fn test_conflict_target_where_tolerates_whitespace_and_comments_between_words() {
+        let cases = [
+            (
+                "INSERT INTO t (a) VALUES ($1) ON\n  CONFLICT (a) WHERE a > 0 DO NOTHING",
+                "INSERT INTO t (a) VALUES ($1) ON\n  CONFLICT (a) DO NOTHING",
+            ),
+            (
+                "INSERT INTO t (a) VALUES ($1) ON /* c */ CONFLICT\t(a) WHERE a > 0 DO NOTHING",
+                "INSERT INTO t (a) VALUES ($1) ON /* c */ CONFLICT\t(a) DO NOTHING",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(strip_conflict_target_where(input), expected, "{input}");
+        }
     }
 }

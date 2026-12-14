@@ -164,7 +164,12 @@ impl CodegenBackend for GoGodrorBackend {
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = crate::sql_literal::escape_go_interpreted_string(&super::rewrite_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));
@@ -406,7 +411,12 @@ impl CodegenBackend for GoGodrorBackend {
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let sql = crate::sql_literal::escape_go_interpreted_string(&super::rewrite_placeholders(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         ));

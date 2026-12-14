@@ -407,6 +407,263 @@ fn test_invalid_returns_value() {
 }
 
 #[test]
+fn test_json_param_not_json() {
+    // From: testing_data/errors/invalid_annotation/12_json_param_not_json.json
+    // "@json on a parameter that is not json/jsonb is rejected"
+    let schema_sql = &["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"];
+
+    let query_sql = "-- @name CreateEvent\n-- @returns :exec\n-- @json $1 = EventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("only a json/jsonb parameter can be typed"),
+                "error should contain {:?}, got: {}",
+                "only a json/jsonb parameter can be typed",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("only a json/jsonb parameter can be typed"),
+                "error should contain {:?}, got: {}",
+                "only a json/jsonb parameter can be typed",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("only a json/jsonb parameter can be typed"),
+            "error should contain {:?}, got: {}",
+            "only a json/jsonb parameter can be typed",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_json_type_is_not_a_name() {
+    // From: testing_data/errors/invalid_annotation/16_json_type_is_not_a_name.json
+    // "@json whose type is not a type name is rejected"
+    let schema_sql = &["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"];
+
+    let query_sql = "-- @name CreateEvent\n-- @returns :exec\n-- @json $2 = Event Payload\nINSERT INTO events (id, payload) VALUES ($1, $2);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("the type must be a type name"),
+                "error should contain {:?}, got: {}",
+                "the type must be a type name",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("the type must be a type name"),
+                "error should contain {:?}, got: {}",
+                "the type must be a type name",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("the type must be a type name"),
+            "error should contain {:?}, got: {}",
+            "the type must be a type name",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_json_unknown_target() {
+    // From: testing_data/errors/invalid_annotation/14_json_unknown_target.json
+    // "@json naming neither an output column nor a parameter is rejected"
+    let schema_sql = &["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"];
+
+    let query_sql = "-- @name CreateEvent\n-- @returns :exec\n-- @json paylaod = EventPayload\nINSERT INTO events (id, payload) VALUES ($1, $2);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@json references unknown output column or parameter 'paylaod'"),
+                "error should contain {:?}, got: {}",
+                "@json references unknown output column or parameter 'paylaod'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@json references unknown output column or parameter 'paylaod'"),
+                "error should contain {:?}, got: {}",
+                "@json references unknown output column or parameter 'paylaod'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@json references unknown output column or parameter 'paylaod'"),
+            "error should contain {:?}, got: {}",
+            "@json references unknown output column or parameter 'paylaod'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_json_without_a_type() {
+    // From: testing_data/errors/invalid_annotation/15_json_without_a_type.json
+    // "@json without `<target> = <Type>` is rejected instead of ignored"
+    let schema_sql = &["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"];
+
+    let query_sql =
+        "-- @name CreateEvent\n-- @returns :exec\n-- @json payload\nINSERT INTO events (id, payload) VALUES ($1, $2);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("expected `@json <target> = <Type>`"),
+                "error should contain {:?}, got: {}",
+                "expected `@json <target> = <Type>`",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("expected `@json <target> = <Type>`"),
+                "error should contain {:?}, got: {}",
+                "expected `@json <target> = <Type>`",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("expected `@json <target> = <Type>`"),
+            "error should contain {:?}, got: {}",
+            "expected `@json <target> = <Type>`",
+            err_msg
+        );
+    }
+}
+
+#[test]
 fn test_missing_name_annotation() {
     // From: testing_data/errors/invalid_annotation/01_missing_name.json
     // "Query without @name annotation should produce an error"
@@ -599,6 +856,1587 @@ fn test_name_value_not_an_identifier() {
 }
 
 #[test]
+fn test_nonnull_unknown_target() {
+    // From: testing_data/errors/invalid_annotation/20_nonnull_unknown_target.json
+    // "@nonnull naming neither an output column nor a parameter is rejected"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name FindById\n-- @returns :one\n-- @nonnull nope\nSELECT id FROM users WHERE id = $1;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@nonnull references unknown output column or parameter 'nope'"),
+                "error should contain {:?}, got: {}",
+                "@nonnull references unknown output column or parameter 'nope'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@nonnull references unknown output column or parameter 'nope'"),
+                "error should contain {:?}, got: {}",
+                "@nonnull references unknown output column or parameter 'nope'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@nonnull references unknown output column or parameter 'nope'"),
+            "error should contain {:?}, got: {}",
+            "@nonnull references unknown output column or parameter 'nope'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_nullable_elements_not_an_array() {
+    // From: testing_data/errors/invalid_annotation/11_nullable_elements_not_an_array.json
+    // "@nullable_elements on a parameter that is not an array is rejected"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql =
+        "-- @name FindById\n-- @returns :one\n-- @nullable_elements $1\nSELECT id FROM users WHERE id = $1;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("applies to array parameters"),
+                "error should contain {:?}, got: {}",
+                "applies to array parameters",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("applies to array parameters"),
+                "error should contain {:?}, got: {}",
+                "applies to array parameters",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("applies to array parameters"),
+            "error should contain {:?}, got: {}",
+            "applies to array parameters",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_nullable_unknown_target() {
+    // From: testing_data/errors/invalid_annotation/10_nullable_unknown_target.json
+    // "@nullable naming neither an output column nor a parameter is rejected"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name FindById\n-- @returns :one\n-- @nullable nope\nSELECT id FROM users WHERE id = $1;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@nullable references unknown output column or parameter 'nope'"),
+                "error should contain {:?}, got: {}",
+                "@nullable references unknown output column or parameter 'nope'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@nullable references unknown output column or parameter 'nope'"),
+                "error should contain {:?}, got: {}",
+                "@nullable references unknown output column or parameter 'nope'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@nullable references unknown output column or parameter 'nope'"),
+            "error should contain {:?}, got: {}",
+            "@nullable references unknown output column or parameter 'nope'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_in_derived_table() {
+    // From: testing_data/errors/invalid_annotation/27_optional_in_derived_table.json
+    // "@optional is rejected inside a derived table, which is not a filter on the final result"
+    let schema_sql = &[
+        "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+        "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);",
+    ];
+
+    let query_sql = "-- @name PostsWithTag\n-- @returns :many\n-- @optional tag\nSELECT s.id FROM (SELECT t.post_id AS id FROM post_tags t WHERE t.tag = $1) s;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'tag'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_in_except_operand() {
+    // From: testing_data/errors/invalid_annotation/26_optional_in_except_operand.json
+    // "@optional is rejected in the right operand of EXCEPT, where a NULL parameter would remove every row the query returns"
+    let schema_sql = &[
+        "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+        "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);",
+    ];
+
+    let query_sql = "-- @name PostsWithoutTag\n-- @returns :many\n-- @optional tag\nSELECT id FROM posts EXCEPT SELECT t.post_id FROM post_tags t WHERE t.tag = $1;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'tag'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_in_list_not_rewritable() {
+    // From: testing_data/errors/invalid_annotation/09_optional_in_list_not_rewritable.json
+    // "@optional on an IN list item is rejected"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name FindByTwo\n-- @returns :many\n-- @param $1 first_id\n-- @optional first_id\nSELECT id FROM users WHERE id IN ($1, $2);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'first_id'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'first_id'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'first_id'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'first_id'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'first_id'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'first_id'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_in_order_by() {
+    // From: testing_data/errors/invalid_annotation/18_optional_in_order_by.json
+    // "@optional is rejected when one occurrence is a comparison in ORDER BY, which is a value and not a filter"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name GetUser\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE email = $1 ORDER BY (email = $1);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'email'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'email'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'email'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'email'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'email'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'email'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_in_outer_join_on() {
+    // From: testing_data/errors/invalid_annotation/28_optional_in_outer_join_on.json
+    // "@optional is rejected in an outer join's ON, where a NULL parameter turns the anti-join into an empty result"
+    let schema_sql = &[
+        "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+        "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);",
+    ];
+
+    let query_sql = "-- @name PostsWithoutTag\n-- @returns :many\n-- @optional tag\nSELECT p.id FROM posts p LEFT JOIN post_tags t ON t.post_id = p.id AND t.tag = $1 WHERE t.post_id IS NULL;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'tag'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_in_scalar_subquery() {
+    // From: testing_data/errors/invalid_annotation/25_optional_in_scalar_subquery.json
+    // "@optional is rejected inside a scalar subquery, where a NULL parameter would let the subquery return several rows"
+    let schema_sql = &[
+        "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+        "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);",
+    ];
+
+    let query_sql = "-- @name PostsWithLatestTag\n-- @returns :many\n-- @optional tag\nSELECT id FROM posts p WHERE p.id = (SELECT max(t.post_id) FROM post_tags t WHERE t.tag = $1);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'tag'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_occurrence_not_covered() {
+    // From: testing_data/errors/invalid_annotation/13_optional_occurrence_not_covered.json
+    // "@optional is rejected when one occurrence of the parameter is not a rewritable predicate"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name GetUser\n-- @returns :many\n-- @param $1 label\n-- @optional label\nSELECT id FROM users WHERE name > $1 AND email BETWEEN $1 AND 'z';";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'label'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'label'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'label'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'label'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'label'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'label'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_on_mysql() {
+    // From: testing_data/errors/invalid_annotation/21_optional_on_mysql.json
+    // "@optional is rejected on MySQL: its rewrite needs numbered $N placeholders, which MySQL does not have"
+    let schema_sql = &["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, status VARCHAR(20) NOT NULL);"];
+
+    let query_sql =
+        "-- @name ListUsers\n-- @returns :many\n-- @optional status\nSELECT id FROM users WHERE status = ?;";
+
+    let catalog_result =
+        scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)
+            .map(|catalog| catalog.with_engine("mysql"));
+    if let Ok(catalog) = catalog_result {
+        let query_result =
+            scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have"), "error should contain {:?}, got: {}", "@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have", err_msg);
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have"), "error should contain {:?}, got: {}", "@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have", err_msg);
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(err_msg.contains("@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have"), "error should contain {:?}, got: {}", "@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have", err_msg);
+    }
+}
+
+#[test]
+fn test_optional_placement_not_rewritable() {
+    // From: testing_data/errors/invalid_annotation/08_optional_placement_not_rewritable.json
+    // "@optional on a BETWEEN bound is rejected: the SQL cannot be guarded, so NULL would match nothing"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name FindInRange\n-- @returns :many\n-- @optional start\nSELECT id FROM users WHERE created_at BETWEEN $1 AND $2;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'start'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'start'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'start'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'start'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'start'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'start'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_under_all_subquery() {
+    // From: testing_data/errors/invalid_annotation/24_optional_under_all_subquery.json
+    // "@optional is rejected inside a <> ALL subquery, where a NULL parameter would exclude every tagged post"
+    let schema_sql = &[
+        "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+        "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);",
+    ];
+
+    let query_sql = "-- @name PostsWithoutTag\n-- @returns :many\n-- @optional tag\nSELECT id FROM posts p WHERE p.id <> ALL (SELECT t.post_id FROM post_tags t WHERE t.tag = $1);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'tag'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_under_is_not_null() {
+    // From: testing_data/errors/invalid_annotation/29_optional_under_is_not_null.json
+    // "@optional is rejected beside $N IS NOT NULL: it is not a guard, so a NULL argument would still match nothing"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name Since\n-- @returns :many\n-- @param $1 since\n-- @optional since\nSELECT id FROM users WHERE $1::timestamptz IS NOT NULL AND created_at > $1::timestamptz;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("`$1` is inside an IS NOT NULL test"),
+                "error should contain {:?}, got: {}",
+                "`$1` is inside an IS NOT NULL test",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("`$1` is inside an IS NOT NULL test"),
+                "error should contain {:?}, got: {}",
+                "`$1` is inside an IS NOT NULL test",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("`$1` is inside an IS NOT NULL test"),
+            "error should contain {:?}, got: {}",
+            "`$1` is inside an IS NOT NULL test",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_under_not() {
+    // From: testing_data/errors/invalid_annotation/17_optional_under_not.json
+    // "@optional is rejected on a predicate under NOT, where the rewrite would invert the filter for NULL"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql =
+        "-- @name GetUser\n-- @returns :many\n-- @optional email\nSELECT id FROM users WHERE NOT (email = $1);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'email'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'email'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'email'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'email'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'email'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'email'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_under_not_exists() {
+    // From: testing_data/errors/invalid_annotation/22_optional_under_not_exists.json
+    // "@optional is rejected inside a NOT EXISTS subquery, where a NULL parameter would exclude every tagged post"
+    let schema_sql = &[
+        "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+        "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);",
+    ];
+
+    let query_sql = "-- @name PostsWithoutTag\n-- @returns :many\n-- @optional tag\nSELECT id FROM posts p WHERE NOT EXISTS (SELECT 1 FROM post_tags t WHERE t.post_id = p.id AND t.tag = $1);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'tag'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_under_not_in() {
+    // From: testing_data/errors/invalid_annotation/23_optional_under_not_in.json
+    // "@optional is rejected inside a NOT IN subquery, where a NULL parameter would exclude every tagged post"
+    let schema_sql = &[
+        "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+        "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);",
+    ];
+
+    let query_sql = "-- @name PostsWithoutTag\n-- @returns :many\n-- @optional tag\nSELECT id FROM posts p WHERE p.id NOT IN (SELECT t.post_id FROM post_tags t WHERE t.tag = $1);";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+                "error should contain {:?}, got: {}",
+                "@optional cannot be applied to parameter 'tag'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional cannot be applied to parameter 'tag'"),
+            "error should contain {:?}, got: {}",
+            "@optional cannot be applied to parameter 'tag'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_optional_unknown_position() {
+    // From: testing_data/errors/invalid_annotation/19_optional_unknown_position.json
+    // "@optional naming a position the query does not have is rejected"
+    let schema_sql = &[
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name GetUser\n-- @returns :many\n-- @optional $9\nSELECT id FROM users WHERE email = $1;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional references unknown parameter '$9'"),
+                "error should contain {:?}, got: {}",
+                "@optional references unknown parameter '$9'",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@optional references unknown parameter '$9'"),
+                "error should contain {:?}, got: {}",
+                "@optional references unknown parameter '$9'",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@optional references unknown parameter '$9'"),
+            "error should contain {:?}, got: {}",
+            "@optional references unknown parameter '$9'",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_variants_declaration_not_used() {
+    // From: testing_data/errors/invalid_annotation/31_variants_declaration_not_used.json
+    // "A @variants declaration whose marker is absent from the SQL is rejected"
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email\nSELECT id FROM users;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("does not appear in the SQL"),
+                "error should contain {:?}, got: {}",
+                "does not appear in the SQL",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("does not appear in the SQL"),
+                "error should contain {:?}, got: {}",
+                "does not appear in the SQL",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("does not appear in the SQL"),
+            "error should contain {:?}, got: {}",
+            "does not appear in the SQL",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_variants_marker_not_declared() {
+    // From: testing_data/errors/invalid_annotation/30_variants_marker_not_declared.json
+    // "A {{marker}} with no @variants declaration is rejected"
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name ListUsers\n-- @returns :many\nSELECT id FROM users ORDER BY {{order}};";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("no `-- @variants order"),
+                "error should contain {:?}, got: {}",
+                "no `-- @variants order",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("no `-- @variants order"),
+                "error should contain {:?}, got: {}",
+                "no `-- @variants order",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("no `-- @variants order"),
+            "error should contain {:?}, got: {}",
+            "no `-- @variants order",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_variants_option_with_punctuation() {
+    // From: testing_data/errors/invalid_annotation/33_variants_option_with_punctuation.json
+    // "A @variants option must be plain SQL words, never an expression"
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email; DROP TABLE users\nSELECT id FROM users ORDER BY {{order}};";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("must be plain SQL words"),
+                "error should contain {:?}, got: {}",
+                "must be plain SQL words",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("must be plain SQL words"),
+                "error should contain {:?}, got: {}",
+                "must be plain SQL words",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("must be plain SQL words"),
+            "error should contain {:?}, got: {}",
+            "must be plain SQL words",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_variants_single_option() {
+    // From: testing_data/errors/invalid_annotation/32_variants_single_option.json
+    // "A @variants declaration needs at least two options"
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql =
+        "-- @name ListUsers\n-- @returns :many\n-- @variants order = id\nSELECT id FROM users ORDER BY {{order}};";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("needs at least two options"),
+                "error should contain {:?}, got: {}",
+                "needs at least two options",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("needs at least two options"),
+                "error should contain {:?}, got: {}",
+                "needs at least two options",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("needs at least two options"),
+            "error should contain {:?}, got: {}",
+            "needs at least two options",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_variants_with_batch() {
+    // From: testing_data/errors/invalid_annotation/34_variants_with_batch.json
+    // "@variants cannot be combined with :batch"
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name ListUsers\n-- @returns :batch\n-- @variants order = id | email\nSELECT id FROM users WHERE id = $1 ORDER BY {{order}};";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("batch"),
+                "error should contain {:?}, got: {}",
+                "batch",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("batch"),
+                "error should contain {:?}, got: {}",
+                "batch",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("batch"),
+            "error should contain {:?}, got: {}",
+            "batch",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_variants_with_optional() {
+    // From: testing_data/errors/invalid_annotation/35_variants_with_optional.json
+    // "@variants cannot be combined with @optional"
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
+    ];
+
+    let query_sql = "-- @name ListUsers\n-- @returns :many\n-- @variants order = id | email\n-- @optional email\nSELECT id FROM users WHERE email = $1 ORDER BY {{order}};";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@variants cannot be combined with @optional"),
+                "error should contain {:?}, got: {}",
+                "@variants cannot be combined with @optional",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("INVALID_ANNOTATION"),
+                "error should contain code {:?}, got: {}",
+                "INVALID_ANNOTATION",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("@variants cannot be combined with @optional"),
+                "error should contain {:?}, got: {}",
+                "@variants cannot be combined with @optional",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("INVALID_ANNOTATION"),
+            "error should contain code {:?}, got: {}",
+            "INVALID_ANNOTATION",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("@variants cannot be combined with @optional"),
+            "error should contain {:?}, got: {}",
+            "@variants cannot be combined with @optional",
+            err_msg
+        );
+    }
+}
+
+#[test]
 fn test_error_union_column_mismatch() {
     // From: testing_data/errors/invalid_union/01_column_count_mismatch.json
     // "UNION with different column counts should produce an error"
@@ -728,6 +2566,134 @@ fn test_sql_syntax_error() {
 }
 
 #[test]
+fn test_out_of_range_literal_for_smallint() {
+    // From: testing_data/errors/type_mismatch/05_out_of_range_literal_for_smallint.json
+    // "A quoted integer literal outside the column's range is out of range, not a syntax error"
+    let schema_sql = &["CREATE TABLE t_a (id BIGINT PRIMARY KEY, seq SMALLINT NOT NULL);"];
+
+    let query_sql = "-- @name GetBySeq\n-- @returns :many\nSELECT id FROM t_a WHERE seq = '40000';";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("value \"40000\" is out of range for type smallint"),
+                "error should contain {:?}, got: {}",
+                "value \"40000\" is out of range for type smallint",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("value \"40000\" is out of range for type smallint"),
+                "error should contain {:?}, got: {}",
+                "value \"40000\" is out of range for type smallint",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("TYPE_MISMATCH"),
+            "error should contain code {:?}, got: {}",
+            "TYPE_MISMATCH",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("value \"40000\" is out of range for type smallint"),
+            "error should contain {:?}, got: {}",
+            "value \"40000\" is out of range for type smallint",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_text_cast_literal_vs_bigint() {
+    // From: testing_data/errors/type_mismatch/03_text_cast_literal_vs_bigint.json
+    // "A literal cast to text is typed, so comparing it with bigint still fails"
+    let schema_sql = &["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"];
+
+    let query_sql = "-- @name GetByTextId\n-- @returns :one\nSELECT id FROM t_a WHERE id = '1'::text;";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("operator does not exist: bigint = text"),
+                "error should contain {:?}, got: {}",
+                "operator does not exist: bigint = text",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("operator does not exist: bigint = text"),
+                "error should contain {:?}, got: {}",
+                "operator does not exist: bigint = text",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("TYPE_MISMATCH"),
+            "error should contain code {:?}, got: {}",
+            "TYPE_MISMATCH",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("operator does not exist: bigint = text"),
+            "error should contain {:?}, got: {}",
+            "operator does not exist: bigint = text",
+            err_msg
+        );
+    }
+}
+
+#[test]
 fn test_type_mismatch() {
     // From: testing_data/errors/type_mismatch/01_type_mismatch.json
     // "Compare incompatible types in WHERE clause, expecting an error"
@@ -788,6 +2754,134 @@ fn test_type_mismatch() {
             err_msg.contains("operator does not exist: integer = text"),
             "error should contain {:?}, got: {}",
             "operator does not exist: integer = text",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_unparseable_literal_for_bigint() {
+    // From: testing_data/errors/type_mismatch/02_unparseable_literal_for_bigint.json
+    // "A quoted literal PostgreSQL cannot read as bigint is a real error"
+    let schema_sql = &["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"];
+
+    let query_sql = "-- @name GetByBadId\n-- @returns :one\nSELECT id FROM t_a WHERE id = 'abc';";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+                "error should contain {:?}, got: {}",
+                "invalid input syntax for type bigint: \"abc\"",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+                "error should contain {:?}, got: {}",
+                "invalid input syntax for type bigint: \"abc\"",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("TYPE_MISMATCH"),
+            "error should contain code {:?}, got: {}",
+            "TYPE_MISMATCH",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+            "error should contain {:?}, got: {}",
+            "invalid input syntax for type bigint: \"abc\"",
+            err_msg
+        );
+    }
+}
+
+#[test]
+fn test_unparseable_literal_in_insert_values() {
+    // From: testing_data/errors/type_mismatch/04_unparseable_literal_in_insert_values.json
+    // "A quoted literal PostgreSQL cannot read as the column's type is an error in INSERT VALUES"
+    let schema_sql = &["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"];
+
+    let query_sql = "-- @name CreateRow\n-- @returns :exec\nINSERT INTO t_a (id, x) VALUES ('abc', 'note');";
+
+    let catalog_result = scythe_core::catalog::Catalog::from_ddl(schema_sql);
+    if let Ok(catalog) = catalog_result {
+        let query_result = scythe_core::parser::parse_query(query_sql);
+        if let Ok(query) = query_result {
+            let result = scythe_core::analyzer::analyze(&catalog, &query);
+            assert!(result.is_err(), "expected analysis to fail");
+            let err = result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+                "error should contain {:?}, got: {}",
+                "invalid input syntax for type bigint: \"abc\"",
+                err_msg
+            );
+        } else {
+            // Parse failed -- that counts as expected failure.
+            let err = query_result.unwrap_err();
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("TYPE_MISMATCH"),
+                "error should contain code {:?}, got: {}",
+                "TYPE_MISMATCH",
+                err_msg
+            );
+            assert!(
+                err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+                "error should contain {:?}, got: {}",
+                "invalid input syntax for type bigint: \"abc\"",
+                err_msg
+            );
+        }
+    } else {
+        // DDL processing failed -- that counts as expected failure.
+        let err = catalog_result.unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("TYPE_MISMATCH"),
+            "error should contain code {:?}, got: {}",
+            "TYPE_MISMATCH",
+            err_msg
+        );
+        assert!(
+            err_msg.contains("invalid input syntax for type bigint: \"abc\""),
+            "error should contain {:?}, got: {}",
+            "invalid input syntax for type bigint: \"abc\"",
             err_msg
         );
     }

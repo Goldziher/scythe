@@ -16,7 +16,7 @@ use crate::backends::typescript_common::{
     generate_ts_grouped_fold_body, generate_ts_interface_row_struct, generate_ts_many_row_remap,
     generate_ts_one_row_remap, generate_ts_union_row_struct, generate_zod_grouped_structs, generate_zod_row_struct,
     generate_zod_union_row_struct, js_fn_signature_line, js_type_cast, parse_bool_option, ts_index_access,
-    ts_member_access, ts_property_key, ts_row_not_found_throw,
+    ts_member_access, ts_property_key, ts_row_not_found_throw, ts_variant_query,
 };
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-better-sqlite3.toml");
@@ -156,6 +156,10 @@ impl CodegenBackend for TypescriptBetterSqlite3Backend {
         Ok(generate_ts_interface_row_struct(struct_name, query_name, columns))
     }
 
+    fn supports_sql_variants(&self) -> bool {
+        true
+    }
+
     fn generate_query_fn(
         &self,
         analyzed: &AnalyzedQuery,
@@ -171,13 +175,21 @@ impl CodegenBackend for TypescriptBetterSqlite3Backend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
-
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
-            &analyzed.sql,
-            &analyzed.optional_params,
-            &analyzed.params,
-        ));
+        let variant = ts_variant_query(
+            analyzed,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
+            true,
+            ("db", "Database.Database"),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
         let write_fn_sig = |out: &mut String, name: &str, sig_params: &[(String, String)], ret: &str| {
             let params_inline = sig_params
@@ -197,10 +209,11 @@ impl CodegenBackend for TypescriptBetterSqlite3Backend {
             }
         };
 
-        let query_sig_params: Vec<(String, String)> =
-            std::iter::once(("db".to_string(), "Database.Database".to_string()))
-                .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
-                .collect();
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
+            .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
+            .collect();
 
         let param_args = if params.is_empty() {
             String::new()
@@ -455,11 +468,12 @@ impl CodegenBackend for TypescriptBetterSqlite3Backend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_list = params
             .iter()
@@ -628,15 +642,25 @@ impl TypescriptBetterSqlite3Backend {
         const DB_TYPE: &str = "import(\"better-sqlite3\").Database";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let mut out = String::new();
+        let variant = ts_variant_query(
+            analyzed,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
+            self.sql_dialect(),
+            false,
+            ("db", DB_TYPE),
+            &self.manifest.naming,
+        )?;
+        let mut out = variant.selectors;
+        let sql = variant.sql;
 
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
-            &analyzed.sql,
-            &analyzed.optional_params,
-            &analyzed.params,
-        ));
-
-        let query_sig_params: Vec<(String, String)> = std::iter::once(("db".to_string(), DB_TYPE.to_string()))
+        let query_sig_params: Vec<(String, String)> = variant
+            .leading_params
+            .into_iter()
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))
             .collect();
 
@@ -889,11 +913,12 @@ impl TypescriptBetterSqlite3Backend {
         const DB_TYPE: &str = "import(\"better-sqlite3\").Database";
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let sig_params: Vec<(String, String)> = std::iter::once(("db".to_string(), DB_TYPE.to_string()))
             .chain(params.iter().map(|p| (p.field_name.clone(), p.full_type.clone())))

@@ -1,8 +1,17 @@
 mod expressions;
 mod helpers;
+mod implicit_columns;
+#[cfg(test)]
+mod literal_coercion_tests;
+mod literal_input;
 mod naming;
+mod optional_placement;
+mod optional_rewrite;
+mod param_annotations;
 #[cfg(test)]
 mod param_binding_tests;
+#[cfg(test)]
+mod param_nullability_tests;
 mod params;
 mod placeholders;
 mod query_fingerprint;
@@ -10,13 +19,15 @@ mod scope;
 mod statements;
 mod type_conversion;
 mod types;
+mod variant_analysis;
 
-pub use helpers::neutral_to_sql_label;
+pub use helpers::{neutral_to_sql_label, strip_nullable};
+pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
 pub use placeholders::numbered_placeholders;
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,
-    NestedFieldInfo, NestedStructInfo,
+    NestedFieldInfo, NestedStructInfo, WeakParam,
 };
 
 use std::collections::VecDeque;
@@ -34,7 +45,12 @@ use helpers::{
     detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
     reject_unresolved_params, reject_untyped_params,
 };
-use placeholders::{cast_placeholders, reject_unbound_placeholders, statement_placeholders};
+use optional_placement::check_optional_placement;
+use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
+use param_annotations::resolve_optional_positions;
+use placeholders::{
+    cast_placeholders, reject_numbered_placeholders_as_identifiers, reject_unbound_placeholders, statement_placeholders,
+};
 use type_conversion::datatype_to_neutral;
 use types::Analyzer;
 
@@ -113,7 +129,10 @@ fn param_type_overrides(
         }
         for (_, data_type) in casts.iter().filter(|(cast_position, _)| *cast_position == position) {
             let cast_type = datatype_to_neutral(data_type, catalog);
-            if cast_type != neutral_type {
+            // A `json`/`jsonb` cast carries no type of its own: `$1::jsonb` with
+            // `json_typed<Payload>` is the cast and the type the caller works with.
+            let types_json = cast_type == "json" && neutral_type.starts_with("json_typed<");
+            if cast_type != neutral_type && !types_json {
                 return Err(ScytheError::invalid_annotation(format!(
                     "@type ${position} = {neutral_type} conflicts with the explicit cast to {cast_type} on ${position}"
                 )));
@@ -125,13 +144,28 @@ fn param_type_overrides(
 }
 
 /// Analyze a parsed query against the catalog: infer its output columns and
-/// parameters, apply the `@type`, `@param`, `@optional`, `@nullable` and
-/// `@json` annotations, and collect the enums, composites and nested structs
+/// parameters, apply the `@type`, `@param`, `@optional`, `@nullable`,
+/// `@nullable_elements` and `@json` annotations, and collect the enums, composites and nested structs
 /// the generated code must define.
 ///
-/// A column literally named `$1` cannot take a `@type` override, because
-/// `@type $N` always targets the numbered parameter.
+/// A quoted column named `$1` (`"$1"`, or `` `$1` `` on MySQL) cannot take a
+/// `@type` override, because `@type $N` always targets the numbered parameter.
+///
+/// A query that declares `-- @variants` is analyzed once per combination, each
+/// as an ordinary static query, and every combination must produce the same
+/// columns and parameters; see [`variant_analysis::analyze_variants`].
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
+    match &query.variants {
+        Some(template) => variant_analysis::analyze_variants(catalog, query, template),
+        None => analyze_single(catalog, query),
+    }
+}
+
+/// Analyze `query` as one static statement.
+fn analyze_single(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
+    if catalog.dialect() == SqlDialect::MySQL {
+        reject_numbered_placeholders_as_identifiers(&query.name, &query.stmt)?;
+    }
     // `@type` is deliberately not a typed `Annotations` field: it is read
     // from the custom-annotation escape hatch so adding it cannot break every
     // downstream `Annotations { .. }` literal. A missing `=` or a blank side
@@ -282,30 +316,61 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         })
         .collect();
 
+    let weak_params = weak_params_of(&analyzer.params, &param_type_overrides);
+
     reject_unresolved_params(&params)?;
     reject_untyped_params(&query.name, &params, placeholders.has_positional(), catalog.dialect())?;
 
-    for opt_name in &query.annotations.optional_params {
-        for p in &mut params {
-            if p.name == *opt_name {
-                p.nullable = true;
-            }
+    let in_query = |error: ScytheError| error.in_query(&query.name);
+    param_annotations::apply_nullability_overrides(&query.annotations, &columns, &mut params).map_err(in_query)?;
+    param_annotations::apply_json_param_mappings(&query.annotations.json_mappings, &columns, &mut params)
+        .map_err(in_query)?;
+    param_annotations::apply_nullable_elements(&query.annotations, &mut params).map_err(in_query)?;
+
+    if !query.annotations.optional_params.is_empty() {
+        reject_unsupported_dialect(catalog.engine(), catalog.dialect()).map_err(in_query)?;
+    }
+
+    // ~keep `@optional` names resolve to positions here, before duplicate names are
+    // renamed below: a bare `id` selects every parameter called `id`, and codegen
+    // looks the renamed ones up by their final, unique names.
+    let optional_positions =
+        resolve_optional_positions(&query.annotations.optional_params, &params).map_err(in_query)?;
+    param_annotations::reject_nonnull_optional(
+        &query.annotations.nonnull_overrides,
+        &columns,
+        &params,
+        &optional_positions,
+    )
+    .map_err(in_query)?;
+    for param in &mut params {
+        if optional_positions.contains(&param.position) {
+            param.nullable = true;
         }
     }
 
-    for opt_name in &query.annotations.optional_params {
-        if !params.iter().any(|p| p.name == *opt_name) {
-            return Err(ScytheError::invalid_annotation(format!(
-                "@optional references unknown parameter '{}'",
-                opt_name
-            )));
-        }
-    }
+    // ~keep The rewrite turns a NULL argument into "skip this predicate", which is
+    // only right where skipping it can add rows, never remove or change them: this
+    // is decided on the statement before the rewrite looks at the SQL text (#369).
+    check_optional_placement(&query.stmt, &optional_positions, &params).map_err(in_query)?;
+
+    // ~keep Codegen rewrites the SQL for every `@optional` parameter; one the
+    // rewrite cannot reach would be typed nullable with its SQL unchanged, so
+    // a caller's NULL would silently match nothing (#319).
+    check_optional_params(
+        &query.sql,
+        catalog.dialect(),
+        &optional_positions,
+        &params,
+        engine_accepts_null_limit(catalog.engine(), catalog.dialect()),
+    )
+    .map_err(in_query)?;
 
     // Shared with the result-column path in `analyze_select` /
     // `analyze_returning` -- one rule for every identifier scythe generates
     // from a user-supplied name (#175).
     disambiguate_duplicate_names(params.iter_mut().map(|p| &mut p.name));
+    let optional_params = names_at(&optional_positions, &params);
 
     let source_table = detect_select_star_source(&query.stmt);
 
@@ -485,11 +550,30 @@ pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scythe
         source_table,
         composites,
         enums,
-        optional_params: query.annotations.optional_params.clone(),
+        optional_params,
         group_by,
         custom: query.annotations.custom.clone(),
         nested_structs,
+        row_name: query.annotations.row_name().map(str::to_string),
+        weak_params,
+        variants: Vec::new(),
     })
+}
+
+/// The parameters typed only from a literal, minus those an `@type` annotation
+/// types explicitly. In position order, like `params`.
+fn weak_params_of(params: &[types::ParamInfo], overrides: &AHashMap<i64, String>) -> Vec<WeakParam> {
+    params
+        .iter()
+        .filter(|param| !overrides.contains_key(&param.position))
+        .filter_map(|param| {
+            param.literal_evidence.as_ref().map(|evidence| WeakParam {
+                position: param.position,
+                literal: evidence.literal.clone(),
+                placeholder: evidence.placeholder.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Strip any number of `array<...>` / `nullable<...>` container wrappers from a
@@ -508,8 +592,8 @@ fn unwrap_neutral_containers(neutral: &str) -> &str {
     loop {
         if let Some(inner) = current.strip_prefix("array<").and_then(|r| r.strip_suffix('>')) {
             current = inner.trim();
-        } else if let Some(inner) = current.strip_prefix("nullable<").and_then(|r| r.strip_suffix('>')) {
-            current = inner.trim();
+        } else if let Some(inner) = strip_nullable(current) {
+            current = inner;
         } else {
             return current;
         }
@@ -673,6 +757,80 @@ SELECT id, name, email FROM users WHERE id = $1;",
         assert_eq!(result.params[0].position, 1);
         assert_eq!(result.params[0].neutral_type, "int32");
         assert_eq!(result.params[0].name, "id");
+    }
+
+    #[test]
+    fn test_row_count_placeholders_are_int64_params() {
+        let catalog = make_catalog();
+        let cases = [
+            (
+                "SELECT id FROM users WHERE id > $1 LIMIT $2 OFFSET $3",
+                ["limit_val", "offset_val"],
+            ),
+            (
+                "SELECT id FROM users WHERE id > $1 OFFSET $3 ROWS FETCH NEXT $2 ROWS ONLY",
+                ["limit_val", "offset_val"],
+            ),
+        ];
+        for (sql, [limit, offset]) in cases {
+            let query = parse_query(&format!("-- @name Page\n-- @returns :many\n{sql};")).unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, [("id", "int32"), (limit, "int64"), (offset, "int64")], "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_insert_select_registers_the_row_count_placeholders_of_its_source() {
+        let catalog = make_catalog();
+        let cases: [(&str, Vec<(&str, &str)>); 3] = [
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts WHERE id > $1 LIMIT $2 OFFSET $3",
+                vec![("id", "int32"), ("limit_val", "int64"), ("offset_val", "int64")],
+            ),
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts FETCH FIRST $1 ROWS ONLY",
+                vec![("limit_val", "int64")],
+            ),
+            (
+                "INSERT INTO comments (post_id) SELECT id FROM posts FETCH FIRST $1 PERCENT ROWS ONLY",
+                vec![("fetch_percent", "float64")],
+            ),
+        ];
+        for (sql, expected) in cases {
+            let query = parse_query(&format!("-- @name Archive\n-- @returns :exec\n{sql};")).unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_fetch_percent_placeholder_is_not_an_int64_row_limit() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Top\n-- @returns :many\nSELECT id FROM users WHERE id > $1 FETCH FIRST $2 PERCENT ROWS ONLY;",
+        )
+        .unwrap();
+
+        let result = analyze(&catalog, &query).unwrap();
+
+        let params: Vec<(&str, &str)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+            .collect();
+        assert_eq!(params, [("id", "int32"), ("fetch_percent", "float64")]);
     }
 
     #[test]

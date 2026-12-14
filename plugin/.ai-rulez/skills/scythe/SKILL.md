@@ -67,32 +67,43 @@ scythe generate
 ## CLI Commands
 
 ```bash
-scythe generate [--config <path>]              # Generate code (default: scythe.toml)
+scythe generate [--config <path>] [--strict]   # Generate code (default: scythe.toml)
 scythe check [--config <path>]                 # Validate SQL without generating
 scythe lint [--config <path>] [--fix] [files]  # Lint SQL files
 scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
-scythe fmt [--config <path>] [--check] [files] # Format SQL files
+scythe snapshot [-o path] [--check]            # Live schema as a replayable DDL file
+scythe fmt [--config <path>] [--check] [--exclude <glob>] [files] # Format SQL files
+scythe migrate apply|status|baseline|verify    # Run and track PostgreSQL migrations
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```
 
 | Flag | Commands | Description |
 |------|----------|-------------|
-| `-c, --config` | all except migrate | Path to config file (default: `scythe.toml`) |
+| `-c, --config` | all except `migrate [sqlc_config]` | Path to config file (default: `scythe.toml`) |
 | `--fix` | lint | Auto-fix violations |
+| `--exclude <glob>` | fmt | Leave matching files untouched; repeatable, adds to `[fmt] exclude` |
+| `--strict` | generate | Run the `check` query rules before writing anything; exit 2 on error-severity findings (also `strict = true` under `[scythe]`) |
+| `--validate-output` | generate | Validate each target's output with the language's real compiler/linter; exit 2 on failure |
+| `--allow-output-escape` | generate | Allow a `[[sql.gen]]` `output` outside the project root |
 | `--check` | fmt | Check without modifying (exit 1 if changes needed) |
+| `--check` | snapshot | Compare the `--output` file with the live schema instead of writing it; exit 2 when stale |
+| `--schema`, `--exclude-schema`, `--exclude`, `--comments` | snapshot | Pick the schemas and objects written (objects matching `[check] ignore_objects` are left out too); `--comments` also writes `COMMENT ON` |
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
+| `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL only, no TLS) |
+| `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
-| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json` |
-| `-o, --output` | check, lint, audit, inspect | Write findings to a file instead of stdout |
+| `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` (alias `compact`); see [Output formats](references/cli-reference.md#output-formats) |
+| `-o, --output` | check, lint, audit, inspect, snapshot | Write findings, or the snapshot DDL, to a file instead of stdout |
 | `--severity` | audit, inspect | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | check, lint, audit, inspect | Exit 0 even when error-severity findings are present |
 | `files...` | lint, fmt, audit | Specific SQL files (if empty, uses config) |
 
 **Exit codes:** 0 clean, **2** on error-severity findings from `check`, `lint`,
-`audit` or `inspect`, 1 on operational failure (unreadable config or I/O error). Query parse and
+`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), 1 on operational failure (unreadable config or I/O error). Query parse and
 analysis findings from `check`, `lint` and `audit` use exit 2. `--exit-zero` collapses 2 to 0 and leaves 1 alone. Findings failures and
 "scythe could not run" are deliberately distinguishable, so CI never mistakes a
 crashed run for a clean one.
@@ -111,9 +122,11 @@ All annotations use `-- @` prefix in SQL comments.
 | `@group_by table.column` | With `:grouped` | Specifies parent table for grouped results |
 | `@optional param` | No | Makes a parameter optional (SQL rewritten to skip filter when NULL) |
 | `@param name: desc` | No | Documents a parameter |
-| `@nullable col1, col2` | No | Forces columns to be nullable |
-| `@nonnull col1, col2` | No | Forces columns to be non-nullable |
-| `@json col = TypeName` | No | Maps column to typed JSON struct |
+| `@nullable col1, param, $N` | No | Forces columns or parameters to be nullable (SQL unchanged) |
+| `@nullable_elements param, $N` | No | Allows NULL elements in an array parameter |
+| `@nonnull col1, param, $N` | No | Forces columns or parameters to be non-nullable |
+| `@json col = TypeName` | No | Maps column (or `$N` / parameter) to typed JSON struct |
+| `@row Name` | No | Names the row type a query returns so queries can share one declaration (TypeScript backends; needs `:one`, `:opt` or `:many`) |
 | `@deprecated message` | No | Marks query as deprecated |
 
 ### @returns values
@@ -141,6 +154,14 @@ All annotations use `-- @` prefix in SQL comments.
 SELECT id, name FROM users
 WHERE status = $1 AND name ILIKE $2;
 ```
+
+The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... ON` of the top-level
+query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
+`NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
+`CASE`, a predicate inside a function argument, `$N IS NOT NULL`, select list or `ORDER BY`, it is an
+`INVALID_ANNOTATION` error, as is the `WHERE` or `ON` of a `SELECT` that has a `HAVING`. In an `UPDATE`,
+`DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter, so keep a required condition beside
+it or every row changes.
 
 ### @json typed mapping
 
@@ -234,6 +255,12 @@ naming = "warn"
 | Python | `dataclass` (default), `pydantic`, `msgspec` |
 | TypeScript | `interface` (default), `zod` |
 
+### TypeScript options
+
+- `bigint = "string"` (default), `"number"` or `"bigint"` (`typescript-pg`, `javascript-pg`): for `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up (import it from `_common` with `output_layout = "per_file"`), or `int8` values stay strings.
+- `zod_parse = "true"` (`typescript-pg` only): returns `Schema.parse(row)`; needs `row_type = "zod"`.
+- `output_layout = "per_file"` (not `javascript-*`): one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to; `scythe generate` deletes stale modules that carry a matching scythe provenance header. Switching back to `single` does not delete per-file modules.
+
 ### structs_only option
 
 `structs_only = "true"` emits only row types (interfaces/Zod schemas, enums, composites) and suppresses query functions and the driver import. Supported by `rust-sqlx` and every TypeScript backend (`typescript-postgres`, `typescript-pg`, `typescript-mysql2`, `typescript-better-sqlite3`, `typescript-node-sqlite`, `typescript-wasm-sqlite`, `typescript-duckdb`, `typescript-mssql`, `typescript-oracledb`, `typescript-snowflake`, `typescript-kysely`). Combine with `row_type = "zod"` for a types-only package with no driver dependency:
@@ -302,9 +329,9 @@ Common PostgreSQL extension mappings:
 
 ## Linting
 
-24 built-in scythe lint rules + 35 audit rules = 59 built-in, plus sqruff's 69 style rules via integration.
+25 built-in scythe lint rules + 57 audit rules = 82 built-in, plus sqruff's 69 style rules via integration. The 57 audit rules are 14 `SC-SEC`, 3 `SC-RLS`, 39 `SC-MIG` and 1 `SC-CHK`.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of the 59. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of the 82. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 ### Rule categories

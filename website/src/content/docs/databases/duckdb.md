@@ -71,6 +71,12 @@ SELECT * FROM analytics WHERE user_id = $1 AND event_date > $2;
 SELECT * FROM analytics WHERE user_id = ? AND event_date > ?;
 ```
 
+`$N` is the only placeholder syntax Scythe recognises for DuckDB, because DuckDB queries are parsed
+with the PostgreSQL dialect, where a bare `?` is an operator and never a parameter. A `?` written in
+a DuckDB query is therefore not typed, not counted as a parameter and not bound: it is copied into the
+generated SQL as written, and DuckDB itself then reads it as a positional placeholder that the
+generated call supplies no value for. Write `$1`, `$2`, ... instead.
+
 ## Notes
 
 - **Embedded architecture** -- no Docker container needed for testing. DuckDB runs in-process, so

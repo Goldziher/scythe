@@ -19,37 +19,59 @@ const MAKE_INTERVAL_SIGNATURE: &[(Option<&str>, &str)] = &[
     (Some("secs"), "float64"),
 ];
 
-/// The column `col_name` (optionally under `qualifier`) names among the
+/// The type of column `col_name` (optionally under `qualifier`) among the
 /// sources of `scope`: its type, an ambiguity marker when an unqualified name
-/// matches several sources, or `None` when no source has it.
-fn find_column_in_sources(col_name: &str, qualifier: Option<&str>, scope: &Scope) -> Option<TypeInfo> {
-    let type_info = |source: &ScopeSource, col: &ScopeColumn| {
-        TypeInfo::from_scope_column(
-            col.sql_type.clone(),
-            col.neutral_type.clone(),
-            col.base_nullable,
-            &source.alias,
-            source.nullable_from_join,
-            &source.table_name,
-            col.untyped_literal,
-        )
-    };
+/// matches several sources, or `None` when no source has it. A source matches
+/// by a declared column or, failing that, by one of its implicit columns (see
+/// [`source_column`]).
+fn find_column_in_sources(
+    col_name: &str,
+    qualifier: Option<&str>,
+    scope: &Scope,
+    fold_implicit_case: bool,
+) -> Option<TypeInfo> {
     let mut matches = scope
         .sources
         .iter()
         .filter(|source| qualifier.is_none_or(|qual| source.alias == qual || source.table_name == qual))
         .filter_map(|source| {
-            source
-                .columns
-                .iter()
-                .find(|c| c.name == col_name)
-                .map(|col| type_info(source, col))
+            let col = source_column(source, col_name, fold_implicit_case)?;
+            let type_info = TypeInfo::from_scope_column(
+                col.sql_type.clone(),
+                col.neutral_type.clone(),
+                col.base_nullable,
+                &source.alias,
+                source.nullable_from_join,
+                &source.table_name,
+                col.untyped_literal,
+            );
+            Some(if col.declared {
+                type_info.with_declared_type(col.sql_type.clone())
+            } else {
+                type_info
+            })
         });
     let first = matches.next()?;
     match (qualifier, matches.next()) {
         (None, Some(_)) => Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false)),
         _ => Some(first),
     }
+}
+
+/// The column `name` of `source`. A declared column wins over an implicit one
+/// of the same name (`rowid` of a table that declares a `rowid` column is that
+/// column). `fold_implicit_case` matches the implicit names case-insensitively,
+/// as SQLite does even for a quoted identifier.
+fn source_column<'s>(source: &'s ScopeSource, name: &str, fold_implicit_case: bool) -> Option<&'s ScopeColumn> {
+    source.columns.iter().find(|c| c.name == name).or_else(|| {
+        source.implicit_columns.iter().find(|c| {
+            if fold_implicit_case {
+                c.name.eq_ignore_ascii_case(name)
+            } else {
+                c.name == name
+            }
+        })
+    })
 }
 
 /// Whether `scope` settles a name its columns do not have, so the search must
@@ -157,7 +179,7 @@ impl<'a> Analyzer<'a> {
                     ast::CastKind::TryCast | ast::CastKind::SafeCast => true,
                     ast::CastKind::Cast | ast::CastKind::DoubleColon => inner_ti.nullable,
                 };
-                TypeInfo::new(neutral, nullable)
+                TypeInfo::new(neutral, nullable).with_declared_type(data_type.to_string())
             }
 
             Expr::Function(func) => self.infer_function_type(func, scope),
@@ -209,7 +231,10 @@ impl<'a> Analyzer<'a> {
                 match op {
                     UnaryOperator::Not => TypeInfo::new("bool", ti.nullable),
                     UnaryOperator::Minus | UnaryOperator::Plus => ti,
-                    _ => ti,
+                    // Square root, absolute value, factorial and the like
+                    // change the type, so the operand's declared type no
+                    // longer describes the result.
+                    _ => ti.computed(),
                 }
             }
 
@@ -254,8 +279,7 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 let col_ti = self.infer_expr_type(col_expr, scope);
-                self.collect_param_from_expr_with_type(low, &col_ti.neutral_type, "start");
-                self.collect_param_from_expr_with_type(high, &col_ti.neutral_type, "end");
+                self.bind_between_params(&col_ti, low, high);
                 let low_ti = self.infer_expr_type(low, scope);
                 let high_ti = self.infer_expr_type(high, scope);
                 // `NULL BETWEEN 1 AND 5` is NULL, not false (#119).
@@ -496,10 +520,14 @@ impl<'a> Analyzer<'a> {
 
     /// Resolve a column against `scope`, then against the enclosing queries'
     /// scopes (innermost first) when `scope` does not have it, so a local
-    /// column always wins over an outer one.
+    /// column always wins over an outer one. Within a scope each source is
+    /// searched on its own, declared columns before implicit ones, so a bare
+    /// name that one source declares and another provides implicitly is
+    /// ambiguous.
     pub(super) fn resolve_column_in_scope(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> TypeInfo {
+        let fold_implicit_case = self.catalog.dialect() == SqlDialect::SQLite;
         for candidate in std::iter::once(scope).chain(self.outer_scopes.iter().rev()) {
-            if let Some(found) = find_column_in_sources(col_name, qualifier, candidate) {
+            if let Some(found) = find_column_in_sources(col_name, qualifier, candidate, fold_implicit_case) {
                 return found;
             }
             if scope_claims_name(candidate, qualifier) {
@@ -605,6 +633,7 @@ impl<'a> Analyzer<'a> {
                 let mut result_type = "unknown".to_string();
                 let mut any_non_nullable = false;
                 let mut coalesce_name: Option<String> = None;
+                let mut arg_types = Vec::with_capacity(args.len());
 
                 for arg in &args {
                     let ti = self.infer_expr_type(arg, scope);
@@ -622,7 +651,9 @@ impl<'a> Analyzer<'a> {
                     {
                         coalesce_name = expr_name(arg);
                     }
+                    arg_types.push(ti);
                 }
+                self.report_invalid_coalesce_literals(&args, &arg_types);
 
                 for arg in &args {
                     if let Expr::Value(vws) = arg
@@ -634,7 +665,13 @@ impl<'a> Analyzer<'a> {
                         } else {
                             None
                         };
-                        self.register_param(pos, coalesce_name.clone(), param_type, true, None);
+                        match (param_type, coalesce_literal(&args)) {
+                            (Some(neutral), Some(literal)) => {
+                                let evidence = LiteralEvidence::new(p, literal);
+                                self.register_literal_typed_param(pos, coalesce_name.clone(), neutral, true, evidence);
+                            }
+                            (neutral, _) => self.register_param(pos, coalesce_name.clone(), neutral, true, None),
+                        }
                     }
                 }
 
@@ -707,7 +744,7 @@ impl<'a> Analyzer<'a> {
             "pi" | "random" => TypeInfo::new("float64", false),
             "power" | "sqrt" | "cbrt" | "log" | "ln" | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
             | "atan2" | "degrees" | "radians" => TypeInfo::new("float64", first_arg_nullable),
-            "mod" => first_arg_ti.unwrap_or_else(|| TypeInfo::new("int32", false)),
+            "mod" => first_arg_ti.map_or_else(|| TypeInfo::new("int32", false), TypeInfo::computed),
             "div" => TypeInfo::new("int64", first_arg_nullable),
             "greatest" | "least" => {
                 let args = self.get_function_args(func);
@@ -1095,7 +1132,7 @@ impl<'a> Analyzer<'a> {
 
         self.register_catalog_function_params(best, &call_arguments);
 
-        Some(match &best.function.return_type {
+        Some(match best.function.return_type() {
             FunctionReturn::Scalar { sql_type } | FunctionReturn::SetOf { sql_type } => TypeInfo::new(
                 catalog_function_return_neutral(&function_name, sql_type, self.catalog),
                 true,
@@ -1111,7 +1148,7 @@ impl<'a> Analyzer<'a> {
     ) {
         for (call_index, declaration_index) in &matched.bindings {
             let expression = call_arguments[*call_index].1;
-            let declaration = &matched.function.arguments[*declaration_index];
+            let declaration = &matched.function.arguments()[*declaration_index];
             if let Expr::Value(value) = expression
                 && let Some(placeholder) = value_is_placeholder(value)
                 && let Some(position) = self.resolve_placeholder_position(placeholder, value.span)
@@ -1555,7 +1592,7 @@ pub(super) fn match_catalog_function<'a>(
     catalog: &crate::catalog::Catalog,
 ) -> Option<CatalogFunctionMatch<'a>> {
     let declaration_indices = function
-        .arguments
+        .arguments()
         .iter()
         .enumerate()
         .filter(|(_, argument)| argument.mode != FunctionArgumentMode::Out)
@@ -1564,8 +1601,8 @@ pub(super) fn match_catalog_function<'a>(
     let variadic = declaration_indices
         .last()
         .copied()
-        .filter(|index| function.arguments[*index].mode == FunctionArgumentMode::Variadic);
-    let mut used = vec![false; function.arguments.len()];
+        .filter(|index| function.arguments()[*index].mode == FunctionArgumentMode::Variadic);
+    let mut used = vec![false; function.arguments().len()];
     let mut next_positional = 0usize;
     let mut bindings = Vec::with_capacity(call_arguments.len());
     for (call_index, (name, _)) in call_arguments.iter().enumerate() {
@@ -1573,7 +1610,7 @@ pub(super) fn match_catalog_function<'a>(
             declaration_indices
                 .iter()
                 .copied()
-                .find(|index| !used[*index] && function.arguments[*index].name.as_deref() == Some(name.as_str()))?
+                .find(|index| !used[*index] && function.arguments()[*index].name.as_deref() == Some(name.as_str()))?
         } else if next_positional < declaration_indices.len() {
             let index = declaration_indices[next_positional];
             if Some(index) != variadic {
@@ -1591,8 +1628,8 @@ pub(super) fn match_catalog_function<'a>(
     }
     if declaration_indices.iter().copied().any(|index| {
         !used[index]
-            && function.arguments[index].mode != FunctionArgumentMode::Variadic
-            && !function.arguments[index].has_default
+            && function.arguments()[index].mode != FunctionArgumentMode::Variadic
+            && !function.arguments()[index].has_default
     }) {
         return None;
     }
@@ -1604,7 +1641,7 @@ pub(super) fn match_catalog_function<'a>(
         if actual == "unknown" {
             continue;
         }
-        let declaration = &function.arguments[*declaration_index];
+        let declaration = &function.arguments()[*declaration_index];
         let declared = sql_type_to_neutral(&declaration.sql_type, catalog);
         let declared = if declaration.mode == FunctionArgumentMode::Variadic {
             array_element_type(&declared).unwrap_or(&declared)
@@ -1701,9 +1738,7 @@ fn catalog_has_nested_aggregates(catalog: &crate::catalog::Catalog) -> bool {
     if catalog.dialect() != SqlDialect::PostgreSQL {
         return false;
     }
-    catalog
-        .engine()
-        .is_none_or(|engine| matches!(engine, "postgresql" | "postgres" | "pg" | "cockroachdb" | "crdb"))
+    catalog.engine().is_none_or(crate::dialect::is_postgresql_engine)
 }
 
 /// The string value of a `key` argument in `json_build_object('key', ...)`,
@@ -1947,12 +1982,12 @@ mod tests {
     /// real neutral type instead of always resolving to `int64`).
     fn scope_with_column(neutral_type: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("c", neutral_type, false)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("c", neutral_type, false)],
+                false,
+            )],
         }
     }
 
@@ -1961,12 +1996,12 @@ mod tests {
     /// can be NULL.
     fn scope_with_nullable_column(neutral_type: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("c", neutral_type, true)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("c", neutral_type, true)],
+                false,
+            )],
         }
     }
 
@@ -2741,15 +2776,15 @@ mod tests {
     /// shape can express.
     fn scope_with_relation_columns(alias: &str, columns: Vec<(&str, &str, bool)>, nullable_from_join: bool) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: alias.to_string(),
-                table_name: alias.to_string(),
-                columns: columns
+            sources: vec![ScopeSource::new(
+                alias,
+                alias,
+                columns
                     .into_iter()
                     .map(|(name, neutral_type, base_nullable)| ScopeColumn::new(name, neutral_type, base_nullable))
                     .collect(),
                 nullable_from_join,
-            }],
+            )],
         }
     }
 
@@ -3071,12 +3106,12 @@ mod tests {
         let catalog = empty_catalog();
         let mut analyzer = make_analyzer(&catalog);
         let mut scope = scope_with_relation_columns("o", vec![("id", "int64", false)], true);
-        scope.sources.push(ScopeSource {
-            alias: "c".to_string(),
-            table_name: "customers".to_string(),
-            columns: vec![ScopeColumn::new("id", "int64", false)],
-            nullable_from_join: false,
-        });
+        scope.sources.push(ScopeSource::new(
+            "c",
+            "customers",
+            vec![ScopeColumn::new("id", "int64", false)],
+            false,
+        ));
         let func = with_filter(
             make_func_with_arg_exprs("json_agg", vec![qualified_wildcard("o")]),
             Expr::IsNotNull(Box::new(qualified_col("c", "id"))),
@@ -3404,12 +3439,12 @@ mod tests {
 
     fn scope_with_source_alias(alias: &str, table_name: &str) -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: alias.to_string(),
-                table_name: table_name.to_string(),
-                columns: vec![ScopeColumn::new("id", "int64", false)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                alias,
+                table_name,
+                vec![ScopeColumn::new("id", "int64", false)],
+                false,
+            )],
         }
     }
 

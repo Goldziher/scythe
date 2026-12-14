@@ -1,0 +1,38 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional on = ANY($1::int[]) types the array parameter nullable and guards the predicate",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "ListByIds",
+      "params": [
+        {
+          "name": "ids",
+          "nullable": true,
+          "type": "array<int32>"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_any_array",
+  "query_sql": "-- @name ListByIds\n-- @returns :many\n-- @param $1 ids\n-- @optional ids\nSELECT id FROM users WHERE id = ANY($1::int[]);",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "any", "array"]
+}

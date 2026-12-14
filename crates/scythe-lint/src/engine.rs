@@ -71,8 +71,8 @@ impl LintEngine {
     ///
     /// A dialect-gated rule contributes nothing to a run and says nothing
     /// about why. `scythe audit` on a MySQL project reports "No findings"
-    /// while 28 of its 35 canonical rules are gated to `postgres` and never
-    /// executed (#167) — a caller that wants to say "N rule(s) skipped: not
+    /// while 49 of its 56 on-by-default canonical rules are gated to
+    /// `postgres` and never executed (#167) — a caller that wants to say "N rule(s) skipped: not
     /// applicable to engine '<e>'" needs the gate to be answerable *before*
     /// the run, which is what this is for.
     ///
@@ -331,14 +331,14 @@ mod tests {
         catalog: &'a Catalog,
         annotations: &'a Annotations,
     ) -> LintContext<'a> {
-        LintContext {
+        LintContext::new(
             sql,
             stmt,
             analyzed,
             catalog,
             annotations,
-            dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-        }
+            scythe_core::dialect::SqlDialect::PostgreSQL,
+        )
     }
 
     #[test]
@@ -765,8 +765,8 @@ mod tests {
         let skipped_for_mysql = engine.rules_inapplicable_to(SqlDialect::MySQL);
         assert_eq!(
             skipped_for_mysql.len(),
-            28,
-            "28 canonical audit rules declare dialects = [\"postgres\"]; \
+            49,
+            "49 on-by-default canonical audit rules declare dialects = [\"postgres\"]; \
              if this number moves, `scythe audit`'s skipped-rule summary moves with it"
         );
 

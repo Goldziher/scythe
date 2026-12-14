@@ -7,6 +7,7 @@ use crate::types::Severity;
 
 use super::Finding;
 
+/// Write findings grouped by file in the `scythe lint` text format.
 pub fn emit(findings: &[Finding], out: &mut dyn Write) -> io::Result<()> {
     if findings.is_empty() {
         writeln!(out, "No findings.")?;

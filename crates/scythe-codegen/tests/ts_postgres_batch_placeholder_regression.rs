@@ -3,7 +3,7 @@
 //! literals**.
 //!
 //! The `:one`/`:many`/`:exec` paths all go through
-//! `backends::rewrite_pg_placeholders`, which tokenises the statement and
+//! `backends::rewrite_placeholders`, which tokenises the statement and
 //! only touches `Code` spans. `:batch` did not: it ran
 //! `sql.replace("$1", "${item.a}")` over the raw text. Given
 //!
@@ -48,7 +48,7 @@ const SINGLE_PARAM_BATCH_QUERY: &str = "-- @name TagNotes\n-- @returns :batch\n\
 /// spelling of the placeholder (`${tag}`, the param's field name) rather
 /// than the raw `$1`. This is the shape [`SINGLE_PARAM_BATCH_QUERY`] cannot
 /// exercise: `$1` inside a literal is never touched by
-/// `rewrite_pg_placeholders`, so it stays `$1` in the output either way.
+/// `rewrite_placeholders`, so it stays `$1` in the output either way.
 /// `${tag}` inside a literal is escaped to the inert `\${tag}` by
 /// `escape_ts_template_literal` -- and a blind `.replace("${tag}",
 /// "${item}")` over the placeholder-rewritten SQL still matches that

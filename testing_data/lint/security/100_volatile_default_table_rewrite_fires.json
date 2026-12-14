@@ -1,0 +1,20 @@
+{
+  "name": "volatile_default_table_rewrite_fires",
+  "description": "ADD COLUMN with a volatile DEFAULT should trigger SC-MIG25",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "volatile-default-table-rewrite"],
+  "schema_sql": ["CREATE TABLE events (id bigint PRIMARY KEY)"],
+  "query_sql": "-- @name UpdateEventsAddRef\n-- @returns :exec\nALTER TABLE events ADD COLUMN external_id uuid DEFAULT gen_random_uuid()",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG25",
+          "message_contains": "gen_random_uuid"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

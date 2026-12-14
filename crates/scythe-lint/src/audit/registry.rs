@@ -4,6 +4,10 @@ use ahash::AHashMap;
 
 use crate::types::LintContext;
 
+use super::file_context::StatementScope;
+use super::matcher_rule::MatcherRule;
+use super::spec::RuleSpec;
+
 /// Bindings produced by a matcher on a hit.  Keys match the `{var}`
 /// placeholders used in the rule's message template.
 #[derive(Debug, Default)]
@@ -32,9 +36,15 @@ impl MatcherHit {
 /// string bindings used to render the rule's message template.
 pub type MatcherFn = fn(&LintContext<'_>, &toml::Table) -> Vec<MatcherHit>;
 
+/// A matcher for a statement of an audited file that has no parsed form (see
+/// [`LintRule::check_unparsed_statement`](crate::rule::LintRule::check_unparsed_statement)):
+/// it reads the statement's [`StatementScope`] instead of a `LintContext`.
+pub type UnparsedMatcherFn = fn(StatementScope<'_>, &toml::Table) -> Vec<MatcherHit>;
+
 /// Registry mapping matcher names to [`MatcherFn`] implementations.
 pub struct MatcherRegistry {
     matchers: AHashMap<&'static str, MatcherFn>,
+    unparsed: AHashMap<&'static str, UnparsedMatcherFn>,
 }
 
 impl MatcherRegistry {
@@ -42,6 +52,7 @@ impl MatcherRegistry {
     pub fn new() -> Self {
         Self {
             matchers: AHashMap::new(),
+            unparsed: AHashMap::new(),
         }
     }
 
@@ -50,9 +61,32 @@ impl MatcherRegistry {
         self.matchers.insert(name, f);
     }
 
+    /// Register the [`UnparsedMatcherFn`] of the matcher `name`, which also
+    /// examines statements that have no parsed form.
+    pub fn register_unparsed(&mut self, name: &'static str, f: UnparsedMatcherFn) {
+        self.unparsed.insert(name, f);
+    }
+
     /// Look up a matcher by name.
     pub fn get(&self, name: &str) -> Option<MatcherFn> {
         self.matchers.get(name).copied()
+    }
+
+    /// Look up the unparsed-statement form of the matcher `name`.
+    pub fn get_unparsed(&self, name: &str) -> Option<UnparsedMatcherFn> {
+        self.unparsed.get(name).copied()
+    }
+
+    /// The rule `spec` describes, driven by `matcher_fn` (the matcher
+    /// `spec.matcher` names) and, when the registry has one for it, by that
+    /// matcher's form for statements with no parsed form.
+    pub fn build_rule(&self, spec: RuleSpec, matcher_fn: MatcherFn) -> MatcherRule {
+        let unparsed = self.get_unparsed(&spec.matcher);
+        let rule = MatcherRule::new(spec, matcher_fn);
+        match unparsed {
+            Some(unparsed_fn) => rule.with_unparsed(unparsed_fn),
+            None => rule,
+        }
     }
 
     /// Build the canonical registry with all built-in matchers wired.
@@ -91,6 +125,43 @@ mod tests {
         assert!(reg.get("does-not-exist").is_none());
     }
 
+    fn unparsed_matcher(_scope: StatementScope<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
+        vec![MatcherHit::empty()]
+    }
+
+    fn spec_for(matcher: &str) -> RuleSpec {
+        RuleSpec {
+            id: "SC-TEST01".to_string(),
+            name: "test-rule".to_string(),
+            category: crate::types::RuleCategory::Security,
+            severity: crate::types::Severity::Error,
+            dialects: vec![],
+            cwe: vec![],
+            description: "test description".to_string(),
+            message: "message".to_string(),
+            matcher: matcher.to_string(),
+            matcher_args: toml::Table::new(),
+        }
+    }
+
+    #[test]
+    fn build_rule_wires_the_unparsed_form_of_the_matcher_when_there_is_one() {
+        use crate::rule::LintRule;
+        use scythe_core::dialect::SqlDialect;
+
+        let mut reg = MatcherRegistry::new();
+        reg.register("with-unparsed", dummy_matcher);
+        reg.register_unparsed("with-unparsed", unparsed_matcher);
+        reg.register("without-unparsed", dummy_matcher);
+        let violations = |matcher: &str| {
+            reg.build_rule(spec_for(matcher), dummy_matcher)
+                .check_unparsed_statement(StatementScope::none(), SqlDialect::PostgreSQL)
+                .len()
+        };
+        assert_eq!(violations("with-unparsed"), 1);
+        assert_eq!(violations("without-unparsed"), 0);
+    }
+
     #[test]
     fn matcher_hit_empty() {
         let hit = MatcherHit::empty();
@@ -119,6 +190,8 @@ mod tests {
             "select_star_over_pii_columns",
             "session_mutation",
             "function_search_path_mutable",
+            "plpgsql_dynamic_sql",
+            "plpgsql_body_unreadable",
             "policy_references_user_metadata",
             "policy_always_permissive",
             "policy_uses_uncached_auth_function",
@@ -135,6 +208,15 @@ mod tests {
             "alter_column_drop_not_null",
             "add_column_not_null_no_default",
             "check_constraint_always_true",
+            "transaction_incompatible_statement",
+            "enum_value_used_in_same_transaction",
+            "validate_constraint_same_transaction",
+            "unnamed_constraint",
+            "data_change_mixed_with_ddl",
+            "set_not_null_on_existing_column",
+            "volatile_default_table_rewrite",
+            "require_lock_timeout",
+            "blocking_maintenance_statement",
         ];
         for name in &expected {
             assert!(reg.get(name).is_some(), "canonical registry missing matcher: {name}");

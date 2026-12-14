@@ -27,6 +27,8 @@ json_array = "Array"
 inet = "String"
 
 [types.containers]
+# Ruby's YARD types have no nullable form, so `array<nullable<T>>` renders as
+# `Array<T>`; a NULL element arrives as `nil` either way.
 array = "Array<{T}>"
 nullable = "{T}"
 range = "String"

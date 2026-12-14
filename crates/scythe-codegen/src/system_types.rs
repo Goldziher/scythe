@@ -1,0 +1,117 @@
+//! PostgreSQL's internal types (`oid`, `xid`, `xid8`, `cid`, `tid`), which the
+//! system columns `tableoid`, `xmin`, `xmax`, `cmin`, `cmax` and `ctid` have.
+//!
+//! The analyzer types them `int64` (`tid`: `string`), but whether a driver
+//! returns that is a property of the driver: most reject an unsigned 32-bit
+//! value read as a signed 64-bit one, and `tid` has no text form in a binary
+//! protocol. A backend decodes a type only when it is listed in
+//! [`DECODED_BY`]; reading any other as a column would generate a signature
+//! that fails when the row is read, so it is an error that asks for a cast.
+
+use scythe_backend::manifest::BackendManifest;
+use scythe_core::analyzer::AnalyzedColumn;
+use scythe_core::errors::{ErrorCode, ScytheError};
+
+/// The internal types and the cast that gives each a type every driver reads.
+const SYSTEM_TYPES: [(&str, &str); 5] = [
+    ("oid", "::bigint"),
+    ("xid", "::text::bigint"),
+    ("xid8", "::text::bigint"),
+    ("cid", "::text::bigint"),
+    ("tid", "::text"),
+];
+
+/// The backends known to return the neutral type of an internal type (an
+/// integer for `oid`, `xid`, `cid` and `xid8`; a string for `tid`): the
+/// backend name and the types it decodes.
+///
+/// Each entry is read from the driver's source (asyncpg v0.30 to master,
+/// psycopg 3.3 to master), not from memory:
+///
+/// - `python-asyncpg` decodes `oid`, `xid` and `cid` as unsigned 32-bit and
+///   `xid8` as unsigned 64-bit, all to a Python `int`
+///   (`asyncpg/protocol/codecs/pgproto.pyx`, `register_core_codec` for
+///   `OIDOID, XIDOID, CIDOID` with `uint4_decode` and for `XID8OID` with
+///   `uint8_decode`). It does not decode `tid` as text: the usage docs list
+///   `tid` as a Python `tuple` (<https://magicstack.github.io/asyncpg/current/usage.html>,
+///   "Type Conversion"; `TIDOID` is registered in the same file), so `tid` is
+///   absent.
+/// - `python-psycopg3` decodes `oid` to an `int` (`psycopg/types/numeric.py`:
+///   `register_loader("oid", IntLoader)` and `OidBinaryLoader`). It registers
+///   no loader for `xid`, `xid8` or `cid` before 3.4, so they come back as the
+///   `str` of the generic text loader (`psycopg/types/string.py`,
+///   `register_loader(INVALID_OID, TextLoader)`), and `xid`, `xid8` and `cid`
+///   are `str` subclasses in 3.4 (`psycopg/types/catalog.py`, `Xid`, `Xid8`,
+///   `Cid`): never an `int`, so they are absent. `tid` is a `str` in 3.3 and
+///   the `str` subclass `Tid` in 3.4, which is the string the analyzer gives it
+///   (<https://www.psycopg.org/psycopg3/docs/basic/adapt.html>, "Adapting
+///   basic Python types": a type with no adapter is returned as `str`).
+const DECODED_BY: [(&str, &[&str]); 2] = [
+    ("python-asyncpg", &["oid", "xid", "xid8", "cid"]),
+    ("python-psycopg3", &["oid", "tid"]),
+];
+
+/// An error when `column` has an internal PostgreSQL type that the backend
+/// of `manifest` does not decode as its neutral type.
+pub(crate) fn reject_undecodable(column: &AnalyzedColumn, manifest: &BackendManifest) -> Result<(), ScytheError> {
+    let sql_type = column.sql_type.as_str();
+    let Some((_, cast)) = SYSTEM_TYPES.iter().find(|(name, _)| *name == sql_type) else {
+        return Ok(());
+    };
+    let backend = manifest.backend.name.as_str();
+    let decoded = DECODED_BY
+        .iter()
+        .any(|(name, types)| *name == backend && types.contains(&sql_type));
+    if decoded {
+        return Ok(());
+    }
+    Err(ScytheError::new(
+        ErrorCode::UnresolvedType,
+        format!(
+            "column \"{name}\" has the PostgreSQL internal type {sql_type}, which the {backend} backend cannot \
+             decode: cast it in the query, e.g. {name}{cast}",
+            name = column.name,
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use scythe_core::analyzer::AnalyzedColumn;
+
+    use super::*;
+    use crate::get_manifest_for_backend;
+
+    fn column(sql_type: &str) -> AnalyzedColumn {
+        AnalyzedColumn {
+            name: "v".to_string(),
+            neutral_type: "int64".to_string(),
+            sql_type: sql_type.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn each_backend_accepts_exactly_the_system_types_it_decodes() {
+        let cases = [
+            ("python-asyncpg", "oid", true),
+            ("python-asyncpg", "xid", true),
+            ("python-asyncpg", "xid8", true),
+            ("python-asyncpg", "cid", true),
+            ("python-asyncpg", "tid", false),
+            ("python-psycopg3", "oid", true),
+            ("python-psycopg3", "tid", true),
+            ("python-psycopg3", "xid", false),
+            ("python-psycopg3", "xid8", false),
+            ("python-psycopg3", "cid", false),
+            ("rust-sqlx", "oid", false),
+            ("python-asyncpg", "int4", true),
+            ("rust-sqlx", "int4", true),
+        ];
+        for (backend, sql_type, accepted) in cases {
+            let manifest = get_manifest_for_backend(backend).unwrap();
+            let result = reject_undecodable(&column(sql_type), &manifest);
+            assert_eq!(result.is_ok(), accepted, "{backend} {sql_type}: {result:?}");
+        }
+    }
+}

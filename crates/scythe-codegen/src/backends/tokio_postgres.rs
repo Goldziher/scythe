@@ -318,11 +318,12 @@ impl CodegenBackend for TokioPostgresBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         if matches!(analyzed.command, QueryCommand::Batch) {
             let batch_fn_name = format!("{}_batch", func_name);
@@ -592,11 +593,12 @@ impl CodegenBackend for TokioPostgresBackend {
             param_parts.push(format!("{}: {}", param.field_name, param.borrowed_type));
         }
 
-        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional(
+        let sql = crate::sql_literal::rust_raw_string_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            self.sql_dialect(),
             &analyzed.optional_params,
             &analyzed.params,
-        ));
+        )?);
 
         let param_refs: String = if params.is_empty() {
             "&[]".to_string()

@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:2eecc63a98b6fa9d80b48e062fb9eb98e715dac0c8eea2b3fa41f27bdaba3c88
-Source-Hash: blake3:5f090027729d8c3b0e9c935317232370d7df628ca4deb487704fe9a86056f777
+Content-Hash: blake3:c60f50e72e2ef1e0b5e23b407b2e79cd49a8cb098780e0eb26f18a90aee9681e
+Source-Hash: blake3:94f85a719cf55ed1bbade534c08600ace1435502b5d894ced00a943c52c97c61
 Schema-Version: v1
 -->
 
@@ -64,11 +64,25 @@ style = "off"
 |-------|------|----------|-------------|
 | `name` | string | yes | Name for this SQL block. |
 | `engine` | string | yes | Database dialect. |
-| `schema` | string[] | yes | Glob patterns for schema DDL files. |
+| `migration_format` | string | no | How the schema files are laid out as migrations, so that only the up part is read: `plain` (default), `dbmate`, `goose`, `node-pg-migrate` or `updown`. |
+| `schema` | string[] | yes | Glob patterns for schema DDL files, processed in list order; the files one pattern matches are read in natural order (`2_init.sql` before `10_add.sql`). |
 | `queries` | string[] | yes | Glob patterns for annotated query files. |
+| `fragments` | string[] | no | Glob patterns for files that define `-- @fragment`s. Their fragments are visible to every query file of the block. A file listed only here may hold nothing but fragment definitions. |
 | `output` | string | no | **Legacy.** Default output directory for the legacy `[sql.gen.<lang>]` table form only -- ignored by `[[sql.gen]]` array entries, which each need their own `output` key. |
 | `gen` | array | no | Code generation backend configurations. |
 | `type_overrides` | array | no | Type mapping overrides. |
+
+### `[fmt]`
+
+```toml
+[fmt]
+exclude = ["migrations/**"]
+```
+
+`exclude` is an array of globs, relative to the config file's directory, of files `scythe fmt` leaves
+untouched (e.g. applied migrations). It is combined with `--exclude`, applies to files named on the
+command line as well as config-resolved ones, and affects `scythe fmt` only. Unknown keys under
+`[fmt]` are an error.
 
 ### `[[sql.gen]]`
 
@@ -78,6 +92,19 @@ style = "off"
 | `output` | string | yes | Output directory for this backend. |
 | `manifest` | string | no | Partial manifest merged over the backend's built-in one. See below. |
 | `row_type` | string | no | Row type style. Python: `dataclass`/`pydantic`/`msgspec`. TypeScript: `interface`/`zod`. |
+| `bigint` | string | no | `typescript-pg` and `javascript-pg`: type of `int8` values, `string` (default), `number` or `bigint`. |
+| `zod_parse` | string | no | `typescript-pg` only, with `row_type = "zod"`: `"true"` returns `Schema.parse(row)` instead of casting the driver result. |
+| `output_layout` | string | no | TypeScript backends other than `javascript-*`: `single` (default) or `per_file`. |
+
+#### TypeScript `bigint`, `zod_parse` and `output_layout`
+
+`bigint = "number"` or `"bigint"` makes the generated file export `registerScytheTypeParsers(types)`. Call it once at start-up (`import { types } from "pg"; registerScytheTypeParsers(types);`), or `int8` values are still returned as strings. With `output_layout = "per_file"` import it from `_common`. A placeholder used only as a `LIMIT` or `OFFSET` row count is typed `number` under every setting; one also compared against a column keeps the column's `int8` type.
+
+`zod_parse = "true"` needs `row_type = "zod"` (otherwise a configuration error) and is rejected by `javascript-pg`. Elements of nested JSON shapes and composite columns are not validated.
+
+`output_layout = "per_file"` writes one module per query file, mirroring its path relative to the static prefix of the `queries` glob (`queries/users.sql` becomes `users.ts`), plus `_common.ts` for declarations used by more than one module (`@row` types, enums, composites, the bigint helper); `_common.ts` is omitted when nothing is shared. Query files mapping to the same module, compared case-insensitively, or a query file named `_common`, are an error. Every module carries its own provenance header and `scythe check` verifies all of them; it reports SC-PRV08 for a generated module that no query file maps to any more.
+
+`scythe generate` treats the output directory of a `per_file` target as its own: after every block is written it deletes every file there with the target's extension and a complete scythe provenance header for the same backend and engine that this run did not write (`_common.ts` once nothing is shared, the module of a deleted query file, the `queries.ts` of an earlier `single` layout). Files without a provenance header, files that are not text, `node_modules` and dot directories are never touched. A failed run, or one whose `--validate-output` check failed, deletes nothing. Switching back to `single` does not delete the per-file modules; remove them by hand.
 
 #### `manifest`
 
@@ -113,6 +140,19 @@ Merge granularity:
 
 Keys you omit keep their built-in values. `[types.docblock_containers]` covers the container names again for positions where the language accepts a type only in a comment (a PHPStan docblock); a container it omits falls back to `[types.containers]`, and only the PHP manifests declare it. There is no `[backend]` section — `name`, `language`, `file_extension`, and `engine` are identity, not configuration. An unknown key, an invalid mapping, or a missing file fails `scythe generate` with an error naming the backend, the resolved absolute path, and the offending key; nothing falls back to the built-in manifest silently.
 
+### `[check]`
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `ignore_objects` | string[] | no | Globs of live database objects that `scythe check --database-url` leaves out of the schema drift comparison, and that `scythe snapshot` leaves out of a snapshot. |
+
+A glob matches an object's qualified name (`schema.name`) or its bare `name`, ignoring case; `*` also matches the `.`. An invalid glob fails the run before any database is contacted.
+
+```toml
+[check]
+ignore_objects = ["other_tool_*", "queue.*"]
+```
+
 ### `[[sql.type_overrides]]`
 
 | Field | Type | Description |
@@ -120,6 +160,25 @@ Keys you omit keep their built-in values. `[types.docblock_containers]` covers t
 | `column` | string | Target a specific column (`table.column`). Mutually exclusive with `db_type`. |
 | `db_type` | string | Target all columns with this database type. Mutually exclusive with `column`. |
 | `type` | string | Neutral type to use (e.g. `string`, `json`, `int64`). |
+
+### `[inspect]`
+
+Optional. Settings for `scythe inspect` and for the live-database pass of `scythe lint`.
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `database_url` | string | Connection URL. Lowest precedence after `--database-url` and, for `scythe inspect`, the environment. `scythe lint` connects only when this or `--database-url` is set. |
+| `api_schemas` | string list | Schemas treated as the API surface by SC-INS10, SC-INS22, SC-INS23 and SC-INS26. Default `["public"]`. |
+| `extra_rules` | string list | Paths to extra check TOML files, relative to `scythe.toml`. |
+| `unused_index_min_size_bytes`, `unused_index_min_stats_age_days` | integer | SC-INS15 thresholds (defaults 1 MiB and 7; at most 36500 days). |
+| `table_bloat_min_size_bytes`, `table_bloat_min_dead_percent` | integer | SC-INS25 thresholds (defaults 10 MiB and 20; at most 100). |
+| `sensitive_column_patterns` | string list | Column-name words SC-INS26 treats as sensitive. |
+| `[inspect.plpgsql_check]` | table | `enabled`, `schemas`, `exclude_functions`, `extra_warnings`, `performance_warnings` for SC-INS20 and SC-INS21. |
+| `[inspect.severity_overrides]` | table | Check ID to `warn`, `error` or `off`. An ID that matches no check is an error. |
+| `[[inspect.suppression]]` | array | `rule` (required) plus optional `schema` and `object` to suppress matching findings. |
+| `[[inspect.check]]` | array | Inline user checks; IDs start with `USER-INS-`. |
+
+Every table in `[inspect]` rejects a key it does not define, naming it. `scythe inspect` exits 1 with that error before it connects. `scythe lint` prints it as a warning on standard error and skips the live inspection for that run without connecting. Checks skipped because an extension is missing or the server is too old print a note on standard error (`scythe-inspect: note:` from `inspect`, `scythe lint: note:` from `lint`).
 
 ### Engine Aliases
 

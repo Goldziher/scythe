@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 mod commands;
 
@@ -45,8 +45,13 @@ enum Commands {
         #[arg(long)]
         strict: bool,
     },
-    /// Migrate from sqlc to scythe format
+    /// Apply and track database migrations (`apply`, `status`, `baseline`,
+    /// `verify`), or convert a sqlc project: `scythe migrate [SQLC_CONFIG]`
+    /// migrates from sqlc to scythe format.
+    #[command(args_conflicts_with_subcommands = true)]
     Migrate {
+        #[command(subcommand)]
+        command: Option<MigrateCommand>,
         /// Path to sqlc config file
         #[arg(default_value = "sqlc.yaml")]
         sqlc_config: String,
@@ -80,7 +85,7 @@ enum Commands {
         /// `DATABASE_URL` happens to be set.
         #[arg(long)]
         database_url: Option<String>,
-        /// Output format: human, sarif, or json
+        /// Output format: human, sarif, json, github, junit, gitlab, or gcc
         #[arg(long, default_value = "human")]
         format: String,
         /// Write findings to a file instead of stdout
@@ -104,6 +109,11 @@ enum Commands {
         /// SQL dialect (e.g. ansi, postgres, mysql, bigquery)
         #[arg(long)]
         dialect: Option<String>,
+        /// Glob of files to leave unformatted, relative to the config's
+        /// directory (repeatable; adds to `[fmt] exclude`). Applies to files
+        /// named on the command line as well as config-resolved ones.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
         /// SQL files to format (if empty, uses config)
         files: Vec<String>,
     },
@@ -130,7 +140,7 @@ enum Commands {
         /// connects to a database, even if `$DATABASE_URL` happens to be set.
         #[arg(long)]
         database_url: Option<String>,
-        /// Output format: human (default), sarif, json
+        /// Output format: human (default), sarif, json, github, junit, gitlab, gcc
         #[arg(long, default_value = "human")]
         format: String,
         /// Write reporter output to file instead of stdout
@@ -147,7 +157,7 @@ enum Commands {
         /// Path to config file
         #[arg(short, long, default_value = "scythe.toml")]
         config: String,
-        /// Output format: human (default), sarif, json
+        /// Output format: human (default), sarif, json, github, junit, gitlab, gcc
         #[arg(long, default_value = "human")]
         format: String,
         /// Print the rule catalog (id, name, severity, category) and exit 0
@@ -195,7 +205,7 @@ enum Commands {
     Inspect {
         /// Database URL (e.g. postgres://user:pass@host/db)
         database_url: Option<String>,
-        /// Output format: human (default), sarif, json
+        /// Output format: human (default), sarif, json, github, junit, gitlab, gcc
         #[arg(long, default_value = "human")]
         format: String,
         /// Print the check catalog (id, name, severity, description) and exit 0
@@ -221,6 +231,178 @@ enum Commands {
         #[arg(short, long, default_value = "scythe.toml")]
         config: String,
     },
+    /// Write a live PostgreSQL schema as a deterministic DDL file usable as
+    /// `schema` input: for objects the migrations cannot rebuild (extensions,
+    /// tables another tool creates at run time). Reads the catalog directly;
+    /// `pg_dump` is not needed. Exits 2 under --check when the file is stale.
+    /// Connects without TLS, as `scythe inspect` does.
+    ///
+    /// Connection URL is resolved in order: --database-url, then
+    /// $DATABASE_URL, then $SCYTHE_DATABASE_URL.
+    ///
+    /// Objects matching `[check] ignore_objects` in scythe.toml (read when the
+    /// file exists) or --exclude are left out. A view that reads a left-out
+    /// object, a foreign key to one, and an extension in a schema that is not
+    /// selected are left out too, with a warning. A table, type, function or
+    /// check constraint that uses a type that is not part of the snapshot is an
+    /// error.
+    Snapshot {
+        /// Database URL (e.g. postgres://user:pass@host/db)
+        #[arg(long)]
+        database_url: Option<String>,
+        /// Schema to include; repeat for several. Default: every schema a
+        /// user can own. A schema the database does not have is an error.
+        #[arg(long = "schema", value_name = "SCHEMA")]
+        schemas: Vec<String>,
+        /// Schema to leave out by exact name; repeat for several
+        #[arg(long = "exclude-schema", value_name = "SCHEMA")]
+        exclude_schemas: Vec<String>,
+        /// Glob of objects to leave out, matched against `schema.name` or the
+        /// bare name, case-insensitively; repeat for several
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// Also write COMMENT ON statements for tables, views and columns
+        #[arg(long)]
+        comments: bool,
+        /// Write the DDL to this file instead of stdout
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<String>,
+        /// Compare the DDL with the --output file instead of writing it; exit
+        /// 2 when they differ
+        #[arg(long, requires = "output")]
+        check: bool,
+        /// Path to config file, read for `[check] ignore_objects`. Default:
+        /// scythe.toml when it exists
+        #[arg(short, long)]
+        config: Option<String>,
+    },
+}
+
+/// Options shared by every `scythe migrate` runner subcommand.
+#[derive(Args)]
+struct MigrateTarget {
+    /// Path to config file
+    #[arg(short, long, default_value = "scythe.toml")]
+    config: String,
+    /// Name of the `[[sql]]` block whose `schema` files are the migrations
+    /// (required when the config has several blocks)
+    #[arg(long)]
+    name: Option<String>,
+    /// Database URL. Falls back to $DATABASE_URL, then $SCYTHE_DATABASE_URL,
+    /// then [inspect].database_url in scythe.toml
+    #[arg(long)]
+    database_url: Option<String>,
+    /// History table, optionally schema-qualified
+    #[arg(long, default_value = commands::migrate_run::DEFAULT_TABLE)]
+    table: String,
+    /// Seconds to wait for the migration lock held by another runner
+    #[arg(long, default_value_t = commands::migrate_run::DEFAULT_LOCK_TIMEOUT_SECS)]
+    lock_timeout: u64,
+}
+
+impl MigrateTarget {
+    fn into_opts(self, action: commands::migrate_run::MigrateAction) -> commands::migrate_run::RunMigrateOpts {
+        commands::migrate_run::RunMigrateOpts {
+            config_path: self.config,
+            block: self.name,
+            database_url: self.database_url,
+            table: self.table,
+            lock_timeout_secs: self.lock_timeout,
+            action,
+        }
+    }
+}
+
+/// Database migration runner. PostgreSQL only. Migration files are the
+/// `schema` globs of a `[[sql]]` block; each file's name is its version.
+/// Exits 2 when an applied file changed after it was applied. Connects
+/// without TLS.
+#[derive(Subcommand)]
+enum MigrateCommand {
+    /// Run pending migration files, one transaction per file. A file with a
+    /// statement that cannot run in a transaction (CREATE INDEX CONCURRENTLY)
+    /// or a `-- scythe:no-transaction` header runs statement by statement.
+    Apply {
+        #[command(flatten)]
+        target: MigrateTarget,
+        /// Print the migrations that would run without running them
+        #[arg(long)]
+        dry_run: bool,
+        /// Run pending files that sort before the latest applied file
+        /// (refused with exit 2 otherwise)
+        #[arg(long)]
+        allow_out_of_order: bool,
+        /// Audit the pending files first and refuse (exit 2) on
+        /// error-severity findings
+        #[arg(long)]
+        audit: bool,
+    },
+    /// List every migration file as applied, pending, changed or missing
+    Status {
+        #[command(flatten)]
+        target: MigrateTarget,
+        /// Output format: human (default), json
+        #[arg(long, default_value = "human")]
+        format: String,
+    },
+    /// Record existing migration files as applied without running them, for a
+    /// database already migrated by another tool
+    Baseline {
+        #[command(flatten)]
+        target: MigrateTarget,
+        /// Last migration file name to record (default: every pending file)
+        version: Option<String>,
+        /// Print what would be recorded without recording it
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Compare the checksums of applied migrations with the files on disk.
+    /// Exits 2 if one changed, no longer has a file, or a pending file sorts
+    /// before the latest applied one.
+    Verify {
+        #[command(flatten)]
+        target: MigrateTarget,
+        /// Do not treat a pending file before the latest applied file as an error
+        #[arg(long)]
+        allow_out_of_order: bool,
+    },
+}
+
+fn run_migrate_command(command: MigrateCommand) -> Result<(), Box<dyn std::error::Error>> {
+    use commands::migrate_run::{MigrateAction, Outcome, StatusFormat, run_migrate_runner};
+
+    let opts = match command {
+        MigrateCommand::Apply {
+            target,
+            dry_run,
+            allow_out_of_order,
+            audit,
+        } => target.into_opts(MigrateAction::Apply {
+            dry_run,
+            allow_out_of_order,
+            audit,
+        }),
+        MigrateCommand::Status { target, format } => target.into_opts(MigrateAction::Status {
+            format: StatusFormat::parse(&format)?,
+        }),
+        MigrateCommand::Baseline {
+            target,
+            version,
+            dry_run,
+        } => target.into_opts(MigrateAction::Baseline {
+            through: version,
+            dry_run,
+        }),
+        MigrateCommand::Verify {
+            target,
+            allow_out_of_order,
+        } => target.into_opts(MigrateAction::Verify { allow_out_of_order }),
+    };
+    let outcome = run_migrate_runner(opts)?;
+    if outcome != Outcome::Clean {
+        std::process::exit(outcome.exit_code());
+    }
+    Ok(())
 }
 
 fn main() {
@@ -233,7 +415,13 @@ fn main() {
             validate_output,
             strict,
         } => commands::generate::run_generate(&config, allow_output_escape, validate_output, strict),
-        Commands::Migrate { sqlc_config } => commands::migrate::run_migrate(std::path::Path::new(&sqlc_config))
+        Commands::Migrate {
+            command: Some(command), ..
+        } => run_migrate_command(command),
+        Commands::Migrate {
+            command: None,
+            sqlc_config,
+        } => commands::migrate::run_migrate(std::path::Path::new(&sqlc_config))
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
         Commands::Check {
             config,
@@ -253,8 +441,9 @@ fn main() {
             check,
             diff,
             dialect,
+            exclude,
             files,
-        } => commands::fmt::run_fmt(&config, check, diff, dialect.as_deref(), &files),
+        } => commands::fmt::run_fmt(&config, check, diff, dialect.as_deref(), &files, &exclude),
         Commands::Lint {
             config,
             fix,
@@ -322,6 +511,29 @@ fn main() {
             dialect,
             config_path: config,
         }),
+        Commands::Snapshot {
+            database_url,
+            schemas,
+            exclude_schemas,
+            exclude,
+            comments,
+            output,
+            check,
+            config,
+        } => match commands::snapshot::run_snapshot(commands::snapshot::RunSnapshotOpts {
+            database_url,
+            schemas,
+            exclude_schemas,
+            exclude,
+            comments,
+            output,
+            check,
+            config_path: config,
+        }) {
+            Ok(commands::snapshot::SnapshotOutcome::Done) => Ok(()),
+            Ok(commands::snapshot::SnapshotOutcome::Stale) => std::process::exit(2),
+            Err(error) => Err(error),
+        },
     };
 
     if let Err(e) = result {

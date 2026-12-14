@@ -1,0 +1,134 @@
+//! The PostgreSQL system columns have internal types (`oid`, `xid`, `cid`,
+//! `tid`) that most drivers do not return as the neutral type the analyzer
+//! gives them. A backend generates code for one only when it is known to
+//! decode it; otherwise codegen fails and asks for a cast.
+
+use scythe_codegen::{generate_with_backend, get_backend};
+use scythe_core::analyzer::analyze;
+use scythe_core::catalog::Catalog;
+use scythe_core::errors::ErrorCode;
+use scythe_core::parser::parse_query;
+
+const SCHEMA: &str = "CREATE TABLE docs (v INTEGER NOT NULL);";
+
+fn generated(backend: &str, select: &str) -> Result<(), scythe_core::errors::ScytheError> {
+    let catalog = Catalog::from_ddl(&[SCHEMA]).expect("schema must parse");
+    let query = parse_query(&format!("-- @name Q\n-- @returns :many\n{select}")).expect("query must parse");
+    let analyzed = analyze(&catalog, &query).expect("query must analyze");
+    let backend = get_backend(backend, "postgresql").expect("backend must support postgresql");
+    generate_with_backend(&analyzed, &*backend).map(|_| ())
+}
+
+const DECODING_BACKENDS: [&str; 2] = ["python-asyncpg", "python-psycopg3"];
+
+/// The canonical name of every backend that ships a manifest and supports
+/// PostgreSQL: the manifests directory is the registry of backends.
+fn postgresql_backends() -> Vec<String> {
+    let manifests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
+    let mut names: Vec<String> = std::fs::read_dir(&manifests)
+        .unwrap_or_else(|err| panic!("{}: {err}", manifests.display()))
+        .filter_map(|entry| {
+            let file = entry.expect("manifest entry must be readable").file_name();
+            let stem = file.to_str()?.strip_suffix(".toml")?;
+            Some(stem.split('.').next().unwrap_or(stem).to_string())
+        })
+        .filter(|name| get_backend(name, "postgresql").is_ok())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The PostgreSQL backends that do not decode the internal types.
+fn undecoded_backends() -> Vec<String> {
+    postgresql_backends()
+        .into_iter()
+        .filter(|name| !DECODING_BACKENDS.contains(&name.as_str()))
+        .collect()
+}
+
+#[test]
+fn the_backend_registry_lists_the_known_postgresql_backends() {
+    let backends = postgresql_backends();
+    for expected in [
+        "go-pgx",
+        "python-asyncpg",
+        "python-psycopg3",
+        "rust-sqlx",
+        "typescript-pg",
+    ] {
+        assert!(
+            backends.iter().any(|name| name == expected),
+            "{expected} missing: {backends:?}"
+        );
+    }
+    assert!(!backends.iter().any(|name| name == "python-aiosqlite"), "{backends:?}");
+}
+
+#[test]
+fn backends_that_cannot_decode_a_system_column_ask_for_a_cast() {
+    let cases = [
+        ("SELECT ctid FROM docs;", "ctid", "tid", "ctid::text"),
+        ("SELECT xmin FROM docs;", "xmin", "xid", "xmin::text::bigint"),
+        ("SELECT cmax FROM docs;", "cmax", "cid", "cmax::text::bigint"),
+        ("SELECT tableoid FROM docs;", "tableoid", "oid", "tableoid::bigint"),
+    ];
+    for backend in undecoded_backends() {
+        for (select, column, sql_type, cast) in cases {
+            let err = generated(&backend, select).expect_err(&format!("{backend}: {select}"));
+            assert_eq!(err.code, ErrorCode::UnresolvedType, "{backend}: {select}");
+            assert_eq!(
+                err.message,
+                format!(
+                    "column \"{column}\" has the PostgreSQL internal type {sql_type}, which the {backend} backend \
+                     cannot decode: cast it in the query, e.g. {cast}"
+                ),
+                "{backend}: {select}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cast_system_column_generates_for_every_backend() {
+    let select = "SELECT ctid::text AS ctid, xmin::text::bigint AS xmin, tableoid::bigint AS tableoid FROM docs;";
+    for backend in postgresql_backends() {
+        generated(&backend, select).unwrap_or_else(|err| panic!("{backend}: {err}"));
+    }
+}
+
+#[test]
+fn backends_that_decode_a_system_type_generate_for_it() {
+    let cases = [
+        ("python-asyncpg", "SELECT tableoid, xmin, cmin FROM docs;"),
+        ("python-psycopg3", "SELECT tableoid, ctid FROM docs;"),
+    ];
+    for (backend, select) in cases {
+        generated(backend, select).unwrap_or_else(|err| panic!("{backend}: {select}: {err}"));
+    }
+}
+
+#[test]
+fn a_backend_rejects_the_system_types_it_does_not_decode() {
+    let cases = [
+        ("python-asyncpg", "SELECT ctid FROM docs;", "ctid", "tid", "ctid::text"),
+        (
+            "python-psycopg3",
+            "SELECT xmin FROM docs;",
+            "xmin",
+            "xid",
+            "xmin::text::bigint",
+        ),
+    ];
+    for (backend, select, column, sql_type, cast) in cases {
+        let err = generated(backend, select).expect_err(select);
+        assert_eq!(
+            err.message,
+            format!(
+                "column \"{column}\" has the PostgreSQL internal type {sql_type}, which the {backend} backend \
+                 cannot decode: cast it in the query, e.g. {cast}"
+            ),
+            "{backend}"
+        );
+    }
+}

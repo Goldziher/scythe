@@ -135,7 +135,12 @@ impl CodegenBackend for PythonOracledbBackend {
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
         let sql = super::rewrite_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         );
@@ -394,7 +399,12 @@ impl CodegenBackend for PythonOracledbBackend {
         let kw_sep = if param_list.is_empty() { "" } else { ", *, " };
 
         let sql = super::rewrite_placeholders(
-            &super::clean_sql_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             |n| format!(":{n}"),
         );

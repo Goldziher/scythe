@@ -1,0 +1,20 @@
+{
+  "name": "ban_truncate_fires",
+  "description": "Plain TRUNCATE should trigger SC-MIG33",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "ban-truncate"],
+  "schema_sql": ["CREATE TABLE users (id bigint PRIMARY KEY, email text)"],
+  "query_sql": "-- @name DeleteAllUsers\n-- @returns :exec\nTRUNCATE TABLE users",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG33",
+          "message_contains": "TRUNCATE `users`"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

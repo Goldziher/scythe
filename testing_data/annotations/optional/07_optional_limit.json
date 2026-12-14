@@ -1,0 +1,38 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional on LIMIT $1 types the parameter nullable; PostgreSQL reads LIMIT NULL as no limit",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "ListPage",
+      "params": [
+        {
+          "name": "page_size",
+          "nullable": true,
+          "type": "int64"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_limit",
+  "query_sql": "-- @name ListPage\n-- @returns :many\n-- @param $1 page_size\n-- @optional page_size\nSELECT id FROM users ORDER BY id LIMIT $1;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "limit"]
+}

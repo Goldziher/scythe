@@ -1,0 +1,42 @@
+{
+  "category": "params/nullable",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "ON CONFLICT DO UPDATE SET of a nullable column types the parameter nullable",
+  "expected": {
+    "query": {
+      "columns": [],
+      "command": "exec",
+      "name": "UpsertUser",
+      "params": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        },
+        {
+          "name": "email",
+          "nullable": false,
+          "type": "string"
+        },
+        {
+          "name": "name",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "upsert_set_nullable_column",
+  "query_sql": "-- @name UpsertUser\n-- @returns :exec\nINSERT INTO users (id, email) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3;",
+  "schema_sql": [
+    "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+  ],
+  "source": "original",
+  "tags": ["param", "nullable", "upsert"]
+}

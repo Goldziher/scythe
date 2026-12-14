@@ -10,8 +10,10 @@ use std::borrow::Cow;
 use crate::rule::LintRule;
 use crate::types::{LintContext, RuleCategory, Severity, Violation};
 
-use super::registry::{MatcherFn, MatcherHit};
+use super::file_context::StatementScope;
+use super::registry::{MatcherFn, MatcherHit, UnparsedMatcherFn};
 use super::spec::RuleSpec;
+use scythe_core::dialect::SqlDialect;
 
 /// Single-pass `{ident}` substitution.
 ///
@@ -74,6 +76,7 @@ fn utf8_char_len(b: u8) -> usize {
 pub struct MatcherRule {
     spec: RuleSpec,
     matcher_fn: MatcherFn,
+    unparsed_fn: Option<UnparsedMatcherFn>,
     id_leaked: &'static str,
     name_leaked: &'static str,
     description_leaked: &'static str,
@@ -93,10 +96,28 @@ impl MatcherRule {
         Self {
             spec,
             matcher_fn,
+            unparsed_fn: None,
             id_leaked,
             name_leaked,
             description_leaked,
         }
+    }
+
+    /// The rule also examines statements that have no parsed form, with `f`
+    /// (see [`LintRule::check_unparsed_statement`]).
+    pub fn with_unparsed(mut self, f: UnparsedMatcherFn) -> Self {
+        self.unparsed_fn = Some(f);
+        self
+    }
+
+    fn violations(&self, hits: Vec<MatcherHit>) -> Vec<Violation> {
+        hits.into_iter()
+            .map(|hit| Violation {
+                rule_id: Cow::Owned(self.spec.id.clone()),
+                message: render_template(&self.spec.message, &hit.bindings),
+                fix: None,
+            })
+            .collect()
     }
 }
 
@@ -134,18 +155,20 @@ impl LintRule for MatcherRule {
     }
 
     fn check_query(&self, ctx: &LintContext<'_>) -> Vec<Violation> {
-        if !self.is_applicable_to(ctx.dialect) {
+        if !self.is_applicable_to(ctx.dialect) || ctx.file.is_inert() {
             return Vec::new();
         }
 
-        (self.matcher_fn)(ctx, &self.spec.matcher_args)
-            .into_iter()
-            .map(|hit: MatcherHit| Violation {
-                rule_id: Cow::Owned(self.spec.id.clone()),
-                message: render_template(&self.spec.message, &hit.bindings),
-                fix: None,
-            })
-            .collect()
+        self.violations((self.matcher_fn)(ctx, &self.spec.matcher_args))
+    }
+
+    fn check_unparsed_statement(&self, scope: StatementScope<'_>, dialect: SqlDialect) -> Vec<Violation> {
+        match self.unparsed_fn {
+            Some(unparsed_fn) if self.is_applicable_to(dialect) && !scope.is_inert() => {
+                self.violations(unparsed_fn(scope, &self.spec.matcher_args))
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -274,14 +297,7 @@ mod tests {
         catalog: &'a Catalog,
         annotations: &'a Annotations,
     ) -> LintContext<'a> {
-        LintContext {
-            sql,
-            stmt,
-            analyzed,
-            catalog,
-            annotations,
-            dialect: SqlDialect::PostgreSQL,
-        }
+        LintContext::new(sql, stmt, analyzed, catalog, annotations, SqlDialect::PostgreSQL)
     }
 
     #[test]
@@ -300,6 +316,37 @@ mod tests {
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].rule_id, "SC-TEST01");
         assert_eq!(violations[0].message, "call to dangerous_fn — bad");
+    }
+
+    fn unparsed_fires(_scope: StatementScope<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
+        vec![MatcherHit::with_binding("func", "dangerous_fn")]
+    }
+
+    #[test]
+    fn matcher_rule_skips_a_statement_the_runner_never_runs() {
+        use crate::audit::file_context::MigrationTransaction;
+        use crate::audit::matchers::test_support::build_file;
+
+        let sql = "SELECT 1;\n-- migrate:up\nSELECT 2;\n";
+        let file = build_file(sql, MigrationTransaction::Auto);
+        let rule = MatcherRule::new(minimal_spec("SC-TEST08", "msg", Severity::Error), always_fires)
+            .with_unparsed(unparsed_fires);
+
+        let stmt = parse_stmt("SELECT 1");
+        let catalog = empty_catalog();
+        let analyzed = dummy_analyzed();
+        let annotations = dummy_annotations();
+        let parsed = |index: usize| {
+            let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations).with_file(file.scope(index));
+            rule.check_query(&ctx).len()
+        };
+        let unparsed = |index: usize| {
+            rule.check_unparsed_statement(file.scope(index), SqlDialect::PostgreSQL)
+                .len()
+        };
+
+        assert_eq!([parsed(0), parsed(1)], [0, 1]);
+        assert_eq!([unparsed(0), unparsed(1)], [0, 1]);
     }
 
     #[test]

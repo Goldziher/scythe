@@ -1,0 +1,15 @@
+{
+  "name": "ban_truncate_clean",
+  "description": "DELETE with a WHERE should not trigger SC-MIG33",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "ban-truncate"],
+  "schema_sql": ["CREATE TABLE users (id bigint PRIMARY KEY, email text)"],
+  "query_sql": "-- @name DeleteUser\n-- @returns :exec\nDELETE FROM users WHERE id = $1",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

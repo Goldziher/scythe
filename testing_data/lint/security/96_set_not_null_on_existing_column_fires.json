@@ -1,0 +1,20 @@
+{
+  "name": "set_not_null_on_existing_column_fires",
+  "description": "ALTER COLUMN SET NOT NULL on an existing column should trigger SC-MIG24",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "set-not-null-on-existing-column"],
+  "schema_sql": ["CREATE TABLE accounts (id bigint PRIMARY KEY, email text)"],
+  "query_sql": "-- @name UpdateAccountsRequireEmail\n-- @returns :exec\nALTER TABLE accounts ALTER COLUMN email SET NOT NULL",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG24",
+          "message_contains": "scans the whole table"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

@@ -13,6 +13,7 @@ use super::helpers::{
     UNRESOLVED_EXPR_MARKER, function_arg_exprs, join_constraint, object_name_to_string, table_factor_name,
     unresolved_type_error, widen_neutral_type,
 };
+use super::implicit_columns::implicit_columns_of;
 use super::type_conversion::sql_type_to_neutral;
 use super::types::*;
 
@@ -151,9 +152,11 @@ impl<'a> Analyzer<'a> {
                         .unwrap_or_else(|| table_name.clone())
                 });
 
+                let mut implicit_columns = Vec::new();
                 let scope_cols = if let Some(cte_cols) = self.ctes.get(&table_name) {
                     cte_cols.clone()
                 } else if let Some(table) = self.catalog.get_table(&table_name) {
+                    implicit_columns = implicit_columns_of(self.catalog, &table_name);
                     table
                         .columns
                         .iter()
@@ -264,12 +267,10 @@ impl<'a> Analyzer<'a> {
                     }
                 };
 
-                scope.sources.push(ScopeSource {
-                    alias: alias_name,
-                    table_name,
-                    columns: scope_cols,
-                    nullable_from_join,
-                });
+                scope.sources.push(
+                    ScopeSource::new(alias_name, table_name, scope_cols, nullable_from_join)
+                        .with_implicit_columns(implicit_columns),
+                );
             }
             TableFactor::Derived {
                 lateral,
@@ -305,12 +306,12 @@ impl<'a> Analyzer<'a> {
 
                 let scope_cols: Vec<ScopeColumn> = sub_cols.iter().map(ScopeColumn::from_analyzed_column).collect();
 
-                scope.sources.push(ScopeSource {
-                    alias: alias_name.clone(),
-                    table_name: alias_name,
-                    columns: scope_cols,
+                scope.sources.push(ScopeSource::new(
+                    alias_name.clone(),
+                    alias_name,
+                    scope_cols,
                     nullable_from_join,
-                });
+                ));
             }
             TableFactor::NestedJoin {
                 table_with_joins,
@@ -329,12 +330,12 @@ impl<'a> Analyzer<'a> {
                     .as_ref()
                     .map(|a| a.name.value.to_lowercase())
                     .unwrap_or_else(|| "func".to_string());
-                scope.sources.push(ScopeSource {
-                    alias: alias_name.clone(),
-                    table_name: alias_name,
-                    columns: Vec::new(),
+                scope.sources.push(ScopeSource::new(
+                    alias_name.clone(),
+                    alias_name,
+                    Vec::new(),
                     nullable_from_join,
-                });
+                ));
             }
             TableFactor::UNNEST {
                 alias,
@@ -398,12 +399,12 @@ impl<'a> Analyzer<'a> {
                     }
                 }
 
-                scope.sources.push(ScopeSource {
-                    alias: alias_name.clone(),
-                    table_name: alias_name,
+                scope.sources.push(ScopeSource::new(
+                    alias_name.clone(),
+                    alias_name,
                     columns,
                     nullable_from_join,
-                });
+                ));
             }
             TableFactor::Function { alias, name, args, .. } => {
                 let alias_name = alias
@@ -468,12 +469,12 @@ impl<'a> Analyzer<'a> {
                     cols
                 };
 
-                scope.sources.push(ScopeSource {
-                    alias: alias_name.clone(),
-                    table_name: alias_name,
-                    columns: cols,
+                scope.sources.push(ScopeSource::new(
+                    alias_name.clone(),
+                    alias_name,
+                    cols,
                     nullable_from_join,
-                });
+                ));
             }
             _ => {}
         }
@@ -518,12 +519,9 @@ impl<'a> Analyzer<'a> {
         let mut scope = Scope { sources: Vec::new() };
 
         if let Some(cte_cols) = self.ctes.get(table_name) {
-            scope.sources.push(ScopeSource {
-                alias: table_name.to_string(),
-                table_name: table_name.to_string(),
-                columns: cte_cols.clone(),
-                nullable_from_join: false,
-            });
+            scope
+                .sources
+                .push(ScopeSource::new(table_name, table_name, cte_cols.clone(), false));
             return Ok(scope);
         }
 
@@ -549,12 +547,10 @@ impl<'a> Analyzer<'a> {
                 .rsplit_once('.')
                 .map(|(_, n)| n.to_string())
                 .unwrap_or_else(|| table_name.to_string());
-            scope.sources.push(ScopeSource {
-                alias: bare,
-                table_name: table_name.to_string(),
-                columns: scope_cols,
-                nullable_from_join: false,
-            });
+            scope.sources.push(
+                ScopeSource::new(bare, table_name, scope_cols, false)
+                    .with_implicit_columns(implicit_columns_of(self.catalog, table_name)),
+            );
         }
 
         Ok(scope)
@@ -613,7 +609,7 @@ impl<'a> Analyzer<'a> {
         self.register_catalog_function_params(best, &call_arguments);
 
         let bare_name = function_name.rsplit('.').next().unwrap_or(function_name);
-        let mut columns = match &best.function.return_type {
+        let mut columns = match best.function.return_type() {
             FunctionReturn::Scalar { sql_type } | FunctionReturn::SetOf { sql_type } => {
                 if let Some(composite) = self.catalog.get_composite(sql_type) {
                     composite
@@ -679,12 +675,7 @@ mod tests {
     use sqlparser::parser::Parser;
 
     fn source(alias: &str) -> ScopeSource {
-        ScopeSource {
-            alias: alias.to_string(),
-            table_name: alias.to_string(),
-            columns: Vec::new(),
-            nullable_from_join: false,
-        }
+        ScopeSource::new(alias, alias, Vec::new(), false)
     }
 
     #[test]

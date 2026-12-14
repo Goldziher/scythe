@@ -1,0 +1,35 @@
+{
+  "category": "select/implicit_columns",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A materialized view exposes the PostgreSQL system columns ctid and xmin",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "ctid",
+          "nullable": false,
+          "type": "string"
+        },
+        {
+          "name": "xmin",
+          "nullable": false,
+          "type": "int64"
+        }
+      ],
+      "command": "many",
+      "name": "ListSnapshotRows",
+      "params": []
+    },
+    "success": true
+  },
+  "name": "postgres_materialized_view_system_columns",
+  "query_sql": "-- @name ListSnapshotRows\n-- @returns :many\nSELECT ctid::text AS ctid, xmin::text::bigint AS xmin FROM doc_snapshot;",
+  "schema_sql": [
+    "CREATE TABLE docs (v INTEGER NOT NULL);",
+    "CREATE MATERIALIZED VIEW doc_snapshot AS SELECT v FROM docs;"
+  ],
+  "source": "original",
+  "tags": ["select", "implicit_column", "ctid", "materialized_view", "postgresql"]
+}

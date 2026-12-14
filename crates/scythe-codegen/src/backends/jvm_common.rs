@@ -30,6 +30,78 @@
 //! file that never compiles -- and it is now the *only* remaining failure
 //! mode, rather than one of two.
 
+use scythe_backend::manifest::BackendManifest;
+use scythe_backend::types::resolve_type;
+
+use scythe_core::SqlDialect;
+use scythe_core::analyzer::AnalyzedParam;
+
+use crate::backend_trait::ResolvedParam;
+
+/// One bind the generated code makes: the zero-based placeholder index and the
+/// parameter whose value goes there.
+pub(crate) type R2dbcBind<'a> = (usize, &'a ResolvedParam);
+
+/// The statement text for an R2DBC driver and the binds that go with it.
+///
+/// PostgreSQL R2DBC numbers its placeholders (`$1`, `$2`, ...) and a repeated
+/// `$N` is one placeholder, so the statement is kept as written and each
+/// declared parameter is bound once, at its own index. MySQL and SQLite
+/// R2DBC drivers take positional `?`: every occurrence of a placeholder in the
+/// text is its own slot, so `$2 ... $1` binds the second parameter first and a
+/// repeated `$1` binds twice, each at the slot of its occurrence.
+pub(crate) fn r2dbc_statement<'a>(
+    sql: &str,
+    dialect: SqlDialect,
+    analyzed_params: &[AnalyzedParam],
+    params: &'a [ResolvedParam],
+) -> (String, Vec<R2dbcBind<'a>>) {
+    if dialect == SqlDialect::PostgreSQL {
+        return (sql.to_string(), params.iter().enumerate().collect());
+    }
+    let (rewritten, occurrences) = super::rewrite_placeholders_indexed(sql, dialect, |_| "?".to_string());
+    let binds = occurrences
+        .iter()
+        .enumerate()
+        .map(|(slot, position)| {
+            (
+                slot,
+                super::resolved_param_for_position(analyzed_params, params, *position),
+            )
+        })
+        .collect();
+    (rewritten, binds)
+}
+
+/// ~keep Append explicit casts to PostgreSQL placeholders for typed string parameters.
+///
+/// R2DBC is stricter than JDBC here. A JDBC `setObject` sends the value untyped and lets the
+/// server infer it, so `WHERE status = $1` against a `user_status` column just works. The
+/// r2dbc-postgresql driver instead sends a *typed* parameter, and since the bind expression is
+/// the enum's SQL spelling (a String -- see `r2dbc_bind_expr_for`), the server receives
+/// `character varying` and refuses: "column \"status\" is of type user_status but expression is
+/// of type character varying", or "operator does not exist: user_status = character varying" in
+/// a predicate. Casting at the placeholder keeps the generated code self-sufficient -- the
+/// alternative, registering an `EnumCodec` on the ConnectionFactory, would push the requirement
+/// onto every caller and silently break the ones who did not.
+///
+/// Only for PostgreSQL: MySQL enums are already strings on the wire.
+pub(crate) fn add_pg_enum_casts(
+    sql: &str,
+    analyzed_params: &[AnalyzedParam],
+    params: &[ResolvedParam],
+    is_pg: bool,
+) -> String {
+    if !is_pg
+        || !params
+            .iter()
+            .any(|p| p.neutral_type.starts_with("enum::") || p.neutral_type.starts_with("composite::"))
+    {
+        return sql.to_string();
+    }
+    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| format!("${position}")).0
+}
+
 /// Strip generic arguments from a declared type, leaving something that can be
 /// suffixed into a class literal.
 ///
@@ -161,6 +233,83 @@ pub(crate) fn array_element_neutral_type(neutral_type: &str) -> Option<&str> {
     neutral_type.strip_prefix("array<")?.strip_suffix('>')
 }
 
+/// Convert a Java primitive type to its boxed equivalent for nullable usage.
+pub(crate) fn box_primitive(java_type: &str) -> &str {
+    match java_type {
+        "boolean" => "Boolean",
+        "byte" => "Byte",
+        "short" => "Short",
+        "int" => "Integer",
+        "long" => "Long",
+        "float" => "Float",
+        "double" => "Double",
+        "char" => "Character",
+        _ => java_type,
+    }
+}
+
+/// Check whether a Java type is a primitive (not a reference type).
+pub(crate) fn is_java_primitive(java_type: &str) -> bool {
+    matches!(
+        java_type,
+        "boolean" | "byte" | "short" | "int" | "long" | "float" | "double" | "char"
+    )
+}
+
+/// The boxed Java element type for an array column's `List<{T}>`, derived
+/// from the element's own neutral type through the manifest's ordinary
+/// scalar/enum/composite resolution.
+///
+/// Deliberately not `col.lang_type`/`col.full_type`: those come from the
+/// manifest's `array` container pattern substituting `{T}` with whatever
+/// `[types.scalars]` spells the element as, which for Java is deliberately
+/// unboxed (`int32` -> `int`) because that is the right spelling for a plain
+/// field. `List<int>` is not legal Java, so the element is re-resolved here
+/// and boxed exactly like a nullable primitive *field* already is.
+/// A NULL-accepting element (`nullable<int32>`) is unwrapped first: the manifest spells it
+/// `@Nullable int`, which is neither boxed nor legal as a cast target.
+pub(crate) fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
+    let element = scythe_core::analyzer::strip_nullable(element_neutral).unwrap_or(element_neutral);
+    resolve_type(element, manifest, false)
+        .map(|t| box_primitive(&t).to_string())
+        .unwrap_or_else(|_| "Object".to_string())
+}
+
+/// The Java type an array parameter is declared as: `<list_type><T>` with `T` boxed,
+/// since a generic argument cannot be a primitive. A boxed element already
+/// accepts NULL, so `array<nullable<T>>` needs no annotation; the generated
+/// `javax.annotation.Nullable` has no `TYPE_USE` target and cannot mark a type
+/// argument. Not `param.full_type`, which keeps the manifest's unboxed scalar
+/// spelling (`List<int>`). `list_type` is the backend's spelling of the list
+/// (`List` or `java.util.List`).
+pub(crate) fn java_array_param_type(element_neutral: &str, manifest: &BackendManifest, list_type: &str) -> String {
+    format!("{list_type}<{}>", java_array_element_type(element_neutral, manifest))
+}
+
+/// Resolve the display type for a Java param, boxing primitives when nullable.
+pub(crate) fn java_param_type(param: &ResolvedParam, manifest: &BackendManifest, list_type: &str) -> String {
+    if let Some(element) = array_element_neutral_type(&param.neutral_type) {
+        return java_array_param_type(element, manifest, list_type);
+    }
+    if param.nullable {
+        box_primitive(&param.lang_type).to_string()
+    } else {
+        param.full_type.clone()
+    }
+}
+
+/// Format a Java parameter with nullability annotation.
+pub(crate) fn java_annotated_param(param: &ResolvedParam, manifest: &BackendManifest, list_type: &str) -> String {
+    let param_type = java_param_type(param, manifest, list_type);
+    if param.nullable {
+        format!("@Nullable {} {}", param_type, param.field_name)
+    } else if !is_java_primitive(&param.lang_type) {
+        format!("@Nonnull {} {}", param_type, param.field_name)
+    } else {
+        format!("{} {}", param_type, param.field_name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +376,25 @@ mod tests {
             kotlin_jdbc_read_call("amount", "java.math.BigDecimal"),
             "rs.getBigDecimal(\"amount\")"
         );
+    }
+
+    #[test]
+    fn java_array_param_type_uses_the_given_list_spelling_and_boxes_the_element() {
+        use crate::backend_trait::CodegenBackend;
+        let backend = crate::backends::java_jdbc::JavaJdbcBackend::new("postgresql").unwrap();
+        let manifest = backend.manifest();
+        assert_eq!(java_array_param_type("int32", manifest, "List"), "List<Integer>");
+        assert_eq!(
+            java_array_param_type("int32", manifest, "java.util.List"),
+            "java.util.List<Integer>"
+        );
+    }
+
+    #[test]
+    fn box_primitive_boxes_only_primitives() {
+        assert_eq!(box_primitive("int"), "Integer");
+        assert_eq!(box_primitive("String"), "String");
+        assert!(is_java_primitive("long"));
+        assert!(!is_java_primitive("Long"));
     }
 }

@@ -7,7 +7,6 @@ use scythe_backend::naming::{
 };
 use scythe_backend::types::resolve_type;
 
-use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -634,13 +633,13 @@ impl CodegenBackend for KotlinJdbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let dialect = SqlDialect::from_str(&self.engine).unwrap_or_default();
+        let dialect = self.sql_dialect();
         let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
             &analyzed.sql,
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) = if self.engine == "postgresql" {
             super::rewrite_pg_typed_placeholders(&cleaned_sql, &analyzed.params, params, false, |_| "?".to_string())
         } else {
@@ -1203,13 +1202,13 @@ impl CodegenBackend for KotlinJdbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let dialect = SqlDialect::from_str(&self.engine).unwrap_or_default();
+        let dialect = self.sql_dialect();
         let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
             &analyzed.sql,
             dialect,
             &analyzed.optional_params,
             &analyzed.params,
-        );
+        )?;
         let (rewritten_sql, occurrences) = if self.engine == "postgresql" {
             super::rewrite_pg_typed_placeholders(&cleaned_sql, &analyzed.params, params, false, |_| "?".to_string())
         } else {

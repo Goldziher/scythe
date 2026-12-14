@@ -8,7 +8,7 @@
 //!
 //! Also covers the aiomysql half of #153 item 2, closed without being fixed:
 //! a trailing `.replace('?', "%s")` used to run *after* the span-aware
-//! `rewrite_pg_placeholders` pass and blindly rewrote every remaining `?`,
+//! `rewrite_placeholders` pass and blindly rewrote every remaining `?`,
 //! including one sitting inside a SQL string literal (`'really?'` became
 //! `'really%s'`).
 //!

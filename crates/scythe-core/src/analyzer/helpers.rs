@@ -3,13 +3,25 @@ use std::borrow::Cow;
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
     self, BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, SelectItem,
-    SetExpr, Statement, TableFactor, Value,
+    SetExpr, Statement, TableFactor, UnaryOperator, Value,
 };
 
-use crate::dialect::SqlDialect;
+use crate::catalog::Catalog;
+use crate::dialect::{SqlDialect, is_postgresql_engine};
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::types::{AnalyzedColumn, AnalyzedParam, Scope, TypeInfo};
+
+/// Whether the catalog describes PostgreSQL itself. The PostgreSQL dialect is
+/// shared by engines that lack its input functions and system columns
+/// (DuckDB, Redshift) or differ from them (CockroachDB), so the checks that
+/// reproduce PostgreSQL's behaviour gate on this rather than on the dialect.
+pub(super) fn is_real_postgresql(catalog: &Catalog) -> bool {
+    catalog.dialect() == SqlDialect::PostgreSQL
+        && catalog
+            .engine()
+            .is_none_or(|engine| is_postgresql_engine(engine) && !matches!(engine, "cockroachdb" | "crdb"))
+}
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -264,6 +276,17 @@ pub(super) fn disambiguate_duplicate_names<'a>(names: impl IntoIterator<Item = &
         },
         "disambiguate_duplicate_names must leave every name unique"
     );
+}
+
+/// `nullable<T>` -> `Some(T)`; any other neutral type -> `None`.
+///
+/// The one place the `nullable<...>` spelling of a NULL-accepting array
+/// element is parsed.
+pub fn strip_nullable(neutral_type: &str) -> Option<&str> {
+    neutral_type
+        .strip_prefix("nullable<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map(str::trim)
 }
 
 pub(super) fn value_is_placeholder(vws: &ast::ValueWithSpan) -> Option<&str> {
@@ -561,26 +584,19 @@ pub(super) fn is_placeholder_or_cast(expr: &Expr) -> bool {
     }
 }
 
-/// Functions that can return a value for a NULL argument, so a NULL placeholder
-/// passed to one does not make the call NULL. Every other function is taken to
-/// be strict, so the list is explicit, not exhaustive: a function that is not
-/// named here is assumed to return NULL for a NULL argument.
+/// Functions that can return a value for a NULL argument, on every dialect, so a
+/// NULL placeholder passed to one does not make the call NULL. Every other
+/// function is taken to be strict, so the list is explicit, not exhaustive: a
+/// function that is not named here is assumed to return NULL for a NULL argument.
 ///
-/// The `COALESCE` family, `concat`, `format`, `greatest` and `least` (which skip
-/// NULL arguments on PostgreSQL), the conditionals `if`, `iif` and `decode`, and
-/// the array and JSON builders, which store a NULL element instead of returning
-/// NULL.
-const NULL_ABSORBING_FUNCTIONS: [&str; 22] = [
+/// The `COALESCE` family, the conditionals `if`, `iif` and `decode`, and the array
+/// and JSON builders, which store a NULL element instead of returning NULL.
+const NULL_ABSORBING_FUNCTIONS: [&str; 17] = [
     "coalesce",
     "ifnull",
     "nvl",
     "nvl2",
     "isnull",
-    "concat",
-    "concat_ws",
-    "format",
-    "greatest",
-    "least",
     "if",
     "iif",
     "decode",
@@ -595,13 +611,21 @@ const NULL_ABSORBING_FUNCTIONS: [&str; 22] = [
     "json_array",
 ];
 
+/// Functions that skip a NULL argument everywhere except on MySQL and MariaDB,
+/// where they return NULL for one.
+const NULL_SKIPPING_FUNCTIONS: [&str; 4] = ["concat", "format", "greatest", "least"];
+
 /// Whether argument `index` of `function` (lowercase, possibly schema
-/// qualified: `pg_catalog.coalesce`) can turn a NULL into a value. `NULLIF(a,
-/// b)` is NULL when `a` is, so only `b` can.
-pub(super) fn absorbs_null_argument(function: &str, index: usize) -> bool {
+/// qualified: `pg_catalog.coalesce`) can turn a NULL into a value on `dialect`.
+/// `NULLIF(a, b)` is NULL when `a` is, so only `b` can; `CONCAT_WS` is NULL for
+/// a NULL separator, so only the values after it can.
+pub(super) fn absorbs_null_argument(function: &str, index: usize, dialect: SqlDialect) -> bool {
     match last_name_part(function) {
-        "nullif" => index > 0,
-        name => NULL_ABSORBING_FUNCTIONS.contains(&name),
+        "nullif" | "concat_ws" => index > 0,
+        name => {
+            NULL_ABSORBING_FUNCTIONS.contains(&name)
+                || (dialect != SqlDialect::MySQL && NULL_SKIPPING_FUNCTIONS.contains(&name))
+        }
     }
 }
 
@@ -834,6 +858,57 @@ pub(super) fn avg_result_type(neutral: &str) -> String {
         "float64".to_string()
     } else {
         "decimal".to_string()
+    }
+}
+
+/// Whether `expr` is a literal, possibly parenthesized or signed (`-1`,
+/// `+1.5`): the parser reads a sign as a unary operator over the number.
+pub(super) fn is_literal_operand(expr: &Expr) -> bool {
+    match strip_nesting(expr) {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: signed,
+        } => matches!(
+            strip_nesting(signed),
+            Expr::Value(vws) if matches!(vws.value, Value::Number(..))
+        ),
+        other => is_literal(other),
+    }
+}
+
+/// The literal that is the only typed operand of a `COALESCE` argument list:
+/// every argument besides the placeholders and `NULL`, which carry no type, is
+/// a literal, and at least one is. A placeholder in such a call is typed by
+/// that literal alone.
+pub(super) fn coalesce_literal(args: &[Expr]) -> Option<&Expr> {
+    let mut typed = args.iter().filter(|arg| {
+        !matches!(
+            strip_nesting(arg),
+            Expr::Value(vws) if value_is_placeholder(vws).is_some() || value_is_null(vws)
+        )
+    });
+    let first = typed.next()?;
+    (is_literal_operand(first) && typed.all(is_literal_operand)).then_some(first)
+}
+
+/// Whether `ti` carries a real type, not the `unknown` or `__marker__` placeholders.
+pub(super) fn has_known_type(ti: &TypeInfo) -> bool {
+    ti.neutral_type != "unknown" && !ti.neutral_type.starts_with("__")
+}
+
+/// The text of `expr` when it is a bare quoted literal.
+///
+/// Such a literal is `unknown`-typed in PostgreSQL: it adopts the type of the
+/// other operand it meets. A cast (`'1'::text`) is a typed expression and is
+/// not matched.
+pub(super) fn untyped_string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(vws) => match &vws.value {
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        Expr::Nested(inner) => untyped_string_literal(inner),
+        _ => None,
     }
 }
 
@@ -1185,30 +1260,30 @@ mod tests {
 
     fn single_source_scope() -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("bio", "string", true)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("bio", "string", true)],
+                false,
+            )],
         }
     }
 
     fn two_source_scope() -> Scope {
         Scope {
             sources: vec![
-                ScopeSource {
-                    alias: "u".to_string(),
-                    table_name: "users".to_string(),
-                    columns: vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
-                    nullable_from_join: false,
-                },
-                ScopeSource {
-                    alias: "o".to_string(),
-                    table_name: "orders".to_string(),
-                    columns: vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
-                    nullable_from_join: false,
-                },
+                ScopeSource::new(
+                    "u",
+                    "users",
+                    vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
+                    false,
+                ),
+                ScopeSource::new(
+                    "o",
+                    "orders",
+                    vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
+                    false,
+                ),
             ],
         }
     }

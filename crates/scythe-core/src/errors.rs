@@ -90,6 +90,12 @@ impl ScytheError {
         }
     }
 
+    /// Name the query the error was found in: `query "GetUser": <message>`.
+    #[must_use]
+    pub fn in_query(self, query_name: &str) -> Self {
+        Self::new(self.code, format!("query \"{query_name}\": {}", self.message))
+    }
+
     pub fn syntax(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::SyntaxError, msg)
     }
@@ -268,5 +274,20 @@ impl ScytheError {
                  `-- @type ${position} = <type>`"
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_query_names_the_query_and_keeps_the_code() {
+        let error = ScytheError::invalid_annotation("@optional references unknown parameter 'x'").in_query("GetUser");
+        assert_eq!(error.code, ErrorCode::InvalidAnnotation);
+        assert_eq!(
+            error.to_string(),
+            "INVALID_ANNOTATION: query \"GetUser\": @optional references unknown parameter 'x'"
+        );
     }
 }

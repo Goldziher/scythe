@@ -1,0 +1,20 @@
+{
+  "name": "refresh_matview_not_concurrent_fires",
+  "description": "REFRESH MATERIALIZED VIEW without CONCURRENTLY should trigger SC-MIG30",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "refresh-matview-not-concurrent"],
+  "schema_sql": [],
+  "query_sql": "-- @name UpdateOrderTotals\n-- @returns :exec\nREFRESH MATERIALIZED VIEW order_totals",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG30",
+          "message_contains": "ACCESS EXCLUSIVE"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

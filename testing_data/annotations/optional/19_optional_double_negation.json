@@ -1,0 +1,39 @@
+{
+  "category": "annotations/optional",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@optional under an even number of NOTs is rewritten: a NULL parameter keeps every post",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int32"
+        }
+      ],
+      "command": "many",
+      "name": "PostsWithTitle",
+      "params": [
+        {
+          "name": "title",
+          "nullable": true,
+          "type": "string"
+        }
+      ]
+    },
+    "success": true
+  },
+  "name": "optional_double_negation",
+  "query_sql": "-- @name PostsWithTitle\n-- @returns :many\n-- @optional title\nSELECT id FROM posts p WHERE NOT NOT p.title = $1;",
+  "schema_sql": [
+    "CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL);",
+    "CREATE TABLE post_tags (post_id INT NOT NULL, tag TEXT NOT NULL);"
+  ],
+  "source": "original",
+  "tags": ["annotation", "optional", "not"]
+}

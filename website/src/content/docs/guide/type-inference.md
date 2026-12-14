@@ -446,9 +446,18 @@ a call with no column argument or several; an aggregate against a bound keeps it
 always wins over an inferred name.
 
 A placeholder reused in several positions is one parameter, nullable if any of its uses accepts
-NULL (for example `IS NOT DISTINCT FROM`), whichever use comes first -- unless one of its uses
-writes it to a `NOT NULL` column (`UPDATE users SET email = $1 WHERE name IS NOT DISTINCT FROM $1`),
-which keeps it non-nullable. The same holds for a placeholder nested in parentheses, casts,
+NULL, whichever use comes first -- unless one of its uses writes it to a `NOT NULL` column
+(`UPDATE users SET email = $1 WHERE name IS NOT DISTINCT FROM $1`), which keeps it non-nullable.
+These uses accept NULL:
+
+- `col IS [NOT] DISTINCT FROM $1`;
+- `$1 IS NULL` and `$1 IS NOT NULL` (so a hand-written `($1::text IS NULL OR email = $1::text)` filter
+  needs no annotation);
+- a `SET col = $1`, `INSERT ... VALUES ($1)` or `ON CONFLICT ... DO UPDATE SET col = $1` whose target
+  column is nullable, so the column can be set to NULL;
+- `COALESCE($1, col)`.
+
+A `NOT NULL` target holds for a placeholder nested in parentheses, casts,
 operators and ordinary functions (`SET email = lower($1)`, `SET email = $1 || '@x'`), because a NULL
 input makes the written value NULL. A construct that can turn a NULL into a value makes it nullable
 instead: `COALESCE`, `IFNULL`, `NVL`, `NVL2`, `ISNULL`, `CONCAT`, `CONCAT_WS`, `FORMAT`, `GREATEST`,
@@ -465,6 +474,9 @@ A placeholder written to a nullable column (`INSERT` values, `UPDATE ... SET` an
 `ON CONFLICT DO UPDATE SET` alike) is nullable. It is bound at any nesting depth through `TRIM`,
 `SUBSTRING`, `CEIL`, `FLOOR`, casts, operators and function calls (`SET email = trim(lower($1))`)
 and takes its name and type from the target column.
+
+`-- @nullable <param>` and `-- @optional <param>` cover the rest; see
+[Annotations](/scythe/guide/annotations/).
 
 A column that a subquery does not have resolves against the query around it, so the placeholders of
 a correlated subquery (`EXISTS (SELECT 1 WHERE b.id = $1)`, in `WHERE` or a join `ON`) are typed by
@@ -488,6 +500,93 @@ If nothing in the query determines a parameter's type, analysis fails with `UNRE
 the query and the parameter, and suggests an explicit cast such as `$1::text` or a
 `-- @type $1 = <type>` annotation. `scythe check` and `scythe audit` report the failure as an
 analysis error (`SC-PARSE02`), the same as any other query that cannot be analyzed.
+
+A parameter compared only with a literal (`$1 > 0`, `COALESCE($1, 'x')`) is typed from the literal's
+default type, which is a guess: the lint rule `SC-S08` (`param-without-explicit-cast`) flags it and
+suggests the cast, spelled for the dialect and with the placeholder as the query writes it (`$1::integer`
+on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite). A signed number
+(`$1 > -1`) counts as a literal, and `NULL` next to a literal in `COALESCE($1, NULL, 0)` does not
+change that. A column comparison, a cast or a `-- @type` annotation elsewhere in the query pins the
+parameter and silences the rule: such a binding also replaces the type a literal gave the parameter, in
+whichever order they appear (`$1 > 0 AND id = $1` is the type of `id`, not `integer`).
+
+The message names the placeholder as the query writes it (`$1`, `@p1`, `:1`), and a positional `?` with
+its number (`? (#2)`), because every `?` is the same token. A decimal parameter is cast to the
+dialect's maximum precision: `DECIMAL(65, 30)` on MySQL, `DECIMAL(38, 18)` on MSSQL and
+`NUMBER(38, 18)` on Oracle and Snowflake. The scale is 30 on MySQL and 18 elsewhere, so a longer
+fraction rounds, and on MSSQL, Oracle and Snowflake at most 20 integer digits fit. SQLite casts to
+`REAL`, PostgreSQL to `numeric`.
+
+## Untyped literals
+
+An untyped quoted literal (`'1'`, `'2024-01-01'`, `'true'`) has no type of its own in PostgreSQL: it takes
+the type of the operand it meets, and that type's input function reads it when the query is prepared. The
+operand can be a compared value (`WHERE id = '1'`, `created_at > '2024-01-01'`), the column an `INSERT ...
+VALUES` or an `UPDATE ... SET` (and `ON CONFLICT ... DO UPDATE SET`) stores it in, the tested value of an
+`IN` list or a `BETWEEN`, or the typed argument of a `COALESCE`. A literal the input function rejects is
+reported as `invalid input syntax for type bigint: "abc"`, or `value "40000" is out of range for type
+smallint` when it is well formed but too large.
+
+Scythe validates the types whose input syntax it can decide statically. Every other type (`money`, text,
+dates and timestamps, JSON, arrays, ...) accepts any literal and leaves the check to the database. A domain
+is validated as the type it is built on; a domain that is built, directly or through others, on itself has
+no base type and accepts any literal.
+
+A literal is validated only against a type that is certain: the declared type of a catalog column, or the
+target of an explicit cast (`id::smallint = '40000'`). A bare reference to a declared column through a CTE
+or derived table keeps its declared type. A computed value (`price_money * 2`, `max(price_money)`,
+`COALESCE(price_money, 0)`, `n * INTERVAL '1 day'`, a CTE column computed from an expression) has only an
+estimated type, so a literal compared with it is never rejected. The check applies to PostgreSQL itself:
+DuckDB, Redshift and CockroachDB, which share its dialect, accept any literal.
+
+| Type | A literal is valid when it is |
+|------|-------------------------------|
+| `smallint`, `integer`, `bigint` (and `serial` forms) | PostgreSQL 16+ integer syntax within the type's range: optional sign, then decimal digits, or `0x`, `0o` or `0b` followed by at least one digit of that base, with a single `_` allowed between two digits; surrounding whitespace is ignored. `'1_000'` and `'0x1F'` are valid, `'0x'`, `'0b2'`, `'1__0'`, `'_1'` and `'1.5'` are not |
+| `real`, `double precision` | a decimal or exponent number, `NaN` or an infinity, and within the type's range (`'1e50'` is out of range for `real`) |
+| `numeric` | a decimal or exponent number, an unsigned `NaN` (`'+nan'` and `'-nan'` are not valid), an infinity, or any integer PostgreSQL 16 reads; a single `_` may separate two digits of the integer part, the fraction or the exponent (`'1_000.000_5'`, `'1e1_0'`); the size is not checked |
+| `boolean` | `true`, `false`, `yes`, `no`, `on`, `off`, `1`, `0` or an unambiguous prefix (`t`, `ye`, `of`), in any case |
+| `uuid` | 32 hex digits, optionally in braces, with a hyphen allowed after any group of four digits |
+| an enum | exactly one of its labels (`invalid input value for enum status: "banned"`) |
+
+The integer syntax is PostgreSQL 16's: a server before 16 rejects the `0x`, `0o`, `0b` and `_` forms that
+scythe accepts.
+
+A cast (`'1'::text`, `CAST('1' AS text)`) or a text column is typed, and comparing it with a number is
+still `operator does not exist`. MySQL, SQLite and the other engines convert the operands at run time and
+never reject the literal.
+
+## Implicit columns
+
+Columns the engine provides without declaring them resolve with their types, but never appear in
+`SELECT *`, and a declared column of the same name always wins:
+
+| Engine | Columns | Type |
+|--------|---------|------|
+| SQLite | `rowid`, `_rowid_`, `oid` | `int64`, not null |
+| PostgreSQL | `ctid` | `string` (`tid`) |
+| PostgreSQL | `xmin`, `xmax`, `cmin`, `cmax`, `tableoid` | `int64` (`xid`, `cid`, `oid`) |
+
+Most PostgreSQL drivers do not return `xid`, `cid`, `oid` or `tid` as an `int64` or a string, so code
+generation for a column of one of those types fails with `UNRESOLVED_TYPE` unless the backend is known to
+decode it: `python-asyncpg` decodes `oid`, `xid`, `xid8` and `cid`, `python-psycopg3` decodes `oid` and
+`tid`. On every other backend cast the column in the query: `ctid::text`, `xmin::text::bigint`,
+`tableoid::bigint`.
+Analysis, `scythe check` and `scythe lint` accept the bare column.
+
+Base tables and PostgreSQL materialized views provide them. Plain views, CTEs, derived tables, SQLite
+`WITHOUT ROWID` tables, DuckDB, Redshift and CockroachDB do not. SQLite matches the implicit names
+case-insensitively, even when quoted (`"ROWID"`); PostgreSQL folds only unquoted names.
+
+A catalog built by inspecting a live database never declares a materialized view, so the system columns of
+a materialized view are not available to queries checked against an inspected catalog; declare the view in
+the schema DDL to have them.
+
+Each source of a query is searched on its own, declared columns first, so an unqualified name that two
+sources provide, declared or implicit, is ambiguous (`SELECT rowid FROM a JOIN b` is `AMBIGUOUS_COLUMN`);
+qualify it (`a.rowid`).
+
+Implicit columns are readable only. Using one as the target of an `INSERT` or `UPDATE` assignment is not
+supported yet.
 
 ## Manual Overrides
 

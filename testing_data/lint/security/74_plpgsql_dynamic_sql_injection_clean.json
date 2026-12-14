@@ -1,0 +1,15 @@
+{
+  "name": "plpgsql_dynamic_sql_injection_clean",
+  "description": "EXECUTE with quote_ident and quote_literal should not trigger SC-SEC13",
+  "category": "lint/security",
+  "tags": ["lint", "security", "plpgsql", "sql-injection"],
+  "schema_sql": [],
+  "query_sql": "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text, name text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || quote_ident(tbl) || ' WHERE name = ' || quote_literal(name); END $$",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

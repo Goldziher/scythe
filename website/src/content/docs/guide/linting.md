@@ -1,14 +1,14 @@
 ---
 title: Linting
-description: Scythe's 23 built-in lint rules plus sqruff integration for SQL style and formatting.
+description: Scythe's 25 built-in lint rules plus sqruff integration for SQL style and formatting.
 ---
 
-Scythe includes 23 built-in lint rules plus sqruff integration for SQL style and formatting. The same
-`default_registry()` also carries the 35 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`,
-`SC-CHK01`), so `scythe lint` runs all 59 built-in rules together -- see [Audit](/scythe/guide/audit/)
+Scythe includes 25 built-in lint rules plus sqruff integration for SQL style and formatting. The same
+`default_registry()` also carries the 57 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`,
+`SC-CHK01`), so `scythe lint` runs all 82 built-in rules together -- see [Audit](/scythe/guide/audit/)
 for the audit-only catalog.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of that 58. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of that 82. They
 live in separate registries, fire only from [`scythe check`](/scythe/guide/cli-reference/#check), and
 never appear in `scythe lint` or `scythe audit --list-rules` output. See the
 [lint rules reference](/scythe/reference/lint-rules/) for both catalogs.
@@ -34,6 +34,18 @@ Both invocation modes also resolve a database URL the same way `scythe inspect` 
 if one is found, connect and run the live `SC-INS*` checks alongside the static rules. If no URL
 resolves, the live checks are silently skipped — no error, no warning.
 
+### Fragments and variants
+
+`scythe lint` expands [`-- @include`](/guide/annotations/#fragment-and-include) before it runs the
+scythe rules, so they see the SQL each query runs, and reads the `fragments` files of the `[[sql]]` block.
+With explicit files, fragments defined in any file given are visible to all of them. A query that
+declares [`-- @variants`](/guide/annotations/#variants) is checked on every combination: a finding that
+every combination produces is reported once, and one that only some produce is reported per combination
+with `(variant: name = option)` appended. `scythe check` and `generate --strict` do the same. A bad
+include is an `SC-PARSE01` finding that names the file and line once; a variant error is reported at the
+first line of the query. sqruff reads the query file as written, `{{marker}}` and `-- @include` lines
+included.
+
 ## Scythe Rules
 
 ### Safety
@@ -47,6 +59,7 @@ resolves, the live checks are silently skipped — no error, no warning.
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
 | `SC-S07` | error | SQL placeholder $N present in the query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
+| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it (a positional `?` is reported as `? (#N)`) and a decimal cast to the dialect's maximum precision (`CAST(? AS DECIMAL(65, 30))` on MySQL). A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`) fails analysis with `UNRESOLVED_TYPE` (`SC-PARSE02`) instead |
 
 ### Naming
 
@@ -69,7 +82,7 @@ resolves, the live checks are silently skipped — no error, no warning.
 
 | Rule | Default | Description |
 |------|---------|-------------|
-| `SC-P01` | warn | ORDER BY without LIMIT may sort large result sets |
+| `SC-P01` | warn | ORDER BY without LIMIT may sort large result sets; silent when every row source is a bounded CTE or derived table |
 | `SC-P02` | warn | LIKE pattern starting with % prevents index usage |
 | `SC-P03` | warn | NOT IN (SELECT ...) has unexpected NULL behavior -- prefer NOT EXISTS |
 
@@ -137,8 +150,8 @@ performance = "off"     # Disable all performance rules
 | `provenance` | `SC-PRV` | Check-time only: generated artifact vs. current schema/engine/backend/version. Not reachable from `scythe lint`. |
 | `drift` | `SC-DRF` | Check-time only: committed DDL vs. a live database. Not reachable from `scythe lint`. |
 
-`security` and `migration` between them cover 34 of the 59 built-in rules. `provenance` (11 rules) and
-`drift` (7 rules) are counted separately and only fire from `scythe check`; see the
+`security` and `migration` between them cover 50 of the 82 built-in rules. `provenance` (11 rules) and
+`drift` (13 rules) are counted separately and only fire from `scythe check`; see the
 [lint rules reference](/scythe/reference/lint-rules/).
 
 Category-level settings are overridden by rule-level settings.

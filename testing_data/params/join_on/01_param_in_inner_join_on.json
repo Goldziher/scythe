@@ -11,7 +11,7 @@
         }
       ],
       "command": "many",
-      "name": "ByCreator",
+      "name": "ListByCreator",
       "params": [
         {
           "name": "name",
@@ -24,7 +24,7 @@
     "success": true
   },
   "name": "param_in_inner_join_on",
-  "query_sql": "-- @name ByCreator\n-- @returns :many\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;",
+  "query_sql": "-- @name ListByCreator\n-- @returns :many\nSELECT u.id FROM users u JOIN users c ON c.email = u.created_by AND c.name = $1;",
   "schema_sql": ["CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, name TEXT, created_by TEXT);"],
   "source": "original",
   "tags": ["param", "join", "on"]

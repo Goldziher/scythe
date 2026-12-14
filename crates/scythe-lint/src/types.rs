@@ -3,6 +3,8 @@ use std::borrow::Cow;
 use scythe_core::dialect::SqlDialect;
 use serde::Deserialize;
 
+use crate::audit::StatementScope;
+
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 
@@ -152,6 +154,40 @@ pub struct LintContext<'a> {
     pub catalog: &'a scythe_core::catalog::Catalog,
     pub annotations: &'a scythe_core::parser::Annotations,
     pub dialect: SqlDialect,
+    /// The statement's place in its file: transaction state, search path
+    /// and objects created earlier. [`StatementScope::none`] when the caller
+    /// audits a statement on its own.
+    pub file: StatementScope<'a>,
+}
+
+impl<'a> LintContext<'a> {
+    /// A context for a statement audited on its own: no file context
+    /// ([`StatementScope::none`]). Build contexts with this and
+    /// [`with_file`](Self::with_file) rather than with a struct literal, so a
+    /// field added later does not break the caller.
+    pub fn new(
+        sql: &'a str,
+        stmt: &'a sqlparser::ast::Statement,
+        analyzed: &'a scythe_core::analyzer::AnalyzedQuery,
+        catalog: &'a scythe_core::catalog::Catalog,
+        annotations: &'a scythe_core::parser::Annotations,
+        dialect: SqlDialect,
+    ) -> Self {
+        Self {
+            sql,
+            stmt,
+            analyzed,
+            catalog,
+            annotations,
+            dialect,
+            file: StatementScope::none(),
+        }
+    }
+
+    /// The same context for a statement at `file`'s position in its file.
+    pub fn with_file(self, file: StatementScope<'a>) -> Self {
+        Self { file, ..self }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

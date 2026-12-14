@@ -1,0 +1,22 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "postgresql",
+    "gen": {
+      "target": "sqlx"
+    }
+  },
+  "description": "@json whose type is not a type name is rejected",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "the type must be a type name"
+    },
+    "success": false
+  },
+  "name": "json_type_is_not_a_name",
+  "query_sql": "-- @name CreateEvent\n-- @returns :exec\n-- @json $2 = Event Payload\nINSERT INTO events (id, payload) VALUES ($1, $2);",
+  "schema_sql": ["CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL);"],
+  "source": "original",
+  "tags": ["error", "annotation", "json"]
+}

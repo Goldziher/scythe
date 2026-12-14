@@ -75,10 +75,11 @@ impl RuleRegistry {
     /// apply to `dialect`.
     ///
     /// This is the count `scythe audit` needs to stop reporting a clean bill
-    /// of health it did not earn (#167): 28 of the 35 canonical audit rules
-    /// declare `dialects = ["postgres"]`, so an audit of a MySQL project runs
-    /// 7 rules, finds nothing, and prints "No findings" — indistinguishable,
-    /// to the reader, from 35 rules running and finding nothing.
+    /// of health it did not earn (#167): 49 of the 56 on-by-default canonical
+    /// audit rules declare `dialects = ["postgres"]`, so an audit of a MySQL
+    /// project runs 7 rules, finds nothing, and prints "No findings" —
+    /// indistinguishable, to the reader, from 56 rules running and finding
+    /// nothing.
     ///
     /// Derived from [`LintRule::is_applicable_to`], the same predicate the
     /// rules gate themselves on, so what is counted here and what is skipped
@@ -123,6 +124,7 @@ pub fn default_registry() -> RuleRegistry {
     reg.register(Box::new(rules::safety::MissingReturning));
     reg.register(Box::new(rules::safety::AmbiguousColumnInJoin));
     reg.register(Box::new(rules::safety::UnboundSqlParam));
+    reg.register(Box::new(rules::safety::ParamWithoutExplicitCast));
 
     reg.register(Box::new(rules::codegen::MissingReturnsAnnotation));
     reg.register(Box::new(rules::codegen::ExecWithReturning));
@@ -131,7 +133,7 @@ pub fn default_registry() -> RuleRegistry {
     // ~keep `SC-PARSE03` lives in `rules::parse` (its id keeps that file's `SC-PARSE`
     // prefix), not `rules::codegen` — see its own doc comment for why it is
     // still registered here in `default_registry` rather than
-    // `parse_registry`, unlike `SC-PARSE01`/`SC-PARSE02`.
+    // `parse_registry`, unlike `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04`.
     reg.register(Box::new(rules::parse::MisspelledAnnotation));
 
     reg.register(Box::new(rules::naming::PreferSnakeCaseColumns));
@@ -164,7 +166,7 @@ pub fn default_registry() -> RuleRegistry {
         if let Err(e) = audit::validate_matcher_args(&spec.matcher, &spec.matcher_args) {
             panic!("canonical rule {}: {}", spec.id, e);
         }
-        reg.register(Box::new(audit::MatcherRule::new(spec, matcher_fn)));
+        reg.register(Box::new(matcher_reg.build_rule(spec, matcher_fn)));
     }
 
     reg
@@ -180,9 +182,8 @@ pub fn default_registry() -> RuleRegistry {
 /// to offer. Putting them in the default registry would have
 /// `scythe audit --list-rules` (via `load_registry_for_discovery`) and
 /// `scythe lint` advertise eleven rules that neither command can ever emit,
-/// and would move the documented "59 built-in rules" figure (58 before
-/// `SC-PARSE03`, #152/#167) that appears across the README, the website, and
-/// the skills bundle.
+/// and would move the documented "82 built-in rules" figure that appears
+/// across the README, the website, and the skills bundle.
 ///
 /// A registry rather than a bare list because that is what makes them
 /// configurable: `scythe check` calls [`RuleRegistry::apply_config`] on this
@@ -209,26 +210,45 @@ pub fn provenance_registry() -> RuleRegistry {
     reg
 }
 
-/// The two `SC-PARSE*` rules, in their own registry.
+/// The `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` rules, in their own registry.
 ///
 /// Deliberately **not** part of [`default_registry`], for the same
 /// structural reason as [`provenance_registry`]: a query that fails to parse
 /// or fails semantic analysis never becomes the `LintContext` any
-/// `check_query` rule needs, so neither rule can run through the paths
-/// `scythe lint` / `scythe audit --list-rules` advertise.
+/// `check_query` rule needs, so none of these rules can run through
+/// `check_query` the way the rules `scythe lint` advertises do.
 ///
 /// Unlike [`provenance_registry`] and [`drift_registry`], this registry is
 /// consulted from three different commands -- `scythe check`, `scythe lint`,
-/// and `scythe audit` all hit the same parse/analyze failure and used to
+/// and `scythe audit` hit the same parse failure (`SC-PARSE01`) and used to
 /// each hardcode their own `Severity::Error` at the point the finding was
 /// constructed. A registry is what lets one `[lint.rules] "SC-PARSE01" =
 /// "warn"` (or `[lint.categories] parse = "off"`) reach all three at once,
 /// via [`RuleRegistry::effective_severity`] exactly as any other rule does.
+///
+/// Not every command emits every rule: `SC-PARSE02` needs the analyzer, which
+/// `scythe audit` never runs, and `SC-PARSE04` exists only in `scythe audit`.
+/// [`audit_parse_registry`] is the subset audit lists.
 pub fn parse_registry() -> RuleRegistry {
     let mut reg = RuleRegistry::new();
 
     reg.register(Box::new(rules::parse::UnparseableQuery));
     reg.register(Box::new(rules::parse::UnanalyzableQuery));
+    reg.register(Box::new(rules::parse::UnanalysedStatement));
+
+    reg
+}
+
+/// The [`parse_registry`] rules `scythe audit` emits: `SC-PARSE01` and
+/// `SC-PARSE04`, not `SC-PARSE02`.
+///
+/// `scythe audit --list-rules` and `--explain` read this registry alongside
+/// [`default_registry`], so they advertise only findings audit can produce.
+pub fn audit_parse_registry() -> RuleRegistry {
+    let mut reg = RuleRegistry::new();
+
+    reg.register(Box::new(rules::parse::UnparseableQuery));
+    reg.register(Box::new(rules::parse::UnanalysedStatement));
 
     reg
 }
@@ -237,10 +257,10 @@ pub fn parse_registry() -> RuleRegistry {
 ///
 /// Deliberately separate from [`default_registry`]. Drift rules can only fire
 /// when `scythe check` is given `--database-url`; folding them into the
-/// default registry would list seven rules in `scythe lint` and
+/// default registry would list thirteen rules in `scythe lint` and
 /// `scythe audit --list-rules` that those commands can never report, and would
 /// silently restate scythe's documented built-in rule count as if drift
-/// checking were seven more static lint rules.
+/// checking were thirteen more static lint rules.
 ///
 /// Being a plain [`RuleRegistry`] is what keeps drift severities configurable:
 /// callers apply the same `[lint]` `LintConfig` to it that they apply to
@@ -319,15 +339,14 @@ mod tests {
         assert_eq!(reg.active_rules().len(), 1);
     }
 
-    /// 24 SQL lint rules (23 plus `SC-PARSE03`, added for #152/#167) + 35
-    /// canonical audit rules. This was the "58 built-in rules" figure quoted
-    /// across the README, the website, and the skills bundle; it is now 59
-    /// there too (out of this crate's territory to update). It moves only
-    /// when a rule a user can actually trigger is added or removed.
+    /// 25 SQL lint rules + 57 canonical audit rules. This is the "82 built-in
+    /// rules" figure quoted across the README, the website, and the skills
+    /// bundle. It moves only when a rule a user can actually trigger is added
+    /// or removed.
     #[test]
-    fn default_registry_has_59_rules() {
+    fn default_registry_has_82_rules() {
         let reg = default_registry();
-        assert_eq!(reg.rules.len(), 59);
+        assert_eq!(reg.rules.len(), 82);
     }
 
     /// `all_rules` is the source `scythe audit --list-rules` and `--explain`
@@ -356,8 +375,8 @@ mod tests {
         );
         assert_eq!(
             all_ids.len(),
-            59,
-            "the default registry now holds 59 built-in rules (58 + SC-PARSE03, #152/#167)"
+            82,
+            "the default registry holds 82 built-in rules (25 lint + 57 audit)"
         );
     }
 
@@ -393,9 +412,10 @@ mod tests {
             !reg.rules.iter().any(|r| r.category() == RuleCategory::Provenance),
             "no provenance-category rule may appear in the default registry"
         );
-        for id in [
-            "SC-PRV01", "SC-PRV02", "SC-PRV03", "SC-PRV04", "SC-PRV05", "SC-PRV06", "SC-PRV07", "SC-PRV08",
-        ] {
+        let provenance = provenance_registry();
+        let provenance_ids: Vec<&str> = provenance.rules.iter().map(|r| r.id()).collect();
+        assert_eq!(provenance_ids.len(), 11);
+        for id in provenance_ids {
             assert!(
                 !reg.rules.iter().any(|r| r.id() == id),
                 "{id} must not be registered in the default registry"
@@ -531,19 +551,19 @@ mod tests {
         assert!(reg.active_rules().is_empty());
     }
 
-    /// `SC-PARSE01`/`SC-PARSE02` — the two structural rules with no working
-    /// `check_query`/`check_catalog` — must stay out of the default
+    /// `SC-PARSE01`/`SC-PARSE02`/`SC-PARSE04` — the structural rules with no
+    /// working `check_query`/`check_catalog` — must stay out of the default
     /// registry, for the same reason the provenance and drift families do:
     /// no consumer of `default_registry` reaches a no-op `check_query`
     /// through anything. `SC-PARSE03` is deliberately excluded from this
-    /// assertion: unlike the other two, it has a real `check_query` (see
+    /// assertion: unlike the others, it has a real `check_query` (see
     /// `rules::parse::MisspelledAnnotation`'s doc) and belongs in
     /// `default_registry` for exactly that reason — asserted by
     /// `default_registry_includes_sc_parse03` below.
     #[test]
     fn default_registry_excludes_parse_rules() {
         let reg = default_registry();
-        for id in ["SC-PARSE01", "SC-PARSE02"] {
+        for id in ["SC-PARSE01", "SC-PARSE02", "SC-PARSE04"] {
             assert!(
                 !reg.rules.iter().any(|r| r.id() == id),
                 "{id} belongs to parse_registry(), not default_registry()"
@@ -577,8 +597,19 @@ mod tests {
         let ids: Vec<&str> = reg.rules.iter().map(|r| r.id()).collect();
         assert_eq!(
             ids,
-            vec!["SC-PARSE01", "SC-PARSE02"],
+            vec!["SC-PARSE01", "SC-PARSE02", "SC-PARSE04"],
             "SC-PARSE03 must not be here — it runs through default_registry's check_query dispatch instead"
+        );
+    }
+
+    #[test]
+    fn audit_parse_registry_holds_only_the_rules_audit_emits() {
+        let reg = audit_parse_registry();
+        let ids: Vec<&str> = reg.rules.iter().map(|r| r.id()).collect();
+        assert_eq!(
+            ids,
+            vec!["SC-PARSE01", "SC-PARSE04"],
+            "audit never runs the analyzer, so it never emits SC-PARSE02"
         );
     }
 
@@ -594,10 +625,15 @@ mod tests {
         let mut config = LintConfig::default();
         config.rules.insert("SC-PARSE01".to_string(), Severity::Warn);
         config.rules.insert("SC-PARSE02".to_string(), Severity::Off);
+        config.rules.insert("SC-PARSE04".to_string(), Severity::Error);
         reg.apply_config(&config);
 
         assert_eq!(reg.effective_severity(&rules::parse::UnparseableQuery), Severity::Warn);
         assert_eq!(reg.effective_severity(&rules::parse::UnanalyzableQuery), Severity::Off);
+        assert_eq!(
+            reg.effective_severity(&rules::parse::UnanalysedStatement),
+            Severity::Error
+        );
     }
 
     /// A single `[lint.categories] parse = "off"` switch must turn off both
@@ -790,28 +826,28 @@ mod tests {
     /// gaining or losing a `dialects` restriction must be a deliberate,
     /// visible change.
     #[test]
-    fn canonical_rules_gated_to_postgres_is_28_of_59() {
+    fn canonical_rules_gated_to_postgres_is_49_of_82() {
         let reg = default_registry();
 
         let skipped_on_mysql = reg.rules_inapplicable_to(SqlDialect::MySQL);
         assert_eq!(
             skipped_on_mysql.len(),
-            28,
-            "28 canonical audit rules declare dialects = [\"postgres\"]"
+            49,
+            "49 on-by-default canonical audit rules declare dialects = [\"postgres\"] (SC-MIG35 also does, but is off)"
         );
         assert!(
             reg.rules_inapplicable_to(SqlDialect::PostgreSQL).is_empty(),
             "no rule is gated away from PostgreSQL"
         );
 
-        // ~keep 59 registered, of which 57 are on by default (SC-A02 and SC-C01
-        // default to `Off`; SC-PARSE03 defaults to `Warn`, so it counts as
-        // on), of which 28 are PostgreSQL-gated.
-        assert_eq!(reg.active_rules().len(), 57);
+        // ~keep 82 registered, of which 79 are on by default (SC-A02, SC-C01 and
+        // SC-MIG35 default to `Off`; SC-PARSE03 and SC-S08 default to `Warn`, so
+        // they count as on), of which 49 are PostgreSQL-gated.
+        assert_eq!(reg.active_rules().len(), 79);
         let active_on_mysql = reg.active_rules().len() - skipped_on_mysql.len();
         assert_eq!(
-            active_on_mysql, 29,
-            "a MySQL audit runs 29 of the 57 on-by-default rules; that gap is what the summary must disclose"
+            active_on_mysql, 30,
+            "a MySQL audit runs 30 of the 79 on-by-default rules; that gap is what the summary must disclose"
         );
     }
 

@@ -1549,9 +1549,10 @@ fn test_try_cast_nullable_on_failure() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Snowflake)
-            .unwrap()
-            .with_engine("snowflake");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+            .map(|catalog| catalog.with_engine("snowflake"))
+            .unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Snowflake).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetParsedAmount", "query name");
@@ -2882,9 +2883,10 @@ fn test_date_extract_mysql_returns_int() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)
-            .unwrap()
-            .with_engine("mysql");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+            .map(|catalog| catalog.with_engine("mysql"))
+            .unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "ExtractDatePartsMysql", "query name");
@@ -6415,9 +6417,10 @@ fn test_concat_mysql_nullable() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)
-            .unwrap()
-            .with_engine("mysql");
-    let query = scythe_core::parser::parse_query(query_sql).unwrap();
+            .map(|catalog| catalog.with_engine("mysql"))
+            .unwrap();
+    let query =
+        scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
     assert_eq!(analyzed.name, "GetDisplayNameMysql", "query name");

@@ -1,0 +1,15 @@
+{
+  "name": "unnamed_constraint_clean",
+  "description": "A CHECK constraint that carries a CONSTRAINT name should not trigger SC-MIG21",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "unnamed-constraint"],
+  "schema_sql": ["CREATE TABLE accounts (id bigint PRIMARY KEY, balance bigint)"],
+  "query_sql": "-- @name UpdateAccountsAddBalanceCheck\n-- @returns :exec\nALTER TABLE accounts ADD CONSTRAINT accounts_balance_nonneg CHECK (balance >= 0) NOT VALID",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

@@ -1,0 +1,29 @@
+{
+  "category": "params/untyped_literal",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A quoted date literal compared with a timestamptz column is accepted",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "id",
+          "nullable": false,
+          "type": "int64"
+        }
+      ],
+      "command": "many",
+      "name": "ListRecent",
+      "params": []
+    },
+    "success": true
+  },
+  "name": "timestamp_column_vs_quoted_literal",
+  "query_sql": "-- @name ListRecent\n-- @returns :many\nSELECT id FROM events WHERE created_at > '2024-01-01' AND flag = 'true';",
+  "schema_sql": [
+    "CREATE TABLE events (id BIGINT PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL, flag BOOLEAN NOT NULL);"
+  ],
+  "source": "original",
+  "tags": ["param", "literal", "coercion", "timestamp"]
+}

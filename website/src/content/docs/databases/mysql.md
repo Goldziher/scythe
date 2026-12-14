@@ -88,15 +88,15 @@ resolves to `enum::users_status`, generating a proper enum type rather than a ba
 
 ## Placeholder handling
 
-MySQL uses `?` positional placeholders. Scythe translates `$N` in your SQL to `?` for MySQL backends:
+MySQL uses `?` positional placeholders; write them as `?`:
 
 ```sql
--- Written as:
-SELECT id, name FROM users WHERE id = $1;
-
--- Translated to:
 SELECT id, name FROM users WHERE id = ?;
 ```
+
+A PostgreSQL-style `$1` is rejected with an error naming the query and the position, because the
+MySQL lexer reads `$1` as an identifier and the query would otherwise be analyzed with no
+parameter. A backtick-quoted `` `$1` `` is still a valid identifier.
 
 ## Type mapping table
 

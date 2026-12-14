@@ -1,21 +1,29 @@
 ---
 title: Lint Rules
-description: All 58 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
+description: All 82 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
 ---
 
-Scythe includes 23 built-in lint rules and integrates sqruff for additional SQL style and formatting
+Scythe includes 25 built-in lint rules and integrates sqruff for additional SQL style and formatting
 rules. `default_registry()` -- the registry `scythe lint` and `scythe audit --list-rules` both read
-from -- also carries the 35 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
-59 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
-catalog.
+from -- also carries the 57 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
+82 rules are registered under `scythe lint` too. `SC-MIG20`, `SC-MIG22`, `SC-MIG23`, `SC-MIG26`, `SC-MIG27` and `SC-MIG36` need the per-file
+migration context only `scythe audit` builds, so they fire under `scythe audit` and never under `scythe lint`;
+`SC-MIG24`, `SC-MIG33`, `SC-MIG34`, `SC-MIG37` and `SC-MIG39` fire under both, but under `scythe lint` they cannot see what the file created;
+`SC-MIG35` judges every statement under both;
+`SC-MIG28`, `SC-MIG30`, `SC-MIG31` and the `LOCK TABLE` form of `SC-MIG32` judge a statement the parser reads on
+its own and fire under `scythe lint` too, while `SC-MIG29` and the `VACUUM FULL`, `CLUSTER` and `SET TABLESPACE`
+forms of `SC-MIG32` read statements the parser has no grammar for and need `scythe audit`. See the
+[audit guide](/scythe/guide/audit/) for the audit-only catalog.
 
-Two further families ship in their own registries and are **not** counted in that 58: the 11 `SC-PRV*`
+Two further families ship in their own registries and are **not** counted in the 82: the 11 `SC-PRV*`
 [provenance rules](#provenance-rules-11) and the 13 `SC-DRF*` [schema drift rules](#schema-drift-rules-13).
 Both fire only from `scythe check`, never from `scythe lint` or `scythe audit --list-rules`, so adding
-them to the 58 would advertise rules those commands can never report. Every rule count elsewhere in
-these docs refers to the 58; the two check-time families are always stated separately.
+them to the 82 would advertise rules those commands can never report. The `SC-PARSE*` [parse rules](#parse-rules-4)
+are a third case: `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` have their own registry, and
+`scythe audit --list-rules` lists the two audit emits. Every rule count elsewhere in these docs refers to
+the 82; the other families are always stated separately.
 
-## Scythe rules (23)
+## Scythe rules (25)
 
 ### Safety
 
@@ -28,6 +36,7 @@ these docs refers to the 58; the two check-time families are always stated separ
 | `SC-S05` | `missing-returning` | DML with :one/:many command should have a RETURNING clause (`:opt` does not trigger this rule) | Warn |
 | `SC-S06` | `ambiguous-column-in-join` | SELECT with JOIN has unqualified column references | Warn |
 | `SC-S07` | `unbound-sql-param` | SQL placeholder $N present in query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed | Error |
+| `SC-S08` | `param-without-explicit-cast` | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0` is an integer, `COALESCE($1, 'x')` is text); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it (a positional `?` is reported as `? (#N)`) and a decimal cast to the dialect's maximum precision (`CAST(? AS DECIMAL(65, 30))` on MySQL). A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`, `$1 \|\| $2`) fails analysis with `UNRESOLVED_TYPE`, reported as `SC-PARSE02` | Warn |
 
 ### Codegen
 
@@ -36,6 +45,12 @@ these docs refers to the 58; the two check-time families are always stated separ
 | `SC-C01` | `missing-returns-annotation` | Query should have a @returns annotation (enforced by parser) | Off |
 | `SC-C02` | `exec-with-returning` | :exec command but query has RETURNING clause -- returned rows will be discarded | Warn |
 | `SC-C03` | `duplicate-query-names` | Multiple queries share the same @name | Error |
+
+### Parse
+
+| Code | Name | Description | Default |
+|------|------|-------------|---------|
+| `SC-PARSE03` | `misspelled-annotation` | Custom annotation that looks like a misspelling of a built-in one (`@nullible` for `@nullable`); names the suggested keyword | Warn |
 
 ### Naming
 
@@ -58,9 +73,17 @@ these docs refers to the 58; the two check-time families are always stated separ
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
-| `SC-P01` | `order-without-limit` | ORDER BY without LIMIT may cause unnecessary sorting of large result sets | Warn |
+| `SC-P01` | `order-without-limit` | ORDER BY without LIMIT may cause unnecessary sorting of large result sets; not reported when every row source of the query is a bounded CTE or derived table (see below) | Warn |
 | `SC-P02` | `like-starts-with-wildcard` | LIKE pattern starting with % prevents index usage | Warn |
 | `SC-P03` | `not-in-subquery` | NOT IN (SELECT ...) has unexpected NULL behavior; prefer NOT EXISTS | Warn |
+
+`SC-P01` looks at the rows the final `ORDER BY` sorts. It stays silent when the query has its own
+`LIMIT` or `FETCH FIRST`, or when every `FROM` and `JOIN` item is bounded: a CTE or derived table that has
+a `LIMIT` (with a row count: `LIMIT ALL`, `LIMIT NULL` and a bare `OFFSET` do not count), `FETCH FIRST` or a T-SQL `TOP n` (not `TOP n PERCENT`), an aggregate without `GROUP BY`
+(one row; a window such as `count(*) OVER ()` is not one), or a query that itself reads only bounded sources. A `UNION`, `INTERSECT` or `EXCEPT` is
+bounded when both sides are. A join of bounded items is bounded by the product of their limits. Plain
+tables, table functions and a recursive CTE's self-reference are never bounded, so a single unbounded
+item in the `FROM` list keeps the warning.
 
 ### Style
 
@@ -69,6 +92,12 @@ these docs refers to the 58; the two check-time families are always stated separ
 | `SC-T01` | `prefer-explicit-join` | Implicit join (FROM a, b WHERE ...) -- prefer explicit JOIN syntax | Warn |
 | `SC-T02` | `prefer-coalesce-over-case` | CASE WHEN x IS NULL THEN y ELSE x END can be COALESCE(x, y) | Warn |
 | `SC-T03` | `prefer-count-star` | COUNT(1) is equivalent to COUNT(*) -- prefer COUNT(*) for clarity | Warn |
+
+### Parse
+
+| Code | Name | Description | Default |
+|------|------|-------------|---------|
+| `SC-PARSE03` | `misspelled-annotation` | An unrecognised `-- @<name>` annotation is within edit distance of a supported annotation, so it was probably mistyped and had no effect | Warn |
 
 ## Configuration
 
@@ -96,7 +125,7 @@ against the current schema, queries, engine, backend, and scythe version -- plus
 `SC-PRV10`, whether the config `scythe generate` would need is even constructible. They run only from
 `scythe check` (no flag required) and are excluded from `scythe lint` and `scythe audit --list-rules` --
 neither command reads generated files, so neither can ever produce one of these findings. They are not
-part of the 23 scythe rules or the 58 built-in total quoted above.
+part of the 25 scythe rules or the 82 built-in total quoted above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -107,7 +136,7 @@ part of the 23 scythe rules or the 58 built-in total quoted above.
 | `SC-PRV05` | `missing-provenance-header` | Generated artifact has no provenance header, so it cannot be checked for schema drift | Warn |
 | `SC-PRV06` | `malformed-provenance-header` | Generated artifact's provenance header is missing one or more required fields | Warn |
 | `SC-PRV07` | `unverifiable-provenance` | Generation target could not be verified: backend construction or artifact read failed | Warn |
-| `SC-PRV08` | `query-drift` | Generated artifact's embedded query fingerprint differs from the current query set | Error |
+| `SC-PRV08` | `query-drift` | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to | Error |
 | `SC-PRV09` | `gen-target-invalid` | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root | Error |
 | `SC-PRV10` | `empty-query-file` | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked | Error |
 | `SC-PRV11` | `options-drift` | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures | Error |
@@ -129,7 +158,7 @@ provenance = "off"      # skip provenance verification entirely
 
 `SC-DRF*` rules compare the committed DDL against a live database's catalog. They run only from
 [`scythe check --database-url`](/scythe/guide/cli-reference/#schema-drift) (PostgreSQL only) and are
-likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 23/58 counts above.
+likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 25/82 counts above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -159,6 +188,38 @@ Drift severities come from the same `[lint]` table as every other rule:
 
 [lint.categories]
 drift = "off"           # skip drift checking entirely
+```
+
+## Parse rules (4)
+
+The `SC-PARSE*` rules report SQL scythe could not parse or analyse. Each fires from a different set of commands:
+
+| ID | Name | Fires from | Description | Default |
+|----|------|------------|-------------|---------|
+| `SC-PARSE01` | `unparseable-query` | `scythe check`, `scythe lint`, `scythe audit` | Query SQL text could not be parsed, so no rule could examine it | Error |
+| `SC-PARSE02` | `unanalyzable-query` | `scythe check`, `scythe lint` | Query parsed but failed semantic analysis, so no rule could examine it | Error |
+| `SC-PARSE03` | `misspelled-annotation` | `scythe check`, `scythe lint` | Unrecognised annotation is within edit distance 2 of a known annotation keyword | Warn |
+| `SC-PARSE04` | `unanalysed-statement` | `scythe audit` only | A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading keywords; it has no parse tree, so only the rules that read statement text (SC-MIG20, SC-MIG22, SC-MIG28 to SC-MIG32) examine it | Warn |
+
+`SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` are not produced through `check_query`, so they live in their
+own registry (category `parse`) and are not part of the 82. `SC-PARSE03` inspects a query that parsed and
+analysed, so it sits in the default registry like every other query rule (category `codegen`).
+`scythe audit --list-rules` and `--explain` list `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, but not
+`SC-PARSE02`: audit never runs the analyzer. `scythe audit` itself fires only `SC-PARSE01` and `SC-PARSE04`.
+
+`SC-PARSE04` is audit-only. The body of a `DO` block, like every other statement it reports, is never
+audited, so a strict pipeline should set it to `error` and run `scythe audit --ignore-suppressions`, since an inline
+`ignore[SC-PARSE04]` removes the finding (see the [audit guide](/scythe/guide/audit/#unparsed-maintenance-statements)).
+
+Like every other rule, the parse rules are configurable, and `SC-PARSE04` can be suppressed inline with
+`-- scythe-audit: ignore[SC-PARSE04]`:
+
+```toml
+[lint.rules]
+"SC-PARSE04" = "error"  # exit 2 on any maintenance statement the audit could not examine
+
+[lint.categories]
+parse = "off"           # turn SC-PARSE01, SC-PARSE02 and SC-PARSE04 off
 ```
 
 ## Sqruff rules

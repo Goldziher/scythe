@@ -7,6 +7,7 @@ use scythe_backend::naming::{
 };
 use scythe_backend::types::resolve_type;
 
+use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
@@ -352,35 +353,6 @@ fn write_r2dbc_bind_for(out: &mut String, indent: &str, index: usize, param: &Re
     }
 }
 
-/// ~keep Append explicit casts to PostgreSQL placeholders for typed string parameters.
-///
-/// R2DBC is stricter than JDBC here. A JDBC `setObject` sends the value untyped and lets the
-/// server infer it, so `WHERE status = $1` against a `user_status` column just works. The
-/// r2dbc-postgresql driver instead sends a *typed* parameter, and since the bind expression is
-/// the enum's SQL spelling (a String -- see `r2dbc_bind_expr_for`), the server receives
-/// `character varying` and refuses: "column \"status\" is of type user_status but expression is
-/// of type character varying", or "operator does not exist: user_status = character varying" in
-/// a predicate. Casting at the placeholder keeps the generated code self-sufficient -- the
-/// alternative, registering an `EnumCodec` on the ConnectionFactory, would push the requirement
-/// onto every caller and silently break the ones who did not.
-///
-/// Only for PostgreSQL: MySQL enums are already strings on the wire.
-fn add_pg_enum_casts(
-    sql: &str,
-    analyzed_params: &[scythe_core::analyzer::AnalyzedParam],
-    params: &[ResolvedParam],
-    is_pg: bool,
-) -> String {
-    if !is_pg
-        || !params
-            .iter()
-            .any(|p| p.neutral_type.starts_with("enum::") || p.neutral_type.starts_with("composite::"))
-    {
-        return sql.to_string();
-    }
-    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| format!("${position}")).0
-}
-
 impl CodegenBackend for KotlinR2dbcBackend {
     fn name(&self) -> &str {
         "kotlin-r2dbc"
@@ -419,6 +391,10 @@ impl CodegenBackend for KotlinR2dbcBackend {
 
     fn supported_engines(&self) -> &[&str] {
         &["postgresql", "mysql", "mariadb", "sqlite"]
+    }
+
+    fn binds_each_placeholder_once(&self) -> bool {
+        matches!(self.sql_dialect(), SqlDialect::MySQL | SqlDialect::SQLite)
     }
 
     fn file_header(&self) -> String {
@@ -495,17 +471,18 @@ impl CodegenBackend for KotlinR2dbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned = add_pg_enum_casts(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let cleaned = jvm_common::add_pg_enum_casts(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             &analyzed.params,
             params,
             self.is_pg,
         );
-        let sql = if self.is_pg {
-            cleaned
-        } else {
-            super::rewrite_placeholders(&cleaned, self.sql_dialect(), |_| "?".to_string())
-        };
+        let (sql, binds) = jvm_common::r2dbc_statement(&cleaned, self.sql_dialect(), &analyzed.params, params);
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 
         let use_multiline_params = !params.is_empty();
@@ -520,8 +497,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
             // here means `write_r2dbc_bind` gets pure indentation without touching any of those
             // call sites.
             let indent = prefix.strip_suffix("stmt").unwrap_or(prefix);
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(out, indent, i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(out, indent, *index, param);
             }
         };
 
@@ -760,9 +737,9 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "    var first = true");
                         let _ = writeln!(out, "    for (item in items) {{");
                         let _ = writeln!(out, "        if (!first) stmt.add()");
-                        for (i, param) in params.iter().enumerate() {
+                        for (index, param) in &binds {
                             let receiver = format!("item.{}", param.field_name);
-                            write_r2dbc_bind_for(&mut out, "        ", i, param, &receiver);
+                            write_r2dbc_bind_for(&mut out, "        ", *index, param, &receiver);
                         }
                         let _ = writeln!(out, "        first = false");
                         let _ = writeln!(out, "    }}");
@@ -777,9 +754,9 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "        var first = true");
                         let _ = writeln!(out, "        for (item in items) {{");
                         let _ = writeln!(out, "            if (!first) stmt.add()");
-                        for (i, param) in params.iter().enumerate() {
+                        for (index, param) in &binds {
                             let receiver = format!("item.{}", param.field_name);
-                            write_r2dbc_bind_for(&mut out, "            ", i, param, &receiver);
+                            write_r2dbc_bind_for(&mut out, "            ", *index, param, &receiver);
                         }
                         let _ = writeln!(out, "            first = false");
                         let _ = writeln!(out, "        }}");
@@ -809,7 +786,9 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "    var first = true");
                         let _ = writeln!(out, "    for (item in items) {{");
                         let _ = writeln!(out, "        if (!first) stmt.add()");
-                        write_r2dbc_bind_for(&mut out, "        ", 0, &params[0], "item");
+                        for (index, param) in &binds {
+                            write_r2dbc_bind_for(&mut out, "        ", *index, param, "item");
+                        }
                         let _ = writeln!(out, "        first = false");
                         let _ = writeln!(out, "    }}");
                         let _ = writeln!(out, "    Flux.from(stmt.execute()).then().awaitFirstOrNull()");
@@ -823,7 +802,9 @@ impl CodegenBackend for KotlinR2dbcBackend {
                         let _ = writeln!(out, "        var first = true");
                         let _ = writeln!(out, "        for (item in items) {{");
                         let _ = writeln!(out, "            if (!first) stmt.add()");
-                        write_r2dbc_bind_for(&mut out, "            ", 0, &params[0], "item");
+                        for (index, param) in &binds {
+                            write_r2dbc_bind_for(&mut out, "            ", *index, param, "item");
+                        }
                         let _ = writeln!(out, "            first = false");
                         let _ = writeln!(out, "        }}");
                         let _ = writeln!(out, "        Flux.from(stmt.execute()).then().awaitFirstOrNull()");
@@ -1067,17 +1048,18 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned = add_pg_enum_casts(
-            &super::clean_sql_oneline_with_optional(&analyzed.sql, &analyzed.optional_params, &analyzed.params),
+        let cleaned = jvm_common::add_pg_enum_casts(
+            &super::clean_sql_oneline_with_optional_dialect(
+                &analyzed.sql,
+                self.sql_dialect(),
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             &analyzed.params,
             params,
             self.is_pg,
         );
-        let sql = if self.is_pg {
-            cleaned
-        } else {
-            super::rewrite_placeholders(&cleaned, self.sql_dialect(), |_| "?".to_string())
-        };
+        let (sql, binds) = jvm_common::r2dbc_statement(&cleaned, self.sql_dialect(), &analyzed.params, params);
         let sql = crate::sql_literal::escape_kotlin_string(&sql);
 
         let ext = self.extension_functions;
@@ -1105,8 +1087,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
                 let _ = writeln!(out, "suspend fun Connection.{}(){ret} {{", func_name);
             }
             let _ = writeln!(out, "    val stmt = createStatement(\"{sql}\")");
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(&mut out, "    ", i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(&mut out, "    ", *index, param);
             }
         } else if use_multiline_params {
             let _ = writeln!(out, "suspend fun {}(", func_name);
@@ -1118,8 +1100,8 @@ impl CodegenBackend for KotlinR2dbcBackend {
             let _ = writeln!(out, "    val conn = Mono.from(cf.create()).awaitFirst()");
             let _ = writeln!(out, "    try {{");
             let _ = writeln!(out, "        val stmt = conn.createStatement(\"{sql}\")");
-            for (i, param) in params.iter().enumerate() {
-                write_r2dbc_bind(&mut out, "        ", i, param);
+            for (index, param) in &binds {
+                write_r2dbc_bind(&mut out, "        ", *index, param);
             }
         } else {
             let _ = writeln!(out, "suspend fun {}(cf: ConnectionFactory){ret} {{", func_name);

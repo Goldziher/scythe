@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:493fa0c9d728d8bc54ef51d9ac1bbf978f62b68dd0bb79eee7a86c27a45a647e
-Source-Hash: blake3:5f090027729d8c3b0e9c935317232370d7df628ca4deb487704fe9a86056f777
+Content-Hash: blake3:e5a15161ee4e7c43c53f9f30867195d7d89bfe18c5294eb06eef0c8c52481c51
+Source-Hash: blake3:94f85a719cf55ed1bbade534c08600ace1435502b5d894ced00a943c52c97c61
 Schema-Version: v1
 -->
 
@@ -26,7 +26,9 @@ scythe generate [--config <path>] [--allow-output-escape] [--validate-output] [-
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--allow-output-escape` | false | Allow a `[[sql.gen]]` `output` directory to resolve outside the project root (`../` traversal or an absolute path). Without it, such a path is rejected before anything is written |
 | `--validate-output` | false | Validate each target's generated output with the real compiler/linter for its language (`poly`, `tsc`, `javac`, `kotlinc`, `gofmt`, `ruby`, ...). Exits 2, not 1, if any target fails. Off by default -- it shells out to external toolchains that may not be installed |
-| `--strict` | false | Run the `check` query rules over every analyzed query of every `[[sql]]` block before anything is written, and exit 2 (writing nothing) if any reports an error-severity finding. Severities follow `[lint]` in `scythe.toml`. Also `strict = true` under `[scythe]` |
+| `--strict` | false | Run the `check` query rules over every analyzed query of every `[[sql]]` block before anything is written, and exit 2 if any reports an error-severity finding; nothing is written when it does. Rule severities follow `[lint]` exactly as in `scythe check`. Also settable as `strict = true` under `[scythe]` |
+
+`generate` also fails, with or without `--strict`, when a `$N` or `?` placeholder is not bound to any generated parameter (`UNBOUND_PLACEHOLDER`), or when a placeholder's type nothing determines (`UNRESOLVED_TYPE`, for example `WHERE $1 = $2`); `scythe check` reports both as `SC-PARSE02`. An explicit cast on the placeholder (`$1::text`) fixes either.
 
 ### check
 
@@ -42,11 +44,14 @@ scythe check [--config <path>] [--database-url <url>] [--format <fmt>] [--output
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--database-url` | none | Verify inferred types and detect schema drift against a live database. PostgreSQL only. Never read from the environment -- `check` cannot start requiring a database just because `DATABASE_URL` is set |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `-o, --output` | stdout | Write findings to a file |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
 **Exits 2** -- not 1 -- on error-severity findings. See [Exit Codes](#exit-codes).
+`[check] ignore_objects` (globs matched against `schema.name` or the bare name)
+leaves live objects out of the drift comparison; `check` prints how many it
+matched, and zero means a glob matches nothing.
 
 ### lint
 
@@ -62,7 +67,7 @@ scythe lint [--config <path>] [--fix] [--dialect <dialect>] [--database-url <url
 | `--fix` | false | Auto-fix violations where possible |
 | `--dialect` | none | SQL dialect for sqruff rules. No default is declared; sqruff resolves it |
 | `--database-url` | none | Also run the live-database `inspect` checks (PostgreSQL or MySQL/MariaDB) as part of this `lint` run. Opt-in like `check --database-url` -- never read from `$DATABASE_URL` automatically; falls back to `[inspect].database_url` in `scythe.toml` when omitted |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `-o, --output` | stdout | Write reporter output to a file |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
@@ -85,9 +90,9 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
-| `--format` | `human` | `human`, `sarif`, or `json` |
-| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0 |
-| `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0 |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
+| `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0; includes the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
+| `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0; accepts the ids `--list-rules` shows |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 | `-o, --output` | stdout | Write reporter output to a file |
@@ -100,7 +105,7 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 
 Check a live database for operational issues: foreign keys without covering
 indexes, tables carrying policies while RLS is disabled, duplicate indexes.
-PostgreSQL (13 checks) and MySQL/MariaDB (4 checks); any other engine has no
+PostgreSQL (27 checks) and MySQL/MariaDB (4 checks); any other engine has no
 `scythe inspect` driver.
 
 ```bash
@@ -112,7 +117,7 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-checks` | false | Print the check catalog and exit 0 |
 | `--explain <CHECK_ID>` | none | Print a check's rationale and remediation, then exit 0 |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
@@ -121,12 +126,48 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--dialect` | from URL scheme | Engine to target: `postgres`/`postgresql` or `mysql`/`mariadb` |
 
+### snapshot
+
+Write a live PostgreSQL schema as a deterministic DDL file usable as `schema`
+input, for objects the migrations cannot rebuild (extensions, tables another
+tool creates at run time). Reads the catalog directly; `pg_dump` is not needed.
+
+```bash
+scythe snapshot [--database-url <url>] [--schema <name>]... [--exclude-schema <name>]... [--exclude <glob>]... [--comments] [-o <path>] [--check]
+```
+
+The URL resolves from `--database-url`, `$DATABASE_URL`, then
+`$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
+`--exclude` are left out, and so are views that read them (with a warning).
+Objects are written in dependency order (extensions after the ones they
+require; objects that wait for each other are written together, in name order,
+with a warning, and what waits for them follows).
+Foreign tables are written as ordinary tables. Also written: functions and
+procedures, range types, domain
+collations and `NOT VALID` constraints, `OWNED BY`, identity options,
+partitions (`PARTITION BY` / `PARTITION OF`). A skipped foreign key,
+extension, base type, view, invalid index or exclusion constraint is a warning; a table, type, function, index or check constraint that
+needs a type, sequence, function or extension that is not selected or is
+excluded, or a partition whose parent is not selected, is an error. No TLS (as `scythe inspect`).
+Not written: triggers, rules, policies, grants, ownership, exclusion
+constraints, invalid indexes, storage parameters, base types.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--schema` | every user schema | Schema to include (repeatable); an unknown schema is an error |
+| `--exclude-schema` | none | Schema to leave out by exact name (repeatable) |
+| `--exclude` | none | Object-name glob to leave out (repeatable) |
+| `--comments` | false | Also write `COMMENT ON` statements |
+| `-o, --output` | stdout | Write the DDL to a file |
+| `--check` | false | Compare with the `--output` file (line endings ignored) instead of writing; exit 2 when stale, showing the first differing line |
+| `-c, --config` | `scythe.toml` if present | Read `[check] ignore_objects` |
+
 ### fmt
 
 Format SQL files using sqruff.
 
 ```bash
-scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
+scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude <glob>]... [files...]
 ```
 
 | Flag | Default | Description |
@@ -134,20 +175,46 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
 | `--check` | false | Report unformatted files; exit 1 |
 | `--diff` | false | Show unified diff of changes |
 | `--dialect` | none | SQL dialect for formatting rules. No default is declared; sqruff resolves it |
+| `--exclude <GLOB>` | none | Leave files matching the glob untouched; repeatable, adds to `[fmt] exclude`. Resolved relative to the config file's directory. Applies to files named on the command line as well as config-resolved ones |
+
+### Output formats
+
+`check`, `lint`, `audit` and `inspect` share one set of reporters, selected with `--format`:
+
+| Format | Output |
+|--------|--------|
+| `human` | Grouped text (default) |
+| `sarif` | SARIF 2.1.0 for GitHub code scanning |
+| `json` | Flat JSON array of findings |
+| `github` | GitHub Actions workflow commands (`::error file=...,line=...,title=RULE::message`), shown as inline pull-request annotations without a SARIF upload |
+| `junit` | JUnit XML: one `<testsuite>` per file, one `<testcase>` per finding. Errors are `<failure>`, warnings are `<skipped message="warning: ...">`. A run with no findings emits one passing `scythe` test case, so test reports never see an empty file |
+| `gitlab` | GitLab Code Quality JSON (`artifacts:reports:codequality`); errors are `major`, warnings `minor`. The fingerprint does not include the position, so it survives edits that only move a finding |
+| `gcc` (alias `compact`) | `file:line:col: severity: message [RULE]`, one line per finding, for editors and `errorformat` |
+
+`github`, `junit`, `gitlab` and `gcc` print paths relative to the working directory, so run `scythe`
+from the repository root in CI for annotations to land on the right file. GitHub displays at most
+10 error and 10 warning annotations per step (50 per job); the rest stay in the step log.
+
+A finding without a line is reported at line 1 (column 1); a finding without a file (every `inspect`
+finding) is attributed to `<unknown>`, and `github` emits it as a run-level annotation.
 
 ### migrate
 
-Convert a sqlc project to scythe format.
+Apply and track database migrations (PostgreSQL), or convert a sqlc project.
 
 ```bash
-scythe migrate [sqlc_config]
+scythe migrate apply [--dry-run] [--audit] [--allow-out-of-order]  # Run pending files
+scythe migrate status [--format json]   # applied / baselined / pending / changed / missing
+scythe migrate baseline [VERSION]       # Record files as applied without running them
+scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs files on disk
+scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Reads sqlc config (v1 or v2), converts annotations, generates `scythe.toml`.
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. No TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected.
 
 ## Exit Codes
 
-`check`, `lint`, `audit` and `inspect` separate "your SQL has problems" from "scythe
+`check`, `lint`, `audit`, `inspect`, `snapshot --check` and `migrate` separate "your SQL has problems" from "scythe
 could not run", because CI needs to tell them apart: a findings failure is the
 tool working, while an operational failure means the check never happened and
 must not be mistaken for a clean run.
@@ -156,9 +223,9 @@ must not be mistaken for a clean run.
 |------|---------|
 | 0 | Success -- no error-severity findings, or `--exit-zero` was passed |
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
-| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`) |
+| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); a stale file under `snapshot --check`; applied-migration drift, out-of-order file or `--audit` findings (`migrate`) |
 
-`--exit-zero` collapses 2 to 0. It does not affect 1: an operational failure is
+`--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `snapshot` and `migrate` have no such flag, so a stale `snapshot --check` always exits 2. It does not affect 1: an operational failure is
 still a failure.
 
 ## Examples
@@ -175,6 +242,8 @@ scythe audit --explain SC-SEC01          # Why a rule exists, and its CWE refs
 scythe inspect "$DB_URL"                 # Operational health of a live database
 scythe fmt --check                       # CI formatting check
 scythe fmt --diff                        # Preview formatting changes
+scythe migrate apply --dry-run           # Preview pending migrations
+scythe migrate verify                    # Detect edited applied migrations
 scythe migrate sqlc.yaml                 # Migrate from sqlc
 ```
 

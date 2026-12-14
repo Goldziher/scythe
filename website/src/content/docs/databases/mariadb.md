@@ -113,6 +113,9 @@ MariaDB uses `?` positional placeholders, same as MySQL:
 SELECT id, name FROM users WHERE id = ?;
 ```
 
+A `$1` written as a placeholder is rejected with an error naming the query and the position, since
+MariaDB's lexer reads it as an identifier.
+
 ## Notes
 
 - **Native UUID** -- MariaDB 10.7+ has a native `UUID` type stored as 16 bytes internally. Scythe maps this to the `uuid` neutral type, unlike MySQL where `CHAR(36)` maps to `string`.

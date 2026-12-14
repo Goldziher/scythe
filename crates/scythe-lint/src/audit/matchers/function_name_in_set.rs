@@ -18,11 +18,12 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{Expr, ObjectName, Statement, Visit, Visitor};
 
+use super::function_calls::{function_list, last_segment};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 pub fn match_function_name_in_set(ctx: &LintContext<'_>, args: &toml::Table) -> Vec<MatcherHit> {
-    let functions = read_function_list(args);
+    let functions = function_list(args, "functions");
     if functions.is_empty() {
         return Vec::new();
     }
@@ -40,22 +41,6 @@ pub fn match_function_name_in_set(ctx: &LintContext<'_>, args: &toml::Table) -> 
         .collect()
 }
 
-/// Read `matcher_args.functions` as a list of lowercase strings.
-fn read_function_list(args: &toml::Table) -> Vec<String> {
-    args.get("functions")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn last_name_segment(name: &ObjectName) -> Option<String> {
-    name.0.last().and_then(|p| p.as_ident().map(|i| i.value.clone()))
-}
-
 struct Collector<'a> {
     functions: &'a [String],
     hits: Vec<String>,
@@ -69,20 +54,20 @@ impl Visitor for Collector<'_> {
     }
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-        if let Some(last) = last_name_segment(relation)
-            && self.functions.iter().any(|d| d.eq_ignore_ascii_case(&last))
+        if let Some(last) = last_segment(relation)
+            && self.functions.iter().any(|d| d.eq_ignore_ascii_case(last))
         {
-            self.hits.push(last);
+            self.hits.push(last.to_string());
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         if let Expr::Function(func) = expr
-            && let Some(last) = last_name_segment(&func.name)
-            && self.functions.iter().any(|d| d.eq_ignore_ascii_case(&last))
+            && let Some(last) = last_segment(&func.name)
+            && self.functions.iter().any(|d| d.eq_ignore_ascii_case(last))
         {
-            self.hits.push(last);
+            self.hits.push(last.to_string());
         }
         ControlFlow::Continue(())
     }
@@ -149,14 +134,7 @@ mod tests {
     fn fires_on_dangerous_function() {
         let sql = "SELECT pg_read_file('/etc/passwd')";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert_eq!(hits.len(), 1);
@@ -167,14 +145,7 @@ mod tests {
     fn case_insensitive_match() {
         let sql = "SELECT PG_READ_FILE('/etc/passwd')";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert_eq!(hits.len(), 1);
@@ -187,14 +158,7 @@ mod tests {
     fn fires_on_function_in_from_position() {
         let sql = "SELECT * FROM dblink('dbname=x','SELECT 1') AS t(a int)";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["dblink"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert_eq!(hits.len(), 1);
@@ -207,14 +171,7 @@ mod tests {
     fn fires_on_pg_ls_dir_in_from_position() {
         let sql = "SELECT * FROM pg_ls_dir('/etc')";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["pg_ls_dir"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert_eq!(hits.len(), 1);
@@ -228,14 +185,7 @@ mod tests {
     fn no_match_when_from_position_function_not_in_set() {
         let sql = "SELECT * FROM generate_series(1, 10)";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["dblink", "pg_ls_dir"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert!(hits.is_empty());
@@ -245,14 +195,7 @@ mod tests {
     fn no_match_when_function_not_in_set() {
         let sql = "SELECT now()";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert!(hits.is_empty());

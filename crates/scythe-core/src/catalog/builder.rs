@@ -3,6 +3,7 @@ use ahash::{AHashMap, AHashSet};
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 
+use super::identity::ReturnIdentity;
 use super::{
     Catalog, Column, CompositeField, CompositeType, DomainDef, EnumType, Function, FunctionArgument,
     FunctionArgumentMode, FunctionResultColumn, FunctionReturn, Table, ViewKind,
@@ -51,13 +52,17 @@ impl CatalogObjectName {
     }
 }
 
-/// Whether an inspected relation is a base table or a view.
+/// Whether a relation is a base table, a view or a materialized view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelationKind {
     /// A base table.
     Table,
     /// A view.
     View,
+    /// A PostgreSQL materialized view, which is stored like a table and has
+    /// its system columns. The DuckDB and SQLite inspectors never report one:
+    /// neither engine has them.
+    MaterializedView,
 }
 
 /// The persistence mode reported for a generated column.
@@ -147,6 +152,15 @@ impl RelationDefinition {
         Self {
             name,
             kind: RelationKind::View,
+            columns,
+        }
+    }
+
+    /// Construct a materialized view definition.
+    pub fn materialized_view(name: CatalogObjectName, columns: Vec<ColumnDefinition>) -> Self {
+        Self {
+            name,
+            kind: RelationKind::MaterializedView,
             columns,
         }
     }
@@ -335,7 +349,10 @@ impl CatalogBuilder {
         self
     }
 
-    /// Register the ordered schemas used to resolve unqualified object names.
+    /// Register the ordered schemas used to resolve unqualified object names
+    /// in the catalog this builder constructs. It does not affect
+    /// [`Catalog::from_ddl`]: schema files replay with no path of their own,
+    /// then the `SET search_path` statements they contain.
     #[must_use]
     pub fn search_path<I, S>(mut self, schemas: I) -> Self
     where
@@ -391,9 +408,10 @@ impl CatalogBuilder {
             dialect: self.dialect,
             engine: normalize_optional_engine(self.engine)?,
             search_path: normalize_search_path(self.search_path)?,
+            dropped_schemas: AHashSet::new(),
             views: AHashMap::new(),
+            view_dependencies: AHashMap::new(),
             relation_names: AHashMap::new(),
-            relation_kinds: AHashMap::new(),
             raw_column_types: AHashMap::new(),
             generated_column_kinds: AHashMap::new(),
             enum_names: AHashMap::new(),
@@ -446,22 +464,18 @@ fn add_functions(catalog: &mut Catalog, definitions: Vec<FunctionDefinition>) ->
                     .collect::<Result<Vec<_>, ScytheError>>()?,
             },
         };
-        let function = Function { arguments, return_type };
-        let overloads = catalog.functions.entry(key.clone()).or_default();
-        let signature = function
-            .arguments
+        let identities = arguments
             .iter()
-            .filter(|argument| argument.mode != FunctionArgumentMode::Out)
-            .map(|argument| argument.sql_type.as_str())
-            .collect::<Vec<_>>();
-        if overloads.iter().any(|existing| {
-            existing
-                .arguments
-                .iter()
-                .filter(|argument| argument.mode != FunctionArgumentMode::Out)
-                .map(|argument| argument.sql_type.as_str())
-                .eq(signature.iter().copied())
-        }) {
+            .map(|argument| catalog.declared_type_identity(&argument.sql_type))
+            .collect();
+        let return_identity =
+            ReturnIdentity::declared(&return_type, |sql_type| catalog.declared_type_identity(sql_type));
+        let function = Function::with_identities(arguments, return_type, identities, return_identity);
+        let overloads = catalog.functions.entry(key.clone()).or_default();
+        if overloads
+            .iter()
+            .any(|existing| existing.input_identity == function.input_identity)
+        {
             return Err(duplicate_error("function signature", &key));
         }
         overloads.push(function);
@@ -503,16 +517,22 @@ fn add_relations(catalog: &mut Catalog, definitions: Vec<RelationDefinition>) ->
 
         catalog.tables.insert(
             key.clone(),
-            Table {
-                columns,
-                raw_name: definition.name.name.clone(),
+            match definition.kind {
+                RelationKind::Table => Table::base(columns, definition.name.name.clone(), true),
+                RelationKind::View => Table::view(columns, definition.name.name.clone(), false),
+                RelationKind::MaterializedView => Table::view(columns, definition.name.name.clone(), true),
             },
         );
         catalog.relation_names.insert(key.clone(), definition.name);
-        if definition.kind == RelationKind::View {
-            catalog.views.insert(key.clone(), ViewKind::Plain);
+        match definition.kind {
+            RelationKind::Table => {}
+            RelationKind::View => {
+                catalog.views.insert(key.clone(), ViewKind::Plain);
+            }
+            RelationKind::MaterializedView => {
+                catalog.views.insert(key.clone(), ViewKind::Materialized);
+            }
         }
-        catalog.relation_kinds.insert(key.clone(), definition.kind);
         catalog.raw_column_types.insert(key.clone(), raw_types);
         if !generated_kinds.is_empty() {
             catalog.generated_column_kinds.insert(key, generated_kinds);
@@ -623,12 +643,105 @@ fn duplicate_error(object_kind: &str, key: &str) -> ScytheError {
 mod tests {
     use crate::catalog::{
         Catalog, CatalogBuilder, CatalogObjectName, ColumnDefinition, CompositeDefinition, CompositeFieldDefinition,
-        DomainDefinition, EnumDefinition, GeneratedColumnKind, RelationDefinition, RelationKind,
+        DomainDefinition, EnumDefinition, FunctionArgumentDefinition, FunctionDefinition, FunctionReturnDefinition,
+        GeneratedColumnKind, RelationDefinition, RelationKind,
     };
     use crate::dialect::SqlDialect;
 
+    #[test]
+    fn should_register_an_inspected_materialized_view_so_it_can_be_dropped_as_one() {
+        let build = || {
+            CatalogBuilder::new(SqlDialect::PostgreSQL)
+                .relation(RelationDefinition::materialized_view(
+                    CatalogObjectName::new("rollup"),
+                    vec![ColumnDefinition::new("id", "INTEGER", false)],
+                ))
+                .build()
+                .expect("valid inspected catalog")
+        };
+
+        let mut wrong_kind = build();
+        let refused = wrong_kind.drop_relations(None, "table", &[object_name("rollup")], false, false);
+        assert!(refused.is_err());
+        assert!(wrong_kind.get_table("rollup").is_some());
+
+        let mut right_kind = build();
+        right_kind
+            .drop_relations(
+                Some(super::ViewKind::Materialized),
+                "materialized view",
+                &[object_name("rollup")],
+                false,
+                false,
+            )
+            .expect("an inspected materialized view drops as a materialized view");
+        assert!(right_kind.get_table("rollup").is_none());
+    }
+
+    fn object_name(name: &str) -> sqlparser::ast::ObjectName {
+        sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new(name)])
+    }
+
     fn id_column() -> ColumnDefinition {
         ColumnDefinition::new("id", "INTEGER", false).primary_key()
+    }
+
+    fn overload(argument_type: &str) -> FunctionDefinition {
+        FunctionDefinition::new(
+            CatalogObjectName::qualified("public", "slugify"),
+            vec![FunctionArgumentDefinition::new(argument_type)],
+            FunctionReturnDefinition::Scalar("text".to_string()),
+        )
+    }
+
+    #[test]
+    fn should_reject_function_overloads_with_the_same_input_identity() {
+        let error = CatalogBuilder::new(SqlDialect::PostgreSQL)
+            .function(overload("varchar(10)"))
+            .function(overload("varchar"))
+            .build()
+            .expect_err("varchar(10) and varchar are one argument type");
+
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate function signature `public.slugify`")
+        );
+    }
+
+    #[test]
+    fn should_accept_function_overloads_with_distinct_input_identities() {
+        let catalog = CatalogBuilder::new(SqlDialect::PostgreSQL)
+            .function(overload("varchar"))
+            .function(overload("text"))
+            .build()
+            .expect("varchar and text are distinct argument types");
+
+        assert_eq!(catalog.functions.get("public.slugify").map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn should_identify_a_function_argument_type_the_catalog_defines_by_its_resolved_key() {
+        let build = |second: &str| {
+            CatalogBuilder::new(SqlDialect::PostgreSQL)
+                .search_path(["app"])
+                .enum_type(EnumDefinition::new(
+                    CatalogObjectName::qualified("app", "mood"),
+                    vec!["ok".to_string()],
+                ))
+                .function(overload("mood"))
+                .function(overload(second))
+                .build()
+        };
+
+        let error = build("app.mood").expect_err("mood and app.mood are one argument type");
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate function signature `public.slugify`")
+        );
+        let catalog = build("mood[]").expect("an array of mood is another argument type");
+        assert_eq!(catalog.functions.get("public.slugify").map(Vec::len), Some(2));
     }
 
     #[test]

@@ -23,7 +23,7 @@
 //!
 //! One function per **host literal form** lives here, not one per backend, because the
 //! literal form -- not the driver -- determines what needs escaping. Every function takes
-//! the already-cleaned SQL text (post `clean_sql`/`clean_sql_oneline`/placeholder rewriting)
+//! the already-cleaned SQL text (post `clean_sql_dialect`/`clean_sql_oneline_dialect`/placeholder rewriting)
 //! and returns text safe to splice verbatim between that host form's delimiters. None of
 //! them touch delimiters themselves except [`rust_raw_string_literal`], which must choose
 //! its own delimiter width.
@@ -59,14 +59,16 @@ pub fn escape_kotlin_string(sql: &str) -> String {
 ///
 /// Ruby double-quoted strings interpolate on `#{expression}`; SQL text containing that
 /// sequence would otherwise splice an in-scope variable's value into the query the same
-/// way Kotlin's `$name` does. Ruby double-quoted strings freely contain literal newlines
-/// and tabs, so only backslash, the closing quote, and a literal `#{` need escaping.
+/// way Kotlin's `$name` does. Ruby also interpolates `#$gvar`, `#@ivar` and `#@@cvar`
+/// (SQL such as `a #$1` or `a #@x`). Ruby double-quoted strings freely contain literal
+/// newlines and tabs, so only backslash, the closing quote, and a `#` followed by `{`,
+/// `$` or `@` need escaping.
 ///
 /// Used by `ruby-pg`, `ruby-sqlite3`, `ruby-mysql2`, `ruby-oci8`, `ruby-trilogy`, and
 /// `ruby-tiny-tds` (on the raw SQL text, before that backend's own `#{client.escape(...)}`
 /// parameter interpolations are spliced in -- see that backend for why order matters there).
 pub fn escape_ruby_double_quoted(sql: &str) -> String {
-    escape_interpolating_double_quoted(sql, '#')
+    escape_interpolating_double_quoted(sql, '#', |next| matches!(next, '{' | '$' | '@'))
 }
 
 /// Escape SQL text for splicing into an Elixir double-quoted `"..."` string literal.
@@ -75,21 +77,22 @@ pub fn escape_ruby_double_quoted(sql: &str) -> String {
 /// Used by `elixir-postgrex`, `elixir-ecto`, `elixir-myxql`, `elixir-exqlite`, `elixir-tds`,
 /// and `elixir-jamdb`.
 pub fn escape_elixir_double_quoted(sql: &str) -> String {
-    escape_interpolating_double_quoted(sql, '#')
+    escape_interpolating_double_quoted(sql, '#', |next| next == '{')
 }
 
-/// Shared implementation for host literals that interpolate on `<marker>{expression}`
-/// (Ruby and Elixir both use `#{...}`). Escapes backslash, the closing double quote, and
-/// the two-character interpolation opener; leaves literal newlines and tabs untouched,
+/// Shared implementation for host literals that interpolate on `<marker>` followed by an
+/// opener (Ruby and Elixir both use `#{...}`; `opens_interpolation` says which characters
+/// after the marker start one). Escapes backslash, the closing double quote, and
+/// the interpolation opener; leaves literal newlines and tabs untouched,
 /// since both hosts permit them unescaped inside a double-quoted string.
-fn escape_interpolating_double_quoted(sql: &str, marker: char) -> String {
+fn escape_interpolating_double_quoted(sql: &str, marker: char, opens_interpolation: impl Fn(char) -> bool) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            c if c == marker && chars.peek() == Some(&'{') => {
+            c if c == marker && chars.peek().is_some_and(|&next| opens_interpolation(next)) => {
                 out.push('\\');
                 out.push(marker);
             }
@@ -122,7 +125,7 @@ pub fn escape_php_single_quoted(sql: &str) -> String {
 ///
 /// Java string literals do not interpolate, but a raw newline, backslash, or double quote
 /// each either fails to compile or changes what the database receives. Used by `java-jdbc`
-/// and `java-r2dbc`, both of which pre-flatten SQL to one line via `clean_sql_oneline`, but
+/// and `java-r2dbc`, both of which pre-flatten SQL to one line via `clean_sql_oneline_dialect`, but
 /// the newline/tab/carriage-return escapes here make the function correct independent of
 /// that upstream choice.
 pub fn escape_java_string(sql: &str) -> String {
@@ -194,8 +197,8 @@ pub fn escape_python_triple_double(sql: &str) -> String {
 /// #201). Doubling `%` to `%%` is the driver's own escape for a literal percent, identical
 /// to Python's own `%` operator.
 ///
-/// Callers MUST run this over the *raw* SQL text -- after `clean_sql`/
-/// `clean_sql_with_optional`, before [`crate::backends::rewrite_pg_placeholders`] rewrites
+/// Callers MUST run this over the *raw* SQL text -- after `clean_sql_dialect`/
+/// `clean_sql_with_optional_dialect`, before [`crate::backends::rewrite_placeholders`] rewrites
 /// placeholders to their `%`-paramstyle form. Doing it in the other order would double the
 /// `%` in every placeholder this function's caller is about to emit (`%(id)s` becomes
 /// `%%(id)s`, which the driver then reads as a literal percent followed by literal text
@@ -293,6 +296,9 @@ mod tests {
             "$var",
             "${x}",
             "#{x}",
+            "#$1",
+            "#@x",
+            "#@@x",
             "`backtick`",
             "single'quote",
             "double\"quote",
@@ -418,7 +424,23 @@ mod tests {
         assert!(!escaped.contains("marker-#{") && escaped.starts_with("literal-\\#{"));
     }
 
-    /// A `#` not immediately followed by `{` is not an interpolation opener and must pass
+    #[test]
+    fn ruby_escape_neutralizes_global_and_instance_variable_interpolation() {
+        for (input, expected) in [
+            ("SELECT a #$1 FROM t", "SELECT a \\#$1 FROM t"),
+            ("SELECT a #@x FROM t", "SELECT a \\#@x FROM t"),
+            ("SELECT a #@@x FROM t", "SELECT a \\#@@x FROM t"),
+        ] {
+            assert_eq!(escape_ruby_double_quoted(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn elixir_escape_leaves_hash_dollar_and_hash_at_alone() {
+        assert_eq!(escape_elixir_double_quoted("a #$1 #@x"), "a #$1 #@x");
+    }
+
+    /// A `#` not immediately followed by `{`, `$` or `@` is not an interpolation opener and must pass
     /// through unescaped, e.g. an ordinary `#` in a comment-like SQL fragment.
     #[test]
     fn ruby_escape_leaves_bare_hash_alone() {

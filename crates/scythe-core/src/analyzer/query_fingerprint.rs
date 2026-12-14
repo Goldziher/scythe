@@ -88,6 +88,8 @@ impl AnalyzedQuery {
     ///   `"exec"`, ...) -- already a stable, tested contract, since
     ///   `@returns :one` annotations parse through the exact inverse of
     ///   this `Display` impl.
+    /// - The row type name declared with `@row`, when there is one: it
+    ///   renames the generated row type every caller imports.
     /// - Each parameter's name and resolved (`neutral_type`) type, **in
     ///   positional order** -- positional order is semantic and is never
     ///   sorted. The name participates because backends emit it as the
@@ -106,6 +108,9 @@ impl AnalyzedQuery {
     ///   `neutral_type` carries only that name, so before the field list
     ///   participated the two hashed identically and every drift check
     ///   reported the generated row type as current (#172).
+    ///
+    /// - Each `-- @variants` declaration: its name and its options in order,
+    ///   which are the generated argument's name and its allowed values.
     ///
     /// [`QueryCommand`]: crate::parser::QueryCommand
     ///
@@ -132,6 +137,30 @@ impl AnalyzedQuery {
         I: IntoIterator<Item = &'a AnalyzedQuery>,
     {
         let canonical = canonical_form(queries);
+        let digest = Sha256::digest(canonical.as_bytes());
+        let hex: String = digest[..TRUNCATED_BYTES].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{QUERY_FINGERPRINT_ALGORITHM_TAG}:{hex}")
+    }
+
+    /// Fingerprint of one module of a per-file layout: the fingerprint of the whole query set
+    /// (`set_fingerprint`, from [`fingerprint_set`](Self::fingerprint_set)) together with the
+    /// queries `assigned` to the module.
+    ///
+    /// [`fingerprint_set`](Self::fingerprint_set) ignores which file a query came from, so two
+    /// query files that swap their contents leave it unchanged although each module would now
+    /// export the other's functions. Folding the assigned queries in moves the module's
+    /// fingerprint whenever the assignment does, and still moves it when any query of the set
+    /// changes.
+    #[must_use]
+    pub fn fingerprint_module<'a, I>(set_fingerprint: &str, assigned: I) -> String
+    where
+        I: IntoIterator<Item = &'a AnalyzedQuery>,
+    {
+        let canonical = format!(
+            "module\t{}\n{}",
+            escape_field(set_fingerprint),
+            canonical_form(assigned)
+        );
         let digest = Sha256::digest(canonical.as_bytes());
         let hex: String = digest[..TRUNCATED_BYTES].iter().map(|b| format!("{b:02x}")).collect();
         format!("{QUERY_FINGERPRINT_ALGORITHM_TAG}:{hex}")
@@ -163,6 +192,12 @@ where
             query.columns.len()
         ));
 
+        // Emitted only when `@row` is declared, for the same reason as the nested-struct lines
+        // below: every query without one keeps its previous canonical form.
+        if let Some(row_name) = &query.row_name {
+            lines.push(format!("row\t{name}\t{}", escape_field(row_name)));
+        }
+
         for (idx, param) in query.params.iter().enumerate() {
             lines.push(param_line(&name, idx, param));
         }
@@ -180,6 +215,17 @@ where
             for (field_idx, field) in nested.fields.iter().enumerate() {
                 lines.push(nested_field_line(&name, idx, field_idx, field));
             }
+        }
+
+        // Like the nested-struct lines, emitted only for a query that declares
+        // variants: they change the generated signature and the SQL it selects.
+        for spec in &query.variants {
+            let options: Vec<String> = spec.options.iter().map(|option| escape_field(option)).collect();
+            lines.push(format!(
+                "variant\t{name}\t{}\t{}",
+                escape_field(&spec.name),
+                options.join("|")
+            ));
         }
 
         let mut composites: Vec<&CompositeInfo> = query.composites.iter().collect();
@@ -350,6 +396,44 @@ mod tests {
         assert_ne!(
             AnalyzedQuery::fingerprint_set([&a]),
             AnalyzedQuery::fingerprint_set([&b])
+        );
+    }
+
+    #[test]
+    fn test_module_fingerprint_follows_the_assignment_of_queries_to_the_module() {
+        let users = analyzed("-- @name GetUser\n-- @returns :one\nSELECT id FROM users WHERE id = $1;");
+        let names = analyzed("-- @name GetName\n-- @returns :one\nSELECT name FROM users WHERE id = $1;");
+        let set = AnalyzedQuery::fingerprint_set([&users, &names]);
+
+        let first = AnalyzedQuery::fingerprint_module(&set, [&users]);
+        let second = AnalyzedQuery::fingerprint_module(&set, [&names]);
+
+        assert_ne!(first, second, "a module holding other queries has another fingerprint");
+        assert_eq!(first, AnalyzedQuery::fingerprint_module(&set, [&users]));
+        assert_ne!(
+            first,
+            AnalyzedQuery::fingerprint_module(&AnalyzedQuery::fingerprint_set([&users]), [&users]),
+            "a change elsewhere in the query set still moves every module"
+        );
+        assert!(first.starts_with("q1:"), "{first}");
+    }
+
+    #[test]
+    fn test_row_name_participates_in_the_fingerprint() {
+        let plain = analyzed("-- @name GetUser\n-- @returns :one\nSELECT id FROM users WHERE id = $1;");
+        let named =
+            analyzed("-- @name GetUser\n-- @returns :one\n-- @row UserRow\nSELECT id FROM users WHERE id = $1;");
+        let renamed =
+            analyzed("-- @name GetUser\n-- @returns :one\n-- @row AccountRow\nSELECT id FROM users WHERE id = $1;");
+
+        assert_eq!(named.row_name.as_deref(), Some("UserRow"));
+        assert_ne!(
+            AnalyzedQuery::fingerprint_set([&plain]),
+            AnalyzedQuery::fingerprint_set([&named])
+        );
+        assert_ne!(
+            AnalyzedQuery::fingerprint_set([&named]),
+            AnalyzedQuery::fingerprint_set([&renamed])
         );
     }
 
@@ -618,6 +702,34 @@ mod tests {
 
         assert!(query.nested_structs.is_empty(), "guard: no nested structs here");
         assert_eq!(AnalyzedQuery::fingerprint_set([&query]), "q1:b3ea4a697b34db86");
+    }
+
+    #[test]
+    fn test_variant_options_participate_in_the_fingerprint() {
+        let variants = |options: &str| {
+            analyzed(&format!(
+                "-- @name ListUsers\n-- @returns :many\n-- @variants order = {options}\n\
+                 SELECT id FROM users ORDER BY {{{{order}}}};"
+            ))
+        };
+        let base = variants("id | email");
+
+        assert_eq!(
+            AnalyzedQuery::fingerprint_set([&base]),
+            AnalyzedQuery::fingerprint_set([&variants("id | email")])
+        );
+        assert_ne!(
+            AnalyzedQuery::fingerprint_set([&base]),
+            AnalyzedQuery::fingerprint_set([&variants("id | name")]),
+            "an option change rewrites the generated argument type and the SQL table"
+        );
+        assert_ne!(
+            AnalyzedQuery::fingerprint_set([&base]),
+            AnalyzedQuery::fingerprint_set([&analyzed(
+                "-- @name ListUsers\n-- @returns :many\nSELECT id FROM users ORDER BY id;"
+            )]),
+            "declaring variants changes the generated signature"
+        );
     }
 
     #[test]

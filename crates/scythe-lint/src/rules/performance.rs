@@ -8,6 +8,18 @@ use crate::types::*;
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 
+/// SC-P01: `ORDER BY` on a query whose own `LIMIT` / `FETCH` is absent.
+///
+/// The rule is silent when every row source of the query is bounded, because
+/// the sort then sees a limited number of rows regardless. A source is
+/// bounded when it is a CTE or derived table that has a `LIMIT` (or
+/// `FETCH FIRST`), is an aggregate without `GROUP BY` (one row), or reads
+/// only bounded sources itself (set operations need both sides bounded). A
+/// join of bounded sources is bounded by the product of their limits. Table
+/// functions, plain tables and a recursive CTE's own reference are never
+/// bounded. `LIMIT ALL`, `LIMIT NULL` and a bare `OFFSET` are not limits, and
+/// a window `count(*) OVER ()` does not collapse the rows the way an
+/// aggregate does.
 pub struct OrderWithoutLimit;
 
 impl LintRule for OrderWithoutLimit {
@@ -30,8 +42,8 @@ impl LintRule for OrderWithoutLimit {
     fn check_query(&self, ctx: &LintContext<'_>) -> Vec<Violation> {
         if let Statement::Query(query) = ctx.stmt
             && query.order_by.is_some()
-            && query.limit_clause.is_none()
-            && query.fetch.is_none()
+            && !has_row_limit(query)
+            && !query_is_bounded(query, &[])
         {
             return vec![Violation {
                 rule_id: Cow::Borrowed(self.id()),
@@ -41,6 +53,133 @@ impl LintRule for OrderWithoutLimit {
         }
         Vec::new()
     }
+}
+
+// CTEs visible to a query, in declaration order, keyed by lower-cased name.
+type Scope<'a> = [(String, &'a Query)];
+
+const AGGREGATE_FUNCTIONS: &[&str] = &[
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "array_agg",
+    "string_agg",
+    "json_agg",
+    "jsonb_agg",
+    "json_object_agg",
+    "jsonb_object_agg",
+    "bool_and",
+    "bool_or",
+    "every",
+    "stddev",
+    "variance",
+];
+
+fn query_is_bounded<'a>(query: &'a Query, outer: &Scope<'a>) -> bool {
+    if has_row_limit(query) {
+        return true;
+    }
+    let mut scope = outer.to_vec();
+    if let Some(with) = &query.with {
+        scope.extend(
+            with.cte_tables
+                .iter()
+                .map(|cte| (cte.alias.name.value.to_lowercase(), &*cte.query)),
+        );
+    }
+    set_expr_is_bounded(&query.body, &scope)
+}
+
+// Whether the query caps its own row count. `LIMIT ALL` and `LIMIT NULL`
+// both mean "no limit", and an `OFFSET` alone caps nothing.
+fn has_row_limit(query: &Query) -> bool {
+    query.fetch.is_some()
+        || match &query.limit_clause {
+            Some(LimitClause::LimitOffset { limit: Some(limit), .. } | LimitClause::OffsetCommaLimit { limit, .. }) => {
+                !is_null_literal(limit)
+            }
+            _ => false,
+        }
+}
+
+fn is_null_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(ValueWithSpan { value: Value::Null, .. }))
+}
+
+fn set_expr_is_bounded<'a>(set_expr: &'a SetExpr, scope: &Scope<'a>) -> bool {
+    match set_expr {
+        SetExpr::Select(select) => select_is_bounded(select, scope),
+        SetExpr::Query(query) => query_is_bounded(query, scope),
+        SetExpr::SetOperation { left, right, .. } => {
+            set_expr_is_bounded(left, scope) && set_expr_is_bounded(right, scope)
+        }
+        SetExpr::Values(_) => true,
+        _ => false,
+    }
+}
+
+fn select_is_bounded<'a>(select: &'a Select, scope: &Scope<'a>) -> bool {
+    // T-SQL `TOP n` caps rows like `LIMIT`; `TOP n PERCENT` scales with the table.
+    select.top.as_ref().is_some_and(|top| !top.percent)
+        || is_ungrouped_aggregate(select)
+        || (!select.from.is_empty() && select.from.iter().all(|twj| table_with_joins_is_bounded(twj, scope)))
+}
+
+fn is_ungrouped_aggregate(select: &Select) -> bool {
+    let ungrouped = match &select.group_by {
+        GroupByExpr::Expressions(exprs, modifiers) => exprs.is_empty() && modifiers.is_empty(),
+        GroupByExpr::All(_) => false,
+    };
+    ungrouped
+        && select.projection.iter().any(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => is_aggregate_call(expr),
+            _ => false,
+        })
+}
+
+fn is_aggregate_call(expr: &Expr) -> bool {
+    let Expr::Function(function) = expr else {
+        return false;
+    };
+    function.over.is_none()
+        && function
+            .name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .is_some_and(|ident| AGGREGATE_FUNCTIONS.contains(&ident.value.to_lowercase().as_str()))
+}
+
+fn table_with_joins_is_bounded<'a>(twj: &'a TableWithJoins, scope: &Scope<'a>) -> bool {
+    table_factor_is_bounded(&twj.relation, scope)
+        && twj
+            .joins
+            .iter()
+            .all(|join| table_factor_is_bounded(&join.relation, scope))
+}
+
+fn table_factor_is_bounded<'a>(factor: &'a TableFactor, scope: &Scope<'a>) -> bool {
+    match factor {
+        TableFactor::Table { name, .. } => {
+            cte_position(name, scope).is_some_and(|index| query_is_bounded(scope[index].1, &scope[..index]))
+        }
+        TableFactor::Derived { subquery, .. } => query_is_bounded(subquery, scope),
+        TableFactor::NestedJoin { table_with_joins, .. } => table_with_joins_is_bounded(table_with_joins, scope),
+        _ => false,
+    }
+}
+
+// Index of the innermost CTE a bare table name refers to. A CTE only sees
+// the ones declared before it, so a recursive CTE's self-reference does not
+// resolve and counts as unbounded.
+fn cte_position(name: &ObjectName, scope: &Scope<'_>) -> Option<usize> {
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    let wanted = part.as_ident()?.value.to_lowercase();
+    scope.iter().rposition(|(cte_name, _)| *cte_name == wanted)
 }
 
 pub struct LikeStartsWithWildcard;
@@ -231,14 +370,14 @@ mod tests {
         analyzed: &'a scythe_core::analyzer::AnalyzedQuery,
         catalog: &'a Catalog,
     ) -> LintContext<'a> {
-        LintContext {
-            sql: &query.sql,
-            stmt: &query.stmt,
+        LintContext::new(
+            &query.sql,
+            &query.stmt,
             analyzed,
             catalog,
-            annotations: &query.annotations,
-            dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-        }
+            &query.annotations,
+            scythe_core::dialect::SqlDialect::PostgreSQL,
+        )
     }
 
     #[test]
@@ -262,6 +401,86 @@ mod tests {
         let ctx = make_ctx(&q, &a, &cat);
         let v = OrderWithoutLimit.check_query(&ctx);
         assert!(v.is_empty());
+    }
+
+    fn order_without_limit_count(select: &str) -> usize {
+        let cat = make_catalog();
+        let q = parse_query(&format!("-- @name Q\n-- @returns :many\n{select}")).unwrap();
+        let a = analyzer::analyze(&cat, &q).unwrap();
+        let ctx = make_ctx(&q, &a, &cat);
+        OrderWithoutLimit.check_query(&ctx).len()
+    }
+
+    #[test]
+    fn order_without_limit_silent_when_every_source_is_bounded() {
+        for sql in [
+            "WITH recent AS (SELECT id, email FROM users ORDER BY name DESC LIMIT 10) SELECT id, email FROM recent ORDER BY email;",
+            "WITH recent AS (SELECT id, email FROM users ORDER BY name FETCH FIRST 10 ROWS ONLY) SELECT id FROM recent ORDER BY id;",
+            "SELECT id FROM (SELECT id FROM users ORDER BY name LIMIT 5) sub ORDER BY id;",
+            "WITH c AS (SELECT count(*) AS n FROM users) SELECT n FROM c ORDER BY n;",
+            "WITH a AS (SELECT id FROM users LIMIT 5), b AS (SELECT id FROM a) SELECT id FROM b ORDER BY id;",
+            "WITH a AS (SELECT id FROM users LIMIT 5), b AS (SELECT id FROM users LIMIT 3) SELECT a.id FROM a JOIN b ON b.id = a.id ORDER BY a.id;",
+            "WITH a AS (SELECT id FROM users LIMIT 5), b AS (SELECT id FROM users LIMIT 3) SELECT id FROM (SELECT id FROM a UNION ALL SELECT id FROM b) u ORDER BY id;",
+            "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5 LIMIT 5) SELECT n FROM t ORDER BY n;",
+            "SELECT count(*) AS n FROM users ORDER BY n;",
+            "SELECT id FROM users ORDER BY id LIMIT 10;",
+        ] {
+            assert_eq!(order_without_limit_count(sql), 0, "unexpected SC-P01 for: {sql}");
+        }
+    }
+
+    #[test]
+    fn order_without_limit_fires_when_a_source_is_unbounded() {
+        for sql in [
+            "WITH u AS (SELECT id, email FROM users) SELECT id FROM u ORDER BY id;",
+            "WITH r AS (SELECT id FROM users LIMIT 5) SELECT users.id FROM users JOIN r ON r.id = users.id ORDER BY users.id;",
+            "WITH c AS (SELECT name, count(*) AS n FROM users GROUP BY name) SELECT n FROM c ORDER BY n;",
+            "WITH r AS (SELECT id FROM users OFFSET 5) SELECT id FROM r ORDER BY id;",
+            "SELECT id FROM (SELECT id FROM users) sub ORDER BY id;",
+            "WITH a AS (SELECT id FROM users LIMIT 5) SELECT id FROM (SELECT id FROM a UNION ALL SELECT id FROM users) u ORDER BY id;",
+            "WITH a AS (SELECT id FROM users LIMIT 5) SELECT id FROM users ORDER BY id;",
+            "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n FROM t ORDER BY n;",
+            "WITH r AS (SELECT id FROM users LIMIT ALL) SELECT id FROM r ORDER BY id;",
+            "WITH r AS (SELECT id FROM users LIMIT NULL) SELECT id FROM r ORDER BY id;",
+            "SELECT id FROM users ORDER BY id LIMIT ALL;",
+            "SELECT id FROM users ORDER BY id LIMIT NULL;",
+            "SELECT id FROM users ORDER BY id OFFSET 5;",
+            "WITH c AS (SELECT count(*) OVER () AS n FROM users) SELECT n FROM c ORDER BY n;",
+            "SELECT count(*) OVER () AS n FROM users ORDER BY n;",
+            "SELECT name, count(*) AS n FROM users GROUP BY name ORDER BY n;",
+        ] {
+            assert_eq!(order_without_limit_count(sql), 1, "expected SC-P01 for: {sql}");
+        }
+    }
+
+    fn mssql_query_is_bounded(sql: &str) -> bool {
+        let stmt = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MsSqlDialect {}, sql)
+            .unwrap()
+            .remove(0);
+        let Statement::Query(query) = stmt else {
+            panic!("not a query: {sql}");
+        };
+        query_is_bounded(&query, &[])
+    }
+
+    #[test]
+    fn t_sql_top_bounds_rows() {
+        for (sql, bounded) in [
+            (
+                "WITH recent AS (SELECT TOP 10 id, email FROM users ORDER BY name) SELECT id, email FROM recent ORDER BY email",
+                true,
+            ),
+            ("SELECT TOP 10 id FROM users ORDER BY name", true),
+            ("SELECT id FROM (SELECT TOP 5 id FROM users) sub ORDER BY id", true),
+            ("SELECT TOP 10 PERCENT id FROM users ORDER BY name", false),
+            (
+                "WITH recent AS (SELECT TOP 10 PERCENT id FROM users) SELECT id FROM recent ORDER BY id",
+                false,
+            ),
+            ("SELECT id FROM users ORDER BY name", false),
+        ] {
+            assert_eq!(mssql_query_is_bounded(sql), bounded, "wrong boundedness for: {sql}");
+        }
     }
 
     #[test]

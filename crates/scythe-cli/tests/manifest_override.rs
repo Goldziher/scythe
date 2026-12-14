@@ -318,6 +318,8 @@ fn override_is_per_target_not_global_across_engines() {
     write_sources(dir.path());
     std::fs::write(dir.path().join("pg.toml"), int64_overlay("PostgresOnlySentinel")).unwrap();
     std::fs::write(dir.path().join("my.toml"), int64_overlay("MysqlOnlySentinel")).unwrap();
+    // MySQL binds `?`, not `$1`, so its target reads the same query in that form.
+    std::fs::write(dir.path().join("my_queries.sql"), QUERY_SQL.replace("$1", "?")).unwrap();
 
     let config = r#"[scythe]
 version = "1"
@@ -337,7 +339,7 @@ manifest = "pg.toml"
 name = "my"
 engine = "mysql"
 schema = ["schema.sql"]
-queries = ["queries.sql"]
+queries = ["my_queries.sql"]
 
 [[sql.gen]]
 backend = "rust-sqlx"

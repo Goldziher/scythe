@@ -34,8 +34,10 @@ impl std::fmt::Display for SchemaExecutionErrorCategory {
 /// Render an error together with its full `source()` chain.
 ///
 /// `tokio_postgres::Error` displays as a bare `"db error"` — the SQLSTATE and
-/// the server's message live further down the chain, so anything user-facing
-/// must walk it or the report says nothing actionable.
+/// the server's message live further down the chain. For a raw driver error,
+/// walk it with this function. An [`InspectError::Connect`] or
+/// [`InspectError::Query`] already does so in its `Display`, so its
+/// `to_string()` is complete and must not be passed through here again.
 pub fn error_chain(error: &dyn std::error::Error) -> String {
     let mut rendered = error.to_string();
     let mut cause = error.source();
@@ -50,6 +52,7 @@ pub fn error_chain(error: &dyn std::error::Error) -> String {
 /// Errors that arise while connecting to a database, running catalog queries,
 /// or interpreting a connection URL.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum InspectError {
     /// Reading or executing one configured schema file failed.
     #[error(
@@ -180,6 +183,29 @@ pub enum InspectError {
         declared: Vec<String>,
     },
 
+    /// A schema named for a snapshot is not in the database. Reported rather
+    /// than skipped: a typo would otherwise write an empty snapshot that CI
+    /// records as a successful run.
+    #[error("cannot snapshot schema `{schema}`: it does not exist in this database")]
+    SnapshotSchemaNotFound {
+        /// The schema as requested.
+        schema: String,
+    },
+
+    /// An object a snapshot keeps needs something that is not part of it: a
+    /// type whose schema is not selected or that is excluded, an extension left
+    /// out, the parent of a partition. Replaying the snapshot would fail on the
+    /// missing object, so nothing is written.
+    #[error("cannot snapshot {object}: it uses {depends_on}, which is not part of the snapshot ({hint})")]
+    SnapshotMissingDependency {
+        /// The object that is kept, as `schema.name`.
+        object: String,
+        /// What it needs, as `schema.name`.
+        depends_on: String,
+        /// How to put `depends_on` into the snapshot.
+        hint: String,
+    },
+
     /// No connection URL could be resolved from CLI, env, or config.
     #[error("no database URL provided — pass a positional URL, set DATABASE_URL, or set SCYTHE_DATABASE_URL")]
     UrlMissing,
@@ -202,6 +228,68 @@ pub enum InspectError {
         check_id: String,
         /// The `{var}` name that was absent from the row.
         binding: String,
+    },
+
+    /// A check's SQL names a bind parameter this driver cannot supply.
+    ///
+    /// Reported instead of binding nothing: the query would then fail with
+    /// "there is no parameter $1", which names neither the check nor the
+    /// misspelled setting.
+    #[error("check {check_id}: unknown parameter `{parameter}` — it is not one of the settings a check can bind")]
+    UnknownCheckParameter {
+        /// ID of the check that listed the parameter.
+        check_id: String,
+        /// The parameter name as the check wrote it.
+        parameter: String,
+    },
+
+    /// A check names a row analyzer this driver does not implement.
+    #[error("check {check_id}: unknown analyzer `{analyzer}`")]
+    UnknownAnalyzer {
+        /// ID of the check that named the analyzer.
+        check_id: String,
+        /// The analyzer name as the check wrote it.
+        analyzer: String,
+    },
+
+    /// A shared row source failed to load earlier in the run, so the check that
+    /// reads it afterwards reports that failure instead of running the source's
+    /// statements again.
+    #[error("check {check_id}: row source `{row_source}` could not be loaded: {detail}")]
+    RowSourceUnavailable {
+        /// ID of the check that asked for the source.
+        check_id: String,
+        /// The source name.
+        row_source: String,
+        /// The failure the first load reported.
+        detail: String,
+    },
+
+    /// A check names a shared row source this driver does not implement.
+    #[error("check {check_id}: unknown row source `{row_source}`")]
+    UnknownRowSource {
+        /// ID of the check that named the source.
+        check_id: String,
+        /// The source name as the check wrote it.
+        row_source: String,
+    },
+
+    /// A result row carried a `finding_severity` value that is not a severity.
+    #[error("check {check_id}: `finding_severity` is `{value}`, expected `warn` or `error`")]
+    InvalidRowSeverity {
+        /// ID of the check whose row carried the value.
+        check_id: String,
+        /// The value as the row carried it.
+        value: String,
+    },
+
+    /// A canonical audit rule the default settings read has no such list.
+    #[error("the embedded audit rule {rule_id} declares no `matcher_args.{key}` list")]
+    CanonicalMatcherList {
+        /// The audit rule the list is shared with.
+        rule_id: String,
+        /// The `matcher_args` key that was absent.
+        key: String,
     },
 
     /// Two objects in the committed DDL reduce to the same schema-drift
@@ -233,10 +321,9 @@ pub enum InspectError {
     },
 }
 
+/// Driver-error doubles shared by the unit tests of this crate.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+pub(crate) mod test_support {
     /// A driver error whose own `Display` says nothing, with the useful text
     /// one level down — the exact shape `tokio_postgres::Error` has.
     #[derive(Debug)]
@@ -267,11 +354,17 @@ mod tests {
 
     impl std::error::Error for ServerMessage {}
 
-    fn opaque(message: &'static str) -> Box<dyn std::error::Error + Send + Sync> {
+    pub(crate) fn opaque(message: &'static str) -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(OpaqueDriverError {
             cause: ServerMessage(message),
         })
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::opaque;
+    use super::*;
 
     /// The whole point of the variant: a connection failure must say *why*.
     /// Before this, a wrong password, a missing database and a missing role all
@@ -336,8 +429,30 @@ mod tests {
         );
     }
 
-    /// The variant is shared across drivers — a MySQL check's error must name
-    /// `mysql`, not carry over PostgreSQL's label.
+    #[test]
+    fn should_name_the_check_and_parameter_when_a_parameter_is_unknown() {
+        let error = InspectError::UnknownCheckParameter {
+            check_id: "SC-INS15".to_string(),
+            parameter: "no_such_setting".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "check SC-INS15: unknown parameter `no_such_setting` — it is not one of the settings a check can bind"
+        );
+    }
+
+    #[test]
+    fn should_name_the_check_and_value_when_a_row_severity_is_invalid() {
+        let error = InspectError::InvalidRowSeverity {
+            check_id: "SC-INS17".to_string(),
+            value: "loud".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "check SC-INS17: `finding_severity` is `loud`, expected `warn` or `error`"
+        );
+    }
+
     #[test]
     fn should_name_the_engine_that_reported_an_unrenderable_type() {
         let error = InspectError::UnrenderableBinding {

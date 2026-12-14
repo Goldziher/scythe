@@ -1,0 +1,15 @@
+{
+  "name": "detach_partition_not_concurrent_clean",
+  "description": "DETACH PARTITION CONCURRENTLY should not trigger SC-MIG31",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "detach-partition-not-concurrent"],
+  "schema_sql": [],
+  "query_sql": "-- @name DeleteEventsPartition\n-- @returns :exec\nALTER TABLE events DETACH PARTITION events_2024 CONCURRENTLY",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

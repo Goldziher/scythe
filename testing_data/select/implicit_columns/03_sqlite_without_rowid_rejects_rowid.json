@@ -1,0 +1,19 @@
+{
+  "category": "select/implicit_columns",
+  "config": {
+    "engine": "sqlite"
+  },
+  "description": "A WITHOUT ROWID table has no rowid",
+  "expected": {
+    "error": {
+      "code": "UNKNOWN_COLUMN",
+      "message_contains": "column \"rowid\" does not exist"
+    },
+    "success": false
+  },
+  "name": "sqlite_without_rowid_rejects_rowid",
+  "query_sql": "-- @name GetRowId\n-- @returns :many\nSELECT rowid FROM kv;",
+  "schema_sql": ["CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;"],
+  "source": "original",
+  "tags": ["error", "unknown_column", "rowid", "sqlite"]
+}

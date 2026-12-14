@@ -1,0 +1,20 @@
+{
+  "name": "plpgsql_dynamic_sql_subquery_predicate_fires",
+  "description": "A comparison inside a parenthesised subquery does not make the selected parameter harmless, so SC-SEC13 fires",
+  "category": "lint/security",
+  "tags": ["lint", "security", "plpgsql", "sql-injection"],
+  "schema_sql": [],
+  "query_sql": "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || (SELECT tbl WHERE tbl <> ''); END $$",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-SEC13",
+          "message_contains": "SQL injection"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

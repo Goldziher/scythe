@@ -1,0 +1,19 @@
+{
+  "category": "errors/invalid_annotation",
+  "config": {
+    "engine": "mysql"
+  },
+  "description": "@optional is rejected on MySQL: its rewrite needs numbered $N placeholders, which MySQL does not have",
+  "expected": {
+    "error": {
+      "code": "INVALID_ANNOTATION",
+      "message_contains": "@optional is not supported on mysql: its rewrite needs numbered $N placeholders, which this engine does not have"
+    },
+    "success": false
+  },
+  "name": "optional_on_mysql",
+  "query_sql": "-- @name ListUsers\n-- @returns :many\n-- @optional status\nSELECT id FROM users WHERE status = ?;",
+  "schema_sql": ["CREATE TABLE users (id INT NOT NULL PRIMARY KEY, status VARCHAR(20) NOT NULL);"],
+  "source": "original",
+  "tags": ["error", "annotation", "optional", "mysql"]
+}
