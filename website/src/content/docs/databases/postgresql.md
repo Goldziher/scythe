@@ -138,16 +138,100 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   `CREATE TABLE ... AS` behaves the same; MySQL keeps `NOT NULL`). `CREATE TABLE IF NOT EXISTS` and
   `CREATE ... VIEW IF NOT EXISTS` leave an existing relation of that name unchanged, with or without the
   default schema in the name.
-- Views carry no link to their source tables, so `CASCADE` removes only the objects named: a view over a
-  dropped table stays in the catalog, and dropping a table never fails because a view depends on it.
+- The catalog records what each view reads: the tables and views in its query (a `WITH` alias is not one, and
+  it shadows a table only within the query that declares it: in a plain `WITH` a query reads the aliases
+  declared before it, never itself or the ones after), the functions it calls (also as a table function in
+  `FROM`), and the enums, composite types and domains it casts to (also `'x'::mood[]` and `mood 'x'`) or has
+  columns of. Dropping a table, view or type with `CASCADE` also drops the views that read it, and the views
+  over those, so a query against such a view no longer type-checks. Without `CASCADE` (or with `RESTRICT`) the
+  drop is a syntax error that names the dependent views, as PostgreSQL refuses it, and the catalog is
+  unchanged; views dropped in the same statement (`DROP VIEW v1, v2`) do not block it. A `DROP` of several
+  names checks all of them before removing any, so a refused or failing one changes nothing. `ALTER ... RENAME
+  TO` and `CREATE OR REPLACE VIEW` keep the links. Other dialects keep a view over a dropped table, as MySQL
+  and SQLite do. Dropping a column a view reads is not tracked.
+- A function never refuses a drop. The catalog does not record which overload a view calls (built-in functions
+  and overloads make resolving a bare name unreliable), so a view that calls a function depends on the name:
+  `DROP FUNCTION name(types)` of one overload of several does not touch it, and dropping the last overload
+  with `CASCADE` removes the view and the functions declared over the view's row type. Without `CASCADE` the
+  view stays, even when the function it called is gone. A call counts only when its name is qualified or the
+  replay `search_path` holds the function: a bare `lower(name)` is never taken for `app.lower` of some other
+  schema, as it is most likely the built-in.
+- `DROP TYPE ... CASCADE` and `DROP DOMAIN ... CASCADE` remove the views that depend on the type, but a table
+  column of that type stays in the catalog with the type's name, where PostgreSQL would drop the column.
 - On PostgreSQL, `ALTER TABLE`, `RENAME TO` and `DROP` resolve a name the way queries do. An unqualified name
-  resolves through the catalog's `search_path` when one is set (`CatalogBuilder::search_path`), otherwise to
-  `public`, then to the matching schema whose name sorts first. A `public.`-qualified name (or one qualified
-  with the first schema of the `search_path`) also matches a relation created without a schema; any other
-  qualifier does not. Renaming a relation onto a name that already exists in its schema is an error, and the
-  new name of a `RENAME TO` is one identifier, so `RENAME TO "a.b"` keeps the dot. A `SET search_path`
-  statement in a schema file is not applied. Other dialects match these names as written (see
+  resolves through the catalog's `search_path` when one is set, otherwise to `public`, then to the matching
+  schema whose name sorts first. `CatalogBuilder::search_path` sets that path for a catalog built from an
+  inspected database; it does not affect the replay of schema files, which has no path of its own until a file
+  sets one. A `public.`-qualified name (or one qualified with the first schema of the `search_path`) also
+  matches a relation created without a schema; any other qualifier does not. Renaming a relation onto a name
+  that already exists in its schema is an error, and the new name of a `RENAME TO` is one identifier, so
+  `RENAME TO "a.b"` keeps the dot. Other dialects match these names as written (see
   [MySQL](/scythe/databases/mysql/#schema-files) and [SQLite](/scythe/databases/sqlite/#schema-files)).
+- `SET search_path`, `SET LOCAL search_path`, `RESET search_path` and `SELECT set_config('search_path',
+  '<schemas>', <is_local>)` (which `pg_dump` uses to empty the path) are applied while a file is replayed. An
+  unqualified table, view, type, domain or function is created in the first schema the path names, as schemas
+  are commonly created outside the replayed files; only a schema a replayed file dropped with `DROP SCHEMA`
+  (and did not create again) is passed over, and `public` is the fallback. So `SET search_path = app; CREATE
+  TABLE users (...)` registers `app.users`, as does `SET search_path = app, public`, while after `DROP SCHEMA
+  app` the latter registers `public.users`. Later unqualified `ALTER`, `RENAME` and `DROP` statements and
+  queries resolve through the path. Without a `SET`, names are registered as written. An empty path has no
+  schema to create in, so an unqualified `CREATE` after `pg_dump`'s `set_config('search_path', '', false)` is
+  an error, and an unqualified `ALTER` or `DROP` finds nothing; `pg_dump` output qualifies every name and
+  replays unchanged. `"$user"`, `pg_catalog` and `pg_temp` are skipped: scythe does not know the session user,
+  and nothing is created in the other two. `SET LOCAL` and `set_config(..., true)` last until the `COMMIT` or
+  `ROLLBACK` that ends the transaction. A migration runner wraps each file in one, so outside an explicit
+  `BEGIN` they last to the end of the file (or to a `COMMIT` or `ROLLBACK`); inside `BEGIN` they end with the
+  block, and a `ROLLBACK` also undoes a plain `SET` made inside it. A `ROLLBACK` does not remove the objects
+  the block created: they stay in the catalog. Each schema file starts with no path, so a path set in one file
+  does not carry into the next, `DEFAULT` and `RESET` return to no path, and queries resolve names as usual
+  once replay is done. A value that is not a literal list of names (`SET search_path FROM CURRENT`,
+  `set_config` with a computed value) is not applied, and `SAVEPOINT` and `ROLLBACK TO`, `DISCARD ALL` and
+  `SET SESSION AUTHORIZATION` do not change the path. The body of a `BEGIN ATOMIC ... END` function stays in
+  its `CREATE FUNCTION`, so its `END` is never read as a `COMMIT`.
+- Temporary tables and views (`CREATE TEMP TABLE`, `CREATE TEMP VIEW`, `CREATE TEMP TABLE ... AS`, `SELECT ...
+  INTO TEMP`) are registered under `pg_temp` whatever the `search_path` is, even an empty one, so `SET
+  search_path = ''; CREATE TEMP TABLE staging (...)` loads and a temporary table never lands in the first
+  schema of the path. An unqualified name resolves to the `pg_temp` relation first, as in PostgreSQL, and
+  shadows a table of the same name.
+- `DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]` is applied. `CASCADE` removes every table, view,
+  type, domain and function of the schema, and the views and functions of other schemas that read or are
+  declared over them; without it a schema that holds any of them is a syntax error (`cannot drop schema app
+  because other objects depend on it`) and nothing is dropped, and every name of the statement is checked
+  before any is dropped. Objects registered without a schema belong to `public`, so `DROP SCHEMA public
+  CASCADE; CREATE SCHEMA public;` empties it. A schema the replayed files never created is dropped without
+  complaint: schemas may come from outside them. A dropped schema is passed over when an unqualified `CREATE`
+  picks its schema, until a `CREATE SCHEMA` brings it back.
+- `CREATE SCHEMA app CREATE TABLE t (...) CREATE VIEW v AS ...` creates its schema elements (`CREATE` and
+  `GRANT` statements) in `app`. Their unqualified names resolve with `app` in front of the `search_path` in
+  force, or in front of `public` when none is set, so an element can read a table of `public` that an earlier
+  statement created. A `WITH GRANT OPTION` belongs to its `GRANT`. Only PostgreSQL replays schema elements:
+  for the other dialects `CREATE SCHEMA` creates the schema and the statements written inside it are not
+  replayed, so write them as separate statements.
+- Function overloads are told apart by argument type as PostgreSQL does: typmods do not count (`varchar(10)`
+  is `varchar`, `numeric(10,2)` is `numeric`), aliases are one type (`int4` and `integer`, `character varying`
+  and `varchar`, `timestamptz` and `timestamp with time zone`, `float` and `double precision`, `float(p)` and
+  `real` up to 24 bits, `double precision` above), `varchar` and `text` are different types, `"char"` is not
+  `char`, `name` is its own type, and a domain and its base type are different overloads. An enum, composite
+  type, domain or table row type argument is identified by the key its name resolves to through the
+  `search_path`, so `mood` and `app.mood` are one overload when the path makes them so; a type the catalog
+  does not define (`citext` from an extension) is identified by its last name part, so `citext` and
+  `public.citext` are one type. `ALTER TYPE ... RENAME TO` and `ALTER TABLE ... RENAME TO` rename the type or
+  row type in the functions declared over it, and dropping a type, domain, table, view or schema with
+  `CASCADE` drops those functions. Output (`OUT` and `TABLE`) arguments are not part of the identity, `INOUT`
+  and `VARIADIC` ones are. Names of functions and types are matched without regard to case, quoted or not,
+  where PostgreSQL keeps `"F"` and `f` apart. `CREATE OR REPLACE FUNCTION` and `DROP FUNCTION name(types)`
+  find the overload by that identity. Replacing a function with another return type is an error on PostgreSQL,
+  where the return types are compared by the same identity (`varchar(10)`, `varchar` and `character varying`
+  are one return type, and a set and a single value differ, a lone `OUT` argument or one-column `TABLE` is
+  just its type, and the columns of a row of several `OUT` or `TABLE` columns compare by name and type); the
+  other dialects (`CREATE OR ALTER`, `OR REPLACE`) have no overloading, so a name is one function that a
+  second `CREATE FUNCTION` of it must replace, whatever it now returns. On PostgreSQL a replacement also keeps
+  the name of every input argument that had one (`cannot change name of input parameter "a"`; naming an
+  unnamed argument is fine) and does not remove parameter defaults (`cannot remove parameter defaults from
+  existing function`). A function that has neither `RETURNS` nor output arguments is an error. `DROP FUNCTION
+  name` without a signature is an error when the schemas the name is visible through (the `search_path`, else
+  `public`) hold several overloads of it. A signature the catalog holds no overload for is ignored, with or
+  without `IF EXISTS`, as it may be a function of an extension or a built-in.
 - A single-file migration with both directions contributes only its "up" part: everything from a dbmate
   `-- migrate:down` or goose `-- +goose Down` line to the end of the file is ignored (a line of that form
   inside a block comment or string does not count), so the `DROP` statements of the down section do not

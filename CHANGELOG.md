@@ -422,6 +422,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     arguments for the last two; the other rules that use it are unchanged.
 - A lint fixture can declare `expected.lint.absent_rules`, a list of rule ids that the generated test asserts
   are not reported (until now a fixture could only name violations that must be present).
+- Views are linked to the tables, views, functions and types they read, so on PostgreSQL `DROP ... CASCADE`
+  removes the views over a dropped object (and the views over those), including views that read it through
+  a table function (`FROM f(...)`), a typed literal (`mood 'ok'`) or an array cast (`::mood[]`); a `WITH`
+  alias shadows a table only within the query that declares it, and a plain `WITH` alias is not visible to
+  itself or to the aliases declared after it. `DROP ... CASCADE` of a type or domain removes the dependent
+  views but leaves table columns of that type in the catalog. A function never refuses a drop (built-in
+  functions and overloads make resolving a bare name unreliable), but `DROP FUNCTION ... CASCADE` removes the
+  views that call it once its last overload is gone. A call counts only through a qualified name or the
+  replay `search_path`, so a view calling the built-in `lower(...)` survives `DROP FUNCTION app.lower(...)
+  CASCADE` (issue #365).
+- `SET search_path`, `SET LOCAL`, `RESET` and `set_config('search_path', ...)` are applied while schema files
+  are replayed (PostgreSQL), so unqualified names created after them land in the right schema and resolve
+  through it. Each file starts with no path, and `DEFAULT` or `RESET` return to no path;
+  `CatalogBuilder::search_path` does not affect replay. An unqualified `CREATE` goes to the first schema the
+  path names, as schemas are commonly created outside the replayed files, unless a replayed `DROP SCHEMA`
+  removed it (`public` is the fallback). `"$user"` is skipped. An unqualified `CREATE` under an empty path (as
+  set by `pg_dump`) is an error. `SET LOCAL` outside an explicit `BEGIN` lasts to the end of the file, as
+  migration runners wrap each file in a transaction (issue #366).
+- `DROP SCHEMA [IF EXISTS] ... [CASCADE | RESTRICT]` is applied (PostgreSQL): `CASCADE` removes the tables,
+  views, types, domains and functions of the schema and the views elsewhere that read them, and without it a
+  schema that holds any is an error (`cannot drop schema app because other objects depend on it`) that
+  changes nothing. `DROP SCHEMA public CASCADE; CREATE SCHEMA public;` empties `public`. The schema elements
+  of `CREATE SCHEMA app CREATE TABLE ... CREATE VIEW ...` are created in `app`, resolving unqualified names
+  with `app` in front of the `search_path` in force, or in front of `public` when none is set (issue #366).
+- Temporary tables and views are registered under `pg_temp` whatever the `search_path`, even an empty one, and
+  an unqualified name resolves to the `pg_temp` relation first (issue #366).
 
 ### Changed
 
@@ -717,6 +743,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scythe_lint::rules::parse::UnanalysedStatement`. No existing public signature
   changed: `SuppressionSet::parse` keeps taking only the SQL text.
 - A plain `TRUNCATE` is now reported by SC-MIG33; the built-in rule count is 82 (25 lint, 57 audit).
+- On PostgreSQL, dropping a table, view, type or domain that a view reads, without `CASCADE`, is now a syntax
+  error naming the dependent views and leaves the catalog unchanged; before, the drop went through and the
+  view stayed behind (issue #365).
+- A `DROP` of several names (`DROP TABLE a, b`, `DROP FUNCTION f(int), g(text)`) checks every name before
+  removing any, so a refused or failing one changes nothing. `DROP FUNCTION f` of a name with several
+  overloads is an error (`function name "f" is not unique`) instead of removing all of them (issue #365).
+- `CREATE OR REPLACE FUNCTION` that changes the return type of the overload it replaces is an error on
+  PostgreSQL (`cannot change return type of existing function`), as in PostgreSQL; return types are compared
+  by the same type identity as arguments, so `varchar(10)`, `varchar` and `character varying` are one return
+  type. Other dialects (`CREATE OR ALTER`, `OR REPLACE`) replace the function whatever it now returns
+  (issue #373).
+- `Function` is `#[non_exhaustive]` and its fields are private, as it carries identities derived from them:
+  read it through `Function::arguments()` and `Function::return_type()` (issue #373).
+- `CREATE SCHEMA` elements (`CREATE SCHEMA app CREATE TABLE ...`) are replayed on PostgreSQL only; other
+  dialects create the schema and do not replay the statements written inside it, and lex the statement by their
+  own rules (issue #366).
 
 ### Fixed
 
@@ -1005,6 +1047,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PRIMARY KEY)` no longer fires SC-MIG29 or SC-MIG20. Unnamed constraints get
   PostgreSQL's default name (`t_pkey`, `t_a_b_key`, `t_a_excl`), shortened to 63
   characters; the numeric suffix for a taken name is not modelled.
+- `CREATE OR REPLACE FUNCTION` compares return types as PostgreSQL does (`ProcedureCreate`): the type and
+  whether it is a set, and the names of the columns only for a row of two or more columns. A function with one
+  `OUT` argument returns that argument's type, and `RETURNS TABLE (x int)` is `SETOF int`, so `(a int)
+  RETURNS int` can be replaced by `(a int, OUT b int)` and `RETURNS TABLE (id int)` by `RETURNS TABLE (ident
+  int)`; `RETURNS TABLE (o varchar)` is a set and `(OUT o varchar)` is not, so neither replaces the other, and
+  nor does a `RETURNS TABLE (a int, b int)` replace `(OUT a int, OUT b int)`. A `CREATE FUNCTION` with neither
+  a `RETURNS` clause nor output arguments is an error (`function result type must be specified`) instead of
+  being skipped (issue #373).
+- Dialects without function overloading (MSSQL) keep one function per name: a second `CREATE FUNCTION` of the
+  name is an error (`function "f" already exists`) even with other argument types, and `CREATE OR ALTER`
+  replaces the function (issue #373).
+- `ALTER TABLE ... RENAME TO` and `ALTER VIEW ... RENAME TO` rename the relation's row type in the functions
+  declared over it, as `ALTER TYPE ... RENAME TO` does for a type, and `ALTER TYPE ... RENAME TO` resolves its
+  name once across enums, composite types and domains instead of renaming an enum and a composite of two
+  schemas together (issues #365, #373).
+- On PostgreSQL, `DROP TYPE`, `DROP DOMAIN`, `DROP TABLE`, `DROP VIEW` and `DROP SCHEMA` with `CASCADE` remove
+  the functions declared over what they drop (an argument, result or `OUT` column of the type, or of the row
+  type of a table or view), then the views that call a function with no overload left. Without `CASCADE` the
+  functions stay (issue #365).
+- `DROP FUNCTION name` without an argument list counts the overloads of every schema the name is visible
+  through (the replay `search_path`, else `public`): two overloads of different signatures in different schemas
+  are `function name "name" is not unique`, and one with the same signature in a later schema is hidden by the
+  earlier one (issue #373).
+- A `GRANT ... WITH GRANT OPTION` written inside `CREATE SCHEMA` stays one element; its `GRANT OPTION` no
+  longer starts another (issue #366).
+- Function overloads are identified by PostgreSQL type identity: argument typmods and type aliases no longer
+  matter, so `CREATE OR REPLACE FUNCTION f(v varchar(10))` and `DROP FUNCTION f(varchar)` find the same overload
+  instead of leaving a stale one behind, while `varchar` and `text`, and a domain and its base type, stay
+  separate overloads (issue #373). An argument that is an enum, composite type or domain is identified by the
+  key the `search_path` resolves its name to, so `f(mood)` and `f(app.mood)` are one overload; output
+  arguments are not part of the identity, `INOUT` and `VARIADIC` ones are, `float` is `double precision`,
+  `float(p)` is `real` up to 24 bits and `double precision` above, and `"char"` stays apart from `char`. A type
+  the catalog does not define is identified by its last name part (`citext` is `public.citext`), a table row
+  type by the key it resolves to, and `ALTER TYPE ... RENAME TO` renames the type in the functions declared
+  over it.
+- `CREATE OR REPLACE FUNCTION` on PostgreSQL also refuses to rename an input argument that had a name
+  (`cannot change name of input parameter "a"`) and to remove parameter defaults (`cannot remove parameter
+  defaults from existing function`), as PostgreSQL does; naming an unnamed argument is still accepted.
+- `DROP ... CASCADE` follows the chain to its end: a view removed because it calls a dropped function (or reads a
+  dropped type) takes the functions declared over that view's row type with it.
+- A `BEGIN ATOMIC ... END` function body stays in its statement while a schema file is replayed, so its `END`
+  is never read as a `COMMIT` (issue #366).
+- `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
+  schema files now remove the object from the catalog instead of being ignored, in statement order, so
+  `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).
+  `DROP TYPE` removes one type across enums, composites and domains, and `DROP FUNCTION name(types)`
+  finds the overload with that signature in any schema. `SELECT ... INTO` (including over a set
+  operation, parenthesised or not) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is
+  applied, a renamed table keeps its schema, and `CREATE VIEW IF NOT EXISTS` leaves an existing relation
+  unchanged.
+- `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve a name the way the dialect does. On
+  PostgreSQL an unqualified name resolves through the catalog's `search_path` when one is set
+  (`CatalogBuilder::search_path`), otherwise to `public` and then to the schema that sorts first, and a name
+  qualified with the first schema of the `search_path` (`public` when none is set) also matches a relation
+  created without a schema. On every other dialect the name must match as written, for `ALTER TABLE`,
+  `RENAME TO` and every `DROP` alike, so `ALTER TABLE users` and `DROP TABLE users` no longer find
+  `app.users` there (queries still resolve an unqualified name to it). Renaming a relation onto another
+  existing relation of its schema, in either spelling, is an error (a table of another schema with that
+  name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
+  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name.
 
 ### Breaking
 
