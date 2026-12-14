@@ -55,6 +55,13 @@ observation on that platform; an entry still carried over from an earlier observ
 its note names the runner that has to record it. The Windows figures currently carried over from the previous
 `windows-gnu` target must be re-recorded from the first MSVC canary observation.
 
+# Before tagging
+
+1. Move the `## [Unreleased]` entries of `CHANGELOG.md` under a new `## [<version>] - <date>` heading.
+2. Update `website/src/content/docs/reference/changelog.md` in the same change. It is a hand-maintained,
+   condensed copy of `CHANGELOG.md` that is not generated, so it stays at the last version it was edited for until
+   someone adds the new release. Add the new version below its empty `## [Unreleased]` heading.
+
 # Publish order
 
 `.github/workflows/publish.yaml` only moves in one direction, so a failure leaves the release in a state that can be

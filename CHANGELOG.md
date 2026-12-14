@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `[check] ignore_objects` lists globs of live database objects that `scythe check --database-url` leaves
   out of the schema drift comparison, so a database shared with other tools can gate CI. `check` prints how
   many live objects the globs matched (issue #357). A glob that is not valid is an error
-  that names it before any database is contacted, `**` means the same as `*`, and a qualified glob also ignores a DDL object written without a schema.
+  that names it before any database is contacted, `**` means the same as `*`, and a qualified glob also
+  ignores a DDL object written without a schema.
 - `scythe generate --strict`, and `strict = true` under `[scythe]`, run the `check` query rules
   over every analyzed query of every `[[sql]]` block before anything is written. An error-severity
   finding writes nothing, reports the findings of all blocks together and exits 2, the code
@@ -156,9 +157,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`@name`, `@returns`, `@variants`, a custom annotation, ...) is rejected with the fragment name and
   line, because after expansion it would be an annotation of every query that includes it. `scythe
   audit` expands fragments and examines each query as written, with a `-- @variants` query audited on
-  every combination (a finding only some combinations produce names the combination), and reports lines of the file as written; a bad `-- @include` stops the audit
+  every combination (a finding only some combinations produce names the combination), and reports lines of the
+  file as written; a bad `-- @include` stops the audit
   with the file and line, and a `fragments` key under `[[sql]]` is honoured. `scythe lint a.sql b.sql`
-  shares the fragments of all the given files, as `scythe audit a.sql b.sql` does (issue #327). Files of different `[[sql]]` blocks may
+  shares the fragments of all the given files, as `scythe audit a.sql b.sql` does (issue #327). Files of
+  different `[[sql]]` blocks may
   define the same fragment name: when sharing every file's fragments finds a duplicate, each file with
   queries sees its own fragments plus those of the files without queries, and only a name defined
   twice within that view is an `SC-PARSE01` finding. `scythe audit a.sql b.sql` resolves fragments the same way.
@@ -171,7 +174,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return the same columns, parameter types, nullability and positions (parameter names may differ
   between combinations; the first combination's names are used); only a marker in live SQL is
   replaced, never one in a string literal, quoted identifier or comment, identically in analysis,
-  `check --database-url` and generated code. The `typescript-pg`, `typescript-mysql2`, `typescript-better-sqlite3`, `typescript-node-sqlite`,
+  `check --database-url` and generated code. The `typescript-pg`, `typescript-mysql2`,
+  `typescript-better-sqlite3`, `typescript-node-sqlite`,
   `typescript-wasm-sqlite`, `typescript-duckdb` and `typescript-snowflake` backends (and their
   JavaScript forms) generate one function with a union-typed argument that picks the SQL with a
   function over the allowed keys and throws `Error("scythe: invalid <variant> value")` on any other
@@ -199,7 +203,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A `CALL`, an `EXECUTE`, a `DO` block whose code names `search_path`, `set_config`, `EXECUTE` or `RESET`
   as a word (not inside an identifier such as `executed_at`, a comment or a string, and not the `EXECUTE`
   of a `GRANT` or `REVOKE`), and a `set_config(...)` call that can reach `search_path` make the
-  `search_path` unknown (a function a `DO` block calls is not followed), and so does a statement the parser could not read whose text starts with `SET`,
+  `search_path` unknown (a function a `DO` block calls is not followed), and so does a statement the parser
+  could not read whose text starts with `SET`,
   `RESET`, `DISCARD`, `CALL` or `EXECUTE` or calls `set_config` (also as a quoted name); queries, data-changing statements,
   `EXPLAIN`, `ALTER ROLE` / `DATABASE ... SET`, `REINDEX`, `CLUSTER`, `VACUUM`, `CREATE PUBLICATION` and
   other DDL do not, parsed or not: no unqualified name then resolves to something the file created, so
@@ -300,7 +305,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `current_timestamp`) are catalog-only on PostgreSQL 11 and later and are not reported. A column of a domain
   type with constraints (`CREATE DOMAIN ... CHECK` / `NOT NULL` in the file; a domain the file did not create
   is not known and is not reported; `ALTER DOMAIN ... ADD CONSTRAINT` / `SET NOT NULL` and a domain created
-  over a constrained domain count as constrained) is reported, since it scans or rewrites the table. A column added to an empty table
+  over a constrained domain count as constrained) is reported, since it scans or rewrites the table. A column
+  added to an empty table
   the file created is exempt. The volatile
   functions are the rule's `functions` list; the matcher takes a required `mode = "volatile"`.
 - SC-MIG39 default-of-unknown-volatility (warn, postgres): `ADD COLUMN` whose `DEFAULT` calls a function
@@ -322,7 +328,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   schema. Not followed: `ALTER ... DEPENDS ON EXTENSION`, ownership changes, implicit argument
   conversions between overloads of one arity, and `pg_catalog` functions the file shadows.
 - `FileContext` also tracks the validated `CHECK (col IS NOT NULL)` constraints, the functions and the
-  domains with constraints the file created and the locks and bulk data changes of a transaction (`FileContext::check_proves_not_null`,
+  domains with constraints the file created and the locks and bulk data changes of a transaction
+  (`FileContext::check_proves_not_null`,
   `FileContext::lock_held_before`, `FileContext::non_volatile_function_created_before`,
   `FileContext::constrained_domain_created_before`, and the
   `StatementScope` forms), and `scythe_lint::audit::file_context::bulk_data_change` names the table and
@@ -372,7 +379,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `IF EXISTS`. A statement inside a transaction is not reported, since a failure there undoes the statements
     before it. A `CREATE INDEX CONCURRENTLY` is re-runnable only when an earlier statement of the file runs
     `DROP INDEX [CONCURRENTLY] IF EXISTS` on the same index, in the schema of the table the index is built on
-    (a failed build leaves an invalid index that a retry would find and `IF NOT EXISTS` would keep); without that drop it is reported, also with
+    (a failed build leaves an invalid index that a retry would find and `IF NOT EXISTS` would keep); without
+    that drop it is reported, also with
     `IF NOT EXISTS`, and the advice is to drop the possibly invalid index first. An unnamed `CREATE INDEX` is
     advised to be named (`IF NOT EXISTS` needs an index name). `DROP INDEX CONCURRENTLY` is not judged,
     because the parser has no grammar for it.
@@ -437,8 +445,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extension members count as available while the extension is written, and an extension follows the ones it
   requires. An index on a partitioned table is written once, on the table, and a partition whose parent is
   not selected is an error. `--schema`, `--exclude-schema`, `--exclude` and
-  `[check] ignore_objects` choose the objects. Every foreign key, extension, base type, view, invalid index or exclusion constraint that is left
-  out is reported as a warning, a `CHECK` a partition inherits is not repeated, and a table, type, function, index or check constraint that needs a type, sequence, function or extension that is
+  `[check] ignore_objects` choose the objects. Every foreign key, extension, base type, view, invalid index or
+  exclusion constraint that is left
+  out is reported as a warning, a `CHECK` a partition inherits is not repeated, and a table, type, function,
+  index or check constraint that needs a type, sequence, function or extension that is
   not selected or is excluded is an error naming both. `--check` ignores line-ending differences, shows the first differing
   line (expected and actual) and exits 2 when the file is stale (issue #356).
 - `scythe inspect` index-health checks `SC-INS14` (invalid or not-ready index
@@ -520,7 +530,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session-level advisory lock, keyed by the history table, keeps concurrent runners apart
   (`--lock-timeout`). `baseline [VERSION]` records existing files without running them, and
   `apply --dry-run` prints the plan; neither dry run takes the lock. A non-transactional file that
-  leaves an explicit `BEGIN` open is refused instead of being rolled back at disconnect. Other engines are rejected with a clear error.
+  leaves an explicit `BEGIN` open is refused instead of being rolled back at disconnect. Other engines are
+  rejected with a clear error.
   `scythe migrate [SQLC_CONFIG]` still converts a sqlc project.
   - The history table is resolved once to a schema-qualified name (the current schema when
     `--table` has none), and session settings a file changes (`search_path`, role, ...) are reset
@@ -814,8 +825,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `$1 IS NULL OR ...` guard yourself on an accepted condition. An `IS DISTINCT FROM` or a finished `CASE
   ... END` earlier in the same `WHERE` does not hide the clause: `WHERE a IS DISTINCT FROM c AND b = $1`
   and `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wrap `b = $1`.
-- A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT` or
-  clause keyword, so a later `WHERE b = $1` is still wrapped.
 - `LintContext` has a new `file` field, so code that builds it with a struct literal must use
   `LintContext::new(...)` (and `with_file`) instead.
 - `scythe_lint::FileOptions` is `#[non_exhaustive]`: build it with `FileOptions::default()`,
@@ -968,16 +977,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client lines such as `\! echo don't` never hide one), so the `DROP` statements of a down section no longer
   empty the catalog.
 - `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve a name the way the dialect does. On
-  PostgreSQL an unqualified name resolves through the catalog's `search_path` when one is set
-  (`CatalogBuilder::search_path`), otherwise to `public` and then to the schema that sorts first, and a name
+  PostgreSQL an unqualified name resolves through the `search_path` in force when one is set (by a `SET`
+  in the file, `RESET` clears it), otherwise to `public` and then to the schema that sorts first, and a name
   qualified with the first schema of the `search_path` (`public` when none is set) also matches a relation
   created without a schema. On every other dialect the name must match as written, for `ALTER TABLE`,
   `RENAME TO` and every `DROP` alike, so `ALTER TABLE users` and `DROP TABLE users` no longer find
   `app.users` there (queries still resolve an unqualified name to it). Renaming a relation onto another
   existing relation of its schema, in either spelling, is an error (a table of another schema with that
   name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
-  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name. A
-  `SET search_path` statement in a schema file is not applied.
+  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name.
 - `CREATE TABLE ... AS` on PostgreSQL and SQLite registers nullable columns, as `SELECT ... INTO` does,
   instead of keeping the source's `NOT NULL` (issue #367). MySQL keeps `NOT NULL`.
 - `CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged whether it names it with or without the
@@ -1219,7 +1227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fail to connect: the error names only the host, port, database and user (issue #356).
 - Schema replay reads `CREATE TABLE ... PARTITION OF` partitions with their parent's columns, accepts
   `GENERATED ALWAYS AS (...) VIRTUAL` (PostgreSQL 18) as a generated column, and ignores
-  `ALTER DOMAIN ... ADD [CONSTRAINT name] CHECK (...)` and the other constraint commands (an `ADD [CONSTRAINT name] NOT NULL` is still rejected) instead of failing on it, and
+  `ALTER DOMAIN ... ADD [CONSTRAINT name] CHECK (...)` and the other constraint commands (an `ADD [CONSTRAINT
+  name] NOT NULL` is still rejected) instead of failing on it, and
   reads `virtual` after a parenthesis as a generated-column keyword only in `CREATE TABLE` and
   `ALTER TABLE` (issue #356).
 - `scythe inspect` no longer reports objects an extension owns (a
