@@ -8,9 +8,9 @@ pub mod sqruff_adapter;
 pub mod types;
 
 pub use audit::{
-    AuditConfigError, MatcherArgsError, MatcherFn, MatcherHit, MatcherRegistry, MatcherRule, RuleSpec, SuppressionSet,
-    canonical_specs, load_rules_from_file, parse_rule_file, recover_plpgsql_procedure, register_user_rules,
-    validate_matcher_args,
+    AuditConfigError, FileContext, FileOptions, MatcherArgsError, MatcherFn, MatcherHit, MatcherRegistry, MatcherRule,
+    MigrationTransaction, RuleSpec, StatementScope, StatementView, SuppressionSet, canonical_specs,
+    load_rules_from_file, parse_rule_file, recover_plpgsql_procedure, register_user_rules, validate_matcher_args,
 };
 pub use engine::{LintEngine, LintReport, QueryViolation};
 pub use registry::{

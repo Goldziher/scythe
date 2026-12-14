@@ -10,4 +10,4 @@ pub mod sql_scan;
 pub mod variants;
 
 pub use dialect::SqlDialect;
-pub use sql_scan::code_byte_mask;
+pub use sql_scan::{code_byte_mask, code_tokens_as_text, code_tokens_as_text_iter};

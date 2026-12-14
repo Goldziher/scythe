@@ -60,14 +60,7 @@ fn run_rules(path: &str, sql: &str, dialect: &SqlDialect, catalog: &Catalog, reg
     let mut findings = Vec::new();
 
     for (stmt_idx, stmt) in statements.iter().enumerate() {
-        let ctx = LintContext {
-            sql,
-            stmt,
-            analyzed: &empty_analyzed,
-            catalog,
-            annotations: &empty_annotations,
-            dialect: *dialect,
-        };
+        let ctx = LintContext::new(sql, stmt, &empty_analyzed, catalog, &empty_annotations, *dialect);
         for (rule, severity) in &rules {
             if !matches!(rule.category(), RuleCategory::Security | RuleCategory::Migration) {
                 continue;

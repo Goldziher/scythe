@@ -7,6 +7,7 @@
 //! - [`canonical_specs`] — loads the six built-in SC-SEC* rules from the
 //!   embedded `rules/security.toml`.
 
+pub mod file_context;
 pub mod matcher_args;
 pub mod matcher_rule;
 pub mod matchers;
@@ -18,10 +19,13 @@ pub mod registry;
 pub mod spec;
 pub mod suppression;
 
+pub use file_context::{
+    FileContext, FileOptions, MigrationTransaction, StatementScope, StatementView, TransactionState,
+};
 pub use matcher_args::{MatcherArgsError, validate_matcher_args};
 pub use matcher_rule::{MatcherRule, render_template};
 pub use plpgsql_routine::recover_plpgsql_procedure;
-pub use registry::{MatcherFn, MatcherHit, MatcherRegistry};
+pub use registry::{MatcherFn, MatcherHit, MatcherRegistry, UnparsedMatcherFn};
 pub use spec::{
     AuditConfigError, CANONICAL_RULE_IDS, RuleFile, RuleSpec, SCHEMA_VERSION, SpecValidationError,
     load_rules_from_file, parse_rule_file,
@@ -69,7 +73,7 @@ pub fn register_user_rules(
             reason: e.to_string(),
         })?;
 
-        registry.register(Box::new(MatcherRule::new(spec.clone(), matcher_fn)));
+        registry.register(Box::new(matcher_registry.build_rule(spec.clone(), matcher_fn)));
     }
     Ok(())
 }
@@ -105,12 +109,12 @@ mod tests {
     use spec::CANONICAL_RULE_IDS;
 
     #[test]
-    fn canonical_specs_returns_thirty_seven() {
+    fn canonical_specs_returns_forty() {
         let specs = canonical_specs();
         assert_eq!(
             specs.len(),
-            37,
-            "expected exactly 37 canonical specs (14 SC-SEC* + 3 SC-RLS* + 19 SC-MIG* + 1 SC-CHK*)"
+            40,
+            "expected exactly 40 canonical specs (14 SC-SEC* + 3 SC-RLS* + 22 SC-MIG* + 1 SC-CHK*)"
         );
     }
 

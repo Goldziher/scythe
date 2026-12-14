@@ -569,14 +569,14 @@ pub fn query_rule_violations(
     dialect: SqlDialect,
 ) -> Result<Vec<(Violation, Severity)>, ScytheError> {
     let run = |sql: &str, stmt: &sqlparser::ast::Statement| {
-        engine.check_query(&LintContext {
+        engine.check_query(&LintContext::new(
             sql,
             stmt,
             analyzed,
             catalog,
-            annotations: &parsed.annotations,
+            &parsed.annotations,
             dialect,
-        })
+        ))
     };
     let Some(template) = &parsed.variants else {
         return Ok(run(&parsed.sql, &parsed.stmt));

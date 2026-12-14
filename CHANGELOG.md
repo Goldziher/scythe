@@ -188,6 +188,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection argument, another variant or a parameter, and errors name the file and first line of the
   query. `Query` gains `variants: Option<VariantTemplate>` and `AnalyzedQuery` gains
   `variants: Vec<VariantSpec>` (issue #328).
+- `scythe audit` builds a per-file migration context (`FileContext`, read by matchers through
+  `LintContext::file`): the transaction a statement runs in (explicit `BEGIN` / `COMMIT` blocks and
+  savepoints, or the transaction a migration runner wraps the file in), the `search_path` in effect
+  (`SET`, `SET LOCAL`, `RESET`), and the tables, types, columns, `NOT VALID` constraints and enum values
+  created earlier in the file (issue #332). `[audit] migration_transaction = "auto" | "per-file" | "none"`
+  says whether the runner wraps files; `auto` infers it from dbmate and goose markers. Each dbmate
+  `-- migrate:up` / `-- migrate:down` and goose `-- +goose Up` / `Down` section is its own transaction
+  and session, and the statements before the first marker, which the runner never runs, are not checked.
+  `ROLLBACK` and `ROLLBACK TO` discard what was created inside the rolled-back span and return the
+  `search_path` to its value at `BEGIN` or at the savepoint. An unqualified name resolves through the
+  effective `search_path` (quoted schemas keep their case, `SET search_path = ''` is an empty path),
+  `ALTER TABLE ... RENAME TO`, `DROP TABLE`, `DROP COLUMN`, `ALTER COLUMN ... TYPE` and
+  `ALTER TYPE ... RENAME TO` update the tracked objects, and `SET LOCAL` is kept apart from `SET`.
+  A `CALL`, an `EXECUTE`, a `DO` block whose code names `search_path`, `set_config`, `EXECUTE` or `RESET`
+  as a word (not inside an identifier such as `executed_at`, a comment or a string, and not the `EXECUTE`
+  of a `GRANT` or `REVOKE`), and a `set_config(...)` call that can reach `search_path` make the
+  `search_path` unknown (a function a `DO` block calls is not followed), and so does a statement the parser could not read whose text starts with `SET`,
+  `RESET`, `DISCARD`, `CALL` or `EXECUTE` or calls `set_config` (also as a quoted name); queries, data-changing statements,
+  `EXPLAIN`, `ALTER ROLE` / `DATABASE ... SET`, `REINDEX`, `CLUSTER`, `VACUUM`, `CREATE PUBLICATION` and
+  other DDL do not, parsed or not: no unqualified name then resolves to something the file created, so
+  SC-MIG03 does not exempt it. A session `SET search_path`, `RESET` or `DISCARD ALL` makes it known
+  again, and a rollback undoes the uncertainty of the span it rolls back. A `set_config(...)` call that is
+  the whole statement (an alias is fine; `FROM`, `WHERE`, `LIMIT`, `OFFSET`, `FETCH`, `ORDER BY`,
+  `DISTINCT`, `GROUP BY`, `HAVING`, `INTO` and locking clauses are not) and whose arguments are literals
+  (`'x'`, `E'x'` or either under a cast to `text`, `varchar` or `character varying` without a length) is
+  read as the `SET` it stands for, whichever setting it names. An unparsed `ALTER TABLE ... SET SCHEMA`
+  or `ALTER TYPE ... SET SCHEMA` moves the table or type it names (a value added to the type is used by
+  its new name); one it cannot read exactly makes the file forget the objects it mentions (their
+  columns, changes, type renames and added values), without touching the `search_path`. A statement before the first dbmate
+  or goose marker is not reported as unparseable or unanalysed either, since the runner never runs it.
+- `scythe audit` with files named on the command line builds the catalog from the config's `[[sql]]`
+  schema globs, as config mode does, so SC-MIG26 sees a table created in an earlier file. Without a
+  config the catalog is empty and the table's columns are unknown. The `[[sql]]` block of each file is
+  chosen first (the block whose schema globs contain the file, else the first block of the audit's
+  dialect), and only a chosen block is validated and loaded, so a broken block no audited file belongs to
+  does not fail the run; a block with `schema_source = "execute"` executes its schema when it is chosen.
+  A file held by a block of another dialect than `--dialect` prints a warning naming both.
+  sql-migrate (`-- +migrate Up` / `Down`, whose `notransaction` option opts that section out; the command
+  names are case-sensitive as in sql-migrate, and `StatementBegin` / `StatementEnd` open no section) and
+  node-pg-migrate (a comment that is exactly `Up Migration` or `Down Migration`, in any case, counted only
+  in a file with no dbmate, goose or sql-migrate marker) markers open sections like dbmate and goose.
+  SC-MIG03 also exempts an index on a materialized view created earlier in the file (it follows an
+  `ALTER ... RENAME TO` or `SET SCHEMA` like a table), SC-MIG05 exempts a table created earlier in the
+  file, and SC-MIG18 does while the table holds no rows: an `INSERT`, `COPY ... FROM`, `UPDATE` or
+  `MERGE` that targets the table after it is created (also inside a `WITH` clause, and when the parser
+  rejects the statement, which may have filled any table created so far), or `CREATE TABLE ... AS`, ends
+  the exemption (issue #332). `CREATE ... IF NOT EXISTS` is never exempt and SC-MIG08 is not exempt. SC-MIG22 reports
+  `CREATE SUBSCRIPTION` only without `create_slot = false` / `connect = false`. Findings come in statement
+  order. Statement text is read only for PostgreSQL files.
+- `LintRule::check_unparsed_statement` and `MatcherRegistry::register_unparsed` let a rule inspect the
+  text of a statement the parser could not read, with the same file context as parsed statements.
+  `scythe_core::code_tokens_as_text` returns the code tokens of a SQL text, and
+  `scythe_core::code_tokens_as_text_iter` returns them one at a time. `LintContext::new` and
+  `LintContext::with_file` build a context.
+- SC-MIG22 concurrent-ddl-in-transaction: `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
+  `REINDEX ... CONCURRENTLY`, `REINDEX DATABASE` / `SYSTEM` / `SCHEMA`, `CLUSTER` without a table, `VACUUM`,
+  `CREATE` / `DROP DATABASE`, `CREATE` / `DROP TABLESPACE`, `CREATE` / `DROP SUBSCRIPTION`, `ALTER SYSTEM`,
+  `ALTER DATABASE ... SET TABLESPACE` and `DETACH PARTITION ... CONCURRENTLY` inside a transaction block,
+  including statements the parser cannot read (issue #335); `REINDEX (CONCURRENTLY false)` is not
+  concurrent. A dbmate `transaction:false` section holding other statements is sent as one
+  multi-statement string, which PostgreSQL runs as an implicit transaction, so a `CONCURRENTLY` statement
+  sharing it is reported too, also with `migration_transaction = "none"`.
+- SC-MIG26 enum-value-used-in-same-transaction: an enum value added by `ALTER TYPE ... ADD VALUE` and
+  bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or
+  typed literal, a default); a literal bound to another column is not reported (issue #339). A column
+  written with a qualifier (`d.m`, `diary.m`) is matched against the relation the qualifier names, column
+  names are compared exactly after case folding, the columns of a table that is not created in the file
+  come from the catalog with the file's `DROP COLUMN`, `RENAME COLUMN` and `ALTER COLUMN ... TYPE`
+  applied, also after an `ALTER TABLE ... RENAME TO` or `SET SCHEMA`. A table the file creates with a
+  column list (`()` lists none) has only the columns it lists, one created with `(LIKE source)` has the
+  columns `source` had then (also after a rename or move), and one created with `PARTITION OF parent` has
+  the columns `parent` has, following a rename or move of `parent` and keeping the columns it had when
+  `DETACH PARTITION` ran; the changes made before a `DROP TABLE` do not reach a table of the same name
+  created after it. A table created with `AS` or `INHERITS` has columns that cannot be told. A column follows an
+  `ALTER TYPE ... RENAME TO` of its type. A table whose columns cannot be told is skipped: an unqualified
+  name the file created, changed or moved in a schema scythe could not tell (the `search_path` was
+  unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).
+- SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
+  the constraint `NOT VALID` (issue #340).
 
 ### Changed
 
@@ -469,6 +548,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `WHERE CASE WHEN x THEN 1 ELSE 0 END = 1 AND b = $1` still wrap `b = $1`.
 - A hand-written `$1 IS NULL OR ...` guard arm ends at the next `UNION`, `INTERSECT`, `EXCEPT` or
   clause keyword, so a later `WHERE b = $1` is still wrapped.
+- `LintContext` has a new `file` field, so code that builds it with a struct literal must use
+  `LintContext::new(...)` (and `with_file`) instead.
+- `scythe_lint::FileOptions` is `#[non_exhaustive]`: build it with `FileOptions::default()`,
+  `with_migration_transaction` and `for_dialect` instead of a struct literal.
+- SC-MIG22, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
+  `scythe lint`.
 
 ### Fixed
 
@@ -728,6 +813,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolves to a wider type, so its literals are not validated.
   MySQL, SQLite, DuckDB, Redshift, CockroachDB and the other engines accept any literal; only
   PostgreSQL rejects one when the query is prepared (issue #348).
+- SC-MIG03 no longer reports `CREATE INDEX` on a table created earlier in the same file (issue #314):
+  a table created in the file holds no rows and no deployed code uses it yet, so the index build
+  blocks nothing. An index on a table created in an earlier file, in another schema or in a rolled-back
+  span is still reported.
 
 ### Breaking
 

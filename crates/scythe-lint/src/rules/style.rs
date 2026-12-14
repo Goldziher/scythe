@@ -268,14 +268,14 @@ mod tests {
         analyzed: &'a scythe_core::analyzer::AnalyzedQuery,
         catalog: &'a Catalog,
     ) -> LintContext<'a> {
-        LintContext {
-            sql: &query.sql,
-            stmt: &query.stmt,
+        LintContext::new(
+            &query.sql,
+            &query.stmt,
             analyzed,
             catalog,
-            annotations: &query.annotations,
-            dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-        }
+            &query.annotations,
+            scythe_core::dialect::SqlDialect::PostgreSQL,
+        )
     }
 
     #[test]

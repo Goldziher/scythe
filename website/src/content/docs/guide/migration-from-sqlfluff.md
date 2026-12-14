@@ -3,7 +3,7 @@ title: Migration from sqlfluff
 description: Switch from sqlfluff to scythe -- command mapping, config format, and rule codes.
 ---
 
-If you use sqlfluff for SQL linting, scythe integrates [sqruff](https://github.com/quarylabs/sqruff) — a Rust reimplementation of sqlfluff — and adds 24 codegen-aware rules (plus 37 further `scythe audit` security/migration rules that also run under `scythe lint`).
+If you use sqlfluff for SQL linting, scythe integrates [sqruff](https://github.com/quarylabs/sqruff) — a Rust reimplementation of sqlfluff — and adds 24 codegen-aware rules (plus 40 further `scythe audit` security/migration rules that also run under `scythe lint`).
 
 ## Command replacement
 

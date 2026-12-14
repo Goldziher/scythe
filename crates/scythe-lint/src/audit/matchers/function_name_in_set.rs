@@ -149,14 +149,7 @@ mod tests {
     fn fires_on_dangerous_function() {
         let sql = "SELECT pg_read_file('/etc/passwd')";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert_eq!(hits.len(), 1);
@@ -167,14 +160,7 @@ mod tests {
     fn case_insensitive_match() {
         let sql = "SELECT PG_READ_FILE('/etc/passwd')";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert_eq!(hits.len(), 1);
@@ -187,14 +173,7 @@ mod tests {
     fn fires_on_function_in_from_position() {
         let sql = "SELECT * FROM dblink('dbname=x','SELECT 1') AS t(a int)";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["dblink"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert_eq!(hits.len(), 1);
@@ -207,14 +186,7 @@ mod tests {
     fn fires_on_pg_ls_dir_in_from_position() {
         let sql = "SELECT * FROM pg_ls_dir('/etc')";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["pg_ls_dir"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert_eq!(hits.len(), 1);
@@ -228,14 +200,7 @@ mod tests {
     fn no_match_when_from_position_function_not_in_set() {
         let sql = "SELECT * FROM generate_series(1, 10)";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["dblink", "pg_ls_dir"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert!(hits.is_empty());
@@ -245,14 +210,7 @@ mod tests {
     fn no_match_when_function_not_in_set() {
         let sql = "SELECT now()";
         let (stmt, analyzed, catalog, annotations) = make_ctx(sql);
-        let ctx = LintContext {
-            sql,
-            stmt: &stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         let args = make_args(&["pg_read_file"]);
         let hits = match_function_name_in_set(&ctx, &args);
         assert!(hits.is_empty());

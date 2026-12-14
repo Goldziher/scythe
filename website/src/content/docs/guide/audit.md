@@ -93,8 +93,8 @@ point `SCYTHE_PG_PARSER_DIR` at them.
 
 ## Rule catalog
 
-The shipped rules span four prefixes: `SC-SEC*` (14 rules), `SC-RLS*` (3 rules), `SC-MIG*` (19
-rules), and `SC-CHK01` (1 rule) — 37 rules total. Use `scythe audit --list-rules` to print the
+The shipped rules span four prefixes: `SC-SEC*` (14 rules), `SC-RLS*` (3 rules), `SC-MIG*` (22
+rules), and `SC-CHK01` (1 rule) — 40 rules total. Use `scythe audit --list-rules` to print the
 whole catalog with effective severities, which also holds the lint rules and the two parse rules
 audit emits (`SC-PARSE01` and `SC-PARSE04`), and `scythe audit --explain <RULE_ID>` for the
 description and CWE references of a specific rule.
@@ -198,16 +198,16 @@ All three are Postgres-only.
 
 ### Migration safety (`SC-MIG*`, category `migration`)
 
-The largest rule family scythe ships — 19 rules, all Postgres-only, all flagging DDL that is
+The largest rule family scythe ships — 22 rules, all Postgres-only, all flagging DDL that is
 irreversible, breaks a still-deployed application version, or takes a write-blocking lock.
 
 | ID | Name | Severity | What it catches |
 |----|------|----------|-----------------|
 | SC-MIG01 | ban-drop-table | error | `DROP TABLE` — irreversible |
 | SC-MIG02 | ban-drop-column | error | `ALTER TABLE … DROP COLUMN` — breaks deployed readers |
-| SC-MIG03 | require-concurrent-index-creation | error | `CREATE INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` for the build |
+| SC-MIG03 | require-concurrent-index-creation | error | `CREATE INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` for the build; an index on a table or materialized view created earlier in the same file is exempt (not with `IF NOT EXISTS`, which may match an existing object) |
 | SC-MIG04 | renaming-column | error | `ALTER TABLE … RENAME COLUMN` — breaks deployed readers |
-| SC-MIG05 | constraint-missing-not-valid | error | `ADD CONSTRAINT` without `NOT VALID` — validates every row under `ACCESS EXCLUSIVE` |
+| SC-MIG05 | constraint-missing-not-valid | error | `ADD CONSTRAINT` without `NOT VALID` — validates every row under `ACCESS EXCLUSIVE`; not reported on a table created earlier in the same file (no rows to validate; not with `IF NOT EXISTS`) |
 | SC-MIG06 | ban-drop-database-or-schema | error | `DROP DATABASE`/`DROP SCHEMA` — destroys every contained object |
 | SC-MIG07 | renaming-table | error | `ALTER TABLE … RENAME TO` — breaks deployed readers |
 | SC-MIG08 | ban-truncate-cascade | error | `TRUNCATE … CASCADE` — clears every referencing table invisibly |
@@ -220,8 +220,140 @@ irreversible, breaks a still-deployed application version, or takes a write-bloc
 | SC-MIG15 | adding-primary-key-constraint | error | `ADD CONSTRAINT … PRIMARY KEY (…)` — builds the index inline under `ACCESS EXCLUSIVE` |
 | SC-MIG16 | ban-create-domain-with-constraint | error | `CREATE DOMAIN` with a `CHECK` — validates every row of every using table under `ACCESS EXCLUSIVE` |
 | SC-MIG17 | ban-drop-not-null | error | `ALTER COLUMN … DROP NOT NULL` — relaxes a contract deployed code may rely on |
-| SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers |
+| SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers; not reported on a table created earlier in the same file while it holds no rows (not with `IF NOT EXISTS`, `CREATE TABLE … AS`, or after an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` into it, also inside a `WITH` clause) |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
+| SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE SUBSCRIPTION` (unless it sets `create_slot = false` or `connect = false`) / `DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
+| SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, `SET col = 'v'`, a comparison, a cast or typed literal, a default, an index predicate) — a literal bound to another column is not flagged. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value` |
+| SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
+
+SC-MIG03, SC-MIG05 and SC-MIG18 exempt an object the file itself creates (`CREATE TABLE` or, for SC-MIG03, `CREATE MATERIALIZED VIEW`): the object has no rows and no deployed readers or writers. SC-MIG18 holds the exemption only while the table cannot hold rows: an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` that targets the table after its `CREATE TABLE` in the file (also one inside a `WITH` clause, and a statement the parser rejects, which may have filled any table created so far), or a table made by `CREATE TABLE … AS` or `SELECT … INTO`, makes a later `ADD COLUMN … NOT NULL` without a default reportable again (SC-MIG03 and SC-MIG05 keep the exemption). A renamed or moved table, and a renamed or moved materialized view, is exempt under its new name only. `CREATE ... IF NOT EXISTS` is never exempt, since it may match an object that already exists. SC-MIG08 is not exempt: `TRUNCATE ... CASCADE` clears the tables that reference the target, which may be old tables. Findings are reported in the order of the statements in the file.
+
+SC-MIG22, SC-MIG26 and SC-MIG27 read the [migration context](#migration-context). SC-MIG22 is the
+other half of SC-MIG03: when the runner wraps every file in a transaction, a file cannot satisfy both,
+so put the `CONCURRENTLY` statement in its own migration that opts out of the transaction. Statements
+the parser has no grammar for are checked by their leading keywords, so SC-MIG22 covers them too. A
+statement that fails to parse for another reason is reported by SC-PARSE01 and checked the same way
+against its own text.
+
+SC-MIG22, SC-MIG26 and SC-MIG27 fire only under `scythe audit`: `scythe lint` registers them but
+builds no per-file context, so they never report there.
+
+#### Migration context
+
+Migration rules judge a statement by the file around it. For each audited file scythe tracks:
+
+- whether a statement runs inside a transaction: an explicit `BEGIN` … `COMMIT` / `ROLLBACK` block
+  (with savepoints), or the transaction the migration runner wraps the file in;
+- the `search_path` in effect (`SET`, `SET LOCAL`, `RESET`), which decides what an unqualified name
+  refers to;
+- the tables, types, columns, `NOT VALID` constraints and enum values created earlier in the file.
+
+A file is one unit: nothing carries over from another file, so an index on a table created in an
+earlier migration is still reported by SC-MIG03. The catalog is the one exception: whether you audit
+the configured files or name files on the command line, the columns of a table the file did not create
+come from the `[[sql]]` schema of the config (see *Columns*). A statement the parser could not read does not change
+the transaction state, but it may have changed the `search_path` (see *Unknown `search_path`* below).
+
+- **Sections.** Each `-- migrate:up` / `-- migrate:down` (dbmate), `-- +goose Up` / `-- +goose Down`
+  (goose), `-- +migrate Up` / `-- +migrate Down` (sql-migrate) and `-- Up Migration` /
+  `-- Down Migration` (node-pg-migrate) section is its own transaction with its own session: a value added in `up` is not used by
+  `down`, and a `NOT VALID` constraint added in `up` and validated in `down` is fine. dbmate's
+  `transaction:false` applies to one section; goose's `-- +goose NO TRANSACTION` applies to the file; sql-migrate's `notransaction` is an option of one
+  `-- +migrate Up` / `Down` marker and applies to that section (a `-- +migrate notransaction` line of its own
+  is not a marker). sql-migrate reads `Up`, `Down`, `StatementBegin`, `StatementEnd` and `notransaction`
+  case-sensitively, so `-- +migrate up` is not a marker, and `StatementBegin` / `StatementEnd` group
+  statements without opening a section. node-pg-migrate's markers are comments that are exactly
+  `Up Migration` or `Down Migration` (any case, any number of leading dashes and spaces, nothing else:
+  `-- Up migration for posts` is not one), and they count only in a file with no dbmate, goose or
+  sql-migrate marker. Marker lines are read the same with CRLF line endings. Marker sections are found whatever
+  the SQL dialect, but only PostgreSQL files get the statement-text analysis described below.
+- **dbmate `transaction:false`.** dbmate sends such a section to the server as one multi-statement
+  string, which PostgreSQL runs as an implicit transaction. A `CONCURRENTLY` statement that shares
+  the section with other statements is therefore flagged by SC-MIG22; keep it alone in its section.
+- **Rollback.** `ROLLBACK` and `ROLLBACK TO` discard what was created or recorded inside the rolled-back
+  span, and return the `search_path` to what it was at `BEGIN` or at the savepoint (an unknown
+  `search_path` caused by a statement inside the span included), so an index on a
+  table whose `CREATE TABLE` was rolled back is still reported by SC-MIG03. `SET LOCAL` lasts until
+  the transaction ends (`SET LOCAL … TO DEFAULT` too: the `SET` value is back after it); `SET` lasts
+  for the session and survives `COMMIT`. `RESET ALL` and `DISCARD ALL` return the settings to their
+  defaults.
+- **Before the first marker.** In a file with runner markers the migration runner never runs the
+  statements before the first marker, so no rule checks them, they create nothing, and a statement
+  there that the parser cannot read is not reported as SC-PARSE01 or SC-PARSE04 either.
+- **Names.** An unqualified name resolves through the effective `search_path` (default `public`), so
+  `CREATE TABLE archive.posts` does not make `CREATE INDEX ON posts` safe. Quoted schemas keep their
+  case (`SET search_path = "Tenant", public`), and `SET search_path = ''` is an empty path that
+  resolves no unqualified name. `ALTER TABLE … RENAME TO` (and `ALTER MATERIALIZED VIEW … RENAME TO`) moves the created table or view, `DROP TABLE`,
+  `DROP COLUMN` and `ALTER COLUMN … TYPE` update the table or the column, and `ALTER TYPE … RENAME TO`
+  renames the type. Names are folded to lower case unless quoted.
+- **Unknown `search_path`.** A `CALL`, an `EXECUTE`, a `DO` block whose code names `search_path`,
+  `set_config`, `EXECUTE` or `RESET` as a word (in any letter case; not inside an identifier such as
+  `executed_at`, a comment or a string, and not the `EXECUTE` of a `GRANT` or `REVOKE`), and a
+  `set_config(...)` call that can reach `search_path` may have changed it. Any other `DO` block (an idempotent `CREATE TYPE` guard, say)
+  leaves the path known. The residual is a `DO` block that calls a user function which changes the path
+  inside its body: that is not followed, as for any other call. A `set_config` call can reach it unless its setting is a
+  string literal other than `search_path` (also as `SELECT * FROM set_config(...)`). A call whose
+  arguments are all literals is followed like the `SET` it stands for instead, whichever setting it
+  names: `false` is a session `SET`, `true` a `SET LOCAL`. That holds for a call that is the whole
+  statement (`SELECT set_config(...)`, optionally with an alias): a `FROM`, `WHERE`, `LIMIT`, `OFFSET`,
+  `FETCH`, `ORDER BY`, `DISTINCT`, `GROUP BY`, `HAVING`, `INTO` or locking clause makes the call
+  unreadable, and an argument is a literal only as `'x'`, `E'x'` (escapes decoded) or one of these
+  under a cast to `text`, `varchar` or `character varying` without a length (the flag also under a cast to
+  `boolean`). A statement the parser could not read has the same effect when its text starts with
+  `SET`, `RESET`, `DISCARD`, `CALL` or `EXECUTE`, or is a `DO` block of the kind above, or calls `set_config` (also quoted, whatever the
+  case: `"set_config"(...)`, `pg_catalog."Set_Config"(...)`). Queries and data-changing
+  statements, `EXPLAIN`, `ALTER ROLE` / `DATABASE … SET`, unparsed DDL such as `CREATE`, other `ALTER`,
+  `COMMENT`, `GRANT`, `REVOKE` and `DROP`, and `REINDEX`, `CLUSTER`, `VACUUM` and `CREATE PUBLICATION`
+  cannot, and leave it known, whether the parser read them or not. A user function that changes
+  `search_path` inside its body is not followed, whether it is called directly or under `EXPLAIN ANALYZE`
+  (which runs the call it explains): `EXPLAIN ANALYZE SELECT f()` leaves the path known, as
+  `SELECT f()` does. Until a session `SET search_path`,
+  `RESET` or `DISCARD ALL` (or a rollback of the span the statement ran in) no unqualified name resolves
+  to something the file created, so SC-MIG03 does not exempt an index on an unqualified table, and the
+  rules that match types and columns by an unqualified name stay silent for a table the file created,
+  changed or moved (SC-MIG26 skips an unqualified table whose columns it cannot tell, and uses the
+  catalog's columns for a table the file did not touch). Schema-qualified names still resolve.
+  `SET LOCAL search_path` does not end the uncertainty, which is still there after the transaction ends.
+- **Moving objects.** An unparsed `ALTER TABLE … SET SCHEMA` or `ALTER TYPE … SET SCHEMA` that scythe can
+  read moves the table or type it names: a value added to the type is used by its new name. A statement
+  it cannot read (several objects in one statement) may have moved any object it mentions, so the file
+  forgets everything it knew of those names (the objects, their columns, the changes made to them, the
+  renames of a type and the values added to it): SC-MIG03 does not exempt an index on them and SC-MIG26
+  skips them. Neither changes the `search_path`. The same goes for a table or type moved or renamed under
+  an unqualified name while the `search_path` is unknown.
+- **Columns.** SC-MIG26 reads a table's columns from the file when it created the table with a column
+  list (`()` lists none), and from the catalog otherwise. With a config, the catalog is built from the
+  `[[sql]]` schema globs, in config mode and when files are named on the command line alike (for named
+  files, from the block whose schema globs contain the file, else the first block of the audit's dialect).
+  The block is chosen first, and only the chosen block is validated and loaded: a block no named file
+  belongs to may be broken (a glob that matches nothing, an unknown engine) without failing the run. A
+  block with `schema_source = "execute"` executes its schema when a named file chooses it. A file held by
+  a block of another dialect than `--dialect` prints a warning naming both.
+  Without a config or a schema the catalog is empty and the table's columns are unknown, so SC-MIG26
+  cannot tell whether a literal is bound to the enum and stays silent for a table created in an earlier
+  file. A configured schema glob that matches no file is an error. A table created with `(LIKE source)` has the
+  columns `source` had then, also after the table or `source` is renamed or moved, and one created with
+  `PARTITION OF parent` has the columns `parent` has, following `parent` through a rename or move the
+  file makes (if `parent` is not a table the file created, a rename or move of it leaves the partition's
+  columns unknown). `ALTER TABLE parent DETACH PARTITION p` leaves `p` the columns `parent` had at that
+  statement. The file's `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN … TYPE` and `ADD COLUMN` apply on
+  top, also after an `ALTER TABLE … RENAME TO` or `SET SCHEMA`; the ones made before a `DROP TABLE` do not
+  apply to a table of the same name created after it. The columns of a table created with `AS` or
+  `INHERITS` cannot be told, and neither can those of `CREATE TABLE t OF type`, which scythe does not
+  read: such a table has the catalog's columns.
+
+Whether the runner wraps files in a transaction is set with `migration_transaction`:
+
+```toml
+[audit]
+migration_transaction = "auto"   # "auto" (default) | "per-file" | "none"
+```
+
+| Value | Meaning |
+|-------|---------|
+| `auto` | Infer it per file: a dbmate (`-- migrate:up`), goose (`-- +goose Up`), sql-migrate (`-- +migrate Up`) or node-pg-migrate (`-- Up Migration`) file runs in a transaction unless it opts out with `transaction:false`, `-- +goose NO TRANSACTION` or `-- +migrate Up notransaction`; other files do not |
+| `per-file` | The runner wraps every file in a transaction, unless the file opts out with one of those markers |
+| `none` | Only an explicit `BEGIN` opens a transaction, whatever the markers say. The one exception is a dbmate `transaction:false` section with several statements: dbmate sends it as one multi-statement string whatever the config, so SC-MIG22 still reports a `CONCURRENTLY` statement that shares it |
 
 ### Antipattern (`SC-CHK01`, category `antipattern`)
 
@@ -284,7 +416,7 @@ The `matcher` field references one of the in-tree matchers. Run `scythe audit --
 
 ### Available matchers
 
-All 28 matchers scythe registers, with the `matcher_args` each one reads:
+All 31 matchers scythe registers, with the `matcher_args` each one reads:
 
 | Matcher | Required `matcher_args` |
 |---------|-------------------------|
@@ -316,6 +448,9 @@ All 28 matchers scythe registers, with the `matcher_args` each one reads:
 | `alter_column_drop_not_null` | -- |
 | `add_column_not_null_no_default` | -- |
 | `check_constraint_always_true` | -- |
+| `transaction_incompatible_statement` | -- |
+| `enum_value_used_in_same_transaction` | -- |
+| `validate_constraint_same_transaction` | -- |
 
 ## CI integration
 

@@ -276,6 +276,27 @@ pub(crate) fn code_token_iter(sql: &str, options: LexOptions) -> impl Iterator<I
     })
 }
 
+/// The code tokens of `sql` under PostgreSQL's lexical rules, as text: a word
+/// is upper-cased, every other token (a string, a quoted identifier or one
+/// symbol byte) is kept as written. Whitespace and comments are skipped, so
+/// `drop /* c */ index` and `DROP INDEX` give the same words, and a quoted
+/// `"CLUSTER"` never equals the keyword.
+pub fn code_tokens_as_text(sql: &str) -> Vec<String> {
+    code_tokens_as_text_iter(sql).collect()
+}
+
+/// [`code_tokens_as_text`] one token at a time, so a caller that needs only the
+/// first few tokens of a statement lexes no further.
+pub fn code_tokens_as_text_iter(sql: &str) -> impl Iterator<Item = String> + '_ {
+    code_token_iter(sql, LexOptions::POSTGRESQL).map(move |token| {
+        let text = &sql[token.span];
+        match token.kind {
+            TokenKind::Word => text.to_ascii_uppercase(),
+            TokenKind::Quoted | TokenKind::Symbol => text.to_string(),
+        }
+    })
+}
+
 /// Byte length of the opening `$tag$` (or `$$`) delimiter at the start of
 /// `value`, or `None` when `value` does not start with one.
 ///
@@ -930,6 +951,25 @@ mod tests {
             .map(|token| &sql[token.span])
             .collect();
         assert_eq!(rendered, ["c$1", "$", "1", "d$$"]);
+    }
+
+    #[test]
+    fn should_give_code_tokens_upper_cased_with_quotes_and_symbols_as_written() {
+        assert_eq!(
+            code_tokens_as_text("drop /* c */ Index \"Idx\" -- n\n; 'x'"),
+            ["DROP", "INDEX", "\"Idx\"", ";", "'x'"]
+        );
+        assert!(code_tokens_as_text("-- only a comment").is_empty());
+    }
+
+    #[test]
+    fn should_give_the_same_text_tokens_one_at_a_time() {
+        let sql = "drop /* c */ Index \"Idx\" -- n\n; 'x'";
+        let mut tokens = code_tokens_as_text_iter(sql);
+        assert_eq!(tokens.next().as_deref(), Some("DROP"));
+        assert_eq!(tokens.next().as_deref(), Some("INDEX"));
+        assert_eq!(tokens.collect::<Vec<_>>(), ["\"Idx\"", ";", "'x'"]);
+        assert_eq!(code_tokens_as_text_iter("").next(), None);
     }
 
     #[test]

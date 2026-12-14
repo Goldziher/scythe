@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:6a6bdb1ed1a13217116267ba5ea20d22d2e5c9bf6a8d7c0e6485fe7ca1f34b95
-Source-Hash: blake3:c2bdf1e4684eeccb1c87dd32d8857bcc52d3bb4b4d056de8282b4b654679efc2
+Content-Hash: blake3:343f866fc9c185fedc7055f1606b5fca112a8c3b7c99f96e595934bcbf5724a5
+Source-Hash: blake3:49b4cc876482763c503ed7539e81b6e42458c7af17347a3f72e7b99c013b334b
 Schema-Version: v1
 -->
 
@@ -112,10 +112,9 @@ All annotations use `-- @` prefix in SQL comments.
 | `@group_by table.column` | With `:grouped` | Specifies parent table for grouped results |
 | `@optional param` | No | Makes a parameter optional (SQL rewritten to skip filter when NULL) |
 | `@param name: desc` | No | Documents a parameter |
-| `@nullable col1, param, $N` | No | Forces columns or parameters to be nullable (SQL unchanged) |
-| `@nullable_elements param, $N` | No | Allows NULL elements in an array parameter |
-| `@nonnull col1, param, $N` | No | Forces columns or parameters to be non-nullable |
-| `@json col = TypeName` | No | Maps column (or `$N` / parameter) to typed JSON struct |
+| `@nullable col1, col2` | No | Forces columns to be nullable |
+| `@nonnull col1, col2` | No | Forces columns to be non-nullable |
+| `@json col = TypeName` | No | Maps column to typed JSON struct |
 | `@deprecated message` | No | Marks query as deprecated |
 
 ### @returns values
@@ -143,14 +142,6 @@ All annotations use `-- @` prefix in SQL comments.
 SELECT id, name FROM users
 WHERE status = $1 AND name ILIKE $2;
 ```
-
-The parameter must sit in a `WHERE` or `HAVING` condition or an `INNER JOIN ... ON` of the top-level
-query, or in a plain `EXISTS` / `IN` / `= ANY` subquery reached from there. Under a `NOT`, `NOT EXISTS`,
-`NOT IN` or `ALL`, in a scalar subquery, derived table, CTE, `UNION`/`EXCEPT` operand, outer join `ON`,
-`CASE`, a predicate inside a function argument, `$N IS NOT NULL`, select list or `ORDER BY`, it is an
-`INVALID_ANNOTATION` error, as is the `WHERE` or `ON` of a `SELECT` that has a `HAVING`. In an `UPDATE`,
-`DELETE` or `INSERT ... SELECT`, a NULL argument skips the filter, so keep a required condition beside
-it or every row changes.
 
 ### @json typed mapping
 
@@ -312,9 +303,9 @@ Common PostgreSQL extension mappings:
 
 ## Linting
 
-25 built-in scythe lint rules + 35 audit rules = 60 built-in, plus sqruff's 69 style rules via integration.
+25 built-in scythe lint rules + 40 audit rules = 65 built-in, plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not part of the 60. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of the 65. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 ### Rule categories

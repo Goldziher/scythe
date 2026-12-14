@@ -628,14 +628,14 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
         out.push_str(
             "    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect(\"fixture SQL must analyze\");\n",
         );
-        out.push_str("    let ctx = scythe_lint::LintContext {\n");
-        out.push_str("        sql: &query.sql,\n");
-        out.push_str("        stmt: &query.stmt,\n");
-        out.push_str("        analyzed: &analyzed,\n");
-        out.push_str("        catalog: &catalog,\n");
-        out.push_str("        annotations: &query.annotations,\n");
-        out.push_str("        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,\n");
-        out.push_str("    };\n");
+        out.push_str("    let ctx = scythe_lint::LintContext::new(\n");
+        out.push_str("        &query.sql,\n");
+        out.push_str("        &query.stmt,\n");
+        out.push_str("        &analyzed,\n");
+        out.push_str("        &catalog,\n");
+        out.push_str("        &query.annotations,\n");
+        out.push_str("        scythe_core::dialect::SqlDialect::PostgreSQL,\n");
+        out.push_str("    );\n");
         out.push_str("    _violations.extend(engine.check_query(&ctx));\n");
     }
 

@@ -641,14 +641,7 @@ mod tests {
             positional_param_docs: vec![],
             custom: vec![],
         };
-        let ctx = LintContext {
-            sql,
-            stmt,
-            analyzed: &analyzed,
-            catalog: &catalog,
-            annotations: &annotations,
-            dialect: SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(sql, stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL);
         matcher(&ctx, &toml::Table::new())
             .into_iter()
             .map(|hit| hit.bindings["msg"].clone())

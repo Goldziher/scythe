@@ -16,6 +16,7 @@ pub mod constraint_missing_not_valid;
 pub mod create_domain_with_constraint;
 pub mod create_index_concurrency;
 pub mod drop_statement;
+pub mod enum_value_used_in_same_transaction;
 pub mod function_name_in_set;
 pub mod function_search_path_mutable;
 pub mod grant_kind;
@@ -29,8 +30,11 @@ pub mod role_with_attribute;
 pub mod security_definer_no_search_path;
 pub mod select_star_over_pii_columns;
 pub mod session_mutation;
+pub mod transaction_incompatible_statement;
+mod transaction_scope;
 pub mod truncate_cascade;
 pub mod unbounded_pattern;
+pub mod validate_constraint_same_transaction;
 pub mod weak_hash_over_sensitive_column;
 
 use super::registry::MatcherRegistry;
@@ -126,4 +130,196 @@ pub fn register_canonical(reg: &mut MatcherRegistry) {
         "check_constraint_always_true",
         check_constraint_always_true::match_check_constraint_always_true,
     );
+
+    reg.register(
+        "transaction_incompatible_statement",
+        transaction_incompatible_statement::match_transaction_incompatible_statement,
+    );
+    reg.register_unparsed(
+        "transaction_incompatible_statement",
+        transaction_incompatible_statement::match_unparsed_transaction_incompatible_statement,
+    );
+    reg.register(
+        "enum_value_used_in_same_transaction",
+        enum_value_used_in_same_transaction::match_enum_value_used_in_same_transaction,
+    );
+    reg.register(
+        "validate_constraint_same_transaction",
+        validate_constraint_same_transaction::match_validate_constraint_same_transaction,
+    );
+}
+
+/// Helpers shared by the tests that need a file context.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use scythe_core::analyzer::AnalyzedQuery;
+    use scythe_core::catalog::Catalog;
+    use scythe_core::dialect::SqlDialect;
+    use scythe_core::parser::Annotations;
+    use sqlparser::ast::Statement;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+    use sqlparser::tokenizer::{Location, Token};
+
+    use crate::audit::file_context::{FileContext, FileOptions, MigrationTransaction, StatementScope, StatementView};
+    use crate::audit::registry::{MatcherFn, MatcherHit};
+    use crate::types::LintContext;
+
+    /// The byte offset of `location` in `sql`.
+    fn byte_offset(sql: &str, location: Location) -> usize {
+        let line_start: usize = sql
+            .split_inclusive('\n')
+            .take(location.line as usize - 1)
+            .map(str::len)
+            .sum();
+        let column = sql[line_start..]
+            .char_indices()
+            .nth(location.column as usize - 1)
+            .map_or(sql.len() - line_start, |(offset, _)| offset);
+        line_start + column
+    }
+
+    /// The statements of `sql`, which must all parse, and the byte offset at
+    /// which each starts.
+    pub(crate) fn parse_with_starts(sql: &str) -> (Vec<Statement>, Vec<usize>) {
+        let mut parser = Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).unwrap();
+        let mut statements = Vec::new();
+        let mut starts = Vec::new();
+        loop {
+            while parser.consume_token(&Token::SemiColon) {}
+            let next = parser.peek_token_ref();
+            if matches!(next.token, Token::EOF) {
+                break;
+            }
+            starts.push(byte_offset(sql, next.span.start));
+            statements.push(parser.parse_statement().unwrap());
+        }
+        (statements, starts)
+    }
+
+    /// The file context of `sql`, whose statements must all parse.
+    pub(crate) fn build_file(sql: &str, mode: MigrationTransaction) -> FileContext {
+        let (statements, starts) = parse_with_starts(sql);
+        let views: Vec<StatementView<'_>> = statements.iter().map(StatementView::Parsed).collect();
+        FileContext::build(
+            sql,
+            FileOptions {
+                migration_transaction: mode,
+                ..FileOptions::default()
+            },
+            &starts,
+            &views,
+        )
+    }
+
+    /// `snippets`, one statement each, joined by newlines, and the byte offset
+    /// at which each starts.
+    fn join_snippets(snippets: &[&str]) -> (String, Vec<usize>) {
+        let mut starts = Vec::new();
+        let mut offset = 0;
+        for snippet in snippets {
+            starts.push(offset);
+            offset += snippet.len() + 1;
+        }
+        (snippets.join("\n"), starts)
+    }
+
+    /// Each of `snippets` as the statement the parser reads from it, `None`
+    /// for one it rejects.
+    fn parse_snippets(snippets: &[&str]) -> Vec<Option<Statement>> {
+        snippets
+            .iter()
+            .map(|snippet| {
+                let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, snippet).ok()?;
+                (statements.len() == 1).then(|| statements.remove(0))
+            })
+            .collect()
+    }
+
+    /// The file context of `snippets`, one statement each, joined by newlines.
+    /// A snippet the parser rejects is a statement the audit could not parse.
+    pub(crate) fn build_file_with_unparsed(snippets: &[&str], mode: MigrationTransaction) -> FileContext {
+        build_file_with_unparsed_as(
+            snippets,
+            FileOptions {
+                migration_transaction: mode,
+                ..FileOptions::default()
+            },
+        )
+    }
+
+    /// [`build_file_with_unparsed`] with all of the file's `options`.
+    pub(crate) fn build_file_with_unparsed_as(snippets: &[&str], options: FileOptions) -> FileContext {
+        let (sql, starts) = join_snippets(snippets);
+        let parsed = parse_snippets(snippets);
+        file_of_snippets(&sql, &starts, &parsed, options)
+    }
+
+    fn file_of_snippets(
+        sql: &str,
+        starts: &[usize],
+        parsed: &[Option<Statement>],
+        options: FileOptions,
+    ) -> FileContext {
+        let views: Vec<StatementView<'_>> = parsed
+            .iter()
+            .map(|statement| statement.as_ref().map_or(StatementView::Unknown, StatementView::Parsed))
+            .collect();
+        FileContext::build(sql, options, starts, &views)
+    }
+
+    /// Run `matcher` on the last statement of `sql`, with the file context of
+    /// the whole `sql` and no catalog.
+    pub(crate) fn run_last(matcher: MatcherFn, sql: &str, mode: MigrationTransaction) -> Vec<MatcherHit> {
+        run_last_with_catalog(matcher, sql, &[], mode)
+    }
+
+    /// [`run_last`] with a catalog built from `schema`.
+    pub(crate) fn run_last_with_catalog(
+        matcher: MatcherFn,
+        sql: &str,
+        schema: &[&str],
+        mode: MigrationTransaction,
+    ) -> Vec<MatcherHit> {
+        let (statements, _) = parse_with_starts(sql);
+        let file = build_file(sql, mode);
+        let index = statements.len() - 1;
+        run_matcher(matcher, sql, &statements[index], schema, file.scope(index))
+    }
+
+    /// Run `matcher` on the last of `snippets`, which must parse, with the file
+    /// context of all of them (see [`build_file_with_unparsed`]) and a catalog
+    /// built from `schema`.
+    pub(crate) fn run_last_with_unparsed(
+        matcher: MatcherFn,
+        snippets: &[&str],
+        schema: &[&str],
+        mode: MigrationTransaction,
+    ) -> Vec<MatcherHit> {
+        let (sql, starts) = join_snippets(snippets);
+        let parsed = parse_snippets(snippets);
+        let options = FileOptions {
+            migration_transaction: mode,
+            ..FileOptions::default()
+        };
+        let file = file_of_snippets(&sql, &starts, &parsed, options);
+        let index = parsed.len() - 1;
+        let stmt = parsed[index].as_ref().expect("the last snippet parses");
+        run_matcher(matcher, &sql, stmt, schema, file.scope(index))
+    }
+
+    fn run_matcher(
+        matcher: MatcherFn,
+        sql: &str,
+        stmt: &Statement,
+        schema: &[&str],
+        scope: StatementScope<'_>,
+    ) -> Vec<MatcherHit> {
+        let analyzed = AnalyzedQuery::default();
+        let annotations = Annotations::default();
+        let catalog = Catalog::from_ddl(schema).unwrap();
+        let ctx =
+            LintContext::new(sql, stmt, &analyzed, &catalog, &annotations, SqlDialect::PostgreSQL).with_file(scope);
+        matcher(&ctx, &toml::Table::new())
+    }
 }

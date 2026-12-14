@@ -1,14 +1,20 @@
 # Lint Rules Reference
 
-Scythe has 25 built-in lint rules and 35 audit rules (60 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 25 built-in lint rules and 40 audit rules (65 built-in), plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 60. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 65. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
-`SC-PARSE01` (query fails to parse) and `SC-PARSE02` (query fails analysis) are also not counted in the
-60: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
-so they live in their own `parse_registry()` (category `parse`) instead of the default one. They are
-configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
+`SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
+did not examine a PostgreSQL maintenance statement) are also not counted in the 65: they are not produced
+through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
+instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
+`SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
+`check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
+suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` when a `DO` body must not go
+unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
+`check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
+`SC-PARSE02`.
 
 ## Scythe Rules
 
@@ -22,8 +28,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 | `SC-S04` | warn | Declared parameter placeholders ($N) not all used |
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
-| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature. Backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
-| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it (a positional `?` is reported as `? (#N)`) and a decimal cast to the dialect's maximum precision (`CAST(? AS DECIMAL(65, 30))` on MySQL) |
+| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature |
 
 ### Naming (SC-N)
 
@@ -103,8 +108,14 @@ Compares the committed DDL against a live database catalog. Runs only from
 | `SC-DRF05` | error | Column's DDL type does not match the type the live database reports |
 | `SC-DRF06` | error | Column's DDL nullability does not match the live database |
 | `SC-DRF07` | error | Enum type's DDL value set does not match the live database |
+| `SC-DRF08` | error | Composite declared in the DDL does not exist in the live database |
+| `SC-DRF09` | warn | Composite exists in the live database but is not declared in the DDL |
+| `SC-DRF10` | error | Composite field declared in the DDL does not exist in the live database |
+| `SC-DRF11` | error | Composite field exists in the live database but is not declared in the DDL |
+| `SC-DRF12` | error | Composite field's DDL type does not match the live database |
+| `SC-DRF13` | error | Composite field's DDL nullability does not match the live database |
 
-`SC-DRF02` is the one warning: every migrated database carries a `schema_migrations` or extension
+`SC-DRF02` and `SC-DRF09` are the warnings: every migrated database carries a `schema_migrations` or extension
 bookkeeping table the committed DDL never declares.
 
 ## sqruff Rule Categories
@@ -157,8 +168,5 @@ Severity values: `"error"` (fails findings checks), `"warn"` (reports only), `"o
 ## Annotation spelling
 
 `SC-PARSE03` warns when an unrecognized annotation resembles a supported annotation.
-The supported annotations include `@fragment`, `@include` and `@variants`, so `-- @inlcude` and
-`-- @varients` get a suggestion instead of being read as custom annotations. The singular or plural of
-those three (`@variant`, `@fragments`, `@includes`) is taken as a custom annotation and not flagged.
 It belongs to the default registry (unlike SC-PARSE01/02), and can be configured
 through `[lint.rules]` or `[lint.categories]`.

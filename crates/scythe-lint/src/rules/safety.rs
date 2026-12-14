@@ -415,14 +415,14 @@ mod tests {
         analyzed: &'a scythe_core::analyzer::AnalyzedQuery,
         catalog: &'a Catalog,
     ) -> LintContext<'a> {
-        LintContext {
-            sql: &query.sql,
-            stmt: &query.stmt,
+        LintContext::new(
+            &query.sql,
+            &query.stmt,
             analyzed,
             catalog,
-            annotations: &query.annotations,
-            dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-        }
+            &query.annotations,
+            scythe_core::dialect::SqlDialect::PostgreSQL,
+        )
     }
 
     #[test]
@@ -702,14 +702,14 @@ mod tests {
             aq.sql = q.sql.clone();
             aq.params = vec![];
         });
-        let ctx = LintContext {
-            sql: &q.sql,
-            stmt: &q.stmt,
-            analyzed: &analyzed,
-            catalog: &cat,
-            annotations: &q.annotations,
-            dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(
+            &q.sql,
+            &q.stmt,
+            &analyzed,
+            &cat,
+            &q.annotations,
+            scythe_core::dialect::SqlDialect::PostgreSQL,
+        );
         let v = UnboundSqlParam.check_query(&ctx);
         assert_eq!(v.len(), 1, "SC-S07 must fire for unbound $1");
         assert_eq!(v[0].rule_id, "SC-S07");
@@ -762,14 +762,14 @@ mod tests {
                 source_relation: None,
             }];
         });
-        let ctx = LintContext {
-            sql: &q.sql,
-            stmt: &q.stmt,
-            analyzed: &analyzed,
-            catalog: &cat,
-            annotations: &q.annotations,
-            dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-        };
+        let ctx = LintContext::new(
+            &q.sql,
+            &q.stmt,
+            &analyzed,
+            &cat,
+            &q.annotations,
+            scythe_core::dialect::SqlDialect::PostgreSQL,
+        );
         let v = UnboundSqlParam.check_query(&ctx);
         assert_eq!(v.len(), 1);
         assert!(v[0].message.contains("$1"));

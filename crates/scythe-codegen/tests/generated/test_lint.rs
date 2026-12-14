@@ -30,14 +30,14 @@ fn test_and_in_join_clean() {
     let query_sql = "-- @name GetUserOrders\n-- @returns :many\nSELECT u.id, o.total FROM users u JOIN orders o ON u.id = o.user_id AND o.total > 0;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -62,14 +62,14 @@ fn test_equal_null_fires() {
     let query_sql = "-- @name GetNullStatus\n-- @returns :many\nSELECT id, name FROM users WHERE status = NULL;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for equal_null_fires");
     assert!(
@@ -94,14 +94,14 @@ fn test_is_null_clean() {
     let query_sql = "-- @name GetNullStatus\n-- @returns :many\nSELECT id, name FROM users WHERE status IS NULL;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -129,14 +129,14 @@ fn test_or_in_join_fires() {
     let query_sql = "-- @name GetUserOrders\n-- @returns :many\nSELECT u.id, o.total FROM users u JOIN orders o ON u.id = o.user_id OR u.name = o.total::text;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for or_in_join_fires");
     assert!(
@@ -161,14 +161,14 @@ fn test_duplicate_query_names_fires() {
     let query_sql = "-- @name GetUser\n-- @returns :one\nSELECT id, name FROM users WHERE id = $1;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -193,14 +193,14 @@ fn test_exec_with_returning_fires() {
     let query_sql = "-- @name CreateUser\n-- @returns :exec\nINSERT INTO users (name) VALUES ($1) RETURNING id;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -228,14 +228,14 @@ fn test_exec_without_returning_clean() {
     let query_sql = "-- @name CreateUser\n-- @returns :exec\nINSERT INTO users (name) VALUES ($1);";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -260,14 +260,14 @@ fn test_one_with_returning_clean() {
     let query_sql = "-- @name CreateUser\n-- @returns :one\nINSERT INTO users (name) VALUES ($1) RETURNING id;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -292,14 +292,14 @@ fn test_bad_query_name_fires() {
     let query_sql = "-- @name doSomething\n-- @returns :many\nSELECT id, name FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -327,14 +327,14 @@ fn test_good_query_name_clean() {
     let query_sql = "-- @name GetUser\n-- @returns :many\nSELECT id, name FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -359,14 +359,14 @@ fn test_lowercase_alias_clean() {
     let query_sql = "-- @name GetUsers\n-- @returns :many\nSELECT id FROM users u;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -391,14 +391,14 @@ fn test_non_snake_case_alias_fires() {
     let query_sql = "-- @name GetUsers\n-- @returns :many\nSELECT id AS userId FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -426,14 +426,14 @@ fn test_non_snake_case_table_fires() {
     let query_sql = "-- @name GetProfiles\n-- @returns :many\nSELECT id, name FROM \"User-Profiles\";";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -461,14 +461,14 @@ fn test_snake_case_alias_clean() {
     let query_sql = "-- @name GetUsers\n-- @returns :many\nSELECT id AS user_id FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -493,14 +493,14 @@ fn test_snake_case_table_clean() {
     let query_sql = "-- @name GetAccounts\n-- @returns :many\nSELECT id, name FROM user_accounts;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -525,14 +525,14 @@ fn test_uppercase_alias_fires() {
     let query_sql = "-- @name GetUsers\n-- @returns :many\nSELECT id FROM users U;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -563,14 +563,14 @@ fn test_in_subquery_clean() {
     let query_sql = "-- @name GetUsersWithOrders\n-- @returns :many\nSELECT id, name FROM users WHERE id IN (SELECT user_id FROM orders);";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -595,14 +595,14 @@ fn test_like_leading_wildcard_fires() {
     let query_sql = "-- @name SearchUsers\n-- @returns :many\nSELECT id, name FROM users WHERE name LIKE '%test%';";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -631,14 +631,14 @@ fn test_like_suffix_wildcard_clean() {
         "-- @name SearchUsersByPrefix\n-- @returns :many\nSELECT id, name FROM users WHERE name LIKE 'test%';";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -666,14 +666,14 @@ fn test_not_in_subquery_fires() {
     let query_sql = "-- @name GetUsersWithoutOrders\n-- @returns :many\nSELECT id, name FROM users WHERE id NOT IN (SELECT user_id FROM orders);";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -701,14 +701,14 @@ fn test_order_with_cte_limit_clean() {
     let query_sql = "-- @name ListRecentUsers\n-- @returns :many\nWITH recent AS (SELECT id, email FROM users ORDER BY name DESC LIMIT 10) SELECT id, email FROM recent ORDER BY email;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -733,14 +733,14 @@ fn test_order_with_limit_clean() {
     let query_sql = "-- @name GetTopUsers\n-- @returns :many\nSELECT id, name FROM users ORDER BY name LIMIT 10;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -765,14 +765,14 @@ fn test_order_with_unbounded_cte_fires() {
     let query_sql = "-- @name ListUsersViaCte\n-- @returns :many\nWITH everyone AS (SELECT id, email FROM users) SELECT id, email FROM everyone ORDER BY email;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -800,14 +800,14 @@ fn test_order_without_limit_fires() {
     let query_sql = "-- @name GetUsersSorted\n-- @returns :many\nSELECT id, name FROM users ORDER BY name;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -835,14 +835,14 @@ fn test_all_params_used_clean() {
     let query_sql = "-- @name GetUserByNameAndStatus\n-- @returns :many\nSELECT id, name FROM users WHERE name = $1 AND status = $2;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -871,14 +871,14 @@ fn test_ambiguous_column_fires() {
         "-- @name GetUserOrders\n-- @returns :many\nSELECT u.id, name FROM users u JOIN orders o ON u.id = o.user_id;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -906,14 +906,14 @@ fn test_delete_with_where_clean() {
     let query_sql = "-- @name DeleteUser\n-- @returns :exec\nDELETE FROM users WHERE id = $1;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -938,14 +938,14 @@ fn test_delete_without_where_fires() {
     let query_sql = "-- @name DeleteAllUsers\n-- @returns :exec\nDELETE FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -973,14 +973,14 @@ fn test_has_returning_clean() {
     let query_sql = "-- @name CreateUser\n-- @returns :one\nINSERT INTO users (name) VALUES ($1) RETURNING id;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1005,14 +1005,14 @@ fn test_missing_returning_fires() {
     let query_sql = "-- @name CreateUser\n-- @returns :one\nINSERT INTO users (name) VALUES ($1);";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1044,14 +1044,14 @@ fn test_qualified_column_clean() {
         "-- @name GetUserOrders\n-- @returns :many\nSELECT u.id FROM users u JOIN orders o ON u.id = o.user_id;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1076,14 +1076,14 @@ fn test_select_columns_clean() {
     let query_sql = "-- @name GetUsers\n-- @returns :many\nSELECT id, name FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1108,14 +1108,14 @@ fn test_select_star_fires() {
     let query_sql = "-- @name GetAllUsers\n-- @returns :many\nSELECT * FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1144,14 +1144,14 @@ fn test_unused_params_fires() {
         "-- @name GetUserByName\n-- @returns :many\nSELECT id, name FROM users WHERE name = $1 AND id > $3;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1179,14 +1179,14 @@ fn test_update_with_where_clean() {
     let query_sql = "-- @name UpdateUser\n-- @returns :exec\nUPDATE users SET name = $1 WHERE id = $2;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1211,14 +1211,14 @@ fn test_update_without_where_fires() {
     let query_sql = "-- @name UpdateAllUsers\n-- @returns :exec\nUPDATE users SET name = $1;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1246,14 +1246,14 @@ fn test_adding_not_nullable_field_clean() {
     let query_sql = "-- @name UpdateUsersAddRequiredEmail\n-- @returns :exec\nALTER TABLE users ADD COLUMN email text NOT NULL DEFAULT ''";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1279,14 +1279,14 @@ fn test_adding_not_nullable_field_fires() {
         "-- @name UpdateUsersAddRequiredEmail\n-- @returns :exec\nALTER TABLE users ADD COLUMN email text NOT NULL";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1314,14 +1314,14 @@ fn test_adding_primary_key_constraint_clean() {
     let query_sql = "-- @name UpdateAccountsAttachPrimaryKeyIndex\n-- @returns :exec\nALTER TABLE accounts ADD CONSTRAINT accounts_pk PRIMARY KEY USING INDEX accounts_pk_idx";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1346,14 +1346,14 @@ fn test_adding_primary_key_constraint_fires() {
     let query_sql = "-- @name UpdateAccountsAddPrimaryKey\n-- @returns :exec\nALTER TABLE accounts ADD CONSTRAINT accounts_pk PRIMARY KEY (id)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1382,14 +1382,14 @@ fn test_alter_column_type_clean() {
         "-- @name UpdateUsersActiveDefault\n-- @returns :exec\nALTER TABLE users ALTER COLUMN active SET DEFAULT TRUE";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1414,14 +1414,14 @@ fn test_alter_column_type_fires() {
     let query_sql = "-- @name UpdateUsersIdToBigint\n-- @returns :exec\nALTER TABLE users ALTER COLUMN id TYPE bigint";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1449,14 +1449,14 @@ fn test_ban_create_domain_with_constraint_clean() {
     let query_sql = "-- @name CreatePositiveIntDomain\n-- @returns :exec\nCREATE DOMAIN positive_int AS integer";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1482,14 +1482,14 @@ fn test_ban_create_domain_with_constraint_fires() {
         "-- @name CreatePositiveIntDomain\n-- @returns :exec\nCREATE DOMAIN positive_int AS integer CHECK (VALUE > 0)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1517,14 +1517,14 @@ fn test_ban_drop_column_clean() {
     let query_sql = "-- @name CreateNicknameColumn\n-- @returns :exec\nALTER TABLE users ADD COLUMN nickname text";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1549,14 +1549,14 @@ fn test_ban_drop_column_fires() {
     let query_sql = "-- @name DeleteLegacyColumn\n-- @returns :exec\nALTER TABLE users DROP COLUMN legacy_id";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1584,14 +1584,14 @@ fn test_ban_drop_database_clean() {
     let query_sql = "-- @name CreateReportingSchema\n-- @returns :exec\nCREATE SCHEMA reporting";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1616,14 +1616,14 @@ fn test_ban_drop_database_fires() {
     let query_sql = "-- @name DeleteLegacyAppDatabase\n-- @returns :exec\nDROP DATABASE legacy_app";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1652,14 +1652,14 @@ fn test_ban_drop_not_null_clean() {
         "-- @name UpdateUsersRequireEmail\n-- @returns :exec\nALTER TABLE users ALTER COLUMN email SET NOT NULL";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1685,14 +1685,14 @@ fn test_ban_drop_not_null_fires() {
         "-- @name UpdateUsersAllowNullEmail\n-- @returns :exec\nALTER TABLE users ALTER COLUMN email DROP NOT NULL";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1720,14 +1720,14 @@ fn test_ban_drop_table_clean() {
     let query_sql = "-- @name DeleteUserSummaryView\n-- @returns :exec\nDROP VIEW user_summary";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1752,14 +1752,14 @@ fn test_ban_drop_table_fires() {
     let query_sql = "-- @name DeleteUsersTable\n-- @returns :exec\nDROP TABLE users";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1787,14 +1787,14 @@ fn test_ban_truncate_cascade_clean() {
     let query_sql = "-- @name DeleteAllUsers\n-- @returns :exec\nTRUNCATE TABLE users";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1819,14 +1819,14 @@ fn test_ban_truncate_cascade_fires() {
     let query_sql = "-- @name DeleteAllUsersAndDependents\n-- @returns :exec\nTRUNCATE TABLE users CASCADE";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1857,14 +1857,14 @@ fn test_cartesian_join_clean() {
     let query_sql = "-- @name ListOrdersWithUser\n-- @returns :many\nSELECT users.id AS user_id, orders.id AS order_id FROM users JOIN orders ON orders.user_id = users.id;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1891,14 +1891,14 @@ fn test_cartesian_join_correlated_lateral_clean() {
     let query_sql = "-- @name ListLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT max(created_at) AS at FROM users x WHERE x.id = u.id) l;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -1926,14 +1926,14 @@ fn test_cartesian_join_fires() {
     let query_sql = "-- @name ListAllUserOrderPairs\n-- @returns :many\nSELECT users.id AS user_id, orders.id AS order_id FROM users, orders;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -1963,14 +1963,14 @@ fn test_cartesian_join_left_join_lateral_on_true_fires() {
     let query_sql = "-- @name ListWithLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u LEFT JOIN LATERAL (SELECT max(created_at) AS at FROM users x) l ON true;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2000,14 +2000,14 @@ fn test_cartesian_join_uncorrelated_lateral_fires() {
     let query_sql = "-- @name ListWithLatest\n-- @returns :many\nSELECT u.id, l.at FROM users u CROSS JOIN LATERAL (SELECT max(created_at) AS at FROM users x) l;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2035,14 +2035,14 @@ fn test_check_constraint_always_true_clean() {
     let query_sql = "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint PRIMARY KEY, balance numeric CHECK (balance >= 0))";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2067,14 +2067,14 @@ fn test_check_constraint_always_true_fires() {
     let query_sql = "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint PRIMARY KEY, balance numeric CHECK (true))";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2102,14 +2102,14 @@ fn test_constraint_missing_not_valid_clean() {
     let query_sql = "-- @name CreateOrdersUserFkNotValid\n-- @returns :exec\nALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users (id) NOT VALID";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2134,14 +2134,14 @@ fn test_constraint_missing_not_valid_fires() {
     let query_sql = "-- @name CreateOrdersUserFk\n-- @returns :exec\nALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users (id)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2169,14 +2169,14 @@ fn test_dangerous_function_clean() {
     let query_sql = "-- @name CountFiles\n-- @returns :one\nSELECT count(*) AS total FROM files;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2201,14 +2201,14 @@ fn test_dangerous_function_fires() {
     let query_sql = "-- @name GetServerFileSize\n-- @returns :one\nSELECT length(pg_read_file('/etc/passwd')) AS sz;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2236,14 +2236,14 @@ fn test_disallowed_unique_constraint_clean() {
     let query_sql = "-- @name UpdateUsersAttachEmailUniqueIndex\n-- @returns :exec\nALTER TABLE users ADD CONSTRAINT users_email_uniq UNIQUE USING INDEX users_email_idx";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2268,14 +2268,14 @@ fn test_disallowed_unique_constraint_fires() {
     let query_sql = "-- @name UpdateUsersAddEmailUnique\n-- @returns :exec\nALTER TABLE users ADD CONSTRAINT users_email_uniq UNIQUE (email)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2303,14 +2303,14 @@ fn test_function_search_path_mutable_clean() {
     let query_sql = "-- @name CreateAddOneFunction\n-- @returns :exec\nCREATE FUNCTION public.add_one(i int) RETURNS int LANGUAGE sql SET search_path = pg_catalog, public AS $$ SELECT i + 1 $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2335,14 +2335,14 @@ fn test_function_search_path_mutable_fires() {
     let query_sql = "-- @name CreateAddOneFunction\n-- @returns :exec\nCREATE FUNCTION public.add_one(i int) RETURNS int LANGUAGE sql AS $$ SELECT i + 1 $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2370,14 +2370,14 @@ fn test_grant_all_clean() {
     let query_sql = "-- @name CreateReadOnlyGrant\n-- @returns :exec\nGRANT SELECT ON users TO app_role;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2402,14 +2402,14 @@ fn test_grant_all_fires() {
     let query_sql = "-- @name CreateGrantAll\n-- @returns :exec\nGRANT ALL ON users TO app_role;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for grant_all_fires");
     assert!(
@@ -2434,14 +2434,14 @@ fn test_grant_to_public_clean() {
     let query_sql = "-- @name CreateRoleGrant\n-- @returns :exec\nGRANT SELECT ON users TO app_role;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2466,14 +2466,14 @@ fn test_grant_to_public_fires() {
     let query_sql = "-- @name CreatePublicGrant\n-- @returns :exec\nGRANT SELECT ON users TO PUBLIC;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2501,14 +2501,14 @@ fn test_literal_password_clean() {
     let query_sql = "-- @name CreateNopwdRole\n-- @returns :exec\nCREATE ROLE nopwd PASSWORD NULL";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2533,14 +2533,14 @@ fn test_literal_password_fires() {
     let query_sql = "-- @name CreateAppRole\n-- @returns :exec\nCREATE ROLE appuser PASSWORD 'hunter2'";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2568,14 +2568,14 @@ fn test_plpgsql_body_not_inspected_fires() {
     let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || tbl; /* unterminated END $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2603,14 +2603,14 @@ fn test_plpgsql_dynamic_sql_injection_clean() {
     let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text, name text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || quote_ident(tbl) || ' WHERE name = ' || quote_literal(name); END $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2635,14 +2635,14 @@ fn test_plpgsql_dynamic_sql_injection_fires() {
     let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text, name text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || tbl || ' WHERE name = ''' || name || ''''; END $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2670,14 +2670,14 @@ fn test_plpgsql_dynamic_sql_sanitized_in_place_clean() {
     let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN tbl := quote_ident(tbl); EXECUTE 'DROP TABLE ' || tbl; END $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2702,14 +2702,14 @@ fn test_plpgsql_dynamic_sql_sanitized_then_copied_clean() {
     let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ DECLARE target text; BEGIN tbl := quote_ident(tbl); target := tbl; EXECUTE 'DROP TABLE ' || target; END $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2734,14 +2734,14 @@ fn test_plpgsql_dynamic_sql_subquery_predicate_fires() {
     let query_sql = "-- @name CreateFindUser\n-- @returns :exec\nCREATE FUNCTION public.find_user(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ BEGIN EXECUTE 'SELECT * FROM ' || (SELECT tbl WHERE tbl <> ''); END $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2769,14 +2769,14 @@ fn test_plpgsql_dynamic_sql_wrapper_fires() {
     let query_sql = "-- @name CreateDropTable\n-- @returns :exec\nCREATE FUNCTION public.drop_named(tbl text) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$ DECLARE target text; BEGIN target := coalesce(tbl, 'events'); EXECUTE 'DROP TABLE ' || target; END $$";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2805,14 +2805,14 @@ fn test_policy_always_permissive_clean() {
         "-- @name CreateReadablePolicy\n-- @returns :exec\nCREATE POLICY readable ON tenants FOR SELECT USING (true)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2837,14 +2837,14 @@ fn test_policy_always_permissive_fires() {
     let query_sql = "-- @name CreateAllowAllUpdatePolicy\n-- @returns :exec\nCREATE POLICY allow_all ON tenants FOR UPDATE USING (true)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2872,14 +2872,14 @@ fn test_policy_references_user_metadata_clean() {
     let query_sql = "-- @name CreateTrustJwtPolicy\n-- @returns :exec\nCREATE POLICY trust_jwt ON tenants USING ((select auth.jwt()) -> 'app_metadata' ->> 'tenant_id' = tenant_id)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2904,14 +2904,14 @@ fn test_policy_references_user_metadata_fires() {
     let query_sql = "-- @name CreateTrustJwtPolicy\n-- @returns :exec\nCREATE POLICY trust_jwt ON tenants USING (auth.jwt() -> 'user_metadata' ->> 'tenant_id' = tenant_id)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -2939,14 +2939,14 @@ fn test_policy_uses_uncached_auth_function_clean() {
     let query_sql = "-- @name CreateTenantPolicy\n-- @returns :exec\nCREATE POLICY tenant ON tenants USING (user_id = (select auth.uid()))";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -2972,14 +2972,14 @@ fn test_policy_uses_uncached_auth_function_fires() {
         "-- @name CreateTenantPolicy\n-- @returns :exec\nCREATE POLICY tenant ON tenants USING (user_id = auth.uid())";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3008,14 +3008,14 @@ fn test_prefer_bigint_over_int_clean() {
         "-- @name CreateAccountsTable\n-- @returns :exec\nCREATE TABLE accounts (id bigint PRIMARY KEY, name text)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3040,14 +3040,14 @@ fn test_prefer_bigint_over_int_fires() {
     let query_sql = "-- @name CreateUsersTable\n-- @returns :exec\nCREATE TABLE users (id int PRIMARY KEY, name text)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3076,14 +3076,14 @@ fn test_prefer_identity_over_serial_clean() {
         "-- @name CreateUserNameIndex\n-- @returns :exec\nCREATE INDEX CONCURRENTLY idx_users_name ON users (name)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3109,14 +3109,14 @@ fn test_prefer_identity_over_serial_fires() {
         "-- @name CreateOrdersTable\n-- @returns :exec\nCREATE TABLE orders (id serial PRIMARY KEY, total bigint)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3145,14 +3145,14 @@ fn test_prefer_text_over_varchar_clean() {
         "-- @name CreateTagsTable\n-- @returns :exec\nCREATE TABLE tags (id bigint PRIMARY KEY, label text)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3177,14 +3177,14 @@ fn test_prefer_text_over_varchar_fires() {
     let query_sql = "-- @name CreateProductsTable\n-- @returns :exec\nCREATE TABLE products (id bigint PRIMARY KEY, name varchar(255))";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3212,14 +3212,14 @@ fn test_prefer_timestamptz_clean() {
     let query_sql = "-- @name CreateSessionsTable\n-- @returns :exec\nCREATE TABLE sessions (id bigint PRIMARY KEY, started_at timestamptz)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3244,14 +3244,14 @@ fn test_prefer_timestamptz_fires() {
     let query_sql = "-- @name CreateEventsTable\n-- @returns :exec\nCREATE TABLE events (id bigint PRIMARY KEY, occurred_at timestamp)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3279,14 +3279,14 @@ fn test_renaming_column_clean() {
     let query_sql = "-- @name CreateUsernameColumn\n-- @returns :exec\nALTER TABLE users ADD COLUMN username text";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3312,14 +3312,14 @@ fn test_renaming_column_fires() {
         "-- @name UpdateUserNickToUsername\n-- @returns :exec\nALTER TABLE users RENAME COLUMN nick TO username";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3347,14 +3347,14 @@ fn test_renaming_table_clean() {
     let query_sql = "-- @name CreateUsersEmailColumn\n-- @returns :exec\nALTER TABLE users ADD COLUMN email text";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3379,14 +3379,14 @@ fn test_renaming_table_fires() {
     let query_sql = "-- @name UpdateUsersTableToAccounts\n-- @returns :exec\nALTER TABLE users RENAME TO accounts";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3414,14 +3414,14 @@ fn test_require_concurrent_index_clean() {
     let query_sql = "-- @name CreateUserEmailIndexConcurrent\n-- @returns :exec\nCREATE INDEX CONCURRENTLY idx_users_email ON users (email)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3446,14 +3446,14 @@ fn test_require_concurrent_index_fires() {
     let query_sql = "-- @name CreateUserEmailIndex\n-- @returns :exec\nCREATE INDEX idx_users_email ON users (email)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3481,14 +3481,14 @@ fn test_security_definer_clean() {
     let query_sql = "-- @name CreateBumpAuditFnSafe\n-- @returns :exec\nCREATE FUNCTION bump_audit() RETURNS int AS $$ SELECT 1 $$ LANGUAGE SQL SECURITY DEFINER SET search_path = pg_catalog, public;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3513,14 +3513,14 @@ fn test_security_definer_fires() {
     let query_sql = "-- @name CreateBumpAuditFn\n-- @returns :exec\nCREATE FUNCTION bump_audit() RETURNS int AS $$ SELECT 1 $$ LANGUAGE SQL SECURITY DEFINER;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3548,14 +3548,14 @@ fn test_select_star_pii_clean() {
     let query_sql = "-- @name ListProducts\n-- @returns :many\nSELECT id, name, price FROM products";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3581,14 +3581,14 @@ fn test_select_star_pii_fires() {
     let query_sql = "-- @name GetAllUsers\n-- @returns :many\nSELECT * FROM users";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3616,14 +3616,14 @@ fn test_session_mutation_clean() {
     let query_sql = "-- @name ListOrders\n-- @returns :many\nSELECT id, total FROM orders";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3648,14 +3648,14 @@ fn test_session_mutation_fires() {
     let query_sql = "-- @name EscalateToAdmin\n-- @returns :exec\nSET ROLE admin";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3683,14 +3683,14 @@ fn test_superuser_role_clean() {
     let query_sql = "-- @name CreateReadonlyRole\n-- @returns :exec\nCREATE ROLE readonly NOSUPERUSER LOGIN";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3715,14 +3715,14 @@ fn test_superuser_role_fires() {
     let query_sql = "-- @name CreateSuperRole\n-- @returns :exec\nCREATE ROLE dba SUPERUSER";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3750,14 +3750,14 @@ fn test_unbounded_like_clean() {
     let query_sql = "-- @name SearchUsersPrefix\n-- @returns :many\nSELECT id FROM users WHERE name LIKE 'alice%';";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3782,14 +3782,14 @@ fn test_unbounded_like_fires() {
     let query_sql = "-- @name SearchUsersByName\n-- @returns :many\nSELECT id FROM users WHERE name LIKE '%alice%';";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3818,14 +3818,14 @@ fn test_unsupported_reg_types_clean() {
         "-- @name CreateMetaTable\n-- @returns :exec\nCREATE TABLE meta (id bigint PRIMARY KEY, rel regclass)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3851,14 +3851,14 @@ fn test_unsupported_reg_types_fires() {
         "-- @name CreateMetaTable\n-- @returns :exec\nCREATE TABLE meta (id bigint PRIMARY KEY, ns regnamespace)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3887,14 +3887,14 @@ fn test_weak_hash_clean() {
         "-- @name GetDocumentHash\n-- @returns :one\nSELECT md5(content) AS content_hash FROM documents WHERE id = $1";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -3920,14 +3920,14 @@ fn test_weak_hash_fires() {
         "-- @name CheckUserPassword\n-- @returns :one\nSELECT id FROM users WHERE password_hash = md5(password)";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for weak_hash_fires");
     assert!(
@@ -3952,14 +3952,14 @@ fn test_case_null_pattern_fires() {
     let query_sql = "-- @name GetUserStatus\n-- @returns :many\nSELECT id, CASE WHEN status IS NULL THEN 'unknown' ELSE status END AS display_status FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
@@ -3987,14 +3987,14 @@ fn test_coalesce_clean() {
     let query_sql = "-- @name GetUserStatus\n-- @returns :many\nSELECT id, COALESCE(status, 'unknown') AS display_status FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -4019,14 +4019,14 @@ fn test_count_one_fires() {
     let query_sql = "-- @name CountUsers\n-- @returns :one\nSELECT COUNT(1) AS total FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(!_violations.is_empty(), "expected lint violations for count_one_fires");
     assert!(
@@ -4051,14 +4051,14 @@ fn test_count_star_clean() {
     let query_sql = "-- @name CountUsers\n-- @returns :one\nSELECT COUNT(*) AS total FROM users;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -4086,14 +4086,14 @@ fn test_explicit_join_clean() {
     let query_sql = "-- @name GetUserOrders\n-- @returns :many\nSELECT users.id, orders.total FROM users JOIN orders ON users.id = orders.user_id;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         _violations.is_empty(),
@@ -4121,14 +4121,14 @@ fn test_implicit_join_fires() {
     let query_sql = "-- @name GetUserOrders\n-- @returns :many\nSELECT users.id, orders.total FROM users, orders WHERE users.id = orders.user_id;";
     let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
-    let ctx = scythe_lint::LintContext {
-        sql: &query.sql,
-        stmt: &query.stmt,
-        analyzed: &analyzed,
-        catalog: &catalog,
-        annotations: &query.annotations,
-        dialect: scythe_core::dialect::SqlDialect::PostgreSQL,
-    };
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
     _violations.extend(engine.check_query(&ctx));
     assert!(
         !_violations.is_empty(),
