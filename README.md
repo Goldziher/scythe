@@ -11,7 +11,7 @@ Scythe compiles annotated `.sql` files into database access code — row types, 
 type mappings — that stays in sync with your schema. It reads your SQL statically, so generation
 needs no database connection and no network: it runs in a pre-commit hook.
 
-10 languages · 10 databases · 56 backends · 76 lint and audit rules · nullability inferred through
+10 languages · 10 databases · 56 backends · 82 lint and audit rules · nullability inferred through
 JOINs, CTEs and window functions
 
 [![crates.io](https://img.shields.io/crates/v/scythe-cli?label=crates.io&color=007ec6)](https://crates.io/crates/scythe-cli)
@@ -48,8 +48,8 @@ is worth making.
 | | What it does | Docs |
 |---|---|---|
 | **Type inference that reads the query** | Nullability propagated through `LEFT`/`RIGHT`/`FULL` joins, `COALESCE`, `CASE WHEN`, aggregates and window functions — not just column constraints. CTEs (including recursive), `RETURNING`, enums, composites, arrays and JSON map to language-native types. | [Type inference](https://goldziher.github.io/scythe/guide/type-inference/) |
-| **76 built-in rules** | 25 lint rules (`UPDATE` without `WHERE`, `NULL` compared with `=`, leading-wildcard `LIKE`, `SELECT *`) and 51 audit rules, plus sqruff's style rules through `scythe fmt`. | [Lint rules](https://goldziher.github.io/scythe/reference/lint-rules/) · [Linting](https://goldziher.github.io/scythe/guide/linting/) |
-| **`scythe audit`** | Security and migration-safety scanning: dangerous functions, `GRANT` to `PUBLIC`, literal passwords, `SELECT *` over PII, plus 33 migration rules for locking `ALTER`s and destructive DDL. Human, SARIF, JSON, GitHub, JUnit, GitLab or GCC output. | [Audit](https://goldziher.github.io/scythe/guide/audit/) |
+| **82 built-in rules** | 25 lint rules (`UPDATE` without `WHERE`, `NULL` compared with `=`, leading-wildcard `LIKE`, `SELECT *`) and 57 audit rules, plus sqruff's style rules through `scythe fmt`. | [Lint rules](https://goldziher.github.io/scythe/reference/lint-rules/) · [Linting](https://goldziher.github.io/scythe/guide/linting/) |
+| **`scythe audit`** | Security and migration-safety scanning: dangerous functions, `GRANT` to `PUBLIC`, literal passwords, `SELECT *` over PII, plus 39 migration rules for locking `ALTER`s and destructive DDL. Human, SARIF, JSON, GitHub, JUnit, GitLab or GCC output. | [Audit](https://goldziher.github.io/scythe/guide/audit/) |
 | **`scythe check`** | Verifies committed code still matches the SQL it was generated from, via 11 provenance rules. Given `--database-url` it adds 7 schema-drift rules against a live PostgreSQL catalog. | [CLI reference](https://goldziher.github.io/scythe/guide/cli-reference/) |
 | **`scythe inspect`** | Live-database health checks: foreign keys without covering indexes, tables with policies but RLS disabled, duplicate indexes. PostgreSQL (13 checks) and MySQL/MariaDB (4 checks). | [Inspect](https://goldziher.github.io/scythe/guide/inspect/) |
 | **Output you can shape** | Row types as Pydantic, msgspec, dataclasses, Zod schemas or plain interfaces, depending on backend; `structs_only` (TypeScript and `rust-sqlx`) for a types-only package; type overrides for `ltree`, `citext` or PostGIS. | [Configuration](https://goldziher.github.io/scythe/guide/configuration/) · [Custom types](https://goldziher.github.io/scythe/guide/custom-types/) |
@@ -333,7 +333,7 @@ flow with full function bodies for every language.
 scythe generate                       # compile SQL to code
 scythe check                          # is the committed code still in sync?
 scythe lint sql/                      # 25 correctness and performance rules
-scythe audit sql/ --format sarif      # 51 security and migration-safety rules
+scythe audit sql/ --format sarif      # 57 security and migration-safety rules
 scythe fmt sql/                       # format via sqruff
 scythe inspect $DATABASE_URL          # live-database health checks
 scythe migrate sqlc.yaml              # convert an sqlc config

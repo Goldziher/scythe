@@ -1,12 +1,12 @@
 # Lint Rules Reference
 
-Scythe has 25 built-in lint rules and 51 audit rules (76 built-in), plus sqruff's 69 style rules via integration. The 51 audit rules are 14 `SC-SEC`, 3 `SC-RLS`, 33 `SC-MIG` and 1 `SC-CHK`.
+Scythe has 25 built-in lint rules and 57 audit rules (82 built-in), plus sqruff's 69 style rules via integration. The 57 audit rules are 14 `SC-SEC`, 3 `SC-RLS`, 39 `SC-MIG` and 1 `SC-CHK`.
 
-The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 76. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 82. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
-has no parse tree for a PostgreSQL maintenance statement such as `REINDEX` or `DROP INDEX CONCURRENTLY`; only the rules that read statement text, SC-MIG20, SC-MIG22 and SC-MIG28 to SC-MIG32, examine it) are also not counted in the 76: they are not produced
+has no parse tree for a PostgreSQL maintenance statement such as `REINDEX` or `DROP INDEX CONCURRENTLY`; only the rules that read statement text, SC-MIG20, SC-MIG22 and SC-MIG28 to SC-MIG32, examine it) are also not counted in the 82: they are not produced
 through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
 instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
 `SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from

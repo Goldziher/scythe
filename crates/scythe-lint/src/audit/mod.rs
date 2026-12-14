@@ -111,12 +111,12 @@ mod tests {
     use spec::CANONICAL_RULE_IDS;
 
     #[test]
-    fn canonical_specs_returns_fifty_one() {
+    fn canonical_specs_returns_fifty_seven() {
         let specs = canonical_specs();
         assert_eq!(
             specs.len(),
-            51,
-            "expected exactly 51 canonical specs (14 SC-SEC* + 3 SC-RLS* + 33 SC-MIG* + 1 SC-CHK*)"
+            57,
+            "expected exactly 57 canonical specs (14 SC-SEC* + 3 SC-RLS* + 39 SC-MIG* + 1 SC-CHK*)"
         );
     }
 

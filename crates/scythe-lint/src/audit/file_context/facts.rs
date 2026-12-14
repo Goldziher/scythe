@@ -246,6 +246,13 @@ pub(super) struct NotValidConstraint {
     pub(super) life: Lifetime,
 }
 
+/// An index that `DROP INDEX IF EXISTS` removed when it existed.
+#[derive(Debug, Clone)]
+struct DroppedIndex {
+    name: QualifiedName,
+    life: Lifetime,
+}
+
 /// A value added with `ALTER TYPE ... ADD VALUE`.
 #[derive(Debug, Clone)]
 pub struct AddedEnumValue {
@@ -272,6 +279,7 @@ pub(super) struct Facts {
     domains: Vec<CreatedDomain>,
     pub(super) enum_values: Vec<AddedEnumValue>,
     events: Vec<TransactionEvent>,
+    dropped_indexes: Vec<DroppedIndex>,
 }
 
 impl Facts {
@@ -290,6 +298,7 @@ impl Facts {
             domains: Vec::new(),
             enum_values: Vec::new(),
             events: Vec::new(),
+            dropped_indexes: Vec::new(),
         }
     }
 
@@ -312,7 +321,17 @@ impl Facts {
                     self.create(at, ObjectKind::Type, name, ColumnSource::Listed);
                 }
             }
-            Statement::Drop { object_type, names, .. } => self.drop_objects(at, object_type, names),
+            Statement::Drop {
+                object_type,
+                names,
+                if_exists,
+                ..
+            } => {
+                if *if_exists && *object_type == ObjectType::Index {
+                    self.drop_indexes_if_exists(at, names.iter().filter_map(ObjectKey::from_object_name));
+                }
+                self.drop_objects(at, object_type, names);
+            }
             Statement::AlterTable(alter) => {
                 if let Some(key) = ObjectKey::from_object_name(&alter.name) {
                     for operation in &alter.operations {
@@ -353,6 +372,10 @@ impl Facts {
             Step::Unparsed(UnparsedEffect::CreatesDomain { name }) => self.record_unparsed_domain(at, name),
             Step::Unparsed(UnparsedEffect::AltersDomain { name, change }) => self.alter_domain(at, name, change),
             Step::Unparsed(UnparsedEffect::DropsIndexes { names }) => self.drop_indexes(at, names.iter().cloned()),
+            Step::Unparsed(UnparsedEffect::DropsIndexIfExists { names }) => {
+                self.drop_indexes_if_exists(at, names.iter().cloned());
+                self.drop_indexes(at, names.iter().cloned());
+            }
             Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
         }
     }
@@ -497,10 +520,38 @@ impl Facts {
             .chain(self.functions.iter_mut().map(|fact| &mut fact.life))
             .chain(self.domains.iter_mut().map(|fact| &mut fact.life))
             .chain(self.enum_values.iter_mut().map(|fact| &mut fact.life))
+            .chain(self.dropped_indexes.iter_mut().map(|fact| &mut fact.life))
             .chain(self.events.iter_mut().map(|fact| fact.life_mut()));
         for life in lifetimes {
             life.roll_back(since, at, section);
         }
+    }
+
+    /// Record that `DROP INDEX IF EXISTS` removed the indexes `keys`, when
+    /// they existed. A name the search path cannot place is not recorded.
+    fn drop_indexes_if_exists(&mut self, at: &At<'_>, keys: impl Iterator<Item = ObjectKey>) {
+        for name in keys.filter_map(|key| at.path.resolve(&key)) {
+            self.dropped_indexes.push(DroppedIndex {
+                name,
+                life: Lifetime::new(at),
+            });
+        }
+    }
+
+    /// Whether an earlier statement ran `DROP INDEX IF EXISTS` on the index
+    /// `key` refers to, and a rollback has not undone it.
+    pub(super) fn drops_index_if_exists(&self, at: &At<'_>, key: &ObjectKey) -> bool {
+        self.dropped_indexes
+            .iter()
+            .any(|dropped| dropped.life.visible_at(at.index, at.section) && at.path.refers_to(key, &dropped.name))
+    }
+
+    /// Whether an earlier statement ran `DROP INDEX IF EXISTS` on the index
+    /// `index` that lives in the schema `table` resolves to.
+    pub(super) fn drops_index_on_table_if_exists(&self, at: &At<'_>, index: &ObjectKey, table: &ObjectKey) -> bool {
+        at.path
+            .resolve(table)
+            .is_some_and(|table| self.drops_index_if_exists(at, &table.renamed(index.name()).key()))
     }
 
     fn create(&mut self, at: &At<'_>, kind: ObjectKind, name: QualifiedName, columns: ColumnSource) {

@@ -1,0 +1,20 @@
+{
+  "name": "add_json_column_fires",
+  "description": "CREATE TABLE with a json column should trigger SC-MIG38",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "add-json-column"],
+  "schema_sql": [],
+  "query_sql": "-- @name CreateAuditTable\n-- @returns :exec\nCREATE TABLE audit (id bigint PRIMARY KEY, payload json)",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG38",
+          "message_contains": "prefer `jsonb`"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

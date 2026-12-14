@@ -378,6 +378,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the file, and an index on one, is exempt (issue #341). `REINDEX`, `VACUUM FULL`, `CLUSTER` and
   `SET TABLESPACE` have no parse tree and are read from the statement text, so they fire only under
   `scythe audit`.
+- SC-MIG26 also reports an enum value used through `INSERT ... SELECT` (the literals of the projection,
+  of either arm of a `UNION`, of a parenthesised query and of a `SELECT * FROM (VALUES ...)` are mapped to
+  the target columns by position; the items after a `*` are not) and through
+  `ALTER COLUMN ... SET DEFAULT 'v'` on an enum column (issue #368). The target columns of an
+  `INSERT`, the assignments of an `UPDATE` or `ON CONFLICT DO UPDATE` and the column of `SET DEFAULT` are
+  columns of the table written to, never of a table the statement only reads. A literal written `E'v'` or
+  `$$v$$` is read like `'v'`. A literal in a `UNION` arm is still reported, although PostgreSQL may raise
+  an error other than `unsafe use of new value` for such a statement.
+- Six more migration-safety rules (issue #342), all PostgreSQL-only:
+  - SC-MIG33 ban-truncate (warn): `TRUNCATE` without `CASCADE`, which SC-MIG08 keeps reporting; a table
+    created earlier in the file that holds no rows is exempt.
+  - SC-MIG34 ban-drop-constraint (warn): `ALTER TABLE ... DROP CONSTRAINT`; a table created earlier in
+    the file is exempt.
+  - SC-MIG35 prefer-robust-stmts (off by default; enable with `[lint.rules] "SC-MIG35" = "warn"`):
+    `CREATE TABLE`/`INDEX`/`EXTENSION`/`SCHEMA`/`SEQUENCE` without `IF NOT EXISTS`, `DROP` (of a table, view,
+    index, schema, sequence, type, function, procedure, trigger, policy, rule, extension, domain or operator)
+    without `IF EXISTS`, `ADD COLUMN` without `IF NOT EXISTS`, `DROP COLUMN` and `DROP CONSTRAINT` without
+    `IF EXISTS`. A statement inside a transaction is not reported, since a failure there undoes the statements
+    before it. A `CREATE INDEX CONCURRENTLY` is re-runnable only when an earlier statement of the file runs
+    `DROP INDEX [CONCURRENTLY] IF EXISTS` on the same index, in the schema of the table the index is built on
+    (a failed build leaves an invalid index that a retry would find and `IF NOT EXISTS` would keep); without that drop it is reported, also with
+    `IF NOT EXISTS`, and the advice is to drop the possibly invalid index first. An unnamed `CREATE INDEX` is
+    advised to be named (`IF NOT EXISTS` needs an index name). `DROP INDEX CONCURRENTLY` is not judged,
+    because the parser has no grammar for it.
+  - SC-MIG36 multiple-alter-table (warn): consecutive `ALTER TABLE` statements on the same table that could be
+    one statement (fewer lock acquisitions and table passes; most actions take `ACCESS EXCLUSIVE`, but
+    `ADD FOREIGN KEY` takes `SHARE ROW EXCLUSIVE`, which merging raises); fires under `scythe audit` only.
+    Only actions that add or drop a column or constraint, or alter a column, are counted. A statement
+    PostgreSQL could not run merged, because it runs the actions of one statement by pass rather than in the
+    order written, starts a new run: `ALTER COLUMN ... TYPE`, `DROP DEFAULT`, `DROP NOT NULL` or `DROP COLUMN`
+    of a column an earlier statement added, `DROP CONSTRAINT` after `SET NOT NULL`, a `DROP COLUMN` of a
+    column an earlier statement added or altered (or any `DROP COLUMN` after an `ADD CONSTRAINT`), and an
+    action that undoes an earlier one on the same target (`DROP NOT NULL` after `SET NOT NULL`, `DROP DEFAULT`
+    after `SET DEFAULT`, `DROP CONSTRAINT c` after `ADD CONSTRAINT c`). Table names are resolved through the
+    `search_path` when it is known (`accounts` and `public.accounts` match under the default path) and
+    compared as written when it is not. A table created earlier in the file that holds no rows is exempt.
+  - SC-MIG37 add-exclusion-constraint (error): `ALTER TABLE ... ADD CONSTRAINT ... EXCLUDE`; a table created
+    earlier in the file that holds no rows is exempt.
+  - SC-MIG38 add-json-column (warn): a `json` column, in `CREATE TABLE` and `ADD COLUMN`, a `json[]` column,
+    and `ALTER COLUMN ... TYPE json`, each also written `pg_catalog.json` (quoted or not). The
+    `column_type_disallowed` matcher takes the optional `include_array_elements` and `include_type_changes`
+    arguments for the last two; the other rules that use it are unchanged.
+- A lint fixture can declare `expected.lint.absent_rules`, a list of rule ids that the generated test asserts
+  are not reported (until now a fixture could only name violations that must be present).
 
 ### Changed
 
@@ -663,16 +707,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LintContext::new(...)` (and `with_file`) instead.
 - `scythe_lint::FileOptions` is `#[non_exhaustive]`: build it with `FileOptions::default()`,
   `with_migration_transaction` and `for_dialect` instead of a struct literal.
-- SC-MIG22, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
-  `scythe lint`.
-- SC-MIG22, SC-MIG23, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
-  `scythe lint`. SC-MIG24 and SC-MIG39 also fire under `scythe lint`, without the file facts.
+- SC-MIG22, SC-MIG23, SC-MIG26, SC-MIG27 and SC-MIG36 need the per-file context and fire only under
+  `scythe audit`, not `scythe lint`. SC-MIG24, SC-MIG33, SC-MIG34, SC-MIG37 and SC-MIG39 also fire under
+  `scythe lint`, without the file facts; SC-MIG35 judges every statement there.
 - New public items: `scythe_core::maintenance` (`MaintenanceKind`,
   `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,
   `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,
   `scythe_lint::SuppressionSet::from_statement_starts` and
   `scythe_lint::rules::parse::UnanalysedStatement`. No existing public signature
   changed: `SuppressionSet::parse` keeps taking only the SQL text.
+- A plain `TRUNCATE` is now reported by SC-MIG33; the built-in rule count is 82 (25 lint, 57 audit).
 
 ### Fixed
 

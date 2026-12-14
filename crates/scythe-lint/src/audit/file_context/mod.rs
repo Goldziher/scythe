@@ -56,6 +56,7 @@
 //! and the question whether a statement cannot run in a transaction block is
 //! answered from its first two tokens unless it can be such a statement.
 
+mod alter_runs;
 mod constraint_indexes;
 mod facts;
 mod functions;
@@ -80,6 +81,7 @@ pub use names::{ObjectKey, QualifiedName, SearchPath};
 pub use settings::LockTimeout;
 pub use transaction_events::{BulkDataChange, bulk_data_change};
 
+use alter_runs::{AlterRun, AlterTarget};
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
 use statement_text::Step;
@@ -197,6 +199,10 @@ pub struct StatementState {
     /// for a statement of another dialect than PostgreSQL and for one the
     /// runner never runs.
     locks: Vec<StatementLock>,
+    /// How many consecutive statements up to this one are `ALTER TABLE`
+    /// statements on the same table that could be one statement; `0` when this
+    /// one is not such a statement.
+    alter_run: usize,
 }
 
 impl StatementState {
@@ -257,17 +263,26 @@ impl FileContext {
         let mut facts = Facts::new();
         let mut states = Vec::with_capacity(statements.len());
         let mut section = None;
+        let mut alter_run = AlterRun::default();
         for (index, view) in statements.iter().enumerate() {
             let current = sections.index_of(starts.get(index).copied());
             if section != Some(current) {
                 machine.enter_section(index, sections.get(current).wrap);
+                alter_run.reset();
                 section = Some(current);
             }
-            let text = statement_text(sql, starts, index);
             let inert = sections.get(current).inert;
+            let text = statement_text(sql, starts, index);
+            let search_path = machine.search_path();
+            let run = if inert {
+                alter_run.reset();
+                0
+            } else {
+                alter_run.advance(AlterTarget::of(view, &search_path))
+            };
             let state = StatementState {
                 transaction: machine.transaction(),
-                search_path: machine.search_path(),
+                search_path,
                 section: current,
                 inert,
                 incompatible_in_transaction: text
@@ -279,6 +294,7 @@ impl FileContext {
                 } else {
                     Vec::new()
                 },
+                alter_run: run,
             };
             if !state.inert {
                 let step = Step::of(view, text, postgres);
@@ -504,6 +520,23 @@ impl FileContext {
         self.facts.held_lock(&state.at(index))
     }
 
+    /// Whether a statement before statement `index` ran `DROP INDEX
+    /// [CONCURRENTLY] IF EXISTS` on the index that `CREATE INDEX name ON table`
+    /// builds, in the same section of the file and not rolled back since. An
+    /// index lives in the schema of its table, so the schema comes from `table`
+    /// (resolved through the search path when unqualified), never from `name`.
+    pub fn index_dropped_before(&self, name: &ObjectName, table: &ObjectName, index: usize) -> bool {
+        let (Some(index_key), Some(table_key), Some(state)) = (
+            ObjectKey::from_object_name(name),
+            ObjectKey::from_object_name(table),
+            self.state(index),
+        ) else {
+            return false;
+        };
+        self.facts
+            .drops_index_on_table_if_exists(&state.at(index), &index_key, &table_key)
+    }
+
     /// Enum values added before statement `index` and not rolled back since.
     pub fn enum_values_before(&self, index: usize) -> impl Iterator<Item = &AddedEnumValue> {
         let section = self.state(index).map(|state| state.section);
@@ -647,6 +680,22 @@ impl<'a> StatementScope<'a> {
     /// file ([`FileContext::lock_target_created_before`]).
     pub fn lock_target_created_earlier(&self, target: &LockTarget) -> bool {
         self.file.lock_target_created_before(target, self.index)
+    }
+
+    /// Whether an earlier statement of the file ran `DROP INDEX [CONCURRENTLY]
+    /// IF EXISTS` on the index that `CREATE INDEX name ON table` builds
+    /// ([`FileContext::index_dropped_before`]).
+    pub fn index_dropped_earlier(&self, name: &ObjectName, table: &ObjectName) -> bool {
+        self.file.index_dropped_before(name, table, self.index)
+    }
+
+    /// How many consecutive statements up to this one, within one section of the
+    /// file, are `ALTER TABLE` statements on the same table whose actions could
+    /// all be written as one statement (see `alter_runs`): `0` when this
+    /// statement is not such a statement or has no file context, `1` when the
+    /// statement before it is not, `2` for the second of a pair, and so on.
+    pub fn alter_table_run(&self) -> usize {
+        self.state().map_or(0, |state| state.alter_run)
     }
 
     /// The statement PostgreSQL refuses to run inside a transaction block that

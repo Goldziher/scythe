@@ -106,6 +106,10 @@ pub(super) enum UnparsedEffect {
     /// `DROP INDEX CONCURRENTLY [IF EXISTS] name [, ...]`, read exactly: the
     /// file no longer has the indexes named.
     DropsIndexes { names: Vec<ObjectKey> },
+    /// `DROP INDEX [CONCURRENTLY] IF EXISTS name [, ...]` that the parser has
+    /// no grammar for (the `CONCURRENTLY` form), read exactly: the indexes it
+    /// drops when they exist.
+    DropsIndexIfExists { names: Vec<ObjectKey> },
 }
 
 /// What an `ALTER DOMAIN` does to the domain the audit tracks.
@@ -183,6 +187,9 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
     }
     if let Some(altered) = alters_domain(&words) {
         return altered;
+    }
+    if let Some(names) = drops_indexes_if_exists(&words) {
+        return UnparsedEffect::DropsIndexIfExists { names };
     }
     if let Some(dropped) = drops_indexes(&words) {
         return dropped;
@@ -331,6 +338,27 @@ fn drops_indexes(words: &[&str]) -> Option<UnparsedEffect> {
     Some(UnparsedEffect::DropsIndexes {
         names: read_names(rest),
     })
+}
+
+/// The indexes `DROP INDEX [CONCURRENTLY] IF EXISTS name [, ...]` drops; `None`
+/// for any other statement and for a form that cannot be read exactly.
+fn drops_indexes_if_exists(words: &[&str]) -> Option<Vec<ObjectKey>> {
+    let rest = words.strip_prefix(&["DROP", "INDEX"])?;
+    let rest = rest.strip_prefix(&["CONCURRENTLY"]).unwrap_or(rest);
+    let mut rest = rest.strip_prefix(&["IF", "EXISTS"])?;
+    let mut names = Vec::new();
+    loop {
+        let len = qualified_name_len(rest);
+        if len == 0 {
+            return None;
+        }
+        names.push(ObjectKey::from_text(&rest[..len].concat())?);
+        rest = &rest[len..];
+        match rest.split_first() {
+            Some((&",", tail)) => rest = tail,
+            _ => return Some(names),
+        }
+    }
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema` and `ALTER TYPE name
@@ -1137,6 +1165,56 @@ mod tests {
                 UnparsedEffect::MovesTable {
                     table: table(moved),
                     schema: schema.to_string(),
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn drop_index_if_exists_is_read_for_the_indexes_it_drops() {
+        let key = |text: &str| ObjectKey::from_text(text).unwrap();
+        let cases: [(&str, &[&str]); 4] = [
+            ("DROP INDEX CONCURRENTLY IF EXISTS audit_id_idx", &["audit_id_idx"]),
+            (
+                "drop index concurrently if exists Public.Audit_Idx;",
+                &["public.audit_idx"],
+            ),
+            (
+                "DROP INDEX CONCURRENTLY IF EXISTS \"Tenant\".\"Idx\", other_idx CASCADE",
+                &["\"Tenant\".\"Idx\"", "other_idx"],
+            ),
+            ("DROP /* c */ INDEX IF EXISTS i", &["i"]),
+        ];
+        for (text, names) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::DropsIndexIfExists {
+                    names: names.iter().map(|name| key(name)).collect()
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn drop_index_without_if_exists_is_neutral() {
+        for text in ["DROP INDEX audit_id_idx", "DROP TABLE IF EXISTS audit"] {
+            assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::Neutral, "{text}");
+        }
+    }
+
+    #[test]
+    fn drop_index_concurrently_that_names_no_index_if_exists_drops_the_indexes_it_names() {
+        let key = |text: &str| ObjectKey::from_text(text).unwrap();
+        for (text, names) in [
+            ("DROP INDEX CONCURRENTLY audit_id_idx", vec!["audit_id_idx"]),
+            ("DROP INDEX CONCURRENTLY IF EXISTS", vec![]),
+        ] {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::DropsIndexes {
+                    names: names.iter().map(|name| key(name)).collect()
                 },
                 "{text}"
             );

@@ -1058,4 +1058,4 @@ final class Queries {
 - [Configuration](/scythe/guide/configuration/) -- full scythe.toml reference
 - [Annotations](/scythe/guide/annotations/) -- all nine annotation types
 - [Type Inference](/scythe/guide/type-inference/) -- how nullability analysis works
-- [Linting](/scythe/guide/linting/) -- 76 built-in rules (25 lint + 51 audit) plus sqruff integration
+- [Linting](/scythe/guide/linting/) -- 82 built-in rules (25 lint + 57 audit) plus sqruff integration
