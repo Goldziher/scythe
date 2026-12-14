@@ -8,7 +8,7 @@ use scythe_core::dialect::SqlDialect;
 use sha2::{Digest, Sha256};
 
 use super::super::shared::{MigrationFormat, read_up_sql};
-use super::split::{SqlStatement, TransactionMode, split_statements, transaction_mode};
+use super::split::{SqlStatement, StandaloneReason, TransactionMode, split_statements, transaction_mode};
 
 // Leading characters of a checksum shown in human output.
 const SHORT_CHECKSUM_LEN: usize = 12;
@@ -245,10 +245,23 @@ pub fn baseline_targets<'a>(plan: &Plan<'a>, through: Option<&str>) -> Result<Ve
     Ok(targets)
 }
 
-/// Split a file into statements and resolve how it runs.
-pub fn prepare(file: &MigrationFile) -> Result<Prepared<'_>, String> {
+/// Split a file into statements and resolve how it runs. `engine_needs_autocommit`
+/// flags the statements the engine cannot run in a transaction on top of the ones
+/// [`transaction_mode`] already recognizes.
+pub fn prepare<'a>(
+    file: &'a MigrationFile,
+    engine_needs_autocommit: impl Fn(&SqlStatement) -> bool,
+) -> Result<Prepared<'a>, String> {
     let statements = split_statements(&file.sql).map_err(|error| format!("{}: {error}", file.version))?;
-    let mode = transaction_mode(&file.sql, &statements);
+    let mode = match transaction_mode(&file.sql, &statements) {
+        TransactionMode::Transactional => statements
+            .iter()
+            .find(|statement| engine_needs_autocommit(statement))
+            .map_or(TransactionMode::Transactional, |statement| {
+                TransactionMode::Standalone(StandaloneReason::Statement { line: statement.line })
+            }),
+        standalone => standalone,
+    };
     Ok(Prepared { file, statements, mode })
 }
 
@@ -452,7 +465,7 @@ mod tests {
 
     #[test]
     fn prepare_names_the_file_when_the_sql_cannot_be_tokenized() {
-        let error = prepare(&file("003_bad.sql", "SELECT 'unterminated")).unwrap_err();
+        let error = prepare(&file("003_bad.sql", "SELECT 'unterminated"), |_| false).unwrap_err();
         assert!(error.starts_with("003_bad.sql: cannot tokenize SQL"), "{error}");
     }
 
@@ -461,11 +474,27 @@ mod tests {
         let plain = file("001.sql", "CREATE TABLE a (id int);");
         let concurrent = file("002.sql", "CREATE INDEX CONCURRENTLY a_idx ON a (id);");
 
-        assert_eq!(prepare(&plain).unwrap().mode, TransactionMode::Transactional);
+        assert_eq!(prepare(&plain, |_| false).unwrap().mode, TransactionMode::Transactional);
         assert!(matches!(
-            prepare(&concurrent).unwrap().mode,
+            prepare(&concurrent, |_| false).unwrap().mode,
             TransactionMode::Standalone(_)
         ));
+    }
+
+    #[test]
+    fn prepare_runs_a_file_standalone_when_the_engine_flags_a_statement() {
+        let flagged = file("001.sql", "CREATE TABLE a (id int);\nSELECT 'engine';");
+        let prepared = prepare(&flagged, |statement| statement.text.contains("'engine'")).unwrap();
+        assert_eq!(
+            prepared.mode,
+            TransactionMode::Standalone(StandaloneReason::Statement { line: 2 })
+        );
+
+        let header = file("002.sql", "-- scythe:no-transaction\nSELECT 'engine';");
+        assert_eq!(
+            prepare(&header, |_| true).unwrap().mode,
+            TransactionMode::Standalone(StandaloneReason::Header)
+        );
     }
 
     #[test]
@@ -480,11 +509,11 @@ mod tests {
 
         assert!(!files[0].sql.starts_with('\u{feff}'));
         assert_eq!(
-            prepare(&files[0]).unwrap().mode,
+            prepare(&files[0], |_| false).unwrap().mode,
             TransactionMode::Standalone(super::super::split::StandaloneReason::Header)
         );
         assert_eq!(
-            prepare(&files[1]).unwrap().statements[0].text,
+            prepare(&files[1], |_| false).unwrap().statements[0].text,
             "CREATE TABLE a (id int)"
         );
     }

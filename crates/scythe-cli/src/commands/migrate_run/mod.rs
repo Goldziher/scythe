@@ -1,11 +1,13 @@
 //! `scythe migrate apply|status|baseline|verify` -- run the migration files of
-//! a `[[sql]]` block against a PostgreSQL database.
+//! a `[[sql]]` block against a PostgreSQL, MySQL/MariaDB or SQLite database.
 //!
 //! The files are the block's `schema` globs, resolved in the order every other
 //! command reads them and reduced to the up part of each migration as the
 //! block's `migration_format` lays it out. Each applied file is recorded in a
 //! history table with its SHA-256 checksum; a file edited after it was applied
-//! is refused by `apply` and reported by `verify`.
+//! is refused by `apply` and reported by `verify`. The engine-independent
+//! runner talks to the database through the [`Engine`] trait; `postgres`,
+//! `mysql` and `sqlite` implement it.
 //!
 //! Exit codes: 0 success, 1 operational failure (including a failed
 //! migration), 2 refused: history drift (an applied file changed or went
@@ -13,15 +15,17 @@
 //! file that sorts before the latest applied one (`apply`, `verify`; allowed
 //! with `--allow-out-of-order`) or `apply --audit` findings.
 
+mod engine;
+mod mysql;
 mod plan;
 mod postgres;
 mod split;
+mod sqlite;
 
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use scythe_core::dialect::SqlDialect;
 use scythe_inspect::parse_inspect_section;
 use serde::Deserialize;
 
@@ -30,21 +34,18 @@ use scythe_lint::{Severity, emit_findings};
 
 use super::audit::audit_explicit_files;
 use super::inspect::resolve_url;
-use super::shared::{MigrationFormat, config_dir, engine_to_sqruff_dialect, resolve_schema_globs};
+use super::shared::{MigrationFormat, config_dir, resolve_schema_globs};
+use engine::{Engine, EngineKind};
 use plan::{
     MigrationFile, MigrationState, Plan, baseline_targets, build_plan, load_migrations, prepare, render_plan,
     render_plan_json, short_checksum,
 };
-use postgres::Session;
 
 /// History table used when `--table` is not given.
 pub const DEFAULT_TABLE: &str = "scythe_schema_migrations";
 
 /// Lock wait used when `--lock-timeout` is not given, in seconds.
 pub const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 30;
-
-// sqruff dialect name every PostgreSQL engine alias normalizes to.
-const POSTGRES_DIALECT: &str = "postgres";
 
 // Tool name and version the `--audit` findings are reported under.
 const AUDIT_TOOL_NAME: &str = "scythe-audit";
@@ -113,7 +114,7 @@ pub struct RunMigrateOpts {
     pub database_url: Option<String>,
     /// History table name, optionally schema-qualified.
     pub table: String,
-    /// Seconds to wait for the advisory lock.
+    /// Seconds to wait for the migration lock.
     pub lock_timeout_secs: u64,
     /// The subcommand.
     pub action: MigrateAction,
@@ -154,6 +155,7 @@ struct MigrateSqlBlock {
 }
 
 struct Project {
+    engine: EngineKind,
     files: Vec<MigrationFile>,
     database_url: String,
 }
@@ -170,7 +172,7 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
     validate_table_name(&opts.table)?;
     let config = read_config(&opts.config_path)?;
     let block = select_block(&config, opts.block.as_deref())?;
-    ensure_supported_engine(block)?;
+    let engine = supported_engine(block)?;
 
     let paths = resolve_schema_globs(
         &block.schema,
@@ -178,13 +180,17 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
         &format!("[{}] schema", block.name),
         block.migration_format,
     )?;
-    let files = load_migrations(&paths, block.migration_format, &SqlDialect::PostgreSQL)?;
+    let files = load_migrations(&paths, block.migration_format, &engine.dialect())?;
 
     let config_url = parse_inspect_section(Path::new(&opts.config_path))
         .map_err(|error| format!("could not parse [inspect] config: {error}"))?
         .and_then(|inspect| inspect.database_url);
     let database_url = resolve_url(opts.database_url.as_deref(), config_url.as_deref())?;
-    Ok(Project { files, database_url })
+    Ok(Project {
+        engine,
+        files,
+        database_url,
+    })
 }
 
 fn read_config(config_path: &str) -> Result<MigrateConfig, String> {
@@ -216,15 +222,15 @@ fn select_block<'a>(config: &'a MigrateConfig, name: Option<&str>) -> Result<&'a
     }
 }
 
-fn ensure_supported_engine(block: &MigrateSqlBlock) -> Result<(), String> {
-    if engine_to_sqruff_dialect(&block.engine.to_ascii_lowercase()) == POSTGRES_DIALECT {
-        return Ok(());
-    }
-    Err(format!(
-        "scythe migrate does not support engine `{}` of [[sql]] block `{}`; supported engine: postgresql \
-         (aliases: postgres, pg)",
-        block.engine, block.name
-    ))
+fn supported_engine(block: &MigrateSqlBlock) -> Result<EngineKind, String> {
+    EngineKind::from_name(&block.engine).ok_or_else(|| {
+        format!(
+            "scythe migrate does not support engine `{}` of [[sql]] block `{}`; supported engines: {}",
+            block.engine,
+            block.name,
+            EngineKind::SUPPORTED
+        )
+    })
 }
 
 // Accept `name` or `schema.name` made of plain identifier characters, since
@@ -245,55 +251,67 @@ fn validate_table_name(table: &str) -> Result<(), String> {
 }
 
 async fn execute(opts: &RunMigrateOpts, project: &Project) -> Result<Outcome, BoxError> {
-    let session = Session::connect(&project.database_url, &opts.table).await?;
+    let url = project.database_url.as_str();
+    match project.engine {
+        EngineKind::Postgres => run_action(&postgres::Session::connect(url, &opts.table).await?, opts, project).await,
+        EngineKind::MySql => run_action(&mysql::Session::connect(url, &opts.table).await?, opts, project).await,
+        EngineKind::Sqlite => run_action(&sqlite::Session::connect(url, &opts.table)?, opts, project).await,
+    }
+}
+
+async fn run_action(session: &impl Engine, opts: &RunMigrateOpts, project: &Project) -> Result<Outcome, BoxError> {
     let lock_timeout = Duration::from_secs(opts.lock_timeout_secs);
     let files = project.files.as_slice();
     match &opts.action {
-        MigrateAction::Status { format } => status(&session, files, *format).await,
-        MigrateAction::Verify { allow_out_of_order } => verify(&session, files, *allow_out_of_order).await,
+        MigrateAction::Status { format } => status(session, files, *format).await,
+        MigrateAction::Verify { allow_out_of_order } => verify(session, files, *allow_out_of_order).await,
         MigrateAction::Apply {
             dry_run: true,
             allow_out_of_order,
             audit,
         } => {
-            let gate = Gate::new(*allow_out_of_order, *audit, &opts.config_path);
-            preview_apply(&session, files, &gate).await
+            let gate = Gate::new(*allow_out_of_order, *audit, &opts.config_path, project.engine);
+            preview_apply(session, files, &gate).await
         }
         MigrateAction::Apply {
             dry_run: false,
             allow_out_of_order,
             audit,
         } => {
-            let gate = Gate::new(*allow_out_of_order, *audit, &opts.config_path);
-            with_lock(&session, lock_timeout, apply(&session, files, &gate)).await
+            let gate = Gate::new(*allow_out_of_order, *audit, &opts.config_path, project.engine);
+            with_lock(session, lock_timeout, apply(session, files, &gate)).await
         }
-        MigrateAction::Baseline { through, dry_run: true } => baseline(&session, files, through.as_deref(), true).await,
+        MigrateAction::Baseline { through, dry_run: true } => baseline(session, files, through.as_deref(), true).await,
         MigrateAction::Baseline {
             through,
             dry_run: false,
         } => {
             with_lock(
-                &session,
+                session,
                 lock_timeout,
-                baseline(&session, files, through.as_deref(), false),
+                baseline(session, files, through.as_deref(), false),
             )
             .await
         }
     }
 }
 
+// Run `work` holding the migration lock. The error of `work` wins over one
+// from releasing the lock.
 async fn with_lock<T>(
-    session: &Session,
+    session: &impl Engine,
     timeout: Duration,
     work: impl Future<Output = Result<T, BoxError>>,
 ) -> Result<T, BoxError> {
     session.lock(timeout).await?;
     let result = work.await;
-    session.unlock().await;
-    result
+    let released = session.unlock().await;
+    let value = result?;
+    released?;
+    Ok(value)
 }
 
-async fn status(session: &Session, files: &[MigrationFile], format: StatusFormat) -> Result<Outcome, BoxError> {
+async fn status(session: &impl Engine, files: &[MigrationFile], format: StatusFormat) -> Result<Outcome, BoxError> {
     let applied = session.applied().await?;
     let plan = build_plan(files, &applied);
     match format {
@@ -303,7 +321,7 @@ async fn status(session: &Session, files: &[MigrationFile], format: StatusFormat
     Ok(Outcome::Clean)
 }
 
-async fn verify(session: &Session, files: &[MigrationFile], allow_out_of_order: bool) -> Result<Outcome, BoxError> {
+async fn verify(session: &impl Engine, files: &[MigrationFile], allow_out_of_order: bool) -> Result<Outcome, BoxError> {
     let applied = session.applied().await?;
     let plan = build_plan(files, &applied);
     report_changed(&plan);
@@ -320,7 +338,7 @@ async fn verify(session: &Session, files: &[MigrationFile], allow_out_of_order: 
     Ok(Outcome::Clean)
 }
 
-async fn preview_apply(session: &Session, files: &[MigrationFile], gate: &Gate<'_>) -> Result<Outcome, BoxError> {
+async fn preview_apply(session: &impl Engine, files: &[MigrationFile], gate: &Gate<'_>) -> Result<Outcome, BoxError> {
     let applied = session.applied().await?;
     let plan = build_plan(files, &applied);
     if let Some(outcome) = gate.check(&plan)? {
@@ -333,12 +351,13 @@ async fn preview_apply(session: &Session, files: &[MigrationFile], gate: &Gate<'
     }
     println!("would apply {} migration(s):", pending.len());
     for file in pending {
-        println!("  {}  ({})", file.version, prepare(file)?.mode.describe());
+        let prepared = prepare(file, |statement| session.needs_autocommit(statement))?;
+        println!("  {}  ({})", file.version, session.describe_mode(&prepared.mode));
     }
     Ok(Outcome::Clean)
 }
 
-async fn apply(session: &Session, files: &[MigrationFile], gate: &Gate<'_>) -> Result<Outcome, BoxError> {
+async fn apply(session: &impl Engine, files: &[MigrationFile], gate: &Gate<'_>) -> Result<Outcome, BoxError> {
     session.ensure_table().await?;
     let applied = session.applied().await?;
     let plan = build_plan(files, &applied);
@@ -346,13 +365,21 @@ async fn apply(session: &Session, files: &[MigrationFile], gate: &Gate<'_>) -> R
         return Ok(outcome);
     }
 
-    let prepared = plan.pending().into_iter().map(prepare).collect::<Result<Vec<_>, _>>()?;
+    let prepared = plan
+        .pending()
+        .into_iter()
+        .map(|file| prepare(file, |statement| session.needs_autocommit(statement)))
+        .collect::<Result<Vec<_>, _>>()?;
     if prepared.is_empty() {
         println!("nothing to apply");
         return Ok(Outcome::Clean);
     }
     for migration in &prepared {
-        println!("applying {}  ({})", migration.file.version, migration.mode.describe());
+        println!(
+            "applying {}  ({})",
+            migration.file.version,
+            session.describe_mode(&migration.mode)
+        );
         let elapsed_ms = session.apply(migration).await?;
         println!("  done in {elapsed_ms} ms");
     }
@@ -361,7 +388,7 @@ async fn apply(session: &Session, files: &[MigrationFile], gate: &Gate<'_>) -> R
 }
 
 async fn baseline(
-    session: &Session,
+    session: &impl Engine,
     files: &[MigrationFile],
     through: Option<&str>,
     dry_run: bool,
@@ -426,14 +453,16 @@ struct Gate<'a> {
     allow_out_of_order: bool,
     audit: bool,
     config_path: &'a str,
+    engine: EngineKind,
 }
 
 impl<'a> Gate<'a> {
-    fn new(allow_out_of_order: bool, audit: bool, config_path: &'a str) -> Self {
+    fn new(allow_out_of_order: bool, audit: bool, config_path: &'a str, engine: EngineKind) -> Self {
         Self {
             allow_out_of_order,
             audit,
             config_path,
+            engine,
         }
     }
 
@@ -443,22 +472,22 @@ impl<'a> Gate<'a> {
             return Ok(Some(Outcome::Refused));
         }
         report_missing(plan, "warning");
-        if self.audit && !audit_passes(&plan.pending(), self.config_path)? {
+        if self.audit && !audit_passes(&plan.pending(), self.config_path, self.engine)? {
             return Ok(Some(Outcome::Refused));
         }
         Ok(None)
     }
 }
 
-// Audit the pending files with `scythe audit`'s rules (PostgreSQL dialect,
+// Audit the pending files with `scythe audit`'s rules (the engine's dialect,
 // the config's `[lint]` and `[audit]` settings) and report whether none has
 // an error-severity finding. Only those findings are printed.
-fn audit_passes(pending: &[&MigrationFile], config_path: &str) -> Result<bool, BoxError> {
+fn audit_passes(pending: &[&MigrationFile], config_path: &str, engine: EngineKind) -> Result<bool, BoxError> {
     if pending.is_empty() {
         return Ok(true);
     }
     let paths: Vec<String> = pending.iter().map(|file| file.path.display().to_string()).collect();
-    let blocking: Vec<Finding> = audit_explicit_files(&paths, POSTGRES_DIALECT, false, config_path)?
+    let blocking: Vec<Finding> = audit_explicit_files(&paths, engine.audit_dialect(), false, config_path)?
         .into_iter()
         .filter(|finding| finding.severity == Severity::Error)
         .collect();
@@ -550,21 +579,40 @@ mod tests {
         assert!(select_block(&config("[scythe]\nversion = \"1\"\n"), None).is_err());
     }
 
-    #[test]
-    fn only_postgres_engines_are_supported() {
-        let cfg = config(TWO_BLOCKS);
-        assert!(ensure_supported_engine(&cfg.sql[0]).is_ok());
-        for alias in ["postgres", "pg", "PostgreSQL"] {
-            let block = MigrateSqlBlock {
-                name: "x".into(),
-                engine: alias.into(),
-                schema: vec![],
-                migration_format: MigrationFormat::Plain,
-            };
-            assert!(ensure_supported_engine(&block).is_ok(), "{alias}");
+    fn block_for(engine: &str) -> MigrateSqlBlock {
+        MigrateSqlBlock {
+            name: "x".into(),
+            engine: engine.into(),
+            schema: vec![],
+            migration_format: MigrationFormat::Plain,
         }
-        let error = ensure_supported_engine(&cfg.sql[1]).unwrap_err();
-        assert!(error.contains("mysql") && error.contains("postgresql"), "{error}");
+    }
+
+    #[test]
+    fn postgres_mysql_and_sqlite_engines_are_supported() {
+        let cfg = config(TWO_BLOCKS);
+        assert_eq!(supported_engine(&cfg.sql[0]), Ok(EngineKind::Postgres));
+        assert_eq!(supported_engine(&cfg.sql[1]), Ok(EngineKind::MySql));
+        for (alias, engine) in [
+            ("postgres", EngineKind::Postgres),
+            ("pg", EngineKind::Postgres),
+            ("PostgreSQL", EngineKind::Postgres),
+            ("mariadb", EngineKind::MySql),
+            ("sqlite3", EngineKind::Sqlite),
+            ("SQLite", EngineKind::Sqlite),
+        ] {
+            assert_eq!(supported_engine(&block_for(alias)), Ok(engine), "{alias}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_engine_is_rejected_naming_the_supported_ones() {
+        let error = supported_engine(&block_for("mssql")).unwrap_err();
+        assert_eq!(
+            error,
+            "scythe migrate does not support engine `mssql` of [[sql]] block `x`; supported engines: \
+             postgresql (aliases: postgres, pg), mysql (alias: mariadb), sqlite (alias: sqlite3)"
+        );
     }
 
     #[test]
@@ -606,6 +654,35 @@ mod tests {
                 allow_out_of_order: false,
             },
         })
+    }
+
+    #[test]
+    fn the_project_reads_its_engine_from_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("1_a.sql"), "SELECT 1;").unwrap();
+
+        let project = project_of(
+            "[[sql]]\nname = \"main\"\nengine = \"sqlite\"\nschema = [\"*.sql\"]\n",
+            dir.path(),
+        )
+        .unwrap();
+
+        assert_eq!(project.engine, EngineKind::Sqlite);
+    }
+
+    #[test]
+    fn a_block_of_an_unsupported_engine_fails_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = project_of(
+            "[[sql]]\nname = \"main\"\nengine = \"oracle\"\nschema = [\"*.sql\"]\n",
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("does not support engine `oracle`"),
+            "{error}"
+        );
     }
 
     #[test]

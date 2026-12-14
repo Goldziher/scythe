@@ -313,15 +313,16 @@ impl MigrateTarget {
     }
 }
 
-/// Database migration runner. PostgreSQL only. Migration files are the
-/// `schema` globs of a `[[sql]]` block; each file's name is its version.
-/// Exits 2 when an applied file changed after it was applied. Connects
-/// without TLS.
+/// Database migration runner for PostgreSQL, MySQL/MariaDB and SQLite.
+/// Migration files are the `schema` globs of a `[[sql]]` block; each file's
+/// name is its version. Exits 2 when an applied file changed after it was
+/// applied. Connects to PostgreSQL without TLS.
 #[derive(Subcommand)]
 enum MigrateCommand {
     /// Run pending migration files, one transaction per file. A file with a
     /// statement that cannot run in a transaction (CREATE INDEX CONCURRENTLY)
-    /// or a `-- scythe:no-transaction` header runs statement by statement.
+    /// or a `-- scythe:no-transaction` header runs statement by statement, and
+    /// so does every MySQL file, since MySQL commits DDL implicitly.
     Apply {
         #[command(flatten)]
         target: MigrateTarget,

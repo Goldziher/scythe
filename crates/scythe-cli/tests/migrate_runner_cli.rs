@@ -50,8 +50,8 @@ fn each_subcommand_has_help() {
 }
 
 #[test]
-fn mysql_blocks_are_rejected_before_connecting() {
-    let (_dir, config) = project("mysql");
+fn unsupported_engine_blocks_are_rejected_before_connecting() {
+    let (_dir, config) = project("mssql");
     let assert = scythe()
         .args([
             "migrate",
@@ -59,13 +59,14 @@ fn mysql_blocks_are_rejected_before_connecting() {
             "--config",
             &config,
             "--database-url",
-            "mysql://u@localhost/db",
+            "mssql://u@localhost/db",
         ])
         .assert()
         .failure()
         .code(1);
     let stderr = stderr_of(&assert);
-    assert!(stderr.contains("does not support engine `mysql`"), "{stderr}");
+    assert!(stderr.contains("does not support engine `mssql`"), "{stderr}");
+    assert!(stderr.contains("mysql") && stderr.contains("sqlite"), "{stderr}");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:e5a15161ee4e7c43c53f9f30867195d7d89bfe18c5294eb06eef0c8c52481c51
-Source-Hash: blake3:94f85a719cf55ed1bbade534c08600ace1435502b5d894ced00a943c52c97c61
+Content-Hash: blake3:302076439b244bc4d17ae28cf9ea669ff96814d4b18731a0f7ba183c9ba76c10
+Source-Hash: blake3:ddaeee2924a45ae70cbfb1506223c02b27cdef5131009028a96e11c1ffecfc45
 Schema-Version: v1
 -->
 
@@ -200,7 +200,7 @@ finding) is attributed to `<unknown>`, and `github` emits it as a run-level anno
 
 ### migrate
 
-Apply and track database migrations (PostgreSQL), or convert a sqlc project.
+Apply and track database migrations (PostgreSQL, MySQL/MariaDB, SQLite), or convert a sqlc project.
 
 ```bash
 scythe migrate apply [--dry-run] [--audit] [--allow-out-of-order]  # Run pending files
@@ -210,7 +210,7 @@ scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs fi
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. No TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected.
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. PostgreSQL connections use no TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected. MySQL files always run statement by statement (DDL commits implicitly).
 
 ## Exit Codes
 

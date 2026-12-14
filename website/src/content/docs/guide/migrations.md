@@ -1,6 +1,6 @@
 ---
 title: Migrations (apply and track)
-description: Apply migration files to PostgreSQL, record them with checksums and detect edited migrations with scythe migrate.
+description: Apply migration files to PostgreSQL, MySQL or SQLite, record them with checksums and detect edited migrations with scythe migrate.
 ---
 
 `scythe migrate apply | status | baseline | verify` runs the migration files of a
@@ -8,8 +8,10 @@ description: Apply migration files to PostgreSQL, record them with checksums and
 `schema` configuration drives code generation, linting, audit, drift checks and
 the migrations themselves.
 
-PostgreSQL is supported. A `[[sql]]` block with another engine is rejected with
-an error naming the engine.
+PostgreSQL, MySQL (and MariaDB) and SQLite are supported, selected by the
+`engine` of the block (`postgresql`, `mysql` or `mariadb`, `sqlite`). A `[[sql]]`
+block with another engine is rejected with an error naming the engine. Where the
+engines differ, the sections below say so.
 
 `scythe migrate [sqlc_config]` without a subcommand still converts a sqlc
 project; see the [CLI reference](/scythe/guide/cli-reference/#migrate).
@@ -36,7 +38,9 @@ queries = ["db/queries/*.sql"]
 With several `[[sql]]` blocks, choose one with `--name`.
 
 The database URL comes from `--database-url`, then `$DATABASE_URL`, then
-`$SCYTHE_DATABASE_URL`, then `[inspect].database_url`.
+`$SCYTHE_DATABASE_URL`, then `[inspect].database_url`. It is a `postgres://` URL,
+a `mysql://` URL or, for SQLite, the path of the database file (created when it
+does not exist), as for `scythe inspect`.
 
 ## Commands
 
@@ -56,8 +60,8 @@ scythe migrate baseline 003_x.sql # ... up to and including 003_x.sql
 | `-c, --config` | `scythe.toml` | Config file |
 | `--name` | (the only block) | `[[sql]]` block to use |
 | `--database-url` | (from env) | Connection URL |
-| `--table` | `scythe_schema_migrations` | History table, optionally `schema.name` |
-| `--lock-timeout` | `30` | Seconds to wait for another runner's lock |
+| `--table` | `scythe_schema_migrations` | History table, optionally `schema.name` (the database on MySQL; on SQLite only `main`, the default: a table in an attached database is refused, since files attach after the table is created) |
+| `--lock-timeout` | `30` | Seconds to wait for another runner's lock (the busy timeout on SQLite) |
 | `--dry-run` | false | `apply`, `baseline`: print the plan only |
 | `--audit` | false | `apply`: run `scythe audit` over the pending files first; error-severity findings refuse the run (exit 2) |
 | `--allow-out-of-order` | false | `apply`, `verify`: accept a pending file that sorts before the latest applied one |
@@ -65,7 +69,9 @@ scythe migrate baseline 003_x.sql # ... up to and including 003_x.sql
 
 ## History table
 
-`apply` creates the history table on first use:
+`apply` creates the history table on first use. The columns are the same on every
+engine; the column types follow the engine (`timestamptz` and `boolean` on
+PostgreSQL, `DATETIME(3)` and `BOOLEAN` on MySQL, `TEXT` and `INTEGER` on SQLite):
 
 | Column | Meaning |
 |--------|---------|
@@ -126,13 +132,16 @@ is set only for `changed`. `missing` lists recorded versions without a file
 
 ## Auditing pending files
 
-`apply --audit` runs `scythe audit` (PostgreSQL dialect, with the `[lint]` and
+`apply --audit` runs `scythe audit` (with the dialect of the block's engine and the `[lint]` and
 `[audit]` settings of the config) over the pending files before anything runs. If
 any finding has error severity, the findings are printed and the command exits 2
 without running a file. Files already applied are not audited. `--dry-run
 --audit` runs the same check without applying.
 
 ## Transactions
+
+This section describes PostgreSQL; [MySQL](#mysql-and-mariadb) and
+[SQLite](#sqlite) follow below.
 
 Each file runs in one transaction together with its history row. A failing
 statement rolls the whole file back, nothing after it runs, and the command exits
@@ -187,9 +196,56 @@ resolved once, at the start, to a schema-qualified name (the current schema when
 `--table` has no schema), so a file that changes `search_path` still records
 itself in the right table.
 
+### MySQL and MariaDB
+
+DDL statements (`CREATE`, `ALTER`, `DROP`, ...) commit implicitly in MySQL, so a
+transaction cannot make a file all-or-nothing. Every file therefore runs
+statement by statement, whatever its content, and is recorded after its last
+statement succeeded. `apply --dry-run` shows `statement by statement: MySQL DDL
+commits implicitly` for such files. A failing statement stops the file, the
+command exits 1 naming the file, the line and the statement, and the statements
+before it have already taken effect and the file is not recorded, as for a
+PostgreSQL file without a transaction: make files idempotent (`IF NOT EXISTS`,
+`DROP ... IF EXISTS`) so they can run again, or split them into one change per
+file.
+
+A file that leaves a transaction open (`START TRANSACTION` without `COMMIT`) or
+turns `autocommit` off is refused: the open transaction is rolled back and the
+file is not recorded. Seeing an open transaction needs the `PROCESS` privilege;
+without it only the `autocommit` check applies. Session settings a file changes
+(`SET sql_mode`, `SET foreign_key_checks`, ...) are not reset afterwards, because
+resetting the connection would also drop the lock: set them back at the end of
+the file.
+
+### SQLite
+
+A file runs in a savepoint inside the run's exclusive transaction, together with
+its history row. A failing statement rolls that file back, nothing after it
+runs, and the command exits 1; the files before it stay applied. A file with the
+`-- scythe:no-transaction` header, or with a statement SQLite cannot run in a
+transaction (`VACUUM`, `ATTACH`, `DETACH`, `PRAGMA foreign_keys`, `PRAGMA journal_mode`, or its own
+`BEGIN`, `COMMIT`, `ROLLBACK`), runs statement
+by statement outside it: the runner commits what ran so far, runs the file, and
+takes the lock again. A file that fails halfway keeps its earlier statements and
+is not recorded.
+
 ## Locking
 
-`apply` and `baseline` hold a session-level advisory lock (`pg_try_advisory_lock`)
+On MySQL, `apply` and `baseline` hold a named lock (`GET_LOCK`) for the whole
+run. Its name is derived from the schema-qualified history table, like the
+PostgreSQL lock key, and `--lock-timeout` is the time `GET_LOCK` waits. The lock
+is released when the run ends or the connection closes.
+
+On SQLite the lock is an exclusive transaction (`BEGIN EXCLUSIVE`) on the
+database file: while it is held no other connection writes the database, and
+`--lock-timeout` is the busy timeout. In the default rollback-journal mode
+readers are blocked too; in WAL mode they keep reading the last committed state.
+A runner that cannot get the lock in time exits 1. The database is not locked
+while a file without a transaction runs. `status` and `verify` read without the
+lock, so in rollback-journal mode they wait for it only as long as SQLite's
+default busy timeout.
+
+On PostgreSQL, `apply` and `baseline` hold a session-level advisory lock (`pg_try_advisory_lock`)
 for the whole run, so two runners against one history table never interleave. The
 lock key is derived from the schema-qualified history table, so runners that use
 different tables (for example one per `[[sql]]` block) do not wait for each other.
@@ -224,9 +280,13 @@ Use `apply --audit` to review the pending migrations in the same step, or run
 
 ## Limits
 
-- PostgreSQL only. Connections do not use TLS: a URL with `sslmode=require`,
+- PostgreSQL connections do not use TLS: a URL with `sslmode=require`,
   `verify-ca` or `verify-full` is rejected before connecting. Use `disable` or
   `prefer`, or a TLS-terminating tunnel or proxy.
+- Statements are split with PostgreSQL's lexer on every engine for now, so MySQL
+  `#` comments and backslash escapes, `DELIMITER`, stored-program bodies and
+  SQLite `CREATE TRIGGER ... BEGIN ... END` bodies are not split reliably: put
+  such statements in a file of their own or use plain statements.
 - Migrations are forward only: there is no rollback command.
 - Order is checked against the file order, not against `applied_at`: a pending
   file before the latest applied one is refused unless `--allow-out-of-order`.

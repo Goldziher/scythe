@@ -348,7 +348,7 @@ scythe migrate verify [OPTIONS]
 scythe migrate [sqlc_config]
 ```
 
-The runner subcommands work on the `schema` files of one `[[sql]]` block, in the order the other commands read them. PostgreSQL only. See the [Migrations guide](/scythe/guide/migrations/) for the history table, transactions and locking.
+The runner subcommands work on the `schema` files of one `[[sql]]` block, in the order the other commands read them. PostgreSQL, MySQL/MariaDB and SQLite. See the [Migrations guide](/scythe/guide/migrations/) for the history table, transactions and locking.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -365,7 +365,7 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 
 - `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
 - Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors. A failed migration exits 1.
-- Connections do not use TLS; a URL with `sslmode=require`, `verify-ca` or `verify-full` is rejected before connecting.
+- PostgreSQL connections do not use TLS; a URL with `sslmode=require`, `verify-ca` or `verify-full` is rejected before connecting.
 
 `scythe migrate [sqlc_config]` (default `sqlc.yaml`, v1 or v2) converts query annotations from sqlc format to scythe format and generates a `scythe.toml`.
 
