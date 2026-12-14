@@ -20,8 +20,8 @@ use scythe_lint::{LintEngine, QueryViolation, RuleRegistry, Severity, default_re
 
 use super::shared::{
     BlockSources, FragmentDefinitionError, LocatedBlock, MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource,
-    config_dir, expand_blocks_lenient, expanded_query_blocks, has_unannotated_sql, load_block_sources,
-    query_rule_violations, redact_url_password, resolve_and_load_schema, resolve_contained_output, resolve_globs,
+    config_dir, describe_connection, expand_blocks_lenient, expanded_query_blocks, has_unannotated_sql,
+    load_block_sources, query_rule_violations, resolve_and_load_schema, resolve_contained_output, resolve_globs,
     validate_schema_source,
 };
 use super::ts_modules::{exported_names, import_shared_declarations, prune_unused_imports};
@@ -39,16 +39,17 @@ struct ScytheConfig {
 // The `[check]` table of `scythe.toml`.
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CheckConfig {
-    // Globs of live database objects the drift check (`--database-url`)
-    // leaves out, matched against `schema.name` or the bare `name`.
+pub(crate) struct CheckConfig {
+    /// Globs of live database objects the drift check (`--database-url`)
+    /// leaves out, matched against `schema.name` or the bare `name`.
+    /// `scythe snapshot` leaves the same objects out of a snapshot.
     #[serde(default)]
-    ignore_objects: Vec<String>,
+    pub(crate) ignore_objects: Vec<String>,
 }
 
 impl CheckConfig {
-    // The `ignore_objects` globs as the matcher the drift check applies.
-    fn ignore_objects(&self) -> Result<scythe_inspect::IgnoreObjects, String> {
+    /// The `ignore_objects` globs as the matcher the drift check applies.
+    pub(crate) fn ignore_objects(&self) -> Result<scythe_inspect::IgnoreObjects, String> {
         scythe_inspect::IgnoreObjects::new(&self.ignore_objects)
             .map_err(|error| format!("invalid [check] ignore_objects: {error}"))
     }
@@ -3542,7 +3543,7 @@ fn verify_against_database(
             .map_err(|e| {
                 format!(
                     "failed to connect to '{}': {}",
-                    redact_url_password(url),
+                    describe_connection(url),
                     scythe_inspect::error::error_chain(&e)
                 )
             })?;

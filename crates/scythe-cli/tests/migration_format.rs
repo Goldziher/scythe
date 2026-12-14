@@ -59,7 +59,7 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// `(rule id, line)` of every audit finding raised in a migration file.
+// `(rule id, line)` of every audit finding raised in a migration file.
 fn migration_findings(output: &Output) -> Vec<(String, Option<u64>)> {
     let findings: Vec<Value> = serde_json::from_str(&stdout(output)).unwrap_or_else(|error| {
         panic!(

@@ -81,7 +81,7 @@ impl fmt::Display for MigrationFormat {
 }
 
 impl MigrationFormat {
-    /// The single-file section layout to extract the up section of, if any.
+    // The single-file section layout to extract the up section of, if any.
     fn section_format(self) -> Option<SectionFormat> {
         match self {
             Self::Dbmate => Some(SectionFormat::Dbmate),
@@ -232,7 +232,7 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
     })
 }
 
-/// Read one schema file and reduce it to the up part of its migration.
+// Read one schema file and reduce it to the up part of its migration.
 fn read_up_content(request: &CatalogLoadRequest<'_>, path: &str) -> Result<String, String> {
     let content = std::fs::read_to_string(path).map_err(|error| {
         format!(
@@ -819,20 +819,43 @@ pub fn dialect_from_config(config_path: &str) -> Result<Option<String>, String> 
         .map(|e| engine_to_sqruff_dialect(e).to_string()))
 }
 
-/// Redact the password component of a connection URL like
-/// `postgres://user:secret@host:5432/db` before it is printed to stderr, a
-/// log line, or a CI console — never the URL itself.
+/// Describe where a connection string points -- its host, port, database and
+/// user -- for an error message, a log line or a CI console. The connection
+/// string itself is never printed: a password can be anywhere in it (the
+/// userinfo of a URL, a `?password=` parameter, a `password=` keyword).
 ///
-/// Only the password between `:` and `@` in the userinfo component is
-/// replaced with `***`; the scheme, username, host, port, path, and query
-/// string are left intact so the message stays useful for debugging. URLs
-/// with no `user:password@` component (or non-URL strings) are returned
-/// unchanged since there is nothing to redact.
-pub fn redact_url_password(url: &str) -> String {
-    let Ok(re) = regex::Regex::new(r"(?P<prefix>://[^:/?#@\s]+):[^@/?#\s]+@") else {
-        return url.to_string();
+/// A string that does not parse is described as such; the parser's own message
+/// is what `tokio_postgres::connect` reports for it.
+pub fn describe_connection(connection: &str) -> String {
+    let Ok(config) = connection.parse::<tokio_postgres::Config>() else {
+        return "<unparsable connection string>".to_string();
     };
-    re.replace(url, "${prefix}:***@").into_owned()
+    let hosts: Vec<String> = config.get_hosts().iter().map(host_name).collect();
+    let ports: Vec<String> = config.get_ports().iter().map(u16::to_string).collect();
+    let parts = [
+        ("host", hosts.join(",")),
+        ("port", ports.join(",")),
+        ("dbname", config.get_dbname().unwrap_or_default().to_string()),
+        ("user", config.get_user().unwrap_or_default().to_string()),
+    ];
+    let described: Vec<String> = parts
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    if described.is_empty() {
+        "<no connection details>".to_string()
+    } else {
+        described.join(" ")
+    }
+}
+
+fn host_name(host: &tokio_postgres::config::Host) -> String {
+    match host {
+        tokio_postgres::config::Host::Tcp(name) => name.clone(),
+        #[cfg(unix)]
+        tokio_postgres::config::Host::Unix(path) => path.display().to_string(),
+    }
 }
 
 /// The directory a `scythe.toml` config file lives in. `schema`/`queries`
@@ -987,16 +1010,16 @@ pub fn resolve_globs(
     Ok(paths)
 }
 
-/// Resolve the `schema` patterns of a `[[sql]]` block into the ordered list of
-/// migration files to read.
-///
-/// The `schema` list is processed in list order. Each pattern is expanded and
-/// sorted on its own in natural order (see [`natural_path_cmp`]), so
-/// `2_init.sql` precedes `10_add.sql` and a list such as
-/// `["schema/external.sql", "migrations/*.sql", "schema/views.sql"]` reads the
-/// baseline, then the migrations, then the views. For
-/// [`MigrationFormat::UpDown`] the `*.down.sql` files are dropped, and a down
-/// file without its `*.up.sql` sibling is an error.
+// Resolve the `schema` patterns of a `[[sql]]` block into the ordered list of
+// migration files to read.
+//
+// The `schema` list is processed in list order. Each pattern is expanded and
+// sorted on its own in natural order (see [`natural_path_cmp`]), so
+// `2_init.sql` precedes `10_add.sql` and a list such as
+// `["schema/external.sql", "migrations/*.sql", "schema/views.sql"]` reads the
+// baseline, then the migrations, then the views. For
+// [`MigrationFormat::UpDown`] the `*.down.sql` files are dropped, and a down
+// file without its `*.up.sql` sibling is an error.
 fn resolve_schema_globs(
     patterns: &[String],
     base_dir: &Path,
@@ -1017,8 +1040,8 @@ fn resolve_schema_globs(
     Ok(paths)
 }
 
-/// Expand one glob pattern, treating a pattern that matches nothing as a hard
-/// configuration error.
+// Expand one glob pattern, treating a pattern that matches nothing as a hard
+// configuration error.
 fn expand_pattern(pattern: &str, base_dir: &Path, label: &str) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     let rebased = rebase_pattern(pattern, base_dir);
     let matches: Vec<_> = glob::glob(&rebased)?.collect::<Result<Vec<_>, _>>()?;
@@ -1040,9 +1063,9 @@ fn expand_pattern(pattern: &str, base_dir: &Path, label: &str) -> Result<Vec<Pat
 const DOWN_SUFFIX: &str = ".down.sql";
 const UP_SUFFIX: &str = ".up.sql";
 
-/// Drop the `*.down.sql` files of an up/down migration set, checking that each
-/// has its `*.up.sql` sibling. Files with neither suffix are not migrations of
-/// the pair layout and pass through.
+// Drop the `*.down.sql` files of an up/down migration set, checking that each
+// has its `*.up.sql` sibling. Files with neither suffix are not migrations of
+// the pair layout and pass through.
 fn select_up_files(
     matches: Vec<PathBuf>,
     pattern: &str,
@@ -1075,16 +1098,16 @@ fn select_up_files(
     Ok(up_files)
 }
 
-/// `name` without `suffix`, compared ignoring ASCII case.
+// `name` without `suffix`, compared ignoring ASCII case.
 fn strip_suffix_ignore_case<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     let split = name.len().checked_sub(suffix.len())?;
     let (stem, tail) = (name.get(..split)?, name.get(split..)?);
     tail.eq_ignore_ascii_case(suffix).then_some(stem)
 }
 
-/// Whether the directory of `down` holds `<stem>.up.sql`: the stem matches
-/// exactly, the suffix in any letter case. `up_stems` caches the stems found
-/// per directory, so each directory is read once.
+// Whether the directory of `down` holds `<stem>.up.sql`: the stem matches
+// exactly, the suffix in any letter case. `up_stems` caches the stems found
+// per directory, so each directory is read once.
 fn has_up_sibling(
     down: &Path,
     stem: &str,
@@ -1098,7 +1121,7 @@ fn has_up_sibling(
     Ok(up_stems[&directory].contains(stem))
 }
 
-/// The stems of the `*.up.sql` files in `directory`.
+// The stems of the `*.up.sql` files in `directory`.
 fn up_stems_in(directory: &Path) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
     let read_error = |error: std::io::Error| format!("failed to read directory '{}': {error}", directory.display());
     let mut stems = HashSet::new();
@@ -1114,13 +1137,13 @@ fn up_stems_in(directory: &Path) -> Result<HashSet<String>, Box<dyn std::error::
     Ok(stems)
 }
 
-/// Order two paths component by component, so that within a component runs of
-/// digits compare by numeric value and everything else compares bytewise:
-/// `2_init.sql` before `10_add.sql`, and `20240102_b.sql` before
-/// `20240101120000_a.sql`. Components are the platform's own (`\` separates
-/// them on Windows only). Components that compare equal that way (`01_a.sql`
-/// and `1_a.sql`) fall back to plain string order, which keeps the order total
-/// and deterministic.
+// Order two paths component by component, so that within a component runs of
+// digits compare by numeric value and everything else compares bytewise:
+// `2_init.sql` before `10_add.sql`, and `20240102_b.sql` before
+// `20240101120000_a.sql`. Components are the platform's own (`\` separates
+// them on Windows only). Components that compare equal that way (`01_a.sql`
+// and `1_a.sql`) fall back to plain string order, which keeps the order total
+// and deterministic.
 fn natural_path_cmp(left: &Path, right: &Path) -> Ordering {
     let name = |component: Component<'_>| component.as_os_str().to_string_lossy().into_owned();
     let mut right_components = right.components();
@@ -1955,28 +1978,36 @@ mod tests {
     }
 
     #[test]
-    fn redact_url_password_masks_password_only() {
-        let redacted = redact_url_password("postgres://scythe:hunter2@localhost:5432/mydb?sslmode=disable");
-        assert_eq!(redacted, "postgres://scythe:***@localhost:5432/mydb?sslmode=disable");
-        assert!(!redacted.contains("hunter2"), "password must not survive redaction");
+    fn describe_connection_names_the_target_of_each_connection_form_without_the_password() {
+        let cases = [
+            (
+                "postgres://scythe:hunter2@localhost:5432/mydb?sslmode=disable",
+                "host=localhost port=5432 dbname=mydb user=scythe",
+            ),
+            (
+                "host=localhost port=5432 dbname=mydb user=scythe password=hunter2",
+                "host=localhost port=5432 dbname=mydb user=scythe",
+            ),
+            (
+                "postgres://scythe@127.0.0.1:1/shop?password=hunter2",
+                "host=127.0.0.1 port=1 dbname=shop user=scythe",
+            ),
+            ("postgres://localhost/mydb", "host=localhost port=5432 dbname=mydb"),
+        ];
+        for (connection, expected) in cases {
+            let described = describe_connection(connection);
+
+            assert_eq!(described, expected, "{connection}");
+            assert!(!described.contains("hunter2"), "{connection}");
+        }
     }
 
     #[test]
-    fn redact_url_password_leaves_urls_without_password_unchanged() {
+    fn describe_connection_does_not_echo_a_string_it_cannot_parse() {
         assert_eq!(
-            redact_url_password("postgres://localhost:5432/mydb"),
-            "postgres://localhost:5432/mydb"
+            describe_connection("not a url at all"),
+            "<unparsable connection string>"
         );
-        assert_eq!(
-            redact_url_password("postgres://scythe@localhost:5432/mydb"),
-            "postgres://scythe@localhost:5432/mydb"
-        );
-    }
-
-    #[test]
-    fn redact_url_password_leaves_non_url_strings_unchanged() {
-        assert_eq!(redact_url_password("not a url at all"), "not a url at all");
-        assert_eq!(redact_url_password(""), "");
     }
 
     /// Absolute patterns pass through untouched regardless of `base_dir`.

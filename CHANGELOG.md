@@ -448,6 +448,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `app` in front of the `search_path` in force, or in front of `public` when none is set (issue #366).
 - Temporary tables and views are registered under `pg_temp` whatever the `search_path`, even an empty one, and
   an unqualified name resolves to the `pg_temp` relation first (issue #366).
+- `scythe snapshot` writes a live PostgreSQL schema as a deterministic DDL file usable as `schema` input, for
+  objects the migrations cannot rebuild: extensions, tables another tool creates at run time. It reads the
+  catalog directly (no `pg_dump`) in one read-only `REPEATABLE READ` transaction and writes schemas,
+  extensions, enum, domain (with collations and `NOT VALID` constraints), composite and range types,
+  sequences (with `OWNED BY` and identity options), tables (defaults, generated and identity columns,
+  collations, constraints, partitioning as `PARTITION BY` / `PARTITION OF`), functions and procedures, views, materialized
+  views and indexes, optionally with comments. Objects are written in dependency order, so a check or
+  default that calls a function, a type built on another type and a function that returns a view's rows
+  all replay; a `LANGUAGE sql` function body over a view replays because function bodies are not checked
+  (`SET check_function_bodies = false;` is written first), not because of dependency ordering;
+  objects that wait for each other are written together as soon as nothing else holds them back, with a
+  warning, and what waits for them follows in dependency order;
+  extension members count as available while the extension is written, and an extension follows the ones it
+  requires. An index on a partitioned table is written once, on the table, and a partition whose parent is
+  not selected is an error. `--schema`, `--exclude-schema`, `--exclude` and
+  `[check] ignore_objects` choose the objects. Every foreign key, extension, base type, view, invalid index or exclusion constraint that is left
+  out is reported as a warning, a `CHECK` a partition inherits is not repeated, and a table, type, function, index or check constraint that needs a type, sequence, function or extension that is
+  not selected or is excluded is an error naming both. `--check` ignores line-ending differences, shows the first differing
+  line (expected and actual) and exits 2 when the file is stale (issue #356).
 
 ### Changed
 
@@ -1107,6 +1126,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing relation of its schema, in either spelling, is an error (a table of another schema with that
   name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
   updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name.
+- `scythe check` and `scythe snapshot` no longer print any part of a database connection string when they
+  fail to connect: the error names only the host, port, database and user (issue #356).
+- Schema replay reads `CREATE TABLE ... PARTITION OF` partitions with their parent's columns, accepts
+  `GENERATED ALWAYS AS (...) VIRTUAL` (PostgreSQL 18) as a generated column, and ignores
+  `ALTER DOMAIN ... ADD [CONSTRAINT name] CHECK (...)` and the other constraint commands (an `ADD [CONSTRAINT name] NOT NULL` is still rejected) instead of failing on it, and
+  reads `virtual` after a parenthesis as a generated-column keyword only in `CREATE TABLE` and
+  `ALTER TABLE` (issue #356).
 
 ### Breaking
 

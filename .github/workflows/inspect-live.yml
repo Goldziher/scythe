@@ -94,10 +94,13 @@ jobs:
           workspaces: . -> target
           cache-on-failure: true
 
-      # Runs pg_live.rs (catalog checks), verify_live.rs (query verification)
-      # and schema_diff_live.rs (schema drift) in one pass. All three gate on
-      # the `live-tests` feature plus $SCYTHE_TEST_DATABASE_URL, so they
-      # compile away entirely wherever no postgres service exists.
+      # Runs pg_live.rs (catalog checks), verify_live.rs (query verification),
+      # schema_diff_live.rs (schema drift) and snapshot_live.rs (`scythe
+      # snapshot`) in one pass. All four gate on the `live-tests` feature plus
+      # $SCYTHE_TEST_DATABASE_URL, so they compile away entirely wherever no
+      # postgres service exists. `--test-threads=1` keeps them to one database
+      # session at a time: snapshot_live.rs also holds an advisory lock, but
+      # the others share the database and its extensions.
       - name: Run scythe-inspect live tests
         env:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_inspect_test

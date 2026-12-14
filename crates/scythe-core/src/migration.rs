@@ -69,7 +69,7 @@ enum Directive {
     StatementEnd,
 }
 
-/// One line of a migration file and the marker it holds, if any.
+// One line of a migration file and the marker it holds, if any.
 struct Line {
     number: usize,
     start: usize,
@@ -77,8 +77,8 @@ struct Line {
     marker: Option<(SectionFormat, Directive)>,
 }
 
-/// The format and meaning of a migration marker line, or `None` for any other
-/// line. A marker is a `--` comment that is the only thing on its line.
+// The format and meaning of a migration marker line, or `None` for any other
+// line. A marker is a `--` comment that is the only thing on its line.
 fn parse_directive(line: &str) -> Option<(SectionFormat, Directive)> {
     let comment = line.trim().strip_prefix("--")?;
     parse_dbmate(comment)
@@ -110,9 +110,9 @@ fn parse_goose(comment: &str) -> Option<(SectionFormat, Directive)> {
     Some((SectionFormat::Goose, directive))
 }
 
-/// node-pg-migrate's own pattern, `--[\s-]*(up|down)\s+migration` ignoring
-/// case, applied to what follows the leading `--`. The word after `migration`
-/// may continue (`-- Up Migrations`), as it does there.
+// node-pg-migrate's own pattern, `--[\s-]*(up|down)\s+migration` ignoring
+// case, applied to what follows the leading `--`. The word after `migration`
+// may continue (`-- Up Migrations`), as it does there.
 fn parse_node_pg_migrate(comment: &str) -> Option<(SectionFormat, Directive)> {
     let mut words = comment
         .trim_start_matches(|character: char| character == '-' || character.is_whitespace())
@@ -137,9 +137,9 @@ pub fn without_byte_order_mark(sql: &str) -> Cow<'_, str> {
     }
 }
 
-/// The lines of `text`, each with its marker when it is one. A line is a marker
-/// only when its first non-space byte opens a comment, not when it falls inside
-/// a string, a block comment or a dollar-quoted body.
+// The lines of `text`, each with its marker when it is one. A line is a marker
+// only when its first non-space byte opens a comment, not when it falls inside
+// a string, a block comment or a dollar-quoted body.
 fn lines(text: &str, regions: &[Range<usize>]) -> Vec<Line> {
     let mut start = 0;
     text.split_inclusive('\n')
@@ -160,10 +160,10 @@ fn lines(text: &str, regions: &[Range<usize>]) -> Vec<Line> {
         .collect()
 }
 
-/// The start of the first dbmate or goose down marker that is not inside a
-/// goose `StatementBegin` / `StatementEnd` body. node-pg-migrate markers are
-/// ignored: its loose pattern also matches ordinary comments, so only a reader
-/// told the file is node-pg-migrate may act on them.
+// The start of the first dbmate or goose down marker that is not inside a
+// goose `StatementBegin` / `StatementEnd` body. node-pg-migrate markers are
+// ignored: its loose pattern also matches ordinary comments, so only a reader
+// told the file is node-pg-migrate may act on them.
 fn first_down_marker(lines: &[Line]) -> Option<usize> {
     let mut in_statement = false;
     for line in lines {
@@ -281,7 +281,7 @@ fn up_range(text: &str, lines: &[Line], outside: &[bool], format: SectionFormat)
     Ok(start..text.len())
 }
 
-/// `text` with every byte outside `keep` replaced by a space, except `\n`.
+// `text` with every byte outside `keep` replaced by a space, except `\n`.
 fn blank_outside(text: &str, keep: &Range<usize>) -> String {
     let mut blanked = String::with_capacity(text.len());
     for (index, character) in text.char_indices() {
@@ -294,7 +294,7 @@ fn blank_outside(text: &str, keep: &Range<usize>) -> String {
     blanked
 }
 
-/// Whether `sql[..end]` holds anything but whitespace and comments.
+// Whether `sql[..end]` holds anything but whitespace and comments.
 fn has_code(sql: &str, outside: &[bool], end: usize) -> bool {
     sql.as_bytes()[..end]
         .iter()
@@ -323,8 +323,8 @@ mod tests {
 
     const POSTGRES: LexOptions = LexOptions::POSTGRESQL;
 
-    /// `text` with every byte but `\n` replaced by a space, which is what
-    /// `up_section` does to everything outside the up section.
+    // `text` with every byte but `\n` replaced by a space, which is what
+    // `up_section` does to everything outside the up section.
     fn blank(text: &str) -> String {
         text.bytes()
             .map(|byte| if byte == b'\n' { '\n' } else { ' ' })

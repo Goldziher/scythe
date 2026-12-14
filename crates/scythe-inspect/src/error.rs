@@ -180,6 +180,29 @@ pub enum InspectError {
         declared: Vec<String>,
     },
 
+    /// A schema named for a snapshot is not in the database. Reported rather
+    /// than skipped: a typo would otherwise write an empty snapshot that CI
+    /// records as a successful run.
+    #[error("cannot snapshot schema `{schema}`: it does not exist in this database")]
+    SnapshotSchemaNotFound {
+        /// The schema as requested.
+        schema: String,
+    },
+
+    /// An object a snapshot keeps needs something that is not part of it: a
+    /// type whose schema is not selected or that is excluded, an extension left
+    /// out, the parent of a partition. Replaying the snapshot would fail on the
+    /// missing object, so nothing is written.
+    #[error("cannot snapshot {object}: it uses {depends_on}, which is not part of the snapshot ({hint})")]
+    SnapshotMissingDependency {
+        /// The object that is kept, as `schema.name`.
+        object: String,
+        /// What it needs, as `schema.name`.
+        depends_on: String,
+        /// How to put `depends_on` into the snapshot.
+        hint: String,
+    },
+
     /// No connection URL could be resolved from CLI, env, or config.
     #[error("no database URL provided — pass a positional URL, set DATABASE_URL, or set SCYTHE_DATABASE_URL")]
     UrlMissing,

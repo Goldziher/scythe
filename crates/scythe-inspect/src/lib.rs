@@ -46,6 +46,7 @@ pub mod neutral;
 pub mod postgres;
 pub mod registry;
 pub mod schema_diff;
+pub mod snapshot;
 pub mod spec;
 pub mod sqlite;
 pub mod suppression;
@@ -65,6 +66,7 @@ pub use schema_diff::{
     PostgresCatalogSource, SchemaCatalogDriver, SchemaDescription, describe_catalog, diff_schemas, drift_findings,
     drift_findings_ignoring, fetch_live_catalog, fetch_live_schema,
 };
+pub use snapshot::{Snapshot, SnapshotOptions, snapshot_schema};
 pub use spec::{CheckCategory, CheckSpec, ConfigError, load_checks_from_file, parse_check_file};
 pub use sqlite::{SqliteCatalogSource, execute_sqlite_schema_files};
 pub use suppression::SuppressionEngine;

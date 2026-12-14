@@ -72,6 +72,7 @@ scythe check [--config <path>]                 # Validate SQL without generating
 scythe lint [--config <path>] [--fix] [files]  # Lint SQL files
 scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
+scythe snapshot [-o path] [--check]            # Live schema as a replayable DDL file
 scythe fmt [--config <path>] [--check] [--exclude <glob>] [files] # Format SQL files
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```
@@ -85,18 +86,21 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--validate-output` | generate | Validate each target's output with the language's real compiler/linter; exit 2 on failure |
 | `--allow-output-escape` | generate | Allow a `[[sql.gen]]` `output` outside the project root |
 | `--check` | fmt | Check without modifying (exit 1 if changes needed) |
+| `--check` | snapshot | Compare the `--output` file with the live schema instead of writing it; exit 2 when stale |
+| `--schema`, `--exclude-schema`, `--exclude`, `--comments` | snapshot | Pick the schemas and objects written (objects matching `[check] ignore_objects` are left out too); `--comments` also writes `COMMENT ON` |
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
+| `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
 | `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` (alias `compact`); see [Output formats](references/cli-reference.md#output-formats) |
-| `-o, --output` | check, lint, audit, inspect | Write findings to a file instead of stdout |
+| `-o, --output` | check, lint, audit, inspect, snapshot | Write findings, or the snapshot DDL, to a file instead of stdout |
 | `--severity` | audit, inspect | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | check, lint, audit, inspect | Exit 0 even when error-severity findings are present |
 | `files...` | lint, fmt, audit | Specific SQL files (if empty, uses config) |
 
 **Exit codes:** 0 clean, **2** on error-severity findings from `check`, `lint`,
-`audit` or `inspect`, 1 on operational failure (unreadable config or I/O error). Query parse and
+`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), 1 on operational failure (unreadable config or I/O error). Query parse and
 analysis findings from `check`, `lint` and `audit` use exit 2. `--exit-zero` collapses 2 to 0 and leaves 1 alone. Findings failures and
 "scythe could not run" are deliberately distinguishable, so CI never mistakes a
 crashed run for a clean one.

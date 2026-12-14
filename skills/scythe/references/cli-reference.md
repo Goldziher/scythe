@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:8bce2fbb3a4434022fe8aac13402ad244e37a26fbff106a13b35d4350766e929
-Source-Hash: blake3:be2ff5b7e72366be707c6708189f7a78f78f991609d8e1d6ebdb590aee8ea00e
+Content-Hash: blake3:59536345308e4b11a41bb8250d326f856807980b54184217af6eaa3e322f832f
+Source-Hash: blake3:574fe744bffb3abdd650bb822693c315a3438f60e19a65491e7c5cea356c5aea
 Schema-Version: v1
 -->
 
@@ -49,6 +49,9 @@ scythe check [--config <path>] [--database-url <url>] [--format <fmt>] [--output
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
 **Exits 2** -- not 1 -- on error-severity findings. See [Exit Codes](#exit-codes).
+`[check] ignore_objects` (globs matched against `schema.name` or the bare name)
+leaves live objects out of the drift comparison; `check` prints how many it
+matched, and zero means a glob matches nothing.
 
 ### lint
 
@@ -123,6 +126,42 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--dialect` | from URL scheme | Engine to target: `postgres`/`postgresql` or `mysql`/`mariadb` |
 
+### snapshot
+
+Write a live PostgreSQL schema as a deterministic DDL file usable as `schema`
+input, for objects the migrations cannot rebuild (extensions, tables another
+tool creates at run time). Reads the catalog directly; `pg_dump` is not needed.
+
+```bash
+scythe snapshot [--database-url <url>] [--schema <name>]... [--exclude-schema <name>]... [--exclude <glob>]... [--comments] [-o <path>] [--check]
+```
+
+The URL resolves from `--database-url`, `$DATABASE_URL`, then
+`$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
+`--exclude` are left out, and so are views that read them (with a warning).
+Objects are written in dependency order (extensions after the ones they
+require; objects that wait for each other are written together, in name order,
+with a warning, and what waits for them follows).
+Foreign tables are written as ordinary tables. Also written: functions and
+procedures, range types, domain
+collations and `NOT VALID` constraints, `OWNED BY`, identity options,
+partitions (`PARTITION BY` / `PARTITION OF`). A skipped foreign key,
+extension, base type, view, invalid index or exclusion constraint is a warning; a table, type, function, index or check constraint that
+needs a type, sequence, function or extension that is not selected or is
+excluded, or a partition whose parent is not selected, is an error. No TLS (as `scythe inspect`).
+Not written: triggers, rules, policies, grants, ownership, exclusion
+constraints, invalid indexes, storage parameters, base types.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--schema` | every user schema | Schema to include (repeatable); an unknown schema is an error |
+| `--exclude-schema` | none | Schema to leave out by exact name (repeatable) |
+| `--exclude` | none | Object-name glob to leave out (repeatable) |
+| `--comments` | false | Also write `COMMENT ON` statements |
+| `-o, --output` | stdout | Write the DDL to a file |
+| `--check` | false | Compare with the `--output` file (line endings ignored) instead of writing; exit 2 when stale, showing the first differing line |
+| `-c, --config` | `scythe.toml` if present | Read `[check] ignore_objects` |
+
 ### fmt
 
 Format SQL files using sqruff.
@@ -171,7 +210,7 @@ Reads sqlc config (v1 or v2), converts annotations, generates `scythe.toml`.
 
 ## Exit Codes
 
-`check`, `lint`, `audit` and `inspect` separate "your SQL has problems" from "scythe
+`check`, `lint`, `audit`, `inspect` and `snapshot --check` separate "your SQL has problems" from "scythe
 could not run", because CI needs to tell them apart: a findings failure is the
 tool working, while an operational failure means the check never happened and
 must not be mistaken for a clean run.
@@ -180,9 +219,10 @@ must not be mistaken for a clean run.
 |------|---------|
 | 0 | Success -- no error-severity findings, or `--exit-zero` was passed |
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
-| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`) |
+| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`), or a stale file under `snapshot --check` |
 
-`--exit-zero` collapses 2 to 0. It does not affect 1: an operational failure is
+`--exit-zero` collapses 2 to 0 for the commands that have it; `snapshot` has no
+`--exit-zero`, so a stale `snapshot --check` always exits 2. It does not affect 1: an operational failure is
 still a failure.
 
 ## Examples

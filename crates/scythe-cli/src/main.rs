@@ -226,6 +226,51 @@ enum Commands {
         #[arg(short, long, default_value = "scythe.toml")]
         config: String,
     },
+    /// Write a live PostgreSQL schema as a deterministic DDL file usable as
+    /// `schema` input: for objects the migrations cannot rebuild (extensions,
+    /// tables another tool creates at run time). Reads the catalog directly;
+    /// `pg_dump` is not needed. Exits 2 under --check when the file is stale.
+    /// Connects without TLS, as `scythe inspect` does.
+    ///
+    /// Connection URL is resolved in order: --database-url, then
+    /// $DATABASE_URL, then $SCYTHE_DATABASE_URL.
+    ///
+    /// Objects matching `[check] ignore_objects` in scythe.toml (read when the
+    /// file exists) or --exclude are left out. A view that reads a left-out
+    /// object, a foreign key to one, and an extension in a schema that is not
+    /// selected are left out too, with a warning. A table, type, function or
+    /// check constraint that uses a type that is not part of the snapshot is an
+    /// error.
+    Snapshot {
+        /// Database URL (e.g. postgres://user:pass@host/db)
+        #[arg(long)]
+        database_url: Option<String>,
+        /// Schema to include; repeat for several. Default: every schema a
+        /// user can own. A schema the database does not have is an error.
+        #[arg(long = "schema", value_name = "SCHEMA")]
+        schemas: Vec<String>,
+        /// Schema to leave out by exact name; repeat for several
+        #[arg(long = "exclude-schema", value_name = "SCHEMA")]
+        exclude_schemas: Vec<String>,
+        /// Glob of objects to leave out, matched against `schema.name` or the
+        /// bare name, case-insensitively; repeat for several
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// Also write COMMENT ON statements for tables, views and columns
+        #[arg(long)]
+        comments: bool,
+        /// Write the DDL to this file instead of stdout
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<String>,
+        /// Compare the DDL with the --output file instead of writing it; exit
+        /// 2 when they differ
+        #[arg(long, requires = "output")]
+        check: bool,
+        /// Path to config file, read for `[check] ignore_objects`. Default:
+        /// scythe.toml when it exists
+        #[arg(short, long)]
+        config: Option<String>,
+    },
 }
 
 fn main() {
@@ -328,6 +373,29 @@ fn main() {
             dialect,
             config_path: config,
         }),
+        Commands::Snapshot {
+            database_url,
+            schemas,
+            exclude_schemas,
+            exclude,
+            comments,
+            output,
+            check,
+            config,
+        } => match commands::snapshot::run_snapshot(commands::snapshot::RunSnapshotOpts {
+            database_url,
+            schemas,
+            exclude_schemas,
+            exclude,
+            comments,
+            output,
+            check,
+            config_path: config,
+        }) {
+            Ok(commands::snapshot::SnapshotOutcome::Done) => Ok(()),
+            Ok(commands::snapshot::SnapshotOutcome::Stale) => std::process::exit(2),
+            Err(error) => Err(error),
+        },
     };
 
     if let Err(e) = result {
