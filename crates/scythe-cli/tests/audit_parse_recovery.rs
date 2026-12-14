@@ -210,24 +210,34 @@ fn rule_ids(findings: &[serde_json::Value]) -> Vec<&str> {
 }
 
 /// Maintenance statements that sqlparser rejects (issue #343) are not parse
-/// failures: each is reported as exactly one `SC-PARSE04` warning and the
-/// audit exits 0 when nothing else is wrong.
+/// failures: each is reported as exactly one `SC-PARSE04` warning, and the
+/// migration rules still classify the statement from its text. A
+/// `lock_timeout` is set first so that SC-MIG20 stays out of the way.
 #[test]
 fn audit_accepts_postgres_maintenance_statements() {
-    let statements = [
-        "REINDEX INDEX CONCURRENTLY users_pkey;",
-        "CLUSTER users USING users_pkey;",
-        "CREATE PUBLICATION users_pub FOR ALL TABLES;",
-        "DO $$ BEGIN PERFORM 1; END $$;",
-        "DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$;",
-        "VACUUM (ANALYZE) users;",
+    let cases: [(&str, &[&str], i32); 7] = [
+        ("REINDEX INDEX CONCURRENTLY users_pkey;", &["SC-PARSE04"], 0),
+        ("DROP INDEX CONCURRENTLY users_status_idx;", &["SC-PARSE04"], 0),
+        ("CLUSTER users USING users_pkey;", &["SC-PARSE04", "SC-MIG32"], 2),
+        ("CREATE PUBLICATION users_pub FOR ALL TABLES;", &["SC-PARSE04"], 0),
+        ("DO $$ BEGIN PERFORM 1; END $$;", &["SC-PARSE04"], 0),
+        ("DO LANGUAGE plpgsql $$ BEGIN PERFORM 1; END $$;", &["SC-PARSE04"], 0),
+        ("VACUUM (ANALYZE) users;", &["SC-PARSE04"], 0),
     ];
-    for statement in statements {
-        let (code, findings) = audit_json(&format!("{statement}\n"), "postgres");
+    for (statement, expected_rules, expected_code) in cases {
+        let (code, findings) = audit_json(&format!("SET lock_timeout = '5s';\n{statement}\n"), "postgres");
 
-        assert_eq!(rule_ids(&findings), ["SC-PARSE04"], "{statement}: {findings:?}");
-        assert_eq!(findings[0]["severity"], "warning", "{statement}");
-        assert_eq!(code, Some(0), "{statement}: {findings:?}");
+        let mut rules = rule_ids(&findings);
+        rules.sort_unstable();
+        let mut expected = expected_rules.to_vec();
+        expected.sort_unstable();
+        assert_eq!(rules, expected, "{statement}: {findings:?}");
+        let parse = findings
+            .iter()
+            .find(|f| f["rule_id"] == "SC-PARSE04")
+            .expect("SC-PARSE04");
+        assert_eq!(parse["severity"], "warning", "{statement}");
+        assert_eq!(code, Some(expected_code), "{statement}: {findings:?}");
     }
 }
 
@@ -431,11 +441,97 @@ fn audit_unanalysed_statement_severity_is_configurable() {
 /// An inline annotation suppresses the warning for the statement it precedes only.
 #[test]
 fn audit_unanalysed_statement_can_be_suppressed_inline() {
-    let sql = "-- scythe-audit: ignore[SC-PARSE04]\nREINDEX INDEX users_pkey;\nCLUSTER users USING users_pkey;\n";
+    let sql =
+        "-- scythe-audit: ignore[SC-PARSE04]\nCREATE PUBLICATION users_pub FOR ALL TABLES;\nVACUUM (ANALYZE) users;\n";
     let (code, findings) = audit_json(sql, "postgres");
 
     assert_eq!(code, Some(0), "{findings:?}");
     assert_eq!(lines_of(&findings, "SC-PARSE04"), vec![3], "{findings:?}");
+}
+
+/// An inline annotation suppresses the finding of a migration rule on a
+/// statement the parser has no grammar for, which the rule reads from its text.
+/// A `lock_timeout` is set first so that SC-MIG20 stays out of the way.
+#[test]
+fn audit_inline_suppression_reaches_findings_on_unparsed_statements() {
+    let cases = [
+        ("REINDEX TABLE users;", "SC-MIG29"),
+        ("CLUSTER users USING users_pkey;", "SC-MIG32"),
+        ("VACUUM FULL users;", "SC-MIG32"),
+    ];
+    for (statement, rule_id) in cases {
+        let unsuppressed = format!("SET lock_timeout = '5s';\n{statement}\n");
+        let (_, findings) = audit_json(&unsuppressed, "postgres");
+        assert_eq!(lines_of(&findings, rule_id), vec![2], "{statement}: {findings:?}");
+
+        let suppressed = format!("SET lock_timeout = '5s';\n-- scythe-audit: ignore[{rule_id}]\n{statement}\n");
+        let (_, findings) = audit_json(&suppressed, "postgres");
+        assert!(lines_of(&findings, rule_id).is_empty(), "{statement}: {findings:?}");
+
+        let other_rule = format!("SET lock_timeout = '5s';\n-- scythe-audit: ignore[SC-MIG01]\n{statement}\n");
+        let (_, findings) = audit_json(&other_rule, "postgres");
+        assert_eq!(lines_of(&findings, rule_id), vec![3], "{statement}: {findings:?}");
+    }
+}
+
+/// `CLUSTER` and `VACUUM FULL` rewrite the table under `ACCESS EXCLUSIVE`
+/// (SC-MIG32); a `VACUUM` without `FULL`, a table the file created and a
+/// `CLUSTER`/`VACUUM FULL` of it are not reported. The fixture harness cannot
+/// express these statements, which the parser does not read.
+#[test]
+fn audit_reports_table_rewriting_maintenance_from_the_statement_text() {
+    let cases = [
+        ("CLUSTER users USING users_pkey;", true),
+        ("CLUSTER users;", true),
+        ("VACUUM FULL users;", true),
+        ("VACUUM (FULL, ANALYZE) users;", true),
+        ("VACUUM users;", false),
+        ("VACUUM (ANALYZE) users;", false),
+        ("ALTER TABLE users SET TABLESPACE fast;", true),
+        ("ALTER TABLE ALL IN TABLESPACE slow SET TABLESPACE fast;", true),
+        (
+            "CREATE TABLE users (id bigint);\nCLUSTER users USING users_pkey;",
+            false,
+        ),
+        ("CREATE TABLE users (id bigint);\nVACUUM FULL users;", false),
+    ];
+    for (body, fires) in cases {
+        let (_, findings) = audit_json(&format!("SET lock_timeout = '5s';\n{body}\n"), "postgres");
+        let reported = lines_of(&findings, "SC-MIG32");
+        assert_eq!(!reported.is_empty(), fires, "{body}: {findings:?}");
+    }
+}
+
+/// `ALTER TABLE ... SET TABLESPACE` is a maintenance statement under audit, so
+/// SC-MIG20 and SC-MIG32 read it from its text instead of SC-PARSE01 reporting it.
+#[test]
+fn audit_reports_set_tablespace_from_the_statement_text() {
+    let (_, findings) = audit_json("ALTER TABLE users SET TABLESPACE fast;\n", "postgres");
+    let mut rules = rule_ids(&findings);
+    rules.sort_unstable();
+    assert_eq!(rules, ["SC-MIG20", "SC-MIG32", "SC-PARSE04"], "{findings:?}");
+}
+
+/// SC-MIG20 on a statement the parser has no grammar for is suppressed like any
+/// other finding, and the statement's other findings stay.
+#[test]
+fn audit_inline_suppression_of_require_lock_timeout_on_an_unparsed_statement() {
+    let (_, findings) = audit_json("REINDEX TABLE users;\n", "postgres");
+    assert_eq!(lines_of(&findings, "SC-MIG20"), vec![1], "{findings:?}");
+
+    let (_, findings) = audit_json("-- scythe-audit: ignore[SC-MIG20]\nREINDEX TABLE users;\n", "postgres");
+    assert!(lines_of(&findings, "SC-MIG20").is_empty(), "{findings:?}");
+    assert_eq!(lines_of(&findings, "SC-MIG29"), vec![2], "{findings:?}");
+}
+
+/// A suppression of SC-MIG20 on one statement does not hide the next statement
+/// of the same transaction that needs a `lock_timeout` too.
+#[test]
+fn audit_suppressing_require_lock_timeout_reports_the_next_locking_statement() {
+    let sql = "BEGIN;\n-- scythe-audit: ignore[SC-MIG20]\nALTER TABLE users ADD COLUMN nickname text;\n\
+               ALTER TABLE orders ADD COLUMN note text;\nALTER TABLE invoices ADD COLUMN memo text;\nCOMMIT;\n";
+    let (_, findings) = audit_json(sql, "postgres");
+    assert_eq!(lines_of(&findings, "SC-MIG20"), vec![4], "{findings:?}");
 }
 
 /// `--list-rules` shows the parse rules audit can emit and `SC-PARSE03`, which

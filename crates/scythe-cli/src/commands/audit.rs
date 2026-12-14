@@ -1056,10 +1056,10 @@ struct LenientParse {
 /// checking the exit code) marking what happened. See issue #208.
 ///
 /// A skipped statement that is a PostgreSQL maintenance statement
-/// (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `VACUUM` with an option list; see
+/// (`REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `DROP INDEX CONCURRENTLY`, `VACUUM` with an option list; see
 /// [`classify_maintenance_statement`]) is returned as
 /// [`StatementBody::Unparsed`] instead of a failure: it is valid SQL that the
-/// parser lacks a grammar for, and no rule examines it. See issue #343.
+/// parser lacks a grammar for, and only the rules that read statement text examine it. See issue #343.
 ///
 /// A PostgreSQL `CREATE PROCEDURE ... LANGUAGE plpgsql` is a parse error for
 /// `sqlparser` (it implements the T-SQL grammar). Such a statement is
@@ -1188,7 +1188,7 @@ fn parse_statements_lenient(dialect: &SqlDialect, sql: &str) -> LenientParse {
 const UNANALYSED_RULE_ID: &str = "SC-PARSE04";
 
 /// The `SC-PARSE04` finding for a maintenance statement the audit did not
-/// examine: no rule inspects it, and the finding makes that coverage loss
+/// examine: no rule reads its parse tree (it has none), and the finding makes that coverage loss
 /// visible. `severity` is configurable; the default is a warning, because the
 /// statement is valid SQL and does not fail the audit.
 ///
@@ -1399,7 +1399,10 @@ pub(crate) fn run_security_rules_over_sql(
         starts,
     } = parse_statements_lenient(dialect, sql);
     let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
-    let file = build_file_context(sql, file_options.for_dialect(*dialect), &starts, &statements);
+    let mut file = build_file_context(sql, file_options.for_dialect(*dialect), &starts, &statements);
+    if !ignore_suppressions {
+        file = file.with_suppressions(suppressions.clone());
+    }
 
     // The migration runner never runs the statements before the first marker of
     // a file that has one, so nothing there is reported, an unparseable
@@ -1694,6 +1697,7 @@ mod tests {
             ("DO E'BEGIN PERFORM 1; END';", "DO"),
             ("DO LANGUAGE plpgsql e'BEGIN PERFORM 1; END';", "DO"),
             ("CREATE PUBLICATION p FOR ALL TABLES;", "CREATE PUBLICATION"),
+            ("DROP INDEX CONCURRENTLY IF EXISTS i;", "DROP INDEX CONCURRENTLY"),
             ("VACUUM (ANALYZE) t;", "VACUUM"),
         ];
         for (statement, keywords) in cases {
@@ -2210,8 +2214,8 @@ mod tests {
             "REINDEX INDEX CONCURRENTLY i;",
             "REINDEX DATABASE reports;",
             "CLUSTER;",
-            // The parser rejects it: a parse failure.
             "DROP INDEX CONCURRENTLY i;",
+            // The parser rejects it: a parse failure.
             "CREATE TABLESPACE fast LOCATION '/ssd';",
             "ALTER SYSTEM SET work_mem = '64MB';",
             "CREATE SUBSCRIPTION s CONNECTION 'host=db' PUBLICATION p;",

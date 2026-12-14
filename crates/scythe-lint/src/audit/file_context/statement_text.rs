@@ -4,10 +4,14 @@
 //! - Statements PostgreSQL refuses to run inside a transaction block. The text,
 //!   not the parsed statement, because the parser has no grammar for several of
 //!   them (`REINDEX`, `CLUSTER`, `VACUUM (...)`, `CREATE TABLESPACE`, `ALTER
-//!   SYSTEM`, `CREATE SUBSCRIPTION`) or reads one differently (`DROP INDEX
-//!   CONCURRENTLY`), and a statement the parser rejects still has text.
+//!   SYSTEM`, `CREATE SUBSCRIPTION`, `DROP INDEX CONCURRENTLY`), and a
+//!   statement the parser rejects still has text.
 //! - What a statement the parser rejected may do to the state the audit tracks
 //!   ([`Step::of`]).
+//! - The locks of the statements the parser has no grammar for or reads only in
+//!   part (`REINDEX`, `CLUSTER`, `VACUUM`, `DROP INDEX CONCURRENTLY`, `ALTER
+//!   TABLE ... SET TABLESPACE`), which the lock table classifies from the
+//!   parsed statement for every other one ([`statement_locks`]).
 //!
 //! Matching the code tokens of the statement ignores case, whitespace,
 //! comments, and anything inside a string or a dollar-quoted body. Every
@@ -17,9 +21,11 @@
 
 use scythe_core::maintenance::MaintenanceKind;
 use scythe_core::{code_tokens_as_text, code_tokens_as_text_iter};
+use sqlparser::ast::Statement;
 
 use super::StatementView;
 use super::names::ObjectKey;
+use crate::audit::lock_table::{self, LockTarget, Shape, StatementLock};
 
 /// A statement as the forward pass reads it: the parsed statement, or what the
 /// text of one the parser did not read may do to the state the audit tracks.
@@ -38,7 +44,15 @@ impl<'a> Step<'a> {
     pub(super) fn of(view: &StatementView<'a>, text: Option<&str>, postgres: bool) -> Self {
         match view {
             StatementView::Parsed(stmt) => Self::Parsed(stmt),
-            StatementView::Maintenance(MaintenanceKind::Do) | StatementView::Unknown if postgres => {
+            // A `DROP INDEX CONCURRENTLY` cannot change the search path, so
+            // without its text it changes nothing the audit tracks.
+            StatementView::Maintenance(MaintenanceKind::DropIndexConcurrently) if text.is_none() => {
+                Self::Unparsed(UnparsedEffect::Neutral)
+            }
+            StatementView::Maintenance(MaintenanceKind::Do | MaintenanceKind::DropIndexConcurrently)
+            | StatementView::Unknown
+                if postgres =>
+            {
                 Self::Unparsed(unparsed_effect(text))
             }
             StatementView::Unknown => Self::Unparsed(rows_effect(text)),
@@ -53,7 +67,7 @@ pub(super) enum UnparsedEffect {
     /// Nothing the audit tracks: DDL, `COMMENT`, `GRANT`, a query, a `DELETE`
     /// (which can only change the search path through a `set_config` call the
     /// text shows), a `DO` block that names none of `search_path`,
-    /// `set_config`, `EXECUTE` and `RESET`, and the like.
+    /// `lock_timeout`, `set_config`, `EXECUTE` and `RESET`, and the like.
     Neutral,
     /// It may have put rows into any table the file created so far: an
     /// `INSERT`, `UPDATE`, `MERGE` or `COPY ... FROM`, or a `WITH` query that
@@ -61,10 +75,10 @@ pub(super) enum UnparsedEffect {
     /// it. A statement that may also change the search path is
     /// [`UnparsedEffect::SearchPathMayChange`].
     MayPopulateRows,
-    /// It may have changed the search path: it sets a parameter or runs code
-    /// the audit cannot read (`SET`, `RESET`, `DISCARD`, `CALL`, `EXECUTE`, a
-    /// `DO` block that names `search_path`, `set_config`, `EXECUTE` or `RESET`), or its
-    /// text calls `set_config`.
+    /// It may have changed the search path or the `lock_timeout`: it sets a
+    /// parameter or runs code the audit cannot read (`SET`, `RESET`, `DISCARD`,
+    /// `CALL`, `EXECUTE`, a `DO` block that names `search_path`, `lock_timeout`,
+    /// `set_config`, `EXECUTE` or `RESET`), or its text calls `set_config`.
     SearchPathMayChange,
     /// `ALTER TABLE table SET SCHEMA schema`, read exactly.
     MovesTable { table: ObjectKey, schema: String },
@@ -89,6 +103,9 @@ pub(super) enum UnparsedEffect {
     /// that constrains, renames or moves the domain. The search path is
     /// untouched.
     AltersDomain { name: ObjectKey, change: DomainChange },
+    /// `DROP INDEX CONCURRENTLY [IF EXISTS] name [, ...]`, read exactly: the
+    /// file no longer has the indexes named.
+    DropsIndexes { names: Vec<ObjectKey> },
 }
 
 /// What an `ALTER DOMAIN` does to the domain the audit tracks.
@@ -112,10 +129,11 @@ pub(super) enum DomainChange {
 const RUNS_CODE: [&str; 5] = ["SET", "RESET", "DISCARD", "CALL", "EXECUTE"];
 
 /// What a `DO` block body names, as words of its code (comments and strings are
-/// not code), when the block can change the search path: the setting, the
-/// function that sets it, dynamic SQL, which can run either, or `RESET`. A
-/// function the block calls that changes the path is not followed.
-const DO_BODY_IDENTIFIERS: [&str; 2] = ["search_path", "set_config"];
+/// not code), when the block can change the search path or the `lock_timeout`:
+/// the settings, the function that sets them, dynamic SQL, which can run
+/// either, or `RESET`. A function the block calls that changes one is not
+/// followed.
+const DO_BODY_IDENTIFIERS: [&str; 3] = ["search_path", "lock_timeout", "set_config"];
 
 /// The keywords of a `DO` block body that make it change the search path.
 const DO_BODY_KEYWORDS: [&str; 2] = ["EXECUTE", "RESET"];
@@ -165,6 +183,9 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
     }
     if let Some(altered) = alters_domain(&words) {
         return altered;
+    }
+    if let Some(dropped) = drops_indexes(&words) {
+        return dropped;
     }
     if may_change_search_path(&words) {
         UnparsedEffect::SearchPathMayChange
@@ -218,8 +239,8 @@ fn quoted_text(token: &str) -> Option<String> {
     Some(rest.strip_suffix(delimiter).unwrap_or(rest).to_string())
 }
 
-/// Whether the code of a `DO` block body names `search_path` or `set_config`,
-/// runs dynamic SQL (`EXECUTE`) or `RESET`s a setting. The `EXECUTE` of a `GRANT`
+/// Whether the code of a `DO` block body names `search_path`, `lock_timeout` or
+/// `set_config`, runs dynamic SQL (`EXECUTE`) or `RESET`s a setting. The `EXECUTE` of a `GRANT`
 /// or `REVOKE` is a privilege, not a statement.
 fn body_may_change_search_path(body: &str) -> bool {
     let mut privilege_statement = false;
@@ -298,6 +319,18 @@ fn alters_domain(words: &[&str]) -> Option<UnparsedEffect> {
         _ => DomainChange::Constrain,
     };
     Some(UnparsedEffect::AltersDomain { name, change })
+}
+
+/// `DROP INDEX CONCURRENTLY [IF EXISTS] name [, ...]`, the form the parser does
+/// not read: the indexes it drops.
+fn drops_indexes(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["DROP", "INDEX", "CONCURRENTLY", rest @ ..] = words else {
+        return None;
+    };
+    let rest = rest.strip_prefix(&["IF", "EXISTS"]).unwrap_or(rest);
+    Some(UnparsedEffect::DropsIndexes {
+        names: read_names(rest),
+    })
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema` and `ALTER TYPE name
@@ -476,7 +509,7 @@ fn cluster_without_table(rest: &[&str]) -> bool {
 fn option_enabled(options: &[&str], name: &str) -> bool {
     options.split(|word| *word == ",").any(|option| match option {
         [word] => *word == name,
-        [word, value] => *word == name && !is_false(value),
+        [word, value] => *word == name && !is_false(&value.trim_matches('\'').to_ascii_uppercase()),
         _ => false,
     })
 }
@@ -508,9 +541,180 @@ fn split_options<'a, 'b>(words: &'a [&'b str]) -> (&'a [&'b str], &'a [&'b str])
     }
 }
 
+/// The locks of the statement `view`, whose source text is `text`. A parsed
+/// statement is classified from its parse tree, except `VACUUM`, which the
+/// parser reads only up to its options, and the statements that have no parse
+/// tree are classified from their text.
+pub(super) fn statement_locks(view: &StatementView<'_>, text: Option<&str>) -> Vec<StatementLock> {
+    match view {
+        StatementView::Parsed(stmt) if !matches!(stmt, Statement::Vacuum(_)) => lock_table::locks_of(stmt),
+        _ => text.map(locks_from_text).unwrap_or_default(),
+    }
+}
+
+/// The locks of the statement `text` from its leading keywords: `REINDEX`,
+/// `CLUSTER`, `VACUUM FULL`, `DROP INDEX` and `ALTER TABLE ... SET TABLESPACE`.
+fn locks_from_text(text: &str) -> Vec<StatementLock> {
+    let tokens = code_tokens_as_text(text);
+    let end = tokens.iter().position(|token| token == ";").unwrap_or(tokens.len());
+    let words: Vec<&str> = tokens[..end].iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["VACUUM", rest @ ..] => vacuum_full_locks(rest),
+        ["REINDEX", rest @ ..] => reindex_locks(rest),
+        ["CLUSTER", rest @ ..] => cluster_locks(rest),
+        ["DROP", "INDEX", rest @ ..] => drop_index_locks(rest),
+        ["ALTER", "TABLE", rest @ ..] => set_tablespace_locks(rest),
+        _ => Vec::new(),
+    }
+}
+
+/// The words of `VACUUM` that are options written without parentheses.
+const VACUUM_FLAGS: [&str; 5] = ["FULL", "FREEZE", "VERBOSE", "ANALYZE", "ANALYSE"];
+
+/// `VACUUM (FULL) [table, ...]` and `VACUUM FULL [table, ...]`: every table
+/// named, or every table of the database. A `VACUUM` without `FULL` takes
+/// `SHARE UPDATE EXCLUSIVE` and is not a schema change, so it has no lock here.
+fn vacuum_full_locks(rest: &[&str]) -> Vec<StatementLock> {
+    let (options, after) = split_options(rest);
+    let flags = after.iter().take_while(|word| VACUUM_FLAGS.contains(*word)).count();
+    let full = option_enabled(options, "FULL") || after[..flags].contains(&"FULL");
+    if !full {
+        return Vec::new();
+    }
+    let tables = read_names(&after[flags..]);
+    if tables.is_empty() {
+        return vec![vacuum_full(LockTarget::Everything(
+            "every table of the database".to_string(),
+        ))];
+    }
+    tables
+        .into_iter()
+        .map(|table| vacuum_full(LockTarget::Relation(table)))
+        .collect()
+}
+
+fn vacuum_full(target: LockTarget) -> StatementLock {
+    StatementLock::table_rewrite(Shape::VacuumFull, "VACUUM FULL", target)
+}
+
+/// `REINDEX [(options)] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } [CONCURRENTLY] name`.
+fn reindex_locks(rest: &[&str]) -> Vec<StatementLock> {
+    let (options, rest) = split_options(rest);
+    let Some((kind, tail)) = rest.split_first() else {
+        return Vec::new();
+    };
+    let (concurrent_keyword, tail) = match tail.split_first() {
+        Some((&"CONCURRENTLY", after)) => (true, after),
+        _ => (false, tail),
+    };
+    let concurrently = concurrent_keyword || option_enabled(options, "CONCURRENTLY");
+    let name = read_name(tail).map(|(key, _)| key);
+    let target = match (*kind, name) {
+        ("INDEX", Some(key)) => LockTarget::Index(key),
+        ("TABLE", Some(key)) => LockTarget::Relation(key),
+        ("SCHEMA" | "DATABASE" | "SYSTEM", name) => LockTarget::Everything(everything_in(kind, name.as_ref())),
+        _ => return Vec::new(),
+    };
+    vec![lock_table::reindex_lock(concurrently, target)]
+}
+
+/// What `REINDEX SCHEMA | DATABASE | SYSTEM` rebuilds, as a message names it.
+fn everything_in(kind: &str, name: Option<&ObjectKey>) -> String {
+    let kind = kind.to_ascii_lowercase();
+    match name {
+        Some(key) => format!("{kind} {}", LockTarget::Relation(key.clone()).name()),
+        None => format!("the current {kind}"),
+    }
+}
+
+/// `CLUSTER [VERBOSE | (options)] [table [USING index]]` and the old `CLUSTER
+/// index ON table`: the table, or every table clustered before.
+fn cluster_locks(rest: &[&str]) -> Vec<StatementLock> {
+    let (_, rest) = split_options(rest);
+    let rest = rest.strip_prefix(&["VERBOSE"]).unwrap_or(rest);
+    let target = match read_name(rest) {
+        None => LockTarget::Everything("every table clustered before".to_string()),
+        Some((first, tail)) => match tail.split_first() {
+            Some((&"ON", after)) => match read_name(after) {
+                Some((table, _)) => LockTarget::Relation(table),
+                None => return Vec::new(),
+            },
+            _ => LockTarget::Relation(first),
+        },
+    };
+    vec![StatementLock::table_rewrite(Shape::Cluster, "CLUSTER", target)]
+}
+
+/// `DROP INDEX [CONCURRENTLY] [IF EXISTS] name [, ...]`.
+fn drop_index_locks(rest: &[&str]) -> Vec<StatementLock> {
+    let (concurrently, rest) = match rest.split_first() {
+        Some((&"CONCURRENTLY", after)) => (true, after),
+        _ => (false, rest),
+    };
+    let rest = rest.strip_prefix(&["IF", "EXISTS"]).unwrap_or(rest);
+    read_names(rest)
+        .into_iter()
+        .map(|index| lock_table::drop_index_lock(concurrently, LockTarget::Index(index)))
+        .collect()
+}
+
+/// `ALTER TABLE [IF EXISTS] [ONLY] name ... SET TABLESPACE ...` and `ALTER TABLE
+/// ALL IN TABLESPACE ... SET TABLESPACE ...`, which move the table's files.
+fn set_tablespace_locks(rest: &[&str]) -> Vec<StatementLock> {
+    if !rest.windows(2).any(|pair| pair == ["SET", "TABLESPACE"]) {
+        return Vec::new();
+    }
+    let target = if rest.first() == Some(&"ALL") {
+        LockTarget::Everything("every table of the tablespace".to_string())
+    } else {
+        let rest = rest.strip_prefix(&["IF", "EXISTS"]).unwrap_or(rest);
+        let rest = rest.strip_prefix(&["ONLY"]).unwrap_or(rest);
+        match read_name(rest) {
+            Some((table, _)) => LockTarget::Relation(table),
+            None => return Vec::new(),
+        }
+    };
+    vec![StatementLock::table_rewrite(
+        Shape::TableRewrite,
+        "ALTER TABLE ... SET TABLESPACE",
+        target,
+    )]
+}
+
+/// The possibly qualified name `words` start with, and the words after it.
+fn read_name<'a, 'b>(words: &'a [&'b str]) -> Option<(ObjectKey, &'a [&'b str])> {
+    let len = qualified_name_len(words);
+    let key = ObjectKey::from_text(&words[..len].concat())?;
+    Some((key, &words[len..]))
+}
+
+/// The comma separated names `words` start with, each possibly followed by a
+/// parenthesised column list (`VACUUM t (a, b), u`).
+fn read_names(mut words: &[&str]) -> Vec<ObjectKey> {
+    let mut names = Vec::new();
+    while let Some((key, after)) = read_name(words) {
+        names.push(key);
+        words = skip_columns(after);
+        match words.split_first() {
+            Some((&",", tail)) => words = tail,
+            _ => break,
+        }
+    }
+    names
+}
+
+/// `words` without a leading parenthesised column list.
+fn skip_columns<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
+    match (words.first(), words.iter().position(|word| *word == ")")) {
+        (Some(&"("), Some(close)) => &words[close + 1..],
+        _ => words,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::lock_table::LockMode;
 
     #[test]
     fn recognises_each_transaction_incompatible_statement() {
@@ -690,6 +894,10 @@ mod tests {
             "DO $$ BEGIN execute 'select 1'; END $$",
             "DO $$ BEGIN RESET ALL; END $$",
             "DO $$ BEGIN reset search_path; END $$",
+            "DO $$ BEGIN SET lock_timeout = '5s'; END $$",
+            "DO $$ BEGIN SET LOCAL LOCK_TIMEOUT TO '5s'; END $$",
+            "DO $$ BEGIN PERFORM set_config('lock_timeout', '5s', true); END $$",
+            "DO $$ BEGIN SET SESSION \"lock_timeout\" = '5s'; END $$",
             "DO $$ BEGIN GRANT EXECUTE ON FUNCTION f() TO app; EXECUTE 'x'; END $$",
             "DO $$ BEGIN PERFORM \"set_config\"('x', 'y', false); END $$",
             "DO LANGUAGE plpgsql $body$ BEGIN EXECUTE 'x'; END $body$",
@@ -715,6 +923,9 @@ mod tests {
             "DO $$ BEGIN -- EXECUTE 'x'\n NULL; END $$",
             "DO $$ BEGIN /* set_config and search_path */ NULL; END $$",
             "DO $$ BEGIN PERFORM current_setting('search_path'); END $$",
+            "DO $$ BEGIN PERFORM current_setting('lock_timeout'); END $$",
+            "DO $$ BEGIN /* lock_timeout */ NULL; END $$",
+            "DO $$ BEGIN SET statement_timeout = '5s'; END $$",
             "DO $$ BEGIN GRANT EXECUTE ON FUNCTION f() TO app; END $$",
             "DO $$ BEGIN REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC; END $$",
             "DO $$ BEGIN GRANT SELECT ON t TO app; REVOKE ALL ON t FROM PUBLIC; END $$",
@@ -775,6 +986,21 @@ mod tests {
         );
         let maintenance = StatementView::Maintenance(MaintenanceKind::Reindex);
         assert_eq!(effect(maintenance, set, true), UnparsedEffect::Neutral);
+        let drop_index = StatementView::Maintenance(MaintenanceKind::DropIndexConcurrently);
+        assert_eq!(
+            effect(drop_index, Some("DROP INDEX CONCURRENTLY a, public.b"), true),
+            UnparsedEffect::DropsIndexes {
+                names: vec![
+                    ObjectKey::from_text("A").unwrap(),
+                    ObjectKey::from_text("PUBLIC.B").unwrap()
+                ]
+            }
+        );
+        assert_eq!(
+            effect(drop_index, Some("DROP INDEX CONCURRENTLY a"), false),
+            UnparsedEffect::Neutral
+        );
+        assert_eq!(effect(drop_index, None, true), UnparsedEffect::Neutral);
         assert!(matches!(
             Step::of(&StatementView::Parsed(&statement), set, true),
             Step::Parsed(_)
@@ -979,5 +1205,221 @@ mod tests {
         for text in cases {
             assert_eq!(incompatible_in_transaction(text), None, "{text}");
         }
+    }
+
+    /// The shape, mode, `CONCURRENTLY` flag and target of each lock of
+    /// the statement `text`.
+    fn text_locks(text: &str) -> Vec<(Shape, LockMode, bool, String)> {
+        locks_from_text(text)
+            .into_iter()
+            .map(|lock| (lock.shape, lock.mode, lock.concurrently, lock.target.name()))
+            .collect()
+    }
+
+    #[test]
+    fn vacuum_full_locks_each_table_it_names() {
+        let access_exclusive = |table: &str| (Shape::VacuumFull, LockMode::AccessExclusive, false, table.to_string());
+        let cases = [
+            ("VACUUM FULL orders", vec![access_exclusive("orders")]),
+            (
+                "vacuum full verbose analyze public.orders",
+                vec![access_exclusive("public.orders")],
+            ),
+            ("VACUUM (FULL) orders", vec![access_exclusive("orders")]),
+            ("VACUUM (FULL true, VERBOSE) orders", vec![access_exclusive("orders")]),
+            (
+                "VACUUM (ANALYZE, FULL) orders (id, status), invoices",
+                vec![access_exclusive("orders"), access_exclusive("invoices")],
+            ),
+            ("VACUUM FULL", vec![access_exclusive("every table of the database")]),
+            ("VACUUM (FULL)", vec![access_exclusive("every table of the database")]),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(text_locks(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn vacuum_without_full_has_no_lock() {
+        let cases = [
+            "VACUUM",
+            "VACUUM orders",
+            "VACUUM (ANALYZE) orders",
+            "VACUUM (FULL false) orders",
+            "VACUUM (FULL off, VERBOSE) orders",
+            "VACUUM (FULL 'off') orders",
+            "VACUUM ANALYZE orders",
+        ];
+        for text in cases {
+            assert!(text_locks(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn reindex_locks_the_index_or_table_it_names() {
+        let reindex = |mode, concurrently, target: &str| vec![(Shape::Reindex, mode, concurrently, target.to_string())];
+        let plain = LockMode::AccessExclusive;
+        let concurrent = LockMode::ShareUpdateExclusive;
+        let cases = [
+            (
+                "REINDEX INDEX orders_status_idx",
+                reindex(plain, false, "orders_status_idx"),
+            ),
+            ("REINDEX TABLE orders", reindex(plain, false, "orders")),
+            (
+                "REINDEX (VERBOSE) TABLE public.orders",
+                reindex(plain, false, "public.orders"),
+            ),
+            (
+                "REINDEX INDEX CONCURRENTLY orders_status_idx",
+                reindex(concurrent, true, "orders_status_idx"),
+            ),
+            ("REINDEX TABLE CONCURRENTLY orders", reindex(concurrent, true, "orders")),
+            (
+                "REINDEX (CONCURRENTLY) TABLE orders",
+                reindex(concurrent, true, "orders"),
+            ),
+            (
+                "REINDEX (CONCURRENTLY false) TABLE orders",
+                reindex(plain, false, "orders"),
+            ),
+            (
+                "REINDEX (CONCURRENTLY 'false') TABLE orders",
+                reindex(plain, false, "orders"),
+            ),
+            ("REINDEX SCHEMA public", reindex(plain, false, "schema public")),
+            ("REINDEX DATABASE reports", reindex(plain, false, "database reports")),
+            ("REINDEX SYSTEM", reindex(plain, false, "the current system")),
+            (
+                "REINDEX SCHEMA CONCURRENTLY public",
+                reindex(concurrent, true, "schema public"),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(text_locks(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn reindex_without_a_readable_target_has_no_lock() {
+        for text in [
+            "REINDEX",
+            "REINDEX INDEX",
+            "REINDEX TABLE",
+            "REINDEX (VERBOSE)",
+            "REINDEX LIBRARY x",
+        ] {
+            assert!(text_locks(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn cluster_locks_its_table_or_every_clustered_table() {
+        let cluster = |target: &str| vec![(Shape::Cluster, LockMode::AccessExclusive, false, target.to_string())];
+        let cases = [
+            ("CLUSTER orders", cluster("orders")),
+            ("CLUSTER orders USING orders_pkey", cluster("orders")),
+            ("CLUSTER VERBOSE orders", cluster("orders")),
+            (
+                "CLUSTER (VERBOSE) public.orders USING orders_pkey",
+                cluster("public.orders"),
+            ),
+            ("CLUSTER orders_pkey ON orders", cluster("orders")),
+            ("CLUSTER", cluster("every table clustered before")),
+            ("CLUSTER VERBOSE", cluster("every table clustered before")),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(text_locks(text), expected, "{text}");
+        }
+        assert!(text_locks("CLUSTER orders_pkey ON").is_empty());
+    }
+
+    #[test]
+    fn drop_index_concurrently_takes_the_weaker_lock() {
+        let drop = |mode, concurrently, index: &str| (Shape::DropIndex, mode, concurrently, index.to_string());
+        assert_eq!(
+            text_locks("DROP INDEX CONCURRENTLY IF EXISTS orders_status_idx, public.orders_total_idx"),
+            [
+                drop(LockMode::ShareUpdateExclusive, true, "orders_status_idx"),
+                drop(LockMode::ShareUpdateExclusive, true, "public.orders_total_idx"),
+            ]
+        );
+        assert_eq!(
+            text_locks("DROP INDEX orders_status_idx"),
+            [drop(LockMode::AccessExclusive, false, "orders_status_idx")]
+        );
+    }
+
+    #[test]
+    fn set_tablespace_rewrites_the_table() {
+        let moved = |target: &str| {
+            vec![(
+                Shape::TableRewrite,
+                LockMode::AccessExclusive,
+                false,
+                target.to_string(),
+            )]
+        };
+        let cases = [
+            ("ALTER TABLE orders SET TABLESPACE fast", moved("orders")),
+            (
+                "alter table if exists only public.orders set tablespace fast",
+                moved("public.orders"),
+            ),
+            (
+                "ALTER TABLE ALL IN TABLESPACE slow SET TABLESPACE fast",
+                moved("every table of the tablespace"),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(text_locks(text), expected, "{text}");
+        }
+        for text in [
+            "ALTER TABLE orders ADD COLUMN c int",
+            "ALTER TABLE orders ADD PRIMARY KEY (id) USING INDEX TABLESPACE fast",
+        ] {
+            assert!(text_locks(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_one_of_these_statements_has_no_lock() {
+        for text in [
+            "SELECT 1",
+            "",
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "CREATE INDEX i ON t (c)",
+            "VACUUM_x t",
+        ] {
+            assert!(text_locks(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_parsed_statement_is_classified_from_its_tree_and_vacuum_from_its_text() {
+        use sqlparser::dialect::PostgreSqlDialect;
+        use sqlparser::parser::Parser;
+
+        let parse = |sql: &str| Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap().remove(0);
+        let drop = parse("DROP TABLE orders");
+        let vacuum = parse("VACUUM FULL orders");
+        assert_eq!(
+            statement_locks(&StatementView::Parsed(&drop), Some("DROP TABLE orders")).len(),
+            1
+        );
+        assert_eq!(
+            statement_locks(&StatementView::Parsed(&vacuum), Some("VACUUM FULL orders"))[0].shape,
+            Shape::VacuumFull
+        );
+        assert!(statement_locks(&StatementView::Parsed(&vacuum), None).is_empty());
+        assert_eq!(
+            statement_locks(
+                &StatementView::Maintenance(MaintenanceKind::Reindex),
+                Some("REINDEX TABLE orders")
+            )[0]
+            .shape,
+            Shape::Reindex
+        );
+        assert!(statement_locks(&StatementView::Unknown, None).is_empty());
     }
 }

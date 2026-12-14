@@ -353,6 +353,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FileContext::constrained_domain_created_before`, and the
   `StatementScope` forms), and `scythe_lint::audit::file_context::bulk_data_change` names the table and
   kind (`BulkDataChange`) of an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT`.
+- `crate::audit::lock_table` maps each DDL statement shape to the PostgreSQL lock it takes (`LockMode`,
+  `locks_of`): `CREATE INDEX` is `SHARE`, its `CONCURRENTLY` form `SHARE UPDATE EXCLUSIVE`, `DROP INDEX`,
+  `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER`, `REFRESH MATERIALIZED VIEW` and `DETACH PARTITION`
+  `ACCESS EXCLUSIVE`, `ADD FOREIGN KEY` and `CREATE TRIGGER` `SHARE ROW EXCLUSIVE` (`ADD FOREIGN KEY` on
+  both tables), `DROP TRIGGER` `ACCESS EXCLUSIVE`, `VALIDATE CONSTRAINT` `SHARE UPDATE EXCLUSIVE`, any
+  other `ALTER TABLE` action `ACCESS EXCLUSIVE`, and whether the request waits (`LOCK TABLE ... NOWAIT`
+  does not). The rules below read it, and their messages name the lock and what it blocks (issue #344).
+  SC-MIG03 and SC-MIG05 name the lock the table gives: `SHARE` for a plain `CREATE INDEX` (writes wait,
+  reads run), `ACCESS EXCLUSIVE` for a `CHECK` and `SHARE ROW EXCLUSIVE` for a `FOREIGN KEY`.
+- SC-MIG20 require-lock-timeout: a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on a
+  table the file did not create, with no `lock_timeout` in effect. `SET`, `SET LOCAL`, `set_config`,
+  `RESET`, a rollback and `0` (no timeout) are followed per statement through the migration context;
+  it reports once per transaction, on the first statement whose finding is not suppressed inline (issue
+  #333). `LOCK TABLE ... NOWAIT` never waits and is not reported. A `DO` block whose code names
+  `lock_timeout`, and a `set_config(...)` call that can name it (a non-literal name, value or flag, or a
+  `FROM` / `WHERE` clause), may have set one, so the rule stays silent until the file sets it again.
+  `CREATE TRIGGER` (`SHARE ROW EXCLUSIVE`) and `DROP TRIGGER` (`ACCESS EXCLUSIVE`) are reported too.
+  Fires only under `scythe audit`.
+- SC-MIG28 drop-index-not-concurrent, SC-MIG29 reindex-not-concurrent, SC-MIG30
+  refresh-matview-not-concurrent, SC-MIG31 detach-partition-not-concurrent and SC-MIG32
+  table-rewriting-maintenance (`VACUUM FULL`, `CLUSTER`, `ALTER TABLE ... SET TABLESPACE` / `SET LOGGED` /
+  `SET UNLOGGED`, `LOCK TABLE` in `ACCESS EXCLUSIVE` mode). A table or materialized view created earlier
+  in the file, and an index on one, is exempt (issue #341). `REINDEX`, `VACUUM FULL`, `CLUSTER` and
+  `SET TABLESPACE` have no parse tree and are read from the statement text, so they fire only under
+  `scythe audit`.
 
 ### Changed
 
@@ -911,6 +936,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a table created in the file holds no rows and no deployed code uses it yet, so the index build
   blocks nothing. An index on a table created in an earlier file, in another schema or in a rolled-back
   span is still reported.
+- `scythe audit` and schema loading accept the PostgreSQL maintenance statements
+  `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION`, `DROP INDEX CONCURRENTLY`
+  (the form SC-MIG28 recommends, which the parser does not read) and `VACUUM`
+  with an option list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
+  exits 1, and they add nothing to the catalog (issue #343). They have no parse
+  tree, so the migration rules that read statement text (SC-MIG20, SC-MIG22,
+  SC-MIG28 to SC-MIG32) look at `REINDEX`, `CLUSTER`, `DROP INDEX CONCURRENTLY`
+  and `VACUUM FULL` and no other rule does; audit reports each one as an `SC-PARSE04` warning that carries
+  the SQL parser's error message, and an inline annotation suppresses a finding
+  of those rules on it. `SC-PARSE04` is configurable through `[lint.rules]` and
+  `[lint.categories]`, can be suppressed inline, and is listed by
+  `scythe audit --list-rules`. Anything such a statement does, such as DDL inside a
+  `DO` body, is not seen by the catalog or audited: a pipeline that must not let
+  that through sets `SC-PARSE04` to `error`, which makes audit exit 2. A `DO`
+  counts only when a dollar-quoted or `'` string follows it, directly or after
+  `LANGUAGE <name>`; `DO garbage` is still an `SC-PARSE01` parse failure.
+  `DROP INDEX CONCURRENTLY` also removes the indexes it names from those the file
+  created, so a later `REINDEX` of one is no longer exempt.
+- `scythe audit` exempts the indexes PostgreSQL creates for `PRIMARY KEY`,
+  `UNIQUE` and `EXCLUDE` constraints of a table created earlier in the file
+  (`CREATE TABLE` and `ALTER TABLE ... ADD CONSTRAINT`), like an explicit
+  `CREATE INDEX`: `REINDEX INDEX t_pkey` right after `CREATE TABLE t (id INT
+  PRIMARY KEY)` no longer fires SC-MIG29 or SC-MIG20. Unnamed constraints get
+  PostgreSQL's default name (`t_pkey`, `t_a_b_key`, `t_a_excl`), shortened to 63
+  characters; the numeric suffix for a taken name is not modelled.
 
 ### Breaking
 

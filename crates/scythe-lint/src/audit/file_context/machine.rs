@@ -9,7 +9,7 @@ use sqlparser::ast::{
 };
 
 use super::names::{ObjectKey, SearchPath};
-use super::settings::{Assignment, SEARCH_PATH, SessionSettings, assignment, setting_name};
+use super::settings::{Assignment, LOCK_TIMEOUT, LockTimeout, SEARCH_PATH, SessionSettings, assignment, setting_name};
 use super::statement_text::{Step, UnparsedEffect};
 use super::{TransactionId, TransactionOrigin, TransactionState};
 
@@ -74,20 +74,27 @@ impl Machine {
         self.settings.search_path()
     }
 
+    /// The `lock_timeout` in effect now.
+    pub(super) fn lock_timeout(&self) -> LockTimeout {
+        self.settings.lock_timeout()
+    }
+
     /// Apply the effect of statement `index` on the state. Returns the index
     /// of the first statement whose effects a rollback at `index` undoes.
     ///
     /// A statement the parser rejected cannot be a transaction-control
-    /// statement (those parse), so only the search path is marked uncertain,
-    /// when its [`Step`] says it may have changed it: a `DO` block that names
-    /// `search_path`, `set_config`, `EXECUTE` or `RESET` (`REINDEX`, `CLUSTER`, `VACUUM`
-    /// and `CREATE PUBLICATION` cannot change it), a `CALL` or `EXECUTE` and a
-    /// `set_config` call that can reach `search_path`. The uncertainty is part
-    /// of the transactional state: a rollback undoes it with the statement.
+    /// statement (those parse), so only the search path and `lock_timeout` are
+    /// marked uncertain, when its [`Step`] says they may have changed: a `DO`
+    /// block that names `search_path`, `lock_timeout`, `set_config`, `EXECUTE` or
+    /// `RESET` (`REINDEX`, `CLUSTER`, `VACUUM` and `CREATE PUBLICATION` cannot
+    /// change them), a `CALL` or `EXECUTE` and a `set_config` call that can
+    /// reach `search_path` (both settings are marked) or only `lock_timeout`
+    /// (that one). The uncertainty is part of the transactional state: a
+    /// rollback undoes it with the statement.
     pub(super) fn apply(&mut self, index: usize, step: &Step<'_>) -> Option<usize> {
         match step {
             Step::Parsed(stmt) => return self.apply_statement(index, stmt),
-            Step::Unparsed(UnparsedEffect::SearchPathMayChange) => self.settings.mark_search_path_uncertain(),
+            Step::Unparsed(UnparsedEffect::SearchPathMayChange) => self.settings.mark_settings_uncertain(),
             Step::Unparsed(_) => {}
         }
         None
@@ -98,8 +105,10 @@ impl Machine {
             self.assign(&call.name, call.local, Assignment::Value(call.value));
             return None;
         }
-        if matches!(stmt, Statement::Call(_) | Statement::Execute { .. }) || may_change_search_path(stmt) {
-            self.settings.mark_search_path_uncertain();
+        if matches!(stmt, Statement::Call(_) | Statement::Execute { .. }) || may_set_config(stmt, SEARCH_PATH) {
+            self.settings.mark_settings_uncertain();
+        } else if may_set_config(stmt, LOCK_TIMEOUT) {
+            self.settings.mark_lock_timeout_uncertain();
         }
         match stmt {
             Statement::StartTransaction { statements, .. } if statements.is_empty() => {
@@ -363,18 +372,20 @@ fn bare_select(query: &Query) -> Option<&Select> {
 }
 
 /// Whether `stmt` calls `set_config(...)` anywhere, in an expression or as a
-/// table function, in a way that can change `search_path`: the setting named
-/// by a string literal other than `search_path` cannot.
-fn may_change_search_path(stmt: &Statement) -> bool {
-    struct SetConfigCall;
+/// table function, in a way that can change the setting `setting` (lower
+/// case): the setting named by a string literal other than `setting` cannot.
+fn may_set_config(stmt: &Statement, setting: &str) -> bool {
+    struct SetConfigCall<'a> {
+        setting: &'a str,
+    }
 
-    impl Visitor for SetConfigCall {
+    impl Visitor for SetConfigCall<'_> {
         type Break = ();
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
             let reaches = match expr {
                 Expr::Function(function) if is_set_config(&function.name) => match &function.args {
-                    FunctionArguments::List(list) => may_name_search_path(&list.args),
+                    FunctionArguments::List(list) => may_name_setting(&list.args, self.setting),
                     FunctionArguments::None | FunctionArguments::Subquery(_) => true,
                 },
                 _ => false,
@@ -390,8 +401,8 @@ fn may_change_search_path(stmt: &Statement) -> bool {
             let reaches = match factor {
                 TableFactor::Table {
                     name, args: Some(args), ..
-                } => is_set_config(name) && may_name_search_path(&args.args),
-                TableFactor::Function { name, args, .. } => is_set_config(name) && may_name_search_path(args),
+                } => is_set_config(name) && may_name_setting(&args.args, self.setting),
+                TableFactor::Function { name, args, .. } => is_set_config(name) && may_name_setting(args, self.setting),
                 _ => false,
             };
             if reaches {
@@ -402,7 +413,7 @@ fn may_change_search_path(stmt: &Statement) -> bool {
         }
     }
 
-    stmt.visit(&mut SetConfigCall).is_break()
+    stmt.visit(&mut SetConfigCall { setting }).is_break()
 }
 
 fn is_set_config(name: &ObjectName) -> bool {
@@ -413,10 +424,10 @@ fn is_set_config(name: &ObjectName) -> bool {
 }
 
 /// Whether the first argument of a `set_config` call, the setting's name, is
-/// not a string literal naming another setting than `search_path`.
-fn may_name_search_path(args: &[FunctionArg]) -> bool {
+/// not a string literal naming another setting than `setting`.
+fn may_name_setting(args: &[FunctionArg], setting: &str) -> bool {
     match args.first().and_then(unnamed).and_then(literal_text) {
-        Some(name) => name.trim().eq_ignore_ascii_case(SEARCH_PATH),
+        Some(name) => name.trim().eq_ignore_ascii_case(setting),
         None => true,
     }
 }
@@ -732,6 +743,10 @@ mod tests {
                 SearchPath::unknown(),
             ),
             ("DO $$ BEGIN EXECUTE 'SELECT 1'; END $$", SearchPath::unknown()),
+            (
+                "DO $$ BEGIN SET LOCAL lock_timeout = '5s'; END $$",
+                SearchPath::unknown(),
+            ),
         ];
         for (text, expected) in cases {
             for view in [do_block(), StatementView::Unknown] {
@@ -936,6 +951,52 @@ mod tests {
         let replaces =
             search_paths("CALL switch_tenant(1); SELECT set_config('search_path', 'archive', false); SELECT 1;");
         assert_eq!(replaces[2], archive());
+    }
+
+    /// The lock timeout in effect after the statement `sql`, which must parse.
+    fn lock_timeout_after(sql: &str) -> LockTimeout {
+        let statement = parse_one(sql);
+        let mut machine = Machine::new();
+        apply_text(&mut machine, 0, &StatementView::Parsed(&statement), None);
+        machine.lock_timeout()
+    }
+
+    #[test]
+    fn a_set_config_that_can_reach_the_lock_timeout_makes_it_unknown() {
+        let cases = [
+            "SELECT set_config('lock_timeout', current_setting('app.lt'), false)",
+            "SELECT set_config('lock_timeout', '5s', is_local)",
+            "SELECT set_config('lock_timeout', '5s', false) FROM names",
+            "SELECT set_config('lock_timeout', '5s', false) WHERE EXISTS (SELECT 1 FROM names)",
+            "SELECT * FROM set_config('lock_timeout', '5s', false)",
+            "SELECT * FROM set_config('LOCK_TIMEOUT'::text, current_setting('app.lt'), false)",
+            "SELECT set_config(name, '5s', false) FROM names",
+        ];
+        for sql in cases {
+            assert_eq!(lock_timeout_after(sql), LockTimeout::Unknown, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_set_config_of_the_lock_timeout_leaves_the_search_path_known() {
+        for sql in [
+            "SELECT set_config('lock_timeout', '5s', false) FROM names; SELECT 1;",
+            "SELECT set_config('lock_timeout', current_setting('app.lt'), false); SELECT 1;",
+        ] {
+            assert_eq!(search_paths(sql)[1], SearchPath::default(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_set_config_of_another_setting_leaves_the_lock_timeout_unset() {
+        let cases = [
+            "SELECT set_config('app.tenant', '1', false)",
+            "SELECT set_config('app.tenant', current_setting('app.t'), false) FROM names",
+            "SELECT * FROM set_config('statement_timeout', '5s', false)",
+        ];
+        for sql in cases {
+            assert_eq!(lock_timeout_after(sql), LockTimeout::Unset, "{sql}");
+        }
     }
 
     #[test]

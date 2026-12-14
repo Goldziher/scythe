@@ -9,6 +9,7 @@ pub mod alter_column_drop_not_null;
 pub mod alter_column_type;
 pub mod alter_table_rename;
 pub mod alter_table_rename_table;
+pub mod blocking_maintenance_statement;
 pub mod cartesian_join;
 pub mod check_constraint_always_true;
 pub mod column_type_disallowed;
@@ -27,6 +28,7 @@ pub mod plpgsql_dynamic_sql;
 pub mod policy_always_permissive;
 pub mod policy_references_user_metadata;
 pub mod policy_uses_uncached_auth_function;
+pub mod require_lock_timeout;
 pub mod role_password_literal;
 pub mod role_with_attribute;
 pub mod security_definer_no_search_path;
@@ -164,6 +166,19 @@ pub fn register_canonical(reg: &mut MatcherRegistry) {
     reg.register(
         "volatile_default_table_rewrite",
         volatile_default_table_rewrite::match_volatile_default_table_rewrite,
+    );
+    reg.register("require_lock_timeout", require_lock_timeout::match_require_lock_timeout);
+    reg.register_unparsed(
+        "require_lock_timeout",
+        require_lock_timeout::match_unparsed_require_lock_timeout,
+    );
+    reg.register(
+        "blocking_maintenance_statement",
+        blocking_maintenance_statement::match_blocking_maintenance_statement,
+    );
+    reg.register_unparsed(
+        "blocking_maintenance_statement",
+        blocking_maintenance_statement::match_unparsed_blocking_maintenance_statement,
     );
 }
 

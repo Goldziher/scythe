@@ -1,0 +1,15 @@
+{
+  "name": "table_rewriting_maintenance_clean",
+  "description": "LOCK TABLE in SHARE mode should not trigger SC-MIG32",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "table-rewriting-maintenance"],
+  "schema_sql": [],
+  "query_sql": "-- @name StartAccountsLock\n-- @returns :exec\nLOCK TABLE accounts IN SHARE MODE",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

@@ -56,6 +56,7 @@
 //! and the question whether a statement cannot run in a transaction block is
 //! answered from its first two tokens unless it can be such a statement.
 
+mod constraint_indexes;
 mod facts;
 mod functions;
 mod machine;
@@ -65,6 +66,9 @@ mod settings;
 mod statement_text;
 mod transaction_events;
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use scythe_core::dialect::SqlDialect;
 use scythe_core::maintenance::MaintenanceKind;
 use sqlparser::ast::{Ident, ObjectName};
@@ -73,11 +77,15 @@ pub use facts::{AddedEnumValue, TableColumn};
 pub use functions::CallArgs;
 pub use markers::MigrationTransaction;
 pub use names::{ObjectKey, QualifiedName, SearchPath};
+pub use settings::LockTimeout;
 pub use transaction_events::{BulkDataChange, bulk_data_change};
 
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
 use statement_text::Step;
+
+use super::lock_table::{LockTarget, StatementLock};
+use super::suppression::SuppressionSet;
 
 /// Identifies one transaction within a file; two statements share a
 /// transaction when their ids are equal.
@@ -132,7 +140,7 @@ pub enum StatementView<'a> {
     /// A statement the parser read.
     Parsed(&'a sqlparser::ast::Statement),
     /// A recognised maintenance statement the parser has no grammar for
-    /// (`REINDEX`, `CLUSTER`, `DO`, `VACUUM (...)`): it changes no tracked
+    /// (`REINDEX`, `CLUSTER`, `DO`, `DROP INDEX CONCURRENTLY`, `VACUUM (...)`): it changes no tracked
     /// state, and only a `DO` block whose code names `search_path`,
     /// `set_config`, `EXECUTE` or `RESET` may change the search path.
     Maintenance(MaintenanceKind),
@@ -183,9 +191,25 @@ pub struct StatementState {
     /// The migration runner never runs the statement.
     inert: bool,
     incompatible_in_transaction: Option<&'static str>,
+    /// Whether the statement waits for a lock for a bounded time.
+    lock_timeout: LockTimeout,
+    /// The locks the statement takes ([`lock_table`](super::lock_table)); none
+    /// for a statement of another dialect than PostgreSQL and for one the
+    /// runner never runs.
+    locks: Vec<StatementLock>,
 }
 
 impl StatementState {
+    /// The span a `SET LOCAL` or a `SET` made before the statement covers it
+    /// with: the transaction, else the section's session.
+    fn lock_scope(&self) -> (usize, Option<TransactionId>) {
+        let transaction = match self.transaction {
+            TransactionState::Inside { id, .. } => Some(id),
+            TransactionState::Outside | TransactionState::Unknown => None,
+        };
+        (self.section, transaction)
+    }
+
     fn at(&self, index: usize) -> At<'_> {
         At {
             index,
@@ -201,11 +225,19 @@ impl StatementState {
 pub struct FileContext {
     statements: Vec<StatementState>,
     facts: Facts,
+    /// The inline suppressions the audit honours, for the rules that report
+    /// once per span and must not let a suppressed statement hide the next.
+    suppressions: Option<SuppressionSet>,
+    /// The first statement of each lock scope that
+    /// [`Self::first_lock_timeout_report`] found to report, built on first use.
+    lock_timeout_reports: OnceLock<HashMap<(usize, Option<TransactionId>), usize>>,
 }
 
 static NO_FILE: FileContext = FileContext {
     statements: Vec::new(),
     facts: Facts::new(),
+    suppressions: None,
+    lock_timeout_reports: OnceLock::new(),
 };
 
 impl FileContext {
@@ -232,14 +264,21 @@ impl FileContext {
                 section = Some(current);
             }
             let text = statement_text(sql, starts, index);
+            let inert = sections.get(current).inert;
             let state = StatementState {
                 transaction: machine.transaction(),
                 search_path: machine.search_path(),
                 section: current,
-                inert: sections.get(current).inert,
+                inert,
                 incompatible_in_transaction: text
                     .filter(|_| postgres)
                     .and_then(statement_text::incompatible_in_transaction),
+                lock_timeout: machine.lock_timeout(),
+                locks: if postgres && !inert {
+                    statement_text::statement_locks(view, text)
+                } else {
+                    Vec::new()
+                },
             };
             if !state.inert {
                 let step = Step::of(view, text, postgres);
@@ -253,7 +292,53 @@ impl FileContext {
         Self {
             statements: states,
             facts,
+            suppressions: None,
+            lock_timeout_reports: OnceLock::new(),
         }
+    }
+
+    /// The context with the inline `suppressions` of the file (numbered like
+    /// the statements) that the audit honours. A rule that reports a span of
+    /// statements once reads them through [`StatementScope::is_suppressed`] to
+    /// report the first statement that is not suppressed.
+    #[must_use]
+    pub fn with_suppressions(self, suppressions: SuppressionSet) -> Self {
+        Self {
+            suppressions: Some(suppressions),
+            lock_timeout_reports: OnceLock::new(),
+            ..self
+        }
+    }
+
+    /// Whether the rule `rule_id` is suppressed on statement `index` by an
+    /// inline annotation the audit honours.
+    pub fn is_suppressed(&self, rule_id: &str, index: usize) -> bool {
+        self.suppressions
+            .as_ref()
+            .is_some_and(|suppressions| suppressions.is_suppressed(rule_id, index))
+    }
+
+    /// The first statement in the lock scope of statement `index`
+    /// ([`Self::shares_lock_scope`]) for which `reports` holds, or `None` when
+    /// the scope has none.
+    ///
+    /// The first call scans the file once and keeps the answer for every scope,
+    /// so `reports` must be the same predicate on every call: it serves the
+    /// rule that reports once per scope (SC-MIG20).
+    pub fn first_lock_timeout_report(&self, index: usize, reports: impl Fn(usize) -> bool) -> Option<usize> {
+        let scope = self.state(index)?.lock_scope();
+        self.lock_timeout_reports
+            .get_or_init(|| {
+                let mut first = HashMap::new();
+                for (position, state) in self.statements.iter().enumerate() {
+                    if reports(position) {
+                        first.entry(state.lock_scope()).or_insert(position);
+                    }
+                }
+                first
+            })
+            .get(&scope)
+            .copied()
     }
 
     /// The state at statement `index`.
@@ -271,10 +356,39 @@ impl FileContext {
     /// without `IF NOT EXISTS`, which may name one that already holds rows) and
     /// not dropped, renamed or rolled back since.
     pub fn table_created_before(&self, name: &ObjectName, index: usize) -> bool {
-        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+        ObjectKey::from_object_name(name).is_some_and(|key| self.relation_created_before(&key, index))
+    }
+
+    /// [`Self::table_created_before`] for a name already read.
+    pub fn relation_created_before(&self, key: &ObjectKey, index: usize) -> bool {
+        self.state(index)
+            .is_some_and(|state| self.facts.creates_relation(&state.at(index), key))
+    }
+
+    /// Whether what a statement locks (`target`) was created by the file
+    /// before statement `index`, so that no deployed code can be waiting on
+    /// it: a table or materialized view, or an index on one, that was created
+    /// and not dropped, renamed or rolled back since. Everything a
+    /// `REINDEX SCHEMA` or a `VACUUM FULL` without a table covers was not.
+    pub fn lock_target_created_before(&self, target: &LockTarget, index: usize) -> bool {
+        let Some(state) = self.state(index) else {
             return false;
         };
-        self.facts.creates_relation(&state.at(index), &key)
+        match target {
+            LockTarget::Relation(key) => self.facts.creates_relation(&state.at(index), key),
+            LockTarget::Index(key) => self.facts.creates_index_on_new_relation(&state.at(index), key),
+            LockTarget::Everything(_) => false,
+        }
+    }
+
+    /// Whether statements `first` and `second` are in the same transaction, or
+    /// both outside one in the same session: the span in which one
+    /// `lock_timeout` covers every statement.
+    pub fn shares_lock_scope(&self, first: usize, second: usize) -> bool {
+        match (self.state(first), self.state(second)) {
+            (Some(first), Some(second)) => first.lock_scope() == second.lock_scope(),
+            _ => false,
+        }
     }
 
     /// Whether a domain named `name` with constraints (`CHECK`, `NOT NULL`) was
@@ -510,6 +624,29 @@ impl<'a> StatementScope<'a> {
     /// ([`FileContext::lock_held_before`]).
     pub fn lock_held(&self) -> Option<&'a str> {
         self.file.lock_held_before(self.index)
+    }
+
+    /// The locks the statement takes, none when there is no file context.
+    pub fn locks(&self) -> &'a [StatementLock] {
+        self.state().map(|state| state.locks.as_slice()).unwrap_or_default()
+    }
+
+    /// Whether the statement waits for a lock for a bounded time: unknown when
+    /// there is no file context.
+    pub fn lock_timeout(&self) -> LockTimeout {
+        self.state().map_or(LockTimeout::Unknown, |state| state.lock_timeout)
+    }
+
+    /// Whether the rule `rule_id` is suppressed on this statement
+    /// ([`FileContext::is_suppressed`]).
+    pub fn is_suppressed(&self, rule_id: &str) -> bool {
+        self.file.is_suppressed(rule_id, self.index)
+    }
+
+    /// Whether what the statement locks (`target`) was created earlier in the
+    /// file ([`FileContext::lock_target_created_before`]).
+    pub fn lock_target_created_earlier(&self, target: &LockTarget) -> bool {
+        self.file.lock_target_created_before(target, self.index)
     }
 
     /// The statement PostgreSQL refuses to run inside a transaction block that
@@ -1103,7 +1240,12 @@ mod tests {
             MaintenanceKind::Reindex,
             MaintenanceKind::Cluster,
             MaintenanceKind::CreatePublication,
+            MaintenanceKind::DropIndexConcurrently,
             MaintenanceKind::Vacuum,
+            MaintenanceKind::CreateTablespace,
+            MaintenanceKind::DropTablespace,
+            MaintenanceKind::AlterTableSetTablespace,
+            MaintenanceKind::AlterDatabaseSetTablespace,
         ] {
             let file = build_with_views(sql, &[(2, StatementView::Maintenance(kind))]);
             assert_eq!(created(&file, 3, &["posts", "public.posts"]), [true, true], "{kind:?}");
@@ -1132,6 +1274,78 @@ mod tests {
             let file = build_file_with_unparsed(&[block, creates[0], creates[1]], PLAIN);
             assert_eq!(created(&file, 2, &["posts", "public.posts"]), [false, false], "{block}");
         }
+    }
+
+    /// Whether the index `name` is one the file created on a relation of its own
+    /// before statement `index`.
+    fn index_is_new(file: &FileContext, index: usize, name: &str) -> bool {
+        file.lock_target_created_before(&LockTarget::Index(ObjectKey::from_text(name).unwrap()), index)
+    }
+
+    #[test]
+    fn the_indexes_of_constraints_on_a_table_the_file_created_are_new_relation_indexes() {
+        let cases = [
+            ("CREATE TABLE t (id INT PRIMARY KEY);", "t_pkey"),
+            ("CREATE TABLE t (id INT, PRIMARY KEY (id));", "t_pkey"),
+            ("CREATE TABLE t (id INT, email TEXT UNIQUE);", "t_email_key"),
+            ("CREATE TABLE t (a INT, b INT, UNIQUE (a, b));", "t_a_b_key"),
+            ("CREATE TABLE t (a INT, CONSTRAINT t_a_uq UNIQUE (a));", "t_a_uq"),
+            ("CREATE TABLE t (a INT); ALTER TABLE t ADD PRIMARY KEY (a);", "t_pkey"),
+            (
+                "CREATE TABLE t (a INT); ALTER TABLE t ADD CONSTRAINT t_a_uq UNIQUE (a);",
+                "t_a_uq",
+            ),
+            (
+                "CREATE TABLE t (a INT); ALTER TABLE public.t ADD UNIQUE (a);",
+                "t_a_key",
+            ),
+            (
+                "CREATE TABLE t (a INT); ALTER TABLE t ADD EXCLUDE USING gist (a WITH =);",
+                "t_a_excl",
+            ),
+        ];
+        for (sql, index) in cases {
+            let file = build_file(&format!("{sql} SELECT 1;"), PLAIN);
+            let last = file.statements.len() - 1;
+            assert!(index_is_new(&file, last, index), "{sql}");
+            assert!(index_is_new(&file, last, &format!("public.{index}")), "{sql}");
+            assert!(!index_is_new(&file, last, "other_pkey"), "{sql}");
+            assert!(!index_is_new(&file, 0, index), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_constraint_index_is_not_new_when_the_table_is_not_or_the_statement_is_undone() {
+        let cases = [
+            "ALTER TABLE t ADD PRIMARY KEY (a); SELECT 1;",
+            "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY); SELECT 1;",
+            "CREATE TABLE archive.t (id INT PRIMARY KEY); SELECT 1;",
+            "CREATE TABLE t (id INT); ALTER TABLE t ADD CONSTRAINT c CHECK (id > 0); SELECT 1;",
+            "BEGIN; SAVEPOINT s; CREATE TABLE t (id INT PRIMARY KEY); ROLLBACK TO s; SELECT 1; COMMIT;",
+        ];
+        for sql in cases {
+            let file = build_file(sql, PLAIN);
+            let last = file.statements.len() - 2;
+            assert!(!index_is_new(&file, last.max(1), "t_pkey"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn drop_index_concurrently_takes_an_index_of_a_new_relation_back() {
+        let drop = "DROP INDEX CONCURRENTLY IF EXISTS public.i, j";
+        assert_unparsed(drop);
+        let snippets = [
+            "CREATE TABLE t (id INT);",
+            "CREATE INDEX i ON t (id);",
+            "CREATE INDEX j ON t (id);",
+            "CREATE INDEX k ON t (id);",
+            drop,
+            "SELECT 1;",
+        ];
+        let file = build_file_with_unparsed(&snippets, PLAIN);
+        let seen = |index: usize| ["i", "j", "k"].map(|name| index_is_new(&file, index, name));
+        assert_eq!(seen(4), [true, true, true]);
+        assert_eq!(seen(5), [false, false, true]);
     }
 
     #[test]

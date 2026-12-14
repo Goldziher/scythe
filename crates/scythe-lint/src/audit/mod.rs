@@ -8,6 +8,7 @@
 //!   embedded `rules/security.toml`.
 
 pub mod file_context;
+pub mod lock_table;
 pub mod matcher_args;
 pub mod matcher_rule;
 pub mod matchers;
@@ -20,8 +21,9 @@ pub mod spec;
 pub mod suppression;
 
 pub use file_context::{
-    FileContext, FileOptions, MigrationTransaction, StatementScope, StatementView, TransactionState,
+    FileContext, FileOptions, LockTimeout, MigrationTransaction, StatementScope, StatementView, TransactionState,
 };
+pub use lock_table::{LockMode, LockTarget, Shape, StatementLock, add_constraint_mode, locks_of};
 pub use matcher_args::{MatcherArgsError, validate_matcher_args};
 pub use matcher_rule::{MatcherRule, render_template};
 pub use plpgsql_routine::recover_plpgsql_procedure;
@@ -109,12 +111,12 @@ mod tests {
     use spec::CANONICAL_RULE_IDS;
 
     #[test]
-    fn canonical_specs_returns_forty_five() {
+    fn canonical_specs_returns_fifty_one() {
         let specs = canonical_specs();
         assert_eq!(
             specs.len(),
-            45,
-            "expected exactly 45 canonical specs (14 SC-SEC* + 3 SC-RLS* + 27 SC-MIG* + 1 SC-CHK*)"
+            51,
+            "expected exactly 51 canonical specs (14 SC-SEC* + 3 SC-RLS* + 33 SC-MIG* + 1 SC-CHK*)"
         );
     }
 

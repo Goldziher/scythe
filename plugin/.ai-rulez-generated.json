@@ -1,6 +1,6 @@
 {
   "schema_version": "v1",
-  "source_hash": "blake3:a03c093c6498e78f8d2e8a07657ed2af801adbe72f48015f496fc7f92760b306",
+  "source_hash": "blake3:f79db3c36662c667d3d9c06f63e3b657488e26ad21047de4208119c57bafb4e5",
   "outputs": {
     ".claude-plugin/marketplace.json": {
       "content_hash": "blake3:6e85d8d6122cd11d3456ceb57a033ea063bdc925b9f2ca36351479b02dc1dac5",
@@ -19,7 +19,7 @@
       "mode": "0644"
     },
     ".cursor-plugin/skills/scythe/SKILL.md": {
-      "content_hash": "blake3:8c4f1202a5ea6fd4d9338510c686ffa0d91f06c00440028673f81a6c511fb5fa",
+      "content_hash": "blake3:b9a730608583c0d7a94e77388e85c152590149f8dfceefb0e4403804d39facb2",
       "mode": "0644"
     },
     ".cursor-plugin/skills/scythe/index.md": {
@@ -43,7 +43,7 @@
       "mode": "0644"
     },
     ".cursor-plugin/skills/scythe/references/lint-rules.md": {
-      "content_hash": "blake3:4dceb020b98e053f8ca26f268887466be9be6baa293eccb33701635da813f383",
+      "content_hash": "blake3:e6c020e7d11942af486464e044842a0a30ead146a3e0ffa1d3d163c1c2174ebc",
       "mode": "0644"
     },
     ".factory-plugin/plugin.json": {
@@ -71,7 +71,7 @@
       "mode": "0644"
     },
     ".hermes/package/src/scythe_hermes_plugin/skills/scythe/SKILL.md": {
-      "content_hash": "blake3:8c4f1202a5ea6fd4d9338510c686ffa0d91f06c00440028673f81a6c511fb5fa",
+      "content_hash": "blake3:b9a730608583c0d7a94e77388e85c152590149f8dfceefb0e4403804d39facb2",
       "mode": "0644"
     },
     ".hermes/package/src/scythe_hermes_plugin/skills/scythe/index.md": {
@@ -95,7 +95,7 @@
       "mode": "0644"
     },
     ".hermes/package/src/scythe_hermes_plugin/skills/scythe/references/lint-rules.md": {
-      "content_hash": "blake3:4dceb020b98e053f8ca26f268887466be9be6baa293eccb33701635da813f383",
+      "content_hash": "blake3:e6c020e7d11942af486464e044842a0a30ead146a3e0ffa1d3d163c1c2174ebc",
       "mode": "0644"
     },
     ".hermes/plugins/scythe/__init__.py": {
@@ -111,7 +111,7 @@
       "mode": "0644"
     },
     ".hermes/plugins/scythe/skills/scythe/SKILL.md": {
-      "content_hash": "blake3:8c4f1202a5ea6fd4d9338510c686ffa0d91f06c00440028673f81a6c511fb5fa",
+      "content_hash": "blake3:b9a730608583c0d7a94e77388e85c152590149f8dfceefb0e4403804d39facb2",
       "mode": "0644"
     },
     ".hermes/plugins/scythe/skills/scythe/index.md": {
@@ -135,7 +135,7 @@
       "mode": "0644"
     },
     ".hermes/plugins/scythe/skills/scythe/references/lint-rules.md": {
-      "content_hash": "blake3:4dceb020b98e053f8ca26f268887466be9be6baa293eccb33701635da813f383",
+      "content_hash": "blake3:e6c020e7d11942af486464e044842a0a30ead146a3e0ffa1d3d163c1c2174ebc",
       "mode": "0644"
     },
     ".opencode/ai-rulez-bundle.json": {
@@ -151,7 +151,7 @@
       "mode": "0644"
     },
     ".opencode/skills/scythe/SKILL.md": {
-      "content_hash": "blake3:8c4f1202a5ea6fd4d9338510c686ffa0d91f06c00440028673f81a6c511fb5fa",
+      "content_hash": "blake3:b9a730608583c0d7a94e77388e85c152590149f8dfceefb0e4403804d39facb2",
       "mode": "0644"
     },
     ".opencode/skills/scythe/index.md": {
@@ -175,11 +175,11 @@
       "mode": "0644"
     },
     ".opencode/skills/scythe/references/lint-rules.md": {
-      "content_hash": "blake3:4dceb020b98e053f8ca26f268887466be9be6baa293eccb33701635da813f383",
+      "content_hash": "blake3:e6c020e7d11942af486464e044842a0a30ead146a3e0ffa1d3d163c1c2174ebc",
       "mode": "0644"
     },
     ".pi/skills/scythe/SKILL.md": {
-      "content_hash": "blake3:8c4f1202a5ea6fd4d9338510c686ffa0d91f06c00440028673f81a6c511fb5fa",
+      "content_hash": "blake3:b9a730608583c0d7a94e77388e85c152590149f8dfceefb0e4403804d39facb2",
       "mode": "0644"
     },
     ".pi/skills/scythe/index.md": {
@@ -203,7 +203,7 @@
       "mode": "0644"
     },
     ".pi/skills/scythe/references/lint-rules.md": {
-      "content_hash": "blake3:4dceb020b98e053f8ca26f268887466be9be6baa293eccb33701635da813f383",
+      "content_hash": "blake3:e6c020e7d11942af486464e044842a0a30ead146a3e0ffa1d3d163c1c2174ebc",
       "mode": "0644"
     },
     "assets/GEMINI.md": {
@@ -231,7 +231,7 @@
       "mode": "0644"
     },
     "skills/scythe/SKILL.md": {
-      "content_hash": "blake3:8c4f1202a5ea6fd4d9338510c686ffa0d91f06c00440028673f81a6c511fb5fa",
+      "content_hash": "blake3:b9a730608583c0d7a94e77388e85c152590149f8dfceefb0e4403804d39facb2",
       "mode": "0644"
     },
     "skills/scythe/index.md": {
@@ -255,7 +255,7 @@
       "mode": "0644"
     },
     "skills/scythe/references/lint-rules.md": {
-      "content_hash": "blake3:4dceb020b98e053f8ca26f268887466be9be6baa293eccb33701635da813f383",
+      "content_hash": "blake3:e6c020e7d11942af486464e044842a0a30ead146a3e0ffa1d3d163c1c2174ebc",
       "mode": "0644"
     }
   },

@@ -5,10 +5,10 @@
 //! `CONCURRENTLY` modifier. Emits a hit with bindings `index` (or `<unnamed>`)
 //! and `table`.
 //!
-//! Migration-safety motivation: non-concurrent index creation takes an
-//! `ACCESS EXCLUSIVE` lock on the table for the duration of the build,
-//! blocking reads and writes. Always use `CREATE INDEX CONCURRENTLY` in
-//! production migrations.
+//! Migration-safety motivation: non-concurrent index creation takes a `SHARE`
+//! lock on the table for the duration of the build, blocking writes (reads
+//! still run). Always use `CREATE INDEX CONCURRENTLY` in production
+//! migrations.
 //!
 //! An index on a table created earlier in the same file is exempt: the table is
 //! new, so it holds no rows from before the migration and no deployed code
@@ -26,6 +26,8 @@ use sqlparser::ast::Statement;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
+/// SC-MIG03: a hit for each `CREATE INDEX` without `CONCURRENTLY` on a table
+/// the file did not create.
 pub fn match_create_index_concurrency(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     let Statement::CreateIndex(idx) = ctx.stmt else {
         return Vec::new();

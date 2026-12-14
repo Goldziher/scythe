@@ -60,7 +60,7 @@ use scythe_core::{SqlDialect, code_byte_mask};
 const ANNOTATION_PREFIX: &str = "-- scythe-audit: ignore[";
 
 /// Set of per-statement rule-ID suppressions parsed from inline annotations.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SuppressionSet {
     /// Map: 0-based statement index (in file order) → set of suppressed rule IDs.
     by_statement: AHashMap<usize, AHashSet<String>>,

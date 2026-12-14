@@ -215,6 +215,8 @@ mod tests {
             "data_change_mixed_with_ddl",
             "set_not_null_on_existing_column",
             "volatile_default_table_rewrite",
+            "require_lock_timeout",
+            "blocking_maintenance_statement",
         ];
         for name in &expected {
             assert!(reg.get(name).is_some(), "canonical registry missing matcher: {name}");

@@ -15,7 +15,7 @@
 //! [`crate::registry::default_registry`] — same reasoning as
 //! [`crate::rules::provenance`]: putting them in the default registry would
 //! have `scythe lint` advertise rules it can never emit through
-//! `check_query`/`check_catalog`, and would move the documented "70 built-in
+//! `check_query`/`check_catalog`, and would move the documented "76 built-in
 //! rules" figure.
 //!
 //! Where each one fires:
@@ -101,7 +101,7 @@ impl LintRule for UnanalyzableQuery {
 }
 
 /// `SC-PARSE04` — a PostgreSQL maintenance statement (`REINDEX`, `CLUSTER`,
-/// `DO`, `CREATE PUBLICATION`, `VACUUM` with an option list) that the SQL
+/// `DO`, `CREATE PUBLICATION`, `DROP INDEX CONCURRENTLY`, `VACUUM` with an option list) that the SQL
 /// parser has no grammar for, so `scythe audit` kept it as source text and the
 /// built-in rules never examined it.
 ///
@@ -128,7 +128,7 @@ impl LintRule for UnanalysedStatement {
     }
     fn description(&self) -> &'static str {
         "A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading \
-         keywords and not examined by built-in rules"
+         keywords and has no parse tree: only the rules that read statement text examine it"
     }
 }
 

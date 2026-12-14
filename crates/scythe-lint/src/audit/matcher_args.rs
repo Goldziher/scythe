@@ -142,6 +142,14 @@ const REQUIREMENTS: &[(&str, Requirement)] = &[
         },
     ),
     (
+        "blocking_maintenance_statement",
+        Requirement::AnyKeyIntersects {
+            keys: &[("kinds", Shape::List)],
+            allowed: super::matchers::blocking_maintenance_statement::RECOGNIZED_KINDS,
+            case_insensitive: true,
+        },
+    ),
+    (
         "volatile_default_table_rewrite",
         Requirement::All(&[
             Requirement::AllNonEmptyLists(&["functions"]),
@@ -318,13 +326,14 @@ mod tests {
     /// declare a requirement or be a deliberate omission, and a requirement
     /// cannot be dropped without the deletion being visible.
     #[test]
-    fn matchers_with_declared_requirements_are_exactly_these_twelve() {
+    fn matchers_with_declared_requirements_are_exactly_these_thirteen() {
         let mut declared: Vec<&str> = REQUIREMENTS.iter().map(|(name, _)| *name).collect();
         declared.sort_unstable();
         assert_eq!(
             declared,
             vec![
                 "add_constraint_without_using_index",
+                "blocking_maintenance_statement",
                 "column_type_disallowed",
                 "drop_statement",
                 "function_name_in_set",
@@ -543,5 +552,23 @@ attribute = "superuser"
             validate_matcher_args("add_constraint_without_using_index", &table(r#"kinds = ["check"]"#)).is_err(),
             "the matcher only inspects UNIQUE and PRIMARY KEY constraints"
         );
+    }
+
+    #[test]
+    fn blocking_maintenance_kinds_are_restricted_to_the_ones_the_matcher_reads() {
+        assert_eq!(
+            validate_matcher_args("blocking_maintenance_statement", &table(r#"kinds = ["drop_index"]"#)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_matcher_args("blocking_maintenance_statement", &table(r#"kinds = ["REINDEX"]"#)),
+            Ok(())
+        );
+        for args in [r#"kinds = ["create_index"]"#, "kinds = []", ""] {
+            assert!(
+                validate_matcher_args("blocking_maintenance_statement", &table(args)).is_err(),
+                "{args}"
+            );
+        }
     }
 }

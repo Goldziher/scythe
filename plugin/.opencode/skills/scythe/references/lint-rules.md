@@ -1,19 +1,19 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:4dceb020b98e053f8ca26f268887466be9be6baa293eccb33701635da813f383
-Source-Hash: blake3:a03c093c6498e78f8d2e8a07657ed2af801adbe72f48015f496fc7f92760b306
+Content-Hash: blake3:e6c020e7d11942af486464e044842a0a30ead146a3e0ffa1d3d163c1c2174ebc
+Source-Hash: blake3:f79db3c36662c667d3d9c06f63e3b657488e26ad21047de4208119c57bafb4e5
 Schema-Version: v1
 -->
 
 # Lint Rules Reference
 
-Scythe has 25 built-in lint rules and 45 audit rules (70 built-in), plus sqruff's 69 style rules via integration. The 45 audit rules are 14 `SC-SEC`, 3 `SC-RLS`, 27 `SC-MIG` and 1 `SC-CHK`.
+Scythe has 25 built-in lint rules and 51 audit rules (76 built-in), plus sqruff's 69 style rules via integration. The 51 audit rules are 14 `SC-SEC`, 3 `SC-RLS`, 33 `SC-MIG` and 1 `SC-CHK`.
 
-The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 70. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 76. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
-did not examine a PostgreSQL maintenance statement) are also not counted in the 70: they are not produced
+has no parse tree for a PostgreSQL maintenance statement such as `REINDEX` or `DROP INDEX CONCURRENTLY`; only the rules that read statement text, SC-MIG20, SC-MIG22 and SC-MIG28 to SC-MIG32, examine it) are also not counted in the 76: they are not produced
 through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
 instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
 `SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
