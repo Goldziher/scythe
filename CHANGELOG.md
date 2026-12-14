@@ -553,6 +553,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Every pass that reads SQL text uses the dialect-aware lexer of `scythe_core::sql_scan`, with no
+  hand-written quote or comment scanners left (issue #374). `scythe_core::sql_split::split_sql_statements`
+  splits a script into statements (text, byte range, 1-based start line and keywords) under a dialect's
+  rules, and reports a string, quoted identifier, block comment or dollar-quoted body that is never closed;
+  `scythe migrate run` splits migration files with it. `scythe_core::sql_scan::continues_word` and
+  `continues_word_char` are public. `IDENTITY(seed, step)` stripping, leading-comment skipping and the
+  `NOT NULL` search of `CREATE DOMAIN` now also skip dollar-quoted bodies, nested block comments and
+  `E'...'` strings, and the cluster-scope gate reads dollar-quoted literals of a dynamic statement too.
+
 - `scythe audit --list-rules` and `--explain` now also cover the parse rules audit
   emits, `SC-PARSE01` and `SC-PARSE04` (category `parse`), so the listing grows by
   those two rules. `SC-PARSE02` is not listed: audit never runs the analyzer.
