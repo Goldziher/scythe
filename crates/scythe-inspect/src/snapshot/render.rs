@@ -499,7 +499,7 @@ ALTER TABLE public.orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) RE
             ],
             enums: vec![EnumType {
                 name: named("public", "order_status"),
-                labels: vec!["'new'".to_string(), "'it''s done'".to_string(), "E'a\\\\b'".to_string()],
+                labels: vec!["'new'".to_string(), "'it''s done'".to_string(), "'a\\b'".to_string()],
             }],
             domains: vec![Domain {
                 name: named("public", "positive_int"),
@@ -552,7 +552,7 @@ CREATE TYPE public.address AS (
     zip character varying(10)
 );
 
-CREATE TYPE public.order_status AS ENUM ('new', 'it''s done', E'a\\\\b');
+CREATE TYPE public.order_status AS ENUM ('new', 'it''s done', 'a\\b');
 
 CREATE DOMAIN public.positive_int AS integer DEFAULT 1 NOT NULL CONSTRAINT positive_int_check CHECK ((VALUE > 0));
 

@@ -9,11 +9,12 @@ schema_version = 1
 # Optional per-check keys beyond the SQL: `params` (settings bound to $1, $2, …),
 # `source` (a shared row source, loaded once per run and bound as the next
 # parameter after `params`, as a `text[]` of JSON documents),
-# `requires_extension` (skip silently when it is not installed) and `analyzer`
+# `requires_extension` (skip, and report the skip as a note, when it is not installed) and `analyzer`
 # (a Rust row analyzer that keeps only the rows that are findings).
 #
 # A result column named `finding_severity` (`warn` or `error`) lowers the
-# severity of that row's finding; it never raises it.
+# severity of that row's finding; it never raises it. Only the PostgreSQL driver
+# reads it, so a check that lists another engine may not project it.
 #
 # A message or remediation that shows SQL names its objects through columns
 # the query quotes itself (`format('%I.%I', ...)`, `quote_ident(...)`), named

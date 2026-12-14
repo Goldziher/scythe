@@ -182,3 +182,78 @@ fn check_reads_only_the_up_files_of_updown_migrations_when_the_format_is_set() {
         stderr(&without_format)
     );
 }
+
+#[test]
+fn explicit_file_audit_ignores_the_down_section_of_a_dbmate_migration() {
+    let project = TempDir::new().unwrap();
+    write_project(
+        project.path(),
+        "migration_format = \"dbmate\"\n",
+        &[("1_widgets.sql", DBMATE_WITH_RISKY_DOWN)],
+    );
+
+    let output = run(
+        "audit",
+        &["--format", "json", "migrations/1_widgets.sql"],
+        project.path(),
+    );
+
+    assert_eq!(migration_findings(&output), vec![], "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn explicit_file_audit_reports_a_goose_up_finding_on_its_line_in_the_original_file() {
+    let project = TempDir::new().unwrap();
+    write_project(
+        project.path(),
+        "migration_format = \"goose\"\n",
+        &[(
+            "1_widgets.sql",
+            "-- header comment\n-- +goose Up\n\nGRANT ALL ON widgets TO PUBLIC;\n-- +goose Down\nGRANT ALL ON widgets TO PUBLIC;\n",
+        )],
+    );
+
+    let output = run(
+        "audit",
+        &["--format", "json", "migrations/1_widgets.sql"],
+        project.path(),
+    );
+
+    let findings = migration_findings(&output);
+    assert!(
+        findings
+            .iter()
+            .any(|(rule, line)| rule == "SC-SEC02" && *line == Some(4)),
+        "the up GRANT is on line 4; findings: {findings:?}"
+    );
+    assert!(
+        findings.iter().all(|(_, line)| *line != Some(6)),
+        "the down GRANT on line 6 is not audited; findings: {findings:?}"
+    );
+}
+
+#[test]
+fn explicit_file_audit_does_not_treat_an_updown_down_file_as_a_block_migration() {
+    let project = TempDir::new().unwrap();
+    write_project(
+        project.path(),
+        "migration_format = \"updown\"\n",
+        &[
+            ("1_widgets.up.sql", "CREATE TABLE widgets (id bigint NOT NULL);\n"),
+            ("1_widgets.down.sql", "DROP TABLE widgets;\n"),
+        ],
+    );
+
+    let output = run(
+        "audit",
+        &["--format", "json", "migrations/1_widgets.down.sql"],
+        project.path(),
+    );
+
+    assert!(output.status.code().is_some(), "stderr: {}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("migration_format"),
+        "the down file is read as a plain input; stderr: {}",
+        stderr(&output)
+    );
+}

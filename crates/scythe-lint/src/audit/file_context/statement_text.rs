@@ -78,7 +78,9 @@ pub(super) enum UnparsedEffect {
     /// It may have changed the search path or the `lock_timeout`: it sets a
     /// parameter or runs code the audit cannot read (`SET`, `RESET`, `DISCARD`,
     /// `CALL`, `EXECUTE`, a `DO` block that names `search_path`, `lock_timeout`,
-    /// `set_config`, `EXECUTE` or `RESET`), or its text calls `set_config`.
+    /// `set_config`, `EXECUTE` or `RESET`), or its text calls `set_config`. Code
+    /// the audit cannot read may also have put rows into any table the file
+    /// created so far.
     SearchPathMayChange,
     /// `ALTER TABLE table SET SCHEMA schema`, read exactly.
     MovesTable { table: ObjectKey, schema: String },

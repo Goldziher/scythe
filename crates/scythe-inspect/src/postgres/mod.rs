@@ -224,6 +224,7 @@ impl DbDriver for PostgresDriver {
     }
 
     async fn run_all(&mut self) -> Result<Vec<Finding>, InspectError> {
+        self.skipped.clear();
         let client = self
             .client
             .as_ref()
@@ -245,6 +246,10 @@ impl DbDriver for PostgresDriver {
         let mut state = runner::RunState::default();
 
         for spec in self.registry.for_engine("postgres") {
+            if !settings.runs(spec) {
+                continue;
+            }
+
             if let Some(min_major) = spec.min_pg_version
                 && pg_version < min_major.saturating_mul(10_000)
             {
@@ -255,10 +260,6 @@ impl DbDriver for PostgresDriver {
                         pg_version / 10_000
                     ),
                 );
-                continue;
-            }
-
-            if !settings.runs(spec) {
                 continue;
             }
 

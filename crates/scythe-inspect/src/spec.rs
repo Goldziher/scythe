@@ -153,8 +153,9 @@ pub struct CheckSpec {
     /// An extension the check's SQL calls into.
     ///
     /// The check runs only when `pg_extension` lists it. When it is absent the
-    /// check is skipped silently — scythe never installs an extension — instead
-    /// of failing on the missing function. Read by the PostgreSQL driver only.
+    /// check is skipped — scythe never installs an extension — instead of
+    /// failing on the missing function, and the skip is reported as a note, not
+    /// as a finding. Read by the PostgreSQL driver only.
     #[serde(default)]
     pub requires_extension: Option<String>,
 
@@ -272,7 +273,7 @@ fn is_extension_name(name: &str) -> bool {
 /// the analyzer, and say nothing.
 pub fn validate_runtime_references(spec: &CheckSpec) -> Result<(), SpecValidationError> {
     if spec.engines.iter().any(|engine| engine != "postgres")
-        && let Some(key) = postgres_only_key(spec)
+        && let Some(key) = postgres_only_key(spec).or_else(|| projects_row_severity(spec).then_some(ROW_SEVERITY_KEY))
     {
         return Err(SpecValidationError::PostgresOnlyKey {
             check_id: spec.id.clone(),
@@ -319,6 +320,18 @@ pub fn validate_runtime_references(spec: &CheckSpec) -> Result<(), SpecValidatio
         });
     }
     Ok(())
+}
+
+// The result column the PostgreSQL driver reads as a row's severity.
+const ROW_SEVERITY_KEY: &str = "finding_severity";
+
+// Whether the SQL projects the row-severity column, which only the PostgreSQL
+// driver honours.
+fn projects_row_severity(spec: &CheckSpec) -> bool {
+    sql_projection(spec)
+        .ok()
+        .flatten()
+        .is_some_and(|columns| columns.iter().any(|column| column == ROW_SEVERITY_KEY))
 }
 
 /// The first key `spec` sets that only the PostgreSQL driver reads.
@@ -871,6 +884,21 @@ sql         = "SELECT 1 AS x"
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_runtime_references_rejects_row_severity_column_on_other_engines() {
+        let sql = "SELECT 1 AS x, 'error' AS finding_severity";
+        let mut spec = make_spec("USER-INS-001", "msg {x}", sql);
+        spec.engines = vec!["mysql".to_string()];
+        let error = validate_runtime_references(&spec).expect_err("finding_severity on mysql");
+        assert_eq!(
+            error.to_string(),
+            "check \"USER-INS-001\": `finding_severity` is read by the PostgreSQL driver only, so a check that lists any other engine cannot set it"
+        );
+
+        spec.engines = vec!["postgres".to_string()];
+        assert!(validate_runtime_references(&spec).is_ok());
     }
 
     #[test]

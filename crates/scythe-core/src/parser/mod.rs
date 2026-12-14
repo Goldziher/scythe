@@ -2,7 +2,7 @@ use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::sql_scan::{LexOptions, code_mask, code_tokens, is_word_byte};
+use crate::sql_scan::{LexOptions, SqlSpanKind, Token, TokenKind, code_mask, code_tokens, is_word_byte, tokenize_sql};
 use crate::variants::{self, VariantSpec};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -850,57 +850,53 @@ pub fn parse_sql_statement(
 /// we lift it out for the parser and let the caller keep the original SQL
 /// for codegen + runtime, where Postgres validates it.
 fn strip_conflict_target_where(sql: &str) -> String {
-    let mask = code_mask(sql, LexOptions::POSTGRESQL);
-    let mask_bytes = mask.as_bytes();
-    let bytes = sql.as_bytes();
-    let mut search_from = 0;
+    let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
+    let is_symbol =
+        |token: &Token, symbol: char| token.kind == TokenKind::Symbol && sql[token.span.clone()].starts_with(symbol);
     let mut result = String::with_capacity(sql.len());
     let mut last = 0;
-    while let Some(rel) = find_keyword(&mask[search_from..], "ON CONFLICT") {
-        let on_conflict_pos = search_from + rel;
-        let after_on_conflict = on_conflict_pos + "ON CONFLICT".len();
-        let mut idx = after_on_conflict;
-        while idx < mask_bytes.len() && mask_bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx >= mask_bytes.len() || mask_bytes[idx] != b'(' {
-            search_from = after_on_conflict;
+    let mut index = 0;
+    while index + 2 < tokens.len() {
+        let opens_target = tokens[index].is_keyword(sql, "ON")
+            && tokens[index + 1].is_keyword(sql, "CONFLICT")
+            && is_symbol(&tokens[index + 2], '(');
+        if !opens_target {
+            index += 1;
             continue;
         }
         let mut depth = 0i32;
-        let mut close = idx;
-        while close < mask_bytes.len() {
-            match mask_bytes[close] {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
+        let mut close = None;
+        for (offset, token) in tokens[index + 2..].iter().enumerate() {
+            if is_symbol(token, '(') {
+                depth += 1;
+            } else if is_symbol(token, ')') {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(index + 2 + offset);
+                    break;
                 }
-                _ => {}
             }
-            close += 1;
         }
-        if depth != 0 {
+        let Some(close) = close else {
             return sql.to_string();
-        }
-        let mut after_cols = close + 1;
-        while after_cols < mask_bytes.len() && mask_bytes[after_cols].is_ascii_whitespace() {
-            after_cols += 1;
-        }
-        if mask[after_cols..].starts_with("WHERE")
-            && let Some(do_rel) = find_keyword(&mask[after_cols + "WHERE".len()..], "DO")
+        };
+        let where_index = close + 1;
+        if tokens
+            .get(where_index)
+            .is_some_and(|token| token.is_keyword(sql, "WHERE"))
+            && let Some(do_offset) = tokens[where_index + 1..]
+                .iter()
+                .position(|token| token.is_keyword(sql, "DO"))
         {
-            let do_abs = after_cols + "WHERE".len() + do_rel;
-            result.push_str(std::str::from_utf8(&bytes[last..after_cols]).unwrap_or(""));
-            last = do_abs;
-            search_from = do_abs;
+            let do_index = where_index + 1 + do_offset;
+            result.push_str(&sql[last..tokens[where_index].span.start]);
+            last = tokens[do_index].span.start;
+            index = do_index;
             continue;
         }
-        search_from = close + 1;
+        index = where_index;
     }
-    result.push_str(std::str::from_utf8(&bytes[last..]).unwrap_or(""));
+    result.push_str(&sql[last..]);
     result
 }
 
@@ -947,29 +943,54 @@ fn find_keyword(haystack: &str, keyword: &str) -> Option<usize> {
 /// treats Oracle and PostgreSQL identically as "`$N`-style" dialects.
 fn preprocess_oracle_sql(sql: &str) -> String {
     let sql = strip_returning_into(sql);
+    rewrite_placeholders(&sql, SqlDialect::Oracle, oracle_placeholder_prefix)
+}
 
+// The length of the `:` before the digits of an Oracle `:N` placeholder at
+// the start of `code`, or 0 when `code` does not start one.
+fn oracle_placeholder_prefix(code: &[u8]) -> usize {
+    match code {
+        [b':', digit, ..] if digit.is_ascii_digit() => 1,
+        _ => 0,
+    }
+}
+
+// The length of the `@p` before the digits of an MSSQL `@pN` placeholder at
+// the start of `code`, or 0 when `code` does not start one.
+fn mssql_placeholder_prefix(code: &[u8]) -> usize {
+    match code {
+        [b'@', b'p' | b'P', digit, ..] if digit.is_ascii_digit() => 2,
+        _ => 0,
+    }
+}
+
+// Rewrite each positional placeholder in the code of `sql` to `$N`.
+// `prefix_len` gives the length of a placeholder's non-digit prefix at a
+// position, or 0 when none starts there. Strings, quoted identifiers and
+// comments are copied unchanged.
+fn rewrite_placeholders(sql: &str, dialect: SqlDialect, prefix_len: fn(&[u8]) -> usize) -> String {
     let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            result.push(ch);
-            while let Some(inner) = chars.next() {
-                result.push(inner);
-                if inner == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        result.push(chars.next().unwrap());
-                    } else {
-                        break;
-                    }
-                }
+    for (kind, text) in tokenize_sql(sql, dialect) {
+        if kind != SqlSpanKind::Code {
+            result.push_str(&text);
+            continue;
+        }
+        let bytes = text.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            let prefix = prefix_len(&bytes[index..]);
+            if prefix == 0 {
+                let next = text[index..].chars().next().map_or(1, char::len_utf8);
+                result.push_str(&text[index..index + next]);
+                index += next;
+                continue;
             }
-        } else if ch == ':' && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
             result.push('$');
-            while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                result.push(chars.next().unwrap());
+            index += prefix;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                result.push(bytes[index] as char);
+                index += 1;
             }
-        } else {
-            result.push(ch);
         }
     }
     result
@@ -985,38 +1006,7 @@ fn preprocess_oracle_sql(sql: &str) -> String {
 /// start, so `@p1` would otherwise become an identifier rather than a
 /// `Placeholder` token.
 fn convert_mssql_placeholders(sql: &str) -> String {
-    let mut result = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            result.push(ch);
-            while let Some(inner) = chars.next() {
-                result.push(inner);
-                if inner == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        result.push(chars.next().unwrap());
-                    } else {
-                        break;
-                    }
-                }
-            }
-        } else if ch == '@' && chars.peek().is_some_and(|c| *c == 'p' || *c == 'P') {
-            let mut lookahead = chars.clone();
-            lookahead.next();
-            if lookahead.peek().is_some_and(|c| c.is_ascii_digit()) {
-                chars.next();
-                result.push('$');
-                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    result.push(chars.next().unwrap());
-                }
-            } else {
-                result.push(ch);
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
+    rewrite_placeholders(sql, SqlDialect::MsSql, mssql_placeholder_prefix)
 }
 
 /// Preprocess MSSQL SQL before parsing:
@@ -1035,70 +1025,32 @@ fn preprocess_mssql_sql(sql: &str) -> String {
 /// becomes:
 ///   INSERT INTO table (cols) VALUES (...) RETURNING col1, col2, ...
 fn strip_and_convert_mssql_output(sql: &str) -> String {
-    let upper = sql.to_uppercase();
-
-    if !upper.contains("INSERT") || !upper.contains("OUTPUT") {
+    let tokens = code_tokens(sql, LexOptions::for_dialect(&SqlDialect::MsSql));
+    let Some(output) = tokens.iter().position(|token| token.is_keyword(sql, "OUTPUT")) else {
+        return sql.to_string();
+    };
+    if !tokens[..output].iter().any(|token| token.is_keyword(sql, "INSERT")) {
         return sql.to_string();
     }
-
-    if let Some(output_pos) = find_word_position(&upper, "OUTPUT") {
-        let before_output = &upper[..output_pos];
-        if !before_output.contains("INSERT") {
-            return sql.to_string();
-        }
-
-        let after_output = &upper[output_pos + "OUTPUT".len()..];
-        if let Some(values_offset) = find_word_position(after_output, "VALUES") {
-            let values_pos = output_pos + "OUTPUT".len() + values_offset;
-
-            let output_cols_str = &sql[output_pos + "OUTPUT".len()..values_pos];
-
-            let cols = parse_inserted_columns(output_cols_str);
-
-            if !cols.is_empty() {
-                let before_output_sql = sql[..output_pos].trim_end();
-                let after_values = sql[values_pos..].trim_end();
-                let (values_body, trailing) = if let Some(stripped) = after_values.strip_suffix(';') {
-                    (stripped, ";")
-                } else {
-                    (after_values, "")
-                };
-
-                return format!("{}\n{} RETURNING {}{}", before_output_sql, values_body, cols, trailing);
-            }
-        }
+    let Some(values) = tokens[output + 1..]
+        .iter()
+        .find(|token| token.is_keyword(sql, "VALUES"))
+    else {
+        return sql.to_string();
+    };
+    let output_pos = tokens[output].span.start;
+    let values_pos = values.span.start;
+    let cols = parse_inserted_columns(&sql[tokens[output].span.end..values_pos]);
+    if cols.is_empty() {
+        return sql.to_string();
     }
-
-    sql.to_string()
-}
-
-/// Find the position of a word (case-insensitive) in the text.
-/// The word must be a separate word, not part of another identifier.
-fn find_word_position(text: &str, word: &str) -> Option<usize> {
-    let mut pos = 0;
-    let word_len = word.len();
-    while let Some(idx) = text[pos..].find(word) {
-        let abs_idx = pos + idx;
-
-        let before_ok = abs_idx == 0
-            || !text
-                .as_bytes()
-                .get(abs_idx - 1)
-                .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
-
-        let after_idx = abs_idx + word_len;
-        let after_ok = after_idx >= text.len()
-            || !text
-                .as_bytes()
-                .get(after_idx)
-                .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
-
-        if before_ok && after_ok {
-            return Some(abs_idx);
-        }
-        pos = abs_idx + 1;
-    }
-    None
+    let before_output_sql = sql[..output_pos].trim_end();
+    let after_values = sql[values_pos..].trim_end();
+    let (values_body, trailing) = match after_values.strip_suffix(';') {
+        Some(stripped) => (stripped, ";"),
+        None => (after_values, ""),
+    };
+    format!("{}\n{} RETURNING {}{}", before_output_sql, values_body, cols, trailing)
 }
 
 /// Parse INSERTED.col1, INSERTED.col2, ... and extract column names as "col1, col2, ..."
@@ -1126,16 +1078,17 @@ fn parse_inserted_columns(output_str: &str) -> String {
 
 /// Strip the `INTO :N, :N, ...` suffix from an Oracle `RETURNING ... INTO` clause.
 fn strip_returning_into(sql: &str) -> String {
-    let upper = sql.to_uppercase();
-    if let Some(ret_pos) = upper.rfind("RETURNING") {
-        let after_returning = &upper[ret_pos + "RETURNING".len()..];
-        if let Some(into_offset) = after_returning.find("INTO") {
-            let into_pos = ret_pos + "RETURNING".len() + into_offset;
-            let trimmed = sql[..into_pos].trim_end();
-            return trimmed.to_string();
-        }
+    let tokens = code_tokens(sql, LexOptions::for_dialect(&SqlDialect::Oracle));
+    let Some(returning) = tokens.iter().rposition(|token| token.is_keyword(sql, "RETURNING")) else {
+        return sql.to_string();
+    };
+    match tokens[returning + 1..]
+        .iter()
+        .find(|token| token.is_keyword(sql, "INTO"))
+    {
+        Some(into) => sql[..into.span.start].trim_end().to_string(),
+        None => sql.to_string(),
     }
-    sql.to_string()
 }
 
 #[cfg(test)]
@@ -2185,6 +2138,94 @@ SELECT id FROM users WHERE id = $1";
             (
                 "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE do$x IS NULL DO NOTHING",
                 "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(strip_conflict_target_where(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_oracle_placeholders_ignore_comments_and_quoted_identifiers() {
+        let cases = [
+            (
+                "-- @name Q\n-- don't filter archived\nSELECT id FROM t WHERE a = :1 AND b = :2",
+                "-- @name Q\n-- don't filter archived\nSELECT id FROM t WHERE a = $1 AND b = $2",
+            ),
+            (
+                "SELECT /* :1 */ id FROM t WHERE a = :1",
+                "SELECT /* :1 */ id FROM t WHERE a = $1",
+            ),
+            (
+                r#"SELECT "col:1" FROM t WHERE a = :1"#,
+                r#"SELECT "col:1" FROM t WHERE a = $1"#,
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(preprocess_oracle_sql(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_mssql_placeholders_ignore_comments_and_quoted_identifiers() {
+        let cases = [
+            (
+                "-- don't filter archived\nSELECT id FROM t WHERE a = @p1 AND b = @p2",
+                "-- don't filter archived\nSELECT id FROM t WHERE a = $1 AND b = $2",
+            ),
+            (
+                "SELECT /* @p1 */ id FROM t WHERE a = @p1",
+                "SELECT /* @p1 */ id FROM t WHERE a = $1",
+            ),
+            (
+                "SELECT [a@p1] FROM t WHERE a = @p1",
+                "SELECT [a@p1] FROM t WHERE a = $1",
+            ),
+            (
+                r#"SELECT "a@p1" FROM t WHERE a = @p1"#,
+                r#"SELECT "a@p1" FROM t WHERE a = $1"#,
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(preprocess_mssql_sql(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_oracle_returning_into_needs_the_into_word() {
+        assert_eq!(
+            preprocess_oracle_sql("INSERT INTO t (a) VALUES (:1) RETURNING id, printout"),
+            "INSERT INTO t (a) VALUES ($1) RETURNING id, printout"
+        );
+        assert_eq!(
+            preprocess_oracle_sql("INSERT INTO t (a) VALUES (:1) RETURNING id, printout INTO :2, :3"),
+            "INSERT INTO t (a) VALUES ($1) RETURNING id, printout"
+        );
+        assert_eq!(
+            preprocess_oracle_sql("-- RETURNING x INTO\nINSERT INTO t (a) VALUES (:1) RETURNING 'into' INTO :2"),
+            "-- RETURNING x INTO\nINSERT INTO t (a) VALUES ($1) RETURNING 'into'"
+        );
+    }
+
+    #[test]
+    fn test_mssql_output_survives_non_ascii_text_before_the_keyword() {
+        let sql = "-- Stra\u{df}e \u{131}\nINSERT INTO t (a) OUTPUT INSERTED.id VALUES (@p1)";
+        assert_eq!(
+            preprocess_mssql_sql(sql),
+            "-- Stra\u{df}e \u{131}\nINSERT INTO t (a)\nVALUES ($1) RETURNING id"
+        );
+    }
+
+    #[test]
+    fn test_conflict_target_where_tolerates_whitespace_and_comments_between_words() {
+        let cases = [
+            (
+                "INSERT INTO t (a) VALUES ($1) ON\n  CONFLICT (a) WHERE a > 0 DO NOTHING",
+                "INSERT INTO t (a) VALUES ($1) ON\n  CONFLICT (a) DO NOTHING",
+            ),
+            (
+                "INSERT INTO t (a) VALUES ($1) ON /* c */ CONFLICT\t(a) WHERE a > 0 DO NOTHING",
+                "INSERT INTO t (a) VALUES ($1) ON /* c */ CONFLICT\t(a) DO NOTHING",
             ),
         ];
         for (input, expected) in cases {

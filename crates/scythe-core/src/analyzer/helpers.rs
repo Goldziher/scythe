@@ -584,26 +584,19 @@ pub(super) fn is_placeholder_or_cast(expr: &Expr) -> bool {
     }
 }
 
-/// Functions that can return a value for a NULL argument, so a NULL placeholder
-/// passed to one does not make the call NULL. Every other function is taken to
-/// be strict, so the list is explicit, not exhaustive: a function that is not
-/// named here is assumed to return NULL for a NULL argument.
+/// Functions that can return a value for a NULL argument, on every dialect, so a
+/// NULL placeholder passed to one does not make the call NULL. Every other
+/// function is taken to be strict, so the list is explicit, not exhaustive: a
+/// function that is not named here is assumed to return NULL for a NULL argument.
 ///
-/// The `COALESCE` family, `concat`, `format`, `greatest` and `least` (which skip
-/// NULL arguments on PostgreSQL), the conditionals `if`, `iif` and `decode`, and
-/// the array and JSON builders, which store a NULL element instead of returning
-/// NULL.
-const NULL_ABSORBING_FUNCTIONS: [&str; 22] = [
+/// The `COALESCE` family, the conditionals `if`, `iif` and `decode`, and the array
+/// and JSON builders, which store a NULL element instead of returning NULL.
+const NULL_ABSORBING_FUNCTIONS: [&str; 17] = [
     "coalesce",
     "ifnull",
     "nvl",
     "nvl2",
     "isnull",
-    "concat",
-    "concat_ws",
-    "format",
-    "greatest",
-    "least",
     "if",
     "iif",
     "decode",
@@ -618,13 +611,21 @@ const NULL_ABSORBING_FUNCTIONS: [&str; 22] = [
     "json_array",
 ];
 
+/// Functions that skip a NULL argument everywhere except on MySQL and MariaDB,
+/// where they return NULL for one.
+const NULL_SKIPPING_FUNCTIONS: [&str; 4] = ["concat", "format", "greatest", "least"];
+
 /// Whether argument `index` of `function` (lowercase, possibly schema
-/// qualified: `pg_catalog.coalesce`) can turn a NULL into a value. `NULLIF(a,
-/// b)` is NULL when `a` is, so only `b` can.
-pub(super) fn absorbs_null_argument(function: &str, index: usize) -> bool {
+/// qualified: `pg_catalog.coalesce`) can turn a NULL into a value on `dialect`.
+/// `NULLIF(a, b)` is NULL when `a` is, so only `b` can; `CONCAT_WS` is NULL for
+/// a NULL separator, so only the values after it can.
+pub(super) fn absorbs_null_argument(function: &str, index: usize, dialect: SqlDialect) -> bool {
     match last_name_part(function) {
-        "nullif" => index > 0,
-        name => NULL_ABSORBING_FUNCTIONS.contains(&name),
+        "nullif" | "concat_ws" => index > 0,
+        name => {
+            NULL_ABSORBING_FUNCTIONS.contains(&name)
+                || (dialect != SqlDialect::MySQL && NULL_SKIPPING_FUNCTIONS.contains(&name))
+        }
     }
 }
 

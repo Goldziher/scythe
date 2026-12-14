@@ -18,6 +18,8 @@ on:
       - "crates/scythe-cli/src/commands/generate.rs"
       - "crates/scythe-cli/src/commands/inspect.rs"
       - "crates/scythe-cli/tests/lint_live.rs"
+      - "crates/scythe-cli/tests/migrate_runner_live.rs"
+      - "crates/scythe-cli/src/commands/migrate_run*"
       - "crates/scythe-cli/tests/check_mixed_engine_integration.rs"
       - ".github/workflows/inspect-live.yml"
   pull_request:
@@ -29,6 +31,8 @@ on:
       - "crates/scythe-cli/src/commands/generate.rs"
       - "crates/scythe-cli/src/commands/inspect.rs"
       - "crates/scythe-cli/tests/lint_live.rs"
+      - "crates/scythe-cli/tests/migrate_runner_live.rs"
+      - "crates/scythe-cli/src/commands/migrate_run*"
       - "crates/scythe-cli/tests/check_mixed_engine_integration.rs"
       - ".github/workflows/inspect-live.yml"
   workflow_dispatch:

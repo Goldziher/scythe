@@ -2041,7 +2041,7 @@ fn test_optional_unknown_position() {
 
 #[test]
 fn test_variants_declaration_not_used() {
-    // From: testing_data/errors/invalid_annotation/23_variants_declaration_not_used.json
+    // From: testing_data/errors/invalid_annotation/31_variants_declaration_not_used.json
     // "A @variants declaration whose marker is absent from the SQL is rejected"
     let schema_sql = &[
         "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
@@ -2107,7 +2107,7 @@ fn test_variants_declaration_not_used() {
 
 #[test]
 fn test_variants_marker_not_declared() {
-    // From: testing_data/errors/invalid_annotation/22_variants_marker_not_declared.json
+    // From: testing_data/errors/invalid_annotation/30_variants_marker_not_declared.json
     // "A {{marker}} with no @variants declaration is rejected"
     let schema_sql = &[
         "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
@@ -2173,7 +2173,7 @@ fn test_variants_marker_not_declared() {
 
 #[test]
 fn test_variants_option_with_punctuation() {
-    // From: testing_data/errors/invalid_annotation/25_variants_option_with_punctuation.json
+    // From: testing_data/errors/invalid_annotation/33_variants_option_with_punctuation.json
     // "A @variants option must be plain SQL words, never an expression"
     let schema_sql = &[
         "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
@@ -2239,7 +2239,7 @@ fn test_variants_option_with_punctuation() {
 
 #[test]
 fn test_variants_single_option() {
-    // From: testing_data/errors/invalid_annotation/24_variants_single_option.json
+    // From: testing_data/errors/invalid_annotation/32_variants_single_option.json
     // "A @variants declaration needs at least two options"
     let schema_sql = &[
         "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
@@ -2306,7 +2306,7 @@ fn test_variants_single_option() {
 
 #[test]
 fn test_variants_with_batch() {
-    // From: testing_data/errors/invalid_annotation/26_variants_with_batch.json
+    // From: testing_data/errors/invalid_annotation/34_variants_with_batch.json
     // "@variants cannot be combined with :batch"
     let schema_sql = &[
         "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",
@@ -2372,7 +2372,7 @@ fn test_variants_with_batch() {
 
 #[test]
 fn test_variants_with_optional() {
-    // From: testing_data/errors/invalid_annotation/27_variants_with_optional.json
+    // From: testing_data/errors/invalid_annotation/35_variants_with_optional.json
     // "@variants cannot be combined with @optional"
     let schema_sql = &[
         "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());",

@@ -4,8 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use scythe_core::dialect::SqlDialect;
 use sha2::{Digest, Sha256};
 
+use super::super::shared::{MigrationFormat, read_up_sql};
 use super::split::{SqlStatement, TransactionMode, split_statements, transaction_mode};
 
 // Leading characters of a checksum shown in human output.
@@ -145,15 +147,20 @@ pub fn checksum(content: &str) -> String {
 
 /// Read migration files in the given order (the order the schema globs
 /// resolved to). A path listed twice is read once; two different paths with
-/// the same file name are an error, since the name is the history key.
-pub fn load_migrations(paths: &[String]) -> Result<Vec<MigrationFile>, String> {
+/// the same file name are an error, since the name is the history key. Each
+/// file is reduced to the up part of its migration as `format` lays it out.
+pub fn load_migrations(
+    paths: &[String],
+    format: MigrationFormat,
+    dialect: &SqlDialect,
+) -> Result<Vec<MigrationFile>, String> {
     let mut files: Vec<MigrationFile> = Vec::new();
     let mut seen_paths: HashSet<&str> = HashSet::new();
     for path in paths {
         if !seen_paths.insert(path.as_str()) {
             continue;
         }
-        let file = read_migration(Path::new(path))?;
+        let file = read_migration(Path::new(path), format, dialect)?;
         if let Some(existing) = files.iter().find(|other| other.version == file.version) {
             return Err(format!(
                 "migration file name `{}` is used by both {} and {}; file names are the migration versions and must be unique",
@@ -167,14 +174,19 @@ pub fn load_migrations(paths: &[String]) -> Result<Vec<MigrationFile>, String> {
     Ok(files)
 }
 
-fn read_migration(path: &Path) -> Result<MigrationFile, String> {
+fn read_migration(path: &Path, format: MigrationFormat, dialect: &SqlDialect) -> Result<MigrationFile, String> {
     let version = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| format!("migration path `{}` has no file name", path.display()))?;
     let raw = std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read migration file `{}`: {error}", path.display()))?;
-    let sql = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+    let sql = read_up_sql(&raw, format, dialect).map_err(|error| {
+        format!(
+            "migration file `{}` (migration_format={format}): {error}",
+            path.display()
+        )
+    })?;
     Ok(MigrationFile {
         version,
         path: path.to_path_buf(),
@@ -303,6 +315,10 @@ pub fn render_plan(plan: &Plan<'_>) -> String {
 mod tests {
     use super::*;
 
+    fn load_plain(paths: &[String]) -> Result<Vec<MigrationFile>, String> {
+        load_migrations(paths, MigrationFormat::Plain, &SqlDialect::PostgreSQL)
+    }
+
     fn file(version: &str, sql: &str) -> MigrationFile {
         MigrationFile {
             version: version.to_string(),
@@ -351,7 +367,7 @@ mod tests {
             .map(|name| dir.path().join(name).display().to_string())
             .collect();
 
-        let files = load_migrations(&paths).unwrap();
+        let files = load_plain(&paths).unwrap();
 
         assert_eq!(
             files.iter().map(|f| f.version.as_str()).collect::<Vec<_>>(),
@@ -374,14 +390,14 @@ mod tests {
             })
             .collect();
 
-        let error = load_migrations(&paths).unwrap_err();
+        let error = load_plain(&paths).unwrap_err();
 
         assert!(error.contains("001_init.sql") && error.contains("unique"), "{error}");
     }
 
     #[test]
     fn load_reports_an_unreadable_file() {
-        let error = load_migrations(&["/nonexistent/001_init.sql".to_string()]).unwrap_err();
+        let error = load_plain(&["/nonexistent/001_init.sql".to_string()]).unwrap_err();
         assert!(error.contains("failed to read migration file"), "{error}");
     }
 
@@ -460,7 +476,7 @@ mod tests {
         std::fs::write(&header, "\u{feff}-- scythe:no-transaction\nSELECT 1;").unwrap();
         std::fs::write(&plain, "\u{feff}CREATE TABLE a (id int);").unwrap();
 
-        let files = load_migrations(&[header.display().to_string(), plain.display().to_string()]).unwrap();
+        let files = load_plain(&[header.display().to_string(), plain.display().to_string()]).unwrap();
 
         assert!(!files[0].sql.starts_with('\u{feff}'));
         assert_eq!(
@@ -547,5 +563,45 @@ mod tests {
         assert!(rendered.contains("changed   002.sql"), "{rendered}");
         assert!(rendered.contains("pending   003.sql"), "{rendered}");
         assert!(rendered.contains("missing   000.sql"), "{rendered}");
+    }
+
+    #[test]
+    fn load_keeps_only_the_up_section_of_a_section_format_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001_t.sql");
+        std::fs::write(
+            &path,
+            "-- migrate:up\nCREATE TABLE t (id int);\n-- migrate:down\nDROP TABLE t;\n",
+        )
+        .unwrap();
+
+        let files = load_migrations(
+            &[path.display().to_string()],
+            MigrationFormat::Dbmate,
+            &SqlDialect::PostgreSQL,
+        )
+        .unwrap();
+
+        assert!(files[0].sql.contains("CREATE TABLE t"), "{}", files[0].sql);
+        assert!(!files[0].sql.contains("DROP TABLE"), "{}", files[0].sql);
+    }
+
+    #[test]
+    fn load_reports_a_section_format_file_without_an_up_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("001_t.sql");
+        std::fs::write(&path, "CREATE TABLE t (id int);\n").unwrap();
+
+        let error = load_migrations(
+            &[path.display().to_string()],
+            MigrationFormat::Goose,
+            &SqlDialect::PostgreSQL,
+        )
+        .unwrap_err();
+
+        assert!(
+            error.contains("001_t.sql") && error.contains("migration_format=goose"),
+            "{error}"
+        );
     }
 }

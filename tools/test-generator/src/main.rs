@@ -225,35 +225,9 @@ fn generate_single_test(fixture: &Fixture) -> String {
 }
 
 /// The `let catalog = ...;` line for a query test, honouring the fixture's
-/// declared engine.
-///
-/// A fixture that declares no engine, or declares PostgreSQL, keeps the
-/// plain `Catalog::from_ddl` call this generator has always emitted — so
-/// adding engine awareness leaves every existing PostgreSQL fixture's
-/// generated test byte-identical.
-///
-/// Two axes, because `SqlDialect` collapses PostgreSQL-compatible engines
-/// onto one variant: the dialect drives parsing and type resolution, while
-/// `with_engine` carries the engine name that gates capabilities the dialect
-/// cannot express (Redshift parses as PostgreSQL but has no `json_agg`).
+/// declared engine through [`fixture_build_calls`].
 fn catalog_expr(fixture: &Fixture) -> String {
-    let Some(engine) = fixture.config.as_ref().and_then(|c| c.engine) else {
-        return "    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();\n".to_string();
-    };
-
-    let base = match engine.dialect_path() {
-        Some(dialect) => format!(
-            "scythe_core::catalog::Catalog::from_ddl_with_dialect(\n        schema_sql,\n        \
-             &scythe_core::dialect::SqlDialect::{dialect},\n    )\n    .unwrap()"
-        ),
-        None => "scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap()".to_string(),
-    };
-
-    if matches!(engine, fixture::Engine::Postgresql) {
-        format!("    let catalog = {base};\n")
-    } else {
-        format!("    let catalog = {base}.with_engine({:?});\n", engine.as_str())
-    }
+    format!("    let catalog = {}.unwrap();\n", fixture_build_calls(fixture).0)
 }
 
 fn generate_catalog_test(fixture: &Fixture, file_path: &str) -> String {
@@ -605,7 +579,7 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
 
     out.push_str(&format_schema_sql(&fixture.schema_sql));
 
-    out.push_str("    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();\n");
+    out.push_str(&catalog_expr(fixture));
     out.push_str("    let registry = scythe_lint::default_registry();\n");
     out.push_str("    let engine = scythe_lint::LintEngine::new(registry);\n");
     out.push_str("    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();\n\n");
@@ -622,8 +596,10 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
         // regression that breaks a fixture's SQL would silently turn a real
         // assertion into a no-op instead of failing the test that exists to
         // catch it. See #161.
-        out.push_str(
-            "    let query = scythe_core::parser::parse_query(query_sql).expect(\"fixture SQL must parse\");\n",
+        let _ = writeln!(
+            out,
+            "    let query = {}.expect(\"fixture SQL must parse\");",
+            fixture_build_calls(fixture).1
         );
         out.push_str(
             "    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect(\"fixture SQL must analyze\");\n",
@@ -634,7 +610,7 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
         out.push_str("        &analyzed,\n");
         out.push_str("        &catalog,\n");
         out.push_str("        &query.annotations,\n");
-        out.push_str("        scythe_core::dialect::SqlDialect::PostgreSQL,\n");
+        let _ = writeln!(out, "        {},", fixture_dialect_expr(fixture));
         out.push_str("    );\n");
         out.push_str("    _violations.extend(engine.check_query(&ctx));\n");
     }
@@ -671,6 +647,19 @@ fn generate_lint_test(fixture: &Fixture, file_path: &str) -> String {
     out
 }
 
+/// The `SqlDialect` path a fixture's SQL is parsed and linted with: the
+/// declared engine's dialect, PostgreSQL when none is declared or the engine
+/// parses as PostgreSQL.
+fn fixture_dialect_expr(fixture: &Fixture) -> String {
+    let dialect = fixture
+        .config
+        .as_ref()
+        .and_then(|c| c.engine)
+        .and_then(|engine| engine.dialect_path())
+        .unwrap_or("PostgreSQL");
+    format!("scythe_core::dialect::SqlDialect::{dialect}")
+}
+
 /// The fallible catalog build and query parse of a fixture test, honouring the
 /// fixture's declared engine the way [`catalog_expr`] does. A fixture that
 /// declares no engine, or PostgreSQL, keeps the plain `from_ddl` and
@@ -685,17 +674,14 @@ fn fixture_build_calls(fixture: &Fixture) -> (String, String) {
         return (plain_catalog, plain_parse);
     }
     let with_engine = format!(".map(|catalog| catalog.with_engine({:?}))", engine.as_str());
-    match engine.dialect_path() {
-        Some(dialect) => (
-            format!(
-                "scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::{dialect}){with_engine}"
-            ),
-            format!(
-                "scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::{dialect})"
-            ),
-        ),
-        None => (format!("{plain_catalog}{with_engine}"), plain_parse),
+    if engine.dialect_path().is_none() {
+        return (format!("{plain_catalog}{with_engine}"), plain_parse);
     }
+    let dialect = fixture_dialect_expr(fixture);
+    (
+        format!("scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &{dialect}){with_engine}"),
+        format!("scythe_core::parser::parse_query_with_dialect(query_sql, &{dialect})"),
+    )
 }
 
 fn generate_error_test(fixture: &Fixture, file_path: &str) -> String {
@@ -1124,6 +1110,36 @@ mod tests {
         ));
         assert!(generated.contains(r#"v.0.rule_id.contains("SC-MIG33")"#));
         assert!(!generated.contains("expected no lint violations"));
+    }
+
+    #[test]
+    fn lint_test_parses_and_lints_with_the_fixture_engine_dialect() {
+        let fixture = fixture_from_json(
+            r#"{
+                "name": "lint_mysql",
+                "description": "d",
+                "category": "lint/security",
+                "schema_sql": [],
+                "query_sql": "SELECT 1",
+                "config": { "engine": "mysql" },
+                "expected": { "success": true, "lint": { "violations": [] } },
+                "source": "original"
+            }"#,
+        );
+        let generated = generate_lint_test(&fixture, "f.json");
+        assert!(generated.contains("parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL)"));
+        assert!(
+            generated.contains("Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)")
+        );
+        assert!(generated.contains("        scythe_core::dialect::SqlDialect::MySQL,\n    );"));
+        assert!(!generated.contains("SqlDialect::PostgreSQL"));
+    }
+
+    #[test]
+    fn lint_test_without_an_engine_keeps_the_postgresql_defaults() {
+        let generated = generate_lint_test(&lint_fixture(r#"{ "violations": [] }"#), "f.json");
+        assert!(generated.contains("scythe_core::parser::parse_query(query_sql).expect(\"fixture SQL must parse\")"));
+        assert!(generated.contains("        scythe_core::dialect::SqlDialect::PostgreSQL,\n    );"));
     }
 
     #[test]

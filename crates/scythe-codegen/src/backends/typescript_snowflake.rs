@@ -1046,7 +1046,7 @@ impl TypescriptSnowflakeBackend {
 mod tests {
     use super::TypescriptSnowflakeBackend;
     use crate::backend_trait::CodegenBackend;
-    use crate::backends::test_support::id_param;
+    use crate::backends::test_support::{id_param, params_for};
     use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam, AnalyzedQuery, GroupByConfig};
     use scythe_core::parser::QueryCommand;
 
@@ -1133,7 +1133,7 @@ mod tests {
                 nullable: false,
                 ..Default::default()
             }];
-            aq.params = vec![];
+            aq.params = params_for(sql);
             aq.deprecated = None;
             aq.source_table = None;
             aq.composites = vec![];

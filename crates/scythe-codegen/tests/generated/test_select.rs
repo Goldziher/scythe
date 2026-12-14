@@ -2864,8 +2864,8 @@ fn test_sqlite_rowid() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::SQLite)
-            .unwrap()
-            .with_engine("sqlite");
+            .map(|catalog| catalog.with_engine("sqlite"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::SQLite).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();

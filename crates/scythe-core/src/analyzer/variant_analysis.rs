@@ -33,6 +33,7 @@ pub(super) fn analyze_variants(
             ))
             .in_query(&query.name));
         }
+        reconcile(&mut first, &other);
     }
     first.sql = template.sql.clone();
     first.variants = template.specs.clone();
@@ -58,6 +59,26 @@ fn analyze_combination(
         variants: None,
     };
     analyze_single(catalog, &combination).map_err(with_combination)
+}
+
+// Folds what `other` says beyond the shape into `first`, the analysis that is
+// returned: a parameter the combinations name differently (`{{col}} = $1` bound to
+// `email` or `handle`) takes the neutral name `p<N>`, a source table that differs
+// is dropped, and the weak parameters of every combination are kept.
+fn reconcile(first: &mut AnalyzedQuery, other: &AnalyzedQuery) {
+    for (param, other_param) in first.params.iter_mut().zip(&other.params) {
+        if param.name != other_param.name {
+            param.name = format!("p{}", param.position);
+        }
+    }
+    if first.source_table != other.source_table {
+        first.source_table = None;
+    }
+    for weak in &other.weak_params {
+        if !first.weak_params.contains(weak) {
+            first.weak_params.push(weak.clone());
+        }
+    }
 }
 
 // `error` as `query "name": variant (choice): message`, whether or not the
@@ -169,6 +190,29 @@ mod tests {
     }
 
     #[test]
+    fn a_parameter_named_differently_by_the_combinations_takes_a_neutral_name() {
+        let query = parse_query(
+            "-- @name Find\n-- @returns :many\n-- @variants col = email | handle\n\
+             SELECT id FROM users WHERE {{col}} = $1;",
+        )
+        .unwrap();
+        let analyzed = analyze(&catalog(), &query).unwrap();
+        assert_eq!(analyzed.params.len(), 1);
+        assert_eq!(analyzed.params[0].name, "p1");
+    }
+
+    #[test]
+    fn a_parameter_named_alike_by_every_combination_keeps_its_name() {
+        let query = parse_query(
+            "-- @name Find\n-- @returns :many\n-- @variants col = email | handle\n\
+             SELECT id FROM users WHERE {{col}} IS NOT NULL AND id = $1;",
+        )
+        .unwrap();
+        let analyzed = analyze(&catalog(), &query).unwrap();
+        assert_eq!(analyzed.params[0].name, "id");
+    }
+
+    #[test]
     fn the_parsed_statement_is_the_first_combination() {
         let query = parse_query(LIST_USERS).unwrap();
         assert_eq!(
@@ -209,19 +253,6 @@ mod tests {
             assert_eq!(error.message, format!("query \"Pick\": variant (col = a): {rest}"));
             assert_eq!(error.code, ErrorCode::SyntaxError);
         }
-    }
-
-    #[test]
-    fn parameter_names_may_differ_between_combinations_and_the_first_wins() {
-        let query = parse_query(
-            "-- @name Pick\n-- @returns :many\n-- @variants col = email | handle\n\
-             SELECT id FROM users WHERE {{col}} = $1;",
-        )
-        .unwrap();
-        let analyzed = analyze(&catalog(), &query).unwrap();
-        assert_eq!(analyzed.params.len(), 1);
-        assert_eq!(analyzed.params[0].name, "email");
-        assert_eq!(analyzed.params[0].neutral_type, "string");
     }
 
     #[test]

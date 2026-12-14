@@ -10,8 +10,8 @@ use scythe_lint::{SuppressionSet, emit_findings};
 use super::inspect::{build_driver_with_config, build_registry};
 use super::shared::{
     BlockSources, MigrationFormat, ParseSeverities, QueryFileText, SchemaBlock, SchemaSource,
-    collect_explicit_fragments, config_dir, engine_to_sqruff_dialect, expand_blocks_lenient, lint_report,
-    load_block_sources, resolve_and_load_schema, validate_dialect, validate_schema_source,
+    collect_explicit_fragments, config_dir, describe_connection, engine_to_sqruff_dialect, expand_blocks_lenient,
+    lint_report, load_block_sources, resolve_and_load_schema, validate_dialect, validate_schema_source,
 };
 
 /// A combined lint violation that can come from either scythe rules, sqruff,
@@ -1008,6 +1008,15 @@ fn lint_from_config(
     Ok(all_violations)
 }
 
+// The warning for an inspect database that could not be connected to, naming
+// the target without the connection string, which can hold a password.
+fn connect_failure_warning(url: &str, error: &dyn std::fmt::Display) -> String {
+    format!(
+        "scythe lint: warning: could not connect to inspect database ({}): {error}",
+        describe_connection(url)
+    )
+}
+
 /// Try to run live-DB inspect checks and return them as `FileViolation`s.
 ///
 /// Connects only when a URL is explicitly configured: `explicit_url`
@@ -1031,7 +1040,7 @@ fn lint_from_config(
 /// - If no database URL is configured (the common case), emit one
 ///   `tracing::debug!` line and return an empty vec.
 /// - If a URL is found but the connection fails, print an `eprintln!`
-///   warning (host only — never the full URL) and return an empty vec, so
+///   warning (host, port, database and user only — never the full URL) and return an empty vec, so
 ///   the failure is visible without needing a `tracing` subscriber. Lint's
 ///   exit code is unaffected by a failed inspect connection.
 ///
@@ -1088,13 +1097,7 @@ fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_overrid
 
     let findings = rt.block_on(async {
         if let Err(e) = driver.connect(&url).await {
-            let host = url
-                .split("://")
-                .nth(1)
-                .and_then(|rest| rest.split('/').next())
-                .and_then(|authority| authority.split('@').next_back())
-                .unwrap_or("<unknown>");
-            eprintln!("scythe lint: warning: could not connect to inspect database (host: {host}): {e}");
+            eprintln!("{}", connect_failure_warning(&url, &e));
             return Vec::new();
         }
         match driver.run_all().await {
@@ -1250,5 +1253,24 @@ fn report_violations(
             eprintln!("lint: {} warning(s)", warning_count);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_connect_warning_never_prints_a_query_string_password() {
+        for url in [
+            "postgres://db.example.com?password=s3cret",
+            "postgres://db.example.com:5432?password=s3cret",
+            "postgres://app:s3cret@db.example.com:5432/app",
+        ] {
+            let warning = connect_failure_warning(url, &"refused");
+
+            assert!(!warning.contains("s3cret"), "{warning}");
+            assert!(warning.contains("host=db.example.com"), "{warning}");
+        }
     }
 }

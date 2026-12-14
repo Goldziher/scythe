@@ -1238,7 +1238,8 @@ mod tests {
     #[test]
     fn test_one_query_fn_uses_get_row_objects_not_get_rows() {
         let backend = TypescriptDuckdbBackend::new("duckdb").unwrap();
-        let query = make_one_query("SELECT id FROM users WHERE id = $1");
+        let mut query = make_one_query("SELECT id FROM users WHERE id = $1");
+        query.params = vec![id_param()];
         let result = crate::generate_with_backend(&query, &backend).unwrap();
         let query_fn = result.query_fn.as_deref().unwrap();
 

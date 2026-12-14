@@ -85,7 +85,6 @@ pub struct Catalog {
     // What each view in `views` reads, by the view's key.
     view_dependencies: AHashMap<String, Vec<Dependency>>,
     relation_names: AHashMap<String, CatalogObjectName>,
-    relation_kinds: AHashMap<String, RelationKind>,
     raw_column_types: AHashMap<String, AHashMap<String, String>>,
     generated_column_kinds: AHashMap<String, AHashMap<String, GeneratedColumnKind>>,
     enum_names: AHashMap<String, CatalogObjectName>,
@@ -408,7 +407,6 @@ impl Catalog {
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
             relation_names: AHashMap::new(),
-            relation_kinds: AHashMap::new(),
             raw_column_types: AHashMap::new(),
             generated_column_kinds: AHashMap::new(),
             enum_names: AHashMap::new(),
@@ -460,6 +458,7 @@ impl Catalog {
                     }
                 }
             }
+            catalog.drop_temporary_relations();
         }
 
         catalog.search_path = None;
@@ -566,9 +565,9 @@ impl Catalog {
         lookup_qualified(&self.relation_names, name, self.scope())
     }
 
-    /// Return whether an inspected relation is a table or view.
+    /// Return whether a relation is a table, a view or a materialized view.
     pub fn relation_kind(&self, name: &str) -> Option<RelationKind> {
-        lookup_qualified(&self.relation_kinds, name, self.scope()).copied()
+        lookup_qualified(&self.tables, name, self.scope()).map(|table| table.kind)
     }
 
     /// Return the database-reported SQL type before catalog normalization.
@@ -635,6 +634,12 @@ impl Catalog {
             Self::split_top_level_statements(sql, options)
         };
         for raw_stmt in raw_statements {
+            // `SET TABLESPACE` actions change no catalog state; the others of
+            // the same `ALTER TABLE` still replay.
+            let narrowed = (*dialect == SqlDialect::PostgreSQL)
+                .then(|| without_set_tablespace_actions(raw_stmt))
+                .flatten();
+            let raw_stmt = narrowed.as_deref().unwrap_or(raw_stmt);
             let trimmed = raw_stmt.trim();
             if trimmed.is_empty() || trimmed.starts_with("--") && !trimmed.contains('\n') {
                 result.push_str(raw_stmt);
@@ -1415,7 +1420,6 @@ impl Catalog {
         self.tables.remove(key);
         self.forget_view(key);
         self.relation_names.remove(key);
-        self.relation_kinds.remove(key);
         self.raw_column_types.remove(key);
         self.generated_column_kinds.remove(key);
     }
@@ -2404,6 +2408,68 @@ fn starts_with_words(sql: &str, words: &[&str]) -> bool {
     words
         .iter()
         .all(|word| tokens.next().is_some_and(|token| token.is_keyword(sql, word)))
+}
+
+// The `ALTER TABLE` statement `statement` without its `SET TABLESPACE`
+// actions, which move storage and change nothing the catalog models. `None`
+// when it is not an `ALTER TABLE`, has no such action, or has no other action
+// to replay.
+fn without_set_tablespace_actions(statement: &str) -> Option<String> {
+    if !starts_with_words(statement, &["ALTER", "TABLE"]) {
+        return None;
+    }
+    let tokens = code_tokens(statement, LexOptions::POSTGRESQL);
+    let end = match tokens.last() {
+        Some(last) if &statement[last.span.clone()] == ";" => tokens.len() - 1,
+        _ => tokens.len(),
+    };
+    // The token ranges of the actions, which top-level commas separate; the
+    // first starts with the `ALTER TABLE name` that the others share.
+    let mut segments = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (index, token) in tokens[..end].iter().enumerate() {
+        match &statement[token.span.clone()] {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => {
+                segments.push(start..index);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(start..end);
+
+    // Where the `SET TABLESPACE name` that ends `segment` starts.
+    let tablespace_move = |segment: &std::ops::Range<usize>| {
+        let at = segment.end.checked_sub(3).filter(|at| *at >= segment.start)?;
+        (tokens[at].is_keyword(statement, "SET")
+            && tokens[at + 1].is_keyword(statement, "TABLESPACE")
+            && tokens[at + 2].is_name())
+        .then_some(at)
+    };
+    let moves: Vec<Option<usize>> = segments.iter().map(tablespace_move).collect();
+    if moves.iter().all(Option::is_none) {
+        return None;
+    }
+
+    let text = |from: usize, to: usize| statement[tokens[from].span.start..tokens[to - 1].span.end].to_string();
+    let head = match moves[0] {
+        Some(at) => statement[..tokens[at].span.start].trim_end().to_string(),
+        None => text(0, segments[0].end),
+    };
+    let actions: Vec<String> = segments
+        .iter()
+        .zip(&moves)
+        .skip(1)
+        .filter(|(segment, moved)| moved.is_none() && !segment.is_empty())
+        .map(|(segment, _)| text(segment.start, segment.end))
+        .collect();
+    match (moves[0], actions.is_empty()) {
+        (Some(_), true) => None,
+        (Some(_), false) => Some(format!("{head} {}", actions.join(", "))),
+        (None, _) => Some(std::iter::once(head).chain(actions).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 // Hand the SQL gathered so far to the replay as one chunk.
@@ -5055,6 +5121,37 @@ ALTER TABLE ONLY public.orders
              ALTER TABLE v RENAME TO w; DROP VIEW w;"])
         .unwrap();
         assert!(catalog.get_table("w").is_none());
+    }
+
+    #[test]
+    fn should_replay_the_other_actions_of_an_alter_table_that_sets_a_tablespace() {
+        let cases = [
+            "ALTER TABLE t ADD COLUMN c numeric(10,2) NOT NULL, SET TABLESPACE fast;",
+            "ALTER TABLE t SET TABLESPACE fast, ADD COLUMN c numeric(10,2) NOT NULL;",
+            "ALTER TABLE t ADD COLUMN c numeric(10,2) NOT NULL, SET TABLESPACE \"fast\", ALTER COLUMN id TYPE bigint;",
+        ];
+        for ddl in cases {
+            let catalog = Catalog::from_ddl(&[&format!("CREATE TABLE t (id int NOT NULL); {ddl}")])
+                .unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            let columns = &catalog.get_table("t").unwrap().columns;
+            let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
+            assert_eq!(names, ["id", "c"], "{ddl}");
+            assert_eq!(columns[1].sql_type, "numeric(10,2)", "{ddl}");
+            assert!(!columns[1].nullable, "{ddl}");
+        }
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE t (id int NOT NULL); ALTER TABLE t ADD COLUMN c int, ALTER COLUMN id TYPE bigint, SET TABLESPACE fast;",
+        ])
+        .unwrap();
+        assert_eq!(catalog.get_table("t").unwrap().columns[0].sql_type, "bigint");
+    }
+
+    #[test]
+    fn should_skip_an_alter_table_that_only_sets_a_tablespace() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE t (id int NOT NULL); ALTER TABLE t SET TABLESPACE fast;
+             ALTER TABLE ALL IN TABLESPACE slow SET TABLESPACE fast;"])
+        .unwrap();
+        assert_eq!(catalog.get_table("t").unwrap().columns.len(), 1);
     }
 
     #[test]

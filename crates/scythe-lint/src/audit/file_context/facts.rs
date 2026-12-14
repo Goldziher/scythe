@@ -346,6 +346,7 @@ impl Facts {
             Statement::AlterFunction(alter) => self.alter_function(at, alter),
             Statement::AlterType(alter) => self.record_alter_type(at, alter),
             Statement::AlterView(alter) if alter.materialized => self.record_alter_materialized_view(at, alter),
+            Statement::Call(_) | Statement::Execute { .. } => self.note_all_populated(at),
             _ => {
                 for table in populated_tables(stmt)
                     .into_iter()
@@ -367,7 +368,9 @@ impl Facts {
             }
             Step::Unparsed(UnparsedEffect::MovesType { name, schema }) => self.move_type_to_schema(at, name, schema),
             Step::Unparsed(UnparsedEffect::MovesUnknown { names }) => self.forget_names(at, names),
-            Step::Unparsed(UnparsedEffect::MayPopulateRows) => self.note_all_populated(at),
+            Step::Unparsed(UnparsedEffect::MayPopulateRows | UnparsedEffect::SearchPathMayChange) => {
+                self.note_all_populated(at)
+            }
             Step::Unparsed(UnparsedEffect::ChangesFunctions { names }) => self.forget_functions_named(at, names),
             Step::Unparsed(UnparsedEffect::CreatesDomain { name }) => self.record_unparsed_domain(at, name),
             Step::Unparsed(UnparsedEffect::AltersDomain { name, change }) => self.alter_domain(at, name, change),
@@ -376,7 +379,7 @@ impl Facts {
                 self.drop_indexes_if_exists(at, names.iter().cloned());
                 self.drop_indexes(at, names.iter().cloned());
             }
-            Step::Unparsed(UnparsedEffect::Neutral | UnparsedEffect::SearchPathMayChange) => {}
+            Step::Unparsed(UnparsedEffect::Neutral) => {}
         }
     }
 

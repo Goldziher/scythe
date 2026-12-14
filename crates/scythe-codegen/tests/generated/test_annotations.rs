@@ -3618,7 +3618,7 @@ fn test_optional_duplicate_names() {
     ];
 
     let query_sql =
-        "-- @name FindEitherId\n-- @returns :many\n-- @optional id\nSELECT id FROM users WHERE id = $1 OR id = $2;";
+        "-- @name FindEitherId\n-- @returns :many\n-- @optional id\nSELECT id FROM users WHERE id = $1 AND id = $2;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
@@ -4635,8 +4635,8 @@ fn test_optional_mssql_placeholder() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MsSql)
-            .unwrap()
-            .with_engine("mssql");
+            .map(|catalog| catalog.with_engine("mssql"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MsSql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
@@ -5147,8 +5147,8 @@ fn test_optional_oracle_placeholder() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Oracle)
-            .unwrap()
-            .with_engine("oracle");
+            .map(|catalog| catalog.with_engine("oracle"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Oracle).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();

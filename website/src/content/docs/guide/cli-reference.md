@@ -478,7 +478,7 @@ A default `scythe.toml` that cannot be parsed is set aside with a warning when `
 | 1 | Operational failure (unreadable config, parse error, I/O error), or a `scythe lint` / `scythe fmt --check` failure |
 | 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; a stale file under `scythe snapshot --check`; applied-migration drift, an out-of-order file or `--audit` findings from `scythe migrate` |
 
-`--exit-zero` collapses 2 to 0 for `check`, `audit` and `inspect`; `scythe snapshot` and `scythe migrate` have no such flag.
+`--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `scythe snapshot` and `scythe migrate` have no such flag.
 
 ## Examples
 

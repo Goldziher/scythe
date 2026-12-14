@@ -103,11 +103,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `-- @json <param> = <Type>` and `-- @json $N = <Type>` type a `json`/`jsonb` parameter. A
   `-- @type $N = json_typed<Type>` override no longer conflicts with a `$N::jsonb` cast (issue #322).
 - New public API: `scythe_core::analyzer::rewrite_optional_params(sql, dialect, names, params)` and
-  `rewrite_optional_params_pg` (the `@optional` rewrite, moved out of `scythe-codegen`),
-  `scythe_core::analyzer::strip_nullable`, `scythe_core::dialect::is_postgresql_engine`, and
-  `scythe_core::sql_scan` (the dialect-aware SQL lexer `scythe-codegen` already used, moved into core
-  so the rewrite and the backends share it).
-- New public API: `scythe_core::analyzer::rewrite_optional_params(sql, dialect, names, params)` and
   `rewrite_optional_params_pg` (the `@optional` rewrite, moved out of `scythe-codegen`; both parse the
   SQL and run the placement check `analyze` runs, returning `Result<String, ScytheError>`),
   `scythe_core::analyzer::strip_nullable`, `scythe_core::dialect::is_postgresql_engine`, and
@@ -267,27 +262,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).
 - SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
   the constraint `NOT VALID` (issue #340).
-- PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
-  clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
-  the clause exactly as written (issue #317). `scythe audit` reads them too.
-- `scythe audit` with files named on the command line builds the catalog from the config's `[[sql]]`
-  schema globs, as config mode does, so SC-MIG26 sees a table created in an earlier file. Without a
-  config the catalog is empty and the table's columns are unknown. The `[[sql]]` block of each file is
-  chosen first (the block whose schema globs contain the file, else the first block of the audit's
-  dialect), and only a chosen block is validated and loaded, so a broken block no audited file belongs to
-  does not fail the run; a block with `schema_source = "execute"` executes its schema when it is chosen.
-  A file held by a block of another dialect than `--dialect` prints a warning naming both.
-  sql-migrate (`-- +migrate Up` / `Down`, whose `notransaction` option opts that section out; the command
-  names are case-sensitive as in sql-migrate, and `StatementBegin` / `StatementEnd` open no section) and
-  node-pg-migrate (a comment that is exactly `Up Migration` or `Down Migration`, in any case, counted only
-  in a file with no dbmate, goose or sql-migrate marker) markers open sections like dbmate and goose.
-  SC-MIG03 also exempts an index on a materialized view created earlier in the file (it follows an
-  `ALTER ... RENAME TO` or `SET SCHEMA` like a table), SC-MIG05 exempts a table created earlier in the
-  file, and SC-MIG18 does while the table holds no rows: an `INSERT`, `COPY ... FROM`, `UPDATE` or
-  `MERGE` that targets the table after it is created, or `CREATE TABLE ... AS`, ends the exemption
-  (issue #332). `CREATE ... IF NOT EXISTS` is never exempt and SC-MIG08 is not exempt. SC-MIG22 reports
-  `CREATE SUBSCRIPTION` only without `create_slot = false` / `connect = false`. Findings come in statement
-  order. Statement text is read only for PostgreSQL files.
 - SC-MIG21 unnamed-constraint (warn): a `UNIQUE`, `FOREIGN KEY`, `CHECK` or `EXCLUDE`
   constraint written without `CONSTRAINT <name>` in `CREATE TABLE` (table constraint or inline in a
   column), `ALTER TABLE ... ADD` or `ALTER TABLE ... ADD COLUMN`, whose generated name (`..._key`,
@@ -583,10 +557,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `10_add.sql`, on every platform. The replay order of an existing config changes when its file names hold
   numbers of different lengths. The entries of the `schema` list are still processed in list order, each
   expanded and sorted on its own (issue #358).
-- `scythe generate` reads, analyzes and (under `--strict`) lints every `[[sql]]` block before it
-  writes anything, with or without `--strict`. Schema loading for all blocks now happens first, and
-  an analysis error in a later block writes nothing instead of leaving the earlier blocks' files
-  behind.
 - Generated parameter names change in two cases. A placeholder that is a direct argument of a
   function compared with a column (`lower($1::text) = email`) is now named after the column
   (`email`) instead of `p1`; a placeholder compared with a literal, or with no column at all
@@ -850,15 +820,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LintContext::new(...)` (and `with_file`) instead.
 - `scythe_lint::FileOptions` is `#[non_exhaustive]`: build it with `FileOptions::default()`,
   `with_migration_transaction` and `for_dialect` instead of a struct literal.
-- SC-MIG22, SC-MIG23, SC-MIG26, SC-MIG27 and SC-MIG36 need the per-file context and fire only under
+- SC-MIG20, SC-MIG22, SC-MIG23, SC-MIG26, SC-MIG27 and SC-MIG36 need the per-file context and fire only under
   `scythe audit`, not `scythe lint`. SC-MIG24, SC-MIG33, SC-MIG34, SC-MIG37 and SC-MIG39 also fire under
   `scythe lint`, without the file facts; SC-MIG35 judges every statement there.
-- New public items: `scythe_core::maintenance` (`MaintenanceKind`,
-  `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,
-  `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,
-  `scythe_lint::SuppressionSet::from_statement_starts` and
-  `scythe_lint::rules::parse::UnanalysedStatement`. No existing public signature
-  changed: `SuppressionSet::parse` keeps taking only the SQL text.
 - A plain `TRUNCATE` is now reported by SC-MIG33; the built-in rule count is 82 (25 lint, 57 audit).
 - On PostgreSQL, dropping a table, view, type or domain that a view reads, without `CASCADE`, is now a syntax
   error naming the dependent views and leaves the catalog unchanged; before, the drop went through and the
@@ -935,6 +899,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statistics, and `SC-INS24` says the installed version differs from the
   default version, instead of implying an order (issue #349, issue #353).
 
+- The `require_lock_timeout` matcher is reserved for the built-in SC-MIG20 rule and rejected in user rules.
+- An inspect check that lists a non-PostgreSQL engine and selects a `finding_severity` column is rejected when
+  checks load, because only the PostgreSQL driver honours that column.
+
 ### Removed
 
 - `PostgresDriver::set_api_schemas`: nothing used it. Pass the schemas through
@@ -979,15 +947,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is an `INTERNAL_ERROR` instead of arguments bound to the wrong placeholders.
 - A semi or anti join inside a parenthesised join group makes its relation nullable, as it already
   did outside one.
-- `DROP TABLE`, `DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP TYPE`, `DROP DOMAIN` and `DROP FUNCTION` in
-  schema files now remove the object from the catalog instead of being ignored, in statement order, so
-  `CREATE DOMAIN d ...; DROP DOMAIN d; CREATE DOMAIN d ...` keeps the last definition (issue #308).
-  `CASCADE` removes only the named objects: views over a dropped table stay in the catalog.
-  `DROP TYPE` removes one type across enums, composites and domains, and `DROP FUNCTION name(types)`
-  finds the overload with that signature in any schema. `SELECT ... INTO` (including over a set
-  operation, parenthesised or not) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is
-  applied, a renamed table keeps its schema, and `CREATE VIEW IF NOT EXISTS` leaves an existing relation
-  unchanged.
 - Qualified references through the alias of an `UPDATE`, `DELETE` or `INSERT ... AS` target
   (`UPDATE users u ... WHERE u.email = $1`, `INSERT INTO users AS u ... ON CONFLICT ... DO UPDATE SET
   name = u.name`), including `RETURNING`, the `FROM` / `USING` relations and the relations joined to an
@@ -1041,18 +1000,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A column reference in the value of an `UPDATE ... SET` assignment or an `ON CONFLICT ... DO UPDATE SET`
   assignment (`SET name = u.nope`, `excluded.nope`) that does not resolve is an `UNKNOWN_COLUMN` error
   instead of being ignored.
-- `scythe audit` and schema loading accept the PostgreSQL maintenance statements
-  `REINDEX`, `CLUSTER`, `DO`, `CREATE PUBLICATION` and `VACUUM` with an option
-  list the parser cannot read. Audit no longer reports `SC-PARSE01` for them or
-  exits 1, and they add nothing to the catalog (issue #343). No rule inspects
-  them, so audit reports each one as an `SC-PARSE04` warning that carries the SQL
-  parser's error message. `SC-PARSE04` is configurable through `[lint.rules]` and
-  `[lint.categories]`, can be suppressed inline, and is listed by
-  `scythe audit --list-rules`. Anything such a statement does, such as DDL inside a
-  `DO` body, is not seen by the catalog or audited: a pipeline that must not let
-  that through sets `SC-PARSE04` to `error`, which makes audit exit 2. A `DO`
-  counts only when a dollar-quoted or `'` string follows it, directly or after
-  `LANGUAGE <name>`; `DO garbage` is still an `SC-PARSE01` parse failure.
 - `scythe audit` inline suppressions keep applying to the intended statement after
   an earlier statement in the file failed to parse, after an empty statement
   (`;;`) or after a `DO $$ ... $$` block. They now follow the statements the audit
@@ -1134,7 +1081,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `numeric(10,2)`, `char(10)` and `timestamp(3) with time zone` as unnamed
   procedure parameter types. A procedure keeps the spelling of its name in the
   finding message (issue #346).
-- Documentation rule counts, the `README` audit rule count (37) and the lint
+- Documentation rule counts, the `README` audit rule count and the lint
   rules reference now agree: 13 schema drift rules, 11 provenance rules, and
   a Parse section for `SC-PARSE03`.
 - DuckDB queries are parsed with the PostgreSQL dialect, so only `$N` is a placeholder there: a bare
@@ -1152,16 +1099,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   geometric operators.
 - A `/* ... */` comment nests only on PostgreSQL and MSSQL. On MySQL, SQLite, Oracle and Snowflake it
   ends at the first `*/`, so SQL after `/* a /* b */` is no longer swallowed by the comment.
-- A placeholder in a `JOIN ... ON` condition was dropped from the generated signature, or rejected
-  with `UNBOUND_PLACEHOLDER`. It is now bound, named and typed like the same predicate in `WHERE`,
-  against the relations joined up to that join. This covers inner, outer, `STRAIGHT_JOIN`, nested
-  and parenthesised joins in `SELECT`, in `UPDATE ... FROM` and in `DELETE ... USING`, including
-  joins inside subqueries and CTEs. Join conditions are only searched for placeholders: comparing
-  columns of different types in `ON` (`a.code = b.a_code` over text and int) is not a type error, as
-  before. Not covered, and still failing with `UNBOUND_PLACEHOLDER` when they hold a placeholder: the
-  `match_condition` of an `ASOF JOIN`, the operand of `CROSS APPLY` and `OUTER APPLY`, a MySQL
-  multi-table `UPDATE a JOIN b ON ... SET`, and `DELETE t1 FROM t1 JOIN t2 ON ...`, whose joined
-  tables are the statement's targets.
 - `@optional` on a predicate whose placeholder carries a cast (`created_at > $1::timestamptz`) left the
   cast outside the guarded predicate, producing `(...)::timestamptz` and invalid SQL. The cast now
   stays inside the predicate and is reused by the `IS NULL` test (issue #312).
@@ -1278,16 +1215,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operation, parenthesised or not) now registers the table it creates, with nullable columns. `ALTER VIEW ... RENAME TO` is
   applied, a renamed table keeps its schema, and `CREATE VIEW IF NOT EXISTS` leaves an existing relation
   unchanged.
-- `ALTER TABLE`, `RENAME TO` and `DROP` in schema files resolve a name the way the dialect does. On
-  PostgreSQL an unqualified name resolves through the catalog's `search_path` when one is set
-  (`CatalogBuilder::search_path`), otherwise to `public` and then to the schema that sorts first, and a name
-  qualified with the first schema of the `search_path` (`public` when none is set) also matches a relation
-  created without a schema. On every other dialect the name must match as written, for `ALTER TABLE`,
-  `RENAME TO` and every `DROP` alike, so `ALTER TABLE users` and `DROP TABLE users` no longer find
-  `app.users` there (queries still resolve an unqualified name to it). Renaming a relation onto another
-  existing relation of its schema, in either spelling, is an error (a table of another schema with that
-  name is not a conflict), while renaming one to its own name in another case (`RENAME TO "Users"`) only
-  updates its spelling, and `RENAME TO "a.b"` keeps the dot of the quoted name.
 - `scythe check` and `scythe snapshot` no longer print any part of a database connection string when they
   fail to connect: the error names only the host, port, database and user (issue #356).
 - Schema replay reads `CREATE TABLE ... PARTITION OF` partitions with their parent's columns, accepts
@@ -1312,8 +1239,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server's message once in its `could not be executed` or `could not be loaded`
   warning; it was repeated.
 
+- Oracle `:N` and MSSQL `@pN` placeholder conversion uses the shared SQL lexer: an apostrophe in a comment no longer
+  stops the conversion, and placeholder-like text in comments or quoted identifiers is left alone.
+- Oracle `RETURNING ... INTO` stripping and MSSQL `OUTPUT` conversion match whole keywords outside strings and
+  comments, so a column such as `printout` is no longer truncated and non-ASCII text in a comment no longer
+  corrupts the query or panics.
+- PostgreSQL `ON CONFLICT (cols) WHERE ...` is recognised when its keywords are separated by newlines, tabs,
+  several spaces or comments.
+- `@variants` options may be numbers (`-- @variants n = 10 | 100` for `LIMIT {{n}}`).
+- On MySQL and MariaDB, a placeholder passed to `CONCAT`, `GREATEST`, `LEAST` or `FORMAT` and written to a
+  `NOT NULL` column is no longer generated as nullable. `CONCAT_WS` with a NULL separator is strict everywhere.
+- A placeholder in a `CASE` result or `ELSE` arm written to a `NOT NULL` column is required unless the same `CASE`
+  tests it with `IS [NOT] NULL` or `IS [NOT] DISTINCT FROM`.
+- `@variants` queries whose combinations name a parameter differently get the neutral name `p<N>`, and a source
+  table that differs between combinations is no longer taken from the first one.
+- `CREATE TEMP TABLE` and temporary views no longer outlive the schema file that creates them, so they cannot shadow
+  a table of the same name in later files.
+- `DROP MATERIALIZED VIEW` works on a catalog built from inspected metadata, and `relation_kind` reports the kind
+  of relations parsed from DDL.
+- An `ALTER TABLE` that combines other actions with `SET TABLESPACE` applies the other actions instead of being
+  skipped whole.
+- ruby-tiny-tds renders a nil numeric or boolean parameter as SQL `NULL` (it produced invalid SQL or wrote 0),
+  coerces numeric parameters with `Integer()`/`Float()`/`BigDecimal` before splicing them into the SQL, and no
+  longer rewrites `@p1`-like text inside string literals or bracketed identifiers.
+- Ruby backends escape `#$var`, `#@ivar` and `#@@cvar` in embedded SQL as well as `#{`.
+- Stripping a block comment from embedded SQL no longer fuses neighbouring tokens, and optimizer hints
+  (`/*+ ... */`, MySQL `/*! ... */`) are kept.
+- A `$N` placeholder with no analyzed parameter, or too large to be a position, fails generation with an error
+  naming the query instead of panicking or binding position 0.
+- The audit's empty-table exemptions (SC-MIG20, SC-MIG33, SC-MIG36 and related) no longer apply after a `CALL`,
+  `EXECUTE` or `DO` block that may have filled the table.
+- User audit rules with a duplicate id are rejected instead of registering and reporting every match twice.
+- `scythe migrate` honours `migration_format` and natural file order: dbmate, goose and node-pg-migrate files run
+  only their up section, and `*.down.sql` files of an updown layout are not applied.
+- `scythe audit <file>` (and `scythe migrate apply --audit`) honour `migration_format` the same way, and fail on an
+  invalid `[[audit.rule]]` entry, `extra_rules` entry or `[lint]` table instead of running without it.
+- The `scythe lint` inspect connection warning no longer prints a password from a URL query string.
+- `scythe inspect` no longer reports a version-skip note for a check disabled with `enabled = false`, and a failed
+  run no longer leaves the previous run's skip notes behind.
+
 ### Breaking
 
+- `@optional` rejects a parameter in an `OR` arm without a hand-written `$N IS NULL` guard: a NULL argument made
+  the whole disjunction true and returned every row instead of skipping the arm.
+- The schema fingerprint tag is now `sch3`. It tells a view from a base table with the same columns in catalogs
+  parsed from DDL, and records implicit columns where they differ from a base table's (SQLite `WITHOUT ROWID`,
+  materialized views), so replacing a table with a view is reported as drift. Regenerate once after upgrading;
+  until then `scythe check` reports the provenance of earlier generated files as stale.
 - `typescript-pg`: `LIMIT $N` and `OFFSET $N` (and `FETCH FIRST $N ROWS`)
   parameters are typed `number` under every `bigint` setting. Under the default
   `bigint = "string"` they were `string`, so callers passing a numeric string

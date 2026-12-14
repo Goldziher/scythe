@@ -107,13 +107,18 @@ pub fn validate_spec(spec: &VariantSpec) -> Result<(), ScytheError> {
     Ok(())
 }
 
+// A dotted segment of an option: an identifier or a run of digits (`LIMIT {{n}}`).
+fn is_option_word(segment: &str) -> bool {
+    is_identifier(segment) || (!segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 // An option is pasted into SQL and used as a lookup key, so only plain SQL
-// words are accepted: `created_at`, `public.users`, `FOR NO KEY UPDATE`.
+// words are accepted: `created_at`, `public.users`, `FOR NO KEY UPDATE`, `100`.
 fn validate_option(name: &str, option: &str) -> Result<(), ScytheError> {
     let is_word_run = !option.is_empty()
         && option
             .split(' ')
-            .all(|word| !word.is_empty() && word.split('.').all(is_identifier));
+            .all(|word| !word.is_empty() && word.split('.').all(is_option_word));
     if is_word_run {
         return Ok(());
     }
@@ -518,6 +523,13 @@ mod tests {
             |index| format!("<{index}>"),
         );
         assert_eq!(spliced, "{{other}} <0>");
+    }
+
+    #[test]
+    fn validate_spec_accepts_numeric_options() {
+        assert!(validate_spec(&spec("n", &["10", "100"])).is_ok());
+        assert!(validate_spec(&spec("n", &["10", "FETCH FIRST 5"])).is_ok());
+        assert!(validate_spec(&spec("n", &["10", "-1"])).is_err());
     }
 
     #[test]

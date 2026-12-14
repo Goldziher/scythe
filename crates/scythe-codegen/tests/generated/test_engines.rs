@@ -21,8 +21,8 @@ fn test_mariadb_insert_returning() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)
-            .unwrap()
-            .with_engine("mariadb");
+            .map(|catalog| catalog.with_engine("mariadb"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
@@ -186,8 +186,8 @@ fn test_mariadb_uuid_type() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MySQL)
-            .unwrap()
-            .with_engine("mariadb");
+            .map(|catalog| catalog.with_engine("mariadb"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MySQL).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
@@ -349,8 +349,8 @@ fn test_mssql_basic_types() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MsSql)
-            .unwrap()
-            .with_engine("mssql");
+            .map(|catalog| catalog.with_engine("mssql"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MsSql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
@@ -520,8 +520,8 @@ fn test_mssql_datetime_types() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::MsSql)
-            .unwrap()
-            .with_engine("mssql");
+            .map(|catalog| catalog.with_engine("mssql"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::MsSql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
@@ -697,8 +697,8 @@ fn test_oracle_number_types() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Oracle)
-            .unwrap()
-            .with_engine("oracle");
+            .map(|catalog| catalog.with_engine("oracle"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Oracle).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
@@ -860,8 +860,8 @@ fn test_oracle_varchar2_clob() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Oracle)
-            .unwrap()
-            .with_engine("oracle");
+            .map(|catalog| catalog.with_engine("oracle"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Oracle).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
@@ -1016,8 +1016,8 @@ fn test_redshift_identity_column() {
     let query_sql = "-- @name GetUser\n-- @returns :one\nSELECT id, name FROM users WHERE id = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql)
-        .unwrap()
-        .with_engine("redshift");
+        .map(|catalog| catalog.with_engine("redshift"))
+        .unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
@@ -1184,8 +1184,8 @@ fn test_redshift_no_enum() {
     let query_sql = "-- @name GetUsersByStatus\n-- @returns :many\nSELECT id, status FROM users WHERE status = $1;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql)
-        .unwrap()
-        .with_engine("redshift");
+        .map(|catalog| catalog.with_engine("redshift"))
+        .unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
@@ -1355,8 +1355,8 @@ fn test_redshift_super_type() {
     let query_sql = "-- @name GetEvents\n-- @returns :many\nSELECT id, data FROM events;";
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql)
-        .unwrap()
-        .with_engine("redshift");
+        .map(|catalog| catalog.with_engine("redshift"))
+        .unwrap();
     let query = scythe_core::parser::parse_query(query_sql).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
 
@@ -1519,8 +1519,8 @@ fn test_snowflake_timestamp_variants() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Snowflake)
-            .unwrap()
-            .with_engine("snowflake");
+            .map(|catalog| catalog.with_engine("snowflake"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Snowflake).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();
@@ -1676,8 +1676,8 @@ fn test_snowflake_variant_type() {
 
     let catalog =
         scythe_core::catalog::Catalog::from_ddl_with_dialect(schema_sql, &scythe_core::dialect::SqlDialect::Snowflake)
-            .unwrap()
-            .with_engine("snowflake");
+            .map(|catalog| catalog.with_engine("snowflake"))
+            .unwrap();
     let query =
         scythe_core::parser::parse_query_with_dialect(query_sql, &scythe_core::dialect::SqlDialect::Snowflake).unwrap();
     let analyzed = scythe_core::analyzer::analyze(&catalog, &query).unwrap();

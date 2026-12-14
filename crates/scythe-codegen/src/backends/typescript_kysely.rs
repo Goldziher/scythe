@@ -2059,7 +2059,7 @@ mod tests {
             )]))
             .unwrap();
 
-        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![]);
+        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
 
         assert_eq!(
@@ -2097,7 +2097,7 @@ mod tests {
     #[test]
     fn test_structs_only_unset_leaves_query_fn_present() {
         let backend = TypescriptKyselyBackend::new("postgresql").unwrap();
-        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![]);
+        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
 
         assert!(
@@ -2127,7 +2127,7 @@ mod tests {
             ]))
             .unwrap();
 
-        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![]);
+        let query = make_one_query("SELECT id, name FROM users WHERE id = $1", vec![id_param()]);
         let result = crate::generate_with_backend(&query, &backend).unwrap();
 
         assert_eq!(result.query_fn.as_deref(), Some(""));

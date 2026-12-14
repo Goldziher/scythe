@@ -64,11 +64,19 @@ engine = "postgresql"
 schema = ["pg_schema.sql"]
 queries = ["pg_queries.sql"]
 
+[[sql.gen]]
+backend = "rust-sqlx"
+output = "generated/pg"
+
 [[sql]]
 name = "mysql_block"
 engine = "mysql"
 schema = ["mysql_schema.sql"]
 queries = ["mysql_queries.sql"]
+
+[[sql.gen]]
+backend = "rust-sqlx"
+output = "generated/mysql"
 "#
     .to_string();
     let config_path = dir.path().join("scythe.toml");

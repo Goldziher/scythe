@@ -99,6 +99,7 @@ pub(crate) fn select(fetched: Fetched, options: &SnapshotOptions) -> Result<Sele
     retain_tables(&mut objects, options);
     retain_sequences(&mut objects, options);
     retain_functions(&mut objects, options);
+    warnings.extend(drop_base_type_functions(&mut objects, &base_types, &dependencies));
 
     let mut present = present_refs(&objects);
     warnings.extend(retain_foreign_keys(&mut objects, &present));
@@ -214,6 +215,34 @@ fn retain_functions(objects: &mut Objects, options: &SnapshotOptions) {
     objects
         .functions
         .sort_by(|a, b| (&a.name.id, &a.arguments).cmp(&(&b.name.id, &b.arguments)));
+}
+
+// Drop the functions that need a base type, such as the input and output
+// functions of one: a snapshot cannot write the type, so it could not replay
+// them. A warning names each.
+fn drop_base_type_functions(
+    objects: &mut Objects,
+    base_types: &[ObjectId],
+    dependencies: &Dependencies,
+) -> Vec<String> {
+    let base_refs: HashSet<Ref> = base_types.iter().cloned().map(Ref::Type).collect();
+    let mut warnings = Vec::new();
+    objects.functions.retain(|function| {
+        let key = Ref::Function(function.name.id.clone(), function.arguments.clone());
+        let Some(base) = dependencies
+            .get(&key)
+            .and_then(|needs| needs.iter().filter(|target| base_refs.contains(*target)).min())
+        else {
+            return true;
+        };
+        warnings.push(format!(
+            "skipped function {}: it needs the base type {}, which a snapshot cannot write",
+            key.label(),
+            base.label()
+        ));
+        false
+    });
+    warnings
 }
 
 // What objects of the snapshot are called, besides views and indexes, which
@@ -652,6 +681,37 @@ mod tests {
             selected.warnings,
             ["skipped base type app.money: a snapshot cannot write a base type"]
         );
+    }
+
+    #[test]
+    fn should_drop_a_function_that_needs_a_base_type_with_a_warning() {
+        let objects = Objects {
+            schemas: vec![schema("app"), schema("io")],
+            functions: vec![function("io", "money_in", "cstring"), function("io", "plain", "text")],
+            ..Objects::default()
+        };
+        let mut input = fetched(
+            objects,
+            vec![Dependency {
+                from: Ref::Function(id("io", "money_in"), "cstring".to_string()),
+                to: Ref::Type(id("app", "money")),
+            }],
+        );
+        input.base_types = vec![id("app", "money")];
+
+        let selected = select(input, &SnapshotOptions::default()).unwrap();
+
+        let names: Vec<&str> = selected
+            .objects
+            .functions
+            .iter()
+            .map(|f| f.name.id.name.as_str())
+            .collect();
+        assert_eq!(names, ["plain"]);
+        assert!(selected.warnings.contains(
+            &"skipped function io.money_in(cstring): it needs the base type app.money, which a snapshot cannot write"
+                .to_string()
+        ));
     }
 
     #[test]

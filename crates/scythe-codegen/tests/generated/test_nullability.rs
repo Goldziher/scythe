@@ -1013,7 +1013,7 @@ fn test_sum_nullable() {
 
 #[test]
 fn test_case_guard_wrong_table_not_narrowed() {
-    // From: testing_data/nullability/case_nullability/04_case_guard_wrong_table_not_narrowed.json
+    // From: testing_data/nullability/case_nullability/05_case_guard_wrong_table_not_narrowed.json
     // "A NOT NULL guard on one table's column must not narrow a different table's column of the same bare name"
     let schema_sql = &[
         "CREATE TABLE users (id SERIAL PRIMARY KEY, deleted_at TIMESTAMPTZ)",

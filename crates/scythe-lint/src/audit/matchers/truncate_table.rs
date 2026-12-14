@@ -37,7 +37,7 @@ pub fn match_truncate_table(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<M
 mod tests {
     use super::*;
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::run_last;
+    use crate::audit::matchers::test_support::{run_last, run_last_with_unparsed};
 
     fn tables(sql: &str) -> Vec<String> {
         run_last(match_truncate_table, sql, MigrationTransaction::Disabled)
@@ -96,5 +96,27 @@ mod tests {
     fn only_the_tables_the_file_did_not_create_are_reported() {
         let sql = "CREATE TABLE fresh (id bigint);\nTRUNCATE fresh, accounts;";
         assert_eq!(tables(sql), ["accounts"]);
+    }
+
+    #[test]
+    fn fires_after_code_the_audit_cannot_read_may_have_filled_the_table() {
+        let cases: [&[&str]; 3] = [
+            &["CREATE TABLE t (id int);", "CALL fill();", "TRUNCATE t;"],
+            &[
+                "CREATE TABLE t (id int);",
+                "DO $$ BEGIN EXECUTE 'INSERT INTO t VALUES (1)'; END $$;",
+                "TRUNCATE t;",
+            ],
+            &[
+                "CREATE TABLE t (id int);",
+                "INSERT INTO t SELECT set_config('search_path', n, false) FROM s;",
+                "TRUNCATE t;",
+            ],
+        ];
+        for snippets in cases {
+            let hits = run_last_with_unparsed(match_truncate_table, snippets, &[], MigrationTransaction::Disabled);
+            let tables: Vec<&str> = hits.iter().map(|hit| hit.bindings["table"].as_str()).collect();
+            assert_eq!(tables, ["t"], "{snippets:?}");
+        }
     }
 }

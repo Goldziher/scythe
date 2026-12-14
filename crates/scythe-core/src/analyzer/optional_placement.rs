@@ -11,10 +11,10 @@
 //! The decision is made on the parsed statement, as an allowlist. A parameter
 //! occurrence is accepted in
 //!
-//! - a conjunct or disjunct (through `AND`, `OR`, parentheses and an even number
-//!   of `NOT`s) of the `HAVING` of the top-level `SELECT`, of the `WHERE` of that
-//!   `SELECT` or of the source `SELECT` of an `INSERT` when it has no `HAVING`, or
-//!   of the `WHERE` of a top-level `UPDATE` or `DELETE`;
+//! - a conjunct (through `AND`, parentheses and an even number of `NOT`s) of the
+//!   `HAVING` of the top-level `SELECT`, or of the `WHERE` of that `SELECT` or of
+//!   the source `SELECT` of an `INSERT` when it has no `HAVING`, or of the `WHERE`
+//!   of a top-level `UPDATE` or `DELETE`;
 //! - the `ON` of an `INNER JOIN` of a top-level `SELECT` that has no `HAVING`, when
 //!   no later join of the same `FROM` item is a `RIGHT` or `FULL` join;
 //! - the `WHERE` of a subquery reached from an accepted position only through
@@ -26,6 +26,10 @@
 //! - the operand of the top-level `LIMIT` or `OFFSET` (the engine decides
 //!   whether `NULL` means "no limit"; see `optional_rewrite`);
 //! - the arms of a hand-written `$N IS NULL OR ...` guard.
+//!
+//! An `OR` arm without such a guard is rejected: the rewrite turns a NULL
+//! argument into TRUE, which makes the whole disjunction true instead of
+//! dropping the arm.
 //!
 //! A scalar function or cast around the placeholder, below the predicate
 //! (`lower(tag) = lower($1)`), is part of a value and is accepted.
@@ -51,6 +55,8 @@ use super::helpers::{parse_placeholder, value_is_placeholder};
 use super::types::AnalyzedParam;
 use crate::errors::ScytheError;
 
+const OR_ARM: &str = "inside an OR arm with no `$N IS NULL` guard, where a NULL argument would match every row instead \
+                      of skipping the arm";
 const NOT: &str = "under a NOT";
 const NOT_EXISTS: &str = "inside a NOT EXISTS subquery";
 const NOT_IN: &str = "inside a NOT IN subquery";
@@ -642,14 +648,18 @@ impl Gate {
 
     // An `OR` with a `$N IS NULL` arm is a hand-written guard: with a NULL
     // argument it is true whatever its other arms say, so they need no check.
+    // Without one, the rewrite would make the whole `OR` true for a NULL argument.
     fn disjunction(&self, condition: &Expr) -> Placed {
         let mut arms = Vec::new();
         collect_disjuncts(condition, &mut arms);
         if arms.iter().any(|arm| self.is_guard(arm)) {
             return Ok(self.count(condition));
         }
-        arms.into_iter()
-            .try_fold(0, |accepted, arm| Ok(accepted + self.predicate(arm)?))
+        // Walk the arms first so a more specific placement error wins.
+        let accepted = arms
+            .into_iter()
+            .try_fold(0, |accepted, arm| -> Placed { Ok(accepted + self.predicate(arm)?) })?;
+        if accepted > 0 { Err(OR_ARM) } else { Ok(0) }
     }
 
     fn is_guard(&self, arm: &Expr) -> bool {
@@ -772,12 +782,18 @@ mod tests {
         check_with(SqlDialect::PostgreSQL, sql)
     }
 
+    fn assert_rejected_as(sql: &str, kind: &str) {
+        let error = check(sql).expect_err(sql);
+        assert!(
+            error.starts_with(&format!("{PREFIX}{kind}, where a NULL argument")),
+            "{sql}: {error}"
+        );
+    }
+
     #[test]
     fn accepts_a_filter_that_only_adds_rows_when_skipped() {
         for sql in [
             "SELECT id FROM posts WHERE tag = $1",
-            "SELECT id FROM posts WHERE a = 1 OR (b = 2 AND tag = $1)",
-            "SELECT id FROM posts WHERE a = $1 OR b = $1",
             "SELECT tag FROM posts GROUP BY tag HAVING count(*) > $1",
             "SELECT author FROM posts WHERE tag = $1 GROUP BY author",
             "SELECT 1 FROM a JOIN b ON b.k = $1",
@@ -840,6 +856,32 @@ mod tests {
             "SELECT id FROM posts ORDER BY id LIMIT $1::int",
         ] {
             assert_eq!(check(sql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_parameter_in_an_unguarded_or_arm() {
+        for sql in [
+            "SELECT id FROM posts WHERE status = 'x' OR tag = $1",
+            "SELECT id FROM posts WHERE a = 1 OR (b = 2 AND tag = $1)",
+            "SELECT id FROM posts WHERE a = $1 OR b = $1",
+            "SELECT id FROM posts WHERE c = 1 AND (a = 2 OR tag = $1)",
+        ] {
+            assert_rejected_as(sql, OR_ARM);
+        }
+    }
+
+    #[test]
+    fn rejects_distinct_on_set_flag_and_a_guard_inside_case() {
+        for (sql, kind) in [
+            ("SELECT DISTINCT ON (tag = $1) id FROM posts", OTHER_QUERY_PART),
+            ("UPDATE posts SET flag = (tag = $1)", SET_ASSIGNMENT),
+            (
+                "SELECT id FROM posts WHERE CASE WHEN ($1 IS NULL OR a = $1) THEN true ELSE false END",
+                CASE,
+            ),
+        ] {
+            assert_rejected_as(sql, kind);
         }
     }
 

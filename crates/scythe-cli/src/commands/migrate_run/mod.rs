@@ -2,9 +2,10 @@
 //! a `[[sql]]` block against a PostgreSQL database.
 //!
 //! The files are the block's `schema` globs, resolved in the order every other
-//! command reads them. Each applied file is recorded in a history table with
-//! its SHA-256 checksum; a file edited after it was applied is refused by
-//! `apply` and reported by `verify`.
+//! command reads them and reduced to the up part of each migration as the
+//! block's `migration_format` lays it out. Each applied file is recorded in a
+//! history table with its SHA-256 checksum; a file edited after it was applied
+//! is refused by `apply` and reported by `verify`.
 //!
 //! Exit codes: 0 success, 1 operational failure (including a failed
 //! migration), 2 refused: history drift (an applied file changed or went
@@ -20,6 +21,7 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
+use scythe_core::dialect::SqlDialect;
 use scythe_inspect::parse_inspect_section;
 use serde::Deserialize;
 
@@ -28,7 +30,7 @@ use scythe_lint::{Severity, emit_findings};
 
 use super::audit::audit_explicit_files;
 use super::inspect::resolve_url;
-use super::shared::{config_dir, engine_to_sqruff_dialect, resolve_globs};
+use super::shared::{MigrationFormat, config_dir, engine_to_sqruff_dialect, resolve_schema_globs};
 use plan::{
     MigrationFile, MigrationState, Plan, baseline_targets, build_plan, load_migrations, prepare, render_plan,
     render_plan_json, short_checksum,
@@ -147,6 +149,8 @@ struct MigrateSqlBlock {
     name: String,
     engine: String,
     schema: Vec<String>,
+    #[serde(default)]
+    migration_format: MigrationFormat,
 }
 
 struct Project {
@@ -168,12 +172,13 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
     let block = select_block(&config, opts.block.as_deref())?;
     ensure_supported_engine(block)?;
 
-    let paths = resolve_globs(
+    let paths = resolve_schema_globs(
         &block.schema,
         config_dir(&opts.config_path),
         &format!("[{}] schema", block.name),
+        block.migration_format,
     )?;
-    let files = load_migrations(&paths)?;
+    let files = load_migrations(&paths, block.migration_format, &SqlDialect::PostgreSQL)?;
 
     let config_url = parse_inspect_section(Path::new(&opts.config_path))
         .map_err(|error| format!("could not parse [inspect] config: {error}"))?
@@ -554,6 +559,7 @@ mod tests {
                 name: "x".into(),
                 engine: alias.into(),
                 schema: vec![],
+                migration_format: MigrationFormat::Plain,
             };
             assert!(ensure_supported_engine(&block).is_ok(), "{alias}");
         }
@@ -585,5 +591,73 @@ mod tests {
         for invalid in ["", "a b", "a;drop table x", "a.b.c", "1abc", "a.", "\"quoted\""] {
             assert!(validate_table_name(invalid).is_err(), "{invalid}");
         }
+    }
+
+    fn project_of(config_text: &str, dir: &Path) -> Result<Project, BoxError> {
+        let config_path = dir.join("scythe.toml");
+        std::fs::write(&config_path, config_text).unwrap();
+        load_project(&RunMigrateOpts {
+            config_path: config_path.display().to_string(),
+            block: None,
+            database_url: Some("postgres://localhost/db".to_string()),
+            table: "scythe_schema_migrations".to_string(),
+            lock_timeout_secs: 1,
+            action: MigrateAction::Verify {
+                allow_out_of_order: false,
+            },
+        })
+    }
+
+    #[test]
+    fn files_are_read_in_natural_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["10_add.sql", "2_init.sql"] {
+            std::fs::write(dir.path().join(name), "SELECT 1;").unwrap();
+        }
+
+        let project = project_of(
+            "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"*.sql\"]\n",
+            dir.path(),
+        )
+        .unwrap();
+
+        let versions: Vec<&str> = project.files.iter().map(|file| file.version.as_str()).collect();
+        assert_eq!(versions, ["2_init.sql", "10_add.sql"]);
+    }
+
+    #[test]
+    fn a_dbmate_file_is_reduced_to_its_up_section() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("1_t.sql"),
+            "-- migrate:up\nCREATE TABLE t (id int);\n-- migrate:down\nDROP TABLE t;\n",
+        )
+        .unwrap();
+
+        let project = project_of(
+            "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"*.sql\"]\nmigration_format = \"dbmate\"\n",
+            dir.path(),
+        )
+        .unwrap();
+
+        assert!(project.files[0].sql.contains("CREATE TABLE t"));
+        assert!(!project.files[0].sql.contains("DROP TABLE"));
+    }
+
+    #[test]
+    fn updown_down_files_are_not_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["1_a.up.sql", "1_a.down.sql"] {
+            std::fs::write(dir.path().join(name), "SELECT 1;").unwrap();
+        }
+
+        let project = project_of(
+            "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"*.sql\"]\nmigration_format = \"updown\"\n",
+            dir.path(),
+        )
+        .unwrap();
+
+        let versions: Vec<&str> = project.files.iter().map(|file| file.version.as_str()).collect();
+        assert_eq!(versions, ["1_a.up.sql"]);
     }
 }

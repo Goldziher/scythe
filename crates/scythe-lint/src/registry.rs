@@ -412,9 +412,10 @@ mod tests {
             !reg.rules.iter().any(|r| r.category() == RuleCategory::Provenance),
             "no provenance-category rule may appear in the default registry"
         );
-        for id in [
-            "SC-PRV01", "SC-PRV02", "SC-PRV03", "SC-PRV04", "SC-PRV05", "SC-PRV06", "SC-PRV07", "SC-PRV08",
-        ] {
+        let provenance = provenance_registry();
+        let provenance_ids: Vec<&str> = provenance.rules.iter().map(|r| r.id()).collect();
+        assert_eq!(provenance_ids.len(), 11);
+        for id in provenance_ids {
             assert!(
                 !reg.rules.iter().any(|r| r.id() == id),
                 "{id} must not be registered in the default registry"

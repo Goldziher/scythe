@@ -206,7 +206,7 @@ impl Catalog {
 
     // Every view that reads `object`, directly or through other views, by key
     // in sorted order.
-    fn dependent_views(&self, object: &Dependency) -> Vec<String> {
+    pub(super) fn dependent_views(&self, object: &Dependency) -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
         let mut pending = vec![object.clone()];
         while let Some(current) = pending.pop() {

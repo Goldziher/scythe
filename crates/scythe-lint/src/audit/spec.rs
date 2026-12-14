@@ -1,6 +1,7 @@
 //! `RuleSpec` — TOML schema for a matcher-based lint rule.
 //!
-//! Canonical built-in rules ship in `rules/security.toml` (compiled in with
+//! Canonical built-in rules ship in `rules/security.toml`,
+//! `rules/migration.toml` and `rules/quality.toml` (compiled in with
 //! `include_str!`). User-supplied rules must carry IDs that start with `USER-`;
 //! canonical built-in IDs use the `SC-` prefix and are reserved.
 

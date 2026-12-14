@@ -216,9 +216,24 @@ async fn fetch_enums(client: &Client) -> Result<Vec<EnumType>, InspectError> {
         .iter()
         .map(|row| EnumType {
             name: named(row),
-            labels: row.get("labels"),
+            labels: row
+                .get::<_, Vec<String>>("labels")
+                .iter()
+                .map(|label| standard_literal(label))
+                .collect(),
         })
         .collect())
+}
+
+// A `quote_literal` result as a standard string literal. PostgreSQL writes a
+// literal with a backslash as an escape string (`E'a\\b'`), which the SQL
+// parser does not accept as an enum label; the standard form carries the same
+// value, since backslashes are literal in it.
+fn standard_literal(quoted: &str) -> String {
+    match quoted.strip_prefix('E') {
+        Some(escaped) => escaped.replace("\\\\", "\\"),
+        None => quoted.to_string(),
+    }
 }
 
 async fn fetch_domains(client: &Client) -> Result<Vec<Domain>, InspectError> {
@@ -915,6 +930,13 @@ fn dependency(row: &Row) -> Option<Dependency> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_write_an_escape_string_as_a_standard_literal() {
+        assert_eq!(standard_literal("E'a\\\\b'"), "'a\\b'");
+        assert_eq!(standard_literal("E'it''s\\\\fine'"), "'it''s\\fine'");
+        assert_eq!(standard_literal("'it''s done'"), "'it''s done'");
+    }
 
     #[test]
     fn should_strip_the_trailing_semicolon_from_a_view_definition() {

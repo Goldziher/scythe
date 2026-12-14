@@ -11,7 +11,7 @@ Scythe compiles annotated `.sql` files into database access code — row types, 
 type mappings — that stays in sync with your schema. It reads your SQL statically, so generation
 needs no database connection and no network: it runs in a pre-commit hook.
 
-10 languages · 10 databases · 56 backends · 82 lint and audit rules · nullability inferred through
+10 languages · 10 databases · 62 backends · 82 lint and audit rules · nullability inferred through
 JOINs, CTEs and window functions
 
 [![crates.io](https://img.shields.io/crates/v/scythe-cli?label=crates.io&color=007ec6)](https://crates.io/crates/scythe-cli)

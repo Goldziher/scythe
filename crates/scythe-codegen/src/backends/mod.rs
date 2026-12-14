@@ -198,6 +198,17 @@ pub(crate) fn clean_sql_oneline_dialect(sql: &str, dialect: SqlDialect) -> Strin
         .to_string()
 }
 
+/// Whether a block comment carries meaning to the database and must survive
+/// cleaning: an Oracle optimizer hint (`/*+ ... */`) or a MySQL executable
+/// comment (`/*! ... */`).
+fn is_kept_block_comment(text: &str, dialect: SqlDialect) -> bool {
+    match dialect {
+        SqlDialect::Oracle => text.starts_with("/*+"),
+        SqlDialect::MySQL => text.starts_with("/*+") || text.starts_with("/*!"),
+        _ => false,
+    }
+}
+
 /// Split `sql` into lines with every comment (`--` and `/* */`, string- and
 /// dollar-quote-aware) removed, dropping any line whose content was entirely
 /// a comment.
@@ -216,8 +227,22 @@ fn clean_sql_lines(sql: &str, dialect: SqlDialect) -> Vec<String> {
     let mut lines: Vec<String> = vec![String::new()];
     let mut touched_by_comment: Vec<bool> = vec![false];
 
-    for (kind, text) in &spans {
-        let is_comment = matches!(kind, SqlSpanKind::LineComment | SqlSpanKind::BlockComment);
+    for (index, (kind, text)) in spans.iter().enumerate() {
+        let is_hint = *kind == SqlSpanKind::BlockComment && is_kept_block_comment(text, dialect);
+        let is_comment = matches!(kind, SqlSpanKind::LineComment | SqlSpanKind::BlockComment) && !is_hint;
+        if is_comment && *kind == SqlSpanKind::BlockComment {
+            let after_non_space = lines
+                .last()
+                .and_then(|line| line.chars().last())
+                .is_some_and(|c| !c.is_whitespace());
+            let before_non_space = spans
+                .get(index + 1)
+                .and_then(|(_, next)| next.chars().next())
+                .is_some_and(|c| !c.is_whitespace());
+            if after_non_space && before_non_space {
+                lines.last_mut().expect("at least one line").push(' ');
+            }
+        }
         for ch in text.chars() {
             if ch == '\n' {
                 if is_comment {
@@ -513,6 +538,50 @@ pub(crate) fn rewrite_placeholders_indexed(
     (rewrite.sql, rewrite.occurrences)
 }
 
+/// Rebuild `sql` for a host-language string literal in one lexer-aware pass:
+/// every run of non-placeholder text (strings, quoted identifiers, comments and
+/// code alike) goes through `escape_text`, and each placeholder under `dialect`
+/// is replaced by what `placeholder` returns for its position, unescaped.
+///
+/// Text between two placeholders is escaped as one run, so an escape that looks
+/// at the next character sees the whole run. A `@pN`-looking literal inside a
+/// string or a quoted identifier is text, never a placeholder.
+pub(crate) fn map_sql_text_and_placeholders(
+    sql: &str,
+    dialect: SqlDialect,
+    escape_text: impl Fn(&str) -> String,
+    placeholder: impl Fn(u32) -> String,
+) -> String {
+    let rules = PlaceholderRules::for_dialect(dialect);
+    let mut out = String::with_capacity(sql.len());
+    let mut pending = String::new();
+    let mut bare_seen = 0;
+    for (kind, text) in tokenize_sql(sql, dialect) {
+        if kind != SqlSpanKind::Code {
+            pending.push_str(&text);
+            continue;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        scan_code_span(&chars, rules, |piece| {
+            let position = match piece {
+                CodePiece::Verbatim(text) | CodePiece::Overflow(text) => {
+                    pending.extend(text);
+                    return;
+                }
+                CodePiece::Numbered(position) => position,
+                CodePiece::Bare => {
+                    bare_seen += 1;
+                    bare_seen
+                }
+            };
+            out.push_str(&escape_text(&std::mem::take(&mut pending)));
+            out.push_str(&placeholder(position));
+        });
+    }
+    out.push_str(&escape_text(&pending));
+    out
+}
+
 /// Resolve the [`ResolvedParam`] that a [`rewrite_placeholders_indexed`]
 /// occurrence position refers to.
 ///
@@ -531,6 +600,8 @@ pub(crate) fn rewrite_placeholders_indexed(
 /// analyzer walked to build `analyzed_params`, so a miss here means the two
 /// disagree about what that SQL contains, which is a scythe bug, not
 /// something a caller can recover from.
+/// [`check_numbered_placeholders_resolve`] rejects such a statement before any
+/// backend calls this, so the panic is an invariant guard, not an input path.
 pub(crate) fn resolved_param_for_position<'a>(
     analyzed_params: &[AnalyzedParam],
     resolved: &'a [ResolvedParam],
@@ -573,6 +644,51 @@ pub(crate) fn check_positional_placeholder_count(
             analyzed.sql
         ),
     ))
+}
+
+/// Fail when `analyzed.sql` holds a `$N` placeholder the generators cannot bind:
+/// one whose position no analyzed parameter has, or one too large to be a
+/// position at all.
+///
+/// Every backend resolves each rewritten `$N` through
+/// [`resolved_param_for_position`], so a disagreement between the placeholder
+/// scanner and the analyzer is reported here once, as an error, before any
+/// backend runs.
+pub(crate) fn check_numbered_placeholders_resolve(
+    analyzed: &AnalyzedQuery,
+    dialect: SqlDialect,
+) -> Result<(), ScytheError> {
+    let rules = PlaceholderRules::for_dialect(dialect);
+    let mut problem: Option<String> = None;
+    for (_, text) in tokenize_sql(&analyzed.sql, dialect)
+        .iter()
+        .filter(|(kind, _)| *kind == SqlSpanKind::Code)
+    {
+        let chars: Vec<char> = text.chars().collect();
+        scan_code_span(&chars, rules, |piece| {
+            let found = match piece {
+                CodePiece::Numbered(position) if !analyzed.params.iter().any(|p| p.position == i64::from(position)) => {
+                    Some(format!("`${position}` has no analyzed parameter"))
+                }
+                CodePiece::Overflow(digits) => Some(format!(
+                    "`{}` is not a valid parameter position",
+                    String::from_iter(digits)
+                )),
+                _ => None,
+            };
+            problem = problem.take().or(found);
+        });
+    }
+    match problem {
+        None => Ok(()),
+        Some(reason) => Err(ScytheError::new(
+            ErrorCode::InternalError,
+            format!(
+                "query \"{}\": {reason}; the placeholder scanner and the analyzer may have lexed the statement differently: {}",
+                analyzed.name, analyzed.sql
+            ),
+        )),
+    }
 }
 
 /// How many bare `?` placeholders the dialect-aware rewrite
@@ -656,6 +772,9 @@ enum CodePiece<'c> {
     Verbatim(&'c [char]),
     /// A `$N` placeholder.
     Numbered(u32),
+    /// A `$` followed by digits too large for a parameter position; no analyzer
+    /// numbers a parameter that high, so it is never a placeholder.
+    Overflow(&'c [char]),
     /// A bare `?` placeholder.
     Bare,
 }
@@ -685,7 +804,10 @@ fn scan_code_span<'c>(chars: &'c [char], rules: PlaceholderRules, mut emit: impl
                 num_str.push(chars[j]);
                 j += 1;
             }
-            emit(CodePiece::Numbered(num_str.parse().unwrap_or(0)));
+            match num_str.parse() {
+                Ok(position) => emit(CodePiece::Numbered(position)),
+                Err(_) => emit(CodePiece::Overflow(&chars[i..j])),
+            }
             i = j;
         } else if ch == '?'
             && rules.bare_question_is_placeholder
@@ -715,7 +837,7 @@ fn rewrite_code_span_placeholders(
 ) {
     let chars: Vec<char> = text.chars().collect();
     scan_code_span(&chars, rules, |piece| match piece {
-        CodePiece::Verbatim(text) => out.extend(text),
+        CodePiece::Verbatim(text) | CodePiece::Overflow(text) => out.extend(text),
         CodePiece::Numbered(num) => {
             out.push_str(&formatter(num));
             occurrences.push(num);
@@ -1040,6 +1162,68 @@ mod tests {
                 rewrite_placeholders_indexed(sql, dialect, |n| format!("[P{n}]")).0,
                 "{sql} ({dialect:?})"
             );
+        }
+    }
+
+    #[test]
+    fn numbered_placeholder_without_an_analyzed_parameter_is_an_internal_error() {
+        let cases = [
+            (
+                "SELECT id FROM t WHERE a = $1 AND b = $3",
+                "`$3` has no analyzed parameter",
+            ),
+            (
+                "SELECT id FROM t WHERE a = $99999999999",
+                "`$99999999999` is not a valid parameter position",
+            ),
+        ];
+        for (sql, reason) in cases {
+            let analyzed = AnalyzedQuery::build(|q| {
+                q.name = "FindT".to_string();
+                q.sql = sql.to_string();
+                q.params = vec![param("a", 1)];
+            });
+            let err = check_numbered_placeholders_resolve(&analyzed, SqlDialect::PostgreSQL)
+                .expect_err("unresolvable placeholder");
+            assert!(err.to_string().contains(reason), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn numbered_placeholders_with_analyzed_parameters_pass_the_check() {
+        let analyzed = AnalyzedQuery::build(|q| {
+            q.name = "FindT".to_string();
+            q.sql = "SELECT id FROM t WHERE a = $2 AND b = '$9' AND c = $1".to_string();
+            q.params = vec![param("a", 1), param("b", 2)];
+        });
+        check_numbered_placeholders_resolve(&analyzed, SqlDialect::PostgreSQL).expect("all positions resolve");
+    }
+
+    #[test]
+    fn block_comments_do_not_fuse_adjacent_tokens_and_hints_survive_where_meaningful() {
+        let cases = [
+            ("SELECT id/* pk */FROM t", SqlDialect::PostgreSQL, "SELECT id FROM t"),
+            ("WHERE a=1/* x */AND b=2", SqlDialect::PostgreSQL, "WHERE a=1 AND b=2"),
+            ("SELECT a/**/b FROM t", SqlDialect::PostgreSQL, "SELECT a b FROM t"),
+            ("SELECT /* c */ a FROM t", SqlDialect::PostgreSQL, "SELECT  a FROM t"),
+            (
+                "SELECT /*+ INDEX(t i) */ a FROM t",
+                SqlDialect::Oracle,
+                "SELECT /*+ INDEX(t i) */ a FROM t",
+            ),
+            (
+                "SELECT /*+ INDEX(t i) */ a FROM t",
+                SqlDialect::PostgreSQL,
+                "SELECT  a FROM t",
+            ),
+            (
+                "SELECT /*!50100 SQL_CACHE */ a FROM t",
+                SqlDialect::MySQL,
+                "SELECT /*!50100 SQL_CACHE */ a FROM t",
+            ),
+        ];
+        for (sql, dialect, expected) in cases {
+            assert_eq!(clean_sql_dialect(sql, dialect), expected, "{sql} ({dialect:?})");
         }
     }
 

@@ -1440,11 +1440,15 @@ fn a_case_condition_placeholder_does_not_take_the_written_columns_name_or_type()
     let cases: &[ParamCase] = &[
         (
             "UPDATE users SET email = CASE WHEN $1::int > 0 THEN $2 ELSE email END WHERE id = $3;",
-            &[("p1", "int32", true), ("email", "string", true), ("id", "int32", false)],
+            &[
+                ("p1", "int32", true),
+                ("email", "string", false),
+                ("id", "int32", false),
+            ],
         ),
         (
             "INSERT INTO users (id, email) VALUES ($1, CASE WHEN $2::bool THEN $3 ELSE 'x' END);",
-            &[("id", "int32", false), ("p2", "bool", true), ("email", "string", true)],
+            &[("id", "int32", false), ("p2", "bool", true), ("email", "string", false)],
         ),
     ];
     for (sql, params) in cases {
@@ -1632,12 +1636,27 @@ fn a_placeholder_whose_null_the_written_expression_absorbs_is_not_required() {
             &[("email", "string", true), ("id", "int32", false)],
         ),
         (
-            "UPDATE users SET email = CASE WHEN $1::text = '' THEN email ELSE $1 END WHERE id = $2;",
+            "UPDATE users SET email = CASE WHEN $1 IS NULL THEN email ELSE $1 END WHERE id = $2;",
+            &[("email", "string", true), ("id", "int32", false)],
+        ),
+        (
+            "UPDATE users SET email = CASE WHEN $1::text IS NOT DISTINCT FROM email THEN 'x' ELSE $1 END WHERE id = $2;",
             &[("email", "string", true), ("id", "int32", false)],
         ),
     ];
     for (sql, params) in cases {
         assert_eq!(bound_params(sql), expected(params), "{sql}");
+    }
+}
+
+#[test]
+fn a_case_result_without_a_null_test_keeps_a_written_placeholder_required() {
+    for sql in [
+        "UPDATE users SET email = CASE WHEN $1::text = '' THEN email ELSE $1 END WHERE id = $2;",
+        "UPDATE users SET email = CASE WHEN id > 0 THEN $1 ELSE email END WHERE id = $2;",
+        "UPDATE users SET email = CASE WHEN $2 IS NULL THEN email ELSE $1 END WHERE id = $2;",
+    ] {
+        assert!(!bound_params(sql)[0].2, "{sql}");
     }
 }
 
@@ -1668,7 +1687,6 @@ fn a_placeholder_written_through_a_null_absorbing_expression_is_nullable() {
         "COALESCE(lower($1), email)",
         "lower(COALESCE($1, 'x'))",
         "CASE WHEN $1 IS NULL THEN 'x' ELSE $1 END",
-        "CASE WHEN id > 0 THEN $1 ELSE email END",
         "NULLIF('x', $1)",
         "concat($1, 'x')",
         "iif(id > 0, $1, 'y')",
@@ -1685,6 +1703,39 @@ fn a_placeholder_written_through_a_null_absorbing_expression_is_nullable() {
             "{sql}"
         );
     }
+}
+
+/// Nullability of the first parameter of a MySQL query, which writes it to `email NOT NULL`.
+fn mysql_written_nullability(written: &str) -> bool {
+    let sql = format!("UPDATE users SET email = {written} WHERE id = ?;");
+    let query = parse_query_with_dialect(&query_source(&sql), &SqlDialect::MySQL).unwrap();
+    let analyzed = analyze(&mysql_catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    analyzed.params[0].nullable
+}
+
+#[test]
+fn mysql_functions_that_return_null_for_a_null_argument_keep_a_written_placeholder_required() {
+    for written in [
+        "CONCAT(?, '@x.com')",
+        "GREATEST(?, 'a')",
+        "LEAST(?, 'a')",
+        "CONCAT_WS(?, 'a', 'b')",
+    ] {
+        assert!(!mysql_written_nullability(written), "{written}");
+    }
+}
+
+#[test]
+fn mysql_functions_that_absorb_a_null_argument_make_a_written_placeholder_nullable() {
+    for written in ["COALESCE(?, 'x')", "IFNULL(?, 'x')", "CONCAT_WS(',', ?, 'b')"] {
+        assert!(mysql_written_nullability(written), "{written}");
+    }
+}
+
+#[test]
+fn a_null_concat_ws_separator_keeps_a_written_placeholder_required() {
+    let sql = "UPDATE users SET email = concat_ws($1, 'a', 'b') WHERE id = $2;";
+    assert!(!bound_params(sql)[0].2, "{sql}");
 }
 
 #[test]

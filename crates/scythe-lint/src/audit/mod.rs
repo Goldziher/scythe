@@ -4,8 +4,9 @@
 //! - [`RuleSpec`] — TOML schema for a single rule (id, message, matcher name, args).
 //! - [`MatcherRegistry`] — maps matcher names to `MatcherFn` implementations.
 //! - [`MatcherRule`] — a `LintRule` that delegates to a named matcher.
-//! - [`canonical_specs`] — loads the six built-in SC-SEC* rules from the
-//!   embedded `rules/security.toml`.
+//! - [`canonical_specs`] — loads the 57 built-in rules from the three embedded
+//!   files `rules/security.toml`, `rules/migration.toml` and
+//!   `rules/quality.toml`.
 
 pub mod file_context;
 pub mod lock_table;
@@ -35,6 +36,10 @@ pub use spec::{
 };
 pub use suppression::SuppressionSet;
 
+/// The matcher that looks up the suppressions of SC-MIG20 by that id, so only
+/// that rule may use it.
+const RESERVED_MATCHER: &str = "require_lock_timeout";
+
 /// Register user-supplied rules into an existing `RuleRegistry`.
 ///
 /// Each entry in `user_specs` is a `(RuleSpec, source_path)` pair where
@@ -44,6 +49,9 @@ pub use suppression::SuppressionSet;
 /// - ID must start with `USER-`.
 /// - ID must not collide with any canonical built-in ID in
 ///   [`CANONICAL_RULE_IDS`].
+/// - ID must not already be registered, by an earlier entry or an earlier call.
+/// - The matcher must not be `require_lock_timeout`, which reads the
+///   suppressions of SC-MIG20 and is reserved for that rule.
 /// - The rule's `matcher` field must resolve to a known entry in
 ///   `matcher_registry`.
 /// - The rule's `[rule.matcher_args]` must be able to drive that matcher to a
@@ -61,6 +69,22 @@ pub fn register_user_rules(
             rule_id: spec.id.clone(),
             reason: e.to_string(),
         })?;
+
+        if registry.all_rules().iter().any(|(rule, _)| rule.id() == spec.id) {
+            return Err(AuditConfigError::InvalidRule {
+                path: source.clone(),
+                rule_id: spec.id.clone(),
+                reason: "duplicate rule id".to_string(),
+            });
+        }
+
+        if spec.matcher == RESERVED_MATCHER {
+            return Err(AuditConfigError::InvalidRule {
+                path: source.clone(),
+                rule_id: spec.id.clone(),
+                reason: format!("matcher '{RESERVED_MATCHER}' is reserved for the built-in rule SC-MIG20"),
+            });
+        }
 
         let matcher_fn = matcher_registry
             .get(&spec.matcher)
@@ -187,5 +211,48 @@ mod tests {
                 spec.matcher
             );
         }
+    }
+
+    fn user_spec(id: &str, matcher: &str) -> RuleSpec {
+        toml::from_str(&format!(
+            "id = \"{id}\"\nname = \"user\"\nseverity = \"warn\"\ndescription = \"d\"\nmessage = \"m\"\nmatcher = \"{matcher}\"\n"
+        ))
+        .expect("a valid rule spec")
+    }
+
+    fn register(specs: &[RuleSpec]) -> Result<(), AuditConfigError> {
+        let specs: Vec<(RuleSpec, String)> = specs
+            .iter()
+            .map(|spec| (spec.clone(), "rules.toml".to_string()))
+            .collect();
+        register_user_rules(
+            &mut crate::registry::RuleRegistry::new(),
+            &MatcherRegistry::canonical(),
+            &specs,
+        )
+    }
+
+    #[test]
+    fn register_user_rules_rejects_a_duplicate_id() {
+        let specs = [
+            user_spec("USER-001", "truncate_table"),
+            user_spec("USER-001", "truncate_cascade"),
+        ];
+        match register(&specs) {
+            Err(AuditConfigError::InvalidRule { rule_id, reason, .. }) => {
+                assert_eq!(rule_id, "USER-001");
+                assert_eq!(reason, "duplicate rule id");
+            }
+            other => panic!("expected a duplicate id error, got {other:?}"),
+        }
+        assert!(register(&specs[..1]).is_ok());
+    }
+
+    #[test]
+    fn register_user_rules_rejects_the_matcher_reserved_for_sc_mig20() {
+        assert!(matches!(
+            register(&[user_spec("USER-9", "require_lock_timeout")]),
+            Err(AuditConfigError::InvalidRule { .. })
+        ));
     }
 }

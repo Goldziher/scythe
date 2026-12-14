@@ -480,19 +480,18 @@ pub enum SqlSpanKind {
     /// Under MySQL/MariaDB it is a string, and a backslash also escapes the
     /// next character.
     DoubleQuoted,
-    /// A PostgreSQL `$$...$$` or `$tag$...$tag$` dollar-quoted string.
+    /// A `$$...$$` or `$tag$...$tag$` dollar-quoted string (PostgreSQL and
+    /// Snowflake; see [`LexOptions::for_dialect`]).
     DollarQuoted,
     /// A MySQL/MariaDB `` `...` `` quoted identifier, with `` `` `` as the
-    /// escape for an embedded backtick. Only ever produced when the caller's
-    /// dialect is [`SqlDialect::MySQL`] (board #148 item 2).
+    /// escape for an embedded backtick. Produced for MySQL/MariaDB and SQLite.
     Backtick,
-    /// An MSSQL `[...]` delimited identifier, with `]]` as the escape for an
-    /// embedded `]`. Only ever produced when the caller's dialect is
-    /// [`SqlDialect::MsSql`] (board #148 item 4) -- gating on dialect is what keeps
-    /// this from misreading PostgreSQL array-subscript syntax (`arr[1]`).
+    /// A `[...]` delimited identifier, with `]]` as the escape for an embedded
+    /// `]`. Produced for MSSQL and SQLite only; gating on dialect keeps this
+    /// from misreading PostgreSQL array-subscript syntax (`arr[1]`).
     Bracketed,
-    /// A `-- ...` comment, running to end of line (the newline itself is not
-    /// part of the span).
+    /// A `-- ...` comment, or a MySQL/MariaDB `#` or Snowflake `//` comment,
+    /// running to end of line (the newline itself is not part of the span).
     LineComment,
     /// A `/* ... */` comment. PostgreSQL and MSSQL nest these (see
     /// [`LexOptions::nested_comments`]); every other dialect ends the comment at the

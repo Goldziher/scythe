@@ -412,7 +412,6 @@ impl CatalogBuilder {
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
             relation_names: AHashMap::new(),
-            relation_kinds: AHashMap::new(),
             raw_column_types: AHashMap::new(),
             generated_column_kinds: AHashMap::new(),
             enum_names: AHashMap::new(),
@@ -525,10 +524,15 @@ fn add_relations(catalog: &mut Catalog, definitions: Vec<RelationDefinition>) ->
             },
         );
         catalog.relation_names.insert(key.clone(), definition.name);
-        if definition.kind == RelationKind::View {
-            catalog.views.insert(key.clone(), ViewKind::Plain);
+        match definition.kind {
+            RelationKind::Table => {}
+            RelationKind::View => {
+                catalog.views.insert(key.clone(), ViewKind::Plain);
+            }
+            RelationKind::MaterializedView => {
+                catalog.views.insert(key.clone(), ViewKind::Materialized);
+            }
         }
-        catalog.relation_kinds.insert(key.clone(), definition.kind);
         catalog.raw_column_types.insert(key.clone(), raw_types);
         if !generated_kinds.is_empty() {
             catalog.generated_column_kinds.insert(key, generated_kinds);
@@ -643,6 +647,40 @@ mod tests {
         GeneratedColumnKind, RelationDefinition, RelationKind,
     };
     use crate::dialect::SqlDialect;
+
+    #[test]
+    fn should_register_an_inspected_materialized_view_so_it_can_be_dropped_as_one() {
+        let build = || {
+            CatalogBuilder::new(SqlDialect::PostgreSQL)
+                .relation(RelationDefinition::materialized_view(
+                    CatalogObjectName::new("rollup"),
+                    vec![ColumnDefinition::new("id", "INTEGER", false)],
+                ))
+                .build()
+                .expect("valid inspected catalog")
+        };
+
+        let mut wrong_kind = build();
+        let refused = wrong_kind.drop_relations(None, "table", &[object_name("rollup")], false, false);
+        assert!(refused.is_err());
+        assert!(wrong_kind.get_table("rollup").is_some());
+
+        let mut right_kind = build();
+        right_kind
+            .drop_relations(
+                Some(super::ViewKind::Materialized),
+                "materialized view",
+                &[object_name("rollup")],
+                false,
+                false,
+            )
+            .expect("an inspected materialized view drops as a materialized view");
+        assert!(right_kind.get_table("rollup").is_none());
+    }
+
+    fn object_name(name: &str) -> sqlparser::ast::ObjectName {
+        sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new(name)])
+    }
 
     fn id_column() -> ColumnDefinition {
         ColumnDefinition::new("id", "INTEGER", false).primary_key()

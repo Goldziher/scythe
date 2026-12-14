@@ -238,12 +238,12 @@ fn query_fns(query_sql: &str, engine: &str, backends: &[&str]) -> Vec<(String, S
         .collect()
 }
 
-/// `@optional id` for `a.id = $1 OR b.id = $2` guards both
+/// `@optional id` for `a.id = $1 AND b.id = $2` guards both
 /// parameters even though duplicate names are renamed `id_1` / `id_2`.
 #[test]
 fn optional_on_a_duplicated_name_rewrites_every_duplicate() {
     let query_sql = "-- @name Either\n-- @returns :many\n-- @optional id\n\
-                     SELECT id FROM pins WHERE id = $1 OR id = $2;";
+                     SELECT id FROM pins WHERE id = $1 AND id = $2;";
     for (backend_name, query_fn) in query_fns(query_sql, "postgresql", &["typescript-pg", "python-asyncpg", "go-pgx"]) {
         assert!(query_fn.contains("IS NULL OR id = $1)"), "{backend_name}: {query_fn}");
         assert!(query_fn.contains("IS NULL OR id = $2)"), "{backend_name}: {query_fn}");
@@ -253,11 +253,11 @@ fn optional_on_a_duplicated_name_rewrites_every_duplicate() {
 #[test]
 fn optional_on_a_renamed_duplicate_rewrites_only_that_parameter() {
     let query_sql = "-- @name Either\n-- @returns :many\n-- @optional id_1\n\
-                     SELECT id FROM pins WHERE id = $1 OR id = $2;";
+                     SELECT id FROM pins WHERE id = $1 AND id = $2;";
     for (backend_name, query_fn) in query_fns(query_sql, "postgresql", &["typescript-pg", "python-asyncpg", "go-pgx"]) {
         assert!(query_fn.contains("IS NULL OR id = $1)"), "{backend_name}: {query_fn}");
         assert!(!query_fn.contains("IS NULL OR id = $2)"), "{backend_name}: {query_fn}");
-        assert!(query_fn.contains("OR id = $2"), "{backend_name}: {query_fn}");
+        assert!(query_fn.contains("AND id = $2"), "{backend_name}: {query_fn}");
     }
 }
 

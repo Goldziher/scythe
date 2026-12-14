@@ -822,25 +822,25 @@ fn nullability_of(query: &AnalyzedQuery) -> Vec<(&str, bool)> {
 /// bare name selects every one of them and the final names reach codegen.
 #[test]
 fn optional_on_a_duplicated_name_selects_every_parameter_of_that_name() {
-    let query = optional_duplicates("-- @optional id", "id = $1 OR id = $2");
+    let query = optional_duplicates("-- @optional id", "id = $1 AND id = $2");
     assert_eq!(nullability_of(&query), [("id_1", true), ("id_2", true)]);
     assert_eq!(query.optional_params, ["id_1", "id_2"]);
 }
 
 #[test]
 fn optional_on_a_renamed_duplicate_selects_only_that_parameter() {
-    let query = optional_duplicates("-- @optional id_1", "id = $1 OR id = $2");
+    let query = optional_duplicates("-- @optional id_1", "id = $1 AND id = $2");
     assert_eq!(nullability_of(&query), [("id_1", true), ("id_2", false)]);
     assert_eq!(query.optional_params, ["id_1"]);
 
-    let query = optional_duplicates("-- @optional id_2", "id = $1 OR id = $2");
+    let query = optional_duplicates("-- @optional id_2", "id = $1 AND id = $2");
     assert_eq!(nullability_of(&query), [("id_1", false), ("id_2", true)]);
     assert_eq!(query.optional_params, ["id_2"]);
 }
 
 #[test]
 fn optional_checks_every_selected_duplicate() {
-    let between = "id = $1 OR id BETWEEN $2 AND 5";
+    let between = "id = $1 AND id BETWEEN $2 AND 5";
     let source = |annotation: &str| {
         format!("-- @name Q\n-- @returns :many\n-- @param $2 id\n{annotation}\nSELECT id FROM users WHERE {between};")
     };

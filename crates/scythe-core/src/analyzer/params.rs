@@ -701,6 +701,62 @@ impl<'a> Analyzer<'a> {
         self.requires_value = was_required;
     }
 
+    /// A `CASE` result passes its NULL through, so it stays required by a
+    /// `NOT NULL` write unless it is a bare placeholder the same `CASE` tests
+    /// for NULL (`CASE WHEN $1 IS NULL THEN 'x' ELSE $1 END`).
+    fn collect_case_result_param(
+        &mut self,
+        result: &Expr,
+        null_tested: &[i64],
+        type_str: Option<&str>,
+        name: Option<&str>,
+        nullable: bool,
+    ) {
+        if self
+            .bare_placeholder_position(result)
+            .is_some_and(|position| null_tested.contains(&position))
+        {
+            self.collect_null_absorbed_param(result, type_str, name, nullable);
+        } else {
+            self.collect_named_param(result, type_str, name, nullable);
+        }
+    }
+
+    /// The positions of the placeholders that `condition` tests with
+    /// `IS [NOT] NULL` or `IS [NOT] DISTINCT FROM`, through `AND`, `OR`, `NOT`
+    /// and parentheses.
+    fn collect_null_tested_positions(&mut self, condition: &Expr, positions: &mut Vec<i64>) {
+        match condition {
+            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+                self.collect_null_tested_positions(inner, positions);
+            }
+            Expr::BinaryOp { left, right, .. } => {
+                self.collect_null_tested_positions(left, positions);
+                self.collect_null_tested_positions(right, positions);
+            }
+            Expr::IsNull(operand) | Expr::IsNotNull(operand) => {
+                positions.extend(self.bare_placeholder_position(operand));
+            }
+            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                positions.extend(self.bare_placeholder_position(left));
+                positions.extend(self.bare_placeholder_position(right));
+            }
+            _ => {}
+        }
+    }
+
+    /// The position of `expr` when it is a placeholder, possibly parenthesized or cast.
+    fn bare_placeholder_position(&mut self, expr: &Expr) -> Option<i64> {
+        match expr {
+            Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => self.bare_placeholder_position(inner),
+            Expr::Value(vws) => {
+                let placeholder = value_is_placeholder(vws)?;
+                self.resolve_placeholder_position(placeholder, vws.span)
+            }
+            _ => None,
+        }
+    }
+
     /// Register every placeholder reachable from `expr` through casts,
     /// parentheses, operators, function arguments and `CASE` arms.
     ///
@@ -761,7 +817,7 @@ impl<'a> Analyzer<'a> {
             Expr::Function(func) => {
                 let function = object_name_to_string(&func.name).to_lowercase();
                 for (index, arg) in self.get_function_args(func).iter().enumerate() {
-                    if absorbs_null_argument(&function, index) {
+                    if absorbs_null_argument(&function, index, self.catalog.dialect()) {
                         self.collect_null_absorbed_param(arg, type_str, name, nullable);
                     } else {
                         self.collect_named_param(arg, type_str, name, nullable);
@@ -777,13 +833,17 @@ impl<'a> Analyzer<'a> {
                 if let Some(op) = operand {
                     self.collect_null_absorbed_param(op, type_str, name, nullable);
                 }
+                let mut null_tested = Vec::new();
+                for case_when in conditions {
+                    self.collect_null_tested_positions(&case_when.condition, &mut null_tested);
+                }
                 for case_when in conditions {
                     let condition_type = is_bare_placeholder(&case_when.condition).then_some("bool");
                     self.collect_null_absorbed_param(&case_when.condition, condition_type, None, nullable);
-                    self.collect_null_absorbed_param(&case_when.result, type_str, name, nullable);
+                    self.collect_case_result_param(&case_when.result, &null_tested, type_str, name, nullable);
                 }
                 if let Some(else_expr) = else_result {
-                    self.collect_null_absorbed_param(else_expr, type_str, name, nullable);
+                    self.collect_case_result_param(else_expr, &null_tested, type_str, name, nullable);
                 }
             }
             _ => {}

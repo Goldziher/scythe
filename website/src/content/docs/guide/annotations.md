@@ -117,7 +117,7 @@ the parsed statement, as an allowlist. `@optional` is accepted in:
 
 - a condition of the `HAVING` of the top-level `SELECT`, of its `WHERE` when it has no `HAVING` (an
   `INSERT ... SELECT` source counts), or of the `WHERE` of an `UPDATE` or `DELETE`, combined with
-  `AND`, `OR` and parentheses, and under an even number of `NOT`s;
+  `AND` and parentheses, and under an even number of `NOT`s;
 - the `ON` of an `INNER JOIN` (or plain `JOIN`) of the top-level `SELECT` when it has no `HAVING`,
   unless a later join of the same `FROM` item is a `RIGHT` or `FULL` join (it would keep the rows the
   `ON` drops);
@@ -131,7 +131,8 @@ the parsed statement, as an allowlist. `@optional` is accepted in:
 - a `LIMIT` or `OFFSET` operand on an engine where `NULL` means "no limit" (see the table above).
 
 Every other placement is an `INVALID_ANNOTATION` error naming it, because a NULL argument would
-silently invert a filter or change a value there: under a `NOT`, inside `NOT EXISTS`, `NOT IN` or
+silently invert a filter or change a value there: inside an `OR` arm that has no hand-written
+`$N IS NULL` guard (the rewritten arm is true for NULL, so the whole `OR` matches every row), under a `NOT`, inside `NOT EXISTS`, `NOT IN` or
 `<op> ALL (SELECT ...)`, inside a scalar subquery (`x = (SELECT ... WHERE y = $1)`), a derived table
 (`FROM (SELECT ...) s`, `LATERAL`), a CTE body, a set-operation operand (`UNION`, `INTERSECT`,
 `EXCEPT`), an outer join's `ON` (`LEFT JOIN ... ON t.k = $1 WHERE t.x IS NULL` is an anti-join), a

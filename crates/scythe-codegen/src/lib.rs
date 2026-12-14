@@ -430,6 +430,7 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
         overrides,
     )?;
     backends::check_positional_placeholder_count(analyzed, backend.sql_dialect())?;
+    backends::check_numbered_placeholders_resolve(analyzed, backend.sql_dialect())?;
     let params = resolve::resolve_params(&analyzed.params, manifest, overrides, source_table)?;
 
     let mut result = GeneratedCode::default();
@@ -2336,7 +2337,13 @@ mod tests {
                 nullable: false,
                 ..Default::default()
             }],
-            Vec::new(),
+            vec![AnalyzedParam {
+                name: "address".to_string(),
+                neutral_type: "composite::user_address".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+            }],
         );
         query.composites = vec![CompositeInfo {
             sql_name: "user_address".to_string(),

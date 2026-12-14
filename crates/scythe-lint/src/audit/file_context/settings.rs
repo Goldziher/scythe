@@ -1,5 +1,5 @@
 //! Session settings (`SET`, `SET LOCAL`, `RESET`) in effect at a statement, as
-//! far as a rule reads them: the `search_path`.
+//! far as a rule reads them: the `search_path` and the `lock_timeout`.
 
 use std::collections::BTreeMap;
 

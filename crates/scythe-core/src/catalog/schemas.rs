@@ -143,6 +143,24 @@ impl Catalog {
             .map_or(DEFAULT_SCHEMA, String::as_str)
     }
 
+    // Forget the temporary relations a replayed file created, and the views
+    // over them. A file is one session, so they end with it and cannot shadow
+    // the persistent relations of later files or queries.
+    pub(super) fn drop_temporary_relations(&mut self) {
+        let prefix = format!("{TEMP_SCHEMA}.");
+        let temporary: Vec<String> = self
+            .tables
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in &temporary {
+            let dependents = self.dependent_views(&Dependency::Relation(key.clone()));
+            self.remove_views(&dependents);
+        }
+        self.remove_views(&temporary);
+    }
+
     // Apply `DROP SCHEMA` (PostgreSQL). With `CASCADE` every table, view, type
     // and function of the schema goes, and the views and functions elsewhere
     // that read or are declared over them;
@@ -401,36 +419,33 @@ mod tests {
     }
 
     #[test]
-    fn should_register_temporary_relations_in_pg_temp() {
+    fn should_end_temporary_relations_with_the_file() {
         let cases: [(&str, &[&str]); 8] = [
-            ("CREATE TEMP TABLE staging (id int);", &["pg_temp.staging"]),
-            (
-                "SET search_path = ''; CREATE TEMP TABLE staging (id int);",
-                &["pg_temp.staging"],
-            ),
+            ("CREATE TEMP TABLE staging (id int);", &[]),
+            ("SET search_path = ''; CREATE TEMP TABLE staging (id int);", &[]),
             (
                 "SET search_path = app, public; CREATE TEMPORARY TABLE staging (id int);",
-                &["pg_temp.staging"],
+                &[],
             ),
             (
                 "CREATE TABLE src (id int); CREATE TEMP TABLE staging AS SELECT id FROM src;",
-                &["pg_temp.staging", "src"],
+                &["src"],
             ),
             (
                 "CREATE TABLE src (id int); SELECT id INTO TEMP staging FROM src;",
-                &["pg_temp.staging", "src"],
+                &["src"],
             ),
             (
                 "CREATE TABLE src (id int); CREATE TEMP VIEW staging AS SELECT id FROM src;",
-                &["pg_temp.staging", "src"],
+                &["src"],
+            ),
+            (
+                "CREATE TEMP TABLE staging (id int); CREATE TEMP VIEW over_staging AS SELECT id FROM staging;",
+                &[],
             ),
             (
                 "SET search_path = app; CREATE TEMP TABLE a (id int); CREATE TABLE b (id int);",
-                &["app.b", "pg_temp.a"],
-            ),
-            (
-                "CREATE TEMP TABLE staging (id int); CREATE TEMP TABLE IF NOT EXISTS staging (id int, extra int);",
-                &["pg_temp.staging"],
+                &["app.b"],
             ),
         ];
         for (ddl, expected) in cases {
@@ -440,19 +455,39 @@ mod tests {
     }
 
     #[test]
-    fn should_resolve_an_unqualified_name_to_the_temporary_relation_first() {
-        let catalog = Catalog::from_ddl(&["SET search_path = ''; CREATE TEMP TABLE staging (id int);"]).unwrap();
-        assert_eq!(catalog.get_table("staging").unwrap().columns[0].name, "id");
+    fn should_not_let_a_temporary_table_shadow_a_persistent_table_of_a_later_file() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE orders (id bigint NOT NULL, total numeric NOT NULL);",
+            "CREATE TEMP TABLE orders AS SELECT id FROM orders;",
+        ])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["orders"]);
+        let columns: Vec<&str> = catalog
+            .get_table("orders")
+            .unwrap()
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(columns, ["id", "total"]);
+    }
 
-        let catalog =
-            Catalog::from_ddl(&["CREATE TABLE staging (kept int); CREATE TEMP TABLE staging (shadowing int);"])
-                .unwrap();
-        assert_eq!(catalog.get_table("staging").unwrap().columns[0].name, "shadowing");
-        assert_eq!(
-            catalog.get_table("pg_temp.staging").unwrap().columns[0].name,
-            "shadowing"
-        );
-        assert_eq!(catalog.get_table("public.staging").unwrap().columns[0].name, "kept");
+    #[test]
+    fn should_resolve_an_unqualified_name_to_the_temporary_relation_first() {
+        let catalog = Catalog::from_ddl(&["SET search_path = app; CREATE TEMP TABLE staging (id int NOT NULL);
+             CREATE TABLE copied AS SELECT id FROM staging;"])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["app.copied"]);
+        assert_eq!(catalog.get_table("copied").unwrap().columns[0].name, "id");
+
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE staging (kept int); CREATE TEMP TABLE staging (shadowing int);
+             CREATE TABLE seen AS SELECT shadowing FROM staging;",
+        ])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["seen", "staging"]);
+        assert_eq!(catalog.get_table("staging").unwrap().columns[0].name, "kept");
+        assert_eq!(catalog.get_table("seen").unwrap().columns[0].name, "shadowing");
 
         let catalog = Catalog::from_ddl(&[
             "CREATE TABLE staging (kept int); CREATE TEMP TABLE staging (shadowing int); DROP TABLE staging;",

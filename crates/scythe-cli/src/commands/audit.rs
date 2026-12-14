@@ -33,8 +33,8 @@ use scythe_lint::{
 use self::query_text::{AuditText, expand_for_audit};
 use super::shared::{
     BlockSources, LoadedCatalog, MigrationFormat, ParseSeverities, QueryFileText, ResolvedSchema, SchemaBlock,
-    SchemaSource, collect_explicit_fragments, config_dir, load_block_sources, resolve_and_load_schema, resolve_globs,
-    validate_schema_source,
+    SchemaSource, collect_explicit_fragments, config_dir, load_block_sources, read_up_sql, resolve_and_load_schema,
+    resolve_schema_globs, validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -91,7 +91,7 @@ pub fn run_audit(opts: RunAuditOpts) -> Result<(), Box<dyn std::error::Error>> {
         let registry = load_registry(config.as_ref(), &opts.config_path)?;
         // The parse rules audit emits (`SC-PARSE01` and `SC-PARSE04`), not
         // `SC-PARSE02`.
-        let parse_rules = apply_lint_config(scythe_lint::audit_parse_registry(), config.as_ref());
+        let parse_rules = apply_lint_config(scythe_lint::audit_parse_registry(), config.as_ref(), &opts.config_path)?;
         let registries = [&registry, &parse_rules];
 
         // Validated before `open_output` opens (and, for a file path,
@@ -275,7 +275,7 @@ fn open_output(path: Option<&str>) -> Result<Box<dyn Write>, Box<dyn std::error:
 /// Returns the canonical registry, unmodified, when `config_path` does not
 /// exist -- explicit-file mode is meant to work without a config at all.
 fn load_registry(config: Option<&toml::Value>, config_path: &str) -> Result<RuleRegistry, Box<dyn std::error::Error>> {
-    let mut registry = apply_lint_config(default_registry(), config);
+    let mut registry = apply_lint_config(default_registry(), config, config_path)?;
     let Some(parsed) = config else {
         return Ok(registry);
     };
@@ -284,21 +284,28 @@ fn load_registry(config: Option<&toml::Value>, config_path: &str) -> Result<Rule
         let matcher_registry = MatcherRegistry::canonical();
         let mut user_specs: Vec<(RuleSpec, String)> = Vec::new();
         if let Some(rules) = audit_section.get("rule").and_then(|v| v.as_array()) {
-            for r in rules {
-                if let Ok(spec) = r.clone().try_into::<RuleSpec>() {
-                    user_specs.push((spec, config_path.to_string()));
-                }
+            for (index, rule) in rules.iter().enumerate() {
+                let spec = rule
+                    .clone()
+                    .try_into::<RuleSpec>()
+                    .map_err(|e| format!("invalid [[audit.rule]] entry {} in '{config_path}': {e}", index + 1))?;
+                user_specs.push((spec, config_path.to_string()));
             }
         }
         if let Some(extras) = audit_section.get("extra_rules").and_then(|v| v.as_array()) {
-            for v in extras {
-                if let Some(rel_path) = v.as_str() {
-                    let abs_path = base_dir.join(rel_path);
-                    let path_str = abs_path.display().to_string();
-                    let specs = load_rules_from_file(&abs_path).map_err(|e: AuditConfigError| e.to_string())?;
-                    for spec in specs {
-                        user_specs.push((spec, path_str.clone()));
-                    }
+            for (index, v) in extras.iter().enumerate() {
+                let rel_path = v.as_str().ok_or_else(|| {
+                    format!(
+                        "invalid [audit] extra_rules entry {} in '{config_path}': expected a string path, found {}",
+                        index + 1,
+                        v.type_str()
+                    )
+                })?;
+                let abs_path = base_dir.join(rel_path);
+                let path_str = abs_path.display().to_string();
+                let specs = load_rules_from_file(&abs_path).map_err(|e: AuditConfigError| e.to_string())?;
+                for spec in specs {
+                    user_specs.push((spec, path_str.clone()));
                 }
             }
         }
@@ -328,19 +335,26 @@ fn read_config(config_path: &str) -> Result<Option<toml::Value>, Box<dyn std::er
 /// other rule. Unmodified when there is no config, mirroring
 /// `load_registry`'s tolerance for explicit-file mode running with no config
 /// at all.
-fn load_parse_registry(config: Option<&toml::Value>) -> RuleRegistry {
-    apply_lint_config(scythe_lint::parse_registry(), config)
+fn load_parse_registry(config: Option<&toml::Value>, config_path: &str) -> Result<RuleRegistry, String> {
+    apply_lint_config(scythe_lint::parse_registry(), config, config_path)
 }
 
 /// `registry` with the `[lint]` table of `config` applied, or unchanged when
-/// there is no config.
-fn apply_lint_config(mut registry: RuleRegistry, config: Option<&toml::Value>) -> RuleRegistry {
-    if let Some(lint_section) = config.and_then(|parsed| parsed.get("lint"))
-        && let Ok(lint_config) = lint_section.clone().try_into::<scythe_lint::types::LintConfig>()
-    {
+/// there is no config. An invalid `[lint]` table is an error naming
+/// `config_path`, as it is in config mode.
+fn apply_lint_config(
+    mut registry: RuleRegistry,
+    config: Option<&toml::Value>,
+    config_path: &str,
+) -> Result<RuleRegistry, String> {
+    if let Some(lint_section) = config.and_then(|parsed| parsed.get("lint")) {
+        let lint_config = lint_section
+            .clone()
+            .try_into::<scythe_lint::types::LintConfig>()
+            .map_err(|e| format!("invalid [lint] in '{config_path}': {e}"))?;
         registry.apply_config(&lint_config);
     }
-    registry
+    Ok(registry)
 }
 
 /// The `[audit]` options of `config` that decide how a file's transaction
@@ -714,7 +728,7 @@ pub(crate) fn audit_explicit_files(
     let registry = load_registry(config.as_ref(), config_path)?;
     let all_active = registry.active_rules();
     let (rules, no_rules_finding) = prepare_audit_rules(&all_active, sql_dialect, engine);
-    let parse_severities = ParseSeverities::from_registry(&load_parse_registry(config.as_ref()));
+    let parse_severities = ParseSeverities::from_registry(&load_parse_registry(config.as_ref(), config_path)?);
     let file_options = read_file_options(config.as_ref(), config_path)?;
 
     // The catalog comes from the config's `[[sql]]` schema, as in config mode: a
@@ -750,10 +764,15 @@ pub(crate) fn audit_explicit_files(
     }
     let contents = files
         .iter()
-        .map(|path| {
+        .zip(&selected)
+        .map(|(path, selection)| {
             let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
-            // A leading byte-order mark is not SQL; PostgreSQL clients skip it.
-            Ok(raw.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(raw))
+            let format = selection
+                .map(|index| selector.migration_format(index, &canonical_path(path)))
+                .unwrap_or_default();
+            // A leading byte-order mark is not SQL, and the down section of a
+            // migration is not audited: it is blanked, keeping line numbers.
+            read_up_sql(&raw, format, &sql_dialect).map_err(|e| format!("'{path}' migration_format={format}: {e}"))
         })
         .collect::<Result<Vec<String>, String>>()?;
     let fragments = collect_explicit_fragments(files, &contents, sql_dialect);
@@ -804,7 +823,12 @@ struct SqlBlock {
 impl SqlBlock {
     /// The files the block's schema globs match, resolved against `base_dir`.
     fn schema_files(&self, base_dir: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        resolve_globs(&self.schema, base_dir, &format!("[{}] schema", self.name))
+        resolve_schema_globs(
+            &self.schema,
+            base_dir,
+            &format!("[{}] schema", self.name),
+            self.migration_format,
+        )
     }
 
     /// The dialect of the block's engine.
@@ -896,6 +920,17 @@ impl<'a> SchemaSelector<'a> {
                 .iter()
                 .map(|block| block.canonical_schema_files(base_dir))
                 .collect(),
+        }
+    }
+
+    /// The `migration_format` the block at `index` reads `input` (a canonical
+    /// path) with: its own when the file is one of the block's migrations,
+    /// else plain, since an input the block does not list is not one of them.
+    fn migration_format(&self, index: usize, input: &Path) -> MigrationFormat {
+        if self.schema_files[index].contains(input) {
+            self.blocks[index].migration_format
+        } else {
+            MigrationFormat::Plain
         }
     }
 
@@ -2278,5 +2313,40 @@ mod tests {
             .map(|finding| (finding.file.as_str(), finding.rule_id.as_str(), finding.line))
             .collect();
         assert_eq!(found, vec![(path.as_str(), "SC-SEC05", Some(1))]);
+    }
+
+    fn explicit_audit_with_config(config_text: &str) -> Result<Vec<Finding>, Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("001_role.sql");
+        std::fs::write(&file, "SELECT 1;").unwrap();
+        let config = dir.path().join("scythe.toml");
+        std::fs::write(&config, config_text).unwrap();
+        audit_explicit_files(
+            &[file.to_string_lossy().into_owned()],
+            "postgres",
+            false,
+            &config.to_string_lossy(),
+        )
+    }
+
+    #[test]
+    fn explicit_files_reject_an_invalid_audit_rule_entry() {
+        let error = explicit_audit_with_config("[[audit.rule]]\nid = \"X1\"\nmatcher = \"regx\"\n").unwrap_err();
+
+        assert!(error.to_string().contains("[[audit.rule]] entry 1"), "{error}");
+    }
+
+    #[test]
+    fn explicit_files_reject_an_invalid_lint_table() {
+        let error = explicit_audit_with_config("[lint]\nrules = 3\n").unwrap_err();
+
+        assert!(error.to_string().contains("invalid [lint]"), "{error}");
+    }
+
+    #[test]
+    fn explicit_files_reject_a_non_string_extra_rules_entry() {
+        let error = explicit_audit_with_config("[audit]\nextra_rules = [1]\n").unwrap_err();
+
+        assert!(error.to_string().contains("extra_rules entry 1"), "{error}");
     }
 }

@@ -353,35 +353,6 @@ fn write_r2dbc_bind_for(out: &mut String, indent: &str, index: usize, param: &Re
     }
 }
 
-/// ~keep Append explicit casts to PostgreSQL placeholders for typed string parameters.
-///
-/// R2DBC is stricter than JDBC here. A JDBC `setObject` sends the value untyped and lets the
-/// server infer it, so `WHERE status = $1` against a `user_status` column just works. The
-/// r2dbc-postgresql driver instead sends a *typed* parameter, and since the bind expression is
-/// the enum's SQL spelling (a String -- see `r2dbc_bind_expr_for`), the server receives
-/// `character varying` and refuses: "column \"status\" is of type user_status but expression is
-/// of type character varying", or "operator does not exist: user_status = character varying" in
-/// a predicate. Casting at the placeholder keeps the generated code self-sufficient -- the
-/// alternative, registering an `EnumCodec` on the ConnectionFactory, would push the requirement
-/// onto every caller and silently break the ones who did not.
-///
-/// Only for PostgreSQL: MySQL enums are already strings on the wire.
-fn add_pg_enum_casts(
-    sql: &str,
-    analyzed_params: &[scythe_core::analyzer::AnalyzedParam],
-    params: &[ResolvedParam],
-    is_pg: bool,
-) -> String {
-    if !is_pg
-        || !params
-            .iter()
-            .any(|p| p.neutral_type.starts_with("enum::") || p.neutral_type.starts_with("composite::"))
-    {
-        return sql.to_string();
-    }
-    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| format!("${position}")).0
-}
-
 impl CodegenBackend for KotlinR2dbcBackend {
     fn name(&self) -> &str {
         "kotlin-r2dbc"
@@ -500,7 +471,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned = add_pg_enum_casts(
+        let cleaned = jvm_common::add_pg_enum_casts(
             &super::clean_sql_oneline_with_optional_dialect(
                 &analyzed.sql,
                 self.sql_dialect(),
@@ -1077,7 +1048,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned = add_pg_enum_casts(
+        let cleaned = jvm_common::add_pg_enum_casts(
             &super::clean_sql_oneline_with_optional_dialect(
                 &analyzed.sql,
                 self.sql_dialect(),

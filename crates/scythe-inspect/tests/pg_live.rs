@@ -3552,7 +3552,8 @@ async fn sc_ins20_checks_a_trigger_function_once_and_names_its_table() {
 }
 
 /// `extra_warnings` and `performance_warnings` reach the extension: the first
-/// removes the unused-variable warning, the second adds a performance one.
+/// removes the never-read-variable warning (an extra warning; a variable that is
+/// never assigned is an ordinary warning and stays), the second adds a performance one.
 #[tokio::test]
 async fn sc_ins21_follows_the_extra_and_performance_warning_switches() {
     let client = raw_client().await;
@@ -3566,7 +3567,7 @@ async fn sc_ins21_follows_the_extra_and_performance_warning_switches() {
         CREATE SCHEMA sc_ins21_opts;
         CREATE TABLE sc_ins21_opts.lint_t (id int, v text);
         CREATE FUNCTION sc_ins21_opts.unused_var() RETURNS int LANGUAGE plpgsql
-            AS $$ DECLARE a int; b int; BEGIN a := 1; RETURN a; END $$;
+            AS $$ DECLARE a int; b int; BEGIN a := 1; b := 2; RETURN a; END $$;
         -- an int column compared with a numeric variable: the column is cast, so no index can serve it
         CREATE FUNCTION sc_ins21_opts.perf_cast() RETURNS void LANGUAGE plpgsql
             AS $$ DECLARE c numeric := 1; BEGIN PERFORM 1 FROM sc_ins21_opts.lint_t WHERE id = c; END $$;
@@ -3599,7 +3600,7 @@ async fn sc_ins21_follows_the_extra_and_performance_warning_switches() {
     assert_eq!(
         unused_variable(&without_extra),
         0,
-        "extra_warnings = false removes the unused-variable warning, got {:?}",
+        "extra_warnings = false removes the never-read-variable warning, got {:?}",
         hits(&without_extra, "SC-INS21", "sc_ins21_opts")
     );
 

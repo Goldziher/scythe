@@ -2,12 +2,13 @@
 # ~keep Run with `bash maven-run.sh` from a Maven project directory. Compile and run a Maven integration project, retrying only when Maven fails to
 # ~keep download a plugin or dependency (Maven Central hiccups surface as "No plugin found
 # ~keep for prefix 'exec'" although the pom declares the plugin). A failure of the project
-# ~keep itself is reported at once, never retried.
+# ~keep itself is reported at once, never retried. Only lines Maven prints as errors count,
+# ~keep so output of the program under test never triggers a retry.
 set -uo pipefail
 
 attempts="${MAVEN_RUN_ATTEMPTS:-4}"
 delay="${MAVEN_RUN_DELAY_SECONDS:-15}"
-transient='No plugin found for prefix|Could not transfer artifact|Could not resolve dependencies|Could not resolve plugin|or one of its dependencies could not be resolved|Connection reset|Read timed out'
+transient='^\[ERROR\].*(No plugin found for prefix|Could not transfer artifact|Could not resolve dependencies|Could not resolve plugin|or one of its dependencies could not be resolved|Connection reset|Read timed out)'
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 

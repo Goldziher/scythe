@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use scythe_core::catalog::Catalog;
+use scythe_core::catalog::{Catalog, RelationKind};
 use scythe_core::dialect::SqlDialect;
 use scythe_inspect::schema_diff::{
     ColumnDescription, DriftSeverities, describe_catalog, diff_schemas, fetch_live_catalog, fetch_live_schema,
@@ -163,14 +163,17 @@ fn declared_schemas(description: &SchemaDescription) -> Vec<String> {
     declared
 }
 
-// Base tables by display name; views are left out because a live view's
-// nullability is not comparable (PostgreSQL stores none for them).
-fn base_table_columns(catalog: &Catalog) -> BTreeMap<String, BTreeMap<String, ColumnDescription>> {
+// The columns of the base tables of `declared`, by display name, as `catalog`
+// has them. Views are left out: scythe infers a view's nullability from its
+// query, while a live view has none stored (PostgreSQL records none), so the
+// two do not compare. `declared` is the catalog that knows which relation is a
+// view, because a live catalog does not tell.
+fn base_table_columns(catalog: &Catalog, declared: &Catalog) -> BTreeMap<String, BTreeMap<String, ColumnDescription>> {
     describe_catalog(catalog)
         .expect("describe catalog")
         .tables
         .into_values()
-        .filter(|table| table.nullability_is_authoritative)
+        .filter(|table| declared.relation_kind(&table.display_name) == Some(RelationKind::Table))
         .map(|table| (table.display_name.to_lowercase(), table.columns))
         .collect()
 }
@@ -246,7 +249,10 @@ async fn writes_ddl_that_scythe_replays_into_the_live_catalog() {
     let live_catalog = fetch_live_catalog(&client, &[SCHEMA.to_string()])
         .await
         .expect("fetch live catalog");
-    assert_eq!(base_table_columns(&replayed), base_table_columns(&live_catalog));
+    assert_eq!(
+        base_table_columns(&replayed, &replayed),
+        base_table_columns(&live_catalog, &replayed)
+    );
 }
 
 #[tokio::test]

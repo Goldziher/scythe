@@ -240,15 +240,22 @@ fn read_up_content(request: &CatalogLoadRequest<'_>, path: &str) -> Result<Strin
             request.command, request.config_name, request.source, request.engine, path, error
         )
     })?;
-    let Some(format) = request.migration_format.section_format() else {
-        return Ok(without_byte_order_mark(&content).into_owned());
-    };
-    up_section(&content, format, &request.dialect).map_err(|error| {
+    read_up_sql(&content, request.migration_format, &request.dialect).map_err(|message| {
         format!(
             "{} [{}] migration_format={} schema file `{}`: {}",
-            request.command, request.config_name, request.migration_format, path, error.message
+            request.command, request.config_name, request.migration_format, path, message
         )
     })
+}
+
+/// The up part of one migration file read as `format`: the whole file for a
+/// layout without sections, else the file with everything outside the up
+/// section blanked, so line numbers still point into the file.
+pub fn read_up_sql(content: &str, format: MigrationFormat, dialect: &SqlDialect) -> Result<String, String> {
+    match format.section_format() {
+        None => Ok(without_byte_order_mark(content).into_owned()),
+        Some(section) => up_section(content, section, dialect).map_err(|error| error.message),
+    }
 }
 
 /// Splits a .sql file containing multiple queries separated by `-- name:` or
@@ -1020,7 +1027,7 @@ pub fn resolve_globs(
 // baseline, then the migrations, then the views. For
 // [`MigrationFormat::UpDown`] the `*.down.sql` files are dropped, and a down
 // file without its `*.up.sql` sibling is an error.
-fn resolve_schema_globs(
+pub(crate) fn resolve_schema_globs(
     patterns: &[String],
     base_dir: &Path,
     label: &str,
