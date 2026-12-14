@@ -148,7 +148,16 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   unchanged; views dropped in the same statement (`DROP VIEW v1, v2`) do not block it. A `DROP` of several
   names checks all of them before removing any, so a refused or failing one changes nothing. `ALTER ... RENAME
   TO` and `CREATE OR REPLACE VIEW` keep the links. Other dialects keep a view over a dropped table, as MySQL
-  and SQLite do. Dropping a column a view reads is not tracked.
+  and SQLite do.
+- The catalog also records the columns a view reads: those it names anywhere in its query (select list,
+  `WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, `USING`) and every column a `SELECT *` or `t.*` expands to, as of
+  the view's creation. `ALTER TABLE ... DROP COLUMN` of a column a view reads is a syntax error that names the
+  views, and with `CASCADE` it drops them and the views over them; a column no view reads drops as before.
+  `RENAME COLUMN` and `RENAME TO` keep the links. An unqualified column counts for every relation of the query
+  that has a column of that name, so a view may be taken to read a column it only shares a name with, never
+  to miss one it reads.
+- A catalog built from an inspected database (`scythe_inspect::fetch_live_catalog`) links its views the same
+  way: the inspector reads each view's definition with `pg_get_viewdef`.
 - A function never refuses a drop. The catalog does not record which overload a view calls (built-in functions
   and overloads make resolving a bare name unreliable), so a view that calls a function depends on the name:
   `DROP FUNCTION name(types)` of one overload of several does not touch it, and dropping the last overload
@@ -156,8 +165,9 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   view stays, even when the function it called is gone. A call counts only when its name is qualified or the
   replay `search_path` holds the function: a bare `lower(name)` is never taken for `app.lower` of some other
   schema, as it is most likely the built-in.
-- `DROP TYPE ... CASCADE` and `DROP DOMAIN ... CASCADE` remove the views that depend on the type, but a table
-  column of that type stays in the catalog with the type's name, where PostgreSQL would drop the column.
+- `DROP TYPE ... CASCADE` and `DROP DOMAIN ... CASCADE` remove the views that depend on the type and the table
+  columns of that type (also arrays of it), with the views that read those columns, as PostgreSQL does.
+  Without `CASCADE` the columns stay in the catalog: dropping a type table columns still use is not refused.
 - On PostgreSQL, `ALTER TABLE`, `RENAME TO` and `DROP` resolve a name the way queries do. An unqualified name
   resolves through the catalog's `search_path` when one is set, otherwise to `public`, then to the matching
   schema whose name sorts first. `CatalogBuilder::search_path` sets that path for a catalog built from an
