@@ -267,6 +267,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown, or an `ALTER ... SET SCHEMA` it cannot read ran).
 - SC-MIG27 validate-constraint-in-same-transaction: `VALIDATE CONSTRAINT` in the transaction that added
   the constraint `NOT VALID` (issue #340).
+- PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
+  clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
+  the clause exactly as written (issue #317). `scythe audit` reads them too.
+- `scythe audit` with files named on the command line builds the catalog from the config's `[[sql]]`
+  schema globs, as config mode does, so SC-MIG26 sees a table created in an earlier file. Without a
+  config the catalog is empty and the table's columns are unknown. The `[[sql]]` block of each file is
+  chosen first (the block whose schema globs contain the file, else the first block of the audit's
+  dialect), and only a chosen block is validated and loaded, so a broken block no audited file belongs to
+  does not fail the run; a block with `schema_source = "execute"` executes its schema when it is chosen.
+  A file held by a block of another dialect than `--dialect` prints a warning naming both.
+  sql-migrate (`-- +migrate Up` / `Down`, whose `notransaction` option opts that section out; the command
+  names are case-sensitive as in sql-migrate, and `StatementBegin` / `StatementEnd` open no section) and
+  node-pg-migrate (a comment that is exactly `Up Migration` or `Down Migration`, in any case, counted only
+  in a file with no dbmate, goose or sql-migrate marker) markers open sections like dbmate and goose.
+  SC-MIG03 also exempts an index on a materialized view created earlier in the file (it follows an
+  `ALTER ... RENAME TO` or `SET SCHEMA` like a table), SC-MIG05 exempts a table created earlier in the
+  file, and SC-MIG18 does while the table holds no rows: an `INSERT`, `COPY ... FROM`, `UPDATE` or
+  `MERGE` that targets the table after it is created, or `CREATE TABLE ... AS`, ends the exemption
+  (issue #332). `CREATE ... IF NOT EXISTS` is never exempt and SC-MIG08 is not exempt. SC-MIG22 reports
+  `CREATE SUBSCRIPTION` only without `create_slot = false` / `connect = false`. Findings come in statement
+  order. Statement text is read only for PostgreSQL files.
+- SC-MIG21 unnamed-constraint (warn): a `UNIQUE`, `FOREIGN KEY`, `CHECK` or `EXCLUDE`
+  constraint written without `CONSTRAINT <name>` in `CREATE TABLE` (table constraint or inline in a
+  column), `ALTER TABLE ... ADD` or `ALTER TABLE ... ADD COLUMN`, whose generated name (`..._key`,
+  `_fkey`, `_check`, `_excl`) can differ between environments (issue #334). `PRIMARY KEY` is not in the
+  default `kinds`, because PostgreSQL always names it `<table>_pkey`; a custom rule can list `primary_key`.
+  `NOT NULL`, `DEFAULT`, an unnamed `UNIQUE` or `PRIMARY KEY` added `USING INDEX`, `CREATE UNIQUE INDEX` and
+  temporary tables are not reported. The message names the columns the constraint covers (`columns`
+  binding). The matcher's `kinds` list (`unique`, `primary_key`, `foreign_key`, `check`, `exclude`) narrows
+  the kinds in a custom rule.
+- SC-MIG23 data-change-mixed-with-ddl (warn): an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT` in the
+  transaction that still holds the lock of an `ALTER TABLE`, a non-concurrent `CREATE INDEX`, a `TRUNCATE`
+  or a `LOCK TABLE` in a mode that blocks writers (`SHARE` and stronger; no mode means `ACCESS EXCLUSIVE`)
+  on a table the file did not create (issue #336). Only the first data change after the DDL is
+  reported, and the message names the DDL statement. `ALTER TABLE` forms that take only `SHARE UPDATE
+  EXCLUSIVE` (`VALIDATE CONSTRAINT`, `ATTACH PARTITION` on the parent, `SET` / `RESET (storage parameter)`,
+  `ALTER COLUMN ... SET STATISTICS`, `CLUSTER ON`, `SET WITHOUT CLUSTER`), a `DROP TABLE`, a `LOCK TABLE` in a
+  weaker mode, tables the file created, seed `INSERT ... VALUES` or constant `INSERT ... SELECT` without a
+  `FROM` clause, and autocommit statements are exempt. `ATTACH PARTITION` also takes `ACCESS EXCLUSIVE` on the
+  attached table, which a later data change on it hits. Not
+  seen: a `DROP INDEX` lock, data changes made by `DO`, `CALL` or `SELECT fn()`, and tables locked only
+  through a foreign key or `CASCADE`.
+- SC-MIG24 set-not-null-on-existing-column (warn): `ALTER COLUMN ... SET NOT NULL`, which scans the table
+  under `ACCESS EXCLUSIVE` (issue #337). Not reported on a table the file created while it holds no
+  rows, nor after the file added and validated a `CHECK (col IS NOT NULL)` constraint (alone or joined by
+  `AND`), which PostgreSQL 12 and later use to skip the scan; a check that is still `NOT VALID`, was
+  dropped or rolled back, or is dropped by the same statement does not count. `DROP COLUMN` of any column
+  the check's expression reads (not only the one it proves non-null: `CHECK (email IS NOT NULL AND
+  length(name) > 3)` is gone once `name` is dropped, as PostgreSQL drops it) ends the check, and
+  `RENAME COLUMN` of any of them carries it to the new name. The message offers a one-statement
+  `ADD COLUMN ... NOT NULL DEFAULT <constant>` for a new column and the PostgreSQL 18 `NOT NULL ... NOT
+  VALID` route. Fires under `scythe lint` too, where the file is not known.
+- SC-MIG25 volatile-default-table-rewrite (error): `ALTER TABLE ... ADD COLUMN` with a `DEFAULT` that calls a
+  listed volatile function (`clock_timestamp()`, `random()`, `gen_random_uuid()`, `nextval(...)`, also
+  nested in a cast or operator), a stored generated column, an identity column or a `serial` column, each of
+  which rewrites the table (issue #338). Constant and stable defaults (`false`, `now()`,
+  `current_timestamp`) are catalog-only on PostgreSQL 11 and later and are not reported. A column of a domain
+  type with constraints (`CREATE DOMAIN ... CHECK` / `NOT NULL` in the file; a domain the file did not create
+  is not known and is not reported; `ALTER DOMAIN ... ADD CONSTRAINT` / `SET NOT NULL` and a domain created
+  over a constrained domain count as constrained) is reported, since it scans or rewrites the table. A column added to an empty table
+  the file created is exempt. The volatile
+  functions are the rule's `functions` list; the matcher takes a required `mode = "volatile"`.
+- SC-MIG39 default-of-unknown-volatility (warn, postgres): `ADD COLUMN` whose `DEFAULT` calls a function
+  that is not on SC-MIG25's volatile list, not on the rule's `non_volatile_functions` list (`now()`,
+  `lower()`, `md5()`, `to_jsonb()`, ...) and not created earlier in the file as `IMMUTABLE` or `STABLE`
+  (issue #338). PostgreSQL treats a user function as `VOLATILE` unless declared otherwise, and a volatile
+  default rewrites the table. It is the same matcher as SC-MIG25 with `mode = "unknown_volatility"`. Under
+  `scythe lint` there is no file context, so a function created in the file counts as unknown. Functions
+  the file created are tracked by schema and signature: a call is judged by the overload its argument count
+  selects (defaults and `VARIADIC` counted), overloads of one arity are told apart by explicit casts
+  (`f(x::int)`), and when the call does not settle it (an untyped literal) every
+  overload that could take it must be `IMMUTABLE` or `STABLE`, and a call with a named argument is not
+  matched to a signature, so every overload of the name must be. A column added to an empty table the file
+  created is exempt. `CREATE OR REPLACE` replaces only the
+  overload of the same input types, `ALTER FUNCTION ... IMMUTABLE | STABLE | VOLATILE`, `RENAME TO` and
+  `SET SCHEMA` and `DROP FUNCTION f(types)` follow the overload they name, and an `ALTER` or `DROP` of a
+  function or routine the parser cannot read (`ALTER ROUTINE`, `DROP ROUTINE`) makes the file forget every
+  function of the names it mentions. A qualified call (`billing.f()`) is judged only by functions of that
+  schema. Not followed: `ALTER ... DEPENDS ON EXTENSION`, ownership changes, implicit argument
+  conversions between overloads of one arity, and `pg_catalog` functions the file shadows.
+- `FileContext` also tracks the validated `CHECK (col IS NOT NULL)` constraints, the functions and the
+  domains with constraints the file created and the locks and bulk data changes of a transaction (`FileContext::check_proves_not_null`,
+  `FileContext::lock_held_before`, `FileContext::non_volatile_function_created_before`,
+  `FileContext::constrained_domain_created_before`, and the
+  `StatementScope` forms), and `scythe_lint::audit::file_context::bulk_data_change` names the table and
+  kind (`BulkDataChange`) of an `UPDATE`, `DELETE`, `MERGE` or `INSERT ... SELECT`.
 
 ### Changed
 
@@ -554,6 +640,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `with_migration_transaction` and `for_dialect` instead of a struct literal.
 - SC-MIG22, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
   `scythe lint`.
+- SC-MIG22, SC-MIG23, SC-MIG26 and SC-MIG27 need the per-file context and fire only under `scythe audit`, not
+  `scythe lint`. SC-MIG24 and SC-MIG39 also fire under `scythe lint`, without the file facts.
+- New public items: `scythe_core::maintenance` (`MaintenanceKind`,
+  `classify_maintenance_statement`), `scythe_core::parser::rewrite_postgres_row_locks`,
+  `scythe_core::code_byte_mask`, `scythe_lint::audit_parse_registry`,
+  `scythe_lint::SuppressionSet::from_statement_starts` and
+  `scythe_lint::rules::parse::UnanalysedStatement`. No existing public signature
+  changed: `SuppressionSet::parse` keeps taking only the SQL text.
 
 ### Fixed
 
@@ -840,6 +934,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Without it `int8` columns arrive as strings under a `number` or `bigint`
   type. With `output_layout = "per_file"` the function lives in the shared
   `_common` module and is imported from there.
+
+  ```typescript
+  import { types } from "pg";
+  import { registerScytheTypeParsers } from "./generated/queries.js";
+
+  registerScytheTypeParsers(types);
+  ```
+
 - Library users: `scythe_codegen::GeneratedCode` has a new public field
   `support_defs`, and `scythe_core::analyzer::AnalyzedQuery` a new public field
   `row_name`. Code that builds either with a struct literal must set them.

@@ -211,6 +211,10 @@ mod tests {
             "transaction_incompatible_statement",
             "enum_value_used_in_same_transaction",
             "validate_constraint_same_transaction",
+            "unnamed_constraint",
+            "data_change_mixed_with_ddl",
+            "set_not_null_on_existing_column",
+            "volatile_default_table_rewrite",
         ];
         for name in &expected {
             assert!(reg.get(name).is_some(), "canonical registry missing matcher: {name}");

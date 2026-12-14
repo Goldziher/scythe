@@ -11,7 +11,7 @@ scythe <command> [options]
 Generate code from SQL schema and queries.
 
 ```bash
-scythe generate [--config <path>] [--allow-output-escape] [--validate-output]
+scythe generate [--config <path>] [--allow-output-escape] [--validate-output] [--strict]
 ```
 
 | Flag | Default | Description |
@@ -19,6 +19,9 @@ scythe generate [--config <path>] [--allow-output-escape] [--validate-output]
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--allow-output-escape` | false | Allow a `[[sql.gen]]` `output` directory to resolve outside the project root (`../` traversal or an absolute path). Without it, such a path is rejected before anything is written |
 | `--validate-output` | false | Validate each target's generated output with the real compiler/linter for its language (`poly`, `tsc`, `javac`, `kotlinc`, `gofmt`, `ruby`, ...). Exits 2, not 1, if any target fails. Off by default -- it shells out to external toolchains that may not be installed |
+| `--strict` | false | Run the `check` query rules over every analyzed query of every `[[sql]]` block before anything is written, and exit 2 if any reports an error-severity finding; nothing is written when it does. Rule severities follow `[lint]` exactly as in `scythe check`. Also settable as `strict = true` under `[scythe]` |
+
+`generate` also fails, with or without `--strict`, when a `$N` or `?` placeholder is not bound to any generated parameter (`UNBOUND_PLACEHOLDER`), or when a placeholder's type nothing determines (`UNRESOLVED_TYPE`, for example `WHERE $1 = $2`); `scythe check` reports both as `SC-PARSE02`. An explicit cast on the placeholder (`$1::text`) fixes either.
 
 ### check
 
@@ -34,7 +37,7 @@ scythe check [--config <path>] [--database-url <url>] [--format <fmt>] [--output
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--database-url` | none | Verify inferred types and detect schema drift against a live database. PostgreSQL only. Never read from the environment -- `check` cannot start requiring a database just because `DATABASE_URL` is set |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `-o, --output` | stdout | Write findings to a file |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
@@ -54,7 +57,7 @@ scythe lint [--config <path>] [--fix] [--dialect <dialect>] [--database-url <url
 | `--fix` | false | Auto-fix violations where possible |
 | `--dialect` | none | SQL dialect for sqruff rules. No default is declared; sqruff resolves it |
 | `--database-url` | none | Also run the live-database `inspect` checks (PostgreSQL or MySQL/MariaDB) as part of this `lint` run. Opt-in like `check --database-url` -- never read from `$DATABASE_URL` automatically; falls back to `[inspect].database_url` in `scythe.toml` when omitted |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `-o, --output` | stdout | Write reporter output to a file |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 
@@ -77,7 +80,7 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0; includes the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
 | `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0; accepts the ids `--list-rules` shows |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
@@ -104,7 +107,7 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--format` | `human` | `human`, `sarif`, or `json` |
+| `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-checks` | false | Print the check catalog and exit 0 |
 | `--explain <CHECK_ID>` | none | Print a check's rationale and remediation, then exit 0 |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
@@ -118,7 +121,7 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 Format SQL files using sqruff.
 
 ```bash
-scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
+scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [--exclude <glob>]... [files...]
 ```
 
 | Flag | Default | Description |
@@ -126,6 +129,28 @@ scythe fmt [--config <path>] [--check] [--diff] [--dialect <dialect>] [files...]
 | `--check` | false | Report unformatted files; exit 1 |
 | `--diff` | false | Show unified diff of changes |
 | `--dialect` | none | SQL dialect for formatting rules. No default is declared; sqruff resolves it |
+| `--exclude <GLOB>` | none | Leave files matching the glob untouched; repeatable, adds to `[fmt] exclude`. Resolved relative to the config file's directory. Applies to files named on the command line as well as config-resolved ones |
+
+### Output formats
+
+`check`, `lint`, `audit` and `inspect` share one set of reporters, selected with `--format`:
+
+| Format | Output |
+|--------|--------|
+| `human` | Grouped text (default) |
+| `sarif` | SARIF 2.1.0 for GitHub code scanning |
+| `json` | Flat JSON array of findings |
+| `github` | GitHub Actions workflow commands (`::error file=...,line=...,title=RULE::message`), shown as inline pull-request annotations without a SARIF upload |
+| `junit` | JUnit XML: one `<testsuite>` per file, one `<testcase>` per finding. Errors are `<failure>`, warnings are `<skipped message="warning: ...">`. A run with no findings emits one passing `scythe` test case, so test reports never see an empty file |
+| `gitlab` | GitLab Code Quality JSON (`artifacts:reports:codequality`); errors are `major`, warnings `minor`. The fingerprint does not include the position, so it survives edits that only move a finding |
+| `gcc` (alias `compact`) | `file:line:col: severity: message [RULE]`, one line per finding, for editors and `errorformat` |
+
+`github`, `junit`, `gitlab` and `gcc` print paths relative to the working directory, so run `scythe`
+from the repository root in CI for annotations to land on the right file. GitHub displays at most
+10 error and 10 warning annotations per step (50 per job); the rest stay in the step log.
+
+A finding without a line is reported at line 1 (column 1); a finding without a file (every `inspect`
+finding) is attributed to `<unknown>`, and `github` emits it as a run-level annotation.
 
 ### migrate
 

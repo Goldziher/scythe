@@ -75,6 +75,32 @@ pub(super) enum UnparsedEffect {
     /// `names`, the bare names the statement mentions, to a schema the audit
     /// does not know. The search path is untouched.
     MovesUnknown { names: Vec<String> },
+    /// An `ALTER` or `DROP` of a function or routine the parser did not read
+    /// (`ALTER ROUTINE`, `DROP ROUTINE`, or a form of `ALTER FUNCTION` it
+    /// rejects). It may have renamed, moved, dropped or changed the volatility
+    /// of any function of one of `names`, the bare names the statement
+    /// mentions. The search path is untouched.
+    ChangesFunctions { names: Vec<String> },
+    /// `CREATE DOMAIN name ...` the parser did not read (a `NOT NULL` domain is
+    /// one). The domain is assumed to carry constraints. The search path is
+    /// untouched.
+    CreatesDomain { name: ObjectKey },
+    /// `ALTER DOMAIN name ...`, which the parser has no grammar for, in a form
+    /// that constrains, renames or moves the domain. The search path is
+    /// untouched.
+    AltersDomain { name: ObjectKey, change: DomainChange },
+}
+
+/// What an `ALTER DOMAIN` does to the domain the audit tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DomainChange {
+    /// `ADD CONSTRAINT` or `SET NOT NULL`, or a form that cannot be read: the
+    /// domain is assumed to carry a constraint from now on.
+    Constrain,
+    /// `RENAME TO`: the new bare name, case-folded.
+    Rename(String),
+    /// `SET SCHEMA`: the new schema, case-folded.
+    SetSchema(String),
 }
 
 /// The leading keywords of a statement that sets a session parameter or runs
@@ -130,6 +156,15 @@ fn unparsed_effect(text: Option<&str>) -> UnparsedEffect {
     let words = first_statement_words(&tokens);
     if let Some(moved) = moves_object(&words) {
         return moved;
+    }
+    if let Some(changed) = changes_functions(&words) {
+        return changed;
+    }
+    if let Some(created) = creates_domain(&words) {
+        return created;
+    }
+    if let Some(altered) = alters_domain(&words) {
+        return altered;
     }
     if may_change_search_path(&words) {
         UnparsedEffect::SearchPathMayChange
@@ -223,6 +258,46 @@ fn moves_object(words: &[&str]) -> Option<UnparsedEffect> {
     Some(moves_exactly(words).unwrap_or_else(|| UnparsedEffect::MovesUnknown {
         names: mentioned_names(rest),
     }))
+}
+
+/// `ALTER | DROP FUNCTION | ROUTINE ...`: the functions it may change, every
+/// name it mentions. A parsed `ALTER FUNCTION` and `DROP FUNCTION` are read
+/// exactly instead, so this is the text of what the parser rejected.
+fn changes_functions(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["ALTER" | "DROP", "FUNCTION" | "ROUTINE", rest @ ..] = words else {
+        return None;
+    };
+    Some(UnparsedEffect::ChangesFunctions {
+        names: mentioned_names(rest),
+    })
+}
+
+/// `CREATE DOMAIN name ...`: the domain it creates.
+fn creates_domain(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["CREATE", "DOMAIN", rest @ ..] = words else {
+        return None;
+    };
+    let name = ObjectKey::from_text(&rest[..qualified_name_len(rest)].concat())?;
+    Some(UnparsedEffect::CreatesDomain { name })
+}
+
+/// `ALTER DOMAIN name action`: the change to the domain, `None` for an action
+/// that leaves what the audit tracks as it is (`DROP`, `SET DEFAULT`, `OWNER TO`,
+/// `RENAME CONSTRAINT`, `VALIDATE CONSTRAINT`). A `DROP` leaves the domain
+/// constrained, as it may have other constraints.
+fn alters_domain(words: &[&str]) -> Option<UnparsedEffect> {
+    let ["ALTER", "DOMAIN", rest @ ..] = words else {
+        return None;
+    };
+    let (name, action) = rest.split_at(qualified_name_len(rest));
+    let name = ObjectKey::from_text(&name.concat())?;
+    let change = match action {
+        ["DROP" | "OWNER" | "VALIDATE", ..] | ["SET", "DEFAULT", ..] | ["RENAME", "CONSTRAINT", ..] => return None,
+        ["RENAME", "TO", new] => DomainChange::Rename(ObjectKey::from_text(new)?.name().to_string()),
+        ["SET", "SCHEMA", schema] => DomainChange::SetSchema(ObjectKey::from_text(schema)?.name().to_string()),
+        _ => DomainChange::Constrain,
+    };
+    Some(UnparsedEffect::AltersDomain { name, change })
 }
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema` and `ALTER TYPE name
@@ -549,7 +624,6 @@ mod tests {
             "ALTER DATABASE reports SET search_path = archive",
             "ALTER DATABASE reports RENAME TO archive",
             "ALTER SYSTEM SET work_mem = '64MB'",
-            "ALTER FUNCTION f() SET SCHEMA archive",
             "ALTER SEQUENCE s SET SCHEMA archive",
             "ALTER VIEW v SET SCHEMA archive",
             "COMMENT ON TABLE t IS 'SELECT 1'",
@@ -723,6 +797,94 @@ mod tests {
                 },
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn an_unread_alter_or_drop_of_a_function_may_change_every_name_it_mentions() {
+        let cases = [
+            (
+                "ALTER ROUTINE make_ref(int) IMMUTABLE",
+                vec!["make_ref", "int", "immutable"],
+            ),
+            ("DROP ROUTINE IF EXISTS billing.make_ref", vec!["billing", "make_ref"]),
+            (
+                "alter function \"Make_Ref\" rename to other",
+                vec!["Make_Ref", "rename", "to", "other"],
+            ),
+        ];
+        for (text, names) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::ChangesFunctions {
+                    names: names.into_iter().map(str::to_string).collect()
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_domain_is_read_for_the_domain_it_creates() {
+        let cases = [
+            ("CREATE DOMAIN positive AS int NOT NULL", "positive"),
+            ("create domain billing.Amount as numeric not null;", "billing.amount"),
+        ];
+        for (text, name) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::CreatesDomain {
+                    name: ObjectKey::from_text(name).unwrap()
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn alter_domain_is_read_for_the_change_it_makes() {
+        let name = |text: &str| ObjectKey::from_text(text).unwrap();
+        let cases = [
+            (
+                "ALTER DOMAIN positive ADD CONSTRAINT c CHECK (VALUE > 0)",
+                "positive",
+                DomainChange::Constrain,
+            ),
+            (
+                "alter domain billing.Amount set not null;",
+                "billing.amount",
+                DomainChange::Constrain,
+            ),
+            (
+                "ALTER DOMAIN old RENAME TO new",
+                "old",
+                DomainChange::Rename("new".to_string()),
+            ),
+            (
+                "ALTER DOMAIN public.old SET SCHEMA Archive",
+                "public.old",
+                DomainChange::SetSchema("archive".to_string()),
+            ),
+        ];
+        for (text, domain, change) in cases {
+            assert_eq!(
+                unparsed_effect(Some(text)),
+                UnparsedEffect::AltersDomain {
+                    name: name(domain),
+                    change
+                },
+                "{text}"
+            );
+        }
+        for text in [
+            "ALTER DOMAIN positive VALIDATE CONSTRAINT c",
+            "ALTER DOMAIN positive DROP NOT NULL",
+            "ALTER DOMAIN positive DROP CONSTRAINT c",
+            "ALTER DOMAIN positive SET DEFAULT 1",
+            "ALTER DOMAIN positive OWNER TO app",
+            "ALTER DOMAIN positive RENAME CONSTRAINT a TO b",
+        ] {
+            assert_eq!(unparsed_effect(Some(text)), UnparsedEffect::Neutral, "{text}");
         }
     }
 

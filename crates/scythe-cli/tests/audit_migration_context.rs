@@ -1,7 +1,7 @@
 //! End-to-end tests for the per-file migration context: rules that depend on
 //! the transaction a statement runs in, the search path in effect and the
 //! objects created earlier in the same file (SC-MIG03 on a new table,
-//! SC-MIG22, SC-MIG26, SC-MIG27).
+//! SC-MIG22, SC-MIG23, SC-MIG24, SC-MIG26, SC-MIG27, SC-MIG39).
 //!
 //! Drives the compiled binary via `Command::new(env!("CARGO_BIN_EXE_scythe"))`.
 
@@ -195,7 +195,9 @@ fn new_rules_are_listed() {
         .output()
         .expect("run scythe audit --list-rules");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for id in ["SC-MIG22", "SC-MIG26", "SC-MIG27"] {
+    for id in [
+        "SC-MIG21", "SC-MIG22", "SC-MIG23", "SC-MIG24", "SC-MIG25", "SC-MIG26", "SC-MIG27", "SC-MIG39",
+    ] {
         assert!(stdout.contains(id), "{id} missing from the catalog: {stdout}");
     }
 }
@@ -891,4 +893,198 @@ fn findings_are_listed_in_the_order_of_the_statements() {
         .map(|f| f["line"].as_u64().expect("line"))
         .collect();
     assert_eq!(lines, vec![1, 2, 3, 4, 5]);
+}
+
+fn message_of(findings: &[serde_json::Value], rule_id: &str) -> String {
+    findings
+        .iter()
+        .find(|f| f["rule_id"] == rule_id)
+        .and_then(|f| f["message"].as_str())
+        .unwrap_or_else(|| panic!("no {rule_id} finding in {findings:?}"))
+        .to_string()
+}
+
+#[test]
+fn data_change_after_ddl_in_a_runner_transaction_is_flagged_by_mig23() {
+    let sql = "ALTER TABLE accounts ADD COLUMN tier text;\nUPDATE accounts SET tier = 'free';\n";
+    let findings = audit_json(sql, Some(PER_FILE));
+    assert_eq!(lines_of(&findings, "SC-MIG23"), vec![2], "{findings:?}");
+    assert_eq!(
+        message_of(&findings, "SC-MIG23"),
+        "UPDATE runs in the transaction that still holds the lock of `ALTER TABLE accounts` — the lock is held \
+         until the transaction commits, so a slow data change extends the outage and a failure rolls the DDL \
+         back: the migration runner wraps this file in a transaction — put the data change in its own migration"
+    );
+    assert!(
+        lines_of(&audit_json(sql, None), "SC-MIG23").is_empty(),
+        "autocommit holds no lock"
+    );
+}
+
+#[test]
+fn data_change_after_ddl_in_an_explicit_transaction_is_flagged_by_mig23() {
+    let sql = "BEGIN;\nALTER TABLE accounts ADD COLUMN tier text;\nUPDATE accounts SET tier = 'free';\nCOMMIT;\n";
+    let findings = audit_json(sql, None);
+    assert_eq!(lines_of(&findings, "SC-MIG23"), vec![3], "{findings:?}");
+    assert!(message_of(&findings, "SC-MIG23").ends_with("end the BEGIN ... COMMIT block before the data change"));
+}
+
+#[test]
+fn truncate_and_lock_table_hold_a_lock_for_the_data_change_that_follows_them_in_mig23() {
+    for (lock, held) in [
+        ("TRUNCATE accounts_archive;", "TRUNCATE accounts_archive"),
+        (
+            "LOCK TABLE accounts_archive IN SHARE MODE;",
+            "LOCK TABLE accounts_archive",
+        ),
+        ("LOCK TABLE accounts_archive;", "LOCK TABLE accounts_archive"),
+    ] {
+        let sql = format!("BEGIN;\n{lock}\nUPDATE accounts SET tier = 'free';\nCOMMIT;\n");
+        let findings = audit_json(&sql, None);
+        assert_eq!(lines_of(&findings, "SC-MIG23"), vec![3], "{lock}: {findings:?}");
+        assert!(
+            message_of(&findings, "SC-MIG23").contains(&format!("the lock of `{held}`")),
+            "{lock}"
+        );
+    }
+}
+
+#[test]
+fn locks_that_do_not_block_writers_and_dropped_tables_are_not_flagged_by_mig23() {
+    for lock in [
+        "LOCK TABLE accounts_archive IN ROW EXCLUSIVE MODE;",
+        "LOCK TABLE accounts_archive IN SHARE UPDATE EXCLUSIVE MODE;",
+        "DROP TABLE accounts_archive;",
+    ] {
+        let sql = format!("BEGIN;\n{lock}\nUPDATE accounts SET tier = 'free';\nCOMMIT;\n");
+        let findings = audit_json(&sql, None);
+        assert!(lines_of(&findings, "SC-MIG23").is_empty(), "{lock}: {findings:?}");
+    }
+}
+
+#[test]
+fn seed_rows_for_a_table_created_in_the_file_are_not_flagged_by_mig23() {
+    let sql =
+        "CREATE TABLE plans (id bigint PRIMARY KEY, name text NOT NULL);\nINSERT INTO plans VALUES (1, 'free');\n";
+    assert!(lines_of(&audit_json(sql, Some(PER_FILE)), "SC-MIG23").is_empty());
+}
+
+#[test]
+fn set_not_null_is_flagged_by_mig24_unless_a_validated_check_precedes_it() {
+    let bare = "ALTER TABLE accounts ALTER COLUMN email SET NOT NULL;\n";
+    let findings = audit_json(bare, None);
+    assert_eq!(lines_of(&findings, "SC-MIG24"), vec![1], "{findings:?}");
+    assert!(message_of(&findings, "SC-MIG24").starts_with("SET NOT NULL on `accounts.email` scans the whole table"));
+
+    let safe = "ALTER TABLE accounts ADD CONSTRAINT accounts_email_present CHECK (email IS NOT NULL) NOT VALID;\n\
+                ALTER TABLE accounts VALIDATE CONSTRAINT accounts_email_present;\n\
+                ALTER TABLE accounts ALTER COLUMN email SET NOT NULL;\n\
+                ALTER TABLE accounts DROP CONSTRAINT accounts_email_present;\n";
+    assert!(lines_of(&audit_json(safe, None), "SC-MIG24").is_empty());
+
+    let in_new_table =
+        "CREATE TABLE accounts (id bigint, email text);\nALTER TABLE accounts ALTER COLUMN email SET NOT NULL;\n";
+    assert!(lines_of(&audit_json(in_new_table, None), "SC-MIG24").is_empty());
+
+    let unvalidated = "ALTER TABLE accounts ADD CONSTRAINT accounts_email_present CHECK (email IS NOT NULL) NOT VALID;\n\
+                       ALTER TABLE accounts ALTER COLUMN email SET NOT NULL;\n";
+    assert_eq!(lines_of(&audit_json(unvalidated, None), "SC-MIG24"), vec![2]);
+}
+
+#[test]
+fn set_not_null_message_names_the_alternatives_for_a_new_and_an_existing_column() {
+    let findings = audit_json("ALTER TABLE accounts ALTER COLUMN email SET NOT NULL;\n", None);
+    assert_eq!(
+        message_of(&findings, "SC-MIG24"),
+        "SET NOT NULL on `accounts.email` scans the whole table under ACCESS EXCLUSIVE — for a column you are \
+         adding, add it in one statement with `ADD COLUMN email <type> NOT NULL DEFAULT <constant>` (catalog-only \
+         on PostgreSQL 11+); for an existing column, add `CHECK (email IS NOT NULL) NOT VALID`, run VALIDATE \
+         CONSTRAINT, then SET NOT NULL (PostgreSQL 12+ skips the scan because of the validated check) and drop \
+         the check; PostgreSQL 18 can also add the not-null constraint itself with `ADD CONSTRAINT <name> NOT NULL \
+         email NOT VALID` and VALIDATE CONSTRAINT it"
+    );
+}
+
+#[test]
+fn a_check_on_a_dropped_column_does_not_skip_the_set_not_null_scan() {
+    let sql = "ALTER TABLE accounts ADD CONSTRAINT accounts_email_present CHECK (email IS NOT NULL) NOT VALID;\n\
+               ALTER TABLE accounts VALIDATE CONSTRAINT accounts_email_present;\n\
+               ALTER TABLE accounts DROP COLUMN email;\n\
+               ALTER TABLE accounts ADD COLUMN email text;\n\
+               ALTER TABLE accounts ALTER COLUMN email SET NOT NULL;\n";
+    assert_eq!(lines_of(&audit_json(sql, None), "SC-MIG24"), vec![5]);
+
+    let renamed = "ALTER TABLE accounts ADD CONSTRAINT accounts_email_present CHECK (email IS NOT NULL) NOT VALID;\n\
+                   ALTER TABLE accounts VALIDATE CONSTRAINT accounts_email_present;\n\
+                   ALTER TABLE accounts RENAME COLUMN email TO contact;\n\
+                   ALTER TABLE accounts ALTER COLUMN contact SET NOT NULL;\n";
+    assert!(lines_of(&audit_json(renamed, None), "SC-MIG24").is_empty());
+}
+
+#[test]
+fn unnamed_constraints_are_flagged_by_mig21() {
+    let sql = "ALTER TABLE accounts ADD UNIQUE (email);\n\
+               ALTER TABLE accounts ADD CONSTRAINT accounts_email_key UNIQUE (email);\n\
+               ALTER TABLE orders ADD COLUMN account_id bigint REFERENCES accounts (id);\n";
+    let findings = audit_json(sql, None);
+    assert_eq!(lines_of(&findings, "SC-MIG21"), vec![1, 3], "{findings:?}");
+    assert_eq!(
+        message_of(&findings, "SC-MIG21"),
+        "unique constraint on `accounts` (email) has no name — PostgreSQL generates a `..._key` name from the \
+         table and column names that can differ between environments; name it with `CONSTRAINT <name>`"
+    );
+}
+
+#[test]
+fn unnamed_primary_keys_are_not_flagged_by_mig21() {
+    let sql = "CREATE TABLE accounts (id bigint PRIMARY KEY, email text);\n\
+               ALTER TABLE orders ADD PRIMARY KEY (id);\n\
+               ALTER TABLE events ADD COLUMN id bigint PRIMARY KEY;\n";
+    let findings = audit_json(sql, None);
+    assert!(lines_of(&findings, "SC-MIG21").is_empty(), "{findings:?}");
+}
+
+#[test]
+fn volatile_defaults_are_flagged_by_mig25_and_constant_ones_are_not() {
+    let sql = "ALTER TABLE events ADD COLUMN created_at timestamptz DEFAULT clock_timestamp();\n\
+               ALTER TABLE events ADD COLUMN seen boolean NOT NULL DEFAULT false;\n\
+               ALTER TABLE events ADD COLUMN noted_at timestamptz DEFAULT now();\n";
+    let findings = audit_json(sql, None);
+    assert_eq!(lines_of(&findings, "SC-MIG25"), vec![1], "{findings:?}");
+    assert_eq!(
+        message_of(&findings, "SC-MIG25"),
+        "ADD COLUMN `events.created_at` has a DEFAULT that calls the volatile function `clock_timestamp()` — \
+         PostgreSQL rewrites the whole table and its indexes under ACCESS EXCLUSIVE; add the column without it, \
+         backfill in batches, then set the default for new rows"
+    );
+}
+
+#[test]
+fn defaults_of_unknown_volatility_are_flagged_by_mig39_and_not_by_mig25() {
+    let sql = "ALTER TABLE events ADD COLUMN external_ref text DEFAULT make_ref();\n\
+               ALTER TABLE events ADD COLUMN noted_at timestamptz DEFAULT now();\n\
+               ALTER TABLE events ADD COLUMN token text DEFAULT md5(random()::text);\n";
+    let findings = audit_json(sql, None);
+    assert_eq!(lines_of(&findings, "SC-MIG39"), vec![1], "{findings:?}");
+    assert_eq!(lines_of(&findings, "SC-MIG25"), vec![3], "{findings:?}");
+    assert_eq!(
+        message_of(&findings, "SC-MIG39"),
+        "ADD COLUMN `events.external_ref` has a DEFAULT that calls `make_ref()`, whose volatility scythe cannot \
+         tell — PostgreSQL rewrites the whole table and its indexes under ACCESS EXCLUSIVE when it is VOLATILE, the \
+         default for a function created without IMMUTABLE or STABLE; declare it IMMUTABLE or STABLE earlier in this \
+         file if it is, or add the column without the default, backfill in batches, then set the default for new rows"
+    );
+}
+
+#[test]
+fn a_function_the_file_created_immutable_or_stable_is_not_flagged_by_mig39() {
+    let alter = "ALTER TABLE events ADD COLUMN external_ref text DEFAULT make_ref();\n";
+    for behavior in ["IMMUTABLE", "STABLE"] {
+        let sql =
+            format!("CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql {behavior} AS $$ SELECT 'ref' $$;\n{alter}");
+        let findings = audit_json(&sql, None);
+        assert!(lines_of(&findings, "SC-MIG39").is_empty(), "{behavior}: {findings:?}");
+    }
+    let volatile = format!("CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql AS $$ SELECT 'ref' $$;\n{alter}");
+    assert_eq!(lines_of(&audit_json(&volatile, None), "SC-MIG39"), vec![2]);
 }

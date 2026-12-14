@@ -1,24 +1,24 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:e9ec3da67c4b8f399511d3fee21393e6ecf8f43d849150a65182342f1a3ce852
-Source-Hash: blake3:49b4cc876482763c503ed7539e81b6e42458c7af17347a3f72e7b99c013b334b
+Content-Hash: blake3:4dceb020b98e053f8ca26f268887466be9be6baa293eccb33701635da813f383
+Source-Hash: blake3:a03c093c6498e78f8d2e8a07657ed2af801adbe72f48015f496fc7f92760b306
 Schema-Version: v1
 -->
 
 # Lint Rules Reference
 
-Scythe has 25 built-in lint rules and 40 audit rules (65 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 25 built-in lint rules and 45 audit rules (70 built-in), plus sqruff's 69 style rules via integration. The 45 audit rules are 14 `SC-SEC`, 3 `SC-RLS`, 27 `SC-MIG` and 1 `SC-CHK`.
 
-The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 65. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 70. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse), `SC-PARSE02` (query fails analysis) and `SC-PARSE04` (`scythe audit`
-did not examine a PostgreSQL maintenance statement) are also not counted in the 65: they are not produced
+did not examine a PostgreSQL maintenance statement) are also not counted in the 70: they are not produced
 through `check_query`/`check_catalog`, so they live in their own `parse_registry()` (category `parse`)
 instead of the default one. They are configurable via `[lint.rules]` and `[lint.categories]`, exactly like
 `SC-PRV01`-`SC-PRV11`. Where each fires: `SC-PARSE01` from `check`, `lint` and `audit`; `SC-PARSE02` from
 `check` and `lint` (audit never runs the analyzer); `SC-PARSE04` from `audit` only (warn by default,
-suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` when a `DO` body must not go
+suppressible with `-- scythe-audit: ignore[SC-PARSE04]`; set it to `error` and run with `--ignore-suppressions` when a `DO` body must not go
 unexamined). `SC-PARSE03` is different: it runs through the default registry (category `codegen`), from
 `check` and `lint`. `scythe audit --list-rules` lists `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, not
 `SC-PARSE02`.
@@ -35,7 +35,8 @@ unexamined). `SC-PARSE03` is different: it runs through the default registry (ca
 | `SC-S04` | warn | Declared parameter placeholders ($N) not all used |
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
-| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature |
+| `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`) |
+| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast such as `$1::integer`. A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`) fails analysis with `UNRESOLVED_TYPE`, reported as `SC-PARSE02` |
 
 ### Naming (SC-N)
 
@@ -58,7 +59,7 @@ unexamined). `SC-PARSE03` is different: it runs through the default registry (ca
 
 | Rule | Default | Description |
 |------|---------|-------------|
-| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets |
+| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets; silent when every row source of the query is a bounded CTE or derived table (a `LIMIT` with a row count, `FETCH FIRST`, T-SQL `TOP n`, or an aggregate without `GROUP BY`) |
 | `SC-P02` | warn | LIKE pattern starting with % prevents index usage |
 | `SC-P03` | warn | NOT IN (SELECT ...) has unexpected NULL behavior -- prefer NOT EXISTS |
 
@@ -96,7 +97,7 @@ backend and scythe version. Runs on every `scythe check`, no flag required.
 | `SC-PRV05` | warn | Generated artifact has no provenance header, so it cannot be checked for schema drift |
 | `SC-PRV06` | warn | Generated artifact's provenance header is missing one or more required fields |
 | `SC-PRV07` | warn | Generation target could not be verified: backend construction or artifact read failed |
-| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set |
+| `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | error | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root |
 | `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
 | `SC-PRV11` | error | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |
@@ -175,5 +176,8 @@ Severity values: `"error"` (fails findings checks), `"warn"` (reports only), `"o
 ## Annotation spelling
 
 `SC-PARSE03` warns when an unrecognized annotation resembles a supported annotation.
+The supported annotations include `@fragment`, `@include` and `@variants`, so `-- @inlcude` and
+`-- @varients` get a suggestion instead of being read as custom annotations. The singular or plural of
+those three (`@variant`, `@fragments`, `@includes`) is taken as a custom annotation and not flagged.
 It belongs to the default registry (unlike SC-PARSE01/02), and can be configured
 through `[lint.rules]` or `[lint.categories]`.

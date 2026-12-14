@@ -255,6 +255,20 @@ disallowed = [
 suggested = ""
 
 [[rule]]
+id = "SC-MIG21"
+name = "unnamed-constraint"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "a UNIQUE, FOREIGN KEY, CHECK or EXCLUDE constraint written without CONSTRAINT <name> in CREATE TABLE, ALTER TABLE ... ADD or ADD COLUMN gets a name PostgreSQL generates from the table and column names (truncated when long, numbered on a collision) that can differ between environments and makes later DROP CONSTRAINT, VALIDATE CONSTRAINT and drift comparison fragile. A PRIMARY KEY is not reported unless a custom rule adds primary_key to kinds: PostgreSQL names it <table>_pkey whatever its columns, and a table has one, so only a long table name or an existing relation of that name changes it. NOT NULL and DEFAULT have no name and are not reported"
+message = "{constraint_kind} constraint on `{table}` ({columns}) has no name — PostgreSQL generates a `..._{suffix}` name from the table and column names that can differ between environments; name it with `CONSTRAINT <name>`"
+matcher = "unnamed_constraint"
+
+[rule.matcher_args]
+kinds = ["unique", "foreign_key", "check", "exclude"]
+
+[[rule]]
 id = "SC-MIG22"
 name = "concurrent-ddl-in-transaction"
 category = "migration"
@@ -264,6 +278,61 @@ cwe = []
 description = "CREATE INDEX CONCURRENTLY, DROP INDEX CONCURRENTLY, REINDEX CONCURRENTLY, REINDEX DATABASE/SYSTEM/SCHEMA, CLUSTER without a table, VACUUM, CREATE/DROP DATABASE, CREATE/DROP TABLESPACE, CREATE SUBSCRIPTION (unless it sets create_slot = false or connect = false, so that it creates no replication slot), DROP SUBSCRIPTION, ALTER SYSTEM, ALTER DATABASE SET TABLESPACE and DETACH PARTITION CONCURRENTLY cannot run inside a transaction block — in an explicit BEGIN … COMMIT, in a file section the migration runner wraps in a transaction, or in a dbmate transaction:false section that holds other statements (sent as one implicit transaction), they fail at deploy time. Fires under `scythe audit` only"
 message = "{statement} cannot run inside a transaction block — {scope}"
 matcher = "transaction_incompatible_statement"
+
+[[rule]]
+id = "SC-MIG23"
+name = "data-change-mixed-with-ddl"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "an UPDATE, DELETE, MERGE or INSERT ... SELECT in the transaction that holds the lock of an ALTER TABLE, CREATE INDEX, TRUNCATE or LOCK TABLE on an existing table keeps that lock (usually ACCESS EXCLUSIVE) for the whole data change, and a failed data change rolls the DDL back too. ALTER TABLE forms that take only SHARE UPDATE EXCLUSIVE (ATTACH PARTITION takes it on the parent only: the attached table is locked ACCESS EXCLUSIVE, so a data change on it is reported), a LOCK TABLE mode that does not block writers (below SHARE), a table the file creates, DROP TABLE, a seed INSERT ... VALUES and an INSERT ... SELECT without a FROM clause are exempt. The locks and data changes of a DO block, a CALL or a SELECT of a function are not seen. Fires under `scythe audit` only"
+message = "{statement} runs in the transaction that still holds the lock of `{lock}` — the lock is held until the transaction commits, so a slow data change extends the outage and a failure rolls the DDL back: {scope}"
+matcher = "data_change_mixed_with_ddl"
+
+[[rule]]
+id = "SC-MIG24"
+name = "set-not-null-on-existing-column"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "ALTER TABLE ... ALTER COLUMN ... SET NOT NULL scans the whole table under ACCESS EXCLUSIVE to prove that no row is NULL; PostgreSQL 12 and later skip the scan when a validated CHECK (col IS NOT NULL) constraint exists. A table the file created, and a column the file proved with a validated check that it has not dropped along with the column, are exempt"
+message = "SET NOT NULL on `{table}.{column}` scans the whole table under ACCESS EXCLUSIVE — for a column you are adding, add it in one statement with `ADD COLUMN {column} <type> NOT NULL DEFAULT <constant>` (catalog-only on PostgreSQL 11+); for an existing column, add `CHECK ({column} IS NOT NULL) NOT VALID`, run VALIDATE CONSTRAINT, then SET NOT NULL (PostgreSQL 12+ skips the scan because of the validated check) and drop the check; PostgreSQL 18 can also add the not-null constraint itself with `ADD CONSTRAINT <name> NOT NULL {column} NOT VALID` and VALIDATE CONSTRAINT it"
+matcher = "set_not_null_on_existing_column"
+
+[[rule]]
+id = "SC-MIG25"
+name = "volatile-default-table-rewrite"
+category = "migration"
+severity = "error"
+dialects = ["postgres"]
+cwe = []
+description = "ADD COLUMN with a volatile DEFAULT (clock_timestamp(), random(), gen_random_uuid(), nextval(...)), a stored generated column, an identity column, a serial column or a column of a domain the file created with a CHECK or NOT NULL constraint rewrites or scans the whole table under ACCESS EXCLUSIVE; a column added to an empty table the file created is exempt; a constant or non-volatile default (now(), current_timestamp) is catalog-only on PostgreSQL 11 and later, and a virtual generated column never rewrites. Only the listed functions count as volatile here: a function that is listed neither as volatile nor as non-volatile is reported by SC-MIG39"
+message = "ADD COLUMN `{table}.{column}` {reason} — PostgreSQL rewrites the whole table and its indexes under ACCESS EXCLUSIVE; add the column without it, backfill in batches, then set the default for new rows"
+matcher = "volatile_default_table_rewrite"
+
+[rule.matcher_args]
+mode = "volatile"
+functions = [
+  "clock_timestamp",
+  "timeofday",
+  "random",
+  "random_normal",
+  "nextval",
+  "currval",
+  "lastval",
+  "setval",
+  "gen_random_uuid",
+  "uuidv4",
+  "uuidv7",
+  "uuid_generate_v1",
+  "uuid_generate_v1mc",
+  "uuid_generate_v4",
+  "gen_random_bytes",
+  "gen_salt",
+  "pg_sleep",
+]
 
 [[rule]]
 id = "SC-MIG26"
@@ -286,3 +355,63 @@ cwe = []
 description = "VALIDATE CONSTRAINT in the transaction that added the constraint NOT VALID keeps the lock of the add for the whole table scan — the NOT VALID + VALIDATE pattern only helps across two transactions (up and down sections of a migration are separate transactions)"
 message = "VALIDATE CONSTRAINT `{constraint}` on `{table}` runs in the transaction that added it NOT VALID, so the add's lock is held for the full scan: {scope}"
 matcher = "validate_constraint_same_transaction"
+
+[[rule]]
+id = "SC-MIG39"
+name = "default-of-unknown-volatility"
+category = "migration"
+severity = "warn"
+dialects = ["postgres"]
+cwe = []
+description = "ADD COLUMN with a DEFAULT that calls a function whose volatility scythe cannot tell rewrites the whole table and its indexes under ACCESS EXCLUSIVE when the function is VOLATILE, which PostgreSQL assumes for a function created without IMMUTABLE or STABLE; a STABLE or IMMUTABLE function is evaluated once and stored in the catalog on PostgreSQL 11 and later. The built-in functions known to be non-volatile (now(), current_timestamp, lower(...)), the volatile ones SC-MIG25 reports, and a function the file created earlier as IMMUTABLE or STABLE are not reported; under `scythe lint` there is no file, so a function the rule does not list is always reported"
+message = "ADD COLUMN `{table}.{column}` has a DEFAULT that calls `{function}()`, whose volatility scythe cannot tell — PostgreSQL rewrites the whole table and its indexes under ACCESS EXCLUSIVE when it is VOLATILE, the default for a function created without IMMUTABLE or STABLE; declare it IMMUTABLE or STABLE earlier in this file if it is, or add the column without the default, backfill in batches, then set the default for new rows"
+matcher = "volatile_default_table_rewrite"
+
+[rule.matcher_args]
+mode = "unknown_volatility"
+# Keep `functions` equal to SC-MIG25's list: a test in audit/mod.rs fails on drift.
+functions = [
+  "clock_timestamp",
+  "timeofday",
+  "random",
+  "random_normal",
+  "nextval",
+  "currval",
+  "lastval",
+  "setval",
+  "gen_random_uuid",
+  "uuidv4",
+  "uuidv7",
+  "uuid_generate_v1",
+  "uuid_generate_v1mc",
+  "uuid_generate_v4",
+  "gen_random_bytes",
+  "gen_salt",
+  "pg_sleep",
+]
+non_volatile_functions = [
+  "now",
+  "current_timestamp",
+  "current_date",
+  "current_time",
+  "localtime",
+  "localtimestamp",
+  "statement_timestamp",
+  "transaction_timestamp",
+  "current_user",
+  "session_user",
+  "user",
+  "current_catalog",
+  "lower",
+  "upper",
+  "md5",
+  "coalesce",
+  "nullif",
+  "to_char",
+  "to_json",
+  "to_jsonb",
+  "json_build_object",
+  "json_build_array",
+  "jsonb_build_object",
+  "jsonb_build_array",
+]

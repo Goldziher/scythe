@@ -14,7 +14,15 @@
 //!   decides what an unqualified name refers to ([`SearchPath`]);
 //! - the tables, columns, `NOT VALID` constraints and enum values that
 //!   earlier statements of the file created, found under the schema an
-//!   unqualified name resolves to.
+//!   unqualified name resolves to;
+//! - the validated `CHECK (col IS NOT NULL)` constraints the file added, which
+//!   let `SET NOT NULL` skip its scan, and the locks that an `ALTER TABLE`, a
+//!   `CREATE INDEX`, a `TRUNCATE` or a `LOCK TABLE` on a table the file did not
+//!   create holds in the transaction until its bulk data changes run
+//!   ([`FileContext::lock_held_before`]);
+//! - the functions the file created, by name and signature, and whether they
+//!   are `IMMUTABLE` or `STABLE`, as `CREATE FUNCTION` declared them and `ALTER
+//!   FUNCTION` changed them ([`FileContext::non_volatile_function_created_before`]).
 //!
 //! A migration file with a dbmate (`-- migrate:up`, `-- migrate:down`), goose
 //! (`-- +goose Up`, `-- +goose Down`), sql-migrate (`-- +migrate Up`,
@@ -49,19 +57,23 @@
 //! answered from its first two tokens unless it can be such a statement.
 
 mod facts;
+mod functions;
 mod machine;
 mod markers;
 mod names;
 mod settings;
 mod statement_text;
+mod transaction_events;
 
 use scythe_core::dialect::SqlDialect;
 use scythe_core::maintenance::MaintenanceKind;
 use sqlparser::ast::{Ident, ObjectName};
 
 pub use facts::{AddedEnumValue, TableColumn};
+pub use functions::CallArgs;
 pub use markers::MigrationTransaction;
 pub use names::{ObjectKey, QualifiedName, SearchPath};
+pub use transaction_events::{BulkDataChange, bulk_data_change};
 
 use facts::{At, Facts, ObjectKind};
 use machine::Machine;
@@ -265,6 +277,16 @@ impl FileContext {
         self.facts.creates_relation(&state.at(index), &key)
     }
 
+    /// Whether a domain named `name` with constraints (`CHECK`, `NOT NULL`) was
+    /// created before statement `index` and not dropped or rolled back since. A
+    /// `CREATE DOMAIN` the parser could not read counts as constrained.
+    pub fn constrained_domain_created_before(&self, name: &ObjectName, index: usize) -> bool {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+            return false;
+        };
+        self.facts.creates_constrained_domain(&state.at(index), &key)
+    }
+
     /// Whether a table named `name` was created before statement `index` by
     /// `CREATE TABLE` (without `IF NOT EXISTS`), is not dropped, renamed away or
     /// rolled back since, and holds no rows: nothing was inserted into, copied
@@ -322,6 +344,50 @@ impl FileContext {
                 && state.search_path.refers_to(&table, &added.table)
                 && added.transaction.shares_transaction_with(transaction)
         })
+    }
+
+    /// Whether statement `index`, which sets `column` of `table` `NOT NULL`, can
+    /// skip its table scan: an earlier statement of the file added a `CHECK`
+    /// constraint that is false for a `NULL` in the column (an `IS NOT NULL` test,
+    /// alone or joined by `AND`) and validated it, and has not dropped it. A
+    /// constraint that the statement itself drops (`dropped`) does not count.
+    /// PostgreSQL 12 and later use such a constraint.
+    pub fn check_proves_not_null(&self, table: &ObjectName, column: &Ident, dropped: &[Ident], index: usize) -> bool {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(table), self.state(index)) else {
+            return false;
+        };
+        self.facts.proves_not_null(&state.at(index), &key, column, dropped)
+    }
+
+    /// Whether a call at statement `index` to the function `name` is to one the
+    /// file created before (by `CREATE FUNCTION`, not dropped, replaced or
+    /// rolled back since) that is `IMMUTABLE` or `STABLE`, whether declared so
+    /// by its `CREATE` or made so by an `ALTER FUNCTION`. A function created
+    /// without a volatility is `VOLATILE`. `args` are the call's arguments when
+    /// they are known: the overload they select is the one judged, and when
+    /// several overloads take them every one must be non-volatile. Without
+    /// `args` every overload of the name must be. A qualified `name` is judged
+    /// by the functions of that schema only.
+    pub fn non_volatile_function_created_before(
+        &self,
+        name: &ObjectName,
+        args: Option<&CallArgs>,
+        index: usize,
+    ) -> bool {
+        let (Some(key), Some(state)) = (ObjectKey::from_object_name(name), self.state(index)) else {
+            return false;
+        };
+        self.facts.creates_non_volatile_function(&state.at(index), &key, args)
+    }
+
+    /// The statement whose lock the transaction of statement `index` holds
+    /// since before it, with no bulk data change between them: an `ALTER
+    /// TABLE`, `CREATE INDEX`, `TRUNCATE` or `LOCK TABLE` on a table the file
+    /// did not create, whose lock conflicts with writes. `None` outside a
+    /// transaction.
+    pub fn lock_held_before(&self, index: usize) -> Option<&str> {
+        let state = self.state(index)?;
+        self.facts.held_lock(&state.at(index))
     }
 
     /// Enum values added before statement `index` and not rolled back since.
@@ -414,10 +480,36 @@ impl<'a> StatementScope<'a> {
         self.file.table_created_before(name, self.index)
     }
 
+    /// Whether a domain with constraints named `name` was created earlier in
+    /// the file ([`FileContext::constrained_domain_created_before`]).
+    pub fn constrained_domain_created_earlier(&self, name: &ObjectName) -> bool {
+        self.file.constrained_domain_created_before(name, self.index)
+    }
+
     /// Whether a table named `name` was created earlier in the file and holds
     /// no rows ([`FileContext::empty_table_created_before`]).
     pub fn empty_table_created_earlier(&self, name: &ObjectName) -> bool {
         self.file.empty_table_created_before(name, self.index)
+    }
+
+    /// Whether an earlier statement of the file validated a `CHECK` constraint
+    /// that makes this statement's `SET NOT NULL` of `column` skip its table
+    /// scan ([`FileContext::check_proves_not_null`]).
+    pub fn check_proves_not_null(&self, table: &ObjectName, column: &Ident, dropped: &[Ident]) -> bool {
+        self.file.check_proves_not_null(table, column, dropped, self.index)
+    }
+
+    /// Whether a call to the function `name` with arguments `args` is to one
+    /// the file created earlier that is `IMMUTABLE` or `STABLE`
+    /// ([`FileContext::non_volatile_function_created_before`]).
+    pub fn non_volatile_function_created_earlier(&self, name: &ObjectName, args: Option<&CallArgs>) -> bool {
+        self.file.non_volatile_function_created_before(name, args, self.index)
+    }
+
+    /// The statement whose lock this statement's transaction holds
+    /// ([`FileContext::lock_held_before`]).
+    pub fn lock_held(&self) -> Option<&'a str> {
+        self.file.lock_held_before(self.index)
     }
 
     /// The statement PostgreSQL refuses to run inside a transaction block that
@@ -1936,6 +2028,30 @@ mod tests {
             names_of(file.columns_at(&name("diary"), 2, &catalog)),
             strings(&["id", "n"])
         );
+    }
+
+    const CREATE_IMMUTABLE: &str =
+        "CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref' $$";
+
+    #[test]
+    fn an_unread_alter_or_drop_of_a_function_makes_the_file_forget_it() {
+        let cases = [
+            ("ALTER ROUTINE make_ref() RENAME TO other_ref", false),
+            ("ALTER ROUTINE make_ref() VOLATILE", false),
+            ("DROP ROUTINE make_ref()", false),
+            ("DROP ROUTINE IF EXISTS billing.make_ref()", false),
+            ("ALTER ROUTINE other_ref() VOLATILE", true),
+            ("DROP ROUTINE other_ref()", true),
+        ];
+        for (unread, known) in cases {
+            assert_unparsed(unread);
+            let file = build_file_with_unparsed(&[CREATE_IMMUTABLE, unread, "SELECT 1"], PLAIN);
+            assert_eq!(
+                file.non_volatile_function_created_before(&name("make_ref"), None, 2),
+                known,
+                "{unread}"
+            );
+        }
     }
 
     #[test]

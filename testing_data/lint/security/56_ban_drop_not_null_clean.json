@@ -1,10 +1,10 @@
 {
   "name": "ban_drop_not_null_clean",
-  "description": "ALTER COLUMN SET NOT NULL is the inverse and should not trigger SC-MIG17",
+  "description": "ALTER COLUMN SET DEFAULT leaves the NOT NULL contract alone and should not trigger SC-MIG17",
   "category": "lint/security",
   "tags": ["lint", "migration", "ban-drop-not-null"],
   "schema_sql": ["CREATE TABLE users (id bigint PRIMARY KEY, email text)"],
-  "query_sql": "-- @name UpdateUsersRequireEmail\n-- @returns :exec\nALTER TABLE users ALTER COLUMN email SET NOT NULL",
+  "query_sql": "-- @name UpdateUsersDefaultEmail\n-- @returns :exec\nALTER TABLE users ALTER COLUMN email SET DEFAULT ''",
   "expected": {
     "success": true,
     "lint": {

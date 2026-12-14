@@ -1,0 +1,20 @@
+{
+  "name": "default_of_unknown_volatility_fires",
+  "description": "ADD COLUMN with a DEFAULT that calls a function of unknown volatility should trigger SC-MIG39 (under scythe lint no file shows the function IMMUTABLE or STABLE)",
+  "category": "lint/security",
+  "tags": ["lint", "migration", "default-of-unknown-volatility"],
+  "schema_sql": ["CREATE TABLE events (id bigint PRIMARY KEY)"],
+  "query_sql": "-- @name UpdateEventsAddRef\n-- @returns :exec\nALTER TABLE events ADD COLUMN external_ref text DEFAULT make_ref()",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-MIG39",
+          "message_contains": "whose volatility scythe cannot tell"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

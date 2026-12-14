@@ -18,11 +18,12 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{Expr, ObjectName, Statement, Visit, Visitor};
 
+use super::function_calls::{function_list, last_segment};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 pub fn match_function_name_in_set(ctx: &LintContext<'_>, args: &toml::Table) -> Vec<MatcherHit> {
-    let functions = read_function_list(args);
+    let functions = function_list(args, "functions");
     if functions.is_empty() {
         return Vec::new();
     }
@@ -40,22 +41,6 @@ pub fn match_function_name_in_set(ctx: &LintContext<'_>, args: &toml::Table) -> 
         .collect()
 }
 
-/// Read `matcher_args.functions` as a list of lowercase strings.
-fn read_function_list(args: &toml::Table) -> Vec<String> {
-    args.get("functions")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn last_name_segment(name: &ObjectName) -> Option<String> {
-    name.0.last().and_then(|p| p.as_ident().map(|i| i.value.clone()))
-}
-
 struct Collector<'a> {
     functions: &'a [String],
     hits: Vec<String>,
@@ -69,20 +54,20 @@ impl Visitor for Collector<'_> {
     }
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-        if let Some(last) = last_name_segment(relation)
-            && self.functions.iter().any(|d| d.eq_ignore_ascii_case(&last))
+        if let Some(last) = last_segment(relation)
+            && self.functions.iter().any(|d| d.eq_ignore_ascii_case(last))
         {
-            self.hits.push(last);
+            self.hits.push(last.to_string());
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         if let Expr::Function(func) = expr
-            && let Some(last) = last_name_segment(&func.name)
-            && self.functions.iter().any(|d| d.eq_ignore_ascii_case(&last))
+            && let Some(last) = last_segment(&func.name)
+            && self.functions.iter().any(|d| d.eq_ignore_ascii_case(last))
         {
-            self.hits.push(last);
+            self.hits.push(last.to_string());
         }
         ControlFlow::Continue(())
     }
