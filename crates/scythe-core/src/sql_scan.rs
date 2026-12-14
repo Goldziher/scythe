@@ -211,6 +211,32 @@ pub(crate) fn sql_regions(sql: &str, options: LexOptions) -> Vec<Range<usize>> {
     regions
 }
 
+/// `sql` from its first code token on: leading whitespace and comments under
+/// `options` are skipped, and an input of only those gives `""`.
+pub(crate) fn skip_leading_comments(sql: &str, options: LexOptions) -> &str {
+    code_token_iter(sql, options)
+        .next()
+        .map_or("", |token| &sql[token.span.start..])
+}
+
+/// Byte offset where the first string literal, quoted identifier, block comment
+/// or dollar-quoted body of `sql` opens without a closing delimiter, or `None`
+/// when every region is closed.
+pub(crate) fn unterminated_region_start(sql: &str, options: LexOptions) -> Option<usize> {
+    let mut index = 0usize;
+    while index < sql.len() {
+        let Some(region) = region_at(sql, index, options) else {
+            index = word_end(sql.as_bytes(), index);
+            continue;
+        };
+        if !region.terminated {
+            return Some(index);
+        }
+        index = region.end;
+    }
+    None
+}
+
 /// What a [`Token`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokenKind {
@@ -321,15 +347,29 @@ struct Region {
     // Byte offset just past the region.
     end: usize,
     is_comment: bool,
+    // Whether the closing delimiter is present (a line comment always is).
+    terminated: bool,
 }
 
 impl Region {
-    fn comment(end: usize) -> Self {
-        Self { end, is_comment: true }
+    fn comment((end, terminated): (usize, bool)) -> Self {
+        Self {
+            end,
+            is_comment: true,
+            terminated,
+        }
     }
 
-    fn quoted(end: usize) -> Self {
-        Self { end, is_comment: false }
+    fn quoted((end, terminated): (usize, bool)) -> Self {
+        Self {
+            end,
+            is_comment: false,
+            terminated,
+        }
+    }
+
+    fn line_comment(end: usize) -> Self {
+        Self::comment((end, true))
     }
 }
 
@@ -355,10 +395,12 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
         b'`' if options.backtick_identifiers => Some(Region::quoted(quoted_end(bytes, start, b'`', false))),
         b'[' if options.bracket_identifiers => Some(Region::quoted(quoted_end(bytes, start, b']', false))),
         b'-' if next_is(b'-') && dash_comment_opens(sql, start, options) => {
-            Some(Region::comment(line_comment_end(bytes, start)))
+            Some(Region::line_comment(line_comment_end(bytes, start)))
         }
-        b'#' if options.hash_comments => Some(Region::comment(line_comment_end(bytes, start))),
-        b'/' if next_is(b'/') && options.double_slash_comments => Some(Region::comment(line_comment_end(bytes, start))),
+        b'#' if options.hash_comments => Some(Region::line_comment(line_comment_end(bytes, start))),
+        b'/' if next_is(b'/') && options.double_slash_comments => {
+            Some(Region::line_comment(line_comment_end(bytes, start)))
+        }
         b'/' if next_is(b'*') => Some(Region::comment(block_comment_end(
             bytes,
             start,
@@ -387,8 +429,15 @@ fn is_escape_string(bytes: &[u8], quote: usize) -> bool {
 /// Whether `byte` extends a word to its right, so that a `$` or `E` after it
 /// is part of that word rather than the start of a token. PostgreSQL allows
 /// `$` after the first character of an identifier.
-fn continues_word(byte: u8) -> bool {
+pub fn continues_word(byte: u8) -> bool {
     is_identifier_byte(byte) || byte == b'$' || !byte.is_ascii()
+}
+
+/// [`continues_word`] for a `char`: whether a `$` after `previous` belongs to
+/// the word `previous` ends instead of opening a dollar quote or a `$N`
+/// placeholder.
+pub fn continues_word_char(previous: char) -> bool {
+    !previous.is_ascii() || continues_word(previous as u8)
 }
 
 /// Whether `byte` can begin a word: a `$` cannot, it begins a placeholder or
@@ -407,7 +456,8 @@ fn word_end(bytes: &[u8], start: usize) -> usize {
 
 /// End of the quoted region opening at `start` and closed by `close`, which a
 /// doubled `close` escapes; `backslash_escapes` makes `\x` skip the next byte.
-fn quoted_end(bytes: &[u8], start: usize, close: u8, backslash_escapes: bool) -> usize {
+/// The flag says whether the closing delimiter was found.
+fn quoted_end(bytes: &[u8], start: usize, close: u8, backslash_escapes: bool) -> (usize, bool) {
     let mut index = start + 1;
     while index < bytes.len() {
         if backslash_escapes && bytes[index] == b'\\' {
@@ -417,10 +467,10 @@ fn quoted_end(bytes: &[u8], start: usize, close: u8, backslash_escapes: bool) ->
         } else if bytes.get(index + 1) == Some(&close) {
             index += 2;
         } else {
-            return index + 1;
+            return (index + 1, true);
         }
     }
-    bytes.len()
+    (bytes.len(), false)
 }
 
 fn line_comment_end(bytes: &[u8], start: usize) -> usize {
@@ -430,7 +480,7 @@ fn line_comment_end(bytes: &[u8], start: usize) -> usize {
         .map_or(bytes.len(), |offset| start + offset)
 }
 
-fn block_comment_end(bytes: &[u8], start: usize, nested: bool) -> usize {
+fn block_comment_end(bytes: &[u8], start: usize, nested: bool) -> (usize, bool) {
     let mut depth = 1usize;
     let mut index = start + 2;
     while index + 1 < bytes.len() {
@@ -443,20 +493,24 @@ fn block_comment_end(bytes: &[u8], start: usize, nested: bool) -> usize {
                 depth -= 1;
                 index += 2;
                 if depth == 0 {
-                    return index;
+                    return (index, true);
                 }
             }
             _ => index += 1,
         }
     }
-    bytes.len()
+    (bytes.len(), false)
 }
 
-fn dollar_quote_end(sql: &str, start: usize) -> Option<usize> {
+fn dollar_quote_end(sql: &str, start: usize) -> Option<(usize, bool)> {
     let tag_len = dollar_quote_delimiter(&sql[start..])?;
     let tag = &sql[start..start + tag_len];
     let body = start + tag_len;
-    Some(sql[body..].find(tag).map_or(sql.len(), |close| body + close + tag_len))
+    Some(
+        sql[body..]
+            .find(tag)
+            .map_or((sql.len(), false), |close| (body + close + tag_len, true)),
+    )
 }
 
 /// A classified span of SQL text produced by [`tokenize_sql`].
@@ -562,6 +616,7 @@ pub(crate) fn is_identifier(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql_split::split_sql_statements;
 
     /// `sql` with every masked byte replaced by `_`, for ASCII input.
     fn visible_with(sql: &str, options: LexOptions) -> String {
@@ -1092,5 +1147,146 @@ mod tests {
     #[test]
     fn mssql_hides_bracketed_identifiers() {
         assert_eq!(opaque("[a b] = 1", SqlDialect::MsSql), "[a b]....");
+    }
+
+    /// `sql` with every non-code byte replaced by `_`, from the byte mask.
+    fn visible_by_mask(sql: &str, dialect: SqlDialect) -> String {
+        sql.bytes()
+            .zip(code_byte_mask(sql, &dialect))
+            .map(|(byte, is_code)| if is_code { byte as char } else { '_' })
+            .collect()
+    }
+
+    /// The same view, rebuilt from the classified spans.
+    fn visible_by_spans(sql: &str, dialect: SqlDialect) -> String {
+        tokenize_sql(sql, dialect)
+            .into_iter()
+            .map(|(kind, text)| {
+                if kind == SqlSpanKind::Code {
+                    text
+                } else {
+                    "_".repeat(text.len())
+                }
+            })
+            .collect()
+    }
+
+    /// The same view, rebuilt from the per-character kinds.
+    fn visible_by_char_kinds(sql: &str, dialect: SqlDialect) -> String {
+        sql.chars()
+            .zip(char_kinds(sql, dialect))
+            .map(|(character, kind)| if kind == SqlSpanKind::Code { character } else { '_' })
+            .collect()
+    }
+
+    /// Every consumer reads the same regions: the byte mask, the span
+    /// tokenizer, the per-character kinds and the statement splitter must
+    /// agree on tricky input of each dialect. Each script holds two
+    /// statements, with `;` inside the regions that hide it.
+    #[test]
+    fn should_agree_across_every_public_view_on_tricky_input_of_each_dialect() {
+        let cases = [
+            (
+                SqlDialect::PostgreSQL,
+                "SELECT $a$ x; $b$ y; $a$; SELECT 2",
+                format!("SELECT {}; SELECT 2", masked(17)),
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                r"SELECT E'it\'s;', 'a\'; SELECT 2",
+                format!("SELECT E{}, {}; SELECT 2", masked(8), masked(4)),
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "SELECT 1 /* a /* b; */ c; */; SELECT 2",
+                format!("SELECT 1 {}; SELECT 2", masked(19)),
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "SELECT '-- not; a comment'; SELECT 2 -- real; comment",
+                format!("SELECT {}; SELECT 2 {}", masked(19), masked(16)),
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "SELECT c$1, $1 FROM t; SELECT 2",
+                "SELECT c$1, $1 FROM t; SELECT 2".to_string(),
+            ),
+            (
+                SqlDialect::MySQL,
+                r#"SELECT 'it\'s; x', "a\"; b"; SELECT 2"#,
+                format!("SELECT {}, {}; SELECT 2", masked(10), masked(8)),
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT 1 # note; x\n; SELECT 2",
+                format!("SELECT 1 {}\n; SELECT 2", masked(9)),
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT 1--1; SELECT `a;b`",
+                format!("SELECT 1--1; SELECT {}", masked(5)),
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT $$a; SELECT 2",
+                "SELECT $$a; SELECT 2".to_string(),
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT 'a--b'; -- c;d\nSELECT 2",
+                format!("SELECT {}; {}\nSELECT 2", masked(6), masked(6)),
+            ),
+            (
+                SqlDialect::Snowflake,
+                "SELECT $$a; 'b$$; SELECT 2",
+                format!("SELECT {}; SELECT 2", masked(9)),
+            ),
+            (
+                SqlDialect::Snowflake,
+                "SELECT 'it\\'s; x'; // c; d\nSELECT 2",
+                format!("SELECT {}; {}\nSELECT 2", masked(10), masked(7)),
+            ),
+            (
+                SqlDialect::Snowflake,
+                r#"SELECT "a\"; SELECT 2"#,
+                format!("SELECT {}; SELECT 2", masked(4)),
+            ),
+            (
+                SqlDialect::MsSql,
+                "SELECT [a;]]b] /* x /* y; */ z; */; SELECT 2",
+                format!("SELECT {} {}; SELECT 2", masked(7), masked(19)),
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT `a;b`, [c;d]; SELECT 2 /* e; */",
+                format!("SELECT {}, {}; SELECT 2 {}", masked(5), masked(5), masked(8)),
+            ),
+            (
+                SqlDialect::Oracle,
+                r#"SELECT 'it''s; x' FROM dual; SELECT "a;b" FROM dual /* c; */"#,
+                format!(
+                    "SELECT {} FROM dual; SELECT {} FROM dual {}",
+                    masked(10),
+                    masked(5),
+                    masked(8)
+                ),
+            ),
+            (
+                SqlDialect::Oracle,
+                r"SELECT 'a\'; SELECT 2",
+                format!("SELECT {}; SELECT 2", masked(4)),
+            ),
+        ];
+        for (dialect, sql, expected) in cases {
+            assert_eq!(visible_by_mask(sql, dialect), expected, "mask {dialect:?} {sql}");
+            assert_eq!(visible_by_spans(sql, dialect), expected, "spans {dialect:?} {sql}");
+            assert_eq!(visible_by_char_kinds(sql, dialect), expected, "kinds {dialect:?} {sql}");
+            let statements = split_sql_statements(sql, &dialect).unwrap();
+            assert_eq!(statements.len(), 2, "statements {dialect:?} {sql}");
+            assert!(
+                statements.iter().all(|statement| statement.text.starts_with("SELECT")),
+                "{dialect:?} {sql}"
+            );
+        }
     }
 }

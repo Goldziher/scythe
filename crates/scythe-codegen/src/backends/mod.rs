@@ -63,7 +63,7 @@ use scythe_backend::naming::NamingConfig;
 use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedParam, AnalyzedQuery};
 use scythe_core::errors::{ErrorCode, ScytheError};
-use scythe_core::sql_scan::{SqlSpanKind, tokenize_sql};
+use scythe_core::sql_scan::{SqlSpanKind, continues_word_char, tokenize_sql};
 use scythe_core::variants::validate_spec;
 
 use crate::backend_trait::{CodegenBackend, ResolvedParam};
@@ -159,21 +159,11 @@ pub(crate) fn csharp_typed_reader_method(lang_type: &str) -> String {
     format!("GetFieldValue<{lang_type}>")
 }
 
-/// Whether the character before `chars[i]` continues an identifier, which
-/// makes a `$` at `i` part of that identifier (`c$1`, `a$$tag$`; PostgreSQL
-/// allows `$` after the first character of one) instead of the start of a
-/// dollar quote or a `$N` placeholder. The same rule as the core crate's SQL
-/// scanner, so both agree on where a statement's code is.
-fn follows_word(chars: &[char], i: usize) -> bool {
-    i > 0 && {
-        let previous = chars[i - 1];
-        previous.is_ascii_alphanumeric() || previous == '_' || previous == '$' || !previous.is_ascii()
-    }
-}
-
 /// Whether `chars[i]` is the `$` of a `$N` placeholder.
 fn is_dollar_placeholder_start(chars: &[char], i: usize) -> bool {
-    chars[i] == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) && !follows_word(chars, i)
+    chars[i] == '$'
+        && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())
+        && !(i > 0 && continues_word_char(chars[i - 1]))
 }
 
 /// Strip SQL comments, trailing semicolons, and excess whitespace, preserving

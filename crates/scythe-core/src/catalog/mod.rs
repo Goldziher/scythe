@@ -23,7 +23,8 @@ use crate::errors::ScytheError;
 use crate::maintenance::classify_maintenance_statement;
 use crate::migration::{strip_down_section, without_byte_order_mark};
 use crate::sql_scan::{
-    LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, sql_outside_mask, terminator_offsets,
+    LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, skip_leading_comments, sql_outside_mask,
+    terminator_offsets,
 };
 
 use dependencies::Dependency;
@@ -645,7 +646,7 @@ impl Catalog {
                 result.push_str(raw_stmt);
                 continue;
             }
-            let no_comments = Self::strip_leading_comments(trimmed, options.hash_comments);
+            let no_comments = skip_leading_comments(trimmed, options);
             let upper = no_comments.to_uppercase();
             if upper.starts_with("CREATE DOMAIN") {
                 flush_sql(&mut chunks, &mut result);
@@ -698,7 +699,7 @@ impl Catalog {
                     raw_stmt.to_string()
                 };
                 let stmt_to_add = if matches!(dialect, SqlDialect::PostgreSQL | SqlDialect::MsSql) {
-                    Self::strip_identity_patterns(&rewritten)
+                    Self::strip_identity_patterns(&rewritten, LexOptions::for_dialect(dialect))
                 } else {
                     rewritten
                 };
@@ -737,8 +738,7 @@ impl Catalog {
         let mut result = String::with_capacity(sql.len());
         let mut cursor = 0;
         while let Some(keywords) = generated_identity_span(sql, &outside, cursor) {
-            let open = sql.len()
-                - Self::strip_leading_comments(&sql[keywords.end..], LexOptions::POSTGRESQL.hash_comments).len();
+            let open = sql.len() - skip_leading_comments(&sql[keywords.end..], LexOptions::POSTGRESQL).len();
             let options_end = (outside.get(open) == Some(&true) && sql[open..].starts_with('('))
                 .then(|| matching_parenthesis(sql, &outside, open))
                 .flatten();
@@ -858,180 +858,34 @@ impl Catalog {
     /// Redshift uses IDENTITY(1,1) syntax which PostgreSQL parser doesn't recognize.
     /// This removes those patterns, converting columns to plain type WITHOUT the IDENTITY clause.
     ///
-    /// Operates on `char_indices()` rather than raw bytes: pushing a raw
-    /// UTF-8 byte as if it were a Latin-1 code point (`bytes[i] as char`)
-    /// reinterprets every multi-byte character one byte at a time, mojibaking
-    /// any non-ASCII identifier, comment, or string literal the statement
-    /// contains. It also tracks single-quoted string, double-quoted
-    /// identifier, and comment state so an `IDENTITY(` spelled inside a
-    /// literal (e.g. a default value `'identity(x)'`) is copied through
-    /// verbatim rather than matched as the keyword. See issue #181.
-    fn strip_identity_patterns(sql: &str) -> String {
-        let chars: Vec<(usize, char)> = sql.char_indices().collect();
-        let len = chars.len();
+    /// Only the keyword in code is matched: an `IDENTITY(` spelled inside a
+    /// string, quoted identifier or comment under `options` (e.g. a default
+    /// value `'identity(x)'`) is copied through verbatim. See issue #181.
+    fn strip_identity_patterns(sql: &str, options: LexOptions) -> String {
+        const KEYWORD: &[u8] = b"IDENTITY";
+        let bytes = sql.as_bytes();
+        let outside = sql_outside_mask(sql, options);
         let mut result = String::with_capacity(sql.len());
-        let mut i = 0usize;
-        let mut in_single_quote = false;
-        let mut in_double_quote = false;
-        let mut in_line_comment = false;
-        let mut in_block_comment = false;
-
-        while i < len {
-            let ch = chars[i].1;
-
-            if in_line_comment {
-                result.push(ch);
-                if ch == '\n' {
-                    in_line_comment = false;
+        let mut copied = 0;
+        let mut index = 0;
+        while index < bytes.len() {
+            let keyword_end = index + KEYWORD.len();
+            let is_keyword = outside[index]
+                && bytes
+                    .get(index..keyword_end)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(KEYWORD))
+                && (index == 0 || !is_identifier_byte(bytes[index - 1]));
+            match is_keyword.then(|| identity_arguments_end(bytes, keyword_end)).flatten() {
+                Some(end) => {
+                    result.push_str(&sql[copied..index]);
+                    copied = end;
+                    index = end;
                 }
-                i += 1;
-                continue;
+                None => index += 1,
             }
-            if in_block_comment {
-                result.push(ch);
-                if ch == '*' && i + 1 < len && chars[i + 1].1 == '/' {
-                    result.push('/');
-                    in_block_comment = false;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_single_quote {
-                result.push(ch);
-                if ch == '\'' {
-                    if i + 1 < len && chars[i + 1].1 == '\'' {
-                        result.push('\'');
-                        i += 2;
-                    } else {
-                        in_single_quote = false;
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_double_quote {
-                result.push(ch);
-                if ch == '"' {
-                    in_double_quote = false;
-                }
-                i += 1;
-                continue;
-            }
-
-            match ch {
-                '\'' => {
-                    in_single_quote = true;
-                    result.push(ch);
-                    i += 1;
-                    continue;
-                }
-                '"' => {
-                    in_double_quote = true;
-                    result.push(ch);
-                    i += 1;
-                    continue;
-                }
-                '-' if i + 1 < len && chars[i + 1].1 == '-' => {
-                    in_line_comment = true;
-                    result.push_str("--");
-                    i += 2;
-                    continue;
-                }
-                '/' if i + 1 < len && chars[i + 1].1 == '*' => {
-                    in_block_comment = true;
-                    result.push_str("/*");
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-
-            if ch.is_ascii_alphabetic() && Self::matches_identity_keyword(&chars, i) {
-                let is_start_boundary = i == 0 || {
-                    let prev = chars[i - 1].1;
-                    !(prev.is_ascii_alphanumeric() || prev == '_')
-                };
-                if is_start_boundary {
-                    let mut j = i + 8;
-                    while j < len && chars[j].1.is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < len && chars[j].1 == '(' {
-                        let mut k = j + 1;
-                        let mut found_valid_pattern = false;
-
-                        while k < len && chars[k].1.is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        let num_start = k;
-                        while k < len && chars[k].1.is_ascii_digit() {
-                            k += 1;
-                        }
-                        if k > num_start {
-                            while k < len && chars[k].1.is_ascii_whitespace() {
-                                k += 1;
-                            }
-                            if k < len && chars[k].1 == ',' {
-                                k += 1;
-                                while k < len && chars[k].1.is_ascii_whitespace() {
-                                    k += 1;
-                                }
-                                let num_start2 = k;
-                                while k < len && chars[k].1.is_ascii_digit() {
-                                    k += 1;
-                                }
-                                if k > num_start2 {
-                                    while k < len && chars[k].1.is_ascii_whitespace() {
-                                        k += 1;
-                                    }
-                                    if k < len && chars[k].1 == ')' {
-                                        i = k + 1;
-                                        found_valid_pattern = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        if !found_valid_pattern {
-                            result.push_str("IDENTITY(");
-                            // `j` is the position of the `(` we just emitted;
-                            // advance one char past it. The previous version
-                            // advanced 9 bytes from this same position, which
-                            // deleted up to 8 bytes of legitimate source past
-                            // the `(` -- see #181.
-                            i = j + 1;
-                        }
-                    } else {
-                        for &(_, keyword_ch) in &chars[i..i + 8] {
-                            result.push(keyword_ch);
-                        }
-                        i += 8;
-                    }
-                    continue;
-                }
-            }
-
-            result.push(ch);
-            i += 1;
         }
-
+        result.push_str(&sql[copied..]);
         result
-    }
-
-    /// Check if chars at position i match the IDENTITY keyword (case-insensitive, ASCII only)
-    fn matches_identity_keyword(chars: &[(usize, char)], i: usize) -> bool {
-        const IDENTITY: &str = "IDENTITY";
-        if i + 8 > chars.len() {
-            return false;
-        }
-        chars[i..i + 8]
-            .iter()
-            .zip(IDENTITY.chars())
-            .all(|(&(_, c), k)| c.to_ascii_uppercase() == k)
     }
 
     // Split SQL text into top-level statements by semicolons, preserving
@@ -1116,30 +970,6 @@ impl Catalog {
             out.pop();
         }
         out
-    }
-
-    /// Strip leading SQL comments (`--`, `/* */`, and `#` when `hash_comments`)
-    /// from a string.
-    fn strip_leading_comments(s: &str, hash_comments: bool) -> &str {
-        let mut rest = s;
-        loop {
-            rest = rest.trim_start();
-            if rest.starts_with("--") || (hash_comments && rest.starts_with('#')) {
-                if let Some(nl) = rest.find('\n') {
-                    rest = &rest[nl + 1..];
-                } else {
-                    return "";
-                }
-            } else if rest.starts_with("/*") {
-                if let Some(end) = rest.find("*/") {
-                    rest = &rest[end + 2..];
-                } else {
-                    return "";
-                }
-            } else {
-                return rest;
-            }
-        }
     }
 
     // Try to parse `CREATE DOMAIN <name> AS <type> [NOT NULL] [CHECK ...]`.
@@ -2689,40 +2519,42 @@ fn find_char_outside(sql: &str, outside: &[bool], target: char, from: usize) -> 
 
 /// Whether `keyword` (already ASCII-uppercase) appears in `haystack`
 /// (already ASCII-uppercase) outside of any parenthesized group and outside
-/// of any single-quoted string literal -- so a `CHECK (...)` payload
-/// containing the literal text `NOT NULL` (e.g. `CHECK (VALUE <> 'NOT
+/// of any string literal, quoted identifier or comment -- so a `CHECK (...)`
+/// payload containing the literal text `NOT NULL` (e.g. `CHECK (VALUE <> 'NOT
 /// NULL')`) is never mistaken for the `NOT NULL` constraint keyword. See
 /// issue #166.
 fn top_level_contains_keyword(haystack: &str, keyword: &str) -> bool {
     let bytes = haystack.as_bytes();
+    let outside = sql_outside_mask(haystack, LexOptions::POSTGRESQL);
     let mut depth: i32 = 0;
-    let mut in_quote = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_quote {
-            if b == b'\'' {
-                in_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' => {
-                in_quote = true;
-                i += 1;
-                continue;
-            }
+    for (index, byte) in bytes.iter().enumerate().filter(|(index, _)| outside[*index]) {
+        match byte {
             b'(' => depth += 1,
             b')' => depth -= 1,
             _ => {}
         }
-        if depth <= 0 && haystack[i..].starts_with(keyword) {
+        if depth <= 0 && bytes[index..].starts_with(keyword.as_bytes()) {
             return true;
         }
-        i += 1;
     }
     false
+}
+
+/// End of the `(seed, step)` arguments of an `IDENTITY` keyword that ends at
+/// `from`: two unsigned integers separated by a comma in parentheses, with
+/// optional whitespace between the parts.
+fn identity_arguments_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let skip_spaces = |at: usize| at + bytes[at..].iter().take_while(|byte| byte.is_ascii_whitespace()).count();
+    let skip_digits = |at: usize| {
+        let end = at + bytes[at..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+        (end > at).then_some(end)
+    };
+    let expect = |at: usize, byte: u8| (bytes.get(at) == Some(&byte)).then_some(at + 1);
+    let at = expect(skip_spaces(from), b'(')?;
+    let at = skip_digits(skip_spaces(at))?;
+    let at = expect(skip_spaces(at), b',')?;
+    let at = skip_digits(skip_spaces(at))?;
+    expect(skip_spaces(at), b')')
 }
 
 #[cfg(test)]
@@ -3450,7 +3282,7 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
 
     #[test]
     fn test_strip_identity_patterns_preserves_text_after_non_numeric_identity_paren() {
-        let result = Catalog::strip_identity_patterns("IDENTITY(abc) more_text_here");
+        let result = Catalog::strip_identity_patterns("IDENTITY(abc) more_text_here", LexOptions::POSTGRESQL);
         assert!(
             result.contains("more_text_here"),
             "text following a non-numeric IDENTITY(...) payload must not be deleted, got: {result:?}"
@@ -3460,7 +3292,7 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
     #[test]
     fn test_strip_identity_patterns_preserves_multibyte_chars_byte_for_byte() {
         let input = "café naïve 日本語 ﬁ IDENTITY(1,1)";
-        let result = Catalog::strip_identity_patterns(input);
+        let result = Catalog::strip_identity_patterns(input, LexOptions::POSTGRESQL);
         assert!(
             result.starts_with("café naïve 日本語 ﬁ "),
             "non-ASCII text before the IDENTITY(...) match must be byte-for-byte unchanged, got: {result:?}"
@@ -4491,8 +4323,11 @@ EXECUTE PROCEDURE audit_row('api_key');\n";
     #[test]
     fn should_strip_leading_hash_comments_only_when_the_dialect_has_them() {
         let sql = "# note\n-- other\nCREATE SCHEMA x";
-        assert_eq!(Catalog::strip_leading_comments(sql, true), "CREATE SCHEMA x");
-        assert_eq!(Catalog::strip_leading_comments(sql, false), sql);
+        assert_eq!(
+            skip_leading_comments(sql, LexOptions::for_dialect(&SqlDialect::MySQL)),
+            "CREATE SCHEMA x"
+        );
+        assert_eq!(skip_leading_comments(sql, LexOptions::POSTGRESQL), sql);
     }
 
     #[test]
