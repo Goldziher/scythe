@@ -414,8 +414,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that type, and the views that read those columns; without `CASCADE` the columns stay (issue #365).
 - A catalog built from an inspected PostgreSQL database links its views to what they read, from the
   definition `pg_get_viewdef` reports, so it refuses and cascades drops as a replayed schema does.
-  `RelationDefinition::query` attaches a view's definition; one that does not parse as a single query makes
-  the catalog build fail, naming the view (issue #365).
+  `RelationDefinition::query` attaches a view's definition; one that does not parse as a single query is kept
+  without relation or column dependencies (so a drop of what it reads is neither refused nor cascaded to it)
+  rather than failing the catalog build, while a replayed `CREATE VIEW` that does not parse stays an error
+  (issue #365).
+- A column qualified by an unaliased quoted table (`SELECT "Orders".total FROM "Orders"`, `"Orders".*`) counts
+  as read by a view, so `ALTER TABLE "Orders" DROP COLUMN total` is refused or cascaded (issue #365).
 - `SET search_path`, `SET LOCAL`, `RESET` and `set_config('search_path', ...)` are applied while schema files
   are replayed (PostgreSQL), so unqualified names created after them land in the right schema and resolve
   through it. Each file starts with no path, and `DEFAULT` or `RESET` return to no path;

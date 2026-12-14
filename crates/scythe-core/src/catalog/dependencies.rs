@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 
 use ahash::AHashSet;
 use sqlparser::ast::{
-    DataType, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem,
+    DataType, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableWithJoins, Visit, Visitor, With,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -251,10 +251,14 @@ fn from_qualifiers(from: &[TableWithJoins]) -> Vec<String> {
 }
 
 // The name a column is qualified with when it comes from the relation `name`
-// without an alias.
+// without an alias. Normalised like the qualifier of a column reference and
+// an alias (`ident_to_lower`), not like a catalog key: `"Orders".total` names
+// the table `"Orders"`, but the catalog keys that table as `orders`.
 fn last_part(name: &ObjectName) -> String {
-    let key = object_name_to_key(name);
-    key.rsplit('.').next().unwrap_or(&key).to_string()
+    match name.0.last() {
+        Some(ObjectNamePart::Identifier(ident)) => ident_to_lower(ident),
+        _ => String::new(),
+    }
 }
 
 fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
@@ -422,25 +426,31 @@ impl Catalog {
     // Record what the inspected view `key` reads, from the `SELECT` the
     // database reports for it. PostgreSQL only: other engines keep a view
     // over a dropped relation, so their views have no dependencies to track.
-    pub(super) fn record_inspected_view(&mut self, key: &str, query: &str) -> Result<(), ScytheError> {
+    //
+    // Best effort: the database is the authority on the view, so a definition
+    // sqlparser cannot read (or that is not a single query) must not fail the
+    // build of the whole catalog. Such a view keeps the dependencies of its
+    // column types and records no relation or column dependencies, so a drop
+    // of what it reads is neither refused nor cascaded to it. The catalog
+    // build has no warning channel to report it through.
+    pub(super) fn record_inspected_view(&mut self, key: &str, query: &str) {
         if self.dialect != SqlDialect::PostgreSQL {
-            return Ok(());
+            return;
         }
-        let statements = Parser::parse_sql(&PostgreSqlDialect {}, query)
-            .map_err(|error| ScytheError::syntax(format!("cannot read the definition of view \"{key}\": {error}")))?;
-        let [Statement::Query(query)] = statements.as_slice() else {
-            return Err(ScytheError::syntax(format!(
-                "the definition of view \"{key}\" is not a single query"
-            )));
-        };
         let columns = self
             .tables
             .get(key)
             .map(|table| table.columns.clone())
             .unwrap_or_default();
-        let dependencies = self.with_column_type_dependencies(self.view_query_dependencies(query), &columns);
+        let read = match Parser::parse_sql(&PostgreSqlDialect {}, query) {
+            Ok(statements) => match statements.as_slice() {
+                [Statement::Query(query)] => self.view_query_dependencies(query),
+                _ => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        let dependencies = self.with_column_type_dependencies(read, &columns);
         self.view_dependencies.insert(key.to_string(), dependencies);
-        Ok(())
     }
 
     // Record which columns of the inspected base tables are declared with a

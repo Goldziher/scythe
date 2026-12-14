@@ -174,7 +174,9 @@ impl RelationDefinition {
     /// it to know which relations, columns, functions and types the view
     /// depends on, so that `DROP ... CASCADE` and `ALTER TABLE ... DROP
     /// COLUMN` treat it as they would a view replayed from DDL. The query is
-    /// ignored on any other dialect and on a table.
+    /// ignored on any other dialect and on a table. A definition that does not
+    /// parse as a single query does not fail the build: the view is kept
+    /// without relation or column dependencies.
     #[must_use]
     pub fn query(mut self, query: impl Into<String>) -> Self {
         self.query = Some(query.into());
@@ -444,7 +446,7 @@ impl CatalogBuilder {
         add_functions(&mut catalog, self.functions)?;
         catalog.index_domain_columns();
         for (key, query) in view_queries {
-            catalog.record_inspected_view(&key, &query)?;
+            catalog.record_inspected_view(&key, &query);
         }
         Ok(catalog)
     }
@@ -1185,43 +1187,36 @@ mod tests {
         assert_eq!(relation_names(&catalog).len(), 4);
     }
 
-    #[test]
-    fn should_reject_an_inspected_view_definition_that_does_not_parse() {
-        let error = CatalogBuilder::new(SqlDialect::PostgreSQL)
+    fn catalog_with_unreadable_view(definition: &str) -> Catalog {
+        CatalogBuilder::new(SqlDialect::PostgreSQL)
+            .search_path(["public"])
+            .relation(RelationDefinition::table(
+                CatalogObjectName::qualified("public", "orders"),
+                orders_columns(),
+            ))
             .relation(
                 RelationDefinition::view(
-                    CatalogObjectName::qualified("public", "broken"),
+                    CatalogObjectName::qualified("public", "odd"),
                     vec![ColumnDefinition::new("id", "integer", true)],
                 )
-                .query("SELEC id FROM orders"),
+                .query(definition),
             )
             .build()
-            .expect_err("the definition is not a query");
-        assert!(
-            error
-                .message
-                .starts_with("cannot read the definition of view \"public.broken\": "),
-            "{}",
-            error.message
-        );
+            .expect("an unreadable view definition does not fail the build")
     }
 
     #[test]
-    fn should_reject_an_inspected_view_definition_that_is_not_one_query() {
-        let error = CatalogBuilder::new(SqlDialect::PostgreSQL)
-            .relation(
-                RelationDefinition::view(
-                    CatalogObjectName::qualified("public", "twice"),
-                    vec![ColumnDefinition::new("id", "integer", true)],
-                )
-                .query("SELECT 1; SELECT 2;"),
-            )
-            .build()
-            .expect_err("two statements are not a view definition");
-        assert_eq!(
-            error.message,
-            "the definition of view \"public.twice\" is not a single query"
-        );
+    fn should_keep_an_inspected_view_whose_definition_does_not_parse() {
+        let mut catalog = catalog_with_unreadable_view("SELEC id FROM orders");
+        assert_eq!(relation_names(&catalog), vec!["public.odd", "public.orders"]);
+        drop_column(&mut catalog, "total", false).expect("an unreadable view reads nothing that is recorded");
+        assert_eq!(relation_names(&catalog), vec!["public.odd", "public.orders"]);
+    }
+
+    #[test]
+    fn should_keep_an_inspected_view_whose_definition_is_not_one_query() {
+        let catalog = catalog_with_unreadable_view("SELECT 1; SELECT 2;");
+        assert_eq!(relation_names(&catalog), vec!["public.odd", "public.orders"]);
     }
 
     #[test]

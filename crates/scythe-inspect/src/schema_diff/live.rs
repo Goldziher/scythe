@@ -365,13 +365,15 @@ async fn fetch_tables(
     // collision and the filter that selects the rows must come from the same
     // list, and a schema the DDL declared but the search path omits has no
     // `array_position` in `current_schemas(false)` at all.
+    //
+    // The relations are selected in a subquery that `OFFSET 0` keeps from
+    // being flattened, so `pg_get_viewdef` runs once per view rather than once
+    // per column row.
     let sql = format!(
-        "SELECT n.nspname::text AS schema_name, \
-                c.relname::text  AS relation_name, \
-                c.relkind::text  AS relation_kind, \
-                CASE WHEN c.relkind IN ('v', 'm') \
-                     THEN pg_catalog.pg_get_viewdef(c.oid, false) \
-                END AS view_definition, \
+        "SELECT c.schema_name, \
+                c.relation_name, \
+                c.relation_kind, \
+                c.view_definition, \
                 a.attname::text  AS column_name, \
                 a.attnotnull     AS not_null, \
                 a.atttypid       AS type_oid, \
@@ -385,15 +387,26 @@ async fn fetch_tables(
                       AND key_column.ordinal <= i.indnkeyatts \
                       AND key_column.attnum = a.attnum \
                 ) AS primary_key, \
-                array_position($1::text[], n.nspname::text) AS schema_rank \
-         FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                c.schema_rank \
+         FROM ( \
+             SELECT c.oid, \
+                    n.nspname::text AS schema_name, \
+                    c.relname::text AS relation_name, \
+                    c.relkind::text AS relation_kind, \
+                    CASE WHEN c.relkind IN ('v', 'm') \
+                         THEN pg_catalog.pg_get_viewdef(c.oid, false) \
+                    END AS view_definition, \
+                    array_position($1::text[], n.nspname::text) AS schema_rank \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ({RELATION_KINDS}) \
+               AND n.nspname::text = ANY ($1::text[]) \
+             OFFSET 0 \
+         ) c \
          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
-         WHERE c.relkind IN ({RELATION_KINDS}) \
-           AND n.nspname::text = ANY ($1::text[]) \
-           AND a.attnum > 0 \
+         WHERE a.attnum > 0 \
            AND NOT a.attisdropped \
-         ORDER BY schema_rank, c.relname, a.attnum"
+         ORDER BY c.schema_rank, c.relation_name, a.attnum"
     );
 
     let scope_param: Vec<&str> = scope.iter().map(String::as_str).collect();

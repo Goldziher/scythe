@@ -6622,6 +6622,35 @@ ALTER TABLE ONLY public.orders
     }
 
     #[test]
+    fn should_refuse_dropping_a_column_read_through_a_quoted_mixed_case_table() {
+        let tables = "CREATE TABLE \"Orders\" (id int, total int); CREATE TABLE customers (id int, name text);";
+        let cases = [
+            "SELECT \"Orders\".total FROM \"Orders\" JOIN customers ON customers.id = \"Orders\".id",
+            "SELECT \"Orders\".* FROM \"Orders\" JOIN customers ON customers.id = \"Orders\".id",
+            "SELECT o.total FROM \"Orders\" o JOIN customers ON customers.id = o.id",
+            "SELECT \"O\".total FROM \"Orders\" \"O\" JOIN customers ON customers.id = \"O\".id",
+        ];
+        for query in cases {
+            let setup = format!("{tables} CREATE VIEW v AS {query};");
+            let message = "cannot drop column \"total\" of table \"orders\" because other objects depend on it: \
+                           view \"v\"";
+            let catalog = drop_statement_leaves(&setup, "ALTER TABLE \"Orders\" DROP COLUMN total;", message);
+            assert_eq!(table_names(&catalog), ["customers", "orders", "v"], "{query}");
+        }
+    }
+
+    #[test]
+    fn should_drop_the_view_over_a_quoted_mixed_case_table_column_with_cascade() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE \"Orders\" (id int, total int); CREATE TABLE customers (id int);
+             CREATE VIEW v AS SELECT \"Orders\".total FROM \"Orders\" JOIN customers ON customers.id = \"Orders\".id;
+             ALTER TABLE \"Orders\" DROP COLUMN total CASCADE;",
+        ])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["customers", "orders"]);
+    }
+
+    #[test]
     fn should_drop_a_column_no_view_reads() {
         let cases = [
             "CREATE VIEW v AS SELECT id FROM t",

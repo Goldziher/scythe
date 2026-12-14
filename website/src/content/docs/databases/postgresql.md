@@ -157,7 +157,9 @@ Scythe replays the files listed under `schema` in order to build its catalog, so
   that has a column of that name, so a view may be taken to read a column it only shares a name with, never
   to miss one it reads.
 - A catalog built from an inspected database (`scythe_inspect::fetch_live_catalog`) links its views the same
-  way: the inspector reads each view's definition with `pg_get_viewdef`.
+  way: the inspector reads each view's definition with `pg_get_viewdef`. A definition that does not parse as a
+  single query does not fail the build: that view is kept without relation or column dependencies, so a drop
+  of what it reads is neither refused nor cascaded to it.
 - A function never refuses a drop. The catalog does not record which overload a view calls (built-in functions
   and overloads make resolving a bare name unreliable), so a view that calls a function depends on the name:
   `DROP FUNCTION name(types)` of one overload of several does not touch it, and dropping the last overload
