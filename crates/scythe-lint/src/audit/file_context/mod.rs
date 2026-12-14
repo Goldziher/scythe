@@ -87,6 +87,7 @@ use machine::Machine;
 use statement_text::Step;
 
 use super::lock_table::{LockTarget, StatementLock};
+use super::migration_settings::MigrationSettings;
 use super::suppression::SuppressionSet;
 
 /// Identifies one transaction within a file; two statements share a
@@ -153,10 +154,13 @@ pub enum StatementView<'a> {
 /// Options that decide how the file's transaction state is derived
 /// (`[audit]` in `scythe.toml`) and what is read from the statements' text.
 /// Build one with [`FileOptions::default`] and the `with_` and `for_` methods.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct FileOptions {
     pub migration_transaction: MigrationTransaction,
+    /// What the audit cannot read from the file about the server it runs on
+    /// (`[audit.migration]`).
+    pub migration: MigrationSettings,
     /// The dialect of the file. Only PostgreSQL's statements are read from
     /// their text (the transaction-incompatible ones and the effect of one the
     /// parser rejected); the sections a runner marker opens are found in any
@@ -172,6 +176,11 @@ impl FileOptions {
             migration_transaction,
             ..self
         }
+    }
+
+    /// These options with the `[audit.migration]` settings `migration`.
+    pub fn with_migration_settings(self, migration: MigrationSettings) -> Self {
+        Self { migration, ..self }
     }
 
     /// These options for a file of `dialect`.
@@ -237,6 +246,8 @@ pub struct FileContext {
     /// The first statement of each lock scope that
     /// [`Self::first_lock_timeout_report`] found to report, built on first use.
     lock_timeout_reports: OnceLock<HashMap<(usize, Option<TransactionId>), usize>>,
+    /// The `[audit.migration]` settings the file is audited with.
+    migration: MigrationSettings,
 }
 
 static NO_FILE: FileContext = FileContext {
@@ -244,6 +255,7 @@ static NO_FILE: FileContext = FileContext {
     facts: Facts::new(),
     suppressions: None,
     lock_timeout_reports: OnceLock::new(),
+    migration: MigrationSettings::new(),
 };
 
 impl FileContext {
@@ -310,6 +322,7 @@ impl FileContext {
             facts,
             suppressions: None,
             lock_timeout_reports: OnceLock::new(),
+            migration: options.migration,
         }
     }
 
@@ -355,6 +368,12 @@ impl FileContext {
             })
             .get(&scope)
             .copied()
+    }
+
+    /// The `[audit.migration]` settings the file is audited with: the defaults
+    /// when there is no file context.
+    pub fn migration_settings(&self) -> &MigrationSettings {
+        &self.migration
     }
 
     /// The state at statement `index`.
@@ -657,6 +676,12 @@ impl<'a> StatementScope<'a> {
     /// ([`FileContext::lock_held_before`]).
     pub fn lock_held(&self) -> Option<&'a str> {
         self.file.lock_held_before(self.index)
+    }
+
+    /// The `[audit.migration]` settings the file is audited with
+    /// ([`FileContext::migration_settings`]).
+    pub fn migration_settings(&self) -> &'a MigrationSettings {
+        self.file.migration_settings()
     }
 
     /// The locks the statement takes, none when there is no file context.
@@ -1446,7 +1471,7 @@ mod tests {
         ];
         assert_unparsed(snippets[1]);
         let options = FileOptions::default();
-        let postgres = build_file_with_unparsed_as(&snippets, options);
+        let postgres = build_file_with_unparsed_as(&snippets, options.clone());
         assert_eq!(created(&postgres, 2, &["posts"]), [false]);
         assert_eq!(postgres.scope(3).incompatible_in_transaction(), Some("VACUUM"));
 

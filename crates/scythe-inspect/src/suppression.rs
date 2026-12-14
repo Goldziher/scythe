@@ -225,6 +225,7 @@ mod tests {
             column: None,
             cwe: vec![],
             source: Some("inspect".to_string()),
+            properties: Default::default(),
         }
     }
 

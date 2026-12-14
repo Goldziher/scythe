@@ -22,12 +22,14 @@ use scythe_core::dialect::SqlDialect;
 use scythe_core::fragments::FragmentLibrary;
 use scythe_core::maintenance::{MaintenanceKind, classify_maintenance_statement};
 use scythe_core::parser::{Annotations, rewrite_postgres_row_locks};
+use scythe_lint::audit::lock_table::{Rewrite, StatementLock};
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::rules::parse::{UnanalysedStatement, UnparseableQuery};
 use scythe_lint::{
     AuditConfigError, FileContext, FileOptions, KNOWN_ENGINE_ALIASES, LintContext, LintRule, MatcherRegistry,
-    MigrationTransaction, RuleCategory, RuleRegistry, RuleSpec, Severity, StatementView, SuppressionSet, Violation,
-    default_registry, emit_findings, load_rules_from_file, parse_engine_dialect, register_user_rules,
+    MigrationSettings, MigrationTransaction, RuleCategory, RuleRegistry, RuleSpec, Severity, StatementView,
+    SuppressionSet, Violation, default_registry, emit_findings, load_rules_from_file, lock_properties,
+    parse_engine_dialect, register_user_rules,
 };
 
 use self::query_text::{AuditText, expand_for_audit};
@@ -47,6 +49,7 @@ pub struct RunAuditOpts {
     pub format: String,
     pub list_rules: bool,
     pub explain: Option<String>,
+    pub explain_locks: bool,
     pub severity: Option<String>,
     pub exit_zero: bool,
     pub output: Option<String>,
@@ -84,6 +87,10 @@ pub fn run_audit(opts: RunAuditOpts) -> Result<(), Box<dyn std::error::Error>> {
 
     if opts.cluster_scope {
         return run_cluster_scope_gate(&opts, format);
+    }
+
+    if opts.explain_locks {
+        return run_explain_locks(&opts, dialect.as_deref());
     }
 
     if opts.list_rules || opts.explain.is_some() {
@@ -187,6 +194,7 @@ fn run_cluster_scope_gate(opts: &RunAuditOpts, format: Format) -> Result<(), Box
             column: None,
             cwe: Vec::new(),
             source: Some("audit".to_string()),
+            properties: Default::default(),
         })
         .collect();
 
@@ -212,6 +220,117 @@ fn run_cluster_scope_gate(opts: &RunAuditOpts, format: Format) -> Result<(), Box
         findings.len()
     );
     std::process::exit(2);
+}
+
+/// Print the lock each DDL statement of the explicit files takes
+/// (`--explain-locks`): one row per lock, with the statement's file and line,
+/// the operation, what it locks, the mode, what the mode blocks and whether the
+/// statement rewrites the table. Nothing is audited and no rule runs, so the
+/// exit status says only whether the files could be read.
+fn run_explain_locks(opts: &RunAuditOpts, dialect: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    if opts.files.is_empty() {
+        return Err("scythe audit --explain-locks requires explicit SQL file(s)".into());
+    }
+    let engine = dialect.unwrap_or("postgres");
+    let sql_dialect = parse_engine_dialect(engine).map_err(|e| format!("audit: {e}"))?;
+    if sql_dialect != SqlDialect::PostgreSQL {
+        return Err(format!("scythe audit --explain-locks reports PostgreSQL locks, not those of '{engine}'").into());
+    }
+    let config = read_config(&opts.config_path)?;
+    let file_options = read_file_options(config.as_ref(), &opts.config_path)?.for_dialect(sql_dialect);
+    let blocks = read_sql_blocks(config.as_ref(), &opts.config_path)?;
+    let selector = SchemaSelector::new(&blocks, config_dir(&opts.config_path));
+    let selected = selector.select_all(&opts.files, sql_dialect);
+    let contents = selector.read_up_sections(&opts.files, &selected, &sql_dialect)?;
+
+    let mut rows = Vec::new();
+    for (path, resolved) in opts
+        .files
+        .iter()
+        .zip(collect_explicit_fragments(&opts.files, &contents, sql_dialect))
+    {
+        let (_, sql) = resolved?;
+        rows.extend(lock_rows(path, &sql, &sql_dialect, file_options.clone()));
+    }
+
+    let mut out: Box<dyn Write> = open_output(opts.output.as_deref())?;
+    write_lock_report(&rows, out.as_mut())?;
+    out.flush()?;
+    if rows.is_empty() {
+        eprintln!("no statement takes a lock that the audit knows");
+    }
+    Ok(())
+}
+
+/// One lock of one statement, as `--explain-locks` lists it.
+struct LockRow {
+    location: String,
+    operation: &'static str,
+    target: String,
+    mode: &'static str,
+    blocks: &'static str,
+    rewrite: &'static str,
+}
+
+impl LockRow {
+    fn new(path: &str, line: usize, lock: &StatementLock) -> Self {
+        Self {
+            location: format!("{path}:{line}"),
+            operation: lock.operation,
+            target: lock.target.name(),
+            mode: lock.mode.as_str(),
+            blocks: lock.mode.blocks(),
+            rewrite: match lock.rewrite {
+                Rewrite::Never => "no rewrite",
+                Rewrite::Always => "rewrites the table",
+                Rewrite::Depends => "rewrite depends on the change",
+            },
+        }
+    }
+}
+
+/// The locks of every statement of `sql` that the migration runner runs, in
+/// file order, with the line each statement starts on.
+fn lock_rows(path: &str, sql: &str, dialect: &SqlDialect, options: FileOptions) -> Vec<LockRow> {
+    let LenientParse {
+        statements,
+        failures,
+        starts,
+    } = parse_statements_lenient(dialect, sql);
+    let file = build_file_context(sql, options, &starts, &statements);
+    let mut located: Vec<(usize, usize)> = statements
+        .iter()
+        .map(|statement| (statement.index, statement.line))
+        .chain(failures.iter().map(|failure| (failure.index, failure.line)))
+        .collect();
+    located.sort_unstable();
+    located
+        .into_iter()
+        .filter(|(index, _)| !file.scope(*index).is_inert())
+        .flat_map(|(index, line)| {
+            file.scope(index)
+                .locks()
+                .iter()
+                .map(move |lock| LockRow::new(path, line, lock))
+        })
+        .collect()
+}
+
+/// Write `rows` as aligned columns.
+fn write_lock_report(rows: &[LockRow], out: &mut dyn Write) -> std::io::Result<()> {
+    let location = rows.iter().map(|row| row.location.len()).max().unwrap_or(0);
+    let operation = rows.iter().map(|row| row.operation.len()).max().unwrap_or(0);
+    let target = rows.iter().map(|row| row.target.len()).max().unwrap_or(0);
+    let mode = rows.iter().map(|row| row.mode.len()).max().unwrap_or(0);
+    let blocks = rows.iter().map(|row| row.blocks.len()).max().unwrap_or(0);
+    for row in rows {
+        writeln!(
+            out,
+            "{:<location$}  {:<operation$}  {:<target$}  {:<mode$}  {:<blocks$}  {}",
+            row.location, row.operation, row.target, row.mode, row.blocks, row.rewrite
+        )?;
+    }
+    Ok(())
 }
 
 fn cluster_scope_description(code: &str) -> &'static str {
@@ -358,16 +477,17 @@ fn apply_lint_config(
 }
 
 /// The `[audit]` options of `config` that decide how a file's transaction
-/// state is derived (`migration_transaction`). The defaults when there is no
-/// config, mirroring [`load_registry`]. `config_path` names the file in the
-/// error for an invalid value.
+/// state is derived (`migration_transaction`) and what the audit knows about the
+/// server (`[audit.migration]`). The defaults when there is no config, mirroring
+/// [`load_registry`]. `config_path` names the file in the error for an invalid
+/// value.
 fn read_file_options(
     config: Option<&toml::Value>,
     config_path: &str,
 ) -> Result<FileOptions, Box<dyn std::error::Error>> {
-    let migration_transaction = match config.and_then(|parsed| parsed.get("audit")) {
+    let audit = match config.and_then(|parsed| parsed.get("audit")) {
         None => None,
-        Some(toml::Value::Table(audit)) => audit.get("migration_transaction"),
+        Some(toml::Value::Table(audit)) => Some(audit),
         Some(other) => {
             return Err(format!(
                 "invalid [audit] in '{config_path}': expected a table, found {}",
@@ -376,13 +496,19 @@ fn read_file_options(
             .into());
         }
     };
-    audit_file_options(migration_transaction, config_path)
+    audit_file_options(
+        audit.and_then(|audit| audit.get("migration_transaction")),
+        audit.and_then(|audit| audit.get("migration")),
+        config_path,
+    )
 }
 
-/// The [`FileOptions`] of the `[audit] migration_transaction` value, the
-/// default when the key is absent.
+/// The [`FileOptions`] of the `[audit] migration_transaction` value and the
+/// `[audit.migration]` table, the defaults for a key that is absent. An unknown
+/// key of `[audit.migration]` is an error.
 fn audit_file_options(
     migration_transaction: Option<&toml::Value>,
+    migration: Option<&toml::Value>,
     config_path: &str,
 ) -> Result<FileOptions, Box<dyn std::error::Error>> {
     let migration_transaction = match migration_transaction {
@@ -391,7 +517,16 @@ fn audit_file_options(
         })?,
         None => MigrationTransaction::default(),
     };
-    Ok(FileOptions::default().with_migration_transaction(migration_transaction))
+    let migration = match migration {
+        Some(value) => value
+            .clone()
+            .try_into::<MigrationSettings>()
+            .map_err(|e| format!("invalid [audit.migration] in '{config_path}': {e}"))?,
+        None => MigrationSettings::default(),
+    };
+    Ok(FileOptions::default()
+        .with_migration_transaction(migration_transaction)
+        .with_migration_settings(migration))
 }
 
 fn all_rules<'a>(registries: &[&'a RuleRegistry]) -> Vec<(&'a dyn LintRule, Severity)> {
@@ -548,6 +683,7 @@ fn prepare_audit_rules<'a>(
             column: None,
             cwe: Vec::new(),
             source: Some("audit".to_string()),
+            properties: Default::default(),
         };
         return (applicable, Some(finding));
     }
@@ -576,6 +712,9 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
         /// way in both audit modes.
         #[serde(default)]
         migration_transaction: Option<toml::Value>,
+        /// Kept as written, like `migration_transaction`.
+        #[serde(default)]
+        migration: Option<toml::Value>,
     }
 
     #[derive(Deserialize)]
@@ -597,7 +736,11 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
     // any field keeps its line and column.
     let config: ScytheConfig =
         toml::from_str(&config_str).map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
-    let file_options = audit_file_options(config.audit.migration_transaction.as_ref(), config_path)?;
+    let file_options = audit_file_options(
+        config.audit.migration_transaction.as_ref(),
+        config.audit.migration.as_ref(),
+        config_path,
+    )?;
 
     let schemas = config
         .sql
@@ -672,7 +815,7 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             rules: &rules,
             ignore_suppressions,
             parse_severities,
-            file_options,
+            file_options: file_options.clone(),
         };
         for (path, content) in schema_files.iter().zip(schema_contents.iter()) {
             findings.extend(run_security_rules_over_sql(path, content, &run, &|line| line));
@@ -740,10 +883,7 @@ pub(crate) fn audit_explicit_files(
     let base_dir = config_dir(config_path);
     let blocks = read_sql_blocks(config.as_ref(), config_path)?;
     let selector = SchemaSelector::new(&blocks, base_dir);
-    let selected: Vec<Option<usize>> = files
-        .iter()
-        .map(|path| selector.select(&canonical_path(path), sql_dialect))
-        .collect();
+    let selected = selector.select_all(files, sql_dialect);
     let mut catalogs = BTreeMap::new();
     for (path, index) in files.iter().zip(&selected) {
         let Some(index) = *index else {
@@ -762,19 +902,7 @@ pub(crate) fn audit_explicit_files(
     if let Some(finding) = no_rules_finding {
         findings.push(finding);
     }
-    let contents = files
-        .iter()
-        .zip(&selected)
-        .map(|(path, selection)| {
-            let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
-            let format = selection
-                .map(|index| selector.migration_format(index, &canonical_path(path)))
-                .unwrap_or_default();
-            // A leading byte-order mark is not SQL, and the down section of a
-            // migration is not audited: it is blanked, keeping line numbers.
-            read_up_sql(&raw, format, &sql_dialect).map_err(|e| format!("'{path}' migration_format={format}: {e}"))
-        })
-        .collect::<Result<Vec<String>, String>>()?;
+    let contents = selector.read_up_sections(files, &selected, &sql_dialect)?;
     let fragments = collect_explicit_fragments(files, &contents, sql_dialect);
     let run = AuditRun {
         dialect: sql_dialect,
@@ -934,6 +1062,37 @@ impl<'a> SchemaSelector<'a> {
         }
     }
 
+    /// The block each of `files` is read against, as `select` chooses it.
+    fn select_all(&self, files: &[String], dialect: SqlDialect) -> Vec<Option<usize>> {
+        files
+            .iter()
+            .map(|path| self.select(&canonical_path(path), dialect))
+            .collect()
+    }
+
+    /// The text of each of `files` that the audit reads: read with the
+    /// `migration_format` of its block (`selected`, as `select_all` returns it),
+    /// so a leading byte-order mark is dropped and the down section of a
+    /// migration is blanked, keeping line numbers.
+    fn read_up_sections(
+        &self,
+        files: &[String],
+        selected: &[Option<usize>],
+        dialect: &SqlDialect,
+    ) -> Result<Vec<String>, String> {
+        files
+            .iter()
+            .zip(selected)
+            .map(|(path, selection)| {
+                let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+                let format = selection
+                    .map(|index| self.migration_format(index, &canonical_path(path)))
+                    .unwrap_or_default();
+                read_up_sql(&raw, format, dialect).map_err(|e| format!("'{path}' migration_format={format}: {e}"))
+            })
+            .collect()
+    }
+
     /// The position of the block whose schema globs contain `input` (a
     /// canonical path); else of the first block of `dialect`; none when there
     /// is no such block. A block with a broken glob or engine contains and
@@ -967,7 +1126,7 @@ fn dialect_mismatch_warning(path: &str, schema: &ConfiguredSchema<'_>, engine: &
 }
 
 /// What one audit run checks every file with.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct AuditRun<'a> {
     dialect: SqlDialect,
     catalog: &'a Catalog,
@@ -979,8 +1138,11 @@ pub(crate) struct AuditRun<'a> {
 
 impl<'a> AuditRun<'a> {
     /// The same run audited against `catalog`.
-    fn with_catalog(self, catalog: &'a Catalog) -> Self {
-        Self { catalog, ..self }
+    fn with_catalog(&self, catalog: &'a Catalog) -> Self {
+        Self {
+            catalog,
+            ..self.clone()
+        }
     }
 }
 
@@ -1264,6 +1426,7 @@ fn unanalysed_finding(
         column: None,
         cwe: Vec::new(),
         source: Some("audit".to_string()),
+        properties: Default::default(),
     }
 }
 
@@ -1438,7 +1601,7 @@ pub(crate) fn run_security_rules_over_sql(
         starts,
     } = parse_statements_lenient(dialect, sql);
     let suppressions = SuppressionSet::from_statement_starts(sql, &starts, dialect);
-    let mut file = build_file_context(sql, file_options.for_dialect(*dialect), &starts, &statements);
+    let mut file = build_file_context(sql, file_options.clone().for_dialect(*dialect), &starts, &statements);
     if !ignore_suppressions {
         file = file.with_suppressions(suppressions.clone());
     }
@@ -1518,7 +1681,10 @@ pub(crate) fn run_security_rules_over_sql(
                 if is_suppressed(&suppressions, &violation.rule_id, idx, ignore_suppressions) {
                     continue;
                 }
-                findings.push(idx, rule_finding(path, *rule, *severity, violation, stmt_line));
+                findings.push(
+                    idx,
+                    rule_finding(path, *rule, *severity, violation, stmt_line, file.scope(idx).locks()),
+                );
             }
         }
     }
@@ -1581,6 +1747,7 @@ fn parse_failure_finding(path: &str, line: usize, message: &str, severity: Sever
         column: None,
         cwe: Vec::new(),
         source: Some("audit".to_string()),
+        properties: Default::default(),
     }
 }
 
@@ -1607,15 +1774,31 @@ impl AuditedFile<'_> {
                 ) {
                     continue;
                 }
-                findings.push(rule_finding(self.path, *rule, *severity, violation, line));
+                findings.push(rule_finding(
+                    self.path,
+                    *rule,
+                    *severity,
+                    violation,
+                    line,
+                    self.file.scope(index).locks(),
+                ));
             }
         }
         findings
     }
 }
 
-/// The finding for `violation` of `rule` in the statement starting on `line`.
-fn rule_finding(path: &str, rule: &dyn LintRule, severity: Severity, violation: Violation, line: usize) -> Finding {
+/// The finding for `violation` of `rule` in the statement starting on `line`,
+/// which takes `locks`. A migration rule's finding carries the statement's lock
+/// as properties (`lock_mode`, `lock_blocks`, `table_rewrite`).
+fn rule_finding(
+    path: &str,
+    rule: &dyn LintRule,
+    severity: Severity,
+    violation: Violation,
+    line: usize,
+    locks: &[StatementLock],
+) -> Finding {
     Finding {
         file: path.to_string(),
         query_name: None,
@@ -1631,6 +1814,11 @@ fn rule_finding(path: &str, rule: &dyn LintRule, severity: Severity, violation: 
         // `print_rule_explanation` for what the scrape got wrong.
         cwe: rule.cwe(),
         source: Some("audit".to_string()),
+        properties: if rule.category() == RuleCategory::Migration {
+            lock_properties(locks)
+        } else {
+            BTreeMap::new()
+        },
     }
 }
 

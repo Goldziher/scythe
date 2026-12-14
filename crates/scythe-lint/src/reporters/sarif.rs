@@ -4,7 +4,8 @@
 //! - one `run` per invocation
 //! - `tool.driver` carries name + version
 //! - per-finding: `ruleId`, `level`, `message.text`, optional `physicalLocation`
-//! - per-finding: CWE tags in `properties.cwe` (array of `CWE-NNN` strings).
+//! - per-finding: CWE tags in `properties.cwe` (array of `CWE-NNN` strings), and
+//!   the finding's own properties (`properties.lock_mode`, ...).
 //!
 //! Reference: <https://docs.oasis-open.org/sarif/sarif/v2.1.0/cs01/sarif-v2.1.0-cs01.html>
 
@@ -107,6 +108,10 @@ struct SarifProperties<'a> {
     cwe: Vec<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a str>,
+    /// The finding's own properties (`lock_mode`, ...), beside `cwe` and
+    /// `source`.
+    #[serde(flatten)]
+    extra: &'a BTreeMap<String, String>,
 }
 
 /// Write the findings as a SARIF 2.1.0 log.
@@ -149,12 +154,13 @@ pub fn emit(tool_name: &str, tool_version: &str, findings: &[Finding], out: &mut
             };
 
             let cwe: Vec<&str> = f.cwe.iter().map(|s| s.as_str()).collect();
-            let properties = if cwe.is_empty() && f.source.is_none() {
+            let properties = if cwe.is_empty() && f.source.is_none() && f.properties.is_empty() {
                 None
             } else {
                 Some(SarifProperties {
                     cwe,
                     source: f.source.as_deref(),
+                    extra: &f.properties,
                 })
             };
 
@@ -196,6 +202,7 @@ pub fn emit(tool_name: &str, tool_version: &str, findings: &[Finding], out: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reporters::tests_support;
 
     #[test]
     fn sarif_emits_valid_top_level_shape() {
@@ -211,6 +218,7 @@ mod tests {
             column: Some(1),
             cwe: vec!["CWE-269".into()],
             source: None,
+            properties: Default::default(),
         }];
         let mut buf = Vec::new();
         emit("scythe-audit", "0.0.0", &findings, &mut buf).unwrap();
@@ -224,6 +232,27 @@ mod tests {
             "q.sql"
         );
         assert_eq!(parsed["runs"][0]["results"][0]["properties"]["cwe"][0], "CWE-269");
+    }
+
+    #[test]
+    fn sarif_carries_the_properties_of_a_finding_beside_the_source() {
+        let finding = Finding {
+            source: Some("audit".into()),
+            properties: BTreeMap::from([
+                ("lock_mode".to_string(), "SHARE".to_string()),
+                ("table_rewrite".to_string(), "no".to_string()),
+            ]),
+            ..tests_support::finding("q.sql", "SC-MIG03", Severity::Error, "CREATE INDEX")
+        };
+        let plain = tests_support::finding("q.sql", "SC-MIG01", Severity::Error, "DROP TABLE");
+        let mut buf = Vec::new();
+        emit("scythe-audit", "0.0.0", &[finding, plain], &mut buf).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        let results = &parsed["runs"][0]["results"];
+        assert_eq!(results[0]["properties"]["lock_mode"], "SHARE");
+        assert_eq!(results[0]["properties"]["table_rewrite"], "no");
+        assert_eq!(results[0]["properties"]["source"], "audit");
+        assert!(results[1].get("properties").is_none());
     }
 
     #[test]

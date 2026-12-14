@@ -206,6 +206,7 @@ pub async fn run_check_with_bindings(
             column: None,
             cwe: spec.cwe.clone(),
             source: Some("inspect".to_string()),
+            properties: Default::default(),
         };
 
         pairs.push((finding, bindings));

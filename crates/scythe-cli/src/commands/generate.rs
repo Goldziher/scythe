@@ -3390,6 +3390,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             column: None,
             cwe: scythe_lint::reporters::extract_cwe(&qv.message),
             source: Some("check".to_string()),
+            properties: Default::default(),
         })
         .collect();
 

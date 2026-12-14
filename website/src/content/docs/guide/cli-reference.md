@@ -383,6 +383,7 @@ scythe audit [OPTIONS] [files...]
 | `--format` | `human` | Output format: `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0. Besides the default rules it lists the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
 | `--explain <RULE_ID>` | -- | Print the description and CWE refs for a rule by id, then exit 0. Accepts the ids `--list-rules` shows |
+| `--explain-locks` | false | Print the lock each DDL statement of the explicit PostgreSQL file(s) takes, what it blocks and whether it rewrites the table, then exit 0 (see [Reading the lock of a statement](/scythe/guide/audit/#reading-the-lock-of-a-statement)). Runs no rule; conflicts with `--list-rules`, `--explain` and `--cluster-scope` |
 | `--severity <LEVEL>` | -- | Drop findings below this severity (`off`, `warn`, `error`) |
 | `--exit-zero` | false | Exit 0 even if error-severity findings are present (advisory CI gate) |
 | `-o, --output <PATH>` | (stdout) | Write reporter output to a file instead of stdout |

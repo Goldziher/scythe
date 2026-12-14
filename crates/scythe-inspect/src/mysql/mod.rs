@@ -312,6 +312,7 @@ fn check_failure_finding(spec: &CheckSpec, error: &InspectError) -> Finding {
         column: None,
         cwe: Vec::new(),
         source: Some("inspect".to_string()),
+        properties: Default::default(),
     }
 }
 

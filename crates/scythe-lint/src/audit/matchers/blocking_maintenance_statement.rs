@@ -27,6 +27,10 @@
 //! instead. The `CONCURRENTLY` forms cannot run inside a transaction block
 //! (`SC-MIG22`).
 //!
+//! `[audit.migration] pg_version` below 12 silences `reindex` and below 14
+//! `detach_partition`: the `CONCURRENTLY` form the rule asks for does not exist
+//! there, so the statement as written is the only one.
+//!
 //! An index, table or materialized view that an earlier statement of the file
 //! created is exempt: it holds no rows from before the migration and no
 //! deployed code uses it, so nothing can be blocked. An index is exempt when
@@ -40,6 +44,7 @@ use std::borrow::Cow;
 
 use crate::audit::file_context::StatementScope;
 use crate::audit::lock_table::{LockMode, Shape, StatementLock, locks_of};
+use crate::audit::migration_settings::PgVersion;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
@@ -71,6 +76,18 @@ impl Kind {
             "detach_partition" => Some(Self::DetachPartition),
             "table_rewrite" => Some(Self::TableRewrite),
             _ => None,
+        }
+    }
+
+    /// Whether the `CONCURRENTLY` form this kind recommends exists on a server
+    /// at `pg_version`. A kind without one, or whose form is not there yet,
+    /// has no safer statement to ask for: `REINDEX CONCURRENTLY` needs 12 and
+    /// `DETACH PARTITION CONCURRENTLY` 14.
+    fn has_safer_form(self, pg_version: PgVersion) -> bool {
+        match self {
+            Self::Reindex => pg_version.at_least(PgVersion::REINDEX_CONCURRENTLY),
+            Self::DetachPartition => pg_version.at_least(PgVersion::DETACH_PARTITION_CONCURRENTLY),
+            Self::DropIndex | Self::RefreshMaterializedView | Self::TableRewrite => true,
         }
     }
 
@@ -128,9 +145,14 @@ fn statement_locks<'a>(ctx: &LintContext<'a>) -> Cow<'a, [StatementLock]> {
 }
 
 fn hits(scope: StatementScope<'_>, locks: &[StatementLock], kinds: &[Kind]) -> Vec<MatcherHit> {
+    let pg_version = scope.migration_settings().pg_version;
     locks
         .iter()
-        .filter(|lock| kinds.iter().any(|kind| kind.matches(lock)))
+        .filter(|lock| {
+            kinds
+                .iter()
+                .any(|kind| kind.has_safer_form(pg_version) && kind.matches(lock))
+        })
         .filter(|lock| !scope.lock_target_created_earlier(&lock.target))
         .map(hit)
         .collect()
@@ -149,7 +171,10 @@ fn hit(lock: &StatementLock) -> MatcherHit {
 mod tests {
     use super::*;
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::{build_file_with_unparsed, run_last_with_args};
+    use crate::audit::matchers::test_support::{
+        build_file_with_settings, build_file_with_unparsed, run_last_with_args, run_last_with_settings,
+    };
+    use crate::audit::migration_settings::MigrationSettings;
 
     const PLAIN: MigrationTransaction = MigrationTransaction::Disabled;
 
@@ -473,5 +498,64 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].bindings["target"], "orders_status_idx");
         assert!(match_unparsed_blocking_maintenance_statement(StatementScope::none(), &args("drop_index")).is_empty());
+    }
+
+    fn settings_at(pg_version: u32) -> MigrationSettings {
+        MigrationSettings::default().with_pg_version(PgVersion::new(pg_version).unwrap())
+    }
+
+    /// The targets of the hits of the unparsed `statement` for `kind` on a
+    /// server at `pg_version`.
+    fn unparsed_targets_at(kind: &str, statement: &str, pg_version: u32) -> Vec<String> {
+        let file = build_file_with_settings(&[statement], settings_at(pg_version));
+        match_unparsed_blocking_maintenance_statement(file.scope(0), &args(kind))
+            .into_iter()
+            .map(|hit| hit.bindings["target"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn reindex_is_reported_only_where_reindex_concurrently_exists() {
+        for (pg_version, expected) in [(9, false), (10, false), (11, false), (12, true), (14, true), (15, true)] {
+            assert_eq!(
+                unparsed_targets_at("reindex", "REINDEX TABLE orders", pg_version) == ["orders"],
+                expected,
+                "PostgreSQL {pg_version}"
+            );
+        }
+    }
+
+    #[test]
+    fn detach_partition_is_reported_only_where_the_concurrent_form_exists() {
+        let sql = "ALTER TABLE measurements DETACH PARTITION measurements_2024";
+        for (pg_version, expected) in [(11, 0), (12, 0), (13, 0), (14, 1), (15, 1)] {
+            let found = run_last_with_settings(
+                match_blocking_maintenance_statement,
+                sql,
+                &args("detach_partition"),
+                settings_at(pg_version),
+            );
+            assert_eq!(found.len(), expected, "PostgreSQL {pg_version}");
+        }
+    }
+
+    #[test]
+    fn the_other_kinds_do_not_depend_on_the_version() {
+        let cases = [
+            ("drop_index", "DROP INDEX orders_status_idx;"),
+            ("refresh_materialized_view", "REFRESH MATERIALIZED VIEW daily_totals;"),
+            ("table_rewrite", "LOCK TABLE orders;"),
+        ];
+        for (kind, sql) in cases {
+            for pg_version in [9, 11, 12, 14, 15] {
+                let found = run_last_with_settings(
+                    match_blocking_maintenance_statement,
+                    sql,
+                    &args(kind),
+                    settings_at(pg_version),
+                );
+                assert_eq!(found.len(), 1, "{kind} on PostgreSQL {pg_version}");
+            }
+        }
     }
 }

@@ -32,6 +32,7 @@ pub mod json;
 pub mod junit;
 pub mod sarif;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -97,6 +98,11 @@ pub struct Finding {
     /// `"inspect"`).  `None` keeps backward-compatible behaviour (treated as
     /// `"lint"`).
     pub source: Option<String>,
+    /// Extra facts about the finding that the `json` and `sarif` reporters
+    /// carry as `properties` (for an audit finding about a statement that takes
+    /// a lock: `lock_mode`, `lock_blocks` and `table_rewrite`). The other
+    /// formats ignore them.
+    pub properties: BTreeMap<String, String>,
 }
 
 /// Reported severity of a finding; [`Severity::Off`] findings have none and
@@ -259,6 +265,7 @@ pub(crate) mod tests_support {
             column: None,
             cwe: Vec::new(),
             source: None,
+            properties: Default::default(),
         }
     }
 }

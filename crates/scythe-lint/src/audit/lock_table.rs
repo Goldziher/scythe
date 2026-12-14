@@ -45,9 +45,11 @@
 //! classification of the file context, which builds [`StatementLock`]s the
 //! same way.
 
+use std::collections::BTreeMap;
+
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTable, AlterTableOperation, Lock, LockTableMode, ObjectName, ObjectType, Statement,
-    TableConstraint,
+    AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef, ColumnOption, DataType, Lock, LockTableMode,
+    ObjectName, ObjectType, Statement, TableConstraint,
 };
 
 use super::file_context::ObjectKey;
@@ -149,6 +151,31 @@ pub enum Shape {
     Other,
 }
 
+/// Whether a statement rewrites the table it locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rewrite {
+    /// Never: the change is in the catalog, or the statement scans the table or
+    /// builds an index without copying the table.
+    Never,
+    /// Always: the statement copies the whole table.
+    Always,
+    /// When the types, the default or the generated expression the statement
+    /// names say so (`ALTER COLUMN TYPE` to a type that is not binary
+    /// coercible, `ADD COLUMN` with a volatile default).
+    Depends,
+}
+
+impl Rewrite {
+    /// The value as the `table_rewrite` finding property spells it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "no",
+            Self::Always => "yes",
+            Self::Depends => "depends",
+        }
+    }
+}
+
 /// What a statement locks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockTarget {
@@ -197,6 +224,8 @@ pub struct StatementLock {
     /// The request waits for a conflicting lock to be released, so a
     /// `lock_timeout` bounds it. `LOCK TABLE ... NOWAIT` fails at once instead.
     pub waits: bool,
+    /// Whether the statement copies the table while it holds the lock.
+    pub rewrite: Rewrite,
     pub target: LockTarget,
 }
 
@@ -208,6 +237,7 @@ impl StatementLock {
             mode,
             concurrently: false,
             waits: true,
+            rewrite: Rewrite::Never,
             target,
         }
     }
@@ -236,8 +266,42 @@ impl StatementLock {
     /// A lock whose statement rewrites the table (`VACUUM FULL`, `CLUSTER`,
     /// `SET TABLESPACE`, `SET LOGGED`, `SET UNLOGGED`).
     pub(crate) fn table_rewrite(shape: Shape, operation: &'static str, target: LockTarget) -> Self {
-        Self::new(shape, operation, LockMode::AccessExclusive, target)
+        Self {
+            rewrite: Rewrite::Always,
+            ..Self::new(shape, operation, LockMode::AccessExclusive, target)
+        }
     }
+}
+
+/// The lock of `locks` with the strongest mode (the first of equals); none for
+/// a statement that takes no lock.
+pub(crate) fn strongest_lock(locks: &[StatementLock]) -> Option<&StatementLock> {
+    locks
+        .iter()
+        .reduce(|strongest, lock| if lock.mode > strongest.mode { lock } else { strongest })
+}
+
+/// The `table_rewrite`, `lock_mode` and `lock_blocks` properties a finding
+/// about a statement that takes `locks` carries (the strongest lock of the
+/// statement and whether it copies a table); empty for a statement that takes
+/// none.
+pub fn lock_properties(locks: &[StatementLock]) -> BTreeMap<String, String> {
+    let Some(strongest) = strongest_lock(locks) else {
+        return BTreeMap::new();
+    };
+    let rewrite = locks
+        .iter()
+        .map(|lock| lock.rewrite)
+        .fold(Rewrite::Never, |found, next| match (found, next) {
+            (Rewrite::Always, _) | (_, Rewrite::Always) => Rewrite::Always,
+            (Rewrite::Depends, _) | (_, Rewrite::Depends) => Rewrite::Depends,
+            _ => Rewrite::Never,
+        });
+    BTreeMap::from([
+        ("lock_mode".to_string(), strongest.mode.as_str().to_string()),
+        ("lock_blocks".to_string(), strongest.mode.blocks().to_string()),
+        ("table_rewrite".to_string(), rewrite.as_str().to_string()),
+    ])
 }
 
 /// The modes of a statement and its `CONCURRENTLY` form. `DROP INDEX`, `REINDEX`
@@ -396,7 +460,10 @@ fn operation_locks(table: &LockTarget, operation: &AlterTableOperation) -> Vec<S
         Action::SetUnlogged => vec![set_logged_lock("ALTER TABLE ... SET UNLOGGED", table)],
         _ => {
             let (name, mode) = action_lock(operation);
-            vec![StatementLock::other(name, mode, table.clone())]
+            vec![StatementLock {
+                rewrite: action_rewrite(operation),
+                ..StatementLock::other(name, mode, table.clone())
+            }]
         }
     }
 }
@@ -427,6 +494,39 @@ fn action_lock(operation: &AlterTableOperation) -> (&'static str, LockMode) {
         | Action::DisableTrigger { .. } => ("ALTER TABLE ... ENABLE/DISABLE TRIGGER", LockMode::ShareRowExclusive),
         _ => ("ALTER TABLE", LockMode::AccessExclusive),
     }
+}
+
+/// Whether an `ALTER TABLE` action that locks only its own table may copy the
+/// table: a column added with a default, a generated or identity column (or a
+/// `serial` one, which has a default) and a column whose type changes. Every
+/// other action edits the catalog, or scans.
+fn action_rewrite(operation: &AlterTableOperation) -> Rewrite {
+    use AlterTableOperation as Action;
+    match operation {
+        Action::AddColumn { column_def, .. } if !column_has_default(column_def) => Rewrite::Never,
+        Action::AddColumn { .. }
+        | Action::AlterColumn {
+            op: AlterColumnOperation::SetDataType { .. },
+            ..
+        } => Rewrite::Depends,
+        _ => Rewrite::Never,
+    }
+}
+
+/// Whether a column added with `column` gets a value for the existing rows: it
+/// has a default, is generated or identity, or is of a `serial` type.
+fn column_has_default(column: &ColumnDef) -> bool {
+    let valued_option = column.options.iter().any(|option| {
+        matches!(
+            option.option,
+            ColumnOption::Default(_) | ColumnOption::Generated { .. } | ColumnOption::Identity(_)
+        )
+    });
+    valued_option || is_serial(&column.data_type)
+}
+
+fn is_serial(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Custom(name, _) if name.to_string().to_ascii_lowercase().ends_with("serial"))
 }
 
 /// `ADD FOREIGN KEY` locks the table and the table it references, in the mode
@@ -929,5 +1029,84 @@ mod tests {
             reindex_lock(true, relation("orders")).mode,
             LockMode::ShareUpdateExclusive
         );
+    }
+
+    #[test]
+    fn a_statement_says_whether_it_rewrites_the_table() {
+        let cases = [
+            ("ALTER TABLE accounts ADD COLUMN tier text", Rewrite::Never),
+            ("ALTER TABLE accounts ADD COLUMN tier text NOT NULL", Rewrite::Never),
+            (
+                "ALTER TABLE accounts ADD COLUMN tier text DEFAULT 'free'",
+                Rewrite::Depends,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN tier text DEFAULT now()::text",
+                Rewrite::Depends,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN total int GENERATED ALWAYS AS (1 + 1) STORED",
+                Rewrite::Depends,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY",
+                Rewrite::Depends,
+            ),
+            ("ALTER TABLE accounts ADD COLUMN seq bigserial", Rewrite::Depends),
+            ("ALTER TABLE accounts ALTER COLUMN age TYPE bigint", Rewrite::Depends),
+            ("ALTER TABLE accounts SET LOGGED", Rewrite::Always),
+            ("ALTER TABLE accounts SET UNLOGGED", Rewrite::Always),
+            ("ALTER TABLE accounts DROP COLUMN tier", Rewrite::Never),
+            ("ALTER TABLE accounts ALTER COLUMN age SET NOT NULL", Rewrite::Never),
+            ("CREATE INDEX accounts_idx ON accounts (tier)", Rewrite::Never),
+            ("TRUNCATE accounts", Rewrite::Never),
+        ];
+        for (sql, rewrite) in cases {
+            let found = locks(sql);
+            assert_eq!(found.len(), 1, "{sql}");
+            assert_eq!(found[0].rewrite, rewrite, "{sql}");
+        }
+    }
+
+    #[test]
+    fn rewrite_values_are_spelled_for_the_finding_property() {
+        assert_eq!(Rewrite::Never.as_str(), "no");
+        assert_eq!(Rewrite::Always.as_str(), "yes");
+        assert_eq!(Rewrite::Depends.as_str(), "depends");
+    }
+
+    #[test]
+    fn lock_properties_describe_the_strongest_lock() {
+        let properties = lock_properties(&locks(
+            "ALTER TABLE orders ADD CONSTRAINT orders_a_fk FOREIGN KEY (a_id) REFERENCES accounts (id)",
+        ));
+        assert_eq!(
+            properties,
+            BTreeMap::from([
+                ("lock_mode".to_string(), "SHARE ROW EXCLUSIVE".to_string()),
+                ("lock_blocks".to_string(), "blocks writes (reads still run)".to_string()),
+                ("table_rewrite".to_string(), "no".to_string()),
+            ])
+        );
+        let properties = lock_properties(&locks("ALTER TABLE accounts ALTER COLUMN age TYPE bigint"));
+        assert_eq!(properties["lock_mode"], "ACCESS EXCLUSIVE");
+        assert_eq!(properties["lock_blocks"], "blocks reads and writes");
+        assert_eq!(properties["table_rewrite"], "depends");
+    }
+
+    #[test]
+    fn the_strongest_lock_is_the_first_of_the_strongest_mode() {
+        let found = locks("ALTER TABLE orders ADD CONSTRAINT orders_a_fk FOREIGN KEY (a_id) REFERENCES accounts (id)");
+        assert_eq!(found.len(), 2);
+        let strongest = strongest_lock(&found).expect("a lock");
+        assert_eq!(strongest.mode, LockMode::ShareRowExclusive);
+        assert!(std::ptr::eq(strongest, &found[0]));
+        assert!(strongest_lock(&[]).is_none());
+    }
+
+    #[test]
+    fn a_statement_without_locks_has_no_lock_properties() {
+        assert!(lock_properties(&[]).is_empty());
+        assert!(lock_properties(&locks("SELECT 1")).is_empty());
     }
 }

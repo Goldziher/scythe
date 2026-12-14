@@ -56,28 +56,78 @@
 //!
 //! A value added to an enum type created in the same transaction is usable at
 //! once, so it is not matched. Emits a hit per value with bindings `type`,
-//! `value` and `scope`.
+//! `value`, `problem` and `scope`.
+//!
+//! With `[audit.migration] pg_version` below 12 the `ADD VALUE` statement is
+//! reported itself when it runs in a transaction block, whether the value is
+//! used or not: PostgreSQL 11 and earlier reject `ALTER TYPE ... ADD VALUE`
+//! inside one. It is the bare form of the rule, and carries the same bindings.
 
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, Assignment, AssignmentTarget, BinaryOperator, ColumnDef, ColumnOption,
-    DollarQuotedString, Expr, Ident, InTarget, Insert, ObjectName, OnConflictAction, OnInsert, Select, SelectItem,
-    SetExpr, Statement, TableFactor, TableObject, TableWithJoins, Value, Visit, Visitor,
+    AlterColumnOperation, AlterTableOperation, AlterTypeOperation, Assignment, AssignmentTarget, BinaryOperator,
+    ColumnDef, ColumnOption, DollarQuotedString, Expr, Ident, InTarget, Insert, ObjectName, OnConflictAction, OnInsert,
+    Select, SelectItem, SetExpr, Statement, TableFactor, TableObject, TableWithJoins, Value, Visit, Visitor,
 };
 
 use super::transaction_scope::{Remedy, scope_message};
-use crate::audit::file_context::{AddedEnumValue, ObjectKey, SearchPath, TableColumn};
+use crate::audit::file_context::{AddedEnumValue, ObjectKey, SearchPath, TableColumn, TransactionOrigin};
+use crate::audit::migration_settings::PgVersion;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 const REMEDY: Remedy<'static> = Remedy::separate("the statement that uses the value");
+const ADD_VALUE_REMEDY: Remedy<'static> = Remedy::separate("ALTER TYPE ... ADD VALUE");
+
+const USED_PROBLEM: &str = "is used in the transaction that adds it — PostgreSQL rejects it (`unsafe use of new value`) \
+     until that transaction commits";
+
+const ADDED_PROBLEM: &str = "is added inside a transaction block — PostgreSQL before 12 rejects `ALTER TYPE ... ADD VALUE` \
+     there";
 
 pub fn match_enum_value_used_in_same_transaction(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
-    let transaction = ctx.file.transaction();
-    let Some(origin) = transaction.origin() else {
+    let Some(origin) = ctx.file.transaction().origin() else {
         return Vec::new();
     };
+    let mut hits = add_value_in_transaction(ctx, origin);
+    hits.extend(used_values(ctx, origin));
+    hits
+}
+
+/// The hit for an `ALTER TYPE ... ADD VALUE` inside a transaction block when
+/// the server is older than PostgreSQL 12.
+fn add_value_in_transaction(ctx: &LintContext<'_>, origin: TransactionOrigin) -> Vec<MatcherHit> {
+    let settings = ctx.file.migration_settings();
+    if settings.pg_version.at_least(PgVersion::ENUM_ADD_VALUE_IN_TRANSACTION) {
+        return Vec::new();
+    }
+    let Statement::AlterType(alter) = ctx.stmt else {
+        return Vec::new();
+    };
+    let AlterTypeOperation::AddValue(add) = &alter.operation else {
+        return Vec::new();
+    };
+    vec![hit(
+        &alter.name.to_string(),
+        &add.value.value,
+        ADDED_PROBLEM,
+        &scope_message(origin, &ADD_VALUE_REMEDY),
+    )]
+}
+
+fn hit(enum_type: &str, value: &str, problem: &str, scope: &str) -> MatcherHit {
+    let mut hit = MatcherHit::with_binding("type", enum_type);
+    hit.bindings.insert("value".to_string(), value.to_string());
+    hit.bindings.insert("problem".to_string(), problem.to_string());
+    hit.bindings.insert("scope".to_string(), scope.to_string());
+    hit
+}
+
+/// The hit for each value added earlier in the transaction that the statement
+/// uses.
+fn used_values(ctx: &LintContext<'_>, origin: TransactionOrigin) -> Vec<MatcherHit> {
+    let transaction = ctx.file.transaction();
     let file = ctx.file.file();
     let mut candidates: Vec<&AddedEnumValue> = Vec::new();
     for added in file.enum_values_before(ctx.file.index()) {
@@ -96,12 +146,7 @@ pub fn match_enum_value_used_in_same_transaction(ctx: &LintContext<'_>, _args: &
     candidates
         .into_iter()
         .filter(|added| usage.uses(ctx, added))
-        .map(|added| {
-            let mut hit = MatcherHit::with_binding("type", added.enum_type.name());
-            hit.bindings.insert("value".to_string(), added.value.clone());
-            hit.bindings.insert("scope".to_string(), scope.clone());
-            hit
-        })
+        .map(|added| hit(added.enum_type.name(), &added.value, USED_PROBLEM, &scope))
         .collect()
 }
 
@@ -517,8 +562,15 @@ impl Visitor for Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::file_context::{MigrationTransaction, TransactionOrigin};
-    use crate::audit::matchers::test_support::{run_last, run_last_with_catalog, run_last_with_unparsed};
+    use crate::audit::file_context::{FileContext, FileOptions, MigrationTransaction, StatementView};
+    use crate::audit::matchers::test_support::{
+        parse_with_starts, run_last, run_last_with_catalog, run_last_with_settings, run_last_with_unparsed,
+    };
+    use crate::audit::migration_settings::MigrationSettings;
+    use scythe_core::analyzer::AnalyzedQuery;
+    use scythe_core::catalog::Catalog;
+    use scythe_core::dialect::SqlDialect;
+    use scythe_core::parser::Annotations;
 
     const DIARY: &str = "CREATE TABLE diary (id BIGINT, m mood, note TEXT);\n";
 
@@ -1220,5 +1272,110 @@ mod tests {
             1
         );
         assert_eq!(hits_for_snippets(&snippets("SELECT 'ok'::text"), &BASE_SCHEMA), 0);
+    }
+
+    fn added_in_transaction(sql: &str, pg_version: u32) -> Vec<(String, String, String, String)> {
+        let settings = MigrationSettings::default().with_pg_version(PgVersion::new(pg_version).unwrap());
+        run_last_with_settings(
+            match_enum_value_used_in_same_transaction,
+            sql,
+            &toml::Table::new(),
+            settings,
+        )
+        .into_iter()
+        .map(|hit| {
+            (
+                hit.bindings["type"].clone(),
+                hit.bindings["value"].clone(),
+                hit.bindings["problem"].clone(),
+                hit.bindings["scope"].clone(),
+            )
+        })
+        .collect()
+    }
+
+    #[test]
+    fn before_postgres_12_a_bare_add_value_in_a_transaction_is_reported() {
+        let sql = "BEGIN;\nALTER TYPE mood ADD VALUE 'ok';";
+        for pg_version in [9, 10, 11] {
+            assert_eq!(
+                added_in_transaction(sql, pg_version),
+                [(
+                    "mood".to_string(),
+                    "ok".to_string(),
+                    ADDED_PROBLEM.to_string(),
+                    "end the BEGIN ... COMMIT block before ALTER TYPE ... ADD VALUE".to_string()
+                )],
+                "PostgreSQL {pg_version}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_postgres_12_a_bare_add_value_in_a_transaction_is_silent() {
+        let sql = "BEGIN;\nALTER TYPE mood ADD VALUE 'ok';";
+        for pg_version in [12, 13, 15] {
+            assert!(
+                added_in_transaction(sql, pg_version).is_empty(),
+                "PostgreSQL {pg_version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_add_value_outside_a_transaction_is_silent_on_every_version() {
+        for pg_version in [9, 11, 12, 15] {
+            assert!(
+                added_in_transaction("ALTER TYPE mood ADD VALUE 'ok';", pg_version).is_empty(),
+                "PostgreSQL {pg_version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_add_value_is_reported_for_a_type_created_in_the_same_transaction_before_postgres_12() {
+        let sql = "BEGIN;\nCREATE TYPE mood AS ENUM ('sad');\nALTER TYPE mood ADD VALUE 'ok';";
+        assert_eq!(added_in_transaction(sql, 11).len(), 1);
+        assert!(added_in_transaction(sql, 12).is_empty());
+    }
+
+    #[test]
+    fn a_bare_add_value_in_a_runner_transaction_names_the_runner_in_the_scope() {
+        let settings = MigrationSettings::default().with_pg_version(PgVersion::new(11).unwrap());
+        let options = FileOptions {
+            migration_transaction: MigrationTransaction::PerFile,
+            ..FileOptions::default()
+        }
+        .with_migration_settings(settings);
+        let sql = "ALTER TYPE mood ADD VALUE 'ok';";
+        let (statements, starts) = parse_with_starts(sql);
+        let views: Vec<StatementView<'_>> = statements.iter().map(StatementView::Parsed).collect();
+        let file = FileContext::build(sql, options, &starts, &views);
+        let analyzed = AnalyzedQuery::default();
+        let annotations = Annotations::default();
+        let catalog = Catalog::from_ddl(&[]).unwrap();
+        let ctx = LintContext::new(
+            sql,
+            &statements[0],
+            &analyzed,
+            &catalog,
+            &annotations,
+            SqlDialect::PostgreSQL,
+        )
+        .with_file(file.scope(0));
+        let hits = match_enum_value_used_in_same_transaction(&ctx, &toml::Table::new());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].bindings["scope"],
+            "the migration runner wraps this file in a transaction — put ALTER TYPE ... ADD VALUE in its own migration"
+        );
+    }
+
+    #[test]
+    fn using_the_value_is_still_reported_once_the_statement_that_adds_it_is_accepted() {
+        let sql = format!("{DIARY}BEGIN;\nALTER TYPE mood ADD VALUE 'ok';\nINSERT INTO diary (m) VALUES ('ok');");
+        let hits = added_in_transaction(&sql, 15);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].2, USED_PROBLEM);
     }
 }

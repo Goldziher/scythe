@@ -83,6 +83,7 @@ fn run_rules(path: &str, sql: &str, dialect: &SqlDialect, catalog: &Catalog, reg
                     column: None,
                     cwe: extract_cwe(rule.description()),
                     source: Some("audit".to_string()),
+                    properties: Default::default(),
                 });
             }
         }

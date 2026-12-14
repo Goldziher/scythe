@@ -132,6 +132,7 @@ impl<'a> FindingSink<'a> {
             column: None,
             cwe: Vec::new(),
             source: Some(SOURCE.to_string()),
+            properties: Default::default(),
         });
     }
 }

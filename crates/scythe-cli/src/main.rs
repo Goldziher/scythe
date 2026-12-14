@@ -166,6 +166,12 @@ enum Commands {
         /// Print the description and CWE refs for a rule by id, then exit 0
         #[arg(long, value_name = "RULE_ID")]
         explain: Option<String>,
+        /// Print the lock each DDL statement of the explicit SQL file(s) takes,
+        /// what it blocks and whether it rewrites the table, then exit 0
+        /// (PostgreSQL; honours `[audit] migration_transaction` and
+        /// `[audit.migration]` of the config)
+        #[arg(long, conflicts_with_all = ["list_rules", "explain", "cluster_scope"])]
+        explain_locks: bool,
         /// Drop findings below this severity (off|warn|error)
         #[arg(long, value_name = "LEVEL")]
         severity: Option<String>,
@@ -468,6 +474,7 @@ fn main() {
             format,
             list_rules,
             explain,
+            explain_locks,
             severity,
             exit_zero,
             output,
@@ -481,6 +488,7 @@ fn main() {
             format,
             list_rules,
             explain,
+            explain_locks,
             severity,
             exit_zero,
             output,

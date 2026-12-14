@@ -62,6 +62,9 @@ enum Requirement {
     /// Every named key must hold a non-empty array of strings. The matcher
     /// bails out when any one of them reads as empty.
     AllNonEmptyLists(&'static [&'static str]),
+    /// Every named key that is set must hold a non-empty array of strings; an
+    /// absent key is fine, the matcher has a built-in list for it.
+    NonEmptyListsWhenSet(&'static [&'static str]),
     /// At least one of `keys`, read in its declared shape, must include at
     /// least one entry from `allowed`. Anything else is a value the matcher
     /// has no branch for.
@@ -152,7 +155,7 @@ const REQUIREMENTS: &[(&str, Requirement)] = &[
     (
         "volatile_default_table_rewrite",
         Requirement::All(&[
-            Requirement::AllNonEmptyLists(&["functions"]),
+            Requirement::NonEmptyListsWhenSet(&["functions"]),
             Requirement::AnyKeyIntersects {
                 keys: &[("mode", Shape::Scalar)],
                 allowed: super::matchers::volatile_default_table_rewrite::MODES,
@@ -192,6 +195,10 @@ fn unmet(requirement: &Requirement, args: &toml::Table) -> Option<String> {
     match requirement {
         Requirement::All(requirements) => requirements.iter().find_map(|requirement| unmet(requirement, args)),
         Requirement::AllNonEmptyLists(keys) => keys.iter().find_map(|key| unmet_list(args, key)),
+        Requirement::NonEmptyListsWhenSet(keys) => keys
+            .iter()
+            .filter(|key| args.contains_key(**key))
+            .find_map(|key| unmet_list(args, key)),
         Requirement::AnyKeyIntersects {
             keys,
             allowed,
@@ -501,19 +508,21 @@ attribute = "superuser"
     }
 
     #[test]
-    fn volatile_default_needs_a_function_list_and_a_mode() {
+    fn volatile_default_needs_a_mode_and_takes_an_optional_function_list() {
         let matcher = "volatile_default_table_rewrite";
         for mode in ["volatile", "unknown_volatility"] {
             let args = table(&format!("mode = \"{mode}\"\nfunctions = [\"random\"]"));
             assert_eq!(validate_matcher_args(matcher, &args), Ok(()), "{mode}");
+            let built_in_list = table(&format!("mode = \"{mode}\""));
+            assert_eq!(validate_matcher_args(matcher, &built_in_list), Ok(()), "{mode}");
         }
 
-        let no_functions = validate_matcher_args(matcher, &table(r#"mode = "volatile""#))
-            .expect_err("the volatile functions are required");
+        let mistyped_functions = validate_matcher_args(matcher, &table("mode = \"volatile\"\nfunctions = \"random\""))
+            .expect_err("a list that is not an array reads as empty");
         assert!(
-            no_functions.reason.contains("'functions'"),
+            mistyped_functions.reason.contains("'functions'"),
             "reason: {}",
-            no_functions.reason
+            mistyped_functions.reason
         );
         let empty_functions = validate_matcher_args(matcher, &table("mode = \"volatile\"\nfunctions = []"))
             .expect_err("an empty list has nothing to look for");

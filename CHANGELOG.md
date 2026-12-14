@@ -539,9 +539,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     error-severity findings; `--dry-run --audit` previews that check.
   - Connections do not use TLS: a URL with `sslmode=require`, `verify-ca` or `verify-full` fails
     immediately with a message saying so.
+- `[audit.migration]` in `scythe.toml` tells the migration rules about the server the migrations run
+  on (issues #333, #338, #339, #341). An unknown key, a value of the wrong type or a `pg_version`
+  outside 9 to 99 is a configuration error that names the key.
+  - `pg_version` (default 15) is the PostgreSQL major version. Below 11, SC-MIG25 reports every
+    non-`NULL` `ADD COLUMN ... DEFAULT`, because those versions rewrite the table whatever the
+    expression, and SC-MIG39 has nothing left to report. Below 12, SC-MIG26 reports a bare
+    `ALTER TYPE ... ADD VALUE` inside a transaction block, which PostgreSQL 11 and earlier reject, and
+    SC-MIG29 stays silent because `REINDEX CONCURRENTLY` does not exist. Below 14, SC-MIG31 stays silent
+    because `DETACH PARTITION ... CONCURRENTLY` does not exist.
+  - `lock_timeout_set_externally = true` silences SC-MIG20 for a project whose role, database or
+    connection sets `lock_timeout`.
+  - `stable_functions = [...]` adds functions to the non-volatile list that SC-MIG25 and SC-MIG39 read,
+    by name, whatever the schema and case; a qualified name (`public.tenant_slug`) matches on its
+    last segment, and an empty name or one with whitespace is an error naming the key.
+- `scythe audit --explain-locks <files>` lists the lock each DDL statement of PostgreSQL files takes,
+  what it blocks and whether it rewrites the table, without running any rule (issue #344). It reads each
+  file with the `migration_format` of its `[[sql]]` block, as the audit does, and `ADD COLUMN` without a
+  default, generated or identity clause reports no rewrite. Findings
+  of the migration rules in `--format json` and `--format sarif` carry `lock_mode`, `lock_blocks` and
+  `table_rewrite` as `properties`, and a rule message can use `{lock}` and `{blocks}` for any statement
+  the lock table knows. `scythe_lint::Finding` has a new `properties` field, and `StatementLock` a new
+  `rewrite` field.
 
 ### Changed
 
+- The messages of SC-MIG01, SC-MIG02, SC-MIG03, SC-MIG33 and SC-MIG34 name the lock the statement takes
+  and what it blocks, and those of SC-MIG09, SC-MIG14, SC-MIG15, SC-MIG24, SC-MIG25, SC-MIG37 and
+  SC-MIG39 read it from the lock table instead of repeating `ACCESS EXCLUSIVE`; SC-MIG26's message
+  has a `{problem}` placeholder for its two cases.
+- The volatile and non-volatile function lists of SC-MIG25 and SC-MIG39 are built into the
+  `volatile_default_table_rewrite` matcher, one source for both rules. `functions` and
+  `non_volatile_functions` in a rule's `matcher_args` are now optional and replace the built-in list
+  when set; a rule that sets `functions` to an empty list or a non-list is still rejected.
 - `scythe audit --list-rules` and `--explain` now also cover the parse rules audit
   emits, `SC-PARSE01` and `SC-PARSE04` (category `parse`), so the listing grows by
   those two rules. `SC-PARSE02` is not listed: audit never runs the analyzer.

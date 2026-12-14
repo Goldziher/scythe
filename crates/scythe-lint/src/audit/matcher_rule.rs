@@ -11,6 +11,7 @@ use crate::rule::LintRule;
 use crate::types::{LintContext, RuleCategory, Severity, Violation};
 
 use super::file_context::StatementScope;
+use super::lock_table::{StatementLock, locks_of, strongest_lock};
 use super::registry::{MatcherFn, MatcherHit, UnparsedMatcherFn};
 use super::spec::RuleSpec;
 use scythe_core::dialect::SqlDialect;
@@ -72,6 +73,32 @@ fn utf8_char_len(b: u8) -> usize {
     }
 }
 
+/// The placeholder that asks for the lock the statement takes.
+const LOCK_PLACEHOLDER: &str = "{lock}";
+
+/// The `lock` and `blocks` bindings for the strongest of `locks`; none for a
+/// statement that takes no lock the lock table knows.
+fn lock_bindings(locks: &[StatementLock]) -> Vec<(&'static str, String)> {
+    let Some(strongest) = strongest_lock(locks) else {
+        return Vec::new();
+    };
+    vec![
+        ("lock", strongest.mode.as_str().to_string()),
+        ("blocks", strongest.mode.blocks().to_string()),
+    ]
+}
+
+/// The locks of the statement `ctx` checks: the file context's, which also read
+/// the text of statements the parser does not fully read, or, without a file
+/// context, the parsed statement's.
+fn statement_locks(ctx: &LintContext<'_>) -> Vec<StatementLock> {
+    if ctx.file.state().is_some() {
+        ctx.file.locks().to_vec()
+    } else {
+        locks_of(ctx.stmt)
+    }
+}
+
 /// A `LintRule` backed by a TOML `RuleSpec` and a `MatcherFn`.
 pub struct MatcherRule {
     spec: RuleSpec,
@@ -110,12 +137,25 @@ impl MatcherRule {
         self
     }
 
-    fn violations(&self, hits: Vec<MatcherHit>) -> Vec<Violation> {
+    /// The violations of `hits`. A message that names `{lock}` gets the lock
+    /// the statement takes (`{lock}` and `{blocks}`, from `locks`) for each hit
+    /// whose matcher did not bind one itself.
+    fn violations(&self, hits: Vec<MatcherHit>, locks: impl FnOnce() -> Vec<StatementLock>) -> Vec<Violation> {
+        let defaults = if !hits.is_empty() && self.spec.message.contains(LOCK_PLACEHOLDER) {
+            lock_bindings(&locks())
+        } else {
+            Vec::new()
+        };
         hits.into_iter()
-            .map(|hit| Violation {
-                rule_id: Cow::Owned(self.spec.id.clone()),
-                message: render_template(&self.spec.message, &hit.bindings),
-                fix: None,
+            .map(|mut hit| {
+                for (key, value) in &defaults {
+                    hit.bindings.entry(key.to_string()).or_insert_with(|| value.clone());
+                }
+                Violation {
+                    rule_id: Cow::Owned(self.spec.id.clone()),
+                    message: render_template(&self.spec.message, &hit.bindings),
+                    fix: None,
+                }
             })
             .collect()
     }
@@ -159,13 +199,13 @@ impl LintRule for MatcherRule {
             return Vec::new();
         }
 
-        self.violations((self.matcher_fn)(ctx, &self.spec.matcher_args))
+        self.violations((self.matcher_fn)(ctx, &self.spec.matcher_args), || statement_locks(ctx))
     }
 
     fn check_unparsed_statement(&self, scope: StatementScope<'_>, dialect: SqlDialect) -> Vec<Violation> {
         match self.unparsed_fn {
             Some(unparsed_fn) if self.is_applicable_to(dialect) && !scope.is_inert() => {
-                self.violations(unparsed_fn(scope, &self.spec.matcher_args))
+                self.violations(unparsed_fn(scope, &self.spec.matcher_args), || scope.locks().to_vec())
             }
             _ => Vec::new(),
         }
@@ -464,5 +504,72 @@ mod tests {
         assert!(rule.description().contains("CWE-78"));
         assert_eq!(rule.default_severity(), Severity::Warn);
         assert_eq!(rule.category(), RuleCategory::Security);
+    }
+
+    fn check_message(message: &str, matcher: MatcherFn, sql: &str) -> Vec<String> {
+        let rule = MatcherRule::new(minimal_spec("SC-TEST09", message, Severity::Error), matcher);
+        let stmt = parse_stmt(sql);
+        let catalog = empty_catalog();
+        let analyzed = dummy_analyzed();
+        let annotations = dummy_annotations();
+        let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+        rule.check_query(&ctx)
+            .into_iter()
+            .map(|violation| violation.message)
+            .collect()
+    }
+
+    #[test]
+    fn a_message_that_names_the_lock_gets_the_lock_the_statement_takes() {
+        assert_eq!(
+            check_message(
+                "{func} takes {lock}, which {blocks}",
+                always_fires,
+                "ALTER TABLE accounts ADD COLUMN tier text"
+            ),
+            ["dangerous_fn takes ACCESS EXCLUSIVE, which blocks reads and writes"]
+        );
+        assert_eq!(
+            check_message(
+                "{func} takes {lock}",
+                always_fires,
+                "CREATE INDEX accounts_idx ON accounts (tier)"
+            ),
+            ["dangerous_fn takes SHARE"]
+        );
+    }
+
+    #[test]
+    fn a_lock_bound_by_the_matcher_is_not_replaced() {
+        fn binds_lock(_ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
+            vec![MatcherHit::with_binding("lock", "the earlier statement")]
+        }
+        assert_eq!(
+            check_message("holds {lock}", binds_lock, "ALTER TABLE accounts ADD COLUMN tier text"),
+            ["holds the earlier statement"]
+        );
+    }
+
+    #[test]
+    fn lock_bindings_name_the_strongest_lock_of_the_statement() {
+        let locks = locks_of(&parse_stmt(
+            "ALTER TABLE orders ADD CONSTRAINT orders_a_fk FOREIGN KEY (a_id) REFERENCES accounts (id)",
+        ));
+        assert_eq!(
+            lock_bindings(&locks),
+            [
+                ("lock", "SHARE ROW EXCLUSIVE".to_string()),
+                ("blocks", "blocks writes (reads still run)".to_string())
+            ]
+        );
+        assert!(lock_bindings(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_statement_without_a_known_lock_leaves_the_placeholder_alone() {
+        assert_eq!(
+            check_message("{func} takes {lock}", always_fires, "SELECT 1"),
+            ["dangerous_fn takes {lock}"]
+        );
     }
 }

@@ -74,6 +74,7 @@ mod tests {
             column: None,
             cwe: vec!["CWE-269".into()],
             source: None,
+            properties: Default::default(),
         }]
     }
 

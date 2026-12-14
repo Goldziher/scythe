@@ -211,6 +211,7 @@ pub(crate) mod test_support {
     use sqlparser::tokenizer::{Location, Token};
 
     use crate::audit::file_context::{FileContext, FileOptions, MigrationTransaction, StatementScope, StatementView};
+    use crate::audit::migration_settings::MigrationSettings;
     use crate::audit::registry::{MatcherFn, MatcherHit};
     use crate::types::LintContext;
 
@@ -369,6 +370,37 @@ pub(crate) mod test_support {
             file.scope(index),
             &toml::Table::new(),
         )
+    }
+
+    /// [`run_last_with_args`] for a file audited with the `[audit.migration]`
+    /// `settings`.
+    pub(crate) fn run_last_with_settings(
+        matcher: MatcherFn,
+        sql: &str,
+        args: &toml::Table,
+        settings: MigrationSettings,
+    ) -> Vec<MatcherHit> {
+        let (statements, starts) = parse_with_starts(sql);
+        let views: Vec<StatementView<'_>> = statements.iter().map(StatementView::Parsed).collect();
+        let options = FileOptions {
+            migration_transaction: MigrationTransaction::Disabled,
+            ..FileOptions::default()
+        }
+        .with_migration_settings(settings);
+        let file = FileContext::build(sql, options, &starts, &views);
+        let index = statements.len() - 1;
+        run_matcher(matcher, sql, &statements[index], &[], file.scope(index), args)
+    }
+
+    /// The file context of `snippets` (see [`build_file_with_unparsed`]) audited
+    /// with the `[audit.migration]` `settings`.
+    pub(crate) fn build_file_with_settings(snippets: &[&str], settings: MigrationSettings) -> FileContext {
+        let options = FileOptions {
+            migration_transaction: MigrationTransaction::Disabled,
+            ..FileOptions::default()
+        }
+        .with_migration_settings(settings);
+        build_file_with_unparsed_as(snippets, options)
     }
 
     /// Run `matcher` on the last of `snippets`, which must parse, with the file

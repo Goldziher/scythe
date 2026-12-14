@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:e5a15161ee4e7c43c53f9f30867195d7d89bfe18c5294eb06eef0c8c52481c51
-Source-Hash: blake3:94f85a719cf55ed1bbade534c08600ace1435502b5d894ced00a943c52c97c61
+Content-Hash: blake3:d681cb82568f20d092c93163ecf271578bbf8057cb391d513265417c8e476ef6
+Source-Hash: blake3:8f1d35b40835c8b515a5a45594cf7fd32b21b5525c81cad286a998a99ddf454d
 Schema-Version: v1
 -->
 
@@ -93,6 +93,7 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 | `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0; includes the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
 | `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0; accepts the ids `--list-rules` shows |
+| `--explain-locks` | false | Print the lock each DDL statement of the explicit PostgreSQL file(s) takes, what it blocks and whether it rewrites the table, then exit 0; runs no rule |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 | `-o, --output` | stdout | Write reporter output to a file |

@@ -268,6 +268,7 @@ fn unanalysable_policy_finding(spec: &CheckSpec, policy: &str, table: &str, deta
         column: None,
         cwe: Vec::new(),
         source: Some("inspect".to_string()),
+        properties: Default::default(),
     }
 }
 
@@ -414,6 +415,7 @@ async fn run_check_statements(
             column: None,
             cwe: spec.cwe.clone(),
             source: Some("inspect".to_string()),
+            properties: Default::default(),
         };
 
         pairs.push((finding, bindings));
