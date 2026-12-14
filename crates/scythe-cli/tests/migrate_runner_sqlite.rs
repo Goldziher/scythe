@@ -527,6 +527,27 @@ fn attach_runs_and_the_attached_database_is_usable_by_later_statements() {
 }
 
 #[test]
+fn a_trigger_body_runs_as_one_statement() {
+    let fx = Fixture::new();
+    fx.write(
+        "001_trigger.sql",
+        "CREATE TABLE accounts (id integer);\nCREATE TABLE audit (account_id integer, kind text);\n\
+         CREATE TRIGGER audit_insert AFTER INSERT ON accounts BEGIN\n  \
+         INSERT INTO audit VALUES (new.id, CASE WHEN new.id > 0 THEN 'positive' ELSE 'other' END);\n\
+         END;\nINSERT INTO accounts VALUES (3);\n",
+    );
+
+    fx.run(&["apply"]).success();
+
+    assert_eq!(fx.history_versions(), "001_trigger.sql");
+    let kind: String = Connection::open(fx.database())
+        .unwrap()
+        .query_row("SELECT kind FROM audit WHERE account_id = 3", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kind, "positive");
+}
+
+#[test]
 fn a_history_table_in_an_attached_database_is_refused() {
     let fx = Fixture::new();
     fx.write("001_a.sql", "CREATE TABLE a (id integer);");

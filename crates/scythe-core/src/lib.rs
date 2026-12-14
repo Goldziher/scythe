@@ -7,6 +7,7 @@ pub mod maintenance;
 pub mod migration;
 pub mod parser;
 pub mod sql_scan;
+pub mod sql_split;
 pub mod variants;
 
 pub use dialect::SqlDialect;

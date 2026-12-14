@@ -245,14 +245,15 @@ pub fn baseline_targets<'a>(plan: &Plan<'a>, through: Option<&str>) -> Result<Ve
     Ok(targets)
 }
 
-/// Split a file into statements and resolve how it runs. `engine_needs_autocommit`
+/// Split a file into statements under the engine's `dialect` and resolve how it runs. `engine_needs_autocommit`
 /// flags the statements the engine cannot run in a transaction on top of the ones
 /// [`transaction_mode`] already recognizes.
 pub fn prepare<'a>(
     file: &'a MigrationFile,
+    dialect: &SqlDialect,
     engine_needs_autocommit: impl Fn(&SqlStatement) -> bool,
 ) -> Result<Prepared<'a>, String> {
-    let statements = split_statements(&file.sql).map_err(|error| format!("{}: {error}", file.version))?;
+    let statements = split_statements(&file.sql, dialect).map_err(|error| format!("{}: {error}", file.version))?;
     let mode = match transaction_mode(&file.sql, &statements) {
         TransactionMode::Transactional => statements
             .iter()
@@ -465,7 +466,12 @@ mod tests {
 
     #[test]
     fn prepare_names_the_file_when_the_sql_cannot_be_tokenized() {
-        let error = prepare(&file("003_bad.sql", "SELECT 'unterminated"), |_| false).unwrap_err();
+        let error = prepare(
+            &file("003_bad.sql", "SELECT 'unterminated"),
+            &SqlDialect::PostgreSQL,
+            |_| false,
+        )
+        .unwrap_err();
         assert!(error.starts_with("003_bad.sql: cannot tokenize SQL"), "{error}");
     }
 
@@ -474,9 +480,12 @@ mod tests {
         let plain = file("001.sql", "CREATE TABLE a (id int);");
         let concurrent = file("002.sql", "CREATE INDEX CONCURRENTLY a_idx ON a (id);");
 
-        assert_eq!(prepare(&plain, |_| false).unwrap().mode, TransactionMode::Transactional);
+        assert_eq!(
+            prepare(&plain, &SqlDialect::PostgreSQL, |_| false).unwrap().mode,
+            TransactionMode::Transactional
+        );
         assert!(matches!(
-            prepare(&concurrent, |_| false).unwrap().mode,
+            prepare(&concurrent, &SqlDialect::PostgreSQL, |_| false).unwrap().mode,
             TransactionMode::Standalone(_)
         ));
     }
@@ -484,7 +493,10 @@ mod tests {
     #[test]
     fn prepare_runs_a_file_standalone_when_the_engine_flags_a_statement() {
         let flagged = file("001.sql", "CREATE TABLE a (id int);\nSELECT 'engine';");
-        let prepared = prepare(&flagged, |statement| statement.text.contains("'engine'")).unwrap();
+        let prepared = prepare(&flagged, &SqlDialect::PostgreSQL, |statement| {
+            statement.text.contains("'engine'")
+        })
+        .unwrap();
         assert_eq!(
             prepared.mode,
             TransactionMode::Standalone(StandaloneReason::Statement { line: 2 })
@@ -492,7 +504,7 @@ mod tests {
 
         let header = file("002.sql", "-- scythe:no-transaction\nSELECT 'engine';");
         assert_eq!(
-            prepare(&header, |_| true).unwrap().mode,
+            prepare(&header, &SqlDialect::PostgreSQL, |_| true).unwrap().mode,
             TransactionMode::Standalone(StandaloneReason::Header)
         );
     }
@@ -509,11 +521,14 @@ mod tests {
 
         assert!(!files[0].sql.starts_with('\u{feff}'));
         assert_eq!(
-            prepare(&files[0], |_| false).unwrap().mode,
+            prepare(&files[0], &SqlDialect::PostgreSQL, |_| false).unwrap().mode,
             TransactionMode::Standalone(super::super::split::StandaloneReason::Header)
         );
         assert_eq!(
-            prepare(&files[1], |_| false).unwrap().statements[0].text,
+            prepare(&files[1], &SqlDialect::PostgreSQL, |_| false)
+                .unwrap()
+                .statements[0]
+                .text,
             "CREATE TABLE a (id int)"
         );
     }

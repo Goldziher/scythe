@@ -10,6 +10,8 @@
 //!   the hand-written gate enforced, including the three known-safe
 //!   `format(...)` revocations emitted by the schema ACL preservation step.
 
+use scythe_core::SqlDialect;
+use scythe_core::sql_scan::{SqlSpanKind, tokenize_sql};
 use serde_json::Value;
 
 /// A routine statement whose body must be inspected recursively.
@@ -282,33 +284,34 @@ fn normalize_upper(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
 }
 
-/// Concatenate the contents of every single-quoted literal, exactly as the
-/// hand-written gate did, so a statement assembled across tokens is visible.
+/// Concatenate the contents of every string literal (single-quoted or
+/// dollar-quoted) of `value` under PostgreSQL's lexical rules, so a statement
+/// assembled across tokens is visible. Quotes and comment text outside a
+/// literal contribute nothing.
 fn static_literals(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut result = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\'' {
-            i += 1;
-            continue;
+    let literals: Vec<String> = tokenize_sql(value, SqlDialect::PostgreSQL)
+        .into_iter()
+        .filter_map(|(kind, text)| literal_contents(kind, &text))
+        .collect();
+    literals.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// The text between the delimiters of a string literal span, with `''` read as
+// one quote; `None` for every other span. A missing closing delimiter leaves
+// the contents running to the end of the span.
+fn literal_contents(kind: SqlSpanKind, text: &str) -> Option<String> {
+    match kind {
+        SqlSpanKind::SingleQuoted => {
+            let inner = text.strip_prefix('\'')?;
+            Some(inner.strip_suffix('\'').unwrap_or(inner).replace("''", "'"))
         }
-        i += 1;
-        while i < bytes.len() {
-            if bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                result.push('\'');
-                i += 2;
-            } else if bytes[i] == b'\'' {
-                i += 1;
-                break;
-            } else {
-                result.push(bytes[i] as char);
-                i += 1;
-            }
+        SqlSpanKind::DollarQuoted => {
+            let delimiter = &text[..text[1..].find('$')? + 2];
+            let inner = &text[delimiter.len()..];
+            Some(inner.strip_suffix(delimiter).unwrap_or(inner).to_string())
         }
-        result.push(' ');
+        _ => None,
     }
-    result.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn is_single_format_call(raw_upper: &str) -> bool {
@@ -514,6 +517,23 @@ mod tests {
                 assert_eq!(spec.body, " BEGIN NULL; END ");
             }
             other => panic!("expected routine, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn static_literals_joins_the_contents_of_every_string_literal() {
+        let cases = [
+            ("'CREATE ' || 'ROLE x'", "CREATE ROLE x"),
+            ("'it''s' || ' fine'", "it's fine"),
+            ("E'a\\'b' || 'c'", "a\\'b c"),
+            ("$$GRANT x$$ || $t$ TO y $t$", "GRANT x TO y"),
+            ("'a' -- 'hidden'\n || /* 'hidden' */ 'b'", "a b"),
+            ("\"quoted 'name'\" || 'c'", "c"),
+            ("'unterminated", "unterminated"),
+            ("no_literals(1)", ""),
+        ];
+        for (expression, expected) in cases {
+            assert_eq!(static_literals(expression), expected, "{expression}");
         }
     }
 

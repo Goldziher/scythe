@@ -350,8 +350,9 @@ async fn preview_apply(session: &impl Engine, files: &[MigrationFile], gate: &Ga
         return Ok(Outcome::Clean);
     }
     println!("would apply {} migration(s):", pending.len());
+    let project_dialect = gate.engine.dialect();
     for file in pending {
-        let prepared = prepare(file, |statement| session.needs_autocommit(statement))?;
+        let prepared = prepare(file, &project_dialect, |statement| session.needs_autocommit(statement))?;
         println!("  {}  ({})", file.version, session.describe_mode(&prepared.mode));
     }
     Ok(Outcome::Clean)
@@ -365,10 +366,11 @@ async fn apply(session: &impl Engine, files: &[MigrationFile], gate: &Gate<'_>) 
         return Ok(outcome);
     }
 
+    let project_dialect = gate.engine.dialect();
     let prepared = plan
         .pending()
         .into_iter()
-        .map(|file| prepare(file, |statement| session.needs_autocommit(statement)))
+        .map(|file| prepare(file, &project_dialect, |statement| session.needs_autocommit(statement)))
         .collect::<Result<Vec<_>, _>>()?;
     if prepared.is_empty() {
         println!("nothing to apply");

@@ -283,10 +283,12 @@ Use `apply --audit` to review the pending migrations in the same step, or run
 - PostgreSQL connections do not use TLS: a URL with `sslmode=require`,
   `verify-ca` or `verify-full` is rejected before connecting. Use `disable` or
   `prefer`, or a TLS-terminating tunnel or proxy.
-- Statements are split with PostgreSQL's lexer on every engine for now, so MySQL
-  `#` comments and backslash escapes, `DELIMITER`, stored-program bodies and
-  SQLite `CREATE TRIGGER ... BEGIN ... END` bodies are not split reliably: put
-  such statements in a file of their own or use plain statements.
+- Statements are split with the engine's lexer, so MySQL `#` comments and
+  backslash escapes and `CREATE TRIGGER ... BEGIN ... END` bodies stay whole. The
+  MySQL client's `DELIMITER` command is not SQL and is not supported, and a
+  stored procedure or function body (`BEGIN ... END` outside a trigger) is split
+  at its semicolons: put such a routine in a file of its own written as one
+  statement the server accepts, or create it outside the runner.
 - Migrations are forward only: there is no rollback command.
 - Order is checked against the file order, not against `applied_at`: a pending
   file before the latest applied one is refused unless `--allow-out-of-order`.
