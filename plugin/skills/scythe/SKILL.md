@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:b03b3b94b47e77765fe500e2f064c21d19f739293a63d4021c8576b43b0d01ad
-Source-Hash: blake3:f08437b16fb8d65b2f94e5e2a73961306479373ecb66fe8c53f68b1c58c47cc9
+Content-Hash: blake3:78cbcd3ab6ee2269adae19a29f87ad548d5b77ccb074aa1f9c69d167a6ed3a03
+Source-Hash: blake3:94f85a719cf55ed1bbade534c08600ace1435502b5d894ced00a943c52c97c61
 Schema-Version: v1
 -->
 
@@ -75,12 +75,13 @@ scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
 scythe snapshot [-o path] [--check]            # Live schema as a replayable DDL file
 scythe fmt [--config <path>] [--check] [--exclude <glob>] [files] # Format SQL files
+scythe migrate apply|status|baseline|verify    # Run and track PostgreSQL migrations
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```
 
 | Flag | Commands | Description |
 |------|----------|-------------|
-| `-c, --config` | all except migrate | Path to config file (default: `scythe.toml`) |
+| `-c, --config` | all except `migrate [sqlc_config]` | Path to config file (default: `scythe.toml`) |
 | `--fix` | lint | Auto-fix violations |
 | `--exclude <glob>` | fmt | Leave matching files untouched; repeatable, adds to `[fmt] exclude` |
 | `--strict` | generate | Run the `check` query rules before writing anything; exit 2 on error-severity findings (also `strict = true` under `[scythe]`) |
@@ -92,6 +93,8 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL only, no TLS) |
+| `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |
 | `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` (alias `compact`); see [Output formats](references/cli-reference.md#output-formats) |

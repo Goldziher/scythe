@@ -750,8 +750,12 @@ pub(crate) fn audit_explicit_files(
     }
     let contents = files
         .iter()
-        .map(|path| std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e)))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|path| {
+            let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+            // A leading byte-order mark is not SQL; PostgreSQL clients skip it.
+            Ok(raw.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(raw))
+        })
+        .collect::<Result<Vec<String>, String>>()?;
     let fragments = collect_explicit_fragments(files, &contents, sql_dialect);
     let run = AuditRun {
         dialect: sql_dialect,
@@ -2257,5 +2261,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("SC-MIG22", Some(2)), ("SC-MIG22", Some(2))]
         );
+    }
+
+    #[test]
+    fn explicit_files_with_a_leading_byte_order_mark_are_audited_from_line_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("001_role.sql");
+        std::fs::write(&file, "\u{feff}CREATE ROLE r LOGIN PASSWORD 'x';").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let missing_config = dir.path().join("scythe.toml").to_string_lossy().into_owned();
+
+        let findings = audit_explicit_files(std::slice::from_ref(&path), "postgres", false, &missing_config).unwrap();
+
+        let found: Vec<(&str, &str, Option<usize>)> = findings
+            .iter()
+            .map(|finding| (finding.file.as_str(), finding.rule_id.as_str(), finding.line))
+            .collect();
+        assert_eq!(found, vec![(path.as_str(), "SC-SEC05", Some(1))]);
     }
 }

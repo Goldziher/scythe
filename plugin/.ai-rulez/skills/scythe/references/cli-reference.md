@@ -193,17 +193,21 @@ finding) is attributed to `<unknown>`, and `github` emits it as a run-level anno
 
 ### migrate
 
-Convert a sqlc project to scythe format.
+Apply and track database migrations (PostgreSQL), or convert a sqlc project.
 
 ```bash
-scythe migrate [sqlc_config]
+scythe migrate apply [--dry-run] [--audit] [--allow-out-of-order]  # Run pending files
+scythe migrate status [--format json]   # applied / baselined / pending / changed / missing
+scythe migrate baseline [VERSION]       # Record files as applied without running them
+scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs files on disk
+scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Reads sqlc config (v1 or v2), converts annotations, generates `scythe.toml`.
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. No TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected.
 
 ## Exit Codes
 
-`check`, `lint`, `audit`, `inspect` and `snapshot --check` separate "your SQL has problems" from "scythe
+`check`, `lint`, `audit`, `inspect`, `snapshot --check` and `migrate` separate "your SQL has problems" from "scythe
 could not run", because CI needs to tell them apart: a findings failure is the
 tool working, while an operational failure means the check never happened and
 must not be mistaken for a clean run.
@@ -212,10 +216,9 @@ must not be mistaken for a clean run.
 |------|---------|
 | 0 | Success -- no error-severity findings, or `--exit-zero` was passed |
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
-| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`), or a stale file under `snapshot --check` |
+| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); a stale file under `snapshot --check`; applied-migration drift, out-of-order file or `--audit` findings (`migrate`) |
 
-`--exit-zero` collapses 2 to 0 for the commands that have it; `snapshot` has no
-`--exit-zero`, so a stale `snapshot --check` always exits 2. It does not affect 1: an operational failure is
+`--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `snapshot` and `migrate` have no such flag, so a stale `snapshot --check` always exits 2. It does not affect 1: an operational failure is
 still a failure.
 
 ## Examples
@@ -232,6 +235,8 @@ scythe audit --explain SC-SEC01          # Why a rule exists, and its CWE refs
 scythe inspect "$DB_URL"                 # Operational health of a live database
 scythe fmt --check                       # CI formatting check
 scythe fmt --diff                        # Preview formatting changes
+scythe migrate apply --dry-run           # Preview pending migrations
+scythe migrate verify                    # Detect edited applied migrations
 scythe migrate sqlc.yaml                 # Migrate from sqlc
 ```
 

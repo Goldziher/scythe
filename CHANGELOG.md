@@ -535,6 +535,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - User checks (`[[inspect.check]]` and `extra_rules`) are validated for unknown
   `params`, `analyzer`, `source` and `requires_extension` names when the
   registry loads, not when a database is inspected (issue #350, issue #352).
+- `scythe migrate apply | status | baseline | verify` runs the migration files of a `[[sql]]` block
+  (its `schema` globs, in their resolved order) against PostgreSQL (issue #360). Applied files are
+  recorded in a history table (`scythe_schema_migrations`, `--table` to change it) with a SHA-256
+  checksum, the apply time and the execution time; `apply` refuses, and `verify` exits 2, when an
+  applied file changed or went missing. Each file runs in one transaction together with its history
+  row, except files with a `-- scythe:no-transaction` header or a statement PostgreSQL cannot run in
+  a transaction (`CREATE INDEX CONCURRENTLY`, `VACUUM`, ...), which run statement by statement. A
+  failing statement rolls the file back and is reported with file, line and statement. A
+  session-level advisory lock, keyed by the history table, keeps concurrent runners apart
+  (`--lock-timeout`). `baseline [VERSION]` records existing files without running them, and
+  `apply --dry-run` prints the plan; neither dry run takes the lock. A non-transactional file that
+  leaves an explicit `BEGIN` open is refused instead of being rolled back at disconnect. Other engines are rejected with a clear error.
+  `scythe migrate [SQLC_CONFIG]` still converts a sqlc project.
+  - The history table is resolved once to a schema-qualified name (the current schema when
+    `--table` has none), and session settings a file changes (`search_path`, role, ...) are reset
+    after each file.
+  - Statements are split on semicolons outside strings, comments, dollar-quoted bodies,
+    parentheses (`CREATE RULE ... DO ALSO (a; b)`) and `BEGIN ATOMIC ... END` function bodies.
+    Statements that cannot run in a transaction are recognized from the statement's words, so
+    comments between keywords do not matter, and now include `END`/`ABORT`, `PREPARE TRANSACTION`,
+    `REINDEX DATABASE|SYSTEM`, a bare `CLUSTER`, `DISCARD ALL`, subscriptions and
+    `ALTER DATABASE ... SET TABLESPACE`.
+  - A leading byte-order mark is removed before the header is detected and the file runs.
+  - `apply` and `verify` refuse (exit 2) a pending file that sorts before the latest applied one,
+    unless `--allow-out-of-order` is given.
+  - `status --format json` prints the plan as JSON (`human` is the default).
+  - `apply --audit` runs `scythe audit` over the pending files first and refuses (exit 2) on
+    error-severity findings; `--dry-run --audit` previews that check.
+  - Connections do not use TLS: a URL with `sslmode=require`, `verify-ca` or `verify-full` fails
+    immediately with a message saying so.
 
 ### Changed
 

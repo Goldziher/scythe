@@ -1,0 +1,589 @@
+//! `scythe migrate apply|status|baseline|verify` -- run the migration files of
+//! a `[[sql]]` block against a PostgreSQL database.
+//!
+//! The files are the block's `schema` globs, resolved in the order every other
+//! command reads them. Each applied file is recorded in a history table with
+//! its SHA-256 checksum; a file edited after it was applied is refused by
+//! `apply` and reported by `verify`.
+//!
+//! Exit codes: 0 success, 1 operational failure (including a failed
+//! migration), 2 refused: history drift (an applied file changed or went
+//! missing for `verify`; a changed file for `apply` and `baseline`), a pending
+//! file that sorts before the latest applied one (`apply`, `verify`; allowed
+//! with `--allow-out-of-order`) or `apply --audit` findings.
+
+mod plan;
+mod postgres;
+mod split;
+
+use std::future::Future;
+use std::path::Path;
+use std::time::Duration;
+
+use scythe_inspect::parse_inspect_section;
+use serde::Deserialize;
+
+use scythe_lint::reporters::{Finding, Format};
+use scythe_lint::{Severity, emit_findings};
+
+use super::audit::audit_explicit_files;
+use super::inspect::resolve_url;
+use super::shared::{config_dir, engine_to_sqruff_dialect, resolve_globs};
+use plan::{
+    MigrationFile, MigrationState, Plan, baseline_targets, build_plan, load_migrations, prepare, render_plan,
+    render_plan_json, short_checksum,
+};
+use postgres::Session;
+
+/// History table used when `--table` is not given.
+pub const DEFAULT_TABLE: &str = "scythe_schema_migrations";
+
+/// Lock wait used when `--lock-timeout` is not given, in seconds.
+pub const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 30;
+
+// sqruff dialect name every PostgreSQL engine alias normalizes to.
+const POSTGRES_DIALECT: &str = "postgres";
+
+// Tool name and version the `--audit` findings are reported under.
+const AUDIT_TOOL_NAME: &str = "scythe-audit";
+const AUDIT_TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+type BoxError = Box<dyn std::error::Error>;
+
+/// Output format of `scythe migrate status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFormat {
+    /// One line per migration.
+    Human,
+    /// One JSON document.
+    Json,
+}
+
+impl StatusFormat {
+    /// Parse a `--format` value (`human` or `json`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "human" => Ok(Self::Human),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("unknown --format '{raw}' (expected human|json)")),
+        }
+    }
+}
+
+/// What `scythe migrate` should do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrateAction {
+    /// Run pending files; with `dry_run`, only print them.
+    Apply {
+        /// Print the plan without running it.
+        dry_run: bool,
+        /// Run pending files that sort before the latest applied one.
+        allow_out_of_order: bool,
+        /// Audit the pending files first and refuse on error-severity findings.
+        audit: bool,
+    },
+    /// List every file with its state.
+    Status {
+        /// Output format.
+        format: StatusFormat,
+    },
+    /// Record pending files (up to `through`, else all) without running them.
+    Baseline {
+        /// Last version to record; every pending file when `None`.
+        through: Option<String>,
+        /// Print the targets without recording them.
+        dry_run: bool,
+    },
+    /// Compare applied checksums with the files on disk.
+    Verify {
+        /// Do not treat a pending file before the latest applied one as drift.
+        allow_out_of_order: bool,
+    },
+}
+
+/// Inputs to [`run_migrate_runner`]. Mirrors the clap `MigrateCommand` shape.
+pub struct RunMigrateOpts {
+    /// Path to `scythe.toml`.
+    pub config_path: String,
+    /// `[[sql]]` block name; required when the config has several.
+    pub block: Option<String>,
+    /// Explicit database URL.
+    pub database_url: Option<String>,
+    /// History table name, optionally schema-qualified.
+    pub table: String,
+    /// Seconds to wait for the advisory lock.
+    pub lock_timeout_secs: u64,
+    /// The subcommand.
+    pub action: MigrateAction,
+}
+
+/// How a run ended when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The command did what was asked.
+    Clean,
+    /// The command refused to continue: drift, an out-of-order file or audit findings.
+    Refused,
+}
+
+impl Outcome {
+    /// Process exit code for this outcome.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Clean => 0,
+            Self::Refused => 2,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MigrateConfig {
+    #[serde(default)]
+    sql: Vec<MigrateSqlBlock>,
+}
+
+#[derive(Deserialize)]
+struct MigrateSqlBlock {
+    name: String,
+    engine: String,
+    schema: Vec<String>,
+}
+
+struct Project {
+    files: Vec<MigrationFile>,
+    database_url: String,
+}
+
+/// Run a `scythe migrate` subcommand. The caller exits with
+/// [`Outcome::exit_code`].
+pub fn run_migrate_runner(opts: RunMigrateOpts) -> Result<Outcome, BoxError> {
+    let project = load_project(&opts)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(execute(&opts, &project))
+}
+
+fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
+    validate_table_name(&opts.table)?;
+    let config = read_config(&opts.config_path)?;
+    let block = select_block(&config, opts.block.as_deref())?;
+    ensure_supported_engine(block)?;
+
+    let paths = resolve_globs(
+        &block.schema,
+        config_dir(&opts.config_path),
+        &format!("[{}] schema", block.name),
+    )?;
+    let files = load_migrations(&paths)?;
+
+    let config_url = parse_inspect_section(Path::new(&opts.config_path))
+        .map_err(|error| format!("could not parse [inspect] config: {error}"))?
+        .and_then(|inspect| inspect.database_url);
+    let database_url = resolve_url(opts.database_url.as_deref(), config_url.as_deref())?;
+    Ok(Project { files, database_url })
+}
+
+fn read_config(config_path: &str) -> Result<MigrateConfig, String> {
+    let text = std::fs::read_to_string(config_path)
+        .map_err(|error| format!("failed to read config '{config_path}': {error}"))?;
+    toml::from_str(&text).map_err(|error| format!("failed to parse config '{config_path}': {error}"))
+}
+
+fn select_block<'a>(config: &'a MigrateConfig, name: Option<&str>) -> Result<&'a MigrateSqlBlock, String> {
+    let names = || {
+        config
+            .sql
+            .iter()
+            .map(|block| block.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (name, config.sql.as_slice()) {
+        (_, []) => Err("config has no [[sql]] blocks".to_string()),
+        (Some(wanted), blocks) => blocks
+            .iter()
+            .find(|block| block.name == wanted)
+            .ok_or_else(|| format!("no [[sql]] block named `{wanted}` (available: {})", names())),
+        (None, [only]) => Ok(only),
+        (None, _) => Err(format!(
+            "config has several [[sql]] blocks; choose one with --name (available: {})",
+            names()
+        )),
+    }
+}
+
+fn ensure_supported_engine(block: &MigrateSqlBlock) -> Result<(), String> {
+    if engine_to_sqruff_dialect(&block.engine.to_ascii_lowercase()) == POSTGRES_DIALECT {
+        return Ok(());
+    }
+    Err(format!(
+        "scythe migrate does not support engine `{}` of [[sql]] block `{}`; supported engine: postgresql \
+         (aliases: postgres, pg)",
+        block.engine, block.name
+    ))
+}
+
+// Accept `name` or `schema.name` made of plain identifier characters, since
+// the value is spliced into SQL.
+fn validate_table_name(table: &str) -> Result<(), String> {
+    let is_identifier = |part: &str| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let parts: Vec<&str> = table.split('.').collect();
+    if (1..=2).contains(&parts.len()) && parts.iter().all(|part| is_identifier(part)) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid --table `{table}`: expected `name` or `schema.name` using letters, digits and underscores"
+    ))
+}
+
+async fn execute(opts: &RunMigrateOpts, project: &Project) -> Result<Outcome, BoxError> {
+    let session = Session::connect(&project.database_url, &opts.table).await?;
+    let lock_timeout = Duration::from_secs(opts.lock_timeout_secs);
+    let files = project.files.as_slice();
+    match &opts.action {
+        MigrateAction::Status { format } => status(&session, files, *format).await,
+        MigrateAction::Verify { allow_out_of_order } => verify(&session, files, *allow_out_of_order).await,
+        MigrateAction::Apply {
+            dry_run: true,
+            allow_out_of_order,
+            audit,
+        } => {
+            let gate = Gate::new(*allow_out_of_order, *audit, &opts.config_path);
+            preview_apply(&session, files, &gate).await
+        }
+        MigrateAction::Apply {
+            dry_run: false,
+            allow_out_of_order,
+            audit,
+        } => {
+            let gate = Gate::new(*allow_out_of_order, *audit, &opts.config_path);
+            with_lock(&session, lock_timeout, apply(&session, files, &gate)).await
+        }
+        MigrateAction::Baseline { through, dry_run: true } => baseline(&session, files, through.as_deref(), true).await,
+        MigrateAction::Baseline {
+            through,
+            dry_run: false,
+        } => {
+            with_lock(
+                &session,
+                lock_timeout,
+                baseline(&session, files, through.as_deref(), false),
+            )
+            .await
+        }
+    }
+}
+
+async fn with_lock<T>(
+    session: &Session,
+    timeout: Duration,
+    work: impl Future<Output = Result<T, BoxError>>,
+) -> Result<T, BoxError> {
+    session.lock(timeout).await?;
+    let result = work.await;
+    session.unlock().await;
+    result
+}
+
+async fn status(session: &Session, files: &[MigrationFile], format: StatusFormat) -> Result<Outcome, BoxError> {
+    let applied = session.applied().await?;
+    let plan = build_plan(files, &applied);
+    match format {
+        StatusFormat::Human => print_plan(&plan),
+        StatusFormat::Json => println!("{}", serde_json::to_string_pretty(&render_plan_json(&plan))?),
+    }
+    Ok(Outcome::Clean)
+}
+
+async fn verify(session: &Session, files: &[MigrationFile], allow_out_of_order: bool) -> Result<Outcome, BoxError> {
+    let applied = session.applied().await?;
+    let plan = build_plan(files, &applied);
+    report_changed(&plan);
+    report_missing(&plan, "error");
+    let out_of_order = refuse_out_of_order(&plan, allow_out_of_order);
+    if !plan.changed().is_empty() || !plan.missing.is_empty() || out_of_order {
+        return Ok(Outcome::Refused);
+    }
+    let verified = plan.entries.len() - plan.pending().len();
+    println!(
+        "verified {verified} applied migration(s); {} pending",
+        plan.pending().len()
+    );
+    Ok(Outcome::Clean)
+}
+
+async fn preview_apply(session: &Session, files: &[MigrationFile], gate: &Gate<'_>) -> Result<Outcome, BoxError> {
+    let applied = session.applied().await?;
+    let plan = build_plan(files, &applied);
+    if let Some(outcome) = gate.check(&plan)? {
+        return Ok(outcome);
+    }
+    let pending = plan.pending();
+    if pending.is_empty() {
+        println!("nothing to apply");
+        return Ok(Outcome::Clean);
+    }
+    println!("would apply {} migration(s):", pending.len());
+    for file in pending {
+        println!("  {}  ({})", file.version, prepare(file)?.mode.describe());
+    }
+    Ok(Outcome::Clean)
+}
+
+async fn apply(session: &Session, files: &[MigrationFile], gate: &Gate<'_>) -> Result<Outcome, BoxError> {
+    session.ensure_table().await?;
+    let applied = session.applied().await?;
+    let plan = build_plan(files, &applied);
+    if let Some(outcome) = gate.check(&plan)? {
+        return Ok(outcome);
+    }
+
+    let prepared = plan.pending().into_iter().map(prepare).collect::<Result<Vec<_>, _>>()?;
+    if prepared.is_empty() {
+        println!("nothing to apply");
+        return Ok(Outcome::Clean);
+    }
+    for migration in &prepared {
+        println!("applying {}  ({})", migration.file.version, migration.mode.describe());
+        let elapsed_ms = session.apply(migration).await?;
+        println!("  done in {elapsed_ms} ms");
+    }
+    println!("applied {} migration(s)", prepared.len());
+    Ok(Outcome::Clean)
+}
+
+async fn baseline(
+    session: &Session,
+    files: &[MigrationFile],
+    through: Option<&str>,
+    dry_run: bool,
+) -> Result<Outcome, BoxError> {
+    if !dry_run {
+        session.ensure_table().await?;
+    }
+    let applied = session.applied().await?;
+    let plan = build_plan(files, &applied);
+    if refuse_changed(&plan) {
+        return Ok(Outcome::Refused);
+    }
+    let targets = baseline_targets(&plan, through)?;
+    if targets.is_empty() {
+        println!("nothing to baseline");
+        return Ok(Outcome::Clean);
+    }
+    let verb = if dry_run { "would baseline" } else { "baselining" };
+    for file in &targets {
+        println!("{verb} {}", file.version);
+    }
+    if !dry_run {
+        session.baseline(&targets).await?;
+        println!("baselined {} migration(s)", targets.len());
+    }
+    Ok(Outcome::Clean)
+}
+
+fn print_plan(plan: &Plan<'_>) {
+    let rendered = render_plan(plan);
+    if rendered.is_empty() {
+        println!("no migration files");
+    } else {
+        println!("{rendered}");
+    }
+}
+
+fn report_changed(plan: &Plan<'_>) {
+    for entry in plan.changed() {
+        if let MigrationState::Changed { recorded } = &entry.state {
+            eprintln!(
+                "error: {} changed after it was applied (recorded checksum {}, file is {})",
+                entry.file.version,
+                short_checksum(recorded),
+                short_checksum(&entry.file.checksum)
+            );
+        }
+    }
+}
+
+fn report_missing(plan: &Plan<'_>, level: &str) {
+    for row in &plan.missing {
+        eprintln!(
+            "{level}: {} is recorded as applied but no configured file has that name",
+            row.version
+        );
+    }
+}
+
+// The checks `apply` and `apply --dry-run` pass before anything runs.
+struct Gate<'a> {
+    allow_out_of_order: bool,
+    audit: bool,
+    config_path: &'a str,
+}
+
+impl<'a> Gate<'a> {
+    fn new(allow_out_of_order: bool, audit: bool, config_path: &'a str) -> Self {
+        Self {
+            allow_out_of_order,
+            audit,
+            config_path,
+        }
+    }
+
+    // `Some(outcome)` when the run must stop before applying anything.
+    fn check(&self, plan: &Plan<'_>) -> Result<Option<Outcome>, BoxError> {
+        if refuse_changed(plan) || refuse_out_of_order(plan, self.allow_out_of_order) {
+            return Ok(Some(Outcome::Refused));
+        }
+        report_missing(plan, "warning");
+        if self.audit && !audit_passes(&plan.pending(), self.config_path)? {
+            return Ok(Some(Outcome::Refused));
+        }
+        Ok(None)
+    }
+}
+
+// Audit the pending files with `scythe audit`'s rules (PostgreSQL dialect,
+// the config's `[lint]` and `[audit]` settings) and report whether none has
+// an error-severity finding. Only those findings are printed.
+fn audit_passes(pending: &[&MigrationFile], config_path: &str) -> Result<bool, BoxError> {
+    if pending.is_empty() {
+        return Ok(true);
+    }
+    let paths: Vec<String> = pending.iter().map(|file| file.path.display().to_string()).collect();
+    let blocking: Vec<Finding> = audit_explicit_files(&paths, POSTGRES_DIALECT, false, config_path)?
+        .into_iter()
+        .filter(|finding| finding.severity == Severity::Error)
+        .collect();
+    if blocking.is_empty() {
+        return Ok(true);
+    }
+    emit_findings(
+        Format::Human,
+        AUDIT_TOOL_NAME,
+        AUDIT_TOOL_VERSION,
+        &blocking,
+        &mut std::io::stderr(),
+    )?;
+    eprintln!(
+        "refusing to continue: --audit found {} error-severity finding(s) in the pending migrations",
+        blocking.len()
+    );
+    Ok(false)
+}
+
+// Report pending files that sort before the latest applied one and return
+// whether the run must stop. With `allow`, they are only warned about.
+fn refuse_out_of_order(plan: &Plan<'_>, allow: bool) -> bool {
+    let out_of_order = plan.out_of_order();
+    if out_of_order.is_empty() {
+        return false;
+    }
+    let level = if allow { "warning" } else { "error" };
+    for file in &out_of_order {
+        eprintln!(
+            "{level}: {} is pending but sorts before an applied migration",
+            file.version
+        );
+    }
+    if !allow {
+        eprintln!("refusing to continue: pass --allow-out-of-order to run such files anyway");
+    }
+    !allow
+}
+
+// Report applied files that changed and return whether any did; a changed
+// file means the history no longer describes the database, so nothing runs.
+fn refuse_changed(plan: &Plan<'_>) -> bool {
+    if plan.changed().is_empty() {
+        return false;
+    }
+    report_changed(plan);
+    eprintln!("refusing to continue: applied migrations must not be edited (see `scythe migrate verify`)");
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(toml_text: &str) -> MigrateConfig {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    const TWO_BLOCKS: &str = r#"
+        [[sql]]
+        name = "main"
+        engine = "postgresql"
+        schema = ["db/*.sql"]
+
+        [[sql]]
+        name = "other"
+        engine = "mysql"
+        schema = ["other/*.sql"]
+    "#;
+
+    #[test]
+    fn single_block_is_selected_without_a_name() {
+        let cfg = config("[[sql]]\nname = \"main\"\nengine = \"pg\"\nschema = [\"a.sql\"]\n");
+        assert_eq!(select_block(&cfg, None).unwrap().name, "main");
+    }
+
+    #[test]
+    fn several_blocks_need_a_name() {
+        let cfg = config(TWO_BLOCKS);
+        let error = select_block(&cfg, None).err().unwrap();
+        assert!(error.contains("--name") && error.contains("main, other"), "{error}");
+        assert_eq!(select_block(&cfg, Some("other")).unwrap().engine, "mysql");
+        assert!(select_block(&cfg, Some("nope")).is_err());
+    }
+
+    #[test]
+    fn config_without_blocks_is_rejected() {
+        assert!(select_block(&config("[scythe]\nversion = \"1\"\n"), None).is_err());
+    }
+
+    #[test]
+    fn only_postgres_engines_are_supported() {
+        let cfg = config(TWO_BLOCKS);
+        assert!(ensure_supported_engine(&cfg.sql[0]).is_ok());
+        for alias in ["postgres", "pg", "PostgreSQL"] {
+            let block = MigrateSqlBlock {
+                name: "x".into(),
+                engine: alias.into(),
+                schema: vec![],
+            };
+            assert!(ensure_supported_engine(&block).is_ok(), "{alias}");
+        }
+        let error = ensure_supported_engine(&cfg.sql[1]).unwrap_err();
+        assert!(error.contains("mysql") && error.contains("postgresql"), "{error}");
+    }
+
+    #[test]
+    fn status_format_accepts_human_and_json_only() {
+        assert_eq!(StatusFormat::parse("human"), Ok(StatusFormat::Human));
+        assert_eq!(StatusFormat::parse("json"), Ok(StatusFormat::Json));
+        assert_eq!(
+            StatusFormat::parse("sarif"),
+            Err("unknown --format 'sarif' (expected human|json)".to_string())
+        );
+    }
+
+    #[test]
+    fn outcome_exit_codes() {
+        assert_eq!(Outcome::Clean.exit_code(), 0);
+        assert_eq!(Outcome::Refused.exit_code(), 2);
+    }
+
+    #[test]
+    fn table_names_are_restricted_to_identifiers() {
+        for valid in ["scythe_schema_migrations", "ops.history", "_t1"] {
+            assert!(validate_table_name(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["", "a b", "a;drop table x", "a.b.c", "1abc", "a.", "\"quoted\""] {
+            assert!(validate_table_name(invalid).is_err(), "{invalid}");
+        }
+    }
+}
