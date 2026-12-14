@@ -570,7 +570,7 @@ fn status_json_lists_every_migration() {
 #[test]
 fn audit_refuses_pending_files_with_error_findings_before_running_anything() {
     let fx = Fixture::new("audit");
-    fx.write("001_ok.sql", "CREATE TABLE {s}.ok (id int);");
+    fx.write("001_ok.sql", "CREATE TABLE {s}.ok (id bigint);");
     fx.write(
         "002_role.sql",
         "CREATE ROLE scythe_audit_probe LOGIN PASSWORD 'hunter2';",

@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use super::plan::{AppliedMigration, MigrationFile, Prepared};
 use super::split::{SqlStatement, TransactionMode};
@@ -202,14 +202,22 @@ impl Session {
     // never closes it would have the history row and every later file run
     // inside it, then lose them all when the connection closes. Inside a
     // transaction `now()` is the transaction's start, so it differs from
-    // `statement_timestamp()`.
+    // `statement_timestamp()`. Under the extended query protocol the two can
+    // differ outside a transaction too, so the check runs as a simple query.
     async fn ensure_autocommit(&self, file: &MigrationFile) -> Result<(), String> {
-        let autocommit = self
+        let check_failed = |error: String| format!("{}: failed to check the transaction state: {error}", file.version);
+        let messages = self
             .client
-            .query_one("SELECT now() = statement_timestamp()", &[])
+            .simple_query("SELECT now() = statement_timestamp()")
             .await
-            .map_err(|error| format!("{}: failed to check the transaction state: {error}", file.version))?
-            .get::<_, bool>(0);
+            .map_err(|error| check_failed(error.to_string()))?;
+        let autocommit = messages
+            .iter()
+            .find_map(|message| match message {
+                SimpleQueryMessage::Row(row) => Some(row.get(0) == Some("t")),
+                _ => None,
+            })
+            .ok_or_else(|| check_failed("the check returned no row".to_string()))?;
         if autocommit {
             return Ok(());
         }
