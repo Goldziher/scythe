@@ -98,6 +98,11 @@ impl Catalog {
     /// qualified or case-sensitive spelling is therefore significant when
     /// that metadata is present.
     ///
+    /// `Table::has_implicit_columns` is hashed only where it differs from the
+    /// default of a base table, which has implicit columns while a view has
+    /// none: for a SQLite `WITHOUT ROWID` table and a materialized view. The
+    /// fingerprint of a catalog with neither is unchanged.
+    ///
     /// # What is excluded, deliberately
     ///
     /// - `Column.default`: it is `expr.to_string()` of the `sqlparser` AST,
@@ -145,6 +150,9 @@ impl Catalog {
                     column.nullable,
                     column.primary_key
                 ));
+            }
+            if table.has_implicit_columns != (table.kind == RelationKind::Table) {
+                lines.push(format!("implicit-columns\t{key}\t{}", table.has_implicit_columns));
             }
         }
 
@@ -479,7 +487,7 @@ fn escape_component(value: &str) -> String {
 mod tests {
     use crate::catalog::{
         CatalogBuilder, CatalogObjectName, ColumnDefinition, CompositeDefinition, CompositeFieldDefinition,
-        DomainDefinition, EnumDefinition, GeneratedColumnKind, RelationDefinition,
+        DomainDefinition, EnumDefinition, GeneratedColumnKind, RelationDefinition, RelationKind, Table,
     };
     use crate::dialect::SqlDialect;
 
@@ -575,6 +583,102 @@ mod tests {
             .expect("valid inspected view");
 
         assert_ne!(table.fingerprint(), view.fingerprint());
+    }
+
+    #[test]
+    fn test_inspected_materialized_view_differs_from_a_table_and_a_view() {
+        let build = |relation: fn(CatalogObjectName, Vec<ColumnDefinition>) -> RelationDefinition| {
+            CatalogBuilder::new(SqlDialect::PostgreSQL)
+                .relation(relation(
+                    CatalogObjectName::new("items"),
+                    vec![ColumnDefinition::new("id", "INTEGER", false)],
+                ))
+                .build()
+                .expect("valid inspected catalog")
+        };
+        let table = build(RelationDefinition::table);
+        let view = build(RelationDefinition::view);
+        let materialized = build(RelationDefinition::materialized_view);
+
+        assert_eq!(
+            materialized.relation_kind("items"),
+            Some(RelationKind::MaterializedView)
+        );
+        assert!(materialized.get_table("items").unwrap().has_implicit_columns);
+        assert_eq!(
+            materialized.get_table("items").unwrap().kind,
+            RelationKind::MaterializedView
+        );
+        assert_ne!(materialized.fingerprint(), table.fingerprint());
+        assert_ne!(materialized.fingerprint(), view.fingerprint());
+        assert_ne!(table.fingerprint(), view.fingerprint());
+        assert!(
+            materialized
+                .canonical_form()
+                .lines()
+                .any(|line| line == "implicit-columns\titems\ttrue")
+        );
+        assert!(!table.canonical_form().contains("implicit-columns"));
+        assert!(!view.canonical_form().contains("implicit-columns"));
+    }
+
+    #[test]
+    fn test_a_table_built_with_new_has_implicit_columns() {
+        let table = Table::new(Vec::new(), "items");
+
+        assert_eq!(table.raw_name, "items");
+        assert_eq!(table.kind, RelationKind::Table);
+        assert!(table.has_implicit_columns);
+    }
+
+    #[test]
+    fn test_without_rowid_table_produces_a_different_hash() {
+        let catalog = |options: &str| {
+            let ddl = format!("CREATE TABLE kv (k INTEGER NOT NULL PRIMARY KEY, v TEXT){options};");
+            Catalog::from_ddl_with_dialect(&[ddl.as_str()], &SqlDialect::SQLite).unwrap()
+        };
+        let rowid = catalog("");
+        let without_rowid = catalog(" WITHOUT ROWID");
+
+        assert_ne!(rowid.fingerprint(), without_rowid.fingerprint());
+        assert!(
+            without_rowid
+                .canonical_form()
+                .lines()
+                .any(|line| line == "implicit-columns\tkv\tfalse")
+        );
+    }
+
+    #[test]
+    fn test_materialized_view_produces_a_different_hash_from_a_view() {
+        let catalog = |keyword: &str| {
+            Catalog::from_ddl(&[
+                "CREATE TABLE t (id INTEGER NOT NULL);",
+                format!("CREATE {keyword} VIEW v AS SELECT id FROM t;").as_str(),
+            ])
+            .unwrap()
+        };
+        let view = catalog("");
+        let materialized = catalog("MATERIALIZED");
+
+        assert_ne!(view.fingerprint(), materialized.fingerprint());
+        assert!(
+            materialized
+                .canonical_form()
+                .lines()
+                .any(|line| line == "implicit-columns\tv\ttrue")
+        );
+    }
+
+    #[test]
+    fn test_plain_tables_and_views_record_no_implicit_columns_line() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE t (id INTEGER NOT NULL);",
+            "CREATE VIEW v AS SELECT id FROM t;",
+        ])
+        .unwrap();
+
+        assert!(!catalog.canonical_form().contains("implicit-columns"));
     }
 
     #[test]

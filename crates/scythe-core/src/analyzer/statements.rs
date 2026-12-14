@@ -83,12 +83,12 @@ fn is_wildcard_item(item: &SelectItem) -> bool {
 /// `ORDER BY` over a set operation resolves names against.
 fn output_columns_scope(columns: &[AnalyzedColumn]) -> Scope {
     Scope {
-        sources: vec![ScopeSource {
-            alias: String::new(),
-            table_name: String::new(),
-            columns: columns.iter().map(ScopeColumn::from_analyzed_column).collect(),
-            nullable_from_join: false,
-        }],
+        sources: vec![ScopeSource::new(
+            "",
+            "",
+            columns.iter().map(ScopeColumn::from_analyzed_column).collect(),
+            false,
+        )],
     }
 }
 
@@ -643,6 +643,7 @@ impl<'a> Analyzer<'a> {
             for assign in &do_update.assignments {
                 for (target_table, column, value) in assigned_values(assign, scope, &table_name)? {
                     if let Some(col_type) = self.get_column_type(target_table, &column) {
+                        self.report_invalid_column_literal(target_table, &column, value);
                         let nullable = self.is_column_nullable(target_table, &column);
                         self.collect_written_param(value, &col_type, &column, nullable);
                     }
@@ -678,6 +679,7 @@ impl<'a> Analyzer<'a> {
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
                         if let Some((col_name, col_type, nullable)) = effective_cols.get(i).and_then(|c| c.as_ref()) {
+                            self.report_invalid_column_literal(table_name, col_name, expr);
                             self.collect_written_param(expr, col_type, col_name, *nullable);
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
@@ -730,6 +732,24 @@ impl<'a> Analyzer<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Record the error for an untyped quoted literal stored into `column` of
+    /// `table_name` that the column's type cannot read (`VALUES ('abc')` into a
+    /// `bigint`, `SET flag = 'maybe'`). See [`Self::report_invalid_literal`].
+    fn report_invalid_column_literal(&mut self, table_name: &str, column: &str, value: &Expr) {
+        let Some(table) = self.catalog.get_table(table_name) else {
+            return;
+        };
+        let Some(sql_type) = table
+            .columns
+            .iter()
+            .find(|c| c.name == column)
+            .map(|c| c.sql_type.clone())
+        else {
+            return;
+        };
+        self.report_invalid_literal_for_type(value, &sql_type);
     }
 
     /// The `(name, type, nullable)` of the column each insert position binds
@@ -785,6 +805,7 @@ impl<'a> Analyzer<'a> {
         for assign in assignments {
             for (target_table, column, value) in assigned_values(assign, &scope, &table_name)? {
                 if let Some(col_type) = self.get_column_type(target_table, &column) {
+                    self.report_invalid_column_literal(target_table, &column, value);
                     let nullable = self.is_column_nullable(target_table, &column);
                     self.collect_written_param(value, &col_type, &column, nullable);
                 }
@@ -1125,12 +1146,7 @@ mod assignment_target_tests {
     use sqlparser::parser::Parser;
 
     fn source(alias: &str, table_name: &str) -> ScopeSource {
-        ScopeSource {
-            alias: alias.to_string(),
-            table_name: table_name.to_string(),
-            columns: Vec::new(),
-            nullable_from_join: false,
-        }
+        ScopeSource::new(alias, table_name, Vec::new(), false)
     }
 
     fn assignment(target: &str, value: &str) -> ast::Assignment {

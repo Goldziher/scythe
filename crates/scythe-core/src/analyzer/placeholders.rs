@@ -313,6 +313,7 @@ mod tests {
             nullable: false,
             required: false,
             source_relation: None,
+            literal_evidence: None,
         }
     }
 

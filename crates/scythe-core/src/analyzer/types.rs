@@ -55,6 +55,33 @@ pub struct AnalyzedQuery {
     /// deserializing.
     #[cfg_attr(feature = "serde", serde(default))]
     pub row_name: Option<String>,
+    /// Parameters whose type rests only on a literal, in position order. See
+    /// [`WeakParam`]. `#[serde(default)]` so payloads serialized before this
+    /// field existed keep deserializing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub weak_params: Vec<WeakParam>,
+}
+
+/// A parameter whose type is a guess: the only evidence for it is the default
+/// type of a literal it is compared with (`$1 > 0` types `$1` as an integer),
+/// not a column, a cast, an insert target or an annotation.
+///
+/// A parameter that is also bound to a column, cast or annotated type is not
+/// weak: that evidence pins it. Every other context that leaves a parameter
+/// without a type (`$1 IS NULL`, `lower($1)`, `$1 || $2`) fails analysis with
+/// `UNRESOLVED_TYPE` instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WeakParam {
+    /// The 1-based position of the parameter in [`AnalyzedQuery::params`].
+    pub position: i64,
+    /// The SQL text of the literal the type was taken from, e.g. `0` or `'x'`.
+    pub literal: String,
+    /// The placeholder token the analyzer saw at the place the literal types:
+    /// `$N`, or `?` for a positional placeholder. Oracle's `:N` and MSSQL's
+    /// `@pN` reach the analyzer as `$N`, so they appear here as `$N`; every
+    /// `?` is the same token, so [`WeakParam::position`] tells them apart.
+    pub placeholder: String,
 }
 
 impl AnalyzedQuery {
@@ -312,6 +339,35 @@ pub(super) struct ScopeSource {
     pub(super) table_name: String,
     pub(super) columns: Vec<ScopeColumn>,
     pub(super) nullable_from_join: bool,
+    /// Columns the dialect provides without declaring them (SQLite `rowid`,
+    /// PostgreSQL `ctid`). Resolvable by name, but never part of `*`, and only
+    /// after every declared column of the scope has been tried. Empty for
+    /// everything but a catalog base table.
+    pub(super) implicit_columns: Vec<ScopeColumn>,
+}
+
+impl ScopeSource {
+    /// A source with declared columns only. Implicit columns are added with
+    /// [`ScopeSource::with_implicit_columns`].
+    pub(super) fn new(
+        alias: impl Into<String>,
+        table_name: impl Into<String>,
+        columns: Vec<ScopeColumn>,
+        nullable_from_join: bool,
+    ) -> Self {
+        Self {
+            alias: alias.into(),
+            table_name: table_name.into(),
+            columns,
+            nullable_from_join,
+            implicit_columns: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_implicit_columns(mut self, implicit_columns: Vec<ScopeColumn>) -> Self {
+        self.implicit_columns = implicit_columns;
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +388,11 @@ pub(super) struct ScopeColumn {
     /// through scope construction so a quoted `SELECT *` column keeps its
     /// literal casing instead of being field-case-transformed (#296).
     pub(super) quoted: bool,
+    /// Whether `sql_type` is a type some relation declares for this column (a
+    /// catalog column, or a bare reference to one through a derived table or
+    /// CTE), as opposed to the neutral type of a computed or synthetic value.
+    /// An untyped quoted literal is validated only against a declared type.
+    pub(super) declared: bool,
 }
 
 impl ScopeColumn {
@@ -347,6 +408,7 @@ impl ScopeColumn {
             base_nullable,
             untyped_literal: false,
             quoted: false,
+            declared: false,
         }
     }
 
@@ -366,6 +428,7 @@ impl ScopeColumn {
             base_nullable,
             untyped_literal: false,
             quoted,
+            declared: true,
         }
     }
 
@@ -377,6 +440,12 @@ impl ScopeColumn {
     /// boundary. Used everywhere a derived table's or CTE's output columns
     /// are folded back into a `ScopeColumn` list; a real catalog column never
     /// goes through this constructor.
+    ///
+    /// The column stays declared when it is a bare reference to a declared
+    /// column: it has an owning relation, and its raw type differs from its
+    /// neutral type, which a computed or synthetic value's does not. A
+    /// pass-through column whose declared type is spelled like its neutral
+    /// type (`uuid`) is treated as computed and its literals go unchecked.
     pub(super) fn from_analyzed_column(col: &AnalyzedColumn) -> Self {
         Self {
             name: col.name.clone(),
@@ -385,6 +454,7 @@ impl ScopeColumn {
             base_nullable: col.nullable,
             untyped_literal: col.untyped_literal,
             quoted: col.quoted,
+            declared: col.source_relation.is_some() && col.sql_type != col.neutral_type,
         }
     }
 }
@@ -423,6 +493,28 @@ pub(super) struct ParamInfo {
     pub(super) required: bool,
     /// See [`AnalyzedParam::source_relation`]; carried through unchanged into the public type.
     pub(super) source_relation: Option<String>,
+    /// The literal that is the only evidence for `neutral_type`, cleared once a
+    /// column, cast or annotation also binds the parameter. See [`WeakParam`].
+    pub(super) literal_evidence: Option<LiteralEvidence>,
+}
+
+/// The literal a parameter's type was taken from, and the placeholder that
+/// meets it.
+#[derive(Debug, Clone)]
+pub(super) struct LiteralEvidence {
+    /// The SQL text of the literal, e.g. `0` or `'x'`.
+    pub(super) literal: String,
+    /// The placeholder as written, e.g. `$1` or `?`.
+    pub(super) placeholder: String,
+}
+
+impl LiteralEvidence {
+    pub(super) fn new(placeholder: &str, literal: &Expr) -> Self {
+        Self {
+            literal: literal.to_string(),
+            placeholder: placeholder.to_string(),
+        }
+    }
 }
 
 /// Result of inferring an expression's type
@@ -461,12 +553,20 @@ pub(super) struct TypeInfo {
     /// typed wrapper (`CAST`, a comparison, `COALESCE`, `widen_type_info`, ...)
     /// clears it the moment it builds a fresh `TypeInfo` around the value.
     pub(super) untyped_literal: bool,
+    /// The SQL type an untyped quoted literal compared with this value is read
+    /// as, when it is certain: the declared type of a catalog column (or of a
+    /// bare reference to one through a derived table or CTE), or the target of
+    /// an explicit cast. `None` for a computed value (arithmetic, an
+    /// aggregate, `COALESCE`, ...), whose neutral type is only an estimate: a
+    /// literal compared with it is never rejected.
+    pub(super) declared_type: Option<String>,
 }
 
 impl TypeInfo {
     pub(super) fn new(neutral_type: impl Into<String>, nullable: bool) -> Self {
         let neutral_type = neutral_type.into();
         Self {
+            declared_type: None,
             sql_type: None,
             neutral_type,
             nullable,
@@ -506,7 +606,20 @@ impl TypeInfo {
             nullable_before_join: base_nullable,
             source_relation: Some(source_table.to_string()),
             untyped_literal,
+            declared_type: None,
         }
+    }
+
+    /// This value with `declared_type` as the type an untyped literal is read as.
+    pub(super) fn with_declared_type(mut self, declared_type: impl Into<String>) -> Self {
+        self.declared_type = Some(declared_type.into());
+        self
+    }
+
+    /// This value with no declared type: it is now an estimate.
+    pub(super) fn computed(mut self) -> Self {
+        self.declared_type = None;
+        self
     }
 
     pub(super) fn unknown() -> Self {

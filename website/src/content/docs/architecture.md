@@ -18,7 +18,7 @@ SQL Schema + Annotated Queries
     Analyze (type inference, nullability, parameters)
         |
         v
-    Lint (24 built-in rules + sqruff) + Format (sqruff)
+    Lint (25 built-in rules + sqruff) + Format (sqruff)
         |
         v
     Backend (manifest.toml per (backend, engine) + CodegenBackend trait)
@@ -33,7 +33,7 @@ SQL Schema + Annotated Queries
 |-------|---------|
 | `scythe-core` | SQL parsing, catalog building, type inference, nullability analysis |
 | `scythe-codegen` | Code generation via trait-based backends |
-| `scythe-lint` | 24 lint rules + 37 audit rules (61 in `default_registry()`), plus 11 `SC-PRV*` and 13 `SC-DRF*` check-time rules in their own registries, sqruff integration, and the lint engine |
+| `scythe-lint` | 25 lint rules + 37 audit rules (62 in `default_registry()`), plus 11 `SC-PRV*` and 13 `SC-DRF*` check-time rules in their own registries, sqruff integration, and the lint engine |
 | `scythe-backend` | Type resolution, naming conventions, MiniJinja rendering |
 | `scythe-inspect` | Live-database health checks behind `scythe inspect`, and DDL-vs-catalog drift comparison for `scythe check --database-url` |
 | `scythe-cli` | CLI binary with generate, check, lint, fmt, migrate, audit, inspect commands |

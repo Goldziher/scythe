@@ -1,0 +1,19 @@
+{
+  "category": "errors/type_mismatch",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A literal cast to text is typed, so comparing it with bigint still fails",
+  "expected": {
+    "error": {
+      "code": "TYPE_MISMATCH",
+      "message_contains": "operator does not exist: bigint = text"
+    },
+    "success": false
+  },
+  "name": "text_cast_literal_vs_bigint",
+  "query_sql": "-- @name GetByTextId\n-- @returns :one\nSELECT id FROM t_a WHERE id = '1'::text;",
+  "schema_sql": ["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"],
+  "source": "original",
+  "tags": ["error", "type_mismatch", "literal", "cast"]
+}

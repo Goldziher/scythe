@@ -51,13 +51,17 @@ impl CatalogObjectName {
     }
 }
 
-/// Whether an inspected relation is a base table or a view.
+/// Whether a relation is a base table, a view or a materialized view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelationKind {
     /// A base table.
     Table,
     /// A view.
     View,
+    /// A PostgreSQL materialized view, which is stored like a table and has
+    /// its system columns. The DuckDB and SQLite inspectors never report one:
+    /// neither engine has them.
+    MaterializedView,
 }
 
 /// The persistence mode reported for a generated column.
@@ -147,6 +151,15 @@ impl RelationDefinition {
         Self {
             name,
             kind: RelationKind::View,
+            columns,
+        }
+    }
+
+    /// Construct a materialized view definition.
+    pub fn materialized_view(name: CatalogObjectName, columns: Vec<ColumnDefinition>) -> Self {
+        Self {
+            name,
+            kind: RelationKind::MaterializedView,
             columns,
         }
     }
@@ -503,9 +516,10 @@ fn add_relations(catalog: &mut Catalog, definitions: Vec<RelationDefinition>) ->
 
         catalog.tables.insert(
             key.clone(),
-            Table {
-                columns,
-                raw_name: definition.name.name.clone(),
+            match definition.kind {
+                RelationKind::Table => Table::base(columns, definition.name.name.clone(), true),
+                RelationKind::View => Table::view(columns, definition.name.name.clone(), false),
+                RelationKind::MaterializedView => Table::view(columns, definition.name.name.clone(), true),
             },
         );
         catalog.relation_names.insert(key.clone(), definition.name);

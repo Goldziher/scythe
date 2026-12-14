@@ -1,0 +1,19 @@
+{
+  "category": "errors/type_mismatch",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A quoted integer literal outside the column's range is out of range, not a syntax error",
+  "expected": {
+    "error": {
+      "code": "TYPE_MISMATCH",
+      "message_contains": "value \"40000\" is out of range for type smallint"
+    },
+    "success": false
+  },
+  "name": "out_of_range_literal_for_smallint",
+  "query_sql": "-- @name GetBySeq\n-- @returns :many\nSELECT id FROM t_a WHERE seq = '40000';",
+  "schema_sql": ["CREATE TABLE t_a (id BIGINT PRIMARY KEY, seq SMALLINT NOT NULL);"],
+  "source": "original",
+  "tags": ["error", "type_mismatch", "literal", "range"]
+}

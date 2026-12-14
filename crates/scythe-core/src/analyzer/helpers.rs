@@ -3,13 +3,25 @@ use std::borrow::Cow;
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
     self, BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, Query, SelectItem,
-    SetExpr, Statement, TableFactor, Value,
+    SetExpr, Statement, TableFactor, UnaryOperator, Value,
 };
 
-use crate::dialect::SqlDialect;
+use crate::catalog::Catalog;
+use crate::dialect::{SqlDialect, is_postgresql_engine};
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::types::{AnalyzedColumn, AnalyzedParam, Scope, TypeInfo};
+
+/// Whether the catalog describes PostgreSQL itself. The PostgreSQL dialect is
+/// shared by engines that lack its input functions and system columns
+/// (DuckDB, Redshift) or differ from them (CockroachDB), so the checks that
+/// reproduce PostgreSQL's behaviour gate on this rather than on the dialect.
+pub(super) fn is_real_postgresql(catalog: &Catalog) -> bool {
+    catalog.dialect() == SqlDialect::PostgreSQL
+        && catalog
+            .engine()
+            .is_none_or(|engine| is_postgresql_engine(engine) && !matches!(engine, "cockroachdb" | "crdb"))
+}
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -848,6 +860,57 @@ pub(super) fn avg_result_type(neutral: &str) -> String {
     }
 }
 
+/// Whether `expr` is a literal, possibly parenthesized or signed (`-1`,
+/// `+1.5`): the parser reads a sign as a unary operator over the number.
+pub(super) fn is_literal_operand(expr: &Expr) -> bool {
+    match strip_nesting(expr) {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr: signed,
+        } => matches!(
+            strip_nesting(signed),
+            Expr::Value(vws) if matches!(vws.value, Value::Number(..))
+        ),
+        other => is_literal(other),
+    }
+}
+
+/// The literal that is the only typed operand of a `COALESCE` argument list:
+/// every argument besides the placeholders and `NULL`, which carry no type, is
+/// a literal, and at least one is. A placeholder in such a call is typed by
+/// that literal alone.
+pub(super) fn coalesce_literal(args: &[Expr]) -> Option<&Expr> {
+    let mut typed = args.iter().filter(|arg| {
+        !matches!(
+            strip_nesting(arg),
+            Expr::Value(vws) if value_is_placeholder(vws).is_some() || value_is_null(vws)
+        )
+    });
+    let first = typed.next()?;
+    (is_literal_operand(first) && typed.all(is_literal_operand)).then_some(first)
+}
+
+/// Whether `ti` carries a real type, not the `unknown` or `__marker__` placeholders.
+pub(super) fn has_known_type(ti: &TypeInfo) -> bool {
+    ti.neutral_type != "unknown" && !ti.neutral_type.starts_with("__")
+}
+
+/// The text of `expr` when it is a bare quoted literal.
+///
+/// Such a literal is `unknown`-typed in PostgreSQL: it adopts the type of the
+/// other operand it meets. A cast (`'1'::text`) is a typed expression and is
+/// not matched.
+pub(super) fn untyped_string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(vws) => match &vws.value {
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => Some(text),
+            _ => None,
+        },
+        Expr::Nested(inner) => untyped_string_literal(inner),
+        _ => None,
+    }
+}
+
 pub(super) fn is_comparable_types(a: &str, b: &str) -> bool {
     let numeric = ["int16", "int32", "int64", "float32", "float64", "decimal"];
     if numeric.contains(&a) && numeric.contains(&b) {
@@ -1196,30 +1259,30 @@ mod tests {
 
     fn single_source_scope() -> Scope {
         Scope {
-            sources: vec![ScopeSource {
-                alias: "t".to_string(),
-                table_name: "t".to_string(),
-                columns: vec![ScopeColumn::new("bio", "string", true)],
-                nullable_from_join: false,
-            }],
+            sources: vec![ScopeSource::new(
+                "t",
+                "t",
+                vec![ScopeColumn::new("bio", "string", true)],
+                false,
+            )],
         }
     }
 
     fn two_source_scope() -> Scope {
         Scope {
             sources: vec![
-                ScopeSource {
-                    alias: "u".to_string(),
-                    table_name: "users".to_string(),
-                    columns: vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
-                    nullable_from_join: false,
-                },
-                ScopeSource {
-                    alias: "o".to_string(),
-                    table_name: "orders".to_string(),
-                    columns: vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
-                    nullable_from_join: false,
-                },
+                ScopeSource::new(
+                    "u",
+                    "users",
+                    vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
+                    false,
+                ),
+                ScopeSource::new(
+                    "o",
+                    "orders",
+                    vec![ScopeColumn::new("deleted_at", "datetime_tz", true)],
+                    false,
+                ),
             ],
         }
     }

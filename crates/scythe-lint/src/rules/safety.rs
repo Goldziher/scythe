@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use sqlparser::ast::*;
 
+use super::cast_hint::{cast_hint, placeholder_label};
 use crate::rule::LintRule;
 use crate::types::*;
 use scythe_core::parser::QueryCommand;
@@ -280,6 +281,60 @@ impl LintRule for UnboundSqlParam {
                      signature — it may have been silently dropped during analysis"
                 ),
                 fix: None,
+            })
+            .collect()
+    }
+}
+
+/// Flags a parameter whose type is a guess: the analyzer took it from the
+/// default type of a literal it is compared with (`$1 > 0` is an integer,
+/// `COALESCE($1, 'x')` is text) and nothing else pins it. A column comparison,
+/// a cast, an insert target or an `@type` annotation pins a parameter, so none
+/// of those fire.
+///
+/// A parameter with no evidence at all (`$1 IS NULL`, `lower($1)`, `$1 || $2`)
+/// never reaches this rule: analysis rejects it with `UNRESOLVED_TYPE`, which
+/// `check` and `lint` report as `SC-PARSE02`, naming the query and the
+/// parameter and suggesting the cast.
+pub struct ParamWithoutExplicitCast;
+
+impl LintRule for ParamWithoutExplicitCast {
+    fn id(&self) -> &'static str {
+        "SC-S08"
+    }
+    fn name(&self) -> &'static str {
+        "param-without-explicit-cast"
+    }
+    fn category(&self) -> RuleCategory {
+        RuleCategory::Safety
+    }
+    fn default_severity(&self) -> Severity {
+        Severity::Warn
+    }
+    fn description(&self) -> &'static str {
+        "Parameter whose type is only inferred from a literal it is compared with, without an explicit cast"
+    }
+
+    fn check_query(&self, ctx: &LintContext<'_>) -> Vec<Violation> {
+        ctx.analyzed
+            .weak_params
+            .iter()
+            .filter_map(|weak| {
+                let param = ctx.analyzed.params.iter().find(|p| p.position == weak.position)?;
+                let sql_type = scythe_core::analyzer::neutral_to_sql_label(&param.neutral_type);
+                let suggestion = cast_hint(ctx.dialect, &weak.placeholder, &param.neutral_type)
+                    .map_or_else(String::new, |hint| format!(", e.g. {hint}"));
+                Some(Violation {
+                    rule_id: Cow::Borrowed(self.id()),
+                    message: format!(
+                        "query \"{}\": parameter {} is typed {sql_type} only from the literal {} -- \
+                         add an explicit cast{suggestion}",
+                        ctx.analyzed.name,
+                        placeholder_label(ctx.dialect, &weak.placeholder, weak.position),
+                        weak.literal
+                    ),
+                    fix: None,
+                })
             })
             .collect()
     }
@@ -732,6 +787,156 @@ mod tests {
         let ctx = make_ctx(&q, &a, &cat);
         let v = UnboundSqlParam.check_query(&ctx);
         assert!(v.is_empty(), "SC-S07 must read placeholders from the AST, got {v:?}");
+    }
+
+    #[test]
+    fn param_without_explicit_cast_fires_for_a_type_taken_only_from_a_literal() {
+        let cat = make_catalog();
+        let cases = [
+            ("SELECT id FROM users WHERE $1 > 0;", "integer", "0"),
+            ("SELECT id FROM users WHERE 'x' = $1;", "text", "'x'"),
+            ("SELECT COALESCE($1, 0) AS total;", "integer", "0"),
+        ];
+        for (sql, sql_type, literal) in cases {
+            let q = parse_query(&format!("-- @name Weak\n-- @returns :many\n{sql}")).unwrap();
+            let a = analyzer::analyze(&cat, &q).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let ctx = make_ctx(&q, &a, &cat);
+            let v = ParamWithoutExplicitCast.check_query(&ctx);
+            assert_eq!(v.len(), 1, "{sql}: {v:?}");
+            assert_eq!(v[0].rule_id, "SC-S08", "{sql}");
+            assert_eq!(
+                v[0].message,
+                format!(
+                    "query \"Weak\": parameter $1 is typed {sql_type} only from the literal {literal} -- \
+                     add an explicit cast, e.g. $1::{sql_type}"
+                ),
+                "{sql}"
+            );
+        }
+    }
+
+    /// The SC-S08 messages for `sql` analyzed under `dialect` against a one-table schema.
+    fn weak_param_messages(dialect: scythe_core::dialect::SqlDialect, sql: &str) -> Vec<String> {
+        let cat = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE users (id INTEGER NOT NULL, name VARCHAR(50));"],
+            &dialect,
+        )
+        .unwrap();
+        let q = scythe_core::parser::parse_query_with_dialect(
+            &format!("-- @name Weak\n-- @returns :many\n{sql}"),
+            &dialect,
+        )
+        .unwrap();
+        let a = analyzer::analyze(&cat, &q).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let ctx = LintContext {
+            dialect,
+            ..make_ctx(&q, &a, &cat)
+        };
+        ParamWithoutExplicitCast
+            .check_query(&ctx)
+            .into_iter()
+            .map(|violation| violation.message)
+            .collect()
+    }
+
+    #[test]
+    fn param_without_explicit_cast_suggests_the_cast_of_the_dialect() {
+        use scythe_core::dialect::SqlDialect;
+
+        let cases = [
+            (
+                SqlDialect::PostgreSQL,
+                "SELECT id FROM users WHERE id = $1 AND $2 < 1.5;",
+                "query \"Weak\": parameter $2 is typed numeric only from the literal 1.5 -- \
+                 add an explicit cast, e.g. $2::numeric",
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT id FROM users WHERE ? > 0;",
+                "query \"Weak\": parameter ? (#1) is typed integer only from the literal 0 -- \
+                 add an explicit cast, e.g. CAST(? AS SIGNED)",
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT id FROM users WHERE id = ? AND name = ? AND ? = 'x';",
+                "query \"Weak\": parameter ? (#3) is typed text only from the literal 'x' -- \
+                 add an explicit cast, e.g. CAST(? AS CHAR)",
+            ),
+            (
+                SqlDialect::MySQL,
+                "SELECT id FROM users WHERE ? < 1.25;",
+                "query \"Weak\": parameter ? (#1) is typed numeric only from the literal 1.25 -- \
+                 add an explicit cast, e.g. CAST(? AS DECIMAL(65, 30))",
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT id FROM users WHERE ? = 'x';",
+                "query \"Weak\": parameter ? (#1) is typed text only from the literal 'x' -- \
+                 add an explicit cast, e.g. CAST(? AS TEXT)",
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT id FROM users WHERE ? > 0;",
+                "query \"Weak\": parameter ? (#1) is typed integer only from the literal 0 -- \
+                 add an explicit cast, e.g. CAST(? AS INTEGER)",
+            ),
+            (
+                SqlDialect::SQLite,
+                "SELECT id FROM users WHERE ? < 1.25;",
+                "query \"Weak\": parameter ? (#1) is typed numeric only from the literal 1.25 -- \
+                 add an explicit cast, e.g. CAST(? AS REAL)",
+            ),
+            (
+                SqlDialect::MsSql,
+                "SELECT id FROM users WHERE @p1 > 0;",
+                "query \"Weak\": parameter @p1 is typed integer only from the literal 0 -- \
+                 add an explicit cast, e.g. CAST(@p1 AS INT)",
+            ),
+            (
+                SqlDialect::MsSql,
+                "SELECT id FROM users WHERE @p1 < 1.25;",
+                "query \"Weak\": parameter @p1 is typed numeric only from the literal 1.25 -- \
+                 add an explicit cast, e.g. CAST(@p1 AS DECIMAL(38, 18))",
+            ),
+            (
+                SqlDialect::Oracle,
+                "SELECT id FROM users WHERE :1 > 0;",
+                "query \"Weak\": parameter :1 is typed integer only from the literal 0 -- \
+                 add an explicit cast, e.g. CAST(:1 AS NUMBER(10))",
+            ),
+            (
+                SqlDialect::Oracle,
+                "SELECT id FROM users WHERE :1 < 1.25;",
+                "query \"Weak\": parameter :1 is typed numeric only from the literal 1.25 -- \
+                 add an explicit cast, e.g. CAST(:1 AS NUMBER(38, 18))",
+            ),
+        ];
+        for (dialect, sql, expected) in cases {
+            assert_eq!(
+                weak_param_messages(dialect, sql),
+                vec![expected.to_string()],
+                "{dialect:?} {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn param_without_explicit_cast_ignores_parameters_with_a_real_type_source() {
+        let cat = make_catalog();
+        for sql in [
+            "SELECT id FROM users WHERE id = $1;",
+            "SELECT id FROM users WHERE $1::bigint > 0;",
+            "SELECT id FROM users WHERE $1 = 0 AND id = $1;",
+            "SELECT id FROM users WHERE id = $1 AND name = 'x';",
+            "SELECT COALESCE($1, name) AS label FROM users;",
+            "UPDATE users SET name = $1 WHERE id = $2;",
+        ] {
+            let q = parse_query(&format!("-- @name Typed\n-- @returns :many\n{sql}")).unwrap();
+            let a = analyzer::analyze(&cat, &q).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let ctx = make_ctx(&q, &a, &cat);
+            let v = ParamWithoutExplicitCast.check_query(&ctx);
+            assert!(v.is_empty(), "{sql}: {v:?}");
+        }
     }
 
     #[test]

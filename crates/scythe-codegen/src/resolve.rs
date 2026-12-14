@@ -7,6 +7,7 @@ use scythe_core::errors::{ErrorCode, ScytheError};
 
 use crate::backend_trait::{ResolvedColumn, ResolvedParam};
 use crate::overrides::{TypeOverride, find_override};
+use crate::system_types::reject_undecodable;
 
 /// Resolve analyzed columns into resolved columns using a backend manifest.
 ///
@@ -47,6 +48,9 @@ pub fn resolve_columns(
             };
             let effective_neutral_type =
                 find_override(overrides, &column_match, &col.neutral_type).unwrap_or(&col.neutral_type);
+            if *effective_neutral_type == col.neutral_type {
+                reject_undecodable(col, manifest)?;
+            }
 
             let (full_type, lang_type) = resolve_type_pair(effective_neutral_type, manifest, col.nullable)
                 .map(|(f, l)| (f.into_owned(), l.into_owned()))

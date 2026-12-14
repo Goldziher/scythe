@@ -1,14 +1,14 @@
 ---
 title: Linting
-description: Scythe's 24 built-in lint rules plus sqruff integration for SQL style and formatting.
+description: Scythe's 25 built-in lint rules plus sqruff integration for SQL style and formatting.
 ---
 
-Scythe includes 24 built-in lint rules plus sqruff integration for SQL style and formatting. The same
+Scythe includes 25 built-in lint rules plus sqruff integration for SQL style and formatting. The same
 `default_registry()` also carries the 37 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`,
-`SC-CHK01`), so `scythe lint` runs all 61 built-in rules together -- see [Audit](/scythe/guide/audit/)
+`SC-CHK01`), so `scythe lint` runs all 62 built-in rules together -- see [Audit](/scythe/guide/audit/)
 for the audit-only catalog.
 
-The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of that 61. They
+The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not part of that 62. They
 live in separate registries, fire only from [`scythe check`](/scythe/guide/cli-reference/#check), and
 never appear in `scythe lint` or `scythe audit --list-rules` output. See the
 [lint rules reference](/scythe/reference/lint-rules/) for both catalogs.
@@ -47,6 +47,7 @@ resolves, the live checks are silently skipped — no error, no warning.
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
 | `SC-S07` | error | SQL placeholder $N present in the query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
+| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it (a positional `?` is reported as `? (#N)`) and a decimal cast to the dialect's maximum precision (`CAST(? AS DECIMAL(65, 30))` on MySQL). A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`) fails analysis with `UNRESOLVED_TYPE` (`SC-PARSE02`) instead |
 
 ### Naming
 
@@ -137,7 +138,7 @@ performance = "off"     # Disable all performance rules
 | `provenance` | `SC-PRV` | Check-time only: generated artifact vs. current schema/engine/backend/version. Not reachable from `scythe lint`. |
 | `drift` | `SC-DRF` | Check-time only: committed DDL vs. a live database. Not reachable from `scythe lint`. |
 
-`security` and `migration` between them cover 36 of the 61 built-in rules. `provenance` (11 rules) and
+`security` and `migration` between them cover 36 of the 62 built-in rules. `provenance` (11 rules) and
 `drift` (13 rules) are counted separately and only fire from `scythe check`; see the
 [lint rules reference](/scythe/reference/lint-rules/).
 

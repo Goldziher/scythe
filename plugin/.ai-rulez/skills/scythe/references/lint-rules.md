@@ -1,12 +1,12 @@
 # Lint Rules Reference
 
-Scythe has 24 built-in lint rules and 37 audit rules (61 built-in), plus sqruff's 69 style rules via integration.
+Scythe has 25 built-in lint rules and 35 audit rules (60 built-in), plus sqruff's 69 style rules via integration.
 
-The 11 `SC-PRV*` provenance rules and the 13 `SC-DRF*` schema drift rules are not counted in the 61. They
+The 11 `SC-PRV*` provenance rules and the 7 `SC-DRF*` schema drift rules are not counted in the 60. They
 run only from `scythe check` and never appear in `scythe lint` or `scythe audit --list-rules` output.
 
 `SC-PARSE01` (query fails to parse) and `SC-PARSE02` (query fails analysis) are also not counted in the
-61: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
+60: they fire from `check`, `lint` and `audit` alike rather than through `check_query`/`check_catalog`,
 so they live in their own `parse_registry()` (category `parse`) instead of the default one. They are
 configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`-`SC-PRV11`.
 
@@ -23,6 +23,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 | `SC-S05` | warn | DML with :one/:many command should have a RETURNING clause |
 | `SC-S06` | warn | SELECT with JOIN has unqualified column references |
 | `SC-S07` | error | SQL placeholder $N present in query body but absent from the generated parameter signature. Backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed |
+| `SC-S08` | warn | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0`, `COALESCE($1, 'x')`); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it (a positional `?` is reported as `? (#N)`) and a decimal cast to the dialect's maximum precision (`CAST(? AS DECIMAL(65, 30))` on MySQL) |
 
 ### Naming (SC-N)
 
@@ -45,7 +46,7 @@ configurable via `[lint.rules]` and `[lint.categories]`, exactly like `SC-PRV01`
 
 | Rule | Default | Description |
 |------|---------|-------------|
-| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets; silent when every row source is a bounded CTE or derived table |
+| `SC-P01` | warn | ORDER BY without LIMIT may cause unnecessary sorting of large result sets |
 | `SC-P02` | warn | LIKE pattern starting with % prevents index usage |
 | `SC-P03` | warn | NOT IN (SELECT ...) has unexpected NULL behavior -- prefer NOT EXISTS |
 

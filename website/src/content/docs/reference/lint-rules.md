@@ -1,23 +1,23 @@
 ---
 title: Lint Rules
-description: All 61 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
+description: All 62 built-in scythe rules plus the check-time provenance and drift rules and sqruff style rules.
 ---
 
-Scythe includes 24 built-in lint rules and integrates sqruff for additional SQL style and formatting
+Scythe includes 25 built-in lint rules and integrates sqruff for additional SQL style and formatting
 rules. `default_registry()` -- the registry `scythe lint` and `scythe audit --list-rules` both read
 from -- also carries the 37 `scythe audit` rules (`SC-SEC*`, `SC-RLS*`, `SC-MIG*`, `SC-CHK01`), so all
-61 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
+62 rules run under `scythe lint` too. See the [audit guide](/scythe/guide/audit/) for the audit-only
 catalog.
 
-Two further families ship in their own registries and are **not** counted in that 61: the 11 `SC-PRV*`
+Two further families ship in their own registries and are **not** counted in that 62: the 11 `SC-PRV*`
 [provenance rules](#provenance-rules-11) and the 13 `SC-DRF*` [schema drift rules](#schema-drift-rules-13).
 Both fire only from `scythe check`, never from `scythe lint` or `scythe audit --list-rules`, so adding
-them to the 61 would advertise rules those commands can never report. The `SC-PARSE*` [parse rules](#parse-rules-4)
+them to the 62 would advertise rules those commands can never report. The `SC-PARSE*` [parse rules](#parse-rules-4)
 are a third case: `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` have their own registry, and
 `scythe audit --list-rules` lists the two audit emits. Every rule count elsewhere in these docs refers to
-the 61; the other families are always stated separately.
+the 62; the other families are always stated separately.
 
-## Scythe rules (24)
+## Scythe rules (25)
 
 ### Safety
 
@@ -30,6 +30,7 @@ the 61; the other families are always stated separately.
 | `SC-S05` | `missing-returning` | DML with :one/:many command should have a RETURNING clause (`:opt` does not trigger this rule) | Warn |
 | `SC-S06` | `ambiguous-column-in-join` | SELECT with JOIN has unqualified column references | Warn |
 | `SC-S07` | `unbound-sql-param` | SQL placeholder $N present in query body but absent from the generated parameter signature. A backstop: analysis rejects such a query first (`UNBOUND_PLACEHOLDER`, reported by `check` as `SC-PARSE02`), so this rule fires only if that check is bypassed | Error |
+| `SC-S08` | `param-without-explicit-cast` | Parameter whose type is inferred only from a literal it is compared with (`$1 > 0` is an integer, `COALESCE($1, 'x')` is text); add an explicit cast: `$1::integer` on PostgreSQL, `CAST(? AS SIGNED)` on MySQL, `CAST(? AS INTEGER)` on SQLite, with the placeholder as the query writes it (a positional `?` is reported as `? (#N)`) and a decimal cast to the dialect's maximum precision (`CAST(? AS DECIMAL(65, 30))` on MySQL). A parameter with no type evidence at all (`$1 IS NULL`, `lower($1)`, `$1 \|\| $2`) fails analysis with `UNRESOLVED_TYPE`, reported as `SC-PARSE02` | Warn |
 
 ### Codegen
 
@@ -38,6 +39,12 @@ the 61; the other families are always stated separately.
 | `SC-C01` | `missing-returns-annotation` | Query should have a @returns annotation (enforced by parser) | Off |
 | `SC-C02` | `exec-with-returning` | :exec command but query has RETURNING clause -- returned rows will be discarded | Warn |
 | `SC-C03` | `duplicate-query-names` | Multiple queries share the same @name | Error |
+
+### Parse
+
+| Code | Name | Description | Default |
+|------|------|-------------|---------|
+| `SC-PARSE03` | `misspelled-annotation` | Custom annotation that looks like a misspelling of a built-in one (`@nullible` for `@nullable`); names the suggested keyword | Warn |
 
 ### Naming
 
@@ -112,7 +119,7 @@ against the current schema, queries, engine, backend, and scythe version -- plus
 `SC-PRV10`, whether the config `scythe generate` would need is even constructible. They run only from
 `scythe check` (no flag required) and are excluded from `scythe lint` and `scythe audit --list-rules` --
 neither command reads generated files, so neither can ever produce one of these findings. They are not
-part of the 24 scythe rules or the 61 built-in total quoted above.
+part of the 25 scythe rules or the 62 built-in total quoted above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -145,7 +152,7 @@ provenance = "off"      # skip provenance verification entirely
 
 `SC-DRF*` rules compare the committed DDL against a live database's catalog. They run only from
 [`scythe check --database-url`](/scythe/guide/cli-reference/#schema-drift) (PostgreSQL only) and are
-likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 24/61 counts above.
+likewise excluded from `scythe lint` and `scythe audit --list-rules`, and from the 25/62 counts above.
 
 | Code | Name | Description | Default |
 |------|------|-------------|---------|
@@ -189,7 +196,7 @@ The `SC-PARSE*` rules report SQL scythe could not parse or analyse. Each fires f
 | `SC-PARSE04` | `unanalysed-statement` | `scythe audit` only | A PostgreSQL maintenance statement the SQL parser has no grammar for was recognised by its leading keywords and not examined by any rule | Warn |
 
 `SC-PARSE01`, `SC-PARSE02` and `SC-PARSE04` are not produced through `check_query`, so they live in their
-own registry (category `parse`) and are not part of the 61. `SC-PARSE03` inspects a query that parsed and
+own registry (category `parse`) and are not part of the 62. `SC-PARSE03` inspects a query that parsed and
 analysed, so it sits in the default registry like every other query rule (category `codegen`).
 `scythe audit --list-rules` and `--explain` list `SC-PARSE01`, `SC-PARSE03` and `SC-PARSE04`, but not
 `SC-PARSE02`: audit never runs the analyzer. `scythe audit` itself fires only `SC-PARSE01` and `SC-PARSE04`.

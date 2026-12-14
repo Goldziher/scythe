@@ -1,0 +1,19 @@
+{
+  "category": "errors/type_mismatch",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A quoted literal PostgreSQL cannot read as bigint is a real error",
+  "expected": {
+    "error": {
+      "code": "TYPE_MISMATCH",
+      "message_contains": "invalid input syntax for type bigint: \"abc\""
+    },
+    "success": false
+  },
+  "name": "unparseable_literal_for_bigint",
+  "query_sql": "-- @name GetByBadId\n-- @returns :one\nSELECT id FROM t_a WHERE id = 'abc';",
+  "schema_sql": ["CREATE TABLE t_a (id BIGINT PRIMARY KEY, x TEXT NOT NULL);"],
+  "source": "original",
+  "tags": ["error", "type_mismatch", "literal"]
+}

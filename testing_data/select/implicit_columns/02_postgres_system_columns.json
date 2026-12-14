@@ -1,0 +1,32 @@
+{
+  "category": "select/implicit_columns",
+  "config": {
+    "engine": "postgresql"
+  },
+  "description": "A PostgreSQL system column cast to a type every driver reads resolves with the cast type",
+  "expected": {
+    "query": {
+      "columns": [
+        {
+          "name": "ctid",
+          "nullable": false,
+          "type": "string"
+        },
+        {
+          "name": "xmin",
+          "nullable": false,
+          "type": "int64"
+        }
+      ],
+      "command": "many",
+      "name": "ListSystemColumns",
+      "params": []
+    },
+    "success": true
+  },
+  "name": "postgres_system_columns",
+  "query_sql": "-- @name ListSystemColumns\n-- @returns :many\nSELECT ctid::text AS ctid, xmin::text::bigint AS xmin FROM docs;",
+  "schema_sql": ["CREATE TABLE docs (v INTEGER NOT NULL);"],
+  "source": "original",
+  "tags": ["select", "implicit_column", "system_column", "postgresql"]
+}

@@ -102,12 +102,12 @@ impl Catalog {
                     }
                 })
                 .collect();
-            self.register_view(view_key, Table { columns, raw_name }, materialized);
+            self.register_view(view_key, Table::view(columns, raw_name, materialized), materialized);
             return Ok(());
         }
 
         let columns = self.resolve_select_columns(query)?;
-        self.register_view(view_key, Table { columns, raw_name }, materialized);
+        self.register_view(view_key, Table::view(columns, raw_name, materialized), materialized);
         Ok(())
     }
 
