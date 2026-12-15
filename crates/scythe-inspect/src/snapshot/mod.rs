@@ -53,8 +53,8 @@
 //! an error.
 //!
 //! The connection is the caller's: a snapshot reads it in a transaction and
-//! leaves its settings as they were. `scythe snapshot` connects without TLS,
-//! as `scythe inspect` does.
+//! leaves its settings as they were. `scythe snapshot` connects with the TLS
+//! settings of its connection string, as `scythe inspect` does.
 
 mod fetch;
 mod model;

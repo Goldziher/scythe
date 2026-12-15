@@ -92,7 +92,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
-| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL without TLS, MySQL, or a SQLite file) |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL, MySQL, or a SQLite file; PostgreSQL TLS follows `sslmode`) |
 | `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |

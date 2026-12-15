@@ -7,8 +7,9 @@
 //! when the database no longer matches it.
 //!
 //! URL precedence is the one of `scythe inspect`: `--database-url`, then
-//! `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`. The connection is made without
-//! TLS, as `scythe inspect` makes it. Objects matching `[check] ignore_objects`
+//! `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then the libpq variables
+//! (`PGHOST`, `PGDATABASE`, ...). TLS follows the `sslmode` of the URL, as for
+//! `scythe inspect`. Objects matching `[check] ignore_objects`
 //! in `scythe.toml` (when the file exists) or `--exclude` are left out.
 
 use std::io::Write;
@@ -17,7 +18,7 @@ use std::path::Path;
 use scythe_inspect::{IgnoreObjects, SnapshotOptions, snapshot_schema};
 
 use super::generate::CheckConfig;
-use super::inspect::resolve_url;
+use super::inspect::resolve_postgres_url;
 use super::shared::describe_connection;
 
 // The config file read when `--config` is not given.
@@ -61,7 +62,7 @@ struct SnapshotConfigFile {
 /// Read the schema of the database, then write, print or `--check` it as `opts` say.
 pub fn run_snapshot(opts: RunSnapshotOpts) -> Result<SnapshotOutcome, Box<dyn std::error::Error>> {
     let ignore = resolve_ignore(opts.config_path.as_deref(), &opts.exclude)?;
-    let url = resolve_url(opts.database_url.as_deref(), None)?;
+    let url = resolve_postgres_url(opts.database_url.as_deref(), None)?;
     let options = SnapshotOptions {
         schemas: opts.schemas,
         exclude_schemas: opts.exclude_schemas,
@@ -97,18 +98,10 @@ fn emit(output: Option<&str>, check: bool, ddl: &str) -> Result<SnapshotOutcome,
 fn read_snapshot(url: &str, options: &SnapshotOptions) -> Result<scythe_inspect::Snapshot, Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async {
-        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.map_err(|e| {
-            format!(
-                "failed to connect to '{}': {}",
-                describe_connection(url),
-                scythe_inspect::error::error_chain(&e)
-            )
-        })?;
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                eprintln!("scythe snapshot: database connection error: {e}");
-            }
-        });
+        let client =
+            scythe_inspect::postgres::connect(url, |e| eprintln!("scythe snapshot: database connection error: {e}"))
+                .await
+                .map_err(|e| format!("failed to connect to '{}': {e}", describe_connection(url)))?;
         Ok(snapshot_schema(&client, options).await?)
     })
 }

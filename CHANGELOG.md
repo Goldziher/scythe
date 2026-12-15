@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- PostgreSQL connections support TLS (rustls). `sslmode` follows libpq: `disable`, `prefer` (the default: TLS,
+  plain text if the server refuses), `require` (encrypted, certificate not checked), `verify-ca` (chain
+  checked) and `verify-full` (chain and host name checked). `sslrootcert=<PEM file>` in the URL or
+  key/value string sets the trusted roots; without it the bundled web PKI roots apply. `scythe inspect`,
+  `scythe snapshot`, `scythe check --database-url` and `scythe migrate` share one connect path, and
+  `scythe migrate` no longer rejects `sslmode=require|verify-ca|verify-full`.
+- With no database URL from the flag, `$DATABASE_URL`, `$SCYTHE_DATABASE_URL` or `[inspect].database_url`,
+  PostgreSQL commands (`inspect`, `snapshot`, `migrate`) connect with the libpq variables `PGHOST`, `PGPORT`,
+  `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` when `PGHOST` or `PGDATABASE` is set.
 - `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
   by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
   is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with

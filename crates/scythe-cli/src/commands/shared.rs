@@ -860,11 +860,12 @@ pub fn dialect_from_config(config_path: &str) -> Result<Option<String>, String> 
 /// userinfo of a URL, a `?password=` parameter, a `password=` keyword).
 ///
 /// A string that does not parse is described as such; the parser's own message
-/// is what `tokio_postgres::connect` reports for it.
+/// is what `scythe_inspect::postgres::connect` reports for it.
 pub fn describe_connection(connection: &str) -> String {
-    let Ok(config) = connection.parse::<tokio_postgres::Config>() else {
+    let Ok(target) = scythe_inspect::postgres::parse_connection(connection) else {
         return "<unparsable connection string>".to_string();
     };
+    let config = target.config;
     let hosts: Vec<String> = config.get_hosts().iter().map(host_name).collect();
     let ports: Vec<String> = config.get_ports().iter().map(u16::to_string).collect();
     let parts = [
@@ -2028,6 +2029,14 @@ mod tests {
                 "host=127.0.0.1 port=1 dbname=shop user=scythe",
             ),
             ("postgres://localhost/mydb", "host=localhost port=5432 dbname=mydb"),
+            (
+                "postgres://scythe:hunter2@db.example.com/shop?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem",
+                "host=db.example.com port=5432 dbname=shop user=scythe",
+            ),
+            (
+                "host=db.example.com dbname=shop user=scythe password='hunter2 x' sslmode=verify-ca sslrootcert=/etc/ca.pem",
+                "host=db.example.com dbname=shop user=scythe",
+            ),
         ];
         for (connection, expected) in cases {
             let described = describe_connection(connection);

@@ -3546,25 +3546,13 @@ fn verify_against_database(
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 
     runtime.block_on(async {
-        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
-            .await
-            // `error_chain`, not `{e}`: `tokio_postgres::Error` displays as a
-            // bare "db error", which makes a wrong password, a missing database
-            // and a missing role indistinguishable. The server's `FATAL: ...`
-            // text is one level down the source chain.
-            .map_err(|e| {
-                format!(
-                    "failed to connect to '{}': {}",
-                    describe_connection(url),
-                    scythe_inspect::error::error_chain(&e)
-                )
-            })?;
-
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                eprintln!("scythe check: database connection error: {e}");
-            }
-        });
+        // `PgConnectError` renders the server's `FATAL: ...` text, which a bare
+        // `tokio_postgres::Error` ("db error") hides: a wrong password, a missing
+        // database and a missing role would be indistinguishable.
+        let client =
+            scythe_inspect::postgres::connect(url, |e| eprintln!("scythe check: database connection error: {e}"))
+                .await
+                .map_err(|e| format!("failed to connect to '{}': {e}", describe_connection(url)))?;
 
         let mut findings = Vec::new();
         for block in &pg_blocks {

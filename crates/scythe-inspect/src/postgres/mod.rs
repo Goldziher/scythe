@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use scythe_lint::reporters::Finding;
 use scythe_lint::types::Severity;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
 
 use crate::driver::{CheckCatalogEntry, DbDriver, SkippedCheck};
 use crate::error::InspectError;
@@ -27,10 +27,14 @@ use crate::spec::CheckSpec;
 use crate::suppression::SuppressionEngine;
 
 pub mod analyzers;
+pub mod connection;
 pub mod runner;
 pub mod settings;
 pub mod sources;
 
+pub use connection::{
+    ConnectionTarget, PgConnectError, SslMode, connect, libpq_env_connection_string, parse_connection,
+};
 pub use settings::InspectSettings;
 
 /// Build the [`Finding`] reported when a check's SQL cannot be executed.
@@ -175,20 +179,14 @@ impl DbDriver for PostgresDriver {
     }
 
     async fn connect(&mut self, url: &str) -> Result<(), InspectError> {
-        let config: tokio_postgres::Config = url.parse().map_err(|e| InspectError::Connect {
+        let client = connect(url, |e| {
+            eprintln!("scythe-inspect: postgres connection task error: {e}")
+        })
+        .await
+        .map_err(|e| InspectError::Connect {
             engine: "postgres",
             source: Box::new(e),
         })?;
-        let (client, connection) = config.connect(NoTls).await.map_err(|e| InspectError::Connect {
-            engine: "postgres",
-            source: Box::new(e),
-        })?;
-
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                eprintln!("scythe-inspect: postgres connection task error: {e}");
-            }
-        });
 
         client
             .batch_execute("SET SESSION default_transaction_read_only = on")

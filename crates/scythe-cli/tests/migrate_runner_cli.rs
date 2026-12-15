@@ -155,7 +155,7 @@ fn an_unknown_status_format_is_rejected_before_connecting() {
 }
 
 #[test]
-fn a_url_requesting_tls_fails_fast_with_a_clear_message() {
+fn an_unknown_sslmode_is_reported_without_echoing_the_url() {
     let (_dir, config) = project("postgresql");
     let assert = scythe()
         .args([
@@ -164,16 +164,37 @@ fn a_url_requesting_tls_fails_fast_with_a_clear_message() {
             "--config",
             &config,
             "--database-url",
-            "postgres://u@127.0.0.1:1/db?sslmode=require",
+            "postgres://u:hunter2@127.0.0.1:1/db?sslmode=sometimes",
         ])
         .assert()
         .failure()
         .code(1);
+    let stderr = stderr_of(&assert);
     assert!(
-        stderr_of(&assert).contains("asks for sslmode=require, but scythe migrate connects without TLS"),
-        "{}",
-        stderr_of(&assert)
+        stderr.contains("failed to connect to postgres: invalid connection string: unknown sslmode `sometimes`"),
+        "{stderr}"
     );
+    assert!(!stderr.contains("hunter2"), "{stderr}");
+}
+
+#[test]
+fn a_url_requesting_tls_is_no_longer_rejected_before_connecting() {
+    let (_dir, config) = project("postgresql");
+    let assert = scythe()
+        .args([
+            "migrate",
+            "status",
+            "--config",
+            &config,
+            "--database-url",
+            "postgres://u@127.0.0.1:1/db?sslmode=verify-full",
+        ])
+        .assert()
+        .failure()
+        .code(1);
+    let stderr = stderr_of(&assert);
+    assert!(stderr.contains("failed to connect to postgres"), "{stderr}");
+    assert!(!stderr.contains("connects without TLS"), "{stderr}");
 }
 
 #[test]

@@ -31,7 +31,10 @@ scythe inspect --list-checks
 
 The connection URL is resolved in order: positional argument →
 `$DATABASE_URL` → `$SCYTHE_DATABASE_URL` → `[inspect].database_url` in
-`scythe.toml`. If none is set, `scythe inspect` exits with a clear error.
+`scythe.toml` → for PostgreSQL, the libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`) when `PGHOST` or `PGDATABASE` is set. If none is set,
+`scythe inspect` exits with a clear error. PostgreSQL TLS follows the URL's `sslmode` and `sslrootcert`;
+see [PostgreSQL TLS](/scythe/guide/cli-reference/#postgresql-tls).
 
 ## Check catalog
 

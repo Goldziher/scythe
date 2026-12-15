@@ -106,7 +106,10 @@ scythe inspect [database_url] [--format <fmt>] [--severity <level>] [--exit-zero
 ```
 
 The connection URL resolves in order: positional argument, `$DATABASE_URL`,
-`$SCYTHE_DATABASE_URL`, then `[inspect].database_url` in `scythe.toml`.
+`$SCYTHE_DATABASE_URL`, then `[inspect].database_url` in `scythe.toml`, then (PostgreSQL)
+the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and
+`PGSSLROOTCERT` when `PGHOST` or `PGDATABASE` is set. PostgreSQL TLS follows the URL's `sslmode`
+(`disable`, `prefer` (default), `require`, `verify-ca`, `verify-full`) and `sslrootcert=<pem>`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -130,7 +133,7 @@ scythe snapshot [--database-url <url>] [--schema <name>]... [--exclude-schema <n
 ```
 
 The URL resolves from `--database-url`, `$DATABASE_URL`, then
-`$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
+`$SCYTHE_DATABASE_URL`, then the libpq variables. Objects matching `[check] ignore_objects` or
 `--exclude` are left out, and so are views that read them (with a warning).
 Objects are written in dependency order (extensions after the ones they
 require; objects that wait for each other are written together, in name order,
@@ -141,7 +144,7 @@ collations and `NOT VALID` constraints, `OWNED BY`, identity options,
 partitions (`PARTITION BY` / `PARTITION OF`). A skipped foreign key,
 extension, base type, view, invalid index or exclusion constraint is a warning; a table, type, function, index or check constraint that
 needs a type, sequence, function or extension that is not selected or is
-excluded, or a partition whose parent is not selected, is an error. No TLS (as `scythe inspect`).
+excluded, or a partition whose parent is not selected, is an error. TLS follows `sslmode` (as `scythe inspect`).
 Not written: triggers, rules, policies, grants, ownership, exclusion
 constraints, invalid indexes, storage parameters, base types.
 
@@ -203,7 +206,7 @@ scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs fi
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. PostgreSQL connections use no TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected. MySQL files always run statement by statement (DDL commits implicitly).
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. PostgreSQL TLS follows `sslmode` and `sslrootcert`. MySQL files always run statement by statement (DDL commits implicitly).
 
 ## Exit Codes
 
