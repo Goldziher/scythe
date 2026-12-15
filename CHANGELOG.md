@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `json_types_import = "../types/json"` on a TypeScript `[[sql.gen]]` target imports the types named by
+  `-- @json` annotations: the generated file starts with one `import type { A, B } from "../types/json";`
+  listing the sorted, de-duplicated types the queries reference (root identifier of each type path, TypeScript
+  built-ins such as `Array` and `Record` left out), and no import when none is referenced. With
+  `output_layout = "per_file"` each module imports only its own types and a relative specifier is rebased for
+  modules in subdirectories. An empty value, or a backend that does not write TypeScript modules
+  (`javascript-*` included), is a config error (issue #399).
 - `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
   by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
   is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with

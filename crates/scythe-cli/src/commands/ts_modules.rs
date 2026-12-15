@@ -6,7 +6,7 @@
 //! text, so every scan here ignores comments and string literals (a name inside either is not a
 //! use) and reads an import statement whether it spans one line or several.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A top-level declaration a TypeScript module exports: its name and whether it is a type
 /// (`interface`/`type`, erased at runtime) rather than a value.
@@ -109,11 +109,128 @@ pub(super) fn import_shared_declarations(module: &str, shared_exports: &[Exporte
         .collect::<Vec<_>>()
         .join(", ");
     let keyword = if all_types { "import type" } else { "import" };
-    let import = format!("{keyword} {{ {names} }} from \"{specifier}\";");
+    insert_after_imports(module, &code, &format!("{keyword} {{ {names} }} from \"{specifier}\";"))
+}
 
+/// Insert `import type { ... } from "<specifier>";` after `module`'s leading import block, naming
+/// the user-written types of every `@json` mapping the module's queries reference. Returns `module`
+/// unchanged when `names` is empty.
+pub(super) fn import_json_types(module: &str, names: &BTreeSet<String>, specifier: &str) -> String {
+    if names.is_empty() {
+        return module.to_string();
+    }
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    let import = format!("import type {{ {names} }} from \"{specifier}\";");
+    insert_after_imports(module, &mask_code(module), &import)
+}
+
+/// The identifiers a TypeScript module has to import to use the `@json` types named by
+/// `neutral_type`: the root identifier of every type path written inside `json_typed<...>`, minus
+/// the TypeScript built-in types (`Array`, `Record`, `string`, ...). `Vec<Item>` yields `Vec` and
+/// `Item`, `models.Payload` yields `models`, `Item[]` yields `Item`. Empty for a neutral type that
+/// holds no `json_typed<...>`.
+pub(super) fn json_typed_import_names(neutral_type: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = neutral_type;
+    while let Some(start) = rest.find(JSON_TYPED_PREFIX) {
+        let body = &rest[start + JSON_TYPED_PREFIX.len()..];
+        let end = matching_angle_end(body);
+        names.extend(type_path_roots(&body[..end]));
+        rest = &body[end..];
+    }
+    names
+}
+
+const JSON_TYPED_PREFIX: &str = "json_typed<";
+
+// Types TypeScript resolves without an import, so a `@json` type naming one needs none.
+const TYPESCRIPT_BUILT_IN_TYPES: &[&str] = &[
+    "any",
+    "Array",
+    "bigint",
+    "BigInt",
+    "boolean",
+    "Boolean",
+    "Buffer",
+    "Date",
+    "Exclude",
+    "Extract",
+    "Map",
+    "never",
+    "NonNullable",
+    "null",
+    "number",
+    "Number",
+    "object",
+    "Object",
+    "Omit",
+    "Partial",
+    "Pick",
+    "Promise",
+    "Readonly",
+    "ReadonlyArray",
+    "ReadonlyMap",
+    "ReadonlySet",
+    "Record",
+    "Required",
+    "Set",
+    "string",
+    "String",
+    "symbol",
+    "Uint8Array",
+    "undefined",
+    "unknown",
+    "void",
+];
+
+// The byte offset of the `>` closing the argument list `body` starts in, or its length when the
+// list is not closed.
+fn matching_angle_end(body: &str) -> usize {
+    let mut depth = 1usize;
+    for (index, c) in body.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index;
+                }
+            }
+            _ => {}
+        }
+    }
+    body.len()
+}
+
+// The first identifier of every type path in `expression`, built-in types left out. A path's later
+// segments (`Payload` in `models.Payload` or `crate::models::Payload`) are reached through its
+// first.
+fn type_path_roots(expression: &str) -> Vec<String> {
+    let mut roots = Vec::new();
+    let mut identifier = String::new();
+    let mut qualified = false;
+    for c in expression.chars().chain(std::iter::once(' ')) {
+        if is_identifier_char(c) {
+            identifier.push(c);
+            continue;
+        }
+        if !identifier.is_empty() {
+            if !qualified && !TYPESCRIPT_BUILT_IN_TYPES.contains(&identifier.as_str()) {
+                roots.push(std::mem::take(&mut identifier));
+            }
+            identifier.clear();
+        }
+        qualified = matches!(c, '.' | ':');
+    }
+    roots
+}
+
+// `module` with `import` inserted after its leading import block, followed by a blank line when the
+// module had no import before. `code` is `module` masked (see [`mask_code`]).
+fn insert_after_imports(module: &str, code: &str, import: &str) -> String {
     let mut lines: Vec<&str> = module.lines().collect();
     let insert_at = leading_import_block_end(&code.lines().collect::<Vec<_>>());
-    lines.insert(insert_at, &import);
+    lines.insert(insert_at, import);
     if insert_at == 0 {
         lines.insert(1, "");
     }
@@ -751,5 +868,53 @@ mod tests {
         let module = "import type { PoolClient } from \"pg\";\n\nexport const sql = `SELECT '\nimport { Ghost } from \"ghost\";\n' AS text`;\nexport function f(c: PoolClient) {}\n";
 
         assert_eq!(prune_unused_imports(module), module);
+    }
+
+    #[test]
+    fn json_typed_import_names_keep_the_root_of_every_user_written_type_path() {
+        let cases: [(&str, &[&str]); 11] = [
+            ("json_typed<SourceThread>", &["SourceThread"]),
+            ("json_typed<models.Payload>", &["models"]),
+            ("json_typed<Item[]>", &["Item"]),
+            ("json_typed<[]Item>", &["Item"]),
+            ("json_typed<Array<Item>>", &["Item"]),
+            ("json_typed<Record<string, Item>>", &["Item"]),
+            ("json_typed<Map<Key, Array<Item>>>", &["Key", "Item"]),
+            ("json_typed<string>", &[]),
+            ("json_typed<Date[]>", &[]),
+            ("array<json_typed<Item>>", &["Item"]),
+            ("array<string>", &[]),
+        ];
+        for (neutral_type, expected) in cases {
+            assert_eq!(json_typed_import_names(neutral_type), expected, "{neutral_type}");
+        }
+    }
+
+    #[test]
+    fn import_json_types_inserts_one_sorted_type_import_after_the_leading_imports() {
+        let module = "// header\nimport type { PoolClient } from \"pg\";\n\nexport const x = 1;\n";
+        let names: BTreeSet<String> = ["Zeta", "Alpha"].iter().map(|name| (*name).to_string()).collect();
+
+        assert_eq!(
+            import_json_types(module, &names, "../types/json"),
+            "// header\nimport type { PoolClient } from \"pg\";\nimport type { Alpha, Zeta } from \"../types/json\";\n\nexport const x = 1;\n"
+        );
+    }
+
+    #[test]
+    fn import_json_types_adds_a_blank_line_when_the_module_has_no_imports() {
+        let names: BTreeSet<String> = std::iter::once("Alpha".to_string()).collect();
+
+        assert_eq!(
+            import_json_types("export const x = 1;\n", &names, "./json"),
+            "import type { Alpha } from \"./json\";\n\nexport const x = 1;\n"
+        );
+    }
+
+    #[test]
+    fn import_json_types_leaves_a_module_alone_when_no_type_is_referenced() {
+        let module = "import type { PoolClient } from \"pg\";\n";
+
+        assert_eq!(import_json_types(module, &BTreeSet::new(), "./json"), module);
     }
 }

@@ -260,6 +260,7 @@ naming = "warn"
 - `bigint = "string"` (default), `"number"` or `"bigint"` (`typescript-pg`, `javascript-pg`): for `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up (import it from `_common` with `output_layout = "per_file"`), or `int8` values stay strings.
 - `zod_parse = "true"` (`typescript-pg` only): returns `Schema.parse(row)`; needs `row_type = "zod"`.
 - `output_layout = "per_file"` (not `javascript-*`): one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to; `scythe generate` deletes stale modules that carry a matching scythe provenance header. Switching back to `single` does not delete per-file modules.
+- `json_types_import = "../types/json"` (not `javascript-*`): imports the types named by `-- @json` annotations with one `import type { ... }` from that module; without it `-- @json payload = SourceThread` leaves `SourceThread` unresolved in the generated file.
 
 ### structs_only option
 
