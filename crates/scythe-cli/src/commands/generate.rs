@@ -75,6 +75,9 @@ struct SqlConfig {
     schema_source: SchemaSource,
     migration_format: MigrationFormat,
     schema: Vec<String>,
+    /// Type-only files (tables a library creates at runtime) that join the
+    /// catalog but are never migrations: `migrate` and `audit` skip them.
+    schema_external: Vec<String>,
     queries: Vec<String>,
     /// Extra files that define `-- @fragment`s; their fragments are visible to
     /// every query of this block (see `FragmentLibrary`).
@@ -102,7 +105,7 @@ struct SqlConfig {
 /// `#[serde(deny_unknown_fields)]` is safe here specifically because this
 /// struct's field list is already the complete, documented `[[sql]]` schema
 /// (see the Fields table for `[[sql]]` in `configuration.md`): `name`,
-/// `engine`, `schema_source`, `schema`, `queries`, `fragments`, `output`, `gen`,
+/// `engine`, `schema_source`, `schema`, `schema_external`, `queries`, `fragments`, `output`, `gen`,
 /// `type_overrides`. It is deliberately *not* applied to `ScytheConfig` (the
 /// enclosing top-level struct) or to the separate, narrower `SqlConfig`
 /// copies in `audit.rs`, `lint_cmd.rs`, and `fmt.rs`: those are intentionally
@@ -120,6 +123,8 @@ struct RawSqlConfig {
     #[serde(default)]
     migration_format: MigrationFormat,
     schema: Vec<String>,
+    #[serde(default)]
+    schema_external: Vec<String>,
     queries: Vec<String>,
     #[serde(default)]
     fragments: Vec<String>,
@@ -146,6 +151,7 @@ impl TryFrom<RawSqlConfig> for SqlConfig {
             schema_source: raw.schema_source,
             migration_format: raw.migration_format,
             schema: raw.schema,
+            schema_external: raw.schema_external,
             queries: raw.queries,
             fragments: raw.fragments,
             output: raw.output,
@@ -1362,6 +1368,7 @@ fn prepare_block<'a>(
         engine: &sql_config.engine,
         dialect,
         patterns: &sql_config.schema,
+        external_patterns: &sql_config.schema_external,
         base_dir,
         source: sql_config.schema_source,
         migration_format: sql_config.migration_format,
@@ -3113,6 +3120,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             engine: &sql_config.engine,
             dialect,
             patterns: &sql_config.schema,
+            external_patterns: &sql_config.schema_external,
             base_dir,
             source: sql_config.schema_source,
             migration_format: sql_config.migration_format,
@@ -5032,6 +5040,20 @@ backend = \"rust-sqlx\"
         );
     }
 
+    #[test]
+    fn schema_external_is_an_accepted_sql_block_key() {
+        let toml = sql_block("schema_external = [\"db/external.sql\"]\noutput = \"src/generated\"\n");
+        let config: ScytheConfig = toml::from_str(&toml).expect("schema_external must parse");
+        assert_eq!(config.sql[0].schema_external, vec!["db/external.sql".to_string()]);
+    }
+
+    #[test]
+    fn schema_external_defaults_to_empty() {
+        let toml = sql_block("output = \"src/generated\"\n");
+        let config: ScytheConfig = toml::from_str(&toml).unwrap();
+        assert!(config.sql[0].schema_external.is_empty());
+    }
+
     /// Without `--database-url`, `verify_against_database` never runs, so
     /// analyzed queries must not be retained for it.
     #[test]
@@ -6360,6 +6382,7 @@ backend = \"rust-sqlx\"
             schema_source: SchemaSource::Parse,
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
+            schema_external: Vec::new(),
             queries: Vec::new(),
             fragments: Vec::new(),
             output: Some(output_dir.to_string_lossy().into_owned()),
@@ -6573,6 +6596,7 @@ backend = \"rust-sqlx\"
             schema_source: SchemaSource::Parse,
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
+            schema_external: Vec::new(),
             queries: Vec::new(),
             fragments: Vec::new(),
             output: None,
@@ -6683,6 +6707,7 @@ backend = \"rust-sqlx\"
             schema_source: SchemaSource::Parse,
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
+            schema_external: Vec::new(),
             queries: Vec::new(),
             fragments: Vec::new(),
             output: None,
@@ -6897,6 +6922,7 @@ backend = \"rust-sqlx\"
             schema_source: SchemaSource::Parse,
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
+            schema_external: Vec::new(),
             queries: Vec::new(),
             fragments: Vec::new(),
             output: None,
@@ -7070,6 +7096,7 @@ backend = \"rust-sqlx\"
             schema_source: SchemaSource::Parse,
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
+            schema_external: Vec::new(),
             queries: Vec::new(),
             fragments: Vec::new(),
             output: Some(dir.path().to_string_lossy().into_owned()),
@@ -7120,6 +7147,7 @@ backend = \"rust-sqlx\"
             schema_source: SchemaSource::Parse,
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
+            schema_external: Vec::new(),
             queries: Vec::new(),
             fragments: Vec::new(),
             output: None,
@@ -7307,6 +7335,7 @@ backend = \"rust-sqlx\"
             schema_source: SchemaSource::Parse,
             migration_format: MigrationFormat::Plain,
             schema: Vec::new(),
+            schema_external: Vec::new(),
             queries: Vec::new(),
             fragments: Vec::new(),
             output: None,
@@ -7702,6 +7731,7 @@ backend = \"rust-sqlx\"
                 schema_source: SchemaSource::Parse,
                 migration_format: MigrationFormat::Plain,
                 schema: Vec::new(),
+                schema_external: Vec::new(),
                 queries: Vec::new(),
                 fragments: Vec::new(),
                 output: None,
@@ -7749,6 +7779,7 @@ backend = \"rust-sqlx\"
                 schema_source: SchemaSource::Parse,
                 migration_format: MigrationFormat::Plain,
                 schema: Vec::new(),
+                schema_external: Vec::new(),
                 queries: Vec::new(),
                 output: None,
                 gen_config: Some(GenTargets::Array(vec![GenTarget {

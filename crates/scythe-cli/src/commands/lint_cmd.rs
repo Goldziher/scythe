@@ -208,6 +208,8 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
         migration_format: MigrationFormat,
         #[serde(default)]
         schema: Vec<String>,
+        #[serde(default)]
+        schema_external: Vec<String>,
     }
 
     let config_str = match std::fs::read_to_string(config_path) {
@@ -237,6 +239,7 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
         engine: engine_label,
         dialect: sql_dialect,
         patterns: &first.schema,
+        external_patterns: &first.schema_external,
         base_dir,
         source: first.schema_source,
         migration_format: first.migration_format,
@@ -605,6 +608,8 @@ fn lint_from_config(
     struct SqlConfig {
         name: String,
         schema: Vec<String>,
+        #[serde(default)]
+        schema_external: Vec<String>,
         queries: Vec<String>,
         #[serde(default)]
         fragments: Vec<String>,
@@ -763,6 +768,7 @@ fn lint_from_config(
             engine: &sql_config.engine,
             dialect: sql_dialect,
             patterns: &sql_config.schema,
+            external_patterns: &sql_config.schema_external,
             base_dir,
             source: sql_config.schema_source,
             migration_format: sql_config.migration_format,

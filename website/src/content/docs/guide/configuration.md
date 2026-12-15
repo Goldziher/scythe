@@ -29,6 +29,7 @@ engine = "postgresql"                  # Database engine: postgresql, mysql, sql
 schema_source = "parse"                # Catalog source: parse (default) or execute
 migration_format = "plain"             # plain (default), dbmate, goose, node-pg-migrate or updown
 schema = ["sql/schema/*.sql"]          # Glob patterns for DDL files
+# schema_external = ["sql/external.sql"]  # Type-only DDL files, never migrations
 queries = ["sql/queries/*.sql"]        # Glob patterns for annotated query files
 output = "src/generated"               # Output directory for generated code
 
@@ -82,6 +83,7 @@ performance = "warn"
 | `schema_source` | string | no | Build the catalog by parsing DDL (`"parse"`, default) or executing trusted DDL in an embedded database (`"execute"`). Execute mode supports `sqlite`, `sqlite3`, and `duckdb`. |
 | `migration_format` | string | no | How the schema files are laid out as migrations: `"plain"` (default), `"dbmate"`, `"goose"`, `"node-pg-migrate"` or `"updown"`. Only the up part of each migration feeds the catalog. See [Migration files](#migration-files). |
 | `schema` | string[] | yes | Glob patterns for schema DDL files, processed in list order; the files one pattern matches are read in natural order. Relative patterns resolve against the config file's directory. See [Migration files](#migration-files). |
+| `schema_external` | string[] | no | Glob patterns for type-only DDL files: tables, types or functions that something else creates, such as a library that sets up its own tables at runtime. They feed the catalog for `generate`, `check`, `lint` and the `check --database-url` drift comparison, loaded before the `schema` files and always read as plain SQL. `scythe migrate` never applies, lists or baselines them, and `scythe audit` and the migration rules do not examine them. A file that `schema` also matches is an error. See [External schema files](#external-schema-files). |
 | `queries` | string[] | yes | Glob patterns for annotated query files. Relative patterns resolve against the config file's directory. |
 | `fragments` | string[] | no | Glob patterns for files holding `-- @fragment` definitions shared by the queries of this block, in addition to fragments defined in the query files. Each pattern must match at least one file. A file also matched by `queries` is read once; a file only listed here may hold nothing but definitions. See [@fragment and @include](/guide/annotations/#fragment-and-include). |
 | `output` | string | no | **Legacy.** Output directory used only as the default for the legacy `[sql.gen.<lang>]` table form below. Ignored by the `[[sql.gen]]` array form -- each array target needs its own `output` key. Defaults to `"generated"` when `gen` is absent entirely. A relative path resolves against the config file's directory. |
@@ -137,6 +139,23 @@ file without its `*.up.sql` sibling, or a pattern that matches only down files, 
 
 `scythe fmt` is not a replay: it formats every file the `schema` globs match, up and down sections of both
 directions included, whatever `migration_format` says.
+
+### External schema files
+
+`schema` doubles as the migration list for `scythe migrate`, so a file in it is applied to the database. List
+a file in `schema_external` instead when it only declares objects that something else creates, so that
+queries over them still type-check:
+
+```toml
+schema = ["db/migrations/*.sql"]
+schema_external = ["db/external.sql"]
+```
+
+External files are loaded into the catalog before the `schema` files, so migrations can reference their
+objects, and are read as plain SQL whatever `migration_format` says. `scythe migrate` ignores them and
+`scythe audit` and the migration lint rules do not examine them. `scythe check --database-url` counts their
+objects as declared, so a live table they describe is not reported as undeclared. Listing the same file in
+`schema` and `schema_external` is an error, and so is a `schema_external` pattern that matches no file.
 
 ### Schema source
 

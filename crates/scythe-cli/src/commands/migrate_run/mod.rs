@@ -34,7 +34,7 @@ use scythe_lint::{Severity, emit_findings};
 
 use super::audit::audit_explicit_files;
 use super::inspect::resolve_url;
-use super::shared::{MigrationFormat, config_dir, resolve_schema_globs};
+use super::shared::{MigrationFormat, config_dir, resolve_external_globs, resolve_schema_globs};
 use engine::{Engine, EngineKind};
 use plan::{
     MigrationFile, MigrationState, Plan, baseline_targets, build_plan, load_migrations, prepare, render_plan,
@@ -151,6 +151,8 @@ struct MigrateSqlBlock {
     engine: String,
     schema: Vec<String>,
     #[serde(default)]
+    schema_external: Vec<String>,
+    #[serde(default)]
     migration_format: MigrationFormat,
 }
 
@@ -179,6 +181,14 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
         config_dir(&opts.config_path),
         &format!("[{}] schema", block.name),
         block.migration_format,
+    )?;
+    // Never migrations; read only to reject a file that `schema` matches too.
+    resolve_external_globs(
+        "migrate",
+        &block.name,
+        &block.schema_external,
+        config_dir(&opts.config_path),
+        &paths,
     )?;
     let files = load_migrations(&paths, block.migration_format, &engine.dialect())?;
 
@@ -586,6 +596,7 @@ mod tests {
             name: "x".into(),
             engine: engine.into(),
             schema: vec![],
+            schema_external: vec![],
             migration_format: MigrationFormat::Plain,
         }
     }
