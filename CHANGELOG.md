@@ -412,12 +412,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removes the views over a dropped object (and the views over those), including views that read it through
   a table function (`FROM f(...)`), a typed literal (`mood 'ok'`) or an array cast (`::mood[]`); a `WITH`
   alias shadows a table only within the query that declares it, and a plain `WITH` alias is not visible to
-  itself or to the aliases declared after it. `DROP ... CASCADE` of a type or domain removes the dependent
-  views but leaves table columns of that type in the catalog. A function never refuses a drop (built-in
+  itself or to the aliases declared after it. A function never refuses a drop (built-in
   functions and overloads make resolving a bare name unreliable), but `DROP FUNCTION ... CASCADE` removes the
   views that call it once its last overload is gone. A call counts only through a qualified name or the
   replay `search_path`, so a view calling the built-in `lower(...)` survives `DROP FUNCTION app.lower(...)
   CASCADE` (issue #365).
+- Views are also linked to the columns they read (named anywhere in the query, or every column a `SELECT *`
+  expands to), so on PostgreSQL `ALTER TABLE ... DROP COLUMN` of a column a view reads is a syntax error that
+  names the views, and with `CASCADE` it drops those views and the views over them. A column no view reads
+  drops as before, and `RENAME COLUMN` and `RENAME TO` keep the links. An unqualified column counts for every
+  relation of the query that has a column of that name, so a view may be taken to read a column it only
+  shares a name with. `DROP TYPE ... CASCADE` and `DROP DOMAIN ... CASCADE` also drop the table columns of
+  that type, and the views that read those columns; without `CASCADE` the columns stay (issue #365).
+- A catalog built from an inspected PostgreSQL database links its views to what they read, from the
+  definition `pg_get_viewdef` reports, so it refuses and cascades drops as a replayed schema does.
+  `RelationDefinition::query` attaches a view's definition; one that does not parse as a single query is kept
+  without relation or column dependencies (so a drop of what it reads is neither refused nor cascaded to it)
+  rather than failing the catalog build, while a replayed `CREATE VIEW` that does not parse stays an error
+  (issue #365).
+- A column qualified by an unaliased quoted table (`SELECT "Orders".total FROM "Orders"`, `"Orders".*`) counts
+  as read by a view, so `ALTER TABLE "Orders" DROP COLUMN total` is refused or cascaded (issue #365).
 - `SET search_path`, `SET LOCAL`, `RESET` and `set_config('search_path', ...)` are applied while schema files
   are replayed (PostgreSQL), so unqualified names created after them land in the right schema and resolve
   through it. Each file starts with no path, and `DEFAULT` or `RESET` return to no path;

@@ -328,6 +328,31 @@ async fn fetch_enum_labels(client: &Client) -> Result<HashMap<u32, Vec<String>>,
     Ok(labels)
 }
 
+// A `pg_class` relation as fetched, before it becomes a catalog definition.
+struct InspectedRelation {
+    schema: String,
+    name: String,
+    // `pg_class.relkind`.
+    kind: String,
+    // `pg_get_viewdef` of a view or materialized view.
+    query: Option<String>,
+    columns: Vec<ColumnDefinition>,
+}
+
+impl InspectedRelation {
+    fn into_definition(self) -> RelationDefinition {
+        let name = CatalogObjectName::qualified(self.schema, self.name);
+        if !matches!(self.kind.as_str(), "v" | "m") {
+            return RelationDefinition::table(name, self.columns);
+        }
+        let view = RelationDefinition::view(name, self.columns);
+        match self.query {
+            Some(query) => view.query(query),
+            None => view,
+        }
+    }
+}
+
 async fn fetch_tables(
     client: &Client,
     types: &HashMap<u32, PgTypeRow>,
@@ -340,10 +365,15 @@ async fn fetch_tables(
     // collision and the filter that selects the rows must come from the same
     // list, and a schema the DDL declared but the search path omits has no
     // `array_position` in `current_schemas(false)` at all.
+    //
+    // The relations are selected in a subquery that `OFFSET 0` keeps from
+    // being flattened, so `pg_get_viewdef` runs once per view rather than once
+    // per column row.
     let sql = format!(
-        "SELECT n.nspname::text AS schema_name, \
-                c.relname::text  AS relation_name, \
-                c.relkind::text  AS relation_kind, \
+        "SELECT c.schema_name, \
+                c.relation_name, \
+                c.relation_kind, \
+                c.view_definition, \
                 a.attname::text  AS column_name, \
                 a.attnotnull     AS not_null, \
                 a.atttypid       AS type_oid, \
@@ -357,15 +387,26 @@ async fn fetch_tables(
                       AND key_column.ordinal <= i.indnkeyatts \
                       AND key_column.attnum = a.attnum \
                 ) AS primary_key, \
-                array_position($1::text[], n.nspname::text) AS schema_rank \
-         FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                c.schema_rank \
+         FROM ( \
+             SELECT c.oid, \
+                    n.nspname::text AS schema_name, \
+                    c.relname::text AS relation_name, \
+                    c.relkind::text AS relation_kind, \
+                    CASE WHEN c.relkind IN ('v', 'm') \
+                         THEN pg_catalog.pg_get_viewdef(c.oid, false) \
+                    END AS view_definition, \
+                    array_position($1::text[], n.nspname::text) AS schema_rank \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ({RELATION_KINDS}) \
+               AND n.nspname::text = ANY ($1::text[]) \
+             OFFSET 0 \
+         ) c \
          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
-         WHERE c.relkind IN ({RELATION_KINDS}) \
-           AND n.nspname::text = ANY ($1::text[]) \
-           AND a.attnum > 0 \
+         WHERE a.attnum > 0 \
            AND NOT a.attisdropped \
-         ORDER BY schema_rank, c.relname, a.attnum"
+         ORDER BY c.schema_rank, c.relation_name, a.attnum"
     );
 
     let scope_param: Vec<&str> = scope.iter().map(String::as_str).collect();
@@ -378,7 +419,7 @@ async fn fetch_tables(
     // the bare alias used for an unqualified DDL declaration.
     let mut winning_relations: HashMap<String, (i32, String)> = HashMap::new();
     let mut relation_indexes: HashMap<String, usize> = HashMap::new();
-    let mut catalog_relations: Vec<(String, String, String, Vec<ColumnDefinition>)> = Vec::new();
+    let mut catalog_relations: Vec<InspectedRelation> = Vec::new();
 
     for row in &rows {
         let schema: String = row.get("schema_name");
@@ -394,7 +435,13 @@ async fn fetch_tables(
                 table = table.without_authoritative_nullability();
             }
             relation_indexes.insert(qualified_key.clone(), catalog_relations.len());
-            catalog_relations.push((schema, relation.clone(), relation_kind, Vec::new()));
+            catalog_relations.push(InspectedRelation {
+                schema,
+                name: relation.clone(),
+                kind: relation_kind,
+                query: row.get("view_definition"),
+                columns: Vec::new(),
+            });
             description.tables.insert(qualified_key.clone(), table);
             match winning_relations.get(&bare_key) {
                 Some((winner_rank, _)) if *winner_rank <= rank => {}
@@ -433,7 +480,7 @@ async fn fetch_tables(
             if primary_key {
                 definition = definition.primary_key();
             }
-            catalog_relations[index].3.push(definition);
+            catalog_relations[index].columns.push(definition);
         }
     }
 
@@ -445,14 +492,7 @@ async fn fetch_tables(
 
     Ok(catalog_relations
         .into_iter()
-        .map(|(schema, relation, relation_kind, columns)| {
-            let name = CatalogObjectName::qualified(schema, relation);
-            if matches!(relation_kind.as_str(), "v" | "m") {
-                RelationDefinition::view(name, columns)
-            } else {
-                RelationDefinition::table(name, columns)
-            }
-        })
+        .map(InspectedRelation::into_definition)
         .collect())
 }
 

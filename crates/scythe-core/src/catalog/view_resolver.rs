@@ -49,7 +49,7 @@ impl Catalog {
     ) -> Result<(), ScytheError> {
         let view_key = self.relation_key(&name, temporary)?;
         let raw_name = object_name_to_raw_name(&name);
-        let dependencies = self.query_dependencies(&query);
+        let dependencies = self.view_query_dependencies(&query);
 
         // `CREATE VIEW v (a, b) AS SELECT ...` renames the body's projected
         // columns positionally; it does not redeclare their types. The body
@@ -126,14 +126,8 @@ impl Catalog {
 
     /// Register a view with what it reads: the `dependencies` of its query and
     /// the enums, composites and domains its columns are typed with.
-    fn register_view(&mut self, key: String, table: Table, materialized: bool, mut dependencies: Vec<Dependency>) {
-        for column in &table.columns {
-            if let Some(dependency) = self.column_type_dependency(&column.sql_type)
-                && !dependencies.contains(&dependency)
-            {
-                dependencies.push(dependency);
-            }
-        }
+    fn register_view(&mut self, key: String, table: Table, materialized: bool, dependencies: Vec<Dependency>) {
+        let dependencies = self.with_column_type_dependencies(dependencies, &table.columns);
         self.view_dependencies.insert(key.clone(), dependencies);
         let kind = if materialized {
             ViewKind::Materialized

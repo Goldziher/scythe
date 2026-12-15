@@ -85,6 +85,10 @@ pub struct Catalog {
     views: AHashMap<String, ViewKind>,
     // What each view in `views` reads, by the view's key.
     view_dependencies: AHashMap<String, Vec<Dependency>>,
+    // The domain each domain-typed column of a table is declared with, by the
+    // table's key and the column's name: the column's `sql_type` is the
+    // domain's base type, so the domain is not recoverable from it.
+    domain_columns: AHashMap<String, AHashMap<String, String>>,
     relation_names: AHashMap<String, CatalogObjectName>,
     raw_column_types: AHashMap<String, AHashMap<String, String>>,
     generated_column_kinds: AHashMap<String, AHashMap<String, GeneratedColumnKind>>,
@@ -407,6 +411,7 @@ impl Catalog {
             dropped_schemas: AHashSet::new(),
             views: AHashMap::new(),
             view_dependencies: AHashMap::new(),
+            domain_columns: AHashMap::new(),
             relation_names: AHashMap::new(),
             raw_column_types: AHashMap::new(),
             generated_column_kinds: AHashMap::new(),
@@ -1190,8 +1195,7 @@ impl Catalog {
             removals.extend(removal);
         }
         for removal in removals {
-            self.remove_views(&removal.views);
-            self.remove_functions(&removal.functions);
+            self.remove_dependents(&removal);
             self.remove_relation(&removal.key);
         }
         Ok(())
@@ -1228,6 +1232,7 @@ impl Catalog {
         Ok(Some(Removal {
             key: resolved,
             views,
+            columns: Vec::new(),
             functions,
         }))
     }
@@ -1252,6 +1257,7 @@ impl Catalog {
         self.relation_names.remove(key);
         self.raw_column_types.remove(key);
         self.generated_column_kinds.remove(key);
+        self.domain_columns.remove(key);
     }
 
     // Forget that `key` is a view, and what it reads: a table now holds the
@@ -1290,25 +1296,46 @@ impl Catalog {
             let Some(resolved) = self.resolve_type(&key) else {
                 continue;
             };
-            let views = self.views_to_drop(
-                &Dependency::Type(resolved.clone()),
-                &format!("type \"{key}\""),
-                cascade,
-                &[],
-            )?;
-            let functions = self.functions_dropped_with(&resolved, &views, cascade);
-            removals.push(Removal {
-                key: resolved,
-                views,
-                functions,
-            });
+            removals.push(self.plan_type_drop(resolved, &format!("type \"{key}\""), cascade)?);
         }
         for removal in removals {
-            self.remove_views(&removal.views);
-            self.remove_functions(&removal.functions);
+            self.remove_dependents(&removal);
             self.remove_type(&removal.key);
         }
         Ok(())
+    }
+
+    // What dropping the type registered as `resolved` removes. `CASCADE` also
+    // removes the table columns of the type, as PostgreSQL does, and the views
+    // that read those columns. Without it the columns stay as they are: the
+    // catalog does not refuse a drop that table columns depend on.
+    fn plan_type_drop(&self, resolved: String, description: &str, cascade: bool) -> Result<Removal, ScytheError> {
+        let mut views = self.views_to_drop(&Dependency::Type(resolved.clone()), description, cascade, &[])?;
+        let columns = if cascade {
+            self.columns_of_type(&resolved)
+        } else {
+            Vec::new()
+        };
+        for (relation, column) in &columns {
+            let dependency = Dependency::Column(relation.clone(), column.clone());
+            views.extend(self.views_to_drop(&dependency, description, true, &[])?);
+        }
+        views.sort();
+        views.dedup();
+        let functions = self.functions_dropped_with(&resolved, &views, cascade);
+        Ok(Removal {
+            key: resolved,
+            views,
+            columns,
+            functions,
+        })
+    }
+
+    // Remove what a validated drop takes along with its object.
+    fn remove_dependents(&mut self, removal: &Removal) {
+        self.remove_views(&removal.views);
+        self.remove_functions(&removal.functions);
+        self.remove_columns(&removal.columns);
     }
 
     // Remove the enum, composite type or domain registered as `resolved`.
@@ -1324,16 +1351,9 @@ impl Catalog {
         let Some(resolved) = resolve_ddl_key(&self.domains, key, self.scope()) else {
             return Ok(());
         };
-        let views = self.views_to_drop(
-            &Dependency::Type(resolved.clone()),
-            &format!("domain \"{key}\""),
-            cascade,
-            &[],
-        )?;
-        let functions = self.functions_dropped_with(&resolved, &views, cascade);
-        self.remove_views(&views);
-        self.remove_functions(&functions);
-        self.remove_domain(&resolved);
+        let removal = self.plan_type_drop(resolved, &format!("domain \"{key}\""), cascade)?;
+        self.remove_dependents(&removal);
+        self.remove_domain(&removal.key);
         Ok(())
     }
 
@@ -1374,6 +1394,7 @@ impl Catalog {
         let table_name = self.relation_key(&ct.name, ct.temporary)?;
         let raw_name = object_name_to_raw_name(&ct.name);
         let has_implicit_columns = !sqlite_without_rowid(&ct);
+        let mut domain_columns: AHashMap<String, String> = AHashMap::new();
 
         let columns: Vec<Column> = if ct.columns.is_empty() {
             match ct.query {
@@ -1406,6 +1427,9 @@ impl Catalog {
 
             for col_def in &ct.columns {
                 let col_name = ident_to_lower(&col_def.name);
+                if let Some(domain) = self.domain_of(&col_def.data_type) {
+                    domain_columns.insert(col_name.clone(), domain);
+                }
                 let (sql_type, is_serial) = normalize_data_type(&col_def.data_type, &self.domains, *dialect);
 
                 let sql_type = if let DataType::Enum(variants, _bits) = &col_def.data_type {
@@ -1548,6 +1572,10 @@ impl Catalog {
         }
 
         self.forget_view(&table_name);
+        self.domain_columns.remove(&table_name);
+        if !domain_columns.is_empty() {
+            self.domain_columns.insert(table_name.clone(), domain_columns);
+        }
         self.tables
             .insert(table_name, Table::base(columns, raw_name, has_implicit_columns));
         Ok(())
@@ -1564,6 +1592,7 @@ impl Catalog {
         for op in operations {
             match op {
                 AlterTableOperation::AddColumn { column_def, .. } => {
+                    self.record_domain_column(&table_key, &ident_to_lower(&column_def.name), &column_def.data_type);
                     let Some(table) = get_ddl_mut(
                         &mut self.tables,
                         &table_key,
@@ -1613,35 +1642,21 @@ impl Catalog {
                         quoted: column_def.name.quote_style.is_some(),
                     });
                 }
-                AlterTableOperation::DropColumn { column_names, .. } => {
-                    let Some(table) = get_ddl_mut(
-                        &mut self.tables,
-                        &table_key,
-                        Scope::new(self.search_path.as_deref(), self.dialect),
-                    ) else {
-                        return Err(ScytheError::unknown_table(&table_key));
-                    };
-                    for column_name in &column_names {
-                        let col_lower = ident_to_lower(column_name);
-                        table.columns.retain(|c| c.name != col_lower);
-                    }
+                AlterTableOperation::DropColumn {
+                    column_names,
+                    drop_behavior,
+                    ..
+                } => {
+                    let cascade = drop_behavior == Some(DropBehavior::Cascade);
+                    self.process_drop_columns(&table_key, &column_names, cascade)?;
                 }
                 AlterTableOperation::RenameColumn {
                     old_column_name,
                     new_column_name,
                 } => {
-                    let Some(table) = get_ddl_mut(
-                        &mut self.tables,
-                        &table_key,
-                        Scope::new(self.search_path.as_deref(), self.dialect),
-                    ) else {
-                        return Err(ScytheError::unknown_table(&table_key));
-                    };
                     let old_name = ident_to_lower(&old_column_name);
                     let new_name = ident_to_lower(&new_column_name);
-                    if let Some(col) = table.columns.iter_mut().find(|c| c.name == old_name) {
-                        col.name = new_name;
-                    }
+                    self.process_rename_column(&table_key, &old_name, &new_name)?;
                 }
                 AlterTableOperation::RenameTable { table_name } => {
                     let (sqlparser::ast::RenameTableNameKind::To(new_name)
@@ -1657,6 +1672,7 @@ impl Catalog {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     let col_lower = ident_to_lower(&column_name);
+                    let mut retyped: Option<DataType> = None;
                     if let Some(col) = table.columns.iter_mut().find(|c| c.name == col_lower) {
                         match op {
                             AlterColumnOperation::SetNotNull => {
@@ -1668,6 +1684,7 @@ impl Catalog {
                             AlterColumnOperation::SetDataType { data_type, .. } => {
                                 let (new_type, _) = normalize_data_type(&data_type, &self.domains, *dialect);
                                 col.sql_type = new_type;
+                                retyped = Some(data_type);
                             }
                             AlterColumnOperation::SetDefault { value } => {
                                 col.default = default_after_set_default(col.default.take(), &value);
@@ -1681,6 +1698,9 @@ impl Catalog {
                             }
                             _ => {}
                         }
+                    }
+                    if let Some(data_type) = retyped {
+                        self.record_domain_column(&table_key, &col_lower, &data_type);
                     }
                 }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
@@ -1790,6 +1810,9 @@ impl Catalog {
             self.views.insert(new_key.clone(), kind);
         }
         self.rename_relation_dependencies(&old_key, &new_key);
+        if let Some(domain_columns) = self.domain_columns.remove(&old_key) {
+            self.domain_columns.insert(new_key.clone(), domain_columns);
+        }
         self.tables.insert(new_key, table);
         Ok(())
     }
@@ -1909,10 +1932,12 @@ fn array_element_type(element: &ArrayElemTypeDef) -> Option<&DataType> {
 }
 
 // What a validated `DROP` removes: the object registered as `key`, the
-// views dropped with it and the functions declared over it.
+// views dropped with it, the table columns (relation key and column name)
+// that go with it and the functions declared over it.
 struct Removal {
     key: String,
     views: Vec<String>,
+    columns: Vec<(String, String)>,
     functions: FunctionRemovals,
 }
 
@@ -6281,13 +6306,271 @@ ALTER TABLE ONLY public.orders
         }
     }
 
+    fn column_names(catalog: &Catalog, table: &str) -> Vec<String> {
+        let table = catalog.get_table(table).unwrap();
+        table.columns.iter().map(|column| column.name.clone()).collect()
+    }
+
     #[test]
-    fn should_leave_table_columns_of_a_dropped_type_in_the_catalog() {
-        let catalog = Catalog::from_ddl(&["CREATE TYPE status AS ENUM ('a'); CREATE TABLE t (s status);
-             CREATE VIEW v AS SELECT s FROM t; DROP TYPE status CASCADE;"])
+    fn should_drop_the_table_columns_of_a_type_dropped_with_cascade() {
+        let setup = "CREATE TYPE status AS ENUM ('a'); CREATE DOMAIN code AS text;
+             CREATE TABLE t (id int, s status, c code, ss status[]);
+             CREATE VIEW over_enum AS SELECT s FROM t; CREATE VIEW over_everything AS SELECT * FROM t;
+             CREATE VIEW over_id AS SELECT id FROM t; CREATE VIEW over_view AS SELECT s FROM over_enum;
+             CREATE VIEW over_code AS SELECT c FROM t;";
+        let catalog = Catalog::from_ddl(&[&format!("{setup} DROP TYPE status CASCADE;")]).unwrap();
+        assert_eq!(table_names(&catalog), ["over_code", "over_id", "t"]);
+        assert_eq!(column_names(&catalog, "t"), ["id", "c"]);
+
+        let catalog = Catalog::from_ddl(&[&format!("{setup} DROP DOMAIN code CASCADE;")]).unwrap();
+        assert_eq!(table_names(&catalog), ["over_enum", "over_id", "over_view", "t"]);
+        assert_eq!(column_names(&catalog, "t"), ["id", "s", "ss"]);
+    }
+
+    #[test]
+    fn should_leave_the_table_columns_of_a_type_dropped_without_cascade() {
+        let catalog = Catalog::from_ddl(&["CREATE TYPE status AS ENUM ('a'); CREATE DOMAIN code AS text;
+             CREATE TABLE t (s status, c code); DROP TYPE status; DROP DOMAIN code;"])
         .unwrap();
+        assert_eq!(column_names(&catalog, "t"), ["s", "c"]);
+    }
+
+    #[test]
+    fn should_follow_a_domain_column_through_alterations_when_its_domain_is_dropped() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("ALTER TABLE t ADD COLUMN extra code;", &["id"]),
+            ("ALTER TABLE t ALTER COLUMN id TYPE code;", &[]),
+            ("ALTER TABLE t ALTER COLUMN c TYPE text;", &["id", "c"]),
+            (
+                "ALTER TABLE t RENAME COLUMN c TO renamed; ALTER TABLE t RENAME TO moved;",
+                &["id"],
+            ),
+            ("ALTER TABLE t DROP COLUMN c;", &["id"]),
+        ];
+        for (alteration, expected) in cases {
+            let ddl = format!(
+                "CREATE DOMAIN code AS text; CREATE TABLE t (id int, c code); {alteration}
+                 DROP DOMAIN code CASCADE;"
+            );
+            let catalog = Catalog::from_ddl(&[&ddl]).unwrap_or_else(|e| panic!("{alteration}: {e}"));
+            let table = if alteration.contains("RENAME TO") { "moved" } else { "t" };
+            assert_eq!(column_names(&catalog, table), expected, "{alteration}");
+        }
+    }
+
+    fn column_dependencies_of(catalog: &Catalog, sql: &str) -> Vec<(String, String)> {
+        let statements = Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql).unwrap();
+        let Some(Statement::Query(query)) = statements.into_iter().next() else {
+            panic!("{sql} is not a query");
+        };
+        let mut columns: Vec<(String, String)> = catalog
+            .query_column_dependencies(&query)
+            .into_iter()
+            .map(|dependency| match dependency {
+                Dependency::Column(relation, column) => (relation, column),
+                other => panic!("{sql}: {other:?} is not a column"),
+            })
+            .collect();
+        columns.sort();
+        columns
+    }
+
+    #[test]
+    fn should_record_the_columns_a_query_reads_in_every_position() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE t (id int, c int); CREATE TABLE u (id int, d int);"]).unwrap();
+        let read = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(relation, column)| (relation.to_string(), column.to_string()))
+                .collect()
+        };
+        let cases: [(&str, Vec<(String, String)>); 15] = [
+            ("SELECT c FROM t", read(&[("t", "c")])),
+            ("SELECT id FROM t WHERE c > 0", read(&[("t", "c"), ("t", "id")])),
+            ("SELECT * FROM t", read(&[("t", "c"), ("t", "id")])),
+            ("SELECT x.* FROM t x, u", read(&[("t", "c"), ("t", "id")])),
+            (
+                "SELECT * FROM t, u",
+                read(&[("t", "c"), ("t", "id"), ("u", "d"), ("u", "id")]),
+            ),
+            ("SELECT d FROM t, u", read(&[("u", "d")])),
+            (
+                "SELECT t.id FROM t JOIN u ON u.d = t.c",
+                read(&[("t", "c"), ("t", "id"), ("u", "d")]),
+            ),
+            (
+                "SELECT a.c FROM t a JOIN u b ON a.id = b.id",
+                read(&[("t", "c"), ("t", "id"), ("u", "id")]),
+            ),
+            ("SELECT 1 FROM t JOIN u USING (id)", read(&[("t", "id"), ("u", "id")])),
+            ("SELECT count(*) FROM t GROUP BY c", read(&[("t", "c")])),
+            ("SELECT 1 FROM t ORDER BY c", read(&[("t", "c")])),
+            ("SELECT count(*) FROM t", vec![]),
+            ("WITH w AS (SELECT c FROM t) SELECT * FROM w", read(&[("t", "c")])),
+            ("SELECT * FROM (SELECT d FROM u) AS q", read(&[("u", "d")])),
+            (
+                "SELECT c FROM t UNION ALL SELECT d FROM u",
+                read(&[("t", "c"), ("u", "d")]),
+            ),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(column_dependencies_of(&catalog, sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn should_refuse_dropping_a_column_a_view_reads_without_cascade() {
+        let tables = "CREATE TABLE t (id int, c int); CREATE TABLE u (id int, d int);";
+        let cases: [(&str, &str); 10] = [
+            ("SELECT c FROM t", "c"),
+            ("SELECT id FROM t WHERE c > 0", "c"),
+            ("SELECT t.id FROM t JOIN u ON u.d = t.c", "c"),
+            ("SELECT id, count(*) AS n FROM t GROUP BY id, c", "c"),
+            ("SELECT id FROM t ORDER BY c", "c"),
+            ("SELECT * FROM t", "c"),
+            ("SELECT x.* FROM t x", "c"),
+            ("SELECT a.id FROM t a, u b WHERE a.c = b.d", "c"),
+            ("SELECT t.id FROM t JOIN u USING (id)", "id"),
+            ("SELECT c + 1 AS next FROM t", "c"),
+        ];
+        for (query, column) in cases {
+            let setup = format!("{tables} CREATE VIEW v AS {query};");
+            let statement = format!("ALTER TABLE t DROP COLUMN {column};");
+            let message = format!(
+                "cannot drop column \"{column}\" of table \"t\" because other objects depend on it: view \"v\""
+            );
+            let catalog = drop_statement_leaves(&setup, &statement, &message);
+            assert_eq!(table_names(&catalog), ["t", "u", "v"], "{query}");
+            assert_eq!(column_names(&catalog, "t"), ["id", "c"], "{query}");
+        }
+    }
+
+    #[test]
+    fn should_name_every_view_that_reads_the_column_being_dropped() {
+        drop_statement_leaves(
+            "CREATE TABLE t (id int, c int); CREATE VIEW b AS SELECT c FROM t; CREATE VIEW a AS SELECT * FROM t;
+             CREATE VIEW over_a AS SELECT id FROM a;",
+            "ALTER TABLE t DROP COLUMN c;",
+            "cannot drop column \"c\" of table \"t\" because other objects depend on it: view \"a\", view \"b\", \
+             view \"over_a\"",
+        );
+    }
+
+    #[test]
+    fn should_refuse_dropping_a_column_read_through_a_quoted_mixed_case_table() {
+        let tables = "CREATE TABLE \"Orders\" (id int, total int); CREATE TABLE customers (id int, name text);";
+        let cases = [
+            "SELECT \"Orders\".total FROM \"Orders\" JOIN customers ON customers.id = \"Orders\".id",
+            "SELECT \"Orders\".* FROM \"Orders\" JOIN customers ON customers.id = \"Orders\".id",
+            "SELECT o.total FROM \"Orders\" o JOIN customers ON customers.id = o.id",
+            "SELECT \"O\".total FROM \"Orders\" \"O\" JOIN customers ON customers.id = \"O\".id",
+        ];
+        for query in cases {
+            let setup = format!("{tables} CREATE VIEW v AS {query};");
+            let message = "cannot drop column \"total\" of table \"orders\" because other objects depend on it: \
+                           view \"v\"";
+            let catalog = drop_statement_leaves(&setup, "ALTER TABLE \"Orders\" DROP COLUMN total;", message);
+            assert_eq!(table_names(&catalog), ["customers", "orders", "v"], "{query}");
+        }
+    }
+
+    #[test]
+    fn should_drop_the_view_over_a_quoted_mixed_case_table_column_with_cascade() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TABLE \"Orders\" (id int, total int); CREATE TABLE customers (id int);
+             CREATE VIEW v AS SELECT \"Orders\".total FROM \"Orders\" JOIN customers ON customers.id = \"Orders\".id;
+             ALTER TABLE \"Orders\" DROP COLUMN total CASCADE;",
+        ])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["customers", "orders"]);
+    }
+
+    #[test]
+    fn should_drop_a_column_no_view_reads() {
+        let cases = [
+            "CREATE VIEW v AS SELECT id FROM t",
+            "CREATE VIEW v AS SELECT count(*) AS n FROM t",
+            "CREATE VIEW v AS SELECT d FROM u",
+            "CREATE VIEW v AS SELECT x.id FROM t x JOIN u USING (id)",
+            "CREATE MATERIALIZED VIEW v AS SELECT id FROM t",
+        ];
+        for view in cases {
+            let ddl = format!(
+                "CREATE TABLE t (id int, c int); CREATE TABLE u (id int, c int, d int); {view};
+                 ALTER TABLE t DROP COLUMN c;"
+            );
+            let catalog = Catalog::from_ddl(&[&ddl]).unwrap_or_else(|e| panic!("{view}: {e}"));
+            assert_eq!(table_names(&catalog), ["t", "u", "v"], "{view}");
+            assert_eq!(column_names(&catalog, "t"), ["id"], "{view}");
+        }
+    }
+
+    #[test]
+    fn should_drop_the_views_that_read_a_column_dropped_with_cascade() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE t (id int, c int); CREATE TABLE u (id int, c int);
+             CREATE VIEW reads_c AS SELECT c FROM t; CREATE VIEW star AS SELECT * FROM t;
+             CREATE VIEW over_reads_c AS SELECT c FROM reads_c; CREATE VIEW over_over AS SELECT c FROM over_reads_c;
+             CREATE VIEW reads_id AS SELECT id FROM t; CREATE VIEW over_reads_id AS SELECT id FROM reads_id;
+             CREATE VIEW other_table AS SELECT c FROM u;
+             ALTER TABLE t DROP COLUMN c CASCADE;"])
+        .unwrap();
+        assert_eq!(
+            table_names(&catalog),
+            ["other_table", "over_reads_id", "reads_id", "t", "u"]
+        );
+        assert_eq!(column_names(&catalog, "t"), ["id"]);
+    }
+
+    #[test]
+    fn should_keep_a_view_reading_a_column_after_it_is_renamed() {
+        let setup = "CREATE TABLE t (id int, c int); CREATE VIEW v AS SELECT c FROM t;";
+        let cases = [
+            (
+                "ALTER TABLE t RENAME COLUMN c TO d;",
+                "ALTER TABLE t DROP COLUMN d;",
+                "column \"d\" of table \"t\"",
+            ),
+            (
+                "ALTER TABLE t RENAME TO t2;",
+                "ALTER TABLE t2 DROP COLUMN c;",
+                "column \"c\" of table \"t2\"",
+            ),
+            (
+                "ALTER TABLE t RENAME COLUMN c TO d; ALTER TABLE t RENAME TO t2;",
+                "ALTER TABLE t2 DROP COLUMN d;",
+                "column \"d\" of table \"t2\"",
+            ),
+        ];
+        for (rename, drop, description) in cases {
+            let message = format!("cannot drop {description} because other objects depend on it: view \"v\"");
+            drop_statement_leaves(&format!("{setup} {rename}"), drop, &message);
+            let catalog =
+                Catalog::from_ddl(&[&format!("{setup} {rename} {}", drop.replace(';', " CASCADE;"))]).unwrap();
+            assert_eq!(table_names(&catalog).len(), 1, "{rename} {drop}");
+        }
+    }
+
+    #[test]
+    fn should_not_depend_on_a_column_that_was_renamed_away() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE t (id int, c int); CREATE VIEW v AS SELECT id FROM t;
+             ALTER TABLE t RENAME COLUMN c TO d; ALTER TABLE t DROP COLUMN d;"])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["t", "v"]);
+        assert_eq!(column_names(&catalog, "t"), ["id"]);
+    }
+
+    #[test]
+    fn should_make_a_replaced_view_depend_on_what_it_now_reads() {
+        let setup = "CREATE TABLE t (id int, c int, d int);
+             CREATE VIEW v AS SELECT c, d FROM t; CREATE OR REPLACE VIEW v AS SELECT c, d FROM t WHERE id > 0;";
+        let catalog = Catalog::from_ddl(&[&format!("{setup} ALTER TABLE t DROP COLUMN d CASCADE;")]).unwrap();
         assert_eq!(table_names(&catalog), ["t"]);
-        assert_eq!(catalog.get_table("t").unwrap().columns[0].sql_type, "status");
+
+        let catalog = Catalog::from_ddl(&["CREATE TABLE t (id int, c int, d int);
+             CREATE VIEW v AS SELECT c, d FROM t; CREATE OR REPLACE VIEW v AS SELECT c FROM t;
+             ALTER TABLE t DROP COLUMN d;"])
+        .unwrap();
+        assert_eq!(table_names(&catalog), ["t", "v"]);
     }
 
     // The catalog after `statement` is refused with `message`.
