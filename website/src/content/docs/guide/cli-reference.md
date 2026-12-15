@@ -362,11 +362,11 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 | `--allow-out-of-order` | false | `apply` and `verify`: accept a pending file that sorts before the latest applied one; `baseline --from`: accept a gap in the imported history |
 | `--format <FORMAT>` | `human` | `status` only: `human` or `json` |
 | `--check` | false | `status` only: after printing, exit 3 when a file is pending or changed or a recorded version has no file |
-| `--from <TOOL[=TABLE]>` | (none) | `baseline` only, PostgreSQL only: import another tool's history (`node-pg-migrate`, or `node-pg-migrate=schema.table` for a table other than `pgmigrations`); cannot be combined with `VERSION` |
+| `--from <TOOL[=TABLE]>` | (none) | `baseline` only, PostgreSQL only: import another tool's history (`node-pg-migrate`, or `node-pg-migrate=schema.table` for a table other than `pgmigrations`); a recorded name matches the file whose name minus `.up.sql` (or else `.sql`) equals it; cannot be combined with `VERSION`; `--dry-run` reads without the lock |
 | `VERSION` | (every pending file) | `baseline` only: last migration file name to record |
 
 - `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
-- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors; `baseline --from` also exits 2 for a recorded name without a file or a gap in the imported history. `status --check` exits 3 when the files and the history differ. A failed migration exits 1.
+- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors; `baseline --from` also exits 2 for a recorded name without a file, a gap in the imported history or two files with one name once `.up.sql` / `.sql` is dropped. `status --check` exits 3 when the files and the history differ. A failed migration exits 1.
 - PostgreSQL connections do not use TLS; a URL with `sslmode=require`, `verify-ca` or `verify-full` is rejected before connecting.
 
 `scythe migrate [sqlc_config]` (default `sqlc.yaml`, v1 or v2) converts query annotations from sqlc format to scythe format and generates a `scythe.toml`.

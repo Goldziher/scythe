@@ -632,7 +632,10 @@ fn baseline_from_cannot_be_combined_with_a_file_name() {
         .failure()
         .code(2);
 
-    assert!(stderr(&result).contains("cannot be used with"), "{}", stderr(&result));
+    let message = stderr(&result);
+    for expected in ["cannot be used with", "--from <TOOL[=TABLE]>", "[VERSION]"] {
+        assert!(message.contains(expected), "missing `{expected}` in {message}");
+    }
 }
 
 #[test]
@@ -642,7 +645,14 @@ fn baseline_allow_out_of_order_needs_from() {
 
     let result = fx.run(&["baseline", "--allow-out-of-order"]).failure().code(2);
 
-    assert!(stderr(&result).contains("--from"), "{}", stderr(&result));
+    let message = stderr(&result);
+    for expected in [
+        "the following required arguments were not provided",
+        "--from <TOOL[=TABLE]>",
+        "--allow-out-of-order",
+    ] {
+        assert!(message.contains(expected), "missing `{expected}` in {message}");
+    }
 }
 
 #[test]
@@ -667,9 +677,12 @@ fn baseline_from_node_pg_migrate_is_refused_on_sqlite_and_records_nothing() {
     let result = fx.run(&["baseline", "--from", "node-pg-migrate"]).failure().code(1);
 
     assert!(
-        stderr(&result).contains("--from node-pg-migrate reads a PostgreSQL history table"),
+        stderr(&result).contains(
+            "--from node-pg-migrate reads a PostgreSQL history table and cannot be used with a sqlite [[sql]] block"
+        ),
         "{}",
         stderr(&result)
     );
+    assert!(!fx.table_exists("history"));
     assert_eq!(fx.history_versions(), "");
 }

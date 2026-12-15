@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:21453a57c3a1f26b9f42002fc04cc683c8f066820fc06a0acf7e5bff34093d38
-Source-Hash: blake3:42f713ca15cfc38477e6c161dabf60a06c97a5d32980ec80993d3fb4789ec59f
+Content-Hash: blake3:e06105a74d7e9215ed217bbac2ade0789211f3809c64e95ab0ab7eee0ebb66e5
+Source-Hash: blake3:d5ad3c124b63247b16a9f1b14fa42fc1f65638fbc24b6ed88f04278525edf58e
 Schema-Version: v1
 -->
 
@@ -211,7 +211,7 @@ scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs fi
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; `baseline --from` also exits 2 for a recorded name without a file or a gap in the history (`--allow-out-of-order` accepts the gap); `status --check` exits 3 when a file is pending or changed or a recorded version has no file; exit 1 for a failed migration. PostgreSQL connections use no TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected. MySQL files always run statement by statement (DDL commits implicitly).
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; `baseline --from` also exits 2 for a recorded name without a file, a gap in the history (`--allow-out-of-order` accepts the gap), a changed applied file or two files with one name once `.up.sql` / `.sql` is dropped (a recorded name matches the file whose name minus `.up.sql`, else `.sql`, equals it; `--from` is refused on MySQL and SQLite); `status --check` exits 3 when a file is pending or changed or a recorded version has no file; exit 1 for a failed migration. PostgreSQL connections use no TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected. MySQL files always run statement by statement (DDL commits implicitly).
 
 ## Exit Codes
 

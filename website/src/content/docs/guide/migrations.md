@@ -287,21 +287,30 @@ scythe migrate baseline --from node-pg-migrate=ops.migrations_log
 
 `--from node-pg-migrate` reads the `name` column of `pgmigrations` in the current
 schema; `=schema.table` (or `=table`) names another table. Each recorded name is matched
-to a configured file by its stem: the file name without a `.up.sql`, else `.sql`, suffix
-(`0001_users.up.sql` matches `0001_users`). A file whose name ends in `.down.sql` never
-matches. The matched files are recorded exactly as `baseline` records them (checksum from
-disk, `baselined` true, execution time 0), in file order, under the migration lock.
+to the configured file whose name, minus a trailing `.up.sql` (or else `.sql`), equals it
+(`0001_users.up.sql` and `0001_users.sql` both match `0001_users`). The suffix is compared
+case-insensitively, the rest exactly. Every file in the run order is a candidate, so with
+`migration_format = "plain"` a `0001_users.down.sql` has the stem `0001_users.down`. The
+matched files are recorded exactly as `baseline` records them (checksum from disk,
+`baselined` true, execution time 0), in file order, under the migration lock; `--dry-run`
+reads the history without taking the lock.
 
 The command exits 2 and records nothing when:
 
 - a recorded name has no matching file (it is named);
 - a file is not recorded but a later file is, so the imported set is not a prefix of the
-  file order (the files are named). `--allow-out-of-order` imports such a history anyway.
+  file order (the files are named). `--allow-out-of-order` imports such a history anyway;
+- a file scythe already recorded has changed since, as for any `baseline`;
+- two configured files share a stem (`0001_users.up.sql` and `0001_users.sql`), since a
+  recorded name could mean either. Both are named.
 
-It exits 1 when the source table does not exist. Files scythe already recorded are
-skipped; when every matched file is recorded, the command says so and exits 0. `--from`
-cannot be combined with a file name, and it works on PostgreSQL only: on MySQL and SQLite
-it exits 1 with an error. The table name is quoted exactly as given.
+It exits 1 when the source table does not exist or a recorded name is NULL. Files scythe
+already recorded are skipped; when every matched file is recorded, the command says so and
+exits 0, and a history table with no rows also exits 0 with its own message. `--from`
+cannot be combined with a file name, and it works on PostgreSQL only: on a MySQL or SQLite
+block it exits 1 with an error before connecting. The table name is quoted exactly as
+given, so it may hold quotes, spaces and semicolons, but a `.` in it cannot be written
+because the first `.` separates the schema.
 
 ## CI
 

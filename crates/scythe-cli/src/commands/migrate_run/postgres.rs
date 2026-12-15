@@ -211,7 +211,20 @@ impl Engine for Session {
             .query(&source.names_query(&qualified), &[])
             .await
             .map_err(|error| format!("failed to read {} history table {qualified}: {error}", source.tool()))?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+        rows.iter()
+            .map(|row| {
+                let id = row.try_get::<_, Option<String>>(1);
+                row.try_get::<_, Option<String>>(0)
+                    .map_err(|error| format!("failed to read {} history table {qualified}: {error}", source.tool()))?
+                    .ok_or_else(|| {
+                        format!(
+                            "{} history table {qualified} has a NULL name in the row with id {}",
+                            source.tool(),
+                            id.ok().flatten().unwrap_or_else(|| "?".to_string())
+                        )
+                    })
+            })
+            .collect()
     }
 }
 

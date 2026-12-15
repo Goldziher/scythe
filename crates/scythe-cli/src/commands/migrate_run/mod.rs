@@ -189,6 +189,9 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
     let config = read_config(&opts.config_path)?;
     let block = select_block(&config, opts.block.as_deref())?;
     let engine = supported_engine(block)?;
+    if let MigrateAction::Baseline { from: Some(source), .. } = &opts.action {
+        require_history_engine(engine, source)?;
+    }
 
     let paths = resolve_schema_globs(
         &block.schema,
@@ -247,6 +250,18 @@ fn supported_engine(block: &MigrateSqlBlock) -> Result<EngineKind, String> {
             EngineKind::SUPPORTED
         )
     })
+}
+
+// Reading another tool's history table is PostgreSQL only.
+fn require_history_engine(engine: EngineKind, source: &HistorySource) -> Result<(), String> {
+    if engine == EngineKind::Postgres {
+        return Ok(());
+    }
+    Err(format!(
+        "--from {} reads a PostgreSQL history table and cannot be used with a {} [[sql]] block",
+        source.tool(),
+        engine.audit_dialect()
+    ))
 }
 
 // Accept `name` or `schema.name` made of plain identifier characters, since
@@ -457,13 +472,28 @@ async fn adopt_history(
     dry_run: bool,
 ) -> Result<Outcome, BoxError> {
     let recorded = session.foreign_history(source).await?;
+    if recorded.is_empty() {
+        println!(
+            "{} recorded no migrations in {}; nothing to baseline",
+            source.tool(),
+            source.table()
+        );
+        return Ok(Outcome::Clean);
+    }
     let applied = session.applied().await?;
     let plan = build_plan(files, &applied);
     if refuse_changed(&plan) {
         return Ok(Outcome::Refused);
     }
     let already_recorded: HashSet<&str> = applied.iter().map(|row| row.version.as_str()).collect();
-    let import = match_history(files, &recorded, &already_recorded);
+    let import = match match_history(files, &recorded, &already_recorded) {
+        Ok(import) => import,
+        Err(message) => {
+            eprintln!("error: {message}");
+            eprintln!("refusing to continue: nothing was recorded");
+            return Ok(Outcome::Refused);
+        }
+    };
     if refuse_import(&import, source, allow_out_of_order) {
         return Ok(Outcome::Refused);
     }
