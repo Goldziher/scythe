@@ -627,7 +627,7 @@ impl<'a> Analyzer<'a> {
     /// Bind the array operand of `left = ANY(...)` / `left <> ALL(...)`.
     pub(super) fn bind_quantified_param(&mut self, left: &Expr, right: &Expr, scope: &Scope) {
         let left_ti = self.infer_expr_type(left, scope);
-        self.collect_param_from_any(right, &left_ti, expr_name(left).as_deref());
+        self.collect_param_from_any(right, &left_ti, expr_name(left).as_deref(), scope);
     }
 
     // Walk the clauses a function call carries besides its arguments: the
@@ -863,7 +863,13 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    pub(super) fn collect_param_from_any(&mut self, expr: &Expr, left_ti: &TypeInfo, left_name: Option<&str>) {
+    pub(super) fn collect_param_from_any(
+        &mut self,
+        expr: &Expr,
+        left_ti: &TypeInfo,
+        left_name: Option<&str>,
+        scope: &Scope,
+    ) {
         match expr {
             Expr::Value(vws) => {
                 if let Some(p) = value_is_placeholder(vws)
@@ -888,11 +894,11 @@ impl<'a> Analyzer<'a> {
                     self.register_param(pos, name, Some(neutral), false, None);
                 }
             }
-            Expr::Nested(inner) => self.collect_param_from_any(inner, left_ti, left_name),
+            Expr::Nested(inner) => self.collect_param_from_any(inner, left_ti, left_name, scope),
             // `x = ANY (SELECT ...)` and `x <> ALL (SELECT ...)`: the subquery binds
             // its own placeholders, as under `IN (SELECT ...)`.
             Expr::Subquery(subquery) => {
-                let _ = self.analyze_query(subquery);
+                self.analyze_subquery_recording(subquery, scope);
             }
             Expr::Array(arr) => {
                 for (i, elem) in arr.elem.iter().enumerate() {

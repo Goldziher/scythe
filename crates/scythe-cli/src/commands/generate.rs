@@ -12,17 +12,17 @@ use scythe_codegen::{
     generate_single_enum_def_with_backend, generate_with_backend_and_overrides,
     generate_with_backend_and_overrides_and_nested_composites, get_backend,
 };
-use scythe_core::analyzer::{AnalyzedQuery, EnumInfo, analyze};
+use scythe_core::analyzer::{AnalyzeOptions, AnalyzedQuery, EnumInfo, analyze_with_options};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::parser::{QueryCommand, parse_query_with_dialect};
 use scythe_lint::{LintEngine, QueryViolation, RuleRegistry, Severity, default_registry};
 
 use super::shared::{
-    BlockSources, FragmentDefinitionError, LocatedBlock, MigrationFormat, ParseSeverities, SchemaBlock, SchemaSource,
-    config_dir, describe_connection, expand_blocks_lenient, expanded_query_blocks, has_unannotated_sql,
-    load_block_sources, query_rule_violations, resolve_and_load_schema, resolve_contained_output, resolve_globs,
-    validate_schema_source,
+    AnalysisSettings, BlockSources, FragmentDefinitionError, LocatedBlock, MigrationFormat, ParseSeverities,
+    SchemaBlock, SchemaSource, config_dir, describe_connection, expand_blocks_lenient, expanded_query_blocks,
+    has_unannotated_sql, load_block_sources, query_rule_violations, resolve_and_load_schema, resolve_contained_output,
+    resolve_globs, validate_schema_source,
 };
 use super::ts_modules::{exported_names, import_shared_declarations, prune_unused_imports};
 
@@ -63,6 +63,8 @@ struct ScytheMeta {
     /// before writing, exactly like `generate --strict`.
     #[serde(default)]
     strict: bool,
+    #[serde(flatten)]
+    analysis: AnalysisSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -891,6 +893,7 @@ fn run_generate_inner(
 
     // Built from the same `[lint]` table `scythe check` reads, so a rule has one
     // severity whichever command evaluates it.
+    let analyze_options = config.scythe.analysis.options();
     let strict_engine = (strict || config.scythe.strict).then(|| build_lint_engine(config.lint.as_ref()));
 
     // Every block is read, analyzed and (under `--strict`) linted before any
@@ -900,7 +903,13 @@ fn run_generate_inner(
     let mut prepared: Vec<PreparedBlock<'_>> = Vec::new();
     let mut strict_findings: Vec<String> = Vec::new();
     for sql_config in &config.sql {
-        match prepare_block(sql_config, base_dir, strict_engine.as_ref(), &mut strict_findings) {
+        match prepare_block(
+            sql_config,
+            base_dir,
+            strict_engine.as_ref(),
+            &analyze_options,
+            &mut strict_findings,
+        ) {
             Ok(block) => prepared.push(block),
             Err(err) => {
                 // The failure stays the operational error (exit 1), but the
@@ -1337,6 +1346,7 @@ fn prepare_block<'a>(
     sql_config: &'a SqlConfig,
     base_dir: &Path,
     engine: Option<&LintEngine>,
+    options: &AnalyzeOptions,
     findings: &mut Vec<String>,
 ) -> Result<PreparedBlock<'a>, Box<dyn std::error::Error>> {
     eprintln!(
@@ -1393,7 +1403,7 @@ fn prepare_block<'a>(
     let mut analyzed_queries: Vec<AnalyzedQuery> = Vec::new();
     for block in &all_query_blocks {
         let parsed = parse_query_with_dialect(&block.text, &dialect).map_err(|error| block.locate(error))?;
-        let analyzed = analyze(&catalog, &parsed).map_err(|error| block.locate(error))?;
+        let analyzed = analyze_with_options(&catalog, &parsed, options).map_err(|error| block.locate(error))?;
         if let Some(engine) = engine {
             findings.extend(
                 query_rule_violations(engine, &parsed, &analyzed, &catalog, dialect)
@@ -3037,6 +3047,8 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
     let config: ScytheConfig =
         toml::from_str(&config_str).map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
 
+    let analyze_options = config.scythe.analysis.options();
+
     for sql_config in &config.sql {
         validate_schema_source("check", &sql_config.name, &sql_config.engine, sql_config.schema_source)?;
     }
@@ -3236,7 +3248,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
             };
-            let analyzed = match analyze(&catalog, &parsed) {
+            let analyzed = match analyze_with_options(&catalog, &parsed, &analyze_options) {
                 Ok(a) => a,
                 Err(e) => {
                     all_violations.push(QueryViolation {
@@ -8199,6 +8211,37 @@ output = "src/generated"
 
     fn parse_config(extra: &str) -> Result<ScytheConfig, toml::de::Error> {
         toml::from_str(&format!("{CONFIG_HEAD}{extra}"))
+    }
+
+    #[test]
+    fn scythe_array_elements_defaults_to_non_null_and_reads_both_values() {
+        use scythe_core::analyzer::ArrayElements;
+
+        assert_eq!(
+            parse_config("").unwrap().scythe.analysis.array_elements,
+            ArrayElements::NonNull
+        );
+        for (value, expected) in [
+            ("nullable", ArrayElements::Nullable),
+            ("non_null", ArrayElements::NonNull),
+        ] {
+            let config = CONFIG_HEAD.replace(
+                "version = \"1\"",
+                &format!("version = \"1\"\narray_elements = \"{value}\""),
+            );
+            let parsed: ScytheConfig = toml::from_str(&config).unwrap();
+            assert_eq!(parsed.scythe.analysis.array_elements, expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn scythe_array_elements_rejects_an_unknown_value() {
+        let config = CONFIG_HEAD.replace("version = \"1\"", "version = \"1\"\narray_elements = \"sometimes\"");
+        let error = toml::from_str::<ScytheConfig>(&config).unwrap_err().to_string();
+        assert!(
+            error.contains("invalid [scythe] unknown array_elements 'sometimes' (expected nullable | non_null)"),
+            "{error}"
+        );
     }
 
     #[test]

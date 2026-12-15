@@ -12,6 +12,7 @@ use crate::errors::ScytheError;
 use crate::parser::{Annotations, JsonMapping};
 
 use super::helpers::{disambiguate_duplicate_names, parse_placeholder, strip_nullable};
+use super::options::ArrayElements;
 use super::types::{AnalyzedColumn, AnalyzedParam};
 
 // The custom annotation that makes array parameter elements nullable.
@@ -185,6 +186,20 @@ pub(super) fn apply_json_param_mappings(
         }
     }
     Ok(())
+}
+
+/// Under the `array_elements = "nullable"` default, make the elements of every
+/// array parameter nullable. `-- @nullable_elements` on a parameter that is
+/// already nullable changes nothing, so the annotation still applies.
+pub(super) fn apply_default_array_elements(default: ArrayElements, params: &mut [AnalyzedParam]) {
+    if default != ArrayElements::Nullable {
+        return;
+    }
+    for param in params {
+        if let Some(neutral_type) = nullable_elements(&param.neutral_type) {
+            param.neutral_type = neutral_type;
+        }
+    }
 }
 
 /// Apply `-- @nullable_elements <param>[, <param>...]` to array parameters:
@@ -447,6 +462,25 @@ mod tests {
             apply_nullable_elements(&annotations, &mut params).unwrap();
             assert_eq!(types(&params), expected, "{target}");
         }
+    }
+
+    #[test]
+    fn the_nullable_default_wraps_every_array_parameter_and_leaves_other_types_alone() {
+        let mut params = vec![
+            param("ids", 1, "array<int32>", false),
+            param("tags", 2, "array<nullable<string>>", false),
+            param("email", 3, "string", false),
+        ];
+        apply_default_array_elements(ArrayElements::Nullable, &mut params);
+        let types: Vec<&str> = params.iter().map(|p| p.neutral_type.as_str()).collect();
+        assert_eq!(types, ["array<nullable<int32>>", "array<nullable<string>>", "string"]);
+    }
+
+    #[test]
+    fn the_non_null_default_changes_nothing() {
+        let mut params = vec![param("ids", 1, "array<int32>", false)];
+        apply_default_array_elements(ArrayElements::NonNull, &mut params);
+        assert_eq!(params[0].neutral_type, "array<int32>");
     }
 
     #[test]

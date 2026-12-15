@@ -444,6 +444,10 @@ arrives as `nil` regardless); the RBS output declares `Array[Integer?]`. The arr
 with `@nullable` or `@optional` for that. A parameter that is not an array, or an unknown name, is an
 `INVALID_ANNOTATION` error.
 
+To allow NULL elements in every array parameter, set `array_elements = "nullable"` under `[scythe]` (see
+[Configuration](/guide/configuration/)). The annotation then changes nothing for a parameter that already
+allows them.
+
 ## @deprecated
 
 Marks a query as deprecated. The generated code will include deprecation annotations in languages that support them.
@@ -540,8 +544,8 @@ SELECT id, email FROM users ORDER BY {{order}} {{dir}} LIMIT $1;
   marker. Markers inside string literals, quoted identifiers and comments are left alone, in analysis,
   in `check --database-url` and in generated code alike.
 - Every combination is analyzed. All combinations must return the same columns and take the same
-  parameters (types, nullability and positions), otherwise the query fails and names the
-  combination that differs. Parameter names may differ, as with `{{col}} = $1`; the first
+  parameters (types, nullability and positions) and need the same enums and nested structs, otherwise the
+  query fails and names the combination that differs. Parameter names may differ, as with `{{col}} = $1`; the first
   combination's names are used.
 - At most 32 combinations (the product of the option counts). `@variants` cannot be combined with
   `:batch`, `:grouped` or `@optional`.

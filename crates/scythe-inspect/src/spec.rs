@@ -106,7 +106,8 @@ pub struct CheckSpec {
     ///
     /// The runner converts this to `server_version_num` form (multiplied by
     /// 10000) and compares to the live cluster's version. Checks declaring
-    /// a higher major version than the cluster's are skipped silently.
+    /// a higher major version than the cluster's are skipped and reported as a
+    /// [`SkippedCheck`](crate::SkippedCheck) with the reason.
     #[serde(default)]
     pub min_pg_version: Option<u32>,
 

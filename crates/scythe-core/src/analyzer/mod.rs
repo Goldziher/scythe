@@ -7,6 +7,7 @@ mod literal_input;
 mod naming;
 mod optional_placement;
 mod optional_rewrite;
+mod options;
 mod param_annotations;
 #[cfg(test)]
 mod param_binding_tests;
@@ -23,6 +24,7 @@ mod variant_analysis;
 
 pub use helpers::{neutral_to_sql_label, strip_nullable};
 pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
+pub use options::{AnalyzeOptions, ArrayElements};
 pub use placeholders::numbered_placeholders;
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
@@ -155,14 +157,24 @@ fn param_type_overrides(
 /// as an ordinary static query, and every combination must produce the same
 /// columns and parameters; see [`variant_analysis::analyze_variants`].
 pub fn analyze(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
+    analyze_with_options(catalog, query, &AnalyzeOptions::default())
+}
+
+/// [`analyze`] under project-wide `options`, such as whether array parameters
+/// take NULL elements by default.
+pub fn analyze_with_options(
+    catalog: &Catalog,
+    query: &Query,
+    options: &AnalyzeOptions,
+) -> Result<AnalyzedQuery, ScytheError> {
     match &query.variants {
-        Some(template) => variant_analysis::analyze_variants(catalog, query, template),
-        None => analyze_single(catalog, query),
+        Some(template) => variant_analysis::analyze_variants(catalog, query, template, options),
+        None => analyze_single(catalog, query, options),
     }
 }
 
 /// Analyze `query` as one static statement.
-fn analyze_single(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, ScytheError> {
+fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) -> Result<AnalyzedQuery, ScytheError> {
     if catalog.dialect() == SqlDialect::MySQL {
         reject_numbered_placeholders_as_identifiers(&query.name, &query.stmt)?;
     }
@@ -325,6 +337,7 @@ fn analyze_single(catalog: &Catalog, query: &Query) -> Result<AnalyzedQuery, Scy
     param_annotations::apply_nullability_overrides(&query.annotations, &columns, &mut params).map_err(in_query)?;
     param_annotations::apply_json_param_mappings(&query.annotations.json_mappings, &columns, &mut params)
         .map_err(in_query)?;
+    param_annotations::apply_default_array_elements(options.array_elements, &mut params);
     param_annotations::apply_nullable_elements(&query.annotations, &mut params).map_err(in_query)?;
 
     if !query.annotations.optional_params.is_empty() {
@@ -732,6 +745,50 @@ mod tests {
             );",
         ])
         .unwrap()
+    }
+
+    fn param_types(sql: &str, array_elements: ArrayElements) -> Vec<String> {
+        let query = parse_query(sql).unwrap();
+        analyze_with_options(&make_catalog(), &query, &AnalyzeOptions { array_elements })
+            .unwrap()
+            .params
+            .into_iter()
+            .map(|param| param.neutral_type)
+            .collect()
+    }
+
+    const BY_IDS: &str =
+        "-- @name ByIds\n-- @returns :many\nSELECT id FROM users WHERE id = ANY($1::int[]) AND name = $2;";
+
+    #[test]
+    fn array_elements_default_to_non_null() {
+        assert_eq!(param_types(BY_IDS, ArrayElements::NonNull), ["array<int32>", "string"]);
+        let query = parse_query(BY_IDS).unwrap();
+        assert_eq!(
+            analyze(&make_catalog(), &query).unwrap().params[0].neutral_type,
+            "array<int32>"
+        );
+    }
+
+    #[test]
+    fn array_elements_nullable_config_makes_array_parameter_elements_nullable() {
+        assert_eq!(
+            param_types(BY_IDS, ArrayElements::Nullable),
+            ["array<nullable<int32>>", "string"]
+        );
+    }
+
+    #[test]
+    fn nullable_elements_annotation_still_applies_under_the_nullable_config() {
+        let sql = BY_IDS.replace("SELECT", "-- @nullable_elements $1\nSELECT");
+        assert_eq!(
+            param_types(&sql, ArrayElements::Nullable),
+            ["array<nullable<int32>>", "string"]
+        );
+        assert_eq!(
+            param_types(&sql, ArrayElements::NonNull),
+            ["array<nullable<int32>>", "string"]
+        );
     }
 
     #[test]
