@@ -1095,8 +1095,8 @@ fn expand_pattern(pattern: &str, base_dir: &Path, label: &str) -> Result<Vec<Pat
     Ok(matches)
 }
 
-const DOWN_SUFFIX: &str = ".down.sql";
-const UP_SUFFIX: &str = ".up.sql";
+pub(crate) const DOWN_SUFFIX: &str = ".down.sql";
+pub(crate) const UP_SUFFIX: &str = ".up.sql";
 
 // Drop the `*.down.sql` files of an up/down migration set, checking that each
 // has its `*.up.sql` sibling. Files with neither suffix are not migrations of
@@ -1134,7 +1134,7 @@ fn select_up_files(
 }
 
 // `name` without `suffix`, compared ignoring ASCII case.
-fn strip_suffix_ignore_case<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+pub(crate) fn strip_suffix_ignore_case<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     let split = name.len().checked_sub(suffix.len())?;
     let (stem, tail) = (name.get(..split)?, name.get(split..)?);
     tail.eq_ignore_ascii_case(suffix).then_some(stem)

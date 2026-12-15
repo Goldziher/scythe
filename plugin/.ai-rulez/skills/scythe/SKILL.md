@@ -92,6 +92,9 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
+| `--from node-pg-migrate[=schema.table]` | migrate baseline | Import node-pg-migrate's history table (PostgreSQL only); the run order must hold only up files (`migration_format = "updown"` or an `*.up.sql` glob) |
+| `--allow-out-of-order` | migrate baseline (with `--from`) | Import a history that has gaps instead of exiting 2 |
+| `--check` | migrate status | Exit 3 when a file is pending or changed or a recorded version has no file |
 | `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL without TLS, MySQL, or a SQLite file) |
 | `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
@@ -103,7 +106,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `files...` | lint, fmt, audit | Specific SQL files (if empty, uses config) |
 
 **Exit codes:** 0 clean, **2** on error-severity findings from `check`, `lint`,
-`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), 1 on operational failure (unreadable config or I/O error). Query parse and
+`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), or a refused `migrate baseline --from`, **3** when `migrate status --check` finds a pending or changed file or a recorded version without a file, 1 on operational failure (unreadable config or I/O error). Query parse and
 analysis findings from `check`, `lint` and `audit` use exit 2. `--exit-zero` collapses 2 to 0 and leaves 1 alone. Findings failures and
 "scythe could not run" are deliberately distinguishable, so CI never mistakes a
 crashed run for a clean one.

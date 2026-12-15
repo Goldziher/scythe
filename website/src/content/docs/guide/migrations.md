@@ -50,9 +50,11 @@ scythe migrate apply --dry-run    # print what would run, change nothing
 scythe migrate apply --audit      # audit pending files first, refuse on errors
 scythe migrate status             # applied / baselined / pending / changed / missing
 scythe migrate status --format json
+scythe migrate status --check     # exit 3 when anything is pending, changed or missing
 scythe migrate verify             # compare recorded checksums with the files
 scythe migrate baseline           # record every pending file without running it
 scythe migrate baseline 003_x.sql # ... up to and including 003_x.sql
+scythe migrate baseline --from node-pg-migrate   # import another tool's history
 ```
 
 | Flag | Default | Description |
@@ -63,8 +65,10 @@ scythe migrate baseline 003_x.sql # ... up to and including 003_x.sql
 | `--table` | `scythe_schema_migrations` | History table, optionally `schema.name` (the database on MySQL; on SQLite only `main`, the default: a table in an attached database is refused, since files attach after the table is created) |
 | `--lock-timeout` | `30` | Seconds to wait for another runner's lock (the busy timeout on SQLite) |
 | `--dry-run` | false | `apply`, `baseline`: print the plan only |
+| `--from` | (none) | `baseline`: import the history of another tool, `node-pg-migrate` or `node-pg-migrate=schema.table` (PostgreSQL only; cannot be combined with a file name) |
+| `--check` | false | `status`: after printing, exit 3 when a file is pending or changed or a recorded version has no file |
 | `--audit` | false | `apply`: run `scythe audit` over the pending files first; error-severity findings refuse the run (exit 2) |
-| `--allow-out-of-order` | false | `apply`, `verify`: accept a pending file that sorts before the latest applied one |
+| `--allow-out-of-order` | false | `apply`, `verify`: accept a pending file that sorts before the latest applied one; `baseline --from`: accept a gap in the imported history |
 | `--format` | `human` | `status`: `human` or `json` |
 
 ## History table
@@ -95,7 +99,9 @@ from the recorded one:
 - `status` lists it as `changed`.
 
 `verify` also exits 2 for a recorded version that no configured file matches
-(`missing`). `apply` only warns about those. `status` never fails on drift.
+(`missing`). `apply` only warns about those. `status` fails on drift only with
+`--check`, which exits 3 when a file is pending or changed or a recorded version has no
+file, after printing as usual (`--format json` included).
 
 To change the schema, add a new migration.
 
@@ -267,6 +273,49 @@ scythe migrate apply                         # runs only what comes after
 
 Baselined files get their checksums computed from the files on disk, so later
 edits to them are detected like any other.
+
+### Importing another tool's history
+
+For a database migrated by node-pg-migrate, let scythe read the tool's own history
+instead of naming the last file by hand:
+
+```bash
+scythe migrate baseline --from node-pg-migrate --dry-run   # print the plan
+scythe migrate baseline --from node-pg-migrate             # table `pgmigrations`, current schema
+scythe migrate baseline --from node-pg-migrate=ops.migrations_log
+```
+
+When the other tool kept paired up and down files, the run order must contain only the up
+files: set `migration_format = "updown"` or glob only `*.up.sql`. A `*.down.sql` file left in
+the run order is reported as a gap, with a hint to that effect.
+
+`--from node-pg-migrate` reads the `name` column of `pgmigrations` in the current
+schema; `=schema.table` (or `=table`) names another table. Each recorded name is matched
+to the configured file whose name, minus a trailing `.up.sql` (or else `.sql`), equals it
+(`0001_users.up.sql` and `0001_users.sql` both match `0001_users`). The suffix is compared
+case-insensitively, the rest exactly. Every file in the run order is a candidate, so with
+`migration_format = "plain"` a `0001_users.down.sql` has the stem `0001_users.down`. The
+matched files are recorded exactly as `baseline` records them (checksum from disk,
+`baselined` true, execution time 0), in file order, under the migration lock; `--dry-run`
+reads the history without taking the lock.
+
+The command exits 2 and records nothing when:
+
+- a recorded name has no matching file (it is named);
+- a file is not recorded but a later file is, so the imported set is not a prefix of the
+  file order (the files are named). `--allow-out-of-order` imports such a history anyway;
+- a file scythe already recorded has changed since, as for any `baseline`;
+- two configured files share a stem (`0001_users.up.sql` and `0001_users.sql`), since a
+  recorded name could mean either. Both are named. This covers every configured file, also
+  those whose names the history does not record.
+
+It exits 1 when the source table does not exist or a recorded name is NULL. Files scythe
+already recorded are skipped; when every matched file is recorded, the command says so and
+exits 0, and a history table with no rows also exits 0 with its own message. `--from`
+cannot be combined with a file name, and it works on PostgreSQL only: on a MySQL or SQLite
+block it exits 1 with an error before connecting. The table name is quoted exactly as
+given, so it may hold quotes, spaces and semicolons, but a `.` in it cannot be written
+because the first `.` separates the schema.
 
 ## CI
 

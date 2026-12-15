@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
+use super::adopt::HistorySource;
 use super::engine::{
     Engine, elapsed_millis, not_recorded, open_transaction_error, quote_ident, split_table, statement_error,
 };
@@ -176,6 +177,55 @@ impl Engine for Session {
         .await;
         self.finish(result).await
     }
+
+    /// Names recorded in another tool's history table, in its own order. The
+    /// table is quoted exactly as given, in the current schema when none is.
+    async fn foreign_history(&self, source: &HistorySource) -> Result<Vec<String>, String> {
+        let table = source.table();
+        let schema = match &table.schema {
+            Some(schema) => schema.clone(),
+            None => current_schema(&self.client).await.map_err(|error| {
+                format!(
+                    "cannot locate `{}`: {error}; use --from {}=schema.table",
+                    table.name,
+                    source.tool()
+                )
+            })?,
+        };
+        let qualified = format!("{}.{}", quote_ident(&schema, '"'), quote_ident(&table.name, '"'));
+        let exists = self
+            .client
+            .query_one("SELECT to_regclass($1::text) IS NOT NULL", &[&qualified])
+            .await
+            .map_err(|error| format!("failed to look up {} history table {qualified}: {error}", source.tool()))?
+            .get::<_, bool>(0);
+        if !exists {
+            return Err(format!(
+                "{} history table {qualified} does not exist; name the right table with --from {}=schema.table",
+                source.tool(),
+                source.tool()
+            ));
+        }
+        let rows = self
+            .client
+            .query(&source.names_query(&qualified), &[])
+            .await
+            .map_err(|error| format!("failed to read {} history table {qualified}: {error}", source.tool()))?;
+        rows.iter()
+            .map(|row| {
+                let id = row.try_get::<_, Option<String>>(1);
+                row.try_get::<_, Option<String>>(0)
+                    .map_err(|error| format!("failed to read {} history table {qualified}: {error}", source.tool()))?
+                    .ok_or_else(|| {
+                        format!(
+                            "{} history table {qualified} has a NULL name in the row with id {}",
+                            source.tool(),
+                            id.ok().flatten().unwrap_or_else(|| "?".to_string())
+                        )
+                    })
+            })
+            .collect()
+    }
 }
 
 impl Session {
@@ -291,18 +341,23 @@ async fn qualify_table(client: &Client, table: &str) -> Result<String, String> {
     let (schema, name) = match split_table(table) {
         (Some(schema), name) => (schema.to_ascii_lowercase(), name.to_ascii_lowercase()),
         (None, _) => {
-            let current: Option<String> = client
-                .query_one("SELECT current_schema()", &[])
+            let schema = current_schema(client)
                 .await
-                .map_err(|error| format!("failed to resolve the current schema: {error}"))?
-                .get(0);
-            let schema = current.ok_or_else(|| {
-                format!("cannot place history table `{table}`: search_path names no schema; use --table schema.name")
-            })?;
+                .map_err(|error| format!("cannot place history table `{table}`: {error}; use --table schema.name"))?;
             (schema, table.to_ascii_lowercase())
         }
     };
     Ok(format!("{}.{}", quote_ident(&schema, '"'), quote_ident(&name, '"')))
+}
+
+// The first schema of `search_path` that exists; an error when there is none.
+async fn current_schema(client: &Client) -> Result<String, String> {
+    let current: Option<String> = client
+        .query_one("SELECT current_schema()", &[])
+        .await
+        .map_err(|error| format!("failed to resolve the current schema: {error}"))?
+        .get(0);
+    current.ok_or_else(|| "search_path names no schema".to_string())
 }
 
 // `None` when `timeout` is too large for an `Instant` to represent.

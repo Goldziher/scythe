@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `scythe migrate baseline --from node-pg-migrate[=schema.table]` adopts a PostgreSQL database that node-pg-migrate
+  migrated: it reads the tool's history table (`pgmigrations` in the current schema by default) and records the
+  matching files, matched by file name without `.up.sql` / `.sql`, as baselined. It exits 2 and records nothing
+  when a recorded name has no file, the history has a gap (`--allow-out-of-order` accepts the gap), an applied
+  file changed or two files share a name once the suffix is dropped; it skips files scythe already recorded, and
+  works with `--dry-run`. A `*.down.sql` file in the run order is reported with a hint to use
+  `migration_format = "updown"` or an `*.up.sql` glob. It cannot be combined with a file name and is refused up front on MySQL and SQLite.
+- `scythe migrate status --check` exits 3 after printing when a file is pending or changed or a recorded
+  version has no file, with `--format json` as well.
+- `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
+  by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
+  is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with
+  `AnalyzeOptions` and `ArrayElements`.
 - PostgreSQL queries accept the `FOR NO KEY UPDATE` and `FOR KEY SHARE` row-locking
   clauses, with `OF table`, `NOWAIT` and `SKIP LOCKED`. The generated query keeps
   the clause exactly as written (issue #317). `scythe audit` reads them too. A literal or quoted

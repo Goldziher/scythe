@@ -13,8 +13,11 @@
 //! migration), 2 refused: history drift (an applied file changed or went
 //! missing for `verify`; a changed file for `apply` and `baseline`), a pending
 //! file that sorts before the latest applied one (`apply`, `verify`; allowed
-//! with `--allow-out-of-order`) or `apply --audit` findings.
+//! with `--allow-out-of-order`) or `apply --audit` findings; `baseline --from`
+//! also refuses a recorded name without a file or a gap in the imported
+//! history. `status --check` exits 3 when the files and the history differ.
 
+mod adopt;
 mod engine;
 mod mysql;
 mod plan;
@@ -22,6 +25,7 @@ mod postgres;
 mod split;
 mod sqlite;
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
@@ -34,8 +38,10 @@ use scythe_lint::{Severity, emit_findings};
 
 use super::audit::audit_explicit_files;
 use super::inspect::resolve_url;
-use super::shared::{MigrationFormat, config_dir, resolve_schema_globs};
-use engine::{Engine, EngineKind};
+use super::shared::{DOWN_SUFFIX, MigrationFormat, config_dir, resolve_schema_globs, strip_suffix_ignore_case};
+pub use adopt::HistorySource;
+use adopt::match_history;
+use engine::{Engine, EngineKind, foreign_history_unsupported};
 use plan::{
     MigrationFile, MigrationState, Plan, baseline_targets, build_plan, load_migrations, prepare, render_plan,
     render_plan_json, short_checksum,
@@ -89,11 +95,18 @@ pub enum MigrateAction {
     Status {
         /// Output format.
         format: StatusFormat,
+        /// Exit 3 when a file is pending or changed or a recorded version has no file.
+        check: bool,
     },
-    /// Record pending files (up to `through`, else all) without running them.
+    /// Record pending files (up to `through`, else all) without running them,
+    /// or the files another tool's history names (`from`).
     Baseline {
         /// Last version to record; every pending file when `None`.
         through: Option<String>,
+        /// Import the history of another tool instead of recording by position.
+        from: Option<HistorySource>,
+        /// With `from`, accept a gap in the imported history.
+        allow_out_of_order: bool,
         /// Print the targets without recording them.
         dry_run: bool,
     },
@@ -127,6 +140,8 @@ pub enum Outcome {
     Clean,
     /// The command refused to continue: drift, an out-of-order file or audit findings.
     Refused,
+    /// `status --check` found a pending or changed file or a recorded version without a file.
+    OutOfSync,
 }
 
 impl Outcome {
@@ -135,6 +150,7 @@ impl Outcome {
         match self {
             Self::Clean => 0,
             Self::Refused => 2,
+            Self::OutOfSync => 3,
         }
     }
 }
@@ -173,6 +189,9 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
     let config = read_config(&opts.config_path)?;
     let block = select_block(&config, opts.block.as_deref())?;
     let engine = supported_engine(block)?;
+    if let MigrateAction::Baseline { from: Some(source), .. } = &opts.action {
+        require_history_engine(engine, source)?;
+    }
 
     let paths = resolve_schema_globs(
         &block.schema,
@@ -233,6 +252,17 @@ fn supported_engine(block: &MigrateSqlBlock) -> Result<EngineKind, String> {
     })
 }
 
+// Reading another tool's history table is PostgreSQL only.
+fn require_history_engine(engine: EngineKind, source: &HistorySource) -> Result<(), String> {
+    if engine == EngineKind::Postgres {
+        return Ok(());
+    }
+    Err(foreign_history_unsupported(
+        source,
+        &format!("a {} [[sql]] block", engine.audit_dialect()),
+    ))
+}
+
 // Accept `name` or `schema.name` made of plain identifier characters, since
 // the value is spliced into SQL.
 fn validate_table_name(table: &str) -> Result<(), String> {
@@ -263,7 +293,7 @@ async fn run_action(session: &impl Engine, opts: &RunMigrateOpts, project: &Proj
     let lock_timeout = Duration::from_secs(opts.lock_timeout_secs);
     let files = project.files.as_slice();
     match &opts.action {
-        MigrateAction::Status { format } => status(session, files, *format).await,
+        MigrateAction::Status { format, check } => status(session, files, *format, *check).await,
         MigrateAction::Verify { allow_out_of_order } => verify(session, files, *allow_out_of_order).await,
         MigrateAction::Apply {
             dry_run: true,
@@ -281,17 +311,25 @@ async fn run_action(session: &impl Engine, opts: &RunMigrateOpts, project: &Proj
             let gate = Gate::new(*allow_out_of_order, *audit, &opts.config_path, project.engine);
             with_lock(session, lock_timeout, apply(session, files, &gate)).await
         }
-        MigrateAction::Baseline { through, dry_run: true } => baseline(session, files, through.as_deref(), true).await,
         MigrateAction::Baseline {
             through,
-            dry_run: false,
+            from,
+            allow_out_of_order,
+            dry_run,
         } => {
-            with_lock(
+            let work = baseline(
                 session,
-                lock_timeout,
-                baseline(session, files, through.as_deref(), false),
-            )
-            .await
+                files,
+                through.as_deref(),
+                from.as_ref(),
+                *allow_out_of_order,
+                *dry_run,
+            );
+            if *dry_run {
+                work.await
+            } else {
+                with_lock(session, lock_timeout, work).await
+            }
         }
     }
 }
@@ -311,14 +349,24 @@ async fn with_lock<T>(
     Ok(value)
 }
 
-async fn status(session: &impl Engine, files: &[MigrationFile], format: StatusFormat) -> Result<Outcome, BoxError> {
+async fn status(
+    session: &impl Engine,
+    files: &[MigrationFile],
+    format: StatusFormat,
+    check: bool,
+) -> Result<Outcome, BoxError> {
     let applied = session.applied().await?;
     let plan = build_plan(files, &applied);
     match format {
         StatusFormat::Human => print_plan(&plan),
         StatusFormat::Json => println!("{}", serde_json::to_string_pretty(&render_plan_json(&plan))?),
     }
-    Ok(Outcome::Clean)
+    let in_sync = plan.pending().is_empty() && plan.changed().is_empty() && plan.missing.is_empty();
+    Ok(if check && !in_sync {
+        Outcome::OutOfSync
+    } else {
+        Outcome::Clean
+    })
 }
 
 async fn verify(session: &impl Engine, files: &[MigrationFile], allow_out_of_order: bool) -> Result<Outcome, BoxError> {
@@ -393,8 +441,13 @@ async fn baseline(
     session: &impl Engine,
     files: &[MigrationFile],
     through: Option<&str>,
+    from: Option<&HistorySource>,
+    allow_out_of_order: bool,
     dry_run: bool,
 ) -> Result<Outcome, BoxError> {
+    if let Some(source) = from {
+        return adopt_history(session, files, source, allow_out_of_order, dry_run).await;
+    }
     if !dry_run {
         session.ensure_table().await?;
     }
@@ -404,16 +457,118 @@ async fn baseline(
         return Ok(Outcome::Refused);
     }
     let targets = baseline_targets(&plan, through)?;
+    record_baseline(session, &targets, dry_run).await
+}
+
+// Record the files another tool's history names, once every recorded name has
+// a file and the history has no gap (unless `allow_out_of_order`). Nothing is
+// recorded when it refuses.
+async fn adopt_history(
+    session: &impl Engine,
+    files: &[MigrationFile],
+    source: &HistorySource,
+    allow_out_of_order: bool,
+    dry_run: bool,
+) -> Result<Outcome, BoxError> {
+    let recorded = session.foreign_history(source).await?;
+    if recorded.is_empty() {
+        println!(
+            "{} recorded no migrations in {}; nothing to baseline",
+            source.tool(),
+            source.table()
+        );
+        return Ok(Outcome::Clean);
+    }
+    let applied = session.applied().await?;
+    let plan = build_plan(files, &applied);
+    if refuse_changed(&plan) {
+        return Ok(Outcome::Refused);
+    }
+    let already_recorded: HashSet<&str> = applied.iter().map(|row| row.version.as_str()).collect();
+    let import = match match_history(files, &recorded, &already_recorded) {
+        Ok(import) => import,
+        Err(message) => {
+            eprintln!("error: {message}");
+            eprintln!("refusing to continue: nothing was recorded");
+            return Ok(Outcome::Refused);
+        }
+    };
+    if refuse_import(&import, source, allow_out_of_order) {
+        return Ok(Outcome::Refused);
+    }
+    let targets: Vec<&MigrationFile> = import
+        .matched
+        .into_iter()
+        .filter(|file| !already_recorded.contains(file.version.as_str()))
+        .collect();
+    if targets.is_empty() {
+        println!(
+            "nothing to baseline: every migration {} recorded is already recorded",
+            source.tool()
+        );
+        return Ok(Outcome::Clean);
+    }
+    if !dry_run {
+        session.ensure_table().await?;
+    }
+    record_baseline(session, &targets, dry_run).await
+}
+
+// Report what keeps an import from going ahead and return whether it must stop.
+fn refuse_import(import: &adopt::Import<'_>, source: &HistorySource, allow_out_of_order: bool) -> bool {
+    for name in &import.unmatched {
+        eprintln!(
+            "error: {} recorded `{name}` but no configured file has that name",
+            source.tool()
+        );
+    }
+    let gaps_refused = !import.gaps.is_empty() && !allow_out_of_order;
+    if !import.gaps.is_empty() {
+        let level = if allow_out_of_order { "warning" } else { "error" };
+        for file in &import.gaps {
+            eprintln!(
+                "{level}: {} is not recorded by {} but a later file is",
+                file.version,
+                source.tool()
+            );
+        }
+    }
+    if import.unmatched.is_empty() && !gaps_refused {
+        return false;
+    }
+    let names_down_file = import
+        .unmatched
+        .iter()
+        .map(|name| name.as_str())
+        .chain(import.gaps.iter().map(|file| file.version.as_str()))
+        .any(|name| strip_suffix_ignore_case(name, DOWN_SUFFIX).is_some());
+    if names_down_file {
+        eprintln!(
+            "hint: `*.down.sql` files are in the run order; set `migration_format = \"updown\"` \
+             or glob only `*.up.sql`"
+        );
+    } else if gaps_refused {
+        eprintln!("pass --allow-out-of-order to import the history with gaps");
+    }
+    eprintln!("refusing to continue: nothing was recorded");
+    true
+}
+
+async fn record_baseline(
+    session: &impl Engine,
+    targets: &[&MigrationFile],
+    dry_run: bool,
+) -> Result<Outcome, BoxError> {
     if targets.is_empty() {
         println!("nothing to baseline");
         return Ok(Outcome::Clean);
     }
     let verb = if dry_run { "would baseline" } else { "baselining" };
-    for file in &targets {
+    for file in targets {
         println!("{verb} {}", file.version);
     }
     if !dry_run {
-        session.baseline(&targets).await?;
+        session.baseline(targets).await?;
         println!("baselined {} migration(s)", targets.len());
     }
     Ok(Outcome::Clean)
@@ -631,6 +786,7 @@ mod tests {
     fn outcome_exit_codes() {
         assert_eq!(Outcome::Clean.exit_code(), 0);
         assert_eq!(Outcome::Refused.exit_code(), 2);
+        assert_eq!(Outcome::OutOfSync.exit_code(), 3);
     }
 
     #[test]

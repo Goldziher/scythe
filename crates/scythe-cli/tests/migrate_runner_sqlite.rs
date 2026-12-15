@@ -571,3 +571,118 @@ fn a_history_table_in_an_attached_database_is_refused() {
     );
     assert!(!fx.table_exists("a"));
 }
+
+#[test]
+fn status_check_exits_3_while_a_file_is_pending_and_0_once_all_are_applied() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "CREATE TABLE a (id integer);");
+
+    let pending = fx.run(&["status", "--check"]).failure().code(3);
+    assert!(stdout(&pending).contains("pending   001_a.sql"), "{}", stdout(&pending));
+
+    fx.run(&["apply"]).success();
+    let applied = fx.run(&["status", "--check"]).success();
+    assert!(stdout(&applied).contains("applied   001_a.sql"), "{}", stdout(&applied));
+}
+
+#[test]
+fn status_check_exits_3_for_a_changed_file_and_for_a_missing_one() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "CREATE TABLE a (id integer);");
+    fx.write("002_b.sql", "CREATE TABLE b (id integer);");
+    fx.run(&["apply"]).success();
+
+    fx.write("001_a.sql", "CREATE TABLE a (id integer, extra text);");
+    let changed = fx.run(&["status", "--check"]).failure().code(3);
+    assert!(stdout(&changed).contains("changed   001_a.sql"), "{}", stdout(&changed));
+
+    fs::remove_file(fx.dir.path().join("migrations/001_a.sql")).unwrap();
+    let missing = fx.run(&["status", "--check"]).failure().code(3);
+    assert!(stdout(&missing).contains("missing   001_a.sql"), "{}", stdout(&missing));
+}
+
+#[test]
+fn status_check_with_json_prints_the_document_and_exits_3_when_pending() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "CREATE TABLE a (id integer);");
+
+    let pending = fx.run(&["status", "--check", "--format", "json"]).failure().code(3);
+    let document: serde_json::Value = serde_json::from_str(&stdout(&pending)).expect("json on stdout");
+    assert_eq!(document["migrations"][0]["state"], "pending");
+
+    fx.run(&["apply"]).success();
+    fx.run(&["status", "--check", "--format", "json"]).success();
+}
+
+#[test]
+fn status_without_check_exits_0_while_a_file_is_pending() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "CREATE TABLE a (id integer);");
+
+    fx.run(&["status"]).success();
+}
+
+#[test]
+fn baseline_from_cannot_be_combined_with_a_file_name() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "SELECT 1;");
+
+    let result = fx
+        .run(&["baseline", "001_a.sql", "--from", "node-pg-migrate"])
+        .failure()
+        .code(2);
+
+    let message = stderr(&result);
+    for expected in ["cannot be used with", "--from <TOOL[=TABLE]>", "[VERSION]"] {
+        assert!(message.contains(expected), "missing `{expected}` in {message}");
+    }
+}
+
+#[test]
+fn baseline_allow_out_of_order_needs_from() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "SELECT 1;");
+
+    let result = fx.run(&["baseline", "--allow-out-of-order"]).failure().code(2);
+
+    let message = stderr(&result);
+    for expected in [
+        "the following required arguments were not provided",
+        "--from <TOOL[=TABLE]>",
+        "--allow-out-of-order",
+    ] {
+        assert!(message.contains(expected), "missing `{expected}` in {message}");
+    }
+}
+
+#[test]
+fn baseline_from_an_unknown_tool_is_a_usage_error() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "SELECT 1;");
+
+    let result = fx.run(&["baseline", "--from", "flyway"]).failure().code(2);
+
+    assert!(
+        stderr(&result).contains("unknown history source `flyway`"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_is_refused_on_sqlite_and_records_nothing() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "SELECT 1;");
+
+    let result = fx.run(&["baseline", "--from", "node-pg-migrate"]).failure().code(1);
+
+    assert!(
+        stderr(&result).contains(
+            "--from node-pg-migrate reads a PostgreSQL history table and cannot be used with a sqlite [[sql]] block"
+        ),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!fx.table_exists("history"));
+    assert_eq!(fx.history_versions(), "");
+}

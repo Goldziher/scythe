@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use scythe_core::dialect::SqlDialect;
 
+use super::adopt::HistorySource;
 use super::plan::{AppliedMigration, MigrationFile, Prepared};
 use super::split::{SqlStatement, TransactionMode};
 
@@ -54,6 +55,15 @@ impl EngineKind {
     }
 }
 
+/// The refusal for reading another tool's history on an engine that cannot;
+/// `engine` names what it cannot be used with.
+pub fn foreign_history_unsupported(source: &HistorySource, engine: &str) -> String {
+    format!(
+        "--from {} reads a PostgreSQL history table and cannot be used with {engine}",
+        source.tool()
+    )
+}
+
 /// What the runner needs from a database connection: the migration lock, the
 /// history table and running one file. Every implementation keeps the same
 /// history columns (`version`, `checksum`, `applied_at`, `execution_time_ms`,
@@ -80,6 +90,13 @@ pub trait Engine {
 
     /// Record files as applied without running them, atomically.
     async fn baseline(&self, files: &[&MigrationFile]) -> Result<(), String>;
+
+    /// Names another tool recorded in its history table, oldest first.
+    /// Reading a foreign history is PostgreSQL only; other engines refuse. A
+    /// table that does not exist is an error.
+    async fn foreign_history(&self, source: &HistorySource) -> Result<Vec<String>, String> {
+        Err(foreign_history_unsupported(source, "this engine"))
+    }
 
     /// Whether this engine cannot run `statement` inside the transaction a file
     /// would otherwise run in, beyond the statements every engine shares.

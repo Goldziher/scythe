@@ -587,3 +587,441 @@ fn audit_refuses_pending_files_with_error_findings_before_running_anything() {
     assert!(!fx.table_exists("ok"), "nothing may run when the audit refuses");
     assert_eq!(fx.history_versions(), "");
 }
+
+impl Fixture {
+    /// Create a node-pg-migrate history table `qualified` holding `names`.
+    fn node_pg_migrate_history(&self, qualified: &str, names: &[&str]) {
+        exec(&format!(
+            "CREATE TABLE {qualified} (id serial PRIMARY KEY, name varchar(255) NOT NULL, run_on timestamp NOT NULL)"
+        ));
+        for name in names {
+            exec(&format!(
+                "INSERT INTO {qualified} (name, run_on) VALUES ('{name}', now())"
+            ));
+        }
+    }
+
+    fn from_default_table(&self) -> String {
+        format!("node-pg-migrate={}.pgmigrations", self.schema)
+    }
+
+    fn baselined_versions(&self) -> String {
+        scalar_text(&format!(
+            "SELECT coalesce(string_agg(version, ',' ORDER BY version), '') FROM {}.history WHERE baselined",
+            self.schema
+        ))
+    }
+}
+
+fn write_node_pg_migrate_files(fx: &Fixture) {
+    for name in ["0001_users", "0002_posts", "0003_tags"] {
+        fx.write(&format!("{name}.up.sql"), "SELECT 1/0;");
+        fx.write(&format!("{name}.down.sql"), "SELECT 1/0;");
+    }
+}
+
+fn updown_config(fx: &Fixture) {
+    fs::write(
+        fx.dir.path().join("scythe.toml"),
+        "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"postgresql\"\n\
+         schema = [\"migrations/*.sql\"]\nqueries = [\"q.sql\"]\nmigration_format = \"updown\"\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_records_the_files_it_names_and_apply_runs_the_rest() {
+    let fx = Fixture::new("adopt");
+    updown_config(&fx);
+    write_node_pg_migrate_files(&fx);
+    fx.write("0004_new.up.sql", "CREATE TABLE {s}.fresh (id int);");
+    fx.node_pg_migrate_history(
+        &format!("{}.pgmigrations", fx.schema),
+        &["0001_users", "0002_posts", "0003_tags"],
+    );
+
+    let result = stdout(&fx.run(&["baseline", "--from", &fx.from_default_table()]).success());
+
+    assert!(result.ends_with("baselined 3 migration(s)\n"), "{result}");
+    assert_eq!(
+        fx.baselined_versions(),
+        "0001_users.up.sql,0002_posts.up.sql,0003_tags.up.sql"
+    );
+    assert_eq!(fx.history_versions(), fx.baselined_versions());
+    assert_eq!(
+        scalar_text(&format!(
+            "SELECT count(*)::text FROM {}.history WHERE execution_time_ms = 0 AND length(checksum) = 64",
+            fx.schema
+        )),
+        "3"
+    );
+
+    fx.run(&["apply"]).success();
+    assert!(fx.table_exists("fresh"));
+    fx.run(&["verify"]).success();
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_reads_pgmigrations_in_the_current_schema_by_default() {
+    let fx = Fixture::new("adopt_default");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users"]);
+    let url = url();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{separator}options=-c%20search_path%3D{}", fx.schema);
+    let table = format!("{}.history", fx.schema);
+
+    fx.run_with(&table, &scoped, &["baseline", "--from", "node-pg-migrate"])
+        .success();
+
+    assert_eq!(fx.baselined_versions(), "0001_users.sql");
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_is_idempotent() {
+    let fx = Fixture::new("adopt_again");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.write("0002_posts.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0002_posts"]);
+    let from = fx.from_default_table();
+    fx.run(&["baseline", "--from", &from]).success();
+    let before = scalar_text(&format!(
+        "SELECT string_agg(version || applied_at::text, ',' ORDER BY version) FROM {}.history",
+        fx.schema
+    ));
+
+    let again = stdout(&fx.run(&["baseline", "--from", &from]).success());
+
+    assert_eq!(
+        again,
+        "nothing to baseline: every migration node-pg-migrate recorded is already recorded\n"
+    );
+    assert_eq!(
+        scalar_text(&format!(
+            "SELECT string_agg(version || applied_at::text, ',' ORDER BY version) FROM {}.history",
+            fx.schema
+        )),
+        before
+    );
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_only_records_what_scythe_has_not() {
+    let fx = Fixture::new("adopt_partial");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.write("0002_posts.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0002_posts"]);
+    fx.run(&["baseline", "0001_users.sql"]).success();
+
+    let result = stdout(&fx.run(&["baseline", "--from", &fx.from_default_table()]).success());
+
+    assert_eq!(result, "baselining 0002_posts.sql\nbaselined 1 migration(s)\n");
+    assert_eq!(fx.history_versions(), "0001_users.sql,0002_posts.sql");
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_dry_run_prints_the_plan_and_records_nothing() {
+    let fx = Fixture::new("adopt_dry");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users"]);
+
+    let result = stdout(
+        &fx.run(&["baseline", "--from", &fx.from_default_table(), "--dry-run"])
+            .success(),
+    );
+
+    assert_eq!(result, "would baseline 0001_users.sql\n");
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_refuses_a_recorded_name_without_a_file() {
+    let fx = Fixture::new("adopt_missing");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0002_deleted"]);
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table()])
+        .failure()
+        .code(2);
+
+    assert!(
+        stderr(&result).contains("node-pg-migrate recorded `0002_deleted` but no configured file has that name"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_refuses_a_gap_unless_out_of_order_is_allowed() {
+    let fx = Fixture::new("adopt_gap");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.write("0002_posts.sql", "SELECT 1/0;");
+    fx.write("0003_tags.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0003_tags"]);
+    let from = fx.from_default_table();
+
+    let refused = fx.run(&["baseline", "--from", &from]).failure().code(2);
+
+    assert!(
+        stderr(&refused).contains("0002_posts.sql is not recorded by node-pg-migrate but a later file is"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!fx.table_exists("history"));
+
+    fx.run(&["baseline", "--from", &from, "--allow-out-of-order"]).success();
+    assert_eq!(fx.history_versions(), "0001_users.sql,0003_tags.sql");
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_names_a_table_that_does_not_exist() {
+    let fx = Fixture::new("adopt_no_table");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table()])
+        .failure()
+        .code(1);
+
+    assert!(
+        stderr(&result).contains(&format!("\"{}\".\"pgmigrations\" does not exist", fx.schema)),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_reads_a_custom_schema_and_table() {
+    let fx = Fixture::new("adopt_custom");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    exec(&format!("CREATE SCHEMA {}_other", fx.schema));
+    fx.node_pg_migrate_history(&format!("{}_other.legacy_runs", fx.schema), &["0001_users"]);
+
+    fx.run(&[
+        "baseline",
+        "--from",
+        &format!("node-pg-migrate={}_other.legacy_runs", fx.schema),
+    ])
+    .success();
+
+    assert_eq!(fx.baselined_versions(), "0001_users.sql");
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_reads_a_mixed_case_table_with_quotes_and_a_semicolon() {
+    let fx = Fixture::new("adopt_hostile");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    exec(&format!("CREATE SCHEMA {}_other", fx.schema));
+    fx.node_pg_migrate_history(
+        &format!("{}_other.\"Mig \"\"History\"\"; x\"", fx.schema),
+        &["0001_users"],
+    );
+
+    fx.run(&[
+        "baseline",
+        "--from",
+        &format!("node-pg-migrate={}_other.Mig \"History\"; x", fx.schema),
+    ])
+    .success();
+
+    assert_eq!(fx.baselined_versions(), "0001_users.sql");
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_with_no_recorded_migrations_says_so_and_records_nothing() {
+    let fx = Fixture::new("adopt_empty");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &[]);
+
+    let result = stdout(&fx.run(&["baseline", "--from", &fx.from_default_table()]).success());
+
+    assert_eq!(
+        result,
+        format!(
+            "node-pg-migrate recorded no migrations in {}.pgmigrations; nothing to baseline\n",
+            fx.schema
+        )
+    );
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_refuses_two_files_with_one_stem_and_records_nothing() {
+    let fx = Fixture::new("adopt_dup");
+    fx.write("0001_users.up.sql", "SELECT 1/0;");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users"]);
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table()])
+        .failure()
+        .code(2);
+
+    let message = stderr(&result);
+    for expected in [
+        "0001_users.up.sql",
+        "0001_users.sql",
+        "both map to the recorded name `0001_users`",
+        "refusing to continue: nothing was recorded",
+    ] {
+        assert!(message.contains(expected), "missing `{expected}` in {message}");
+    }
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_refuses_when_an_applied_file_changed() {
+    let fx = Fixture::new("adopt_changed");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.write("0002_posts.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0002_posts"]);
+    fx.run(&["baseline", "0001_users.sql"]).success();
+    fx.write("0001_users.sql", "SELECT 2/0;");
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table()])
+        .failure()
+        .code(2);
+
+    assert!(
+        stderr(&result).contains("0001_users.sql changed after it was applied"),
+        "{}",
+        stderr(&result)
+    );
+    assert_eq!(fx.history_versions(), "0001_users.sql");
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_reports_unmatched_names_and_a_gap_together() {
+    let fx = Fixture::new("adopt_both");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.write("0002_posts.sql", "SELECT 1/0;");
+    fx.write("0003_tags.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(
+        &format!("{}.pgmigrations", fx.schema),
+        &["0001_users", "0003_tags", "0009_gone"],
+    );
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table()])
+        .failure()
+        .code(2);
+
+    assert_eq!(
+        stderr(&result),
+        "error: node-pg-migrate recorded `0009_gone` but no configured file has that name\n\
+         error: 0002_posts.sql is not recorded by node-pg-migrate but a later file is\n\
+         pass --allow-out-of-order to import the history with gaps\n\
+         refusing to continue: nothing was recorded\n"
+    );
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_dry_run_still_refuses_a_gap() {
+    let fx = Fixture::new("adopt_gap_dry");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.write("0002_posts.sql", "SELECT 1/0;");
+    fx.write("0003_tags.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0003_tags"]);
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table(), "--dry-run"])
+        .failure()
+        .code(2);
+
+    assert!(
+        stderr(&result).contains("error: 0002_posts.sql is not recorded by node-pg-migrate but a later file is"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_warns_about_a_gap_it_was_allowed_to_import() {
+    let fx = Fixture::new("adopt_gap_warn");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.write("0002_posts.sql", "SELECT 1/0;");
+    fx.write("0003_tags.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0003_tags"]);
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table(), "--allow-out-of-order"])
+        .success();
+
+    assert_eq!(
+        stderr(&result),
+        "warning: 0002_posts.sql is not recorded by node-pg-migrate but a later file is\n"
+    );
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_names_the_table_and_row_of_a_null_name() {
+    let fx = Fixture::new("adopt_null");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    exec(&format!(
+        "CREATE TABLE {s}.pgmigrations (id serial PRIMARY KEY, name varchar(255), run_on timestamp); \
+         INSERT INTO {s}.pgmigrations (name, run_on) VALUES ('0001_users', now()), (NULL, now())",
+        s = fx.schema
+    ));
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table()])
+        .failure()
+        .code(1);
+
+    assert!(
+        stderr(&result).contains(&format!(
+            "node-pg-migrate history table \"{}\".\"pgmigrations\" has a NULL name in the row with id 2",
+            fx.schema
+        )),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!fx.table_exists("history"));
+}
+
+fn write_up_down_pairs(fx: &Fixture) {
+    for name in ["0001_a", "0002_b"] {
+        fx.write(&format!("{name}.up.sql"), "SELECT 1/0;");
+        fx.write(&format!("{name}.down.sql"), "SELECT 1/0;");
+    }
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_a", "0002_b"]);
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_hints_at_down_files_in_the_run_order_and_records_nothing() {
+    let fx = Fixture::new("adopt_down_hint");
+    write_up_down_pairs(&fx);
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table()])
+        .failure()
+        .code(2);
+
+    let message = stderr(&result);
+    assert!(
+        message.contains(
+            "hint: `*.down.sql` files are in the run order; set `migration_format = \"updown\"` \
+             or glob only `*.up.sql`"
+        ),
+        "{message}"
+    );
+    assert!(!message.contains("--allow-out-of-order"), "{message}");
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_with_the_updown_format_baselines_both_up_files() {
+    let fx = Fixture::new("adopt_down_updown");
+    updown_config(&fx);
+    write_up_down_pairs(&fx);
+
+    fx.run(&["baseline", "--from", &fx.from_default_table()]).success();
+
+    assert_eq!(fx.baselined_versions(), "0001_a.up.sql,0002_b.up.sql");
+}
