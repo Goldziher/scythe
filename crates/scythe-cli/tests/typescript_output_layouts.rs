@@ -1184,3 +1184,200 @@ SELECT id FROM users WHERE id = $1;
         }
     }
 }
+
+const JSON_SCHEMA_SQL: &str = "CREATE TABLE events (id INT PRIMARY KEY, payload JSONB NOT NULL, tags JSONB);";
+
+const JSON_EVENTS_SQL: &str = "\
+-- @name GetEvent
+-- @returns :one
+-- @json payload = SourceThread
+SELECT id, payload FROM events WHERE id = $1;
+
+-- @name ListEvents
+-- @returns :many
+-- @json payload = SourceThread
+-- @json tags = Array<Label>
+SELECT id, payload, tags FROM events;
+
+-- @name CreateEvent
+-- @returns :exec
+-- @json $2 = models.Payload
+INSERT INTO events (id, payload) VALUES ($1, $2);
+
+-- @name SetTags
+-- @returns :exec
+-- @json $2 = Record<string, Label>[]
+UPDATE events SET tags = $2 WHERE id = $1;
+";
+
+/// A project like [`write_project`] whose schema holds a JSONB table.
+fn write_json_project(dir: &Path, files: &[(&str, &str)], backend: &str, gen_options: &str) -> std::path::PathBuf {
+    let config_path = write_project(dir, files, backend, gen_options);
+    std::fs::write(dir.join("schema.sql"), JSON_SCHEMA_SQL).unwrap();
+    config_path
+}
+
+#[test]
+fn json_types_import_names_every_referenced_json_type_once_in_sorted_order() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[("queries/events.sql", JSON_EVENTS_SQL)],
+        "typescript-pg",
+        "json_types_import = \"../types/json\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    let queries = read(dir.path(), "gen/queries.ts");
+    assert_eq!(
+        queries
+            .matches("import type { Label, SourceThread, models } from \"../types/json\";")
+            .count(),
+        1,
+        "{queries}"
+    );
+    assert_eq!(queries.matches("from \"../types/json\"").count(), 1, "{queries}");
+    check_ok(&config_path);
+}
+
+#[test]
+fn json_types_import_is_omitted_when_no_query_references_a_json_type() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[(
+            "queries/events.sql",
+            "-- @name GetEvent\n-- @returns :one\nSELECT id FROM events WHERE id = $1;\n",
+        )],
+        "typescript-pg",
+        "json_types_import = \"../types/json\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    assert!(!read(dir.path(), "gen/queries.ts").contains("../types/json"));
+}
+
+#[test]
+fn json_types_import_is_omitted_for_built_in_types_only() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[(
+            "queries/events.sql",
+            "-- @name GetEvent\n-- @returns :one\n-- @json payload = Array<string>\nSELECT id, payload FROM events WHERE id = $1;\n",
+        )],
+        "typescript-pg",
+        "json_types_import = \"../types/json\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    assert!(!read(dir.path(), "gen/queries.ts").contains("../types/json"));
+}
+
+#[test]
+fn json_types_import_without_the_option_emits_no_import() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[("queries/events.sql", JSON_EVENTS_SQL)],
+        "typescript-pg",
+        "",
+    );
+
+    generate_ok(&config_path);
+
+    assert!(!read(dir.path(), "gen/queries.ts").contains("import type { Label"));
+}
+
+#[test]
+fn json_types_import_reports_options_drift_when_the_option_is_added() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[("queries/events.sql", JSON_EVENTS_SQL)],
+        "typescript-pg",
+        "",
+    );
+    generate_ok(&config_path);
+    append_to_config(&config_path, "json_types_import = \"../types/json\"");
+
+    let output = run("check", &config_path);
+
+    assert!(!output.status.success(), "{}", combined_output(&output));
+}
+
+#[test]
+fn json_types_import_in_per_file_modules_is_rebased_and_limited_to_the_types_each_module_uses() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[
+            ("queries/top.sql", JSON_EVENTS_SQL),
+            (
+                "queries/a/deep.sql",
+                "-- @name GetOther\n-- @returns :one\n-- @json payload = Other\nSELECT id, payload FROM events WHERE id = $1;\n",
+            ),
+        ],
+        "typescript-pg",
+        "output_layout = \"per_file\"\njson_types_import = \"../types/json\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    let top = read(dir.path(), "gen/top.ts");
+    assert!(
+        top.contains("import type { Label, SourceThread, models } from \"../types/json\";"),
+        "{top}"
+    );
+    let deep = read(dir.path(), "gen/a/deep.ts");
+    assert!(
+        deep.contains("import type { Other } from \"../../types/json\";"),
+        "{deep}"
+    );
+    check_ok(&config_path);
+}
+
+#[test]
+fn json_types_import_is_rejected_where_it_cannot_be_honoured() {
+    for backend in ["rust-sqlx", "javascript-pg"] {
+        let dir = TempDir::new().unwrap();
+        let config_path = write_json_project(
+            dir.path(),
+            &[("queries/events.sql", JSON_EVENTS_SQL)],
+            backend,
+            "json_types_import = \"../types/json\"\n",
+        );
+
+        let output = run("generate", &config_path);
+
+        let text = combined_output(&output);
+        assert!(!output.status.success(), "{backend}: {text}");
+        assert!(
+            text.contains(&format!("backend '{backend}' does not support json_types_import")),
+            "{backend}: {text}"
+        );
+    }
+}
+
+#[test]
+fn json_types_import_rejects_an_empty_value() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[("queries/events.sql", JSON_EVENTS_SQL)],
+        "typescript-pg",
+        "json_types_import = \"\"\n",
+    );
+
+    let output = run("generate", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("json_types_import must be a non-empty module specifier"),
+        "{text}"
+    );
+}

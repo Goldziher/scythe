@@ -115,6 +115,7 @@ structs_only = "true"
 - `bigint` (`typescript-pg`, `javascript-pg`): `string` (default), `number` or `bigint`. For `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up, or `int8` values stay strings.
 - `zod_parse` (`typescript-pg` only): `"true"` returns `Schema.parse(row)`; requires `row_type = "zod"`.
 - `output_layout` (TypeScript backends, not `javascript-*`): `single` (default) or `per_file`, one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to, and `scythe generate` deletes such stale modules (only files with a matching scythe provenance header).
+- `json_types_import` (TypeScript backends, not `javascript-*`): module the `-- @json` types are imported from; emits one `import type { ... } from "<module>";` of the referenced non-built-in types, none when no `@json` type is used.
 
 ```toml
 [[sql.gen]]

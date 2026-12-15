@@ -24,7 +24,9 @@ use super::shared::{
     has_unannotated_sql, load_block_sources, query_rule_violations, resolve_and_load_schema, resolve_contained_output,
     resolve_globs, validate_schema_source,
 };
-use super::ts_modules::{exported_names, import_shared_declarations, prune_unused_imports};
+use super::ts_modules::{
+    exported_names, import_json_types, import_shared_declarations, json_typed_import_names, prune_unused_imports,
+};
 
 #[derive(Debug, Deserialize)]
 struct ScytheConfig {
@@ -509,9 +511,62 @@ fn backend_options(target: &ResolvedGenTarget) -> std::collections::HashMap<Stri
     target
         .options
         .iter()
-        .filter(|(key, _)| key.as_str() != OUTPUT_LAYOUT_OPTION)
+        .filter(|(key, _)| key.as_str() != OUTPUT_LAYOUT_OPTION && key.as_str() != JSON_TYPES_IMPORT_OPTION)
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
+}
+
+// `[[sql.gen]]` key naming the module the TypeScript types written in `-- @json` annotations come
+// from: the generated code imports every type the queries reference from it.
+//
+// Read by `scythe` itself, never handed to a backend, and part of the options fingerprint like
+// `output_layout`.
+const JSON_TYPES_IMPORT_OPTION: &str = "json_types_import";
+
+// The module specifier `target` imports its `@json` types from, `None` when the option is absent.
+//
+// The value is written into a string literal of the generated code, so it must be non-blank and
+// free of quotes, backslashes, backticks and line breaks.
+fn json_types_import(target: &ResolvedGenTarget) -> Result<Option<String>, String> {
+    let Some(value) = target.options.get(JSON_TYPES_IMPORT_OPTION) else {
+        return Ok(None);
+    };
+    let specifier = value.trim();
+    if specifier.is_empty() {
+        return Err(format!(
+            "backend '{}': {JSON_TYPES_IMPORT_OPTION} must be a non-empty module specifier",
+            target.backend
+        ));
+    }
+    if specifier.contains(['"', '\'', '`', '\\', '\n', '\r']) {
+        return Err(format!(
+            "backend '{}': {JSON_TYPES_IMPORT_OPTION} must not contain quotes, backslashes, backticks or \
+             line breaks, got '{specifier}'",
+            target.backend
+        ));
+    }
+    Ok(Some(specifier.to_string()))
+}
+
+// Reject a `json_types_import` on a backend that does not write TypeScript modules.
+fn ensure_json_types_import_supported(
+    backend: &dyn CodegenBackend,
+    target: &ResolvedGenTarget,
+    specifier: Option<&str>,
+) -> Result<(), String> {
+    if specifier.is_some() && !writes_typescript_modules(backend) {
+        return Err(format!(
+            "backend '{}' does not support {JSON_TYPES_IMPORT_OPTION}: only the TypeScript backends (not \
+             javascript-*) emit the `import type` that names the `@json` types",
+            target.backend
+        ));
+    }
+    Ok(())
+}
+
+// Whether `backend` writes `.ts` modules, the only ones that can carry an `import type`.
+fn writes_typescript_modules(backend: &dyn CodegenBackend) -> bool {
+    backend.manifest().backend.language == "typescript" && backend.output_extension() == "ts"
 }
 
 // Reject a layout `backend` cannot write.
@@ -963,6 +1018,7 @@ fn run_generate_inner(
             backend,
             output_dir,
             layout,
+            json_types_import,
         } in outputs
         {
             let options_fingerprint = resolve_options_fingerprint(target, base_dir)?;
@@ -973,6 +1029,7 @@ fn run_generate_inner(
                 &OutputTarget {
                     dir: output_dir,
                     layout: *layout,
+                    json_types_import: json_types_import.as_deref(),
                     sources,
                 },
                 overrides,
@@ -1018,6 +1075,7 @@ struct ResolvedOutput {
     backend: Box<dyn CodegenBackend>,
     output_dir: String,
     layout: OutputLayout,
+    json_types_import: Option<String>,
 }
 
 // A prepared block's type overrides and targets, ready to be written.
@@ -1089,6 +1147,8 @@ fn resolve_block(
 
         let layout = output_layout(&target)?;
         ensure_layout_supported(backend.as_ref(), &target, layout)?;
+        let json_types_import = json_types_import(&target)?;
+        ensure_json_types_import_supported(backend.as_ref(), &target, json_types_import.as_deref())?;
 
         // ~keep `output` is a path, not a glob pattern, so it is resolved via
         // plain `Path::join` (not `rebase_pattern`/`glob::Pattern::escape`)
@@ -1116,6 +1176,7 @@ fn resolve_block(
             backend,
             output_dir,
             layout,
+            json_types_import,
         });
     }
 
@@ -1670,6 +1731,17 @@ fn validate_gen_targets_constructible(
             });
         }
 
+        if let Err(e) = json_types_import(target)
+            .and_then(|specifier| ensure_json_types_import_supported(&*backend, target, specifier.as_deref()))
+        {
+            violations.push(QueryViolation {
+                query_name: target_label.clone(),
+                rule_id: Cow::Borrowed("SC-PRV09"),
+                severity,
+                message: format!("{e} (run `scythe generate` for the full diagnosis)"),
+            });
+        }
+
         if let Err(e) = output_layout(target).and_then(|layout| ensure_layout_supported(&*backend, target, layout)) {
             violations.push(QueryViolation {
                 query_name: target_label.clone(),
@@ -1978,16 +2050,59 @@ fn record_type_declaration(
 fn assemble_output(
     backend: &dyn CodegenBackend,
     results: &[QueryResult],
+    json_types: Option<JsonTypesImport<'_>>,
     engine: &str,
     schema: &str,
     queries: &str,
     options: &str,
 ) -> String {
+    let body = match json_types {
+        Some(import) => import.apply(&assemble_body(backend, results)),
+        None => assemble_body(backend, results),
+    };
     scythe_codegen::provenance::assemble_file(
         &backend.file_preamble(),
         &provenance_header_line(backend, engine, schema, queries, options),
-        &assemble_body(backend, results),
+        &body,
     )
+}
+
+// The `import type` of the `@json` types a module's queries reference (see
+// [`JSON_TYPES_IMPORT_OPTION`]).
+#[derive(Clone, Copy)]
+struct JsonTypesImport<'a> {
+    specifier: &'a str,
+    queries: &'a [AnalyzedQuery],
+}
+
+impl JsonTypesImport<'_> {
+    // `body` with the import placed after its leading imports; `body` itself when no query
+    // references a type.
+    fn apply(&self, body: &str) -> String {
+        let names: std::collections::BTreeSet<String> = self
+            .queries
+            .iter()
+            .flat_map(|query| {
+                let params = query.params.iter().map(|param| param.neutral_type.as_str());
+                let columns = query.columns.iter().map(|column| column.neutral_type.as_str());
+                params.chain(columns)
+            })
+            .flat_map(json_typed_import_names)
+            .collect();
+        import_json_types(body, &names, self.specifier)
+    }
+}
+
+// The specifier module `module` (relative to the output directory) imports from. A relative
+// `specifier` is written against the output directory, so a module in a subdirectory climbs out
+// of it first.
+fn json_types_specifier(specifier: &str, module: &Path) -> String {
+    let depth = module.components().count().saturating_sub(1);
+    if depth == 0 || !(specifier.starts_with("./") || specifier.starts_with("../")) {
+        return specifier.to_string();
+    }
+    let rest = specifier.strip_prefix("./").unwrap_or(specifier);
+    format!("{}{rest}", "../".repeat(depth))
 }
 
 /// Assemble the full file body for a backend from its per-query results:
@@ -2225,6 +2340,7 @@ fn assemble_per_file_modules(
     analyzed_queries: &[AnalyzedQuery],
     results: &[QueryResult],
     sources: QuerySources<'_>,
+    json_types_import: Option<&str>,
     provenance: ProvenanceFields<'_>,
 ) -> Result<Vec<OutputModule>, Box<dyn std::error::Error>> {
     let paths = per_file_module_paths(sources.files, sources.root, backend.output_extension())?;
@@ -2244,7 +2360,16 @@ fn assemble_per_file_modules(
     let mut modules = Vec::new();
     let mut shared_exports: Vec<(String, bool)> = Vec::new();
     if shared.iter().any(has_shared_declarations) {
-        let body = prune_unused_imports(&assemble_body(backend, &shared));
+        let body = assemble_body(backend, &shared);
+        let body = match json_types_import {
+            Some(specifier) => JsonTypesImport {
+                specifier: &json_types_specifier(specifier, &paths.shared),
+                queries: analyzed_queries,
+            }
+            .apply(&body),
+            None => body,
+        };
+        let body = prune_unused_imports(&body);
         shared_exports = exported_names(&body);
         modules.push(OutputModule {
             relative: paths.shared.clone(),
@@ -2269,7 +2394,16 @@ fn assemble_per_file_modules(
             .collect();
         check_file_level_type_name_collisions(&analyzed_queries[start..end], &file_results, backend)?;
 
-        let body = prune_unused_imports(&assemble_body(backend, &file_results));
+        let body = assemble_body(backend, &file_results);
+        let body = match json_types_import {
+            Some(specifier) => JsonTypesImport {
+                specifier: &json_types_specifier(specifier, relative),
+                queries: &analyzed_queries[start..end],
+            }
+            .apply(&body),
+            None => body,
+        };
+        let body = prune_unused_imports(&body);
         if let Some((name, _)) = exported_names(&body)
             .iter()
             .find(|(local, _)| shared_exports.iter().any(|(shared_name, _)| shared_name == local))
@@ -2470,6 +2604,8 @@ struct QuerySources<'a> {
 struct OutputTarget<'a> {
     dir: &'a str,
     layout: OutputLayout,
+    // The module the `@json` types are imported from (see [`JSON_TYPES_IMPORT_OPTION`]).
+    json_types_import: Option<&'a str>,
     sources: QuerySources<'a>,
 }
 
@@ -2518,12 +2654,28 @@ fn generate_for_backend(
             } = provenance;
             vec![OutputModule {
                 relative: std::path::PathBuf::from(output_filename(backend)),
-                content: assemble_output(backend, &results, engine, schema, queries, options),
+                content: assemble_output(
+                    backend,
+                    &results,
+                    output.json_types_import.map(|specifier| JsonTypesImport {
+                        specifier,
+                        queries: analyzed_queries,
+                    }),
+                    engine,
+                    schema,
+                    queries,
+                    options,
+                ),
             }]
         }
-        OutputLayout::PerFile => {
-            assemble_per_file_modules(backend, analyzed_queries, &results, output.sources, provenance)?
-        }
+        OutputLayout::PerFile => assemble_per_file_modules(
+            backend,
+            analyzed_queries,
+            &results,
+            output.sources,
+            output.json_types_import,
+            provenance,
+        )?,
     };
 
     let out_path = Path::new(output.dir);
@@ -5784,6 +5936,7 @@ backend = \"rust-sqlx\"
         let output = assemble_output(
             backend.as_ref(),
             &[],
+            None,
             malicious_engine,
             "sch1:ffff",
             "q1:fedcba9876543210",
@@ -5821,6 +5974,7 @@ backend = \"rust-sqlx\"
         let output = assemble_output(
             backend.as_ref(),
             &[],
+            None,
             malicious_engine,
             "sch1:ffff",
             "q1:fedcba9876543210",
@@ -5858,6 +6012,7 @@ backend = \"rust-sqlx\"
         let output = assemble_output(
             backend.as_ref(),
             &[],
+            None,
             malicious_engine,
             "sch1:ffff",
             "q1:fedcba9876543210",
@@ -5913,6 +6068,7 @@ backend = \"rust-sqlx\"
         let output = assemble_output(
             backend.as_ref(),
             &results,
+            None,
             "postgresql",
             "sch1:fedcba9876543210",
             "q1:0123456789abcdef",
@@ -5939,6 +6095,7 @@ backend = \"rust-sqlx\"
             let output = assemble_output(
                 backend.as_ref(),
                 &[],
+                None,
                 "postgresql",
                 "sch1:aaaa",
                 "q1:fedcba9876543210",
@@ -5978,6 +6135,7 @@ backend = \"rust-sqlx\"
             let output = assemble_output(
                 backend.as_ref(),
                 &[],
+                None,
                 "postgresql",
                 "sch1:bbbb",
                 "q1:fedcba9876543210",
@@ -6017,6 +6175,7 @@ backend = \"rust-sqlx\"
         let output = assemble_output(
             backend.as_ref(),
             &[],
+            None,
             "postgresql",
             "sch1:0123456789abcdef",
             "q1:fedcba9876543210",
@@ -6061,6 +6220,7 @@ backend = \"rust-sqlx\"
         let output = assemble_output(
             backend.as_ref(),
             &[],
+            None,
             "postgresql",
             "sch1:cccc",
             "q1:fedcba9876543210",
@@ -6101,6 +6261,7 @@ backend = \"rust-sqlx\"
         let output = assemble_output(
             backend.as_ref(),
             &[],
+            None,
             "postgresql",
             "sch1:dddd",
             "q1:fedcba9876543210",
@@ -6143,6 +6304,7 @@ backend = \"rust-sqlx\"
         let output = assemble_output(
             backend.as_ref(),
             &[],
+            None,
             "postgresql",
             "sch1:eeee",
             "q1:fedcba9876543210",
@@ -7982,6 +8144,78 @@ backend = \"rust-sqlx\"
             ("a/b/c.ts", "../../_common.js"),
         ] {
             assert_eq!(shared_module_specifier(Path::new(module)), expected, "{module}");
+        }
+    }
+
+    fn target_with_json_types_import(value: Option<&str>) -> ResolvedGenTarget {
+        ResolvedGenTarget {
+            backend: "typescript-pg".to_string(),
+            output: "gen".to_string(),
+            manifest_override: None,
+            options: value
+                .map(|value| (JSON_TYPES_IMPORT_OPTION.to_string(), value.to_string()))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn json_types_import_reads_a_trimmed_specifier_and_is_absent_without_the_option() {
+        assert_eq!(json_types_import(&target_with_json_types_import(None)), Ok(None));
+        assert_eq!(
+            json_types_import(&target_with_json_types_import(Some(" ../types/json "))),
+            Ok(Some("../types/json".to_string()))
+        );
+    }
+
+    #[test]
+    fn json_types_import_rejects_a_blank_or_unquotable_specifier() {
+        let blank = json_types_import(&target_with_json_types_import(Some("  "))).unwrap_err();
+        assert_eq!(
+            blank,
+            "backend 'typescript-pg': json_types_import must be a non-empty module specifier"
+        );
+        for bad in ["a\"b", "a'b", "a`b", "a\\b", "a\nb"] {
+            let err = json_types_import(&target_with_json_types_import(Some(bad))).unwrap_err();
+            assert!(
+                err.contains("json_types_import must not contain quotes, backslashes, backticks or line breaks"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_types_import_is_rejected_on_backends_that_do_not_write_typescript_modules() {
+        for backend_name in ["rust-sqlx", "javascript-pg"] {
+            let backend = get_backend(backend_name, "postgresql").expect("backend");
+            let target = ResolvedGenTarget {
+                backend: backend_name.to_string(),
+                ..target_with_json_types_import(Some("./json"))
+            };
+            let err = ensure_json_types_import_supported(backend.as_ref(), &target, Some("./json")).unwrap_err();
+            assert!(
+                err.contains(&format!("backend '{backend_name}' does not support json_types_import")),
+                "{err}"
+            );
+        }
+        let backend = get_backend("typescript-pg", "postgresql").expect("backend");
+        let target = target_with_json_types_import(Some("./json"));
+        assert_eq!(
+            ensure_json_types_import_supported(backend.as_ref(), &target, Some("./json")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn json_types_specifier_climbs_out_of_the_directory_of_a_nested_module() {
+        for (specifier, module, expected) in [
+            ("../types/json", "queries.ts", "../types/json"),
+            ("../types/json", "billing/invoices.ts", "../../types/json"),
+            ("./json", "billing/invoices.ts", "../json"),
+            ("./json", "a/b/c.ts", "../../json"),
+            ("@app/types", "billing/invoices.ts", "@app/types"),
+        ] {
+            assert_eq!(json_types_specifier(specifier, Path::new(module)), expected, "{module}");
         }
     }
 

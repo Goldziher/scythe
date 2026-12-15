@@ -243,6 +243,7 @@ error: failed to parse config 'scythe.toml': TOML parse error at line 4, column 
 | `bigint` | string | no | `typescript-pg` only. Type node-postgres `int8` values: `string` (default), `number`, or `bigint`. See below. |
 | `zod_parse` | bool | no | `typescript-pg` only. With `row_type = "zod"`, validate every returned row with the Zod schema. See below. |
 | `output_layout` | string | no | TypeScript backends (not `javascript-*`). `single` (default) writes one file; `per_file` writes one module per query file. See below. |
+| `json_types_import` | string | no | TypeScript backends (not `javascript-*`). Module the types named by `-- @json` annotations are imported from. See below. |
 | `batch_transaction` | string | no | `typescript-pg` only. Transaction control for `:batch`: `savepoint` (default), `begin`, or `none`. See below. |
 | `namespace` | string | no | PHP namespace for generated code. PHP backends only. See below. |
 | `extension_functions` | bool | no | Generate idiomatic Kotlin extension functions. Kotlin backends only. See below. |
@@ -552,6 +553,30 @@ indistinguishable from this target's stale ones. Two `[[sql]]` blocks that would
 however the two `output` paths are spelled (`gen` and `gen/sub/..` are one directory). Every destination of every block is
 checked before the first file is written, so such a clash, like any other configuration error,
 writes nothing.
+
+### `json_types_import`
+
+TypeScript backends other than the `javascript-*` modes. `-- @json payload = SourceThread` emits
+`payload: SourceThread` and nothing else, so `tsc` fails with TS2304 unless the type is global. Set
+`json_types_import` to the module the types come from and the generated code starts with one
+`import type { ... } from "<module>";` naming every type the queries reference, sorted and without
+duplicates. A file whose queries reference no `@json` type gets no import.
+
+```toml
+[[sql.gen]]
+backend = "typescript-pg"
+output = "src/gen"
+json_types_import = "../types/json"
+```
+
+The specifier is written as given, so a relative one is relative to the generated file. With
+`output_layout = "per_file"` it is read as relative to the output directory and rebased for modules in
+subdirectories (`../types/json` becomes `../../types/json` in `billing/invoices.ts`); each module imports only
+the types its own queries reference. The root identifier of every type path is imported (`Item` for
+`Item[]`, `Array<Item>` and `Record<string, Item>`; `models` for `models.Payload`), and the TypeScript
+built-in types (`Array`, `Record`, `Partial`, `Date`, `string`, ...) are left out. The value must be non-empty
+and free of quotes, backslashes, backticks and line breaks; a backend that does not write TypeScript modules
+rejects the option. Types attached through a config type override rather than `@json` are not imported.
 
 ### `batch_transaction`
 
