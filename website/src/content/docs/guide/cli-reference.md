@@ -354,7 +354,7 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 |------|---------|-------------|
 | `-c, --config` | `scythe.toml` | Path to config file |
 | `--name <NAME>` | (the only block) | `[[sql]]` block to use; required when the config has several |
-| `--database-url <URL>` | (from env) | Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then `[inspect].database_url` |
+| `--database-url <URL>` | (from env) | Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then `[inspect].database_url`, then the libpq variables (PostgreSQL) |
 | `--table <NAME>` | `scythe_schema_migrations` | History table, optionally schema-qualified |
 | `--lock-timeout <SECS>` | `30` | How long to wait for the lock held by another runner |
 | `--dry-run` | false | `apply` and `baseline` only: print the plan, change nothing |
@@ -367,7 +367,7 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 
 - `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
 - Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors; `baseline --from` also exits 2 for a recorded name without a file, a gap in the imported history or two files with one name once `.up.sql` / `.sql` is dropped. `status --check` exits 3 when the files and the history differ. A failed migration exits 1.
-- PostgreSQL connections do not use TLS; a URL with `sslmode=require`, `verify-ca` or `verify-full` is rejected before connecting.
+- PostgreSQL connections follow `sslmode` and `sslrootcert` (see [PostgreSQL TLS](#postgresql-tls)); with no URL from any source, `PGHOST` or `PGDATABASE` selects the libpq variables.
 
 `scythe migrate [sqlc_config]` (default `sqlc.yaml`, v1 or v2) converts query annotations from sqlc format to scythe format and generates a `scythe.toml`.
 
@@ -409,7 +409,7 @@ scythe inspect [OPTIONS] [DATABASE_URL]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `DATABASE_URL` | (from env) | Positional connection URL. Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL` |
+| `DATABASE_URL` | (from env) | Positional connection URL. Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then `[inspect].database_url`, then the libpq variables (PostgreSQL) |
 | `--format` | `human` | Output format: `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-checks` | false | Print the check catalog (id, name, severity, description) and exit 0 |
 | `--severity <LEVEL>` | -- | Drop findings below this severity (`off`, `warn`, `error`) |
@@ -432,7 +432,7 @@ scythe snapshot --database-url "$DATABASE_URL" --schema public -o schema/externa
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--database-url <URL>` | (from env) | Connection URL. Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL` |
+| `--database-url <URL>` | (from env) | Connection URL. Falls back to `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then the libpq variables |
 | `--schema <SCHEMA>` | every schema a user can own | Schema to include; repeat for several. A schema the database does not have is an error |
 | `--exclude-schema <SCHEMA>` | -- | Schema to leave out, by exact name; repeat for several |
 | `--exclude <GLOB>` | -- | Objects to leave out, matched against `schema.name` or the bare `name`, ignoring case; repeat for several. Added to `[check] ignore_objects` |
@@ -469,9 +469,27 @@ The glob syntax and the objects it matches are those of [`[check] ignore_objects
 
 A table, type, function, index or check constraint that needs a type, sequence, function or extension that is not selected or is excluded is an error naming both, because the file could not be replayed without it: the hint names what keeps it out: add `--schema` for its schema, stop excluding the schema, or remove the `--exclude` pattern that matches it. So is a partition whose parent table is not selected, and so is a column of a type that an extension owns when the extension is left out; for an extension, the hint names the extension's schema, to select with `--schema`, or the `--exclude` pattern that matches the extension.
 
-The snapshot reads in one `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction with `SET LOCAL search_path = pg_catalog`, so the file is one consistent view of the catalog and does not depend on the role that runs it; the session's own settings are untouched. The connection uses no TLS, as `scythe inspect` does; reach a database that requires it through a tunnel or a local proxy.
+The snapshot reads in one `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction with `SET LOCAL search_path = pg_catalog`, so the file is one consistent view of the catalog and does not depend on the role that runs it; the session's own settings are untouched. The connection uses TLS as the URL's `sslmode` asks, as `scythe inspect` does (see [TLS](#postgresql-tls)).
 
-A default `scythe.toml` that cannot be parsed is set aside with a warning when `--config` is not given; an explicit `--config` that cannot be read is an error. A failed connection prints the host, port, database and user, never the connection string.
+A default `scythe.toml` that cannot be parsed is set aside with a warning when `--config` is not given; an explicit `--config` that cannot be read is an error. A failed connection prints the host, port, database and user; the connection string, which may hold a password, is not printed.
+
+### PostgreSQL TLS
+
+Every command that connects to PostgreSQL (`check --database-url`, `inspect`, `snapshot`, `migrate`) reads TLS settings from the connection string, a `postgres://` URL or a `host=... dbname=...` key/value string:
+
+| `sslmode` | Behavior |
+|-----------|----------|
+| `disable` | Plain text only |
+| `prefer` (default) | Try TLS; fall back to plain text if the server refuses it or the TLS handshake fails (a rejected login is not retried); the certificate is not checked |
+| `require` | TLS only; the certificate is not checked |
+| `verify-ca` | TLS only; the certificate chain must lead to a trusted root |
+| `verify-full` | TLS only; the chain must be trusted and the certificate must name the host |
+
+`verify-ca` and `verify-full` trust the root certificates of `sslrootcert=<path>` (a PEM file), else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; when none exists the connection fails and names these options. `sslrootcert=system` trusts the bundled Mozilla web PKI roots instead, not the operating system store. `disable`, `prefer` and `require` ignore `sslrootcert`. In a URL, percent-encode the path (`?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem`).
+
+A host list made only of Unix sockets (`host=/var/run/postgresql`) never uses TLS, whatever the `sslmode`. A socket mixed into a TCP list under `require`, `verify-ca` or `verify-full` fails closed and the next host is tried. Under `prefer`, the plain-text retry follows the error of the last host tried. `verify-full` with a `hostaddr` but no `host` fails, as in libpq, because there is no name to verify; an empty host in a list (`host=,db`, `PGHOST=a,,b`) is an error.
+
+The libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` are defaults for every keyword the connection string leaves unset; the string wins over them, also for a URL from `--database-url` or `$DATABASE_URL`. When `inspect`, `snapshot` or `migrate` (PostgreSQL) finds no URL in the flag, `$DATABASE_URL`, `$SCYTHE_DATABASE_URL` or `[inspect].database_url`, and `PGHOST` or `PGDATABASE` is set, the connection is built from them alone. `PGDATABASE` without `PGHOST` connects to `localhost` over TCP; libpq would use its default Unix socket. Error messages name the host, port, database and user and do not print the connection string.
 
 ## Exit Codes
 

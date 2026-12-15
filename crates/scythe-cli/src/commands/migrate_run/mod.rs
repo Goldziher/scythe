@@ -37,7 +37,7 @@ use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::{Severity, emit_findings};
 
 use super::audit::audit_explicit_files;
-use super::inspect::resolve_url;
+use super::inspect::{resolve_postgres_url, resolve_url};
 use super::shared::{DOWN_SUFFIX, MigrationFormat, config_dir, resolve_schema_globs, strip_suffix_ignore_case};
 pub use adopt::HistorySource;
 use adopt::match_history;
@@ -204,7 +204,10 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
     let config_url = parse_inspect_section(Path::new(&opts.config_path))
         .map_err(|error| format!("could not parse [inspect] config: {error}"))?
         .and_then(|inspect| inspect.database_url);
-    let database_url = resolve_url(opts.database_url.as_deref(), config_url.as_deref())?;
+    let database_url = match engine {
+        EngineKind::Postgres => resolve_postgres_url(opts.database_url.as_deref(), config_url.as_deref())?,
+        EngineKind::MySql | EngineKind::Sqlite => resolve_url(opts.database_url.as_deref(), config_url.as_deref())?,
+    };
     Ok(Project {
         engine,
         files,

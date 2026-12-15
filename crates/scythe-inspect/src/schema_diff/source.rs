@@ -27,7 +27,7 @@
 
 use async_trait::async_trait;
 use scythe_core::catalog::Catalog;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
 
 use crate::error::InspectError;
 
@@ -116,18 +116,14 @@ impl SchemaCatalogDriver for PostgresCatalogSource {
     }
 
     async fn connect(&mut self, url: &str) -> Result<(), InspectError> {
-        let (client, connection) =
-            tokio_postgres::connect(url, NoTls)
-                .await
-                .map_err(|source| InspectError::Connect {
-                    engine: "postgres",
-                    source: Box::new(source),
-                })?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                tracing::warn!(error = %error, "PostgreSQL catalog connection terminated");
-            }
-        });
+        let client = crate::postgres::connect(url, |error| {
+            tracing::warn!(error = %error, "PostgreSQL catalog connection terminated");
+        })
+        .await
+        .map_err(|source| InspectError::Connect {
+            engine: "postgres",
+            source: Box::new(source),
+        })?;
         self.client = Some(client);
         Ok(())
     }

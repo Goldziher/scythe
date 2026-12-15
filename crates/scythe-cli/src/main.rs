@@ -207,7 +207,10 @@ enum Commands {
     ///
     /// Connection URL is resolved in order: positional argument, then
     /// $DATABASE_URL, then $SCYTHE_DATABASE_URL, then [inspect].database_url
-    /// in scythe.toml.
+    /// in scythe.toml, then (PostgreSQL) the libpq variables PGHOST, PGPORT,
+    /// PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE and PGSSLROOTCERT when PGHOST
+    /// or PGDATABASE is set. PostgreSQL TLS follows the URL's sslmode
+    /// (disable, prefer, require, verify-ca, verify-full) and sslrootcert.
     Inspect {
         /// Database URL (e.g. postgres://user:pass@host/db)
         database_url: Option<String>,
@@ -241,10 +244,12 @@ enum Commands {
     /// `schema` input: for objects the migrations cannot rebuild (extensions,
     /// tables another tool creates at run time). Reads the catalog directly;
     /// `pg_dump` is not needed. Exits 2 under --check when the file is stale.
-    /// Connects without TLS, as `scythe inspect` does.
+    /// TLS follows the URL's sslmode and sslrootcert, as for `scythe inspect`.
     ///
     /// Connection URL is resolved in order: --database-url, then
-    /// $DATABASE_URL, then $SCYTHE_DATABASE_URL.
+    /// $DATABASE_URL, then $SCYTHE_DATABASE_URL, then the libpq variables
+    /// PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE and
+    /// PGSSLROOTCERT when PGHOST or PGDATABASE is set.
     ///
     /// Objects matching `[check] ignore_objects` in scythe.toml (read when the
     /// file exists) or --exclude are left out. A view that reads a left-out
@@ -295,7 +300,9 @@ struct MigrateTarget {
     #[arg(long)]
     name: Option<String>,
     /// Database URL. Falls back to $DATABASE_URL, then $SCYTHE_DATABASE_URL,
-    /// then [inspect].database_url in scythe.toml
+    /// then [inspect].database_url in scythe.toml, then (PostgreSQL) the libpq
+    /// variables PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE and
+    /// PGSSLROOTCERT. PostgreSQL TLS follows the URL's sslmode and sslrootcert
     #[arg(long)]
     database_url: Option<String>,
     /// History table, optionally schema-qualified

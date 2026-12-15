@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+use tokio_postgres::{Client, SimpleQueryMessage};
 
 use super::adopt::HistorySource;
 use super::engine::{
@@ -20,10 +20,6 @@ use super::split::{SqlStatement, TransactionMode};
 
 // Text hashed server-side into the advisory lock key, after the prefix.
 const LOCK_NAME_PREFIX: &str = "scythe migrate";
-
-// SSL modes that ask for an encrypted connection, which this runner cannot
-// provide (it connects without TLS, like the other commands).
-const TLS_SSL_MODES: [&str; 3] = ["require", "verify-ca", "verify-full"];
 
 // Delay between attempts to take the advisory lock.
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -41,15 +37,11 @@ impl Session {
     /// Connect to `url`; `table` is the (validated) history table name,
     /// qualified with the current schema when it has none.
     pub async fn connect(url: &str, table: &str) -> Result<Self, String> {
-        reject_tls_request(url)?;
-        let (client, connection) = tokio_postgres::connect(url, NoTls)
-            .await
-            .map_err(|error| format!("failed to connect to postgres: {error}"))?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                eprintln!("scythe migrate: postgres connection error: {error}");
-            }
-        });
+        let client = scythe_inspect::postgres::connect(url, |error| {
+            eprintln!("scythe migrate: postgres connection error: {error}");
+        })
+        .await
+        .map_err(|error| format!("failed to connect to postgres: {error}"))?;
         let table = qualify_table(&client, table).await?;
         let lock_name = format!("{LOCK_NAME_PREFIX} {table}");
         Ok(Self {
@@ -365,23 +357,6 @@ fn lock_deadline(timeout: Duration) -> Option<Instant> {
     Instant::now().checked_add(timeout)
 }
 
-// Fail with a clear message when the URL asks for TLS, instead of letting the
-// plain-text connect fail with a generic error.
-fn reject_tls_request(url: &str) -> Result<(), String> {
-    let requested = url
-        .split(|c: char| matches!(c, '?' | '&') || c.is_whitespace())
-        .filter_map(|part| part.strip_prefix("sslmode="))
-        .map(|mode| mode.trim_matches('\''))
-        .find(|mode| TLS_SSL_MODES.contains(mode));
-    match requested {
-        Some(mode) => Err(format!(
-            "the database URL asks for sslmode={mode}, but scythe migrate connects without TLS; \
-             use sslmode=disable or prefer, or reach the database through a TLS-terminating tunnel"
-        )),
-        None => Ok(()),
-    }
-}
-
 fn statement_failure(file: &MigrationFile, statement: &SqlStatement, error: &tokio_postgres::Error) -> String {
     let detail = error.as_db_error().map_or_else(
         || error.to_string(),
@@ -393,33 +368,6 @@ fn statement_failure(file: &MigrationFile, statement: &SqlStatement, error: &tok
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tls_modes_are_rejected_in_url_and_key_value_forms() {
-        for url in [
-            "postgres://u@h/db?sslmode=require",
-            "postgres://u@h/db?application_name=x&sslmode=verify-full",
-            "postgresql://u@h/db?sslmode=verify-ca",
-            "host=h dbname=d sslmode=require",
-            "host=h sslmode='verify-full'",
-        ] {
-            let error = reject_tls_request(url).unwrap_err();
-            assert!(error.contains("connects without TLS"), "{url}: {error}");
-        }
-    }
-
-    #[test]
-    fn plain_modes_are_accepted() {
-        for url in [
-            "postgres://u@h/db",
-            "postgres://u@h/db?sslmode=disable",
-            "postgres://u@h/db?sslmode=prefer",
-            "postgres://u@h/db?application_name=sslmode=require",
-            "host=h dbname=d",
-        ] {
-            assert_eq!(reject_tls_request(url), Ok(()), "{url}");
-        }
-    }
 
     #[test]
     fn an_unrepresentable_lock_timeout_has_no_deadline() {

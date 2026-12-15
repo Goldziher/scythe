@@ -8,8 +8,9 @@
 //! - `--explain <CHECK_ID>` flag: prints full rationale without a DB connection.
 //! - Suppression engine applied to findings before emission.
 //! - Severity overrides applied to the registry before running.
-//! - URL precedence: CLI positional > `$DATABASE_URL` > `$SCYTHE_DATABASE_URL`
-//!   > `[inspect].database_url` in `scythe.toml`.
+//! - URL precedence: the CLI positional, then `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then
+//!   `[inspect].database_url` in `scythe.toml`, then the libpq variables (`PGHOST`, `PGDATABASE`,
+//!   ...) for PostgreSQL.
 
 use std::fs::File;
 use std::io::Write;
@@ -77,7 +78,11 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
     };
 
     let config_db_url = inspect_config.as_ref().and_then(|c| c.database_url.as_deref());
-    let url = resolve_url(opts.database_url.as_deref(), config_db_url)?;
+    let url = if engine == "postgres" {
+        resolve_postgres_url(opts.database_url.as_deref(), config_db_url)?
+    } else {
+        resolve_url(opts.database_url.as_deref(), config_db_url)?
+    };
 
     let mut driver = build_driver_with_config(&engine, registry, &inspect_config)?;
 
@@ -256,6 +261,33 @@ pub(crate) fn resolve_url(
         std::env::var("SCYTHE_DATABASE_URL").ok().as_deref(),
         config_url,
     )
+}
+
+/// [`resolve_url`] for PostgreSQL, with the libpq environment variables
+/// (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`,
+/// `PGSSLROOTCERT`) as the last fallback: they apply only when `PGHOST` or
+/// `PGDATABASE` is set and no other source gave a URL.
+pub(crate) fn resolve_postgres_url(
+    positional: Option<&str>,
+    config_url: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    resolve_postgres_url_with(positional, config_url, |name| std::env::var(name).ok())
+}
+
+/// [`resolve_postgres_url`] reading variables through `env`, so tests inject
+/// values without racing on `std::env::set_var`.
+fn resolve_postgres_url_with(
+    positional: Option<&str>,
+    config_url: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    resolve_url_inner(
+        positional,
+        env("DATABASE_URL").as_deref(),
+        env("SCYTHE_DATABASE_URL").as_deref(),
+        config_url,
+    )
+    .or_else(|missing| scythe_inspect::postgres::libpq_env_connection_string(&env).ok_or(missing))
 }
 
 /// Pure-function precedence resolver — separated so tests can inject env
@@ -441,6 +473,52 @@ mod tests {
         let err = resolve_engine(Some("klingon"), None).unwrap_err();
         assert!(err.contains("klingon"));
         assert!(err.contains("postgres"));
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: std::collections::HashMap<String, String> =
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name| map.get(name).cloned()
+    }
+
+    #[test]
+    fn resolve_postgres_url_builds_the_url_from_libpq_variables_as_the_last_fallback() {
+        let url = resolve_postgres_url_with(
+            None,
+            None,
+            env_of(&[
+                ("PGHOST", "db.example.com"),
+                ("PGDATABASE", "shop"),
+                ("PGPASSWORD", "p@ss"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(url, "host='db.example.com' password='p@ss' dbname='shop'");
+    }
+
+    #[test]
+    fn resolve_postgres_url_prefers_every_url_source_over_libpq_variables() {
+        let pg = [("PGHOST", "pg-host"), ("PGDATABASE", "pg-db")];
+        let with_env = |extra: &[(&str, &str)]| env_of(&[&pg[..], extra].concat());
+
+        let positional = resolve_postgres_url_with(Some("postgres://positional/db"), None, with_env(&[])).unwrap();
+        let database_url =
+            resolve_postgres_url_with(None, None, with_env(&[("DATABASE_URL", "postgres://env/db")])).unwrap();
+        let scythe_url =
+            resolve_postgres_url_with(None, None, with_env(&[("SCYTHE_DATABASE_URL", "postgres://scythe/db")]))
+                .unwrap();
+        let config = resolve_postgres_url_with(None, Some("postgres://config/db"), with_env(&[])).unwrap();
+
+        assert_eq!(positional, "postgres://positional/db");
+        assert_eq!(database_url, "postgres://env/db");
+        assert_eq!(scythe_url, "postgres://scythe/db");
+        assert_eq!(config, "postgres://config/db");
+    }
+
+    #[test]
+    fn resolve_postgres_url_reports_a_missing_url_when_no_libpq_variable_names_a_target() {
+        let err = resolve_postgres_url_with(None, None, env_of(&[("PGUSER", "scythe")])).unwrap_err();
+        assert!(err.to_string().contains("no database URL provided"), "{err}");
     }
 
     #[test]

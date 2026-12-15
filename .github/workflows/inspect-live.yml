@@ -179,6 +179,91 @@ jobs:
         if: failure()
         run: docker logs scythe-pg
 
+  # The connect helper's TLS and Unix-socket paths need servers `live-pg`
+  # does not have: one that offers TLS with a certificate from a private CA
+  # naming only `localhost`, and one reachable through a socket directory on
+  # the runner. pg_connect_live.rs `#[ignore]`s those tests so a plain run
+  # cannot report them green without running them; `--include-ignored` runs
+  # them here, and a missing variable fails them by name.
+  live-pg-connect:
+    name: live-pg-connect
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          cache-on-failure: true
+
+      - name: Create a private CA and a localhost server certificate
+        run: |
+          mkdir -p "$RUNNER_TEMP/certs"
+          cd "$RUNNER_TEMP/certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=scythe test CA" \
+            -keyout ca.key -out ca.crt
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+            -keyout server.key -out server.csr
+          printf 'subjectAltName=DNS:localhost\n' > san.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -days 2 -extfile san.ext -out server.crt
+          # The alpine image runs the server as uid 70, which must own a 0600 key.
+          sudo chown 70:70 server.key server.crt
+          sudo chmod 600 server.key
+
+      - name: Start a plain server with a socket directory and a TLS server
+        run: |
+          mkdir -p "$RUNNER_TEMP/pgsock"
+          chmod 777 "$RUNNER_TEMP/pgsock"
+          docker run -d --name scythe-pg-plain \
+            -e POSTGRES_USER=scythe -e POSTGRES_PASSWORD=scythe -e POSTGRES_DB=scythe_inspect_test \
+            -p 5432:5432 -v "$RUNNER_TEMP/pgsock:/var/run/postgresql" \
+            postgres:17-alpine
+          docker run -d --name scythe-pg-tls \
+            -e POSTGRES_USER=scythe -e POSTGRES_PASSWORD=scythe -e POSTGRES_DB=scythe_inspect_test \
+            -p 5433:5432 -v "$RUNNER_TEMP/certs:/certs:ro" \
+            postgres:17-alpine \
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+          for name in scythe-pg-plain scythe-pg-tls; do
+            ready=
+            for _ in $(seq 1 60); do
+              if docker exec "$name" pg_isready -h 127.0.0.1 -U scythe -d scythe_inspect_test; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            if [ -z "$ready" ]; then
+              echo "$name did not become ready" >&2
+              docker logs "$name" >&2
+              exit 1
+            fi
+          done
+          docker exec scythe-pg-plain psql -U scythe -d scythe_inspect_test \
+            -c "CREATE ROLE postgres LOGIN SUPERUSER" -c "CREATE DATABASE postgres OWNER postgres"
+
+      - name: Run the connect-helper live tests, TLS and socket included
+        env:
+          SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_inspect_test
+          SCYTHE_TEST_TLS_DATABASE_URL: postgres://scythe:scythe@localhost:5433/scythe_inspect_test
+          SCYTHE_TEST_TLS_ROOT_CERT: ${{ runner.temp }}/certs/ca.crt
+          SCYTHE_TEST_SOCKET_DIR: ${{ runner.temp }}/pgsock
+          SCYTHE_TEST_SOCKET_PORT: "5432"
+        run: >-
+          cargo test -p scythe-inspect --features live-tests --test pg_connect_live
+          -- --include-ignored --test-threads=1
+
+      - name: Dump PostgreSQL logs
+        if: failure()
+        run: |
+          docker logs scythe-pg-plain
+          docker logs scythe-pg-tls
+
   # Separate job from `live-pg` above: this exercises `scythe-cli`'s own
   # wiring of the `[inspect]` feature (config parsing, `DATABASE_URL`
   # fallback, mixed-engine block skipping in `scythe check`), not

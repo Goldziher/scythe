@@ -18,6 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `migration_format = "updown"` or an `*.up.sql` glob. It cannot be combined with a file name and is refused up front on MySQL and SQLite.
 - `scythe migrate status --check` exits 3 after printing when a file is pending or changed or a recorded
   version has no file, with `--format json` as well.
+- PostgreSQL connections support TLS (rustls). `sslmode` follows libpq: `disable`, `prefer` (the default: TLS
+  is attempted and the connection falls back to plain text if the server refuses it or the handshake fails;
+  a rejected login is not retried, and with several hosts the retry follows the last host's error),
+  `require` (encrypted, certificate not checked), `verify-ca` (chain checked) and `verify-full` (chain and
+  host name checked; a `hostaddr` without a `host` fails, as in libpq). A host list made only of Unix
+  sockets never uses TLS, whatever the `sslmode`; a socket mixed into a TCP list under `require` or a
+  `verify-*` mode fails closed and the next host is tried. An empty host in a list (`host=,db`,
+  `PGHOST=a,,b`) is an error. `verify-ca` and `verify-full` take their roots from
+  `sslrootcert=<PEM file>`, else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`, and fail when none
+  exists; `sslrootcert=system` selects the bundled Mozilla web PKI roots, not the operating system store.
+  Other modes ignore `sslrootcert`. `scythe inspect`, `scythe snapshot`,
+  `scythe check --database-url` and `scythe migrate` share one connect path, and `scythe migrate` no longer
+  rejects `sslmode=require|verify-ca|verify-full`.
+- PostgreSQL commands (`inspect`, `snapshot`, `migrate`, `check --database-url`) read the libpq variables
+  `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` as defaults for
+  every keyword the connection string leaves unset, also a URL from `--database-url` or `$DATABASE_URL`. With no database URL from the flag, `$DATABASE_URL`,
+  `$SCYTHE_DATABASE_URL` or `[inspect].database_url`, they build the connection when `PGHOST` or `PGDATABASE`
+  is set; `PGDATABASE` alone connects to `localhost` over TCP, where libpq would use its default socket.
 - `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
   by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
   is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with
