@@ -148,7 +148,7 @@ file is next regenerated.
 | `SC-PRV07` | Warn | The target could not be verified: its backend/engine pair does not construct, or its artifact could not be read for a reason other than not existing |
 | `SC-PRV08` | Error | The artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | Error | A `[[sql.gen]]` target could not be constructed -- the same checks `scythe generate` performs before writing anything (unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, output path escaping the project root) |
-| `SC-PRV10` | Error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
+| `SC-PRV10` | Error | A query file has content but produced zero `-- name:` / `-- @name` query blocks and defines no `-- @fragment` -- nothing in it was checked |
 | `SC-PRV11` | Error | The artifact was generated with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |
 
 `SC-PRV02` defaults to `Warn`, not `Error`: a scythe release is not a defect in your project, and
@@ -194,7 +194,7 @@ was never migrated.
 | `SC-VER02` | Result column count differs from inference |
 | `SC-VER03` | A result column's type differs from inference |
 | `SC-VER04` | Parameter count differs from inference |
-| `SC-VER05` | A parameter's type differs from inference |
+| `SC-VER05` | A parameter's type differs from inference (array element nullability is not compared) |
 
 Type comparison is deliberately permissive within a family — integer widths
 against each other, float widths against each other, enum against string,
@@ -235,6 +235,8 @@ never declares — a migration ledger (`schema_migrations`, `_sqlx_migrations`),
 bookkeeping, a colleague's scratch table. Defaulting it to `Error` would fail the first run against
 a production database and teach users to never pass `--database-url`. Every other rule describes the
 DDL promising something the database does not deliver, which breaks generated code, so it errors.
+scythe's own migration history table (`scythe_schema_migrations`) is never reported; a history table with
+another name (`migrate --table`) needs an `ignore_objects` entry.
 
 Configure drift severities the same way as provenance:
 
