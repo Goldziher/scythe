@@ -32,11 +32,16 @@ use tiberius::{AuthMethod, Client, Config, Row};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+use scythe_core::SqlDialect;
+use scythe_core::sql_split::UnterminatedRegion;
+
 use crate::executor::{Executor, ObservedRow};
 use crate::fixture::Engine;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MssqlError {
+    #[error("splitting the schema into statements: {0}")]
+    Split(#[source] UnterminatedRegion),
     #[error("parsing the sqlserver:// URL: {0}")]
     Url(#[source] url::ParseError),
     #[error("connecting: {0}")]
@@ -123,7 +128,7 @@ impl Executor for MssqlExecutor {
         // T-SQL requires `CREATE TABLE` to be the first statement in its
         // batch, so the schema file cannot be sent as one blob the way
         // Postgres's `batch_execute` or SQLite's `execute_batch` accept it.
-        for statement in super::split_statements(schema_sql) {
+        for statement in super::split_statements(schema_sql, &SqlDialect::MsSql).map_err(MssqlError::Split)? {
             self.client.execute(statement, &[]).await.map_err(MssqlError::Query)?;
         }
         Ok(())

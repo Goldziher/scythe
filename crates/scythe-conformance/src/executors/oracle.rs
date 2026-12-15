@@ -34,6 +34,9 @@ use std::sync::OnceLock;
 
 use sibyl::{Environment, Session};
 
+use scythe_core::SqlDialect;
+use scythe_core::sql_split::UnterminatedRegion;
+
 use crate::executor::{Executor, ObservedRow};
 use crate::fixture::Engine;
 
@@ -46,6 +49,8 @@ const NAMESPACE_PASSWORD: &str = "Scythe_Conformance1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum OracleError {
+    #[error("splitting the schema into statements: {0}")]
+    Split(#[source] UnterminatedRegion),
     #[error("parsing the oracle:// URL: {0}")]
     Url(#[source] url::ParseError),
     #[error("creating the OCI environment: {0}")]
@@ -156,7 +161,7 @@ impl Executor for OracleExecutor {
         // trailing `;`, so the schema file is split and each terminator
         // dropped -- unlike Postgres's `batch_execute` or SQLite's
         // `execute_batch`, which take the file verbatim.
-        for statement in super::split_statements(schema_sql) {
+        for statement in super::split_statements(schema_sql, &SqlDialect::Oracle).map_err(OracleError::Split)? {
             let prepared = self.session.prepare(&statement).await.map_err(OracleError::Query)?;
             prepared.execute(()).await.map_err(OracleError::Query)?;
         }
