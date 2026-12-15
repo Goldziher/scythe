@@ -60,6 +60,7 @@ fn finding(file: &str, query_name: &str, rule_id: &str, rule_name: &str, message
         column: None,
         cwe: Vec::new(),
         source: Some(SOURCE.to_string()),
+        properties: Default::default(),
     }
 }
 

@@ -7,6 +7,10 @@
 //! (the table, index or tables locked), `lock` (the lock mode) and `blocks`
 //! (what the mode blocks).
 //!
+//! Silent for every statement when `[audit.migration]
+//! lock_timeout_set_externally = true`: the role, database or connection sets
+//! `lock_timeout`, which no file shows.
+//!
 //! Migration-safety motivation: a lock request queues behind every transaction
 //! that holds a conflicting lock, and while it waits the requests that conflict
 //! with it queue behind it. An `ACCESS EXCLUSIVE` request that waits for a
@@ -75,6 +79,9 @@ fn unguarded_lock(scope: StatementScope<'_>) -> Option<&StatementLock> {
 }
 
 fn hits(scope: StatementScope<'_>) -> Vec<MatcherHit> {
+    if scope.migration_settings().lock_timeout_set_externally {
+        return Vec::new();
+    }
     let Some(lock) = unguarded_lock(scope) else {
         return Vec::new();
     };
@@ -99,7 +106,11 @@ fn hits(scope: StatementScope<'_>) -> Vec<MatcherHit> {
 mod tests {
     use super::*;
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::{build_file, build_file_with_unparsed, parse_with_starts, run_last};
+    use crate::audit::matchers::test_support::{
+        build_file, build_file_with_settings, build_file_with_unparsed, parse_with_starts, run_last,
+        run_last_with_settings,
+    };
+    use crate::audit::migration_settings::MigrationSettings;
     use crate::audit::suppression::SuppressionSet;
     use scythe_core::dialect::SqlDialect;
 
@@ -509,5 +520,35 @@ mod tests {
     fn is_silent_without_a_file_context() {
         use crate::audit::file_context::StatementScope;
         assert!(match_unparsed_require_lock_timeout(StatementScope::none(), &toml::Table::new()).is_empty());
+    }
+
+    #[test]
+    fn is_silent_when_the_timeout_is_set_externally() {
+        let external = MigrationSettings::default().with_lock_timeout_set_externally(true);
+        let sql = "ALTER TABLE accounts ADD COLUMN nickname text;";
+        let fired = |settings: MigrationSettings| {
+            run_last_with_settings(match_require_lock_timeout, sql, &toml::Table::new(), settings).len()
+        };
+        assert_eq!(fired(MigrationSettings::default()), 1);
+        assert_eq!(
+            fired(MigrationSettings::default().with_lock_timeout_set_externally(false)),
+            1
+        );
+        assert_eq!(fired(external), 0);
+    }
+
+    #[test]
+    fn is_silent_for_a_statement_the_parser_rejects_when_the_timeout_is_set_externally() {
+        let snippets = ["REINDEX TABLE accounts"];
+        let default = build_file_with_settings(&snippets, MigrationSettings::default());
+        let external = build_file_with_settings(
+            &snippets,
+            MigrationSettings::default().with_lock_timeout_set_externally(true),
+        );
+        assert_eq!(
+            match_unparsed_require_lock_timeout(default.scope(0), &toml::Table::new()).len(),
+            1
+        );
+        assert!(match_unparsed_require_lock_timeout(external.scope(0), &toml::Table::new()).is_empty());
     }
 }

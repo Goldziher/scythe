@@ -18,6 +18,9 @@ scythe audit migrations/*.sql
 
 # Emit SARIF for GitHub code scanning
 scythe audit --format sarif -o audit.sarif
+
+# List the lock each DDL statement of a migration takes
+scythe audit --explain-locks migrations/0042_add_tier.sql
 ```
 
 Exit codes:
@@ -223,18 +226,18 @@ by default, flags statements that cannot be re-run).
 | SC-MIG17 | ban-drop-not-null | error | `ALTER COLUMN … DROP NOT NULL` — relaxes a contract deployed code may rely on |
 | SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers; not reported on a table created earlier in the same file while it holds no rows (not with `IF NOT EXISTS`, `CREATE TABLE … AS`, or after an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` into it, also inside a `WITH` clause) |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
-| SC-MIG20 | require-lock-timeout | warn | a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on an existing table (an `ALTER TABLE` action, `CREATE INDEX`, `DROP TABLE`/`INDEX`, `TRUNCATE`, `LOCK TABLE` (not with `NOWAIT`), `CREATE`/`DROP TRIGGER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `VACUUM FULL`, `CLUSTER`, …) with no `SET lock_timeout` in effect — see [Lock levels](#lock-levels) |
+| SC-MIG20 | require-lock-timeout | warn | a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on an existing table (an `ALTER TABLE` action, `CREATE INDEX`, `DROP TABLE`/`INDEX`, `TRUNCATE`, `LOCK TABLE` (not with `NOWAIT`), `CREATE`/`DROP TRIGGER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `VACUUM FULL`, `CLUSTER`, …) with no `SET lock_timeout` in effect — see [Lock levels](#lock-levels). Silent when `[audit.migration] lock_timeout_set_externally = true` ([server settings](#server-settings)) |
 | SC-MIG21 | unnamed-constraint | warn | a `UNIQUE`, `FOREIGN KEY`, `CHECK` or `EXCLUDE` constraint without `CONSTRAINT <name>` in `CREATE TABLE`, `ALTER TABLE … ADD` or `ADD COLUMN`: PostgreSQL derives a `table_col_key` / `_pkey` / `_fkey` / `_check` / `_excl` name (truncated when long, numbered on a collision) that can differ between environments. `PRIMARY KEY` is not in the default `kinds` (PostgreSQL always names it `<table>_pkey`, whatever the columns; add `primary_key` to the rule's `kinds` to report it). `NOT NULL`, `DEFAULT`, an unnamed `UNIQUE` or `PRIMARY KEY` added `USING INDEX`, a `CREATE UNIQUE INDEX` and a temporary table are not reported. The message names the columns the constraint covers |
 | SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE SUBSCRIPTION` (unless it sets `create_slot = false` or `connect = false`) / `DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
 | SC-MIG23 | data-change-mixed-with-ddl | warn | an `UPDATE`, `DELETE`, `MERGE` or `INSERT … SELECT` in the transaction that still holds the lock of an `ALTER TABLE`, a non-concurrent `CREATE INDEX`, a `TRUNCATE` or a `LOCK TABLE` in a mode that blocks writers (`SHARE` and stronger; no mode means `ACCESS EXCLUSIVE`) on an existing table — the lock lasts until `COMMIT`, so a slow backfill extends the outage and a failed one rolls the DDL back. Only the first data change after the DDL is reported; `ALTER TABLE` forms that take only `SHARE UPDATE EXCLUSIVE` (`VALIDATE CONSTRAINT`, `ATTACH PARTITION` on the parent, `SET` / `RESET (storage parameter)`, `ALTER COLUMN … SET STATISTICS`, `CLUSTER ON`, `SET WITHOUT CLUSTER`), a `DROP TABLE` (the table is gone, nothing waits on it), a `LOCK TABLE` in a weaker mode, a table created in the file, a seed `INSERT … VALUES` or constant `INSERT … SELECT` without a `FROM` clause, and statements in autocommit are exempt. `ATTACH PARTITION` also locks the attached table (and a default partition) `ACCESS EXCLUSIVE`, so a data change on the attached table after it is reported. Not seen: a `DROP INDEX` lock, data changes made through `DO`, `CALL` or `SELECT fn()`, and tables locked only because a foreign key references them or `CASCADE` reaches them |
 | SC-MIG24 | set-not-null-on-existing-column | warn | `ALTER COLUMN … SET NOT NULL` — scans the whole table under `ACCESS EXCLUSIVE`. Not reported on a table created earlier in the same file while it holds no rows, nor after the file added a `CHECK (col IS NOT NULL)` constraint (alone or joined by `AND`) and validated it (PostgreSQL 12+ then skips the scan); a check still `NOT VALID`, dropped, rolled back or dropped by the same statement does not count, and `DROP COLUMN` of any column the check's expression reads ends it, as PostgreSQL drops the constraint (a `RENAME COLUMN` of any of them carries it along). The message gives the one-statement `ADD COLUMN … NOT NULL DEFAULT <constant>` alternative for a new column and the PostgreSQL 18 `ADD CONSTRAINT … NOT NULL … NOT VALID` route |
-| SC-MIG25 | volatile-default-table-rewrite | error | `ADD COLUMN` with a `DEFAULT` that calls a volatile function (`clock_timestamp()`, `random()`, `gen_random_uuid()`, `nextval(…)`, also nested), a stored generated column, an identity column or a `serial` column — rewrites the table and its indexes under `ACCESS EXCLUSIVE`. A column of a domain type that carries constraints (`CREATE DOMAIN … CHECK` or `NOT NULL` in the file; a domain the file did not create is not known and is not reported; a domain made constrained by `ALTER DOMAIN … ADD CONSTRAINT` or `SET NOT NULL`, or created over a constrained domain, is) is reported too: adding it scans or rewrites the table. A column added to an empty table the file created is exempt. Constant and stable defaults (`false`, `now()`, `current_timestamp`) are catalog-only on PostgreSQL 11+ and not reported. A function that is neither listed as volatile nor known stable is reported by SC-MIG39 instead |
-| SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, whether the row comes from `VALUES` or from the projection of an `INSERT … SELECT` or one of its `UNION` arms, `SET col = 'v'`, a comparison, a cast or typed literal, a default in `CREATE TABLE`, `ADD COLUMN` or `ALTER COLUMN … SET DEFAULT`, an index predicate; the literal may be written `'v'`, `E'v'` or `$$v$$`) — a literal bound to another column is not flagged, and the target columns of an `INSERT … SELECT` and of an `UPDATE` are those of the table written to, never of a table only read. A literal in a `UNION` arm is reported too, although PostgreSQL may raise an error other than `unsafe use of new value` for such a statement. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value` |
+| SC-MIG25 | volatile-default-table-rewrite | error | `ADD COLUMN` with a `DEFAULT` that calls a volatile function (`clock_timestamp()`, `random()`, `gen_random_uuid()`, `nextval(…)`, also nested), a stored generated column, an identity column or a `serial` column — rewrites the table and its indexes under `ACCESS EXCLUSIVE`. A column of a domain type that carries constraints (`CREATE DOMAIN … CHECK` or `NOT NULL` in the file; a domain the file did not create is not known and is not reported; a domain made constrained by `ALTER DOMAIN … ADD CONSTRAINT` or `SET NOT NULL`, or created over a constrained domain, is) is reported too: adding it scans or rewrites the table. A column added to an empty table the file created is exempt. Constant and stable defaults (`false`, `now()`, `current_timestamp`) are catalog-only on PostgreSQL 11+ and not reported. A function that is neither listed as volatile nor known stable is reported by SC-MIG39 instead. With `[audit.migration] pg_version` below 11 every non-`NULL` `DEFAULT` rewrites the table and is reported, whatever the expression ([server settings](#server-settings)) |
+| SC-MIG26 | enum-value-used-in-same-transaction | error | an enum value added by `ALTER TYPE … ADD VALUE` and bound to the enum in the same transaction (an `INSERT` column, whether the row comes from `VALUES` or from the projection of an `INSERT … SELECT` or one of its `UNION` arms, `SET col = 'v'`, a comparison, a cast or typed literal, a default in `CREATE TABLE`, `ADD COLUMN` or `ALTER COLUMN … SET DEFAULT`, an index predicate; the literal may be written `'v'`, `E'v'` or `$$v$$`) — a literal bound to another column is not flagged, and the target columns of an `INSERT … SELECT` and of an `UPDATE` are those of the table written to, never of a table only read. A literal in a `UNION` arm is reported too, although PostgreSQL may raise an error other than `unsafe use of new value` for such a statement. A qualified column (`d.m`) is matched against the relation it names; a table's columns are the catalog's with the file's `DROP`/`RENAME COLUMN` and `ALTER COLUMN … TYPE` applied, and the column's type follows `ALTER TYPE … RENAME TO` — `unsafe use of new value`. With `[audit.migration] pg_version` below 12 a bare `ALTER TYPE … ADD VALUE` inside a transaction block is reported too, used or not, because PostgreSQL 11 and earlier reject it there ([server settings](#server-settings)) |
 | SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
 | SC-MIG28 | drop-index-not-concurrent | error | `DROP INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` on the index's table; an index of a table created earlier in the same file is exempt |
-| SC-MIG29 | reindex-not-concurrent | error | `REINDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` on each rebuilt index (reads that use it wait) and `SHARE` on its table (writes wait) |
+| SC-MIG29 | reindex-not-concurrent | error | `REINDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` on each rebuilt index (reads that use it wait) and `SHARE` on its table (writes wait); silent with `[audit.migration] pg_version` below 12, which has no `REINDEX CONCURRENTLY` |
 | SC-MIG30 | refresh-matview-not-concurrent | warn | `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` — `ACCESS EXCLUSIVE`, every read of the view waits for the refresh |
-| SC-MIG31 | detach-partition-not-concurrent | warn | `ALTER TABLE … DETACH PARTITION` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` on the partitioned table |
+| SC-MIG31 | detach-partition-not-concurrent | warn | `ALTER TABLE … DETACH PARTITION` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` on the partitioned table; silent with `[audit.migration] pg_version` below 14, which has no `DETACH PARTITION CONCURRENTLY` |
 | SC-MIG32 | table-rewriting-maintenance | error | `VACUUM FULL`, `CLUSTER`, `ALTER TABLE … SET TABLESPACE` / `SET LOGGED` / `SET UNLOGGED` (each rewrites the table) and `LOCK TABLE` in `ACCESS EXCLUSIVE` mode (the default) |
 | SC-MIG33 | ban-truncate | warn | `TRUNCATE` without `CASCADE` (SC-MIG08 reports the `CASCADE` form) — removes every row under `ACCESS EXCLUSIVE` and is not MVCC-safe; not reported on a table created earlier in the same file while it holds no rows |
 | SC-MIG34 | ban-drop-constraint | warn | `ALTER TABLE … DROP CONSTRAINT` — removes a guarantee deployed code may rely on, under `ACCESS EXCLUSIVE`; not reported on a table created earlier in the same file |
@@ -242,7 +245,7 @@ by default, flags statements that cannot be re-run).
 | SC-MIG36 | multiple-alter-table | warn | consecutive `ALTER TABLE` statements on the same table that could be one statement with a list of actions (fewer lock acquisitions and table passes); reported at the second statement. Only actions that add or drop a column or constraint, or alter a column, are counted: any other form (`RENAME`, `SET SCHEMA`, `ATTACH`/`DETACH PARTITION`, `VALIDATE CONSTRAINT`, …) breaks the run, as does any other statement between them. A statement PostgreSQL could not run merged also starts a new run, since it runs the actions of one statement by pass rather than in the order written: an `ALTER COLUMN … TYPE`, `DROP DEFAULT`, `DROP NOT NULL` or `DROP COLUMN` of a column an earlier statement added, a `DROP CONSTRAINT` after a `SET NOT NULL` (the `NOT VALID` check constraint recipe), a `DROP COLUMN` of a column an earlier statement added or altered (or any `DROP COLUMN` after an `ADD CONSTRAINT`), and an action that undoes an earlier one on the same target (`DROP NOT NULL` after `SET NOT NULL`, `DROP DEFAULT` after `SET DEFAULT`, `DROP CONSTRAINT c` after `ADD CONSTRAINT c`). Most actions take an `ACCESS EXCLUSIVE` lock, but `ADD FOREIGN KEY` takes `SHARE ROW EXCLUSIVE`, and merging it with an `ACCESS EXCLUSIVE` action raises the level for the whole statement. Table names are resolved through the `search_path` when it is known (`accounts` and `public.accounts` match under the default path) and compared as written when it is not. A table created earlier in the file that holds no rows is not reported |
 | SC-MIG37 | add-exclusion-constraint | error | `ALTER TABLE … ADD CONSTRAINT … EXCLUDE` — builds the index under `ACCESS EXCLUSIVE`, and no `USING INDEX` form attaches one built `CONCURRENTLY`; not reported on a table created earlier in the same file while it holds no rows |
 | SC-MIG38 | add-json-column | warn | `json` column type, in `CREATE TABLE`, `ADD COLUMN` and `ALTER COLUMN … TYPE`, or an array of `json` (`json[]`), also when written `pg_catalog.json`, quoted or not (`"pg_catalog"."json"`; a quoted `"JSON"` is a different type) — prefer `jsonb`, which is indexable and not reparsed on every use; keep `json` only to preserve the exact text, key order or duplicate keys |
-| SC-MIG39 | default-of-unknown-volatility | warn | `ADD COLUMN` with a `DEFAULT` that calls a function scythe cannot classify: not on the rule's `functions` list (SC-MIG25) and not on its `non_volatile_functions` list, and not created earlier in the file as `IMMUTABLE` or `STABLE`. PostgreSQL treats a user function as `VOLATILE` unless declared otherwise, and a volatile default rewrites the table under `ACCESS EXCLUSIVE`. Functions the file created are judged by schema and signature: the overload the call's argument count selects (defaults and `VARIADIC` counted), told apart from same-arity overloads by explicit casts such as `f(x::int)`; when the call leaves it open (a named argument, an untyped literal) every overload that could take it must be `IMMUTABLE` or `STABLE`, and a call with a named argument is not matched to a signature, so every overload of the name must be. A column added to an empty table the file created is exempt. `CREATE OR REPLACE`, `ALTER FUNCTION … IMMUTABLE`/`STABLE`/`VOLATILE`, `RENAME TO` and `SET SCHEMA`, and `DROP FUNCTION` follow the overload they name; an `ALTER`/`DROP` of a function the parser cannot read (`ALTER ROUTINE`, `DROP ROUTINE`) makes the file forget every function of the names it mentions. A qualified call is judged only by functions of that schema. Not followed: implicit conversions between overloads of one arity, ownership and extension-dependency changes. Under `scythe lint` there is no file context, so a function created in the file counts as unknown |
+| SC-MIG39 | default-of-unknown-volatility | warn | `ADD COLUMN` with a `DEFAULT` that calls a function scythe cannot classify: not on the built-in volatile list (SC-MIG25) or the built-in non-volatile list, not in `[audit.migration] stable_functions`, and not created earlier in the file as `IMMUTABLE` or `STABLE`. Never reported with `pg_version` below 11, where SC-MIG25 reports every default. PostgreSQL treats a user function as `VOLATILE` unless declared otherwise, and a volatile default rewrites the table under `ACCESS EXCLUSIVE`. Functions the file created are judged by schema and signature: the overload the call's argument count selects (defaults and `VARIADIC` counted), told apart from same-arity overloads by explicit casts such as `f(x::int)`; when the call leaves it open (a named argument, an untyped literal) every overload that could take it must be `IMMUTABLE` or `STABLE`, and a call with a named argument is not matched to a signature, so every overload of the name must be. A column added to an empty table the file created is exempt. `CREATE OR REPLACE`, `ALTER FUNCTION … IMMUTABLE`/`STABLE`/`VOLATILE`, `RENAME TO` and `SET SCHEMA`, and `DROP FUNCTION` follow the overload they name; an `ALTER`/`DROP` of a function the parser cannot read (`ALTER ROUTINE`, `DROP ROUTINE`) makes the file forget every function of the names it mentions. A qualified call is judged only by functions of that schema. Not followed: implicit conversions between overloads of one arity, ownership and extension-dependency changes. Under `scythe lint` there is no file context, so a function created in the file counts as unknown |
 
 SC-MIG03, SC-MIG05 and SC-MIG18 exempt an object the file itself creates (`CREATE TABLE` or, for SC-MIG03, `CREATE MATERIALIZED VIEW`): the object has no rows and no deployed readers or writers. SC-MIG18 holds the exemption only while the table cannot hold rows: an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` that targets the table after its `CREATE TABLE` in the file (also one inside a `WITH` clause, and a statement the parser rejects, which may have filled any table created so far), or a table made by `CREATE TABLE … AS` or `SELECT … INTO`, makes a later `ADD COLUMN … NOT NULL` without a default reportable again (SC-MIG03 and SC-MIG05 keep the exemption). A renamed or moved table, and a renamed or moved materialized view, is exempt under its new name only. `CREATE ... IF NOT EXISTS` is never exempt, since it may match an object that already exists. SC-MIG08 is not exempt: `TRUNCATE ... CASCADE` clears the tables that reference the target, which may be old tables. Findings are reported in the order of the statements in the file.
 
@@ -274,7 +277,7 @@ text of the statement under `scythe audit` and not seen by `scythe lint`.
 
 #### Lock levels
 
-SC-MIG20 and SC-MIG28 to SC-MIG32 read one table of the lock each statement takes, which follows the
+SC-MIG20, SC-MIG28 to SC-MIG32, the `{lock}` of the other migration rules and `--explain-locks` read one table of the lock each statement takes, which follows the
 PostgreSQL manual (Explicit Locking, and the notes of each command). Reads (`ACCESS SHARE`) wait only for
 `ACCESS EXCLUSIVE`; writes (`ROW EXCLUSIVE`) wait for `SHARE` and every stronger mode.
 
@@ -310,6 +313,63 @@ parameter) may have set one, and the rule stays silent until the file sets it ag
 (`-- scythe-audit: ignore[SC-MIG20]`) on the statement that would be reported does not hide a later statement of
 the same transaction that needs a timeout: that statement is reported instead. A timeout the role or database sets (`ALTER ROLE … SET lock_timeout`) is not visible in the file: turn
 the rule off for such a project with `[lint.rules] SC-MIG20 = "off"`.
+
+#### Reading the lock of a statement
+
+`scythe audit --explain-locks <files>` prints one row per lock of every DDL statement of the named
+PostgreSQL files, without running any rule: file and line, the operation, the table or index it locks,
+the lock mode, what the mode blocks, and whether the statement rewrites the table. It honours
+`[audit] migration_transaction`, reads each file with the `migration_format` of the `[[sql]]` block that
+lists it (so a goose or dbmate down section is not listed), ignores `--format`, and exits 0 when the files
+could be read.
+
+```text
+migration.sql:1  ALTER TABLE ... ADD COLUMN        accounts  ACCESS EXCLUSIVE        blocks reads and writes                                    no rewrite
+migration.sql:2  ALTER TABLE ... ALTER COLUMN TYPE accounts  ACCESS EXCLUSIVE        blocks reads and writes                                    rewrite depends on the change
+migration.sql:3  CREATE INDEX                      accounts  SHARE UPDATE EXCLUSIVE   blocks other schema changes (reads and writes still run)  no rewrite
+```
+
+The rewrite column is `rewrites the table` for `VACUUM FULL`, `CLUSTER`, `SET TABLESPACE`, `SET LOGGED` and
+`SET UNLOGGED`; `rewrite depends on the change` for `ADD COLUMN` with a default, a generated or identity column, or a `serial` type (a
+volatile default, a stored generated column) and `ALTER COLUMN … TYPE` (a type that is not binary coercible); and `no rewrite` for the rest.
+
+The findings of the migration rules carry the same facts. In `--format json` each carries a
+`properties` object, and in `--format sarif` the result's `properties` has the same keys:
+
+| Property | Value |
+|----------|-------|
+| `lock_mode` | the strongest lock the statement takes (`ACCESS EXCLUSIVE`, `SHARE`, …) |
+| `lock_blocks` | what that lock blocks, as a phrase |
+| `table_rewrite` | `yes`, `no` or `depends` |
+
+A finding of another category, and a migration finding about a statement the lock table does not know,
+carry no properties.
+
+#### Server settings
+
+The audit cannot read from the migration files which PostgreSQL they run on, or what the role
+sets. `[audit.migration]` in `scythe.toml` says, in explicit-file mode and config mode alike:
+
+```toml
+[audit.migration]
+pg_version = 15                       # PostgreSQL major version, 9 to 99; default 15
+lock_timeout_set_externally = false   # true when the role, database or connection sets lock_timeout
+stable_functions = ["tenant_slug"]    # functions known to be STABLE or IMMUTABLE
+```
+
+An unknown key, a value of the wrong type or a `pg_version` outside 9 to 99 is a configuration error
+(exit 1) that names the key, so a misspelled option cannot silently do nothing.
+
+| Key | Effect |
+|-----|--------|
+| `pg_version` below 11 | `ADD COLUMN … DEFAULT <expr>` rewrites the table whatever the expression, so SC-MIG25 reports every default except `NULL`, and SC-MIG39 has nothing left to report |
+| `pg_version` below 12 | `ALTER TYPE … ADD VALUE` inside a transaction block is an error, so SC-MIG26 reports it; `REINDEX CONCURRENTLY` does not exist, so SC-MIG29 stays silent |
+| `pg_version` below 14 | `DETACH PARTITION … CONCURRENTLY` does not exist, so SC-MIG31 stays silent |
+| `lock_timeout_set_externally = true` | SC-MIG20 stays silent: the timeout is not in the files |
+| `stable_functions` | the functions are added to the built-in non-volatile list that SC-MIG25 and SC-MIG39 read, by name, which may be qualified (`public.tenant_slug`): the last segment is compared, whatever the schema and without regard to case; an empty name or one with whitespace is an error; SC-MIG39 no longer reports them and SC-MIG25 no longer reports them as volatile |
+
+This `pg_version` is the version of the server the migrations run on. It is not the `--pg-version`
+flag, which only picks the parser grammar of `--cluster-scope`.
 
 #### Migration context
 
@@ -487,6 +547,10 @@ matcher = "function_name_in_set"
 functions = ["dump_internal_state", "debug_print"]
 ```
 
+A message may use `{lock}` and `{blocks}`: when the matcher binds neither, they are the strongest lock the
+statement takes and what it blocks (see [Lock levels](#lock-levels)); a statement the lock table does not
+know leaves the placeholder as written.
+
 The `matcher` field references one of the in-tree matchers. Run `scythe audit --list-rules` after editing `scythe.toml` to confirm your rule is picked up.
 
 ### Available matchers
@@ -529,7 +593,7 @@ All 35 matchers scythe registers, with the `matcher_args` each one reads:
 | `unnamed_constraint` | `kinds = ["unique", "primary_key", "foreign_key", "check", "exclude"]` (any subset) |
 | `data_change_mixed_with_ddl` | -- |
 | `set_not_null_on_existing_column` | -- |
-| `volatile_default_table_rewrite` | `mode = "volatile"` or `"unknown_volatility"`, `functions = ["clock_timestamp", "random", ...]` (the volatile functions) and, for `unknown_volatility`, `non_volatile_functions = ["now", "lower", ...]` |
+| `volatile_default_table_rewrite` | `mode = "volatile"` or `"unknown_volatility"`; optionally `functions = ["clock_timestamp", "random", ...]` (the volatile functions) and, for `unknown_volatility`, `non_volatile_functions = ["now", "lower", ...]`, which replace the built-in lists both modes share |
 
 ## CI integration
 

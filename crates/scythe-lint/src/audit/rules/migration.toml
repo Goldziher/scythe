@@ -9,7 +9,7 @@ severity = "error"
 dialects = ["postgres"]
 cwe = []
 description = "DROP TABLE is irreversible and breaks any deployed application version still reading from the table"
-message = "DROP TABLE `{table}` is irreversible — stage as rename → backfill → drop in separate releases"
+message = "DROP TABLE `{table}` is irreversible and takes {lock} — stage as rename → backfill → drop in separate releases"
 matcher = "drop_statement"
 
 [rule.matcher_args]
@@ -23,7 +23,7 @@ severity = "error"
 dialects = ["postgres"]
 cwe = []
 description = "ALTER TABLE … DROP COLUMN breaks any deployed application version still reading from the column"
-message = "ALTER TABLE `{table}` DROP COLUMN `{column}` — stop reading from `{column}` in the application first; drop in a later release"
+message = "ALTER TABLE `{table}` DROP COLUMN `{column}` takes {lock} — stop reading from `{column}` in the application first; drop in a later release"
 matcher = "drop_statement"
 
 [rule.matcher_args]
@@ -37,7 +37,7 @@ severity = "error"
 dialects = ["postgres"]
 cwe = []
 description = "CREATE INDEX without CONCURRENTLY takes SHARE on the table — blocks writes (reads still run) for the duration of the build"
-message = "CREATE INDEX `{index}` on `{table}` is not CONCURRENT — use CREATE INDEX CONCURRENTLY to avoid table lock"
+message = "CREATE INDEX `{index}` on `{table}` is not CONCURRENT and takes {lock}, which {blocks} — use CREATE INDEX CONCURRENTLY to keep writes running"
 matcher = "create_index_concurrency"
 
 [[rule]]
@@ -106,7 +106,7 @@ severity = "error"
 dialects = ["postgres"]
 cwe = []
 description = "ALTER COLUMN … TYPE rewrites the table under ACCESS EXCLUSIVE — blocks reads and writes for the duration"
-message = "ALTER `{table}.{column}` TYPE {target_type} rewrites the table under ACCESS EXCLUSIVE — stage as add-new-column → backfill → swap → drop-old"
+message = "ALTER `{table}.{column}` TYPE {target_type} rewrites the table under {lock} — stage as add-new-column → backfill → swap → drop-old"
 matcher = "alter_column_type"
 
 [[rule]]
@@ -177,7 +177,7 @@ severity = "error"
 dialects = ["postgres"]
 cwe = []
 description = "ALTER TABLE … ADD CONSTRAINT … UNIQUE (…) builds the index inline under ACCESS EXCLUSIVE — blocks reads and writes for the duration of the build"
-message = "ADD UNIQUE on `{table}` builds the index inline under ACCESS EXCLUSIVE — `CREATE UNIQUE INDEX CONCURRENTLY` first, then `ALTER TABLE … ADD CONSTRAINT … UNIQUE USING INDEX …`"
+message = "ADD UNIQUE on `{table}` builds the index inline under {lock} — `CREATE UNIQUE INDEX CONCURRENTLY` first, then `ALTER TABLE … ADD CONSTRAINT … UNIQUE USING INDEX …`"
 matcher = "add_constraint_without_using_index"
 
 [rule.matcher_args]
@@ -191,7 +191,7 @@ severity = "error"
 dialects = ["postgres"]
 cwe = []
 description = "ALTER TABLE … ADD CONSTRAINT … PRIMARY KEY (…) builds the index inline under ACCESS EXCLUSIVE — blocks reads and writes for the duration of the build"
-message = "ADD PRIMARY KEY on `{table}` builds the index inline under ACCESS EXCLUSIVE — `CREATE UNIQUE INDEX CONCURRENTLY` first, then `ALTER TABLE … ADD CONSTRAINT … PRIMARY KEY USING INDEX …`"
+message = "ADD PRIMARY KEY on `{table}` builds the index inline under {lock} — `CREATE UNIQUE INDEX CONCURRENTLY` first, then `ALTER TABLE … ADD CONSTRAINT … PRIMARY KEY USING INDEX …`"
 matcher = "add_constraint_without_using_index"
 
 [rule.matcher_args]
@@ -261,7 +261,7 @@ category = "migration"
 severity = "warn"
 dialects = ["postgres"]
 cwe = []
-description = "a statement that takes SHARE UPDATE EXCLUSIVE or a stronger lock on an existing table (ALTER TABLE actions, CREATE INDEX, DROP TABLE and INDEX, TRUNCATE, LOCK TABLE, REINDEX, REFRESH MATERIALIZED VIEW, VACUUM FULL, CLUSTER, ...) without a `SET lock_timeout` earlier in the same transaction or session waits behind every transaction that holds a conflicting lock, and while it waits the requests that conflict with it queue behind it — a one-line ALTER TABLE becomes an outage. `SET LOCAL` covers its own transaction, `SET lock_timeout = 0` is no timeout, and a table created earlier in the file is exempt. One finding per transaction or session section. A timeout set by the role or database is not visible in the file: turn the rule off for such a project. Fires under `scythe audit` only"
+description = "a statement that takes SHARE UPDATE EXCLUSIVE or a stronger lock on an existing table (ALTER TABLE actions, CREATE INDEX, DROP TABLE and INDEX, TRUNCATE, LOCK TABLE, REINDEX, REFRESH MATERIALIZED VIEW, VACUUM FULL, CLUSTER, ...) without a `SET lock_timeout` earlier in the same transaction or session waits behind every transaction that holds a conflicting lock, and while it waits the requests that conflict with it queue behind it — a one-line ALTER TABLE becomes an outage. `SET LOCAL` covers its own transaction, `SET lock_timeout = 0` is no timeout, and a table created earlier in the file is exempt. One finding per transaction or session section. A timeout set by the role, database or connection is not visible in the file: set `[audit.migration] lock_timeout_set_externally = true` for such a project and the rule stays silent. Fires under `scythe audit` only"
 message = "{statement} on `{target}` takes {lock}, which {blocks}, and no `lock_timeout` is set: the request waits behind any transaction that holds a conflicting lock, and while it waits the requests that conflict with {lock} queue behind it — `SET lock_timeout = '5s';` first (`SET LOCAL lock_timeout` inside a transaction)"
 matcher = "require_lock_timeout"
 
@@ -309,7 +309,7 @@ severity = "warn"
 dialects = ["postgres"]
 cwe = []
 description = "ALTER TABLE ... ALTER COLUMN ... SET NOT NULL scans the whole table under ACCESS EXCLUSIVE to prove that no row is NULL; PostgreSQL 12 and later skip the scan when a validated CHECK (col IS NOT NULL) constraint exists. A table the file created, and a column the file proved with a validated check that it has not dropped along with the column, are exempt"
-message = "SET NOT NULL on `{table}.{column}` scans the whole table under ACCESS EXCLUSIVE — for a column you are adding, add it in one statement with `ADD COLUMN {column} <type> NOT NULL DEFAULT <constant>` (catalog-only on PostgreSQL 11+); for an existing column, add `CHECK ({column} IS NOT NULL) NOT VALID`, run VALIDATE CONSTRAINT, then SET NOT NULL (PostgreSQL 12+ skips the scan because of the validated check) and drop the check; PostgreSQL 18 can also add the not-null constraint itself with `ADD CONSTRAINT <name> NOT NULL {column} NOT VALID` and VALIDATE CONSTRAINT it"
+message = "SET NOT NULL on `{table}.{column}` scans the whole table under {lock} — for a column you are adding, add it in one statement with `ADD COLUMN {column} <type> NOT NULL DEFAULT <constant>` (catalog-only on PostgreSQL 11+); for an existing column, add `CHECK ({column} IS NOT NULL) NOT VALID`, run VALIDATE CONSTRAINT, then SET NOT NULL (PostgreSQL 12+ skips the scan because of the validated check) and drop the check; PostgreSQL 18 can also add the not-null constraint itself with `ADD CONSTRAINT <name> NOT NULL {column} NOT VALID` and VALIDATE CONSTRAINT it"
 matcher = "set_not_null_on_existing_column"
 
 [[rule]]
@@ -319,31 +319,12 @@ category = "migration"
 severity = "error"
 dialects = ["postgres"]
 cwe = []
-description = "ADD COLUMN with a volatile DEFAULT (clock_timestamp(), random(), gen_random_uuid(), nextval(...)), a stored generated column, an identity column, a serial column or a column of a domain the file created with a CHECK or NOT NULL constraint rewrites or scans the whole table under ACCESS EXCLUSIVE; a column added to an empty table the file created is exempt; a constant or non-volatile default (now(), current_timestamp) is catalog-only on PostgreSQL 11 and later, and a virtual generated column never rewrites. Only the listed functions count as volatile here: a function that is listed neither as volatile nor as non-volatile is reported by SC-MIG39"
-message = "ADD COLUMN `{table}.{column}` {reason} — PostgreSQL rewrites the whole table and its indexes under ACCESS EXCLUSIVE; add the column without it, backfill in batches, then set the default for new rows"
+description = "ADD COLUMN with a volatile DEFAULT (clock_timestamp(), random(), gen_random_uuid(), nextval(...)), a stored generated column, an identity column, a serial column or a column of a domain the file created with a CHECK or NOT NULL constraint rewrites or scans the whole table under ACCESS EXCLUSIVE; a column added to an empty table the file created is exempt; a constant or non-volatile default (now(), current_timestamp) is catalog-only on PostgreSQL 11 and later, and a virtual generated column never rewrites. Only the listed functions count as volatile here (a function in `[audit.migration] stable_functions` never does): a function that is listed neither as volatile nor as non-volatile is reported by SC-MIG39. With `[audit.migration] pg_version` below 11 every non-NULL DEFAULT rewrites the table"
+message = "ADD COLUMN `{table}.{column}` {reason} — PostgreSQL rewrites the whole table and its indexes under {lock}; add the column without it, backfill in batches, then set the default for new rows"
 matcher = "volatile_default_table_rewrite"
 
 [rule.matcher_args]
 mode = "volatile"
-functions = [
-  "clock_timestamp",
-  "timeofday",
-  "random",
-  "random_normal",
-  "nextval",
-  "currval",
-  "lastval",
-  "setval",
-  "gen_random_uuid",
-  "uuidv4",
-  "uuidv7",
-  "uuid_generate_v1",
-  "uuid_generate_v1mc",
-  "uuid_generate_v4",
-  "gen_random_bytes",
-  "gen_salt",
-  "pg_sleep",
-]
 
 [[rule]]
 id = "SC-MIG26"
@@ -352,8 +333,8 @@ category = "migration"
 severity = "error"
 dialects = ["postgres"]
 cwe = []
-description = "an enum value added by ALTER TYPE … ADD VALUE cannot be used until the adding transaction commits — a statement that binds it to the enum (an INSERT column, `SET col = 'v'`, a comparison, a cast, a default or an index predicate; the literal may be written 'v', E'v' or $$v$$) in the same transaction fails with `unsafe use of new value`. Without a `[[sql]]` schema the columns of a table created in an earlier file are unknown, and the rule stays silent for it"
-message = "enum value `{value}` of `{type}` is used in the transaction that adds it — PostgreSQL rejects it (`unsafe use of new value`) until that transaction commits: {scope}"
+description = "an enum value added by ALTER TYPE … ADD VALUE cannot be used until the adding transaction commits — a statement that binds it to the enum (an INSERT column, `SET col = 'v'`, a comparison, a cast, a default or an index predicate; the literal may be written 'v', E'v' or $$v$$) in the same transaction fails with `unsafe use of new value`. Without a `[[sql]]` schema the columns of a table created in an earlier file are unknown, and the rule stays silent for it. With `[audit.migration] pg_version` below 12 a bare ALTER TYPE … ADD VALUE inside a transaction block is reported too, used or not: PostgreSQL 11 and earlier reject it there"
+message = "enum value `{value}` of `{type}` {problem}: {scope}"
 matcher = "enum_value_used_in_same_transaction"
 
 [[rule]]
@@ -388,7 +369,7 @@ category = "migration"
 severity = "error"
 dialects = ["postgres"]
 cwe = []
-description = "REINDEX without CONCURRENTLY (PostgreSQL 12+) takes ACCESS EXCLUSIVE on each index it rebuilds, which blocks the reads that use it, and SHARE on the table, which blocks writes — REINDEX CONCURRENTLY takes only SHARE UPDATE EXCLUSIVE (and cannot run inside a transaction block). A table or an index of a table created earlier in the same file is exempt. Fires under `scythe audit` only"
+description = "REINDEX without CONCURRENTLY (PostgreSQL 12+) takes ACCESS EXCLUSIVE on each index it rebuilds, which blocks the reads that use it, and SHARE on the table, which blocks writes — REINDEX CONCURRENTLY takes only SHARE UPDATE EXCLUSIVE (and cannot run inside a transaction block). A table or an index of a table created earlier in the same file is exempt. Silent with `[audit.migration] pg_version` below 12, which has no CONCURRENTLY form. Fires under `scythe audit` only"
 message = "REINDEX `{target}` takes {lock} on each index it rebuilds, which blocks the reads that use it, and SHARE on the table, which blocks writes — use `REINDEX ... CONCURRENTLY` (SHARE UPDATE EXCLUSIVE; outside a transaction block)"
 matcher = "blocking_maintenance_statement"
 
@@ -416,7 +397,7 @@ category = "migration"
 severity = "warn"
 dialects = ["postgres"]
 cwe = []
-description = "ALTER TABLE ... DETACH PARTITION without CONCURRENTLY (PostgreSQL 14+) takes ACCESS EXCLUSIVE on the partitioned table, blocking reads and writes — DETACH PARTITION ... CONCURRENTLY takes only SHARE UPDATE EXCLUSIVE on it (and cannot run inside a transaction block). A table created earlier in the same file is exempt"
+description = "ALTER TABLE ... DETACH PARTITION without CONCURRENTLY (PostgreSQL 14+) takes ACCESS EXCLUSIVE on the partitioned table, blocking reads and writes — DETACH PARTITION ... CONCURRENTLY takes only SHARE UPDATE EXCLUSIVE on it (and cannot run inside a transaction block). A table created earlier in the same file is exempt. Silent with `[audit.migration] pg_version` below 14, which has no CONCURRENTLY form"
 message = "DETACH PARTITION from `{target}` takes {lock}, which {blocks} — use `DETACH PARTITION ... CONCURRENTLY` (SHARE UPDATE EXCLUSIVE on the parent; PostgreSQL 14+, outside a transaction block)"
 matcher = "blocking_maintenance_statement"
 
@@ -445,7 +426,7 @@ severity = "warn"
 dialects = ["postgres"]
 cwe = []
 description = "TRUNCATE without CASCADE removes every row of the table, takes an ACCESS EXCLUSIVE lock that blocks all concurrent access and is not MVCC-safe — a migration that clears data deserves review (the CASCADE form is SC-MIG08). A table created earlier in the file that holds no rows is not flagged"
-message = "TRUNCATE `{table}` removes every row under an ACCESS EXCLUSIVE lock — use a batched `DELETE` with a `WHERE` if concurrent access is needed, or confirm the data is disposable"
+message = "TRUNCATE `{table}` removes every row and takes {lock}, which {blocks} — use a batched `DELETE` with a `WHERE` if concurrent access is needed, or confirm the data is disposable"
 matcher = "truncate_table"
 
 [[rule]]
@@ -456,7 +437,7 @@ severity = "warn"
 dialects = ["postgres"]
 cwe = []
 description = "ALTER TABLE … DROP CONSTRAINT takes an ACCESS EXCLUSIVE lock and removes a guarantee (uniqueness, a foreign key, a check) that deployed application versions may still rely on; dropping a unique or primary key constraint also drops its index. A table created earlier in the file is not flagged"
-message = "DROP CONSTRAINT `{constraint}` on `{table}` removes a guarantee deployed code may rely on and takes an ACCESS EXCLUSIVE lock — drop it in a later release, once no application version depends on it"
+message = "DROP CONSTRAINT `{constraint}` on `{table}` removes a guarantee deployed code may rely on and takes {lock}, which {blocks} — drop it in a later release, once no application version depends on it"
 matcher = "drop_constraint"
 
 [[rule]]
@@ -489,7 +470,7 @@ severity = "error"
 dialects = ["postgres"]
 cwe = []
 description = "ALTER TABLE … ADD CONSTRAINT … EXCLUDE builds its index under ACCESS EXCLUSIVE, and unlike UNIQUE and PRIMARY KEY there is no USING INDEX form that attaches an index built CONCURRENTLY — reads and writes wait for the whole build. A table created earlier in the file that holds no rows is not flagged"
-message = "ADD EXCLUDE on `{table}` builds its index under ACCESS EXCLUSIVE and PostgreSQL cannot attach a pre-built index to an exclusion constraint — add it while the table is small or idle, or declare it when the table is created"
+message = "ADD EXCLUDE on `{table}` builds its index under {lock} and PostgreSQL cannot attach a pre-built index to an exclusion constraint — add it while the table is small or idle, or declare it when the table is created"
 matcher = "add_exclusion_constraint"
 
 [[rule]]
@@ -516,55 +497,9 @@ category = "migration"
 severity = "warn"
 dialects = ["postgres"]
 cwe = []
-description = "ADD COLUMN with a DEFAULT that calls a function whose volatility scythe cannot tell rewrites the whole table and its indexes under ACCESS EXCLUSIVE when the function is VOLATILE, which PostgreSQL assumes for a function created without IMMUTABLE or STABLE; a STABLE or IMMUTABLE function is evaluated once and stored in the catalog on PostgreSQL 11 and later. The built-in functions known to be non-volatile (now(), current_timestamp, lower(...)), the volatile ones SC-MIG25 reports, and a function the file created earlier as IMMUTABLE or STABLE are not reported; under `scythe lint` there is no file, so a function the rule does not list is always reported"
-message = "ADD COLUMN `{table}.{column}` has a DEFAULT that calls `{function}()`, whose volatility scythe cannot tell — PostgreSQL rewrites the whole table and its indexes under ACCESS EXCLUSIVE when it is VOLATILE, the default for a function created without IMMUTABLE or STABLE; declare it IMMUTABLE or STABLE earlier in this file if it is, or add the column without the default, backfill in batches, then set the default for new rows"
+description = "ADD COLUMN with a DEFAULT that calls a function whose volatility scythe cannot tell rewrites the whole table and its indexes under ACCESS EXCLUSIVE when the function is VOLATILE, which PostgreSQL assumes for a function created without IMMUTABLE or STABLE; a STABLE or IMMUTABLE function is evaluated once and stored in the catalog on PostgreSQL 11 and later. The built-in functions known to be non-volatile (now(), current_timestamp, lower(...)) and those `[audit.migration] stable_functions` adds, the volatile ones SC-MIG25 reports, and a function the file created earlier as IMMUTABLE or STABLE are not reported; under `scythe lint` there is no file, so a function the rule does not list is always reported"
+message = "ADD COLUMN `{table}.{column}` has a DEFAULT that calls `{function}()`, whose volatility scythe cannot tell — PostgreSQL rewrites the whole table and its indexes under {lock} when it is VOLATILE, the default for a function created without IMMUTABLE or STABLE; declare it IMMUTABLE or STABLE earlier in this file if it is, or add the column without the default, backfill in batches, then set the default for new rows"
 matcher = "volatile_default_table_rewrite"
 
 [rule.matcher_args]
 mode = "unknown_volatility"
-# Keep `functions` equal to SC-MIG25's list: a test in audit/mod.rs fails on drift.
-functions = [
-  "clock_timestamp",
-  "timeofday",
-  "random",
-  "random_normal",
-  "nextval",
-  "currval",
-  "lastval",
-  "setval",
-  "gen_random_uuid",
-  "uuidv4",
-  "uuidv7",
-  "uuid_generate_v1",
-  "uuid_generate_v1mc",
-  "uuid_generate_v4",
-  "gen_random_bytes",
-  "gen_salt",
-  "pg_sleep",
-]
-non_volatile_functions = [
-  "now",
-  "current_timestamp",
-  "current_date",
-  "current_time",
-  "localtime",
-  "localtimestamp",
-  "statement_timestamp",
-  "transaction_timestamp",
-  "current_user",
-  "session_user",
-  "user",
-  "current_catalog",
-  "lower",
-  "upper",
-  "md5",
-  "coalesce",
-  "nullif",
-  "to_char",
-  "to_json",
-  "to_jsonb",
-  "json_build_object",
-  "json_build_array",
-  "jsonb_build_object",
-  "jsonb_build_array",
-]

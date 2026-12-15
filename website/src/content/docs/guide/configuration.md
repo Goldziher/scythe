@@ -817,12 +817,20 @@ Configures `scythe audit`'s user-defined rules and how it derives a migration fi
 See the [Audit guide](/scythe/guide/audit/#user-defined-rules) for the full field reference and available
 matchers. Custom rule IDs must be prefixed `USER-`. `migration_transaction` (`"auto"` by default,
 `"per-file"` or `"none"`) says whether the migration runner wraps each file in a transaction; see
-[Migration context](/scythe/guide/audit/#migration-context).
+[Migration context](/scythe/guide/audit/#migration-context). `[audit.migration]` (`pg_version`, default
+`15`; `lock_timeout_set_externally`; `stable_functions`) tells the migration rules which PostgreSQL the
+migrations run on and what the role sets; an unknown key is an error. See
+[Server settings](/scythe/guide/audit/#server-settings).
 
 ```toml
 [audit]
 migration_transaction = "auto"
 extra_rules = ["./security_rules.toml"]
+
+[audit.migration]
+pg_version = 15
+lock_timeout_set_externally = false
+stable_functions = []
 
 [[audit.rule]]
 id = "USER-001"

@@ -1179,6 +1179,7 @@ fn report_violations(
             column: v.line_pos,
             cwe: v.cwe.clone(),
             source: v.source.clone(),
+            properties: Default::default(),
         })
         .collect();
 

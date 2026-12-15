@@ -5,11 +5,21 @@
 //!
 //! - `mode` (string, required): `"volatile"` or `"unknown_volatility"`, which
 //!   decides what the matcher reports;
-//! - `functions` (array of strings, case-insensitive): the functions known to
-//!   be `VOLATILE`;
-//! - `non_volatile_functions` (array of strings, case-insensitive, read in the
-//!   `"unknown_volatility"` mode): the functions known to be `STABLE` or
-//!   `IMMUTABLE`.
+//! - `functions` (array of strings, case-insensitive, optional): the functions
+//!   known to be `VOLATILE`; the built-in list ([`VOLATILE_FUNCTIONS`]) when
+//!   absent;
+//! - `non_volatile_functions` (array of strings, case-insensitive, optional,
+//!   read in the `"unknown_volatility"` mode): the functions known to be
+//!   `STABLE` or `IMMUTABLE`; the built-in list ([`NON_VOLATILE_FUNCTIONS`])
+//!   when absent.
+//!
+//! The two modes share one source for both lists, so a function cannot be
+//! volatile to one rule and unknown to the other. `[audit.migration]
+//! stable_functions` adds the user's functions to the non-volatile ones, by
+//! name whatever the schema, and takes them out of the volatile ones.
+//! `[audit.migration] pg_version` below 11 makes every `DEFAULT` rewrite the
+//! table (reported by the `"volatile"` mode, so the `"unknown_volatility"` mode
+//! has nothing left to say).
 //!
 //! Mode `"volatile"` emits one hit per column that makes PostgreSQL rewrite the
 //! table, with bindings `table`, `column` and `reason`:
@@ -51,11 +61,63 @@
 
 use sqlparser::ast::{
     AlterTableOperation, ColumnDef, ColumnOption, DataType, Expr, GeneratedAs, GeneratedExpressionMode, Statement,
+    Value,
 };
 
 use super::function_calls::{Call, first_call_in, function_list};
+use crate::audit::migration_settings::{MigrationSettings, PgVersion};
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
+
+/// The built-in functions known to be `VOLATILE`: the default of `matcher_args.functions`.
+pub const VOLATILE_FUNCTIONS: [&str; 17] = [
+    "clock_timestamp",
+    "timeofday",
+    "random",
+    "random_normal",
+    "nextval",
+    "currval",
+    "lastval",
+    "setval",
+    "gen_random_uuid",
+    "uuidv4",
+    "uuidv7",
+    "uuid_generate_v1",
+    "uuid_generate_v1mc",
+    "uuid_generate_v4",
+    "gen_random_bytes",
+    "gen_salt",
+    "pg_sleep",
+];
+
+/// The built-in functions known to be `STABLE` or `IMMUTABLE`: the default of
+/// `matcher_args.non_volatile_functions`, which `[audit.migration] stable_functions` extends.
+pub const NON_VOLATILE_FUNCTIONS: [&str; 24] = [
+    "now",
+    "current_timestamp",
+    "current_date",
+    "current_time",
+    "localtime",
+    "localtimestamp",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "current_user",
+    "session_user",
+    "user",
+    "current_catalog",
+    "lower",
+    "upper",
+    "md5",
+    "coalesce",
+    "nullif",
+    "to_char",
+    "to_json",
+    "to_jsonb",
+    "json_build_object",
+    "json_build_array",
+    "jsonb_build_object",
+    "jsonb_build_array",
+];
 
 /// The types whose columns get a `nextval(...)` default.
 const SERIAL_TYPES: [&str; 6] = ["serial", "serial2", "serial4", "serial8", "smallserial", "bigserial"];
@@ -85,22 +147,48 @@ impl Mode {
     }
 }
 
-/// The function names `matcher_args` classifies, lowercased.
-struct Functions {
-    volatile: Vec<String>,
-    non_volatile: Vec<String>,
+/// `matcher_args.<key>` as lowercased names, or `defaults` when the rule does
+/// not set the key.
+fn list_or_default(args: &toml::Table, key: &str, defaults: &[&str]) -> Vec<String> {
+    if args.contains_key(key) {
+        function_list(args, key)
+    } else {
+        defaults.iter().map(|name| (*name).to_string()).collect()
+    }
 }
 
-impl Functions {
-    fn from_args(args: &toml::Table) -> Self {
+/// What the matcher knows about the volatility of functions and about the
+/// server, lowercased.
+struct Volatility {
+    volatile: Vec<String>,
+    non_volatile: Vec<String>,
+    /// The functions `[audit.migration] stable_functions` declares.
+    declared_stable: Vec<String>,
+    pg_version: PgVersion,
+}
+
+impl Volatility {
+    fn new(args: &toml::Table, settings: &MigrationSettings) -> Self {
         Self {
-            volatile: function_list(args, "functions"),
-            non_volatile: function_list(args, "non_volatile_functions"),
+            volatile: list_or_default(args, "functions", &VOLATILE_FUNCTIONS),
+            non_volatile: list_or_default(args, "non_volatile_functions", &NON_VOLATILE_FUNCTIONS),
+            declared_stable: settings.stable_function_names(),
+            pg_version: settings.pg_version,
         }
     }
 
+    fn is_declared_stable(&self, call: &Call) -> bool {
+        self.declared_stable.contains(&call.name)
+    }
+
     fn is_volatile(&self, call: &Call) -> bool {
-        self.volatile.contains(&call.name)
+        self.volatile.contains(&call.name) && !self.is_declared_stable(call)
+    }
+
+    /// Whether PostgreSQL writes every `DEFAULT` into the existing rows (before
+    /// version 11), whatever the expression.
+    fn rewrites_any_default(&self) -> bool {
+        !self.pg_version.at_least(PgVersion::FAST_COLUMN_DEFAULT)
     }
 }
 
@@ -124,7 +212,7 @@ pub fn match_volatile_default_table_rewrite(ctx: &LintContext<'_>, args: &toml::
     let Some(mode) = Mode::from_args(args) else {
         return Vec::new();
     };
-    let functions = Functions::from_args(args);
+    let functions = Volatility::new(args, ctx.file.migration_settings());
     if functions.volatile.is_empty() || ctx.file.empty_table_created_earlier(&alter.name) {
         return Vec::new();
     }
@@ -151,7 +239,7 @@ pub fn match_volatile_default_table_rewrite(ctx: &LintContext<'_>, args: &toml::
 fn finding(
     ctx: &LintContext<'_>,
     mode: Mode,
-    functions: &Functions,
+    functions: &Volatility,
     column: &ColumnDef,
 ) -> Option<(&'static str, String)> {
     match mode {
@@ -161,7 +249,7 @@ fn finding(
 }
 
 /// Why adding `column` rewrites the table, or `None` when it does not.
-fn rewrite_reason(ctx: &LintContext<'_>, column: &ColumnDef, functions: &Functions) -> Option<String> {
+fn rewrite_reason(ctx: &LintContext<'_>, column: &ColumnDef, functions: &Volatility) -> Option<String> {
     column_rewrite_reason(column, functions).or_else(|| {
         constrained_domain(ctx, &column.data_type).map(|domain| {
             format!("is of the domain `{domain}`, whose constraints PostgreSQL checks against every existing row")
@@ -171,7 +259,13 @@ fn rewrite_reason(ctx: &LintContext<'_>, column: &ColumnDef, functions: &Functio
 
 /// Why the definition of `column` alone rewrites the table, whatever the
 /// file created before it.
-fn column_rewrite_reason(column: &ColumnDef, functions: &Functions) -> Option<String> {
+fn column_rewrite_reason(column: &ColumnDef, functions: &Volatility) -> Option<String> {
+    if functions.rewrites_any_default() && default_of(column).is_some_and(|expr| !is_null(expr)) {
+        return Some(format!(
+            "has a DEFAULT, which PostgreSQL before {} writes into every existing row",
+            PgVersion::FAST_COLUMN_DEFAULT
+        ));
+    }
     if let Some(call) = default_of(column).and_then(|expr| first_call_in(expr, |call| functions.is_volatile(call))) {
         return Some(format!(
             "has a DEFAULT that calls the volatile function `{}()`",
@@ -203,7 +297,10 @@ fn constrained_domain(ctx: &LintContext<'_>, data_type: &DataType) -> Option<Str
 /// The first function the `DEFAULT` of `column` calls whose volatility is
 /// unknown, lowercased; `None` when the default calls no such function or
 /// calls a listed volatile one.
-fn unknown_volatility_call(ctx: &LintContext<'_>, column: &ColumnDef, functions: &Functions) -> Option<String> {
+fn unknown_volatility_call(ctx: &LintContext<'_>, column: &ColumnDef, functions: &Volatility) -> Option<String> {
+    if functions.rewrites_any_default() {
+        return None;
+    }
     let default = default_of(column)?;
     if first_call_in(default, |call| functions.is_volatile(call)).is_some() {
         return None;
@@ -211,11 +308,17 @@ fn unknown_volatility_call(ctx: &LintContext<'_>, column: &ColumnDef, functions:
     first_call_in(default, |call| !is_known_non_volatile(ctx, functions, call)).map(|call| call.name)
 }
 
-fn is_known_non_volatile(ctx: &LintContext<'_>, functions: &Functions, call: &Call) -> bool {
+fn is_known_non_volatile(ctx: &LintContext<'_>, functions: &Volatility, call: &Call) -> bool {
     (names_builtin(call) && functions.non_volatile.contains(&call.name))
+        || functions.is_declared_stable(call)
         || ctx
             .file
             .non_volatile_function_created_earlier(&call.written, call.args.as_ref())
+}
+
+/// Whether `expr` is the literal `NULL`, a default that adds no value to store.
+fn is_null(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(value) if value.value == Value::Null)
 }
 
 fn default_of(column: &ColumnDef) -> Option<&Expr> {
@@ -252,7 +355,9 @@ fn is_identity(option: &ColumnOption) -> bool {
 mod tests {
     use super::*;
     use crate::audit::file_context::MigrationTransaction;
-    use crate::audit::matchers::test_support::{run_last_with_args, run_last_with_unparsed_args};
+    use crate::audit::matchers::test_support::{
+        run_last_with_args, run_last_with_settings, run_last_with_unparsed_args,
+    };
     use sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
     use sqlparser::parser::Parser;
 
@@ -622,7 +727,7 @@ mod tests {
         let virtual_column =
             "ALTER TABLE events ADD COLUMN total bigint GENERATED ALWAYS AS (price * quantity) VIRTUAL";
         let stored_column = "ALTER TABLE events ADD COLUMN total bigint GENERATED ALWAYS AS (price * quantity) STORED";
-        let functions = Functions::from_args(&args(VOLATILE_MODE, &VOLATILE, &[]));
+        let functions = Volatility::new(&args(VOLATILE_MODE, &VOLATILE, &[]), &MigrationSettings::default());
         // The parser's PostgreSQL dialect rejects the PostgreSQL 18 `VIRTUAL`
         // keyword, so the generic dialect builds the column.
         let reason = |sql: &str| {
@@ -1126,5 +1231,122 @@ mod tests {
             let sql = format!("CREATE FUNCTION make_ref() RETURNS text LANGUAGE sql {behavior} AS $$ SELECT 'ref' $$;");
             assert!(Parser::parse_sql(&PostgreSqlDialect {}, &sql).is_ok(), "{behavior}");
         }
+    }
+
+    fn mode_only(mode: &str) -> toml::Table {
+        let mut args = toml::Table::new();
+        args.insert("mode".to_string(), toml::Value::String(mode.to_string()));
+        args
+    }
+
+    fn settings_with_pg(major: u32) -> MigrationSettings {
+        MigrationSettings::default().with_pg_version(PgVersion::new(major).unwrap())
+    }
+
+    fn fired_with(mode: &str, sql: &str, settings: MigrationSettings) -> usize {
+        run_last_with_settings(match_volatile_default_table_rewrite, sql, &mode_only(mode), settings).len()
+    }
+
+    #[test]
+    fn the_built_in_lists_are_the_default_of_a_rule_that_sets_none() {
+        let volatile = "ALTER TABLE events ADD COLUMN external_id uuid DEFAULT gen_random_uuid()";
+        let unknown = "ALTER TABLE events ADD COLUMN external_id text DEFAULT make_ref()";
+        let non_volatile = "ALTER TABLE events ADD COLUMN created_at timestamptz DEFAULT now()";
+        let defaults = MigrationSettings::default();
+        assert_eq!(fired_with(VOLATILE_MODE, volatile, defaults.clone()), 1);
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, volatile, defaults.clone()), 0);
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, unknown, defaults.clone()), 1);
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, non_volatile, defaults.clone()), 0);
+        assert_eq!(fired_with(VOLATILE_MODE, non_volatile, defaults), 0);
+    }
+
+    #[test]
+    fn the_built_in_lists_name_no_function_twice_or_in_both() {
+        let mut all: Vec<&str> = VOLATILE_FUNCTIONS
+            .iter()
+            .chain(NON_VOLATILE_FUNCTIONS.iter())
+            .copied()
+            .collect();
+        let count = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), count);
+        assert!(VOLATILE_FUNCTIONS.contains(&"gen_random_uuid"));
+        assert!(NON_VOLATILE_FUNCTIONS.contains(&"now"));
+    }
+
+    #[test]
+    fn a_stable_function_of_the_settings_is_known_to_be_non_volatile() {
+        let sql = "ALTER TABLE events ADD COLUMN external_id text DEFAULT app.Make_Ref()";
+        let declared = MigrationSettings::default().with_stable_functions(&["MAKE_REF"]);
+        assert_eq!(
+            fired_with(UNKNOWN_VOLATILITY_MODE, sql, MigrationSettings::default()),
+            1
+        );
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, sql, declared), 0);
+    }
+
+    #[test]
+    fn a_qualified_stable_function_of_the_settings_matches_by_its_last_segment() {
+        let sql = "ALTER TABLE events ADD COLUMN external_id text DEFAULT app.Make_Ref()";
+        let declared = MigrationSettings::default().with_stable_functions(&["public.MAKE_REF"]);
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, sql, declared), 0);
+    }
+
+    #[test]
+    fn a_stable_function_of_the_settings_only_covers_its_own_name() {
+        let sql = "ALTER TABLE events ADD COLUMN external_id text DEFAULT other_ref()";
+        let declared = MigrationSettings::default().with_stable_functions(&["make_ref"]);
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, sql, declared), 1);
+    }
+
+    #[test]
+    fn a_stable_function_of_the_settings_is_not_reported_as_volatile() {
+        let sql = "ALTER TABLE events ADD COLUMN token double precision DEFAULT random()";
+        let declared = MigrationSettings::default().with_stable_functions(&["random"]);
+        assert_eq!(fired_with(VOLATILE_MODE, sql, MigrationSettings::default()), 1);
+        assert_eq!(fired_with(VOLATILE_MODE, sql, declared.clone()), 0);
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, sql, declared), 0);
+    }
+
+    #[test]
+    fn before_postgres_11_every_default_rewrites_the_table() {
+        let constant = "ALTER TABLE events ADD COLUMN seen boolean NOT NULL DEFAULT false";
+        for (major, expected) in [(9, 1), (10, 1), (11, 0), (12, 0), (15, 0)] {
+            assert_eq!(
+                fired_with(VOLATILE_MODE, constant, settings_with_pg(major)),
+                expected,
+                "PostgreSQL {major}"
+            );
+        }
+        let hits = run_last_with_settings(
+            match_volatile_default_table_rewrite,
+            constant,
+            &mode_only(VOLATILE_MODE),
+            settings_with_pg(10),
+        );
+        assert_eq!(
+            hits[0].bindings["reason"],
+            "has a DEFAULT, which PostgreSQL before 11 writes into every existing row"
+        );
+    }
+
+    #[test]
+    fn before_postgres_11_a_column_without_a_value_to_store_is_not_rewritten() {
+        for sql in [
+            "ALTER TABLE events ADD COLUMN note text",
+            "ALTER TABLE events ADD COLUMN note text DEFAULT NULL",
+            "ALTER TABLE events ADD COLUMN note text NOT NULL",
+        ] {
+            assert_eq!(fired_with(VOLATILE_MODE, sql, settings_with_pg(10)), 0, "{sql}");
+        }
+    }
+
+    #[test]
+    fn before_postgres_11_a_function_default_is_reported_once_as_a_rewrite() {
+        let sql = "ALTER TABLE events ADD COLUMN external_id text DEFAULT make_ref()";
+        assert_eq!(fired_with(VOLATILE_MODE, sql, settings_with_pg(10)), 1);
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, sql, settings_with_pg(10)), 0);
+        assert_eq!(fired_with(UNKNOWN_VOLATILITY_MODE, sql, settings_with_pg(11)), 1);
     }
 }
