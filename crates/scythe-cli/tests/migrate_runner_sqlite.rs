@@ -708,3 +708,50 @@ fn baseline_from_node_pg_migrate_is_refused_on_a_mysql_block_before_connecting()
         stderr(&result)
     );
 }
+
+#[test]
+fn schema_external_files_are_never_applied_or_listed() {
+    let fx = Fixture::new();
+    fx.write("001_users.sql", "CREATE TABLE users (id integer PRIMARY KEY);");
+    fs::write(
+        fx.dir.path().join("external.sql"),
+        "CREATE TABLE job_queue (id integer PRIMARY KEY);",
+    )
+    .unwrap();
+    fs::write(
+        fx.dir.path().join("scythe.toml"),
+        "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"sqlite\"\n\
+         schema = [\"migrations/*.sql\"]\nschema_external = [\"external.sql\"]\nqueries = [\"q.sql\"]\n",
+    )
+    .unwrap();
+
+    let applied = stdout(&fx.run(&["apply"]).success());
+    assert!(applied.ends_with("applied 1 migration(s)\n"), "{applied}");
+    assert_eq!(fx.history_versions(), "001_users.sql");
+    assert!(fx.table_exists("users"));
+    assert!(!fx.table_exists("job_queue"));
+
+    let status = stdout(&fx.run(&["status"]).success());
+    assert_eq!(status.lines().count(), 1, "{status}");
+    assert!(!status.contains("external.sql"), "{status}");
+}
+
+#[test]
+fn a_file_in_both_schema_and_schema_external_is_refused() {
+    let fx = Fixture::new();
+    fx.write("001_users.sql", "CREATE TABLE users (id integer PRIMARY KEY);");
+    fs::write(
+        fx.dir.path().join("scythe.toml"),
+        "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"sqlite\"\n\
+         schema = [\"migrations/*.sql\"]\nschema_external = [\"migrations/001_users.sql\"]\n\
+         queries = [\"q.sql\"]\n",
+    )
+    .unwrap();
+
+    let refused = stderr(&fx.run(&["apply"]).failure());
+    assert!(
+        refused.contains("matches both `schema` and `schema_external`"),
+        "{refused}"
+    );
+    assert!(!fx.table_exists("users"));
+}

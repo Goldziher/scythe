@@ -58,6 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `output_layout = "per_file"` each module imports only its own types and a relative specifier is rebased for
   modules in subdirectories. An empty value, or a backend that does not write TypeScript modules
   (`javascript-*` included), is a config error (issue #399).
+- `schema_external = ["db/external.sql"]` on a `[[sql]]` block lists type-only schema files, for tables that
+  a library creates at runtime. `generate`, `check`, `lint` and the `check --database-url` drift comparison
+  read them (before the `schema` files, as plain SQL), but `scythe migrate` never applies, lists or
+  baselines them and `scythe audit` and the migration rules skip them. A file matched by both `schema` and
+  `schema_external`, or a `schema_external` pattern that matches nothing, is an error (issue #400).
 - `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
   by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
   is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with

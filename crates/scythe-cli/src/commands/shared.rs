@@ -127,6 +127,8 @@ struct CatalogLoadRequest<'a> {
     pub engine: &'a str,
     pub dialect: SqlDialect,
     pub schema_files: &'a [String],
+    /// Type-only files read as plain SQL before `schema_files`.
+    pub external_files: &'a [String],
     pub source: SchemaSource,
     pub migration_format: MigrationFormat,
 }
@@ -134,6 +136,8 @@ struct CatalogLoadRequest<'a> {
 /// A catalog and the exact configured schema inputs that produced it.
 pub struct LoadedCatalog {
     pub catalog: Catalog,
+    /// The up content of each migration file, in `schema` order; the external
+    /// files, which only feed the catalog, are not listed.
     pub schema_contents: Vec<String>,
 }
 
@@ -166,14 +170,19 @@ pub struct SchemaBlock<'a> {
     pub dialect: SqlDialect,
     /// The block's `schema` globs.
     pub patterns: &'a [String],
+    /// The block's `schema_external` globs: type-only files that join the
+    /// catalog but are never migrations.
+    pub external_patterns: &'a [String],
     /// The directory the globs are relative to.
     pub base_dir: &'a Path,
     pub source: SchemaSource,
     pub migration_format: MigrationFormat,
 }
 
-/// The schema files of a block, in replay order, and the catalog they build.
+/// The migration files of a block, in replay order, and the catalog built
+/// from its external files followed by those migrations.
 pub struct ResolvedSchema {
+    /// The files `schema` matched; the external files are not among them.
     pub files: Vec<String>,
     pub loaded: LoadedCatalog,
 }
@@ -181,7 +190,8 @@ pub struct ResolvedSchema {
 /// Resolve a block's `schema` globs in migration order and load the catalog
 /// from them, reading each file as its `migration_format` says. Every command
 /// that builds a catalog from the configured schema goes through here, so they
-/// all read the same files in the same order.
+/// all read the same files in the same order. The `schema_external` files load
+/// first, as plain SQL, and stay out of the returned `files`.
 pub fn resolve_and_load_schema(block: &SchemaBlock<'_>) -> Result<ResolvedSchema, Box<dyn std::error::Error>> {
     let files = resolve_schema_globs(
         block.patterns,
@@ -189,16 +199,53 @@ pub fn resolve_and_load_schema(block: &SchemaBlock<'_>) -> Result<ResolvedSchema
         &format!("[{}] schema", block.config_name),
         block.migration_format,
     )?;
+    let external_files = resolve_external_globs(
+        block.command,
+        block.config_name,
+        block.external_patterns,
+        block.base_dir,
+        &files,
+    )?;
     let loaded = load_catalog(CatalogLoadRequest {
         command: block.command,
         config_name: block.config_name,
         engine: block.engine,
         dialect: block.dialect,
         schema_files: &files,
+        external_files: &external_files,
         source: block.source,
         migration_format: block.migration_format,
     })?;
     Ok(ResolvedSchema { files, loaded })
+}
+
+/// Resolve a block's `schema_external` globs, rejecting a file that `schema`
+/// also matched (`migrations`): it cannot be both a migration and a type-only
+/// declaration.
+pub(crate) fn resolve_external_globs(
+    command: &str,
+    config_name: &str,
+    patterns: &[String],
+    base_dir: &Path,
+    migrations: &[String],
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let external = resolve_globs(patterns, base_dir, &format!("[{config_name}] schema_external"))?;
+    let migration_paths: HashSet<PathBuf> = migrations.iter().map(|file| canonical_or_given(file)).collect();
+    if let Some(shared) = external
+        .iter()
+        .find(|file| migration_paths.contains(&canonical_or_given(file)))
+    {
+        return Err(format!(
+            "{command} [{config_name}] file `{shared}` matches both `schema` and `schema_external`; a type-only \
+             file must not also be a migration"
+        )
+        .into());
+    }
+    Ok(external)
+}
+
+fn canonical_or_given(file: &str) -> PathBuf {
+    std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file))
 }
 
 /// Load one configured schema through the selected parse or execute path.
@@ -213,15 +260,24 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
         .into());
     }
 
+    let external_contents = request
+        .external_files
+        .iter()
+        .map(|path| read_up_content(&request, path, MigrationFormat::Plain))
+        .collect::<Result<Vec<_>, _>>()?;
     let schema_contents = request
         .schema_files
         .iter()
-        .map(|path| read_up_content(&request, path))
+        .map(|path| read_up_content(&request, path, request.migration_format))
         .collect::<Result<Vec<_>, _>>()?;
 
     let catalog = match request.source {
         SchemaSource::Parse => {
-            let schema_refs = schema_contents.iter().map(String::as_str).collect::<Vec<_>>();
+            let schema_refs = external_contents
+                .iter()
+                .chain(&schema_contents)
+                .map(String::as_str)
+                .collect::<Vec<_>>();
             let built = match request.migration_format {
                 MigrationFormat::Plain => Catalog::from_ddl_with_dialect(&schema_refs, &request.dialect),
                 MigrationFormat::Dbmate
@@ -237,7 +293,12 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
             })?
         }
         SchemaSource::Execute => {
-            let paths = request.schema_files.iter().map(PathBuf::from).collect::<Vec<_>>();
+            let paths = request
+                .external_files
+                .iter()
+                .chain(request.schema_files)
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
             let result = match request.engine.to_ascii_lowercase().as_str() {
                 "sqlite" | "sqlite3" => scythe_inspect::execute_sqlite_schema_files(&paths),
                 "duckdb" => scythe_inspect::execute_duckdb_schema_files(&paths),
@@ -261,17 +322,17 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
 }
 
 // Read one schema file and reduce it to the up part of its migration.
-fn read_up_content(request: &CatalogLoadRequest<'_>, path: &str) -> Result<String, String> {
+fn read_up_content(request: &CatalogLoadRequest<'_>, path: &str, format: MigrationFormat) -> Result<String, String> {
     let content = std::fs::read_to_string(path).map_err(|error| {
         format!(
             "{} [{}] schema_source={} engine `{}` failed to read schema file `{}`: {}",
             request.command, request.config_name, request.source, request.engine, path, error
         )
     })?;
-    read_up_sql(&content, request.migration_format, &request.dialect).map_err(|message| {
+    read_up_sql(&content, format, &request.dialect).map_err(|message| {
         format!(
             "{} [{}] migration_format={} schema file `{}`: {}",
-            request.command, request.config_name, request.migration_format, path, message
+            request.command, request.config_name, format, path, message
         )
     })
 }
@@ -1329,6 +1390,7 @@ mod tests {
             engine: "sqlite",
             dialect: SqlDialect::SQLite,
             schema_files: &schema_files,
+            external_files: &[],
             source: SchemaSource::default(),
             migration_format: MigrationFormat::Plain,
         })
@@ -1359,6 +1421,7 @@ mod tests {
                 engine,
                 dialect,
                 schema_files: &schema_files,
+                external_files: &[],
                 source: SchemaSource::Execute,
                 migration_format: MigrationFormat::Plain,
             })
@@ -1383,6 +1446,7 @@ mod tests {
             engine: "sqlite",
             dialect: SqlDialect::SQLite,
             schema_files: &schema_files,
+            external_files: &[],
             source: SchemaSource::Execute,
             migration_format: MigrationFormat::Plain,
         })
@@ -1656,6 +1720,7 @@ mod tests {
             engine: "postgresql",
             dialect: SqlDialect::PostgreSQL,
             patterns,
+            external_patterns: &[],
             base_dir: directory,
             source,
             migration_format: format,
@@ -1710,6 +1775,7 @@ mod tests {
                 engine: "postgresql",
                 dialect: SqlDialect::PostgreSQL,
                 schema_files: &schema_files,
+                external_files: &[],
                 source: SchemaSource::Parse,
                 migration_format: format,
             })
@@ -1857,6 +1923,93 @@ mod tests {
     }
 
     #[test]
+    fn external_files_join_the_catalog_but_not_the_migration_list() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("1_orders.sql"),
+            "CREATE TABLE orders (id integer NOT NULL, job_id integer REFERENCES job_queue (id));\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("external.sql"),
+            "CREATE TABLE job_queue (id integer PRIMARY KEY);\n",
+        )
+        .unwrap();
+        let patterns = vec!["1_*.sql".to_string()];
+        let external = vec!["external.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&SchemaBlock {
+            external_patterns: &external,
+            ..block(directory.path(), &patterns, SchemaSource::Parse, MigrationFormat::Plain)
+        })
+        .unwrap();
+
+        assert_eq!(relative_names(&resolved.files, directory.path()), vec!["1_orders.sql"]);
+        assert_eq!(resolved.loaded.schema_contents.len(), 1);
+        assert!(resolved.loaded.catalog.get_table("job_queue").is_some());
+        assert!(resolved.loaded.catalog.get_table("orders").is_some());
+    }
+
+    #[test]
+    fn external_files_are_read_as_plain_sql_whatever_the_migration_format() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("1_users.sql"),
+            "-- migrate:up\nCREATE TABLE users (id integer NOT NULL);\n-- migrate:down\nDROP TABLE users;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("external.sql"),
+            "CREATE TABLE job_queue (id integer PRIMARY KEY);\n",
+        )
+        .unwrap();
+        let patterns = vec!["1_*.sql".to_string()];
+        let external = vec!["external.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&SchemaBlock {
+            external_patterns: &external,
+            ..block(
+                directory.path(),
+                &patterns,
+                SchemaSource::Parse,
+                MigrationFormat::Dbmate,
+            )
+        })
+        .unwrap();
+
+        assert!(resolved.loaded.catalog.get_table("job_queue").is_some());
+        assert!(resolved.loaded.catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn a_file_matched_by_schema_and_schema_external_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("1_users.sql"),
+            "CREATE TABLE users (id integer);\n",
+        )
+        .unwrap();
+        let patterns = vec!["*.sql".to_string()];
+        let external = vec!["./1_users.sql".to_string()];
+
+        let error = resolve_and_load_schema(&SchemaBlock {
+            external_patterns: &external,
+            ..block(directory.path(), &patterns, SchemaSource::Parse, MigrationFormat::Plain)
+        })
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert!(error.starts_with("check [main] file `"), "{error}");
+        assert!(
+            error.ends_with(
+                "matches both `schema` and `schema_external`; a type-only file must not also be a migration"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn updown_format_can_be_combined_with_execute_source() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1899,6 +2052,7 @@ mod tests {
             engine: "sqlite",
             dialect: SqlDialect::SQLite,
             schema_files: &schema_files,
+            external_files: &[],
             source: SchemaSource::Execute,
             migration_format: MigrationFormat::NodePgMigrate,
         })
@@ -1939,6 +2093,7 @@ mod tests {
             engine: "postgresql",
             dialect: SqlDialect::PostgreSQL,
             schema_files: &schema_files,
+            external_files: &[],
             source: SchemaSource::Parse,
             migration_format: MigrationFormat::Dbmate,
         })
@@ -1964,6 +2119,7 @@ mod tests {
             engine: "sqlite",
             dialect: SqlDialect::SQLite,
             schema_files: &schema_files,
+            external_files: &[],
             source: SchemaSource::Execute,
             migration_format: MigrationFormat::Goose,
         })

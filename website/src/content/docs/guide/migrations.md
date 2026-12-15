@@ -35,6 +35,16 @@ schema = ["db/migrations/*.sql"]
 queries = ["db/queries/*.sql"]
 ```
 
+A file in `schema_external` is never a migration: it declares tables that something else creates (for example
+a library that sets up its own tables at runtime) so `check` and `generate` can type queries over them.
+`apply`, `status`, `verify` and `baseline` skip it, and it is not recorded in the history table. A file
+matched by both `schema` and `schema_external` is an error.
+
+```toml
+schema = ["db/migrations/*.sql"]
+schema_external = ["db/external.sql"]
+```
+
 With several `[[sql]]` blocks, choose one with `--name`.
 
 The database URL comes from `--database-url`, then `$DATABASE_URL`, then

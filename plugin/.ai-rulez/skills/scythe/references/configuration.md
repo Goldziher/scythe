@@ -59,6 +59,7 @@ style = "off"
 | `engine` | string | yes | Database dialect. |
 | `migration_format` | string | no | How the schema files are laid out as migrations, so that only the up part is read: `plain` (default), `dbmate`, `goose`, `node-pg-migrate` or `updown`. |
 | `schema` | string[] | yes | Glob patterns for schema DDL files, processed in list order; the files one pattern matches are read in natural order (`2_init.sql` before `10_add.sql`). |
+| `schema_external` | string[] | no | Glob patterns for type-only DDL files (objects that something else creates at runtime). They join the catalog for `generate`, `check`, `lint` and drift checks, loaded before `schema` and read as plain SQL, but are never migrations: `scythe migrate` and `scythe audit` skip them. A file also matched by `schema` is an error. |
 | `queries` | string[] | yes | Glob patterns for annotated query files. |
 | `fragments` | string[] | no | Glob patterns for files that define `-- @fragment`s. Their fragments are visible to every query file of the block. A file listed only here may hold nothing but fragment definitions. |
 | `output` | string | no | **Legacy.** Default output directory for the legacy `[sql.gen.<lang>]` table form only -- ignored by `[[sql.gen]]` array entries, which each need their own `output` key. |

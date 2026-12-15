@@ -977,6 +977,8 @@ fn engine_or_default(engine: &str) -> &str {
 struct SqlBlock {
     name: String,
     schema: Vec<String>,
+    #[serde(default)]
+    schema_external: Vec<String>,
     queries: Vec<String>,
     #[serde(default)]
     fragments: Vec<String>,
@@ -1052,6 +1054,7 @@ impl<'a> ConfiguredSchema<'a> {
             engine: self.engine(),
             dialect: self.dialect,
             patterns: &self.block.schema,
+            external_patterns: &self.block.schema_external,
             base_dir,
             source: self.block.schema_source,
             migration_format: self.block.migration_format,
