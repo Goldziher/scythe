@@ -9,7 +9,7 @@ use scythe_lint::{SuppressionSet, emit_findings};
 
 use super::inspect::{build_driver_with_config, build_registry};
 use super::shared::{
-    BlockSources, MigrationFormat, ParseSeverities, QueryFileText, SchemaBlock, SchemaSource,
+    AnalysisSettings, BlockSources, MigrationFormat, ParseSeverities, QueryFileText, SchemaBlock, SchemaSource,
     collect_explicit_fragments, config_dir, describe_connection, engine_to_sqruff_dialect, expand_blocks_lenient,
     lint_report, load_block_sources, resolve_and_load_schema, validate_dialect, validate_schema_source,
 };
@@ -149,6 +149,8 @@ struct NativeLintContext {
     engine: scythe_lint::LintEngine,
     catalog: scythe_core::catalog::Catalog,
     sql_dialect: scythe_core::dialect::SqlDialect,
+    /// Project-wide analysis settings from `[scythe]`.
+    analyze_options: scythe_core::analyzer::AnalyzeOptions,
     /// Effective `SC-PARSE01`/`SC-PARSE02` severities for this run, resolved
     /// from the same `[lint]` table applied to `engine`'s registry -- see
     /// [`ParseSeverities`].
@@ -187,6 +189,8 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
 
     #[derive(Deserialize)]
     struct MinConfig {
+        #[serde(default)]
+        scythe: AnalysisSettings,
         #[serde(default)]
         sql: Vec<MinSqlConfig>,
         #[serde(default)]
@@ -259,6 +263,7 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
         engine,
         catalog,
         sql_dialect,
+        analyze_options: config.scythe.options(),
         parse_severities,
     }))
 }
@@ -308,7 +313,7 @@ fn lint_files(
     config_path: &str,
     database_url: Option<&str>,
 ) -> Result<Vec<FileViolation>, Box<dyn std::error::Error>> {
-    use scythe_core::analyzer::analyze;
+    use scythe_core::analyzer::analyze_with_options;
     use scythe_core::parser::parse_query_with_dialect;
 
     let mut all_violations: Vec<FileViolation> = Vec::new();
@@ -464,7 +469,7 @@ fn lint_files(
             }
             for block in expanded.blocks {
                 match parse_query_with_dialect(&block.text, &ctx.sql_dialect) {
-                    Ok(parsed) => match analyze(&ctx.catalog, &parsed) {
+                    Ok(parsed) => match analyze_with_options(&ctx.catalog, &parsed, &ctx.analyze_options) {
                         Ok(analyzed) => prepared.push(PreparedQuery {
                             file: path.clone(),
                             suppressions: SuppressionSet::parse_with_dialect(&block.text, &ctx.sql_dialect),
@@ -568,7 +573,7 @@ fn lint_from_config(
 ) -> Result<Vec<FileViolation>, Box<dyn std::error::Error>> {
     use serde::Deserialize;
 
-    use scythe_core::analyzer::analyze;
+    use scythe_core::analyzer::analyze_with_options;
     use scythe_core::dialect::SqlDialect;
     use scythe_core::parser::parse_query_with_dialect;
     use scythe_lint::{LintEngine, default_registry};
@@ -589,6 +594,8 @@ fn lint_from_config(
 
     #[derive(Deserialize)]
     struct ScytheConfig {
+        #[serde(default)]
+        scythe: AnalysisSettings,
         sql: Vec<SqlConfig>,
         #[serde(default)]
         lint: Option<scythe_lint::types::LintConfig>,
@@ -614,6 +621,8 @@ fn lint_from_config(
         std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{}': {}", config_path, e))?;
     let config: ScytheConfig =
         toml::from_str(&config_str).map_err(|e| format!("failed to parse config '{}': {}", config_path, e))?;
+
+    let analyze_options = config.scythe.options();
 
     for sql_config in &config.sql {
         validate_schema_source("lint", &sql_config.name, &sql_config.engine, sql_config.schema_source)?;
@@ -899,7 +908,7 @@ fn lint_from_config(
                         continue;
                     }
                 };
-                let analyzed = match analyze(&catalog, &parsed) {
+                let analyzed = match analyze_with_options(&catalog, &parsed, &analyze_options) {
                     Ok(a) => a,
                     Err(e) => {
                         let name = parsed.annotations.name.clone();

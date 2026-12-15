@@ -632,7 +632,10 @@ mod tests {
         assert_eq!(columns, ["id", "extra"]);
         assert_eq!(
             catalog.view_dependencies["app.v"],
-            [Dependency::Relation("app.t".to_string())]
+            [
+                Dependency::Relation("app.t".to_string()),
+                Dependency::Column("app.t".to_string(), "id".to_string()),
+            ]
         );
     }
 
@@ -691,7 +694,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             catalog.view_dependencies["app.v"],
-            [Dependency::Relation("public.users".to_string())]
+            [
+                Dependency::Relation("public.users".to_string()),
+                Dependency::Column("public.users".to_string(), "id".to_string()),
+            ]
         );
     }
 }

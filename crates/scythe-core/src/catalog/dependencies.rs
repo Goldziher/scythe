@@ -1,19 +1,24 @@
-//! What the views of a replayed schema read, so that dropping a table, view or
-//! type can drop the views built on it (`CASCADE`) or refuse to (without it),
-//! as PostgreSQL does. The functions a view calls are recorded too, but never
-//! refuse a drop: see [`Dependency::Function`].
+//! What the views of a catalog read, down to the columns, so that dropping a
+//! table, view, column or type can drop the views built on it (`CASCADE`) or
+//! refuse to (without it), as PostgreSQL does. The functions a view calls are
+//! recorded too, but never refuse a drop: see [`Dependency::Function`].
 
 use std::ops::ControlFlow;
 
 use ahash::AHashSet;
-use sqlparser::ast::{DataType, Expr, ObjectName, Query, TableFactor, Visit, Visitor, With};
+use sqlparser::ast::{
+    DataType, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableWithJoins, Visit, Visitor, With,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
 
 use super::identity::custom_element;
-use super::type_normalizer::object_name_to_key;
-use super::{Catalog, resolve_key};
+use super::type_normalizer::{ident_to_lower, object_name_to_key};
+use super::{Catalog, Column, resolve_ddl_key, resolve_key};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Dependency {
@@ -27,11 +32,31 @@ pub(super) enum Dependency {
     // be a built-in of that name. It never refuses a drop; `CASCADE` removes
     // the view when the last overload of the name is dropped.
     Function(String),
+    // A column of a table or view, by the relation's key and the column's
+    // name: a view reads it by naming it anywhere in its query, and `SELECT *`
+    // reads every column the relation has when the view is created. Which
+    // relation an unqualified column belongs to is not resolved against the
+    // query's scopes: it counts for every relation the query reads that has a
+    // column of that name. A view may so be taken to read a column it only
+    // shares a name with, never to miss one it reads.
+    Column(String, String),
+}
+
+// A column a query names, with the alias or table name that qualifies it when
+// there is one, or every column of the relations a wildcard stands for, given
+// by their qualifiers.
+enum ColumnReference {
+    Named { qualifier: Option<String>, column: String },
+    All { qualifiers: Vec<String> },
 }
 
 #[derive(Default)]
 struct References {
     relations: Vec<ObjectName>,
+    // Each relation in `relations` under the name a column is qualified with:
+    // its alias, else its own name.
+    qualifiers: Vec<(String, ObjectName)>,
+    columns: Vec<ColumnReference>,
     functions: Vec<ObjectName>,
     types: Vec<ObjectName>,
     // The `WITH` clauses of the queries being visited, innermost last.
@@ -109,6 +134,87 @@ impl References {
         self.scopes.iter().any(|scope| scope.shadows(&alias))
     }
 
+    fn record_relation(&mut self, name: &ObjectName, alias: Option<String>) {
+        let qualifier = alias.unwrap_or_else(|| last_part(name));
+        self.qualifiers.push((qualifier, name.clone()));
+        self.relations.push(name.clone());
+    }
+
+    fn record_select(&mut self, select: &Select) {
+        let direct = from_qualifiers(&select.from);
+        for item in &select.projection {
+            match item {
+                SelectItem::Wildcard(_) => self.columns.push(ColumnReference::All {
+                    qualifiers: direct.clone(),
+                }),
+                SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+                    self.columns.push(ColumnReference::All {
+                        qualifiers: vec![last_part(name)],
+                    });
+                }
+                _ => {}
+            }
+        }
+        for from in &select.from {
+            self.record_joins(from, &direct);
+        }
+    }
+
+    // The columns the join constraints of `from` name: `USING` names them, and
+    // `NATURAL` reads every column of the relations `direct` of its `SELECT`.
+    fn record_joins(&mut self, from: &TableWithJoins, direct: &[String]) {
+        for Join { join_operator, .. } in &from.joins {
+            match join_constraint(join_operator) {
+                Some(JoinConstraint::Using(names) | JoinConstraint::UsingAlias(names, _)) => {
+                    for name in names {
+                        self.columns.push(ColumnReference::Named {
+                            qualifier: None,
+                            column: object_name_to_key(name),
+                        });
+                    }
+                }
+                Some(JoinConstraint::Natural) => self.columns.push(ColumnReference::All {
+                    qualifiers: direct.to_vec(),
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    fn record_set_expr(&mut self, body: &SetExpr) {
+        match body {
+            SetExpr::Select(select) => self.record_select(select),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.record_set_expr(left);
+                self.record_set_expr(right);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_column(&mut self, parts: &[Ident]) {
+        match parts {
+            [column] => self.columns.push(ColumnReference::Named {
+                qualifier: None,
+                column: ident_to_lower(column),
+            }),
+            [.., qualifier, column] => {
+                self.columns.push(ColumnReference::Named {
+                    qualifier: Some(ident_to_lower(qualifier)),
+                    column: ident_to_lower(column),
+                });
+                // `table.column.field` reads `column` of `table`.
+                if let [table, column, _] = parts {
+                    self.columns.push(ColumnReference::Named {
+                        qualifier: Some(ident_to_lower(table)),
+                        column: ident_to_lower(column),
+                    });
+                }
+            }
+            [] => {}
+        }
+    }
+
     fn record_type(&mut self, data_type: &DataType) {
         if let Some((name, _)) = custom_element(data_type) {
             self.types.push(name.clone());
@@ -116,10 +222,72 @@ impl References {
     }
 }
 
+// The qualifiers of the tables a `FROM` clause lists itself, through joins and
+// parentheses but not into subqueries.
+fn from_qualifiers(from: &[TableWithJoins]) -> Vec<String> {
+    let mut qualifiers = Vec::new();
+    for with_joins in from {
+        let factors = std::iter::once(&with_joins.relation).chain(with_joins.joins.iter().map(|join| &join.relation));
+        for factor in factors {
+            match factor {
+                TableFactor::Table {
+                    name,
+                    alias,
+                    args: None,
+                    ..
+                } => qualifiers.push(
+                    alias
+                        .as_ref()
+                        .map_or_else(|| last_part(name), |alias| ident_to_lower(&alias.name)),
+                ),
+                TableFactor::NestedJoin { table_with_joins, .. } => {
+                    qualifiers.extend(from_qualifiers(std::slice::from_ref(&**table_with_joins)));
+                }
+                _ => {}
+            }
+        }
+    }
+    qualifiers
+}
+
+// The name a column is qualified with when it comes from the relation `name`
+// without an alias. Normalised like the qualifier of a column reference and
+// an alias (`ident_to_lower`), not like a catalog key: `"Orders".total` names
+// the table `"Orders"`, but the catalog keys that table as `orders`.
+fn last_part(name: &ObjectName) -> String {
+    match name.0.last() {
+        Some(ObjectNamePart::Identifier(ident)) => ident_to_lower(ident),
+        _ => String::new(),
+    }
+}
+
+fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+    match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::StraightJoin(constraint)
+        | JoinOperator::AsOf { constraint, .. } => Some(constraint),
+        _ => None,
+    }
+}
+
 impl Visitor for References {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        self.record_set_expr(&query.body);
         if let Some(scope) = self.scopes.last_mut() {
             scope.enter(query);
         }
@@ -147,8 +315,13 @@ impl Visitor for References {
             | TableFactor::Function { name, .. } => {
                 self.functions.push(name.clone());
             }
-            TableFactor::Table { name, args: None, .. } if !self.is_common_table_expression(name) => {
-                self.relations.push(name.clone());
+            TableFactor::Table {
+                name,
+                args: None,
+                alias,
+                ..
+            } if !self.is_common_table_expression(name) => {
+                self.record_relation(name, alias.as_ref().map(|alias| ident_to_lower(&alias.name)));
             }
             _ => {}
         }
@@ -157,6 +330,8 @@ impl Visitor for References {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         match expr {
+            Expr::Identifier(ident) => self.record_column(std::slice::from_ref(ident)),
+            Expr::CompoundIdentifier(parts) => self.record_column(parts),
             Expr::Function(function) => self.functions.push(function.name.clone()),
             Expr::Cast { data_type, .. } => self.record_type(data_type),
             Expr::TypedString(typed) => self.record_type(&typed.data_type),
@@ -166,15 +341,30 @@ impl Visitor for References {
     }
 }
 
+impl References {
+    fn of(query: &Query) -> Self {
+        let mut references = Self::default();
+        // The visitor never breaks, so the traversal always completes.
+        let _ = query.visit(&mut references);
+        references
+    }
+}
+
+// `dependencies` without repeats, in the order first met.
+fn dedup(dependencies: impl Iterator<Item = Dependency>) -> Vec<Dependency> {
+    let mut seen = AHashSet::new();
+    dependencies
+        .filter(|dependency| seen.insert(dependency.clone()))
+        .collect()
+}
+
 impl Catalog {
     // The tables, views, types and functions of the catalog that `query`
     // reads. Names that resolve to nothing (built-in functions and types,
     // `WITH` aliases, a bare function name that only another schema holds) are
     // not dependencies.
     pub(super) fn query_dependencies(&self, query: &Query) -> Vec<Dependency> {
-        let mut references = References::default();
-        // The visitor never breaks, so the traversal always completes.
-        let _ = query.visit(&mut references);
+        let references = References::of(query);
         let scope = self.scope();
         let relations = references
             .relations
@@ -191,12 +381,129 @@ impl Catalog {
             .iter()
             .filter_map(|name| self.resolve_type(&object_name_to_key(name)))
             .map(Dependency::Type);
-        let mut seen = AHashSet::new();
-        relations
-            .chain(functions)
-            .chain(types)
-            .filter(|dependency| seen.insert(dependency.clone()))
-            .collect()
+        dedup(relations.chain(functions).chain(types))
+    }
+
+    // The columns of the catalog's tables and views that `query` names, or
+    // that a `*` in it expands to.
+    pub(super) fn query_column_dependencies(&self, query: &Query) -> Vec<Dependency> {
+        let references = References::of(query);
+        let scope = self.scope();
+        let sources: Vec<(&str, String)> = references
+            .qualifiers
+            .iter()
+            .filter_map(|(qualifier, name)| {
+                let key = resolve_key(&self.tables, &object_name_to_key(name), scope)?;
+                Some((qualifier.as_str(), key))
+            })
+            .collect();
+        let mut read = Vec::new();
+        for reference in &references.columns {
+            let (qualifiers, wanted) = match reference {
+                ColumnReference::Named { qualifier, column } => {
+                    (qualifier.as_ref().map(std::slice::from_ref), Some(column))
+                }
+                ColumnReference::All { qualifiers } => (Some(qualifiers.as_slice()), None),
+            };
+            for (_, key) in sources.iter().filter(|(source, _)| {
+                qualifiers.is_none_or(|qualifiers| qualifiers.iter().any(|qualifier| qualifier.as_str() == *source))
+            }) {
+                let Some(table) = self.tables.get(key) else {
+                    continue;
+                };
+                read.extend(
+                    table
+                        .columns
+                        .iter()
+                        .filter(|column| wanted.is_none_or(|wanted| column.name == *wanted))
+                        .map(|column| Dependency::Column(key.clone(), column.name.clone())),
+                );
+            }
+        }
+        dedup(read.into_iter())
+    }
+
+    // Record what the inspected view `key` reads, from the `SELECT` the
+    // database reports for it. PostgreSQL only: other engines keep a view
+    // over a dropped relation, so their views have no dependencies to track.
+    //
+    // Best effort: the database is the authority on the view, so a definition
+    // sqlparser cannot read (or that is not a single query) must not fail the
+    // build of the whole catalog. Such a view keeps the dependencies of its
+    // column types and records no relation or column dependencies, so a drop
+    // of what it reads is neither refused nor cascaded to it. The catalog
+    // build has no warning channel to report it through.
+    pub(super) fn record_inspected_view(&mut self, key: &str, query: &str) {
+        if self.dialect != SqlDialect::PostgreSQL {
+            return;
+        }
+        let columns = self
+            .tables
+            .get(key)
+            .map(|table| table.columns.clone())
+            .unwrap_or_default();
+        let read = match Parser::parse_sql(&PostgreSqlDialect {}, query) {
+            Ok(statements) => match statements.as_slice() {
+                [Statement::Query(query)] => self.view_query_dependencies(query),
+                _ => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        let dependencies = self.with_column_type_dependencies(read, &columns);
+        self.view_dependencies.insert(key.to_string(), dependencies);
+    }
+
+    // Record which columns of the inspected base tables are declared with a
+    // domain, from the types the database reported for them: a column's
+    // `sql_type` is its domain's base type.
+    pub(super) fn index_domain_columns(&mut self) {
+        let mut indexed: Vec<(String, String, String)> = Vec::new();
+        for (relation, table) in &self.tables {
+            if self.views.contains_key(relation) {
+                continue;
+            }
+            let Some(raw_types) = self.raw_column_types.get(relation) else {
+                continue;
+            };
+            for column in &table.columns {
+                let domain = raw_types
+                    .get(&column.name.to_lowercase())
+                    .and_then(|raw| self.column_type_dependency(raw));
+                if let Some(Dependency::Type(key)) = domain
+                    && self.domains.contains_key(&key)
+                {
+                    indexed.push((relation.clone(), column.name.clone(), key));
+                }
+            }
+        }
+        for (relation, column, domain) in indexed {
+            self.domain_columns.entry(relation).or_default().insert(column, domain);
+        }
+    }
+
+    // `dependencies`, which are what a view's query reads, and the enums,
+    // composites and domains the view's `columns` are typed with.
+    pub(super) fn with_column_type_dependencies(
+        &self,
+        mut dependencies: Vec<Dependency>,
+        columns: &[Column],
+    ) -> Vec<Dependency> {
+        for column in columns {
+            if let Some(dependency) = self.column_type_dependency(&column.sql_type)
+                && !dependencies.contains(&dependency)
+            {
+                dependencies.push(dependency);
+            }
+        }
+        dependencies
+    }
+
+    // What a view defined by `query` reads of the catalog: relations,
+    // columns, functions and types.
+    pub(super) fn view_query_dependencies(&self, query: &Query) -> Vec<Dependency> {
+        let mut dependencies = self.query_dependencies(query);
+        dependencies.extend(self.query_column_dependencies(query));
+        dependencies
     }
 
     pub(super) fn column_type_dependency(&self, column_type: &str) -> Option<Dependency> {
@@ -274,16 +581,159 @@ impl Catalog {
         }
     }
 
-    // Point every view that reads `old` at `new`, and carry the reads of the
-    // relation itself over to its new key.
+    // Apply `ALTER TABLE ... DROP COLUMN`. On PostgreSQL a column that views
+    // read cannot be dropped: without `cascade` that is an error naming the
+    // views, with it they are dropped too, and the views over them. Every
+    // column of the statement is checked before any is removed. A column the
+    // table does not have is skipped.
+    pub(super) fn process_drop_columns(
+        &mut self,
+        table: &str,
+        columns: &[Ident],
+        cascade: bool,
+    ) -> Result<(), ScytheError> {
+        let Some(resolved) = resolve_ddl_key(&self.tables, table, self.scope()) else {
+            return Err(ScytheError::unknown_table(table));
+        };
+        let names: Vec<String> = columns.iter().map(ident_to_lower).collect();
+        let mut views = Vec::new();
+        for name in &names {
+            let dependency = Dependency::Column(resolved.clone(), name.clone());
+            let description = format!("column \"{name}\" of table \"{table}\"");
+            views.extend(self.views_to_drop(&dependency, &description, cascade, &[])?);
+        }
+        views.sort();
+        views.dedup();
+        self.remove_views(&views);
+        let dropped: Vec<(String, String)> = names.into_iter().map(|name| (resolved.clone(), name)).collect();
+        self.remove_columns(&dropped);
+        Ok(())
+    }
+
+    // Apply `ALTER TABLE ... RENAME COLUMN`: the views that read the column
+    // keep reading it under its new name, as in PostgreSQL. A column the table
+    // does not have is skipped.
+    pub(super) fn process_rename_column(&mut self, table: &str, old: &str, new: &str) -> Result<(), ScytheError> {
+        let Some(resolved) = resolve_ddl_key(&self.tables, table, self.scope()) else {
+            return Err(ScytheError::unknown_table(table));
+        };
+        let Some(column) = self
+            .tables
+            .get_mut(&resolved)
+            .and_then(|relation| relation.columns.iter_mut().find(|column| column.name == old))
+        else {
+            return Ok(());
+        };
+        column.name = new.to_string();
+        if let Some(domains) = self.domain_columns.get_mut(&resolved)
+            && let Some(domain) = domains.remove(old)
+        {
+            domains.insert(new.to_string(), domain);
+        }
+        self.rename_column_dependencies(&resolved, old, new);
+        Ok(())
+    }
+
+    // The key of the domain `data_type` is, or is an array of.
+    pub(super) fn domain_of(&self, data_type: &DataType) -> Option<String> {
+        custom_element(data_type).and_then(|(name, _)| self.resolve_domain(name))
+    }
+
+    // Remember, or forget, that the column of the table `relation` is declared
+    // with a domain, after the column was added or given a type.
+    pub(super) fn record_domain_column(&mut self, relation: &str, column: &str, data_type: &DataType) {
+        let Some(resolved) = resolve_ddl_key(&self.tables, relation, self.scope()) else {
+            return;
+        };
+        match self.domain_of(data_type) {
+            Some(domain) => {
+                self.domain_columns
+                    .entry(resolved)
+                    .or_default()
+                    .insert(column.to_string(), domain);
+            }
+            None => {
+                if let Some(domains) = self.domain_columns.get_mut(&resolved) {
+                    domains.remove(column);
+                }
+            }
+        }
+    }
+
+    // The columns of base tables that are typed with the enum, composite type
+    // or domain registered as `type_key`, as relation key and column name in
+    // sorted order.
+    pub(super) fn columns_of_type(&self, type_key: &str) -> Vec<(String, String)> {
+        let typed = Dependency::Type(type_key.to_string());
+        let mut found: Vec<(String, String)> = Vec::new();
+        for (relation, table) in &self.tables {
+            if self.views.contains_key(relation) {
+                continue;
+            }
+            for column in &table.columns {
+                let declared = self
+                    .domain_columns
+                    .get(relation)
+                    .and_then(|domains| domains.get(&column.name))
+                    .is_some_and(|domain| domain == type_key);
+                let by_type = self
+                    .column_type_dependency(&column.sql_type)
+                    .is_some_and(|dependency| dependency == typed);
+                if declared || by_type {
+                    found.push((relation.clone(), column.name.clone()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    // Remove each column, given as relation key and column name, from its
+    // table, with what the catalog recorded about it.
+    pub(super) fn remove_columns(&mut self, columns: &[(String, String)]) {
+        for (relation, column) in columns {
+            if let Some(table) = self.tables.get_mut(relation) {
+                table.columns.retain(|existing| existing.name != *column);
+            }
+            let lower = column.to_lowercase();
+            if let Some(raw_types) = self.raw_column_types.get_mut(relation) {
+                raw_types.remove(&lower);
+            }
+            if let Some(kinds) = self.generated_column_kinds.get_mut(relation) {
+                kinds.remove(&lower);
+            }
+            if let Some(domains) = self.domain_columns.get_mut(relation) {
+                domains.remove(column);
+            }
+        }
+    }
+
+    // Point every view that reads `old`, or a column of it, at `new`, and
+    // carry the reads of the relation itself over to its new key.
     pub(super) fn rename_relation_dependencies(&mut self, old: &str, new: &str) {
         if let Some(own) = self.view_dependencies.remove(old) {
             self.view_dependencies.insert(new.to_string(), own);
         }
-        self.rename_dependency(
-            &Dependency::Relation(old.to_string()),
-            &Dependency::Relation(new.to_string()),
-        );
+        for dependency in self.view_dependencies.values_mut().flatten() {
+            match dependency {
+                Dependency::Relation(relation) | Dependency::Column(relation, _) if relation == old => {
+                    *relation = new.to_string();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Point every view that reads the column `old` of `relation` at `new`.
+    pub(super) fn rename_column_dependencies(&mut self, relation: &str, old: &str, new: &str) {
+        for dependency in self.view_dependencies.values_mut().flatten() {
+            if let Dependency::Column(owner, column) = dependency
+                && owner == relation
+                && column == old
+            {
+                *column = new.to_string();
+            }
+        }
     }
 
     pub(super) fn rename_dependency(&mut self, old: &Dependency, new: &Dependency) {

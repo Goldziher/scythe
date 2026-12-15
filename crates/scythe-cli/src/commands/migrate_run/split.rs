@@ -1,8 +1,8 @@
 //! Splits a migration file into individual statements and decides whether the
 //! file can run inside a transaction.
 
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::tokenizer::{Location, Token, Tokenizer};
+use scythe_core::SqlDialect;
+use scythe_core::sql_split::{SqlStatementSpan, split_sql_statements};
 
 /// File-level marker that forces a migration to run outside a transaction.
 pub const NO_TRANSACTION_HEADER: &str = "scythe:no-transaction";
@@ -114,124 +114,29 @@ fn has_no_transaction_header(sql: &str) -> bool {
         .any(|line| line.trim_start_matches('-').trim() == NO_TRANSACTION_HEADER)
 }
 
-/// Split PostgreSQL source into statements. A semicolon does not split inside
-/// string literals (including `E'...'`), tagged dollar-quoted bodies, comments
-/// (nested block comments included), parentheses (`CREATE RULE ... DO ALSO
-/// (a; b)`) or a `BEGIN ATOMIC ... END` function body, where a nested
-/// `CASE ... END` is tracked too.
+/// Split PostgreSQL source into statements with [`split_sql_statements`]: a
+/// semicolon does not split inside string literals (including `E'...'`), tagged
+/// dollar-quoted bodies, comments (nested block comments included),
+/// parentheses or a `BEGIN ATOMIC ... END` function body.
 pub fn split_statements(sql: &str) -> Result<Vec<SqlStatement>, String> {
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
-        .tokenize_with_location()
-        .map_err(|error| format!("cannot tokenize SQL: {error}"))?;
-    let line_starts = line_starts(sql);
-    let significant: Vec<_> = tokens
-        .iter()
-        .filter(|token| !matches!(token.token, Token::Whitespace(_) | Token::EOF))
-        .collect();
+    split_sql_statements(sql, &SqlDialect::PostgreSQL)
+        .map(|spans| spans.into_iter().map(SqlStatement::from).collect())
+        .map_err(|error| format!("cannot tokenize SQL: {error}"))
+}
 
-    let mut statements = Vec::new();
-    let mut open: Option<OpenStatement> = None;
-    let mut nesting = Nesting::default();
-    for (index, token) in significant.iter().enumerate() {
-        if token.token == Token::SemiColon && nesting.is_top_level() {
-            statements.extend(open.take().map(|statement| statement.close(sql, &line_starts)));
-            continue;
-        }
-        nesting.observe(&token.token, significant.get(index + 1).map(|next| &next.token));
-        let statement = open.get_or_insert_with(|| OpenStatement {
-            start: token.span.start,
-            end: token.span.end,
-            words: Vec::new(),
-        });
-        statement.end = token.span.end;
-        if let Token::Word(word) = &token.token
-            && word.quote_style.is_none()
-        {
-            statement.words.push(word.value.to_ascii_uppercase());
+impl From<SqlStatementSpan> for SqlStatement {
+    fn from(span: SqlStatementSpan) -> Self {
+        Self {
+            text: span.text,
+            line: span.line,
+            words: span.words,
         }
     }
-    statements.extend(open.map(|statement| statement.close(sql, &line_starts)));
-    Ok(statements)
-}
-
-struct OpenStatement {
-    start: Location,
-    end: Location,
-    words: Vec<String>,
-}
-
-impl OpenStatement {
-    fn close(self, sql: &str, line_starts: &[usize]) -> SqlStatement {
-        let from = byte_offset(sql, line_starts, self.start);
-        let to = byte_offset(sql, line_starts, self.end).max(from);
-        SqlStatement {
-            text: sql[from..to].to_string(),
-            line: self.start.line as usize,
-            words: self.words,
-        }
-    }
-}
-
-// Open parentheses and `BEGIN ATOMIC` / `CASE` blocks at the current token.
-#[derive(Default)]
-struct Nesting {
-    parens: usize,
-    blocks: usize,
-}
-
-impl Nesting {
-    fn is_top_level(&self) -> bool {
-        self.parens == 0 && self.blocks == 0
-    }
-
-    fn observe(&mut self, token: &Token, next: Option<&Token>) {
-        match token {
-            Token::LParen => self.parens += 1,
-            Token::RParen => self.parens = self.parens.saturating_sub(1),
-            Token::Word(word) if word.quote_style.is_none() => self.observe_word(&word.value, next),
-            _ => {}
-        }
-    }
-
-    // `BEGIN ATOMIC` opens a block; inside one, `CASE` opens a nested block.
-    // Every `END` closes the innermost one (a plain `END` statement outside a
-    // block has nothing to close).
-    fn observe_word(&mut self, word: &str, next: Option<&Token>) {
-        let next_is_atomic =
-            matches!(next, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("atomic"));
-        match word.to_ascii_lowercase().as_str() {
-            "begin" if next_is_atomic => self.blocks += 1,
-            "case" if self.blocks > 0 => self.blocks += 1,
-            "end" => self.blocks = self.blocks.saturating_sub(1),
-            _ => {}
-        }
-    }
-}
-
-fn line_starts(sql: &str) -> Vec<usize> {
-    std::iter::once(0)
-        .chain(sql.match_indices('\n').map(|(index, _)| index + 1))
-        .collect()
-}
-
-fn byte_offset(sql: &str, line_starts: &[usize], location: Location) -> usize {
-    let line_start = line_starts
-        .get((location.line as usize).saturating_sub(1))
-        .copied()
-        .unwrap_or(sql.len());
-    sql[line_start..]
-        .char_indices()
-        .nth((location.column as usize).saturating_sub(1))
-        .map_or(sql.len(), |(offset, _)| line_start + offset)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn texts(sql: &str) -> Vec<String> {
-        split_statements(sql).unwrap().into_iter().map(|s| s.text).collect()
-    }
 
     fn mode(sql: &str) -> TransactionMode {
         transaction_mode(sql, &split_statements(sql).unwrap())
@@ -240,98 +145,38 @@ mod tests {
     #[test]
     fn an_unterminated_string_is_a_tokenizer_error() {
         let error = split_statements("SELECT 'unterminated").unwrap_err();
-        assert!(error.starts_with("cannot tokenize SQL"), "{error}");
-    }
-
-    #[test]
-    fn splits_on_semicolons_and_drops_trailing_comments() {
         assert_eq!(
-            texts("CREATE TABLE a (id int);\n-- note\nINSERT INTO a VALUES (1);\n-- end\n"),
-            vec!["CREATE TABLE a (id int)", "INSERT INTO a VALUES (1)"]
+            error,
+            "cannot tokenize SQL: unterminated string, quoted identifier, comment or dollar-quoted body opened at line 1"
         );
     }
 
     #[test]
-    fn keeps_semicolons_inside_strings_and_dollar_quotes() {
-        let sql = "SELECT 'a;b';\nCREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;";
+    fn carries_the_text_line_and_words_of_each_statement() {
+        let statements = split_statements("-- header\n\nSELECT 'a;b';\nvacuum t").unwrap();
         assert_eq!(
-            texts(sql),
+            statements,
             vec![
-                "SELECT 'a;b'",
-                "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql"
+                SqlStatement {
+                    text: "SELECT 'a;b'".to_string(),
+                    line: 3,
+                    words: vec!["SELECT".to_string()],
+                },
+                SqlStatement {
+                    text: "vacuum t".to_string(),
+                    line: 4,
+                    words: vec!["VACUUM".to_string(), "T".to_string()],
+                },
             ]
         );
     }
 
     #[test]
-    fn keeps_tagged_dollar_quoted_bodies_whole() {
+    fn a_trailing_statement_without_a_semicolon_decides_the_mode() {
         assert_eq!(
-            texts("SELECT $fn$ a; $$ b; $fn$; SELECT 2"),
-            vec!["SELECT $fn$ a; $$ b; $fn$", "SELECT 2"]
+            mode("SELECT 1;\n$$ ; $$;\nVACUUM"),
+            TransactionMode::Standalone(StandaloneReason::Statement { line: 3 })
         );
-    }
-
-    #[test]
-    fn keeps_semicolons_inside_escape_strings() {
-        assert_eq!(
-            texts("SELECT E'it\\'s; fine'; SELECT 2"),
-            vec!["SELECT E'it\\'s; fine'", "SELECT 2"]
-        );
-    }
-
-    #[test]
-    fn keeps_semicolons_inside_nested_block_comments() {
-        assert_eq!(
-            texts("SELECT 1 /* a; /* b; */ c; */ + 2; SELECT 3"),
-            vec!["SELECT 1 /* a; /* b; */ c; */ + 2", "SELECT 3"]
-        );
-    }
-
-    #[test]
-    fn keeps_a_begin_atomic_body_whole_including_nested_case() {
-        let function = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; \
-                        SELECT CASE WHEN true THEN 2 ELSE 3 END; END";
-        assert_eq!(
-            texts(&format!("{function}; SELECT 9;")),
-            vec![function.to_string(), "SELECT 9".to_string()]
-        );
-    }
-
-    #[test]
-    fn keeps_a_multi_action_rule_whole() {
-        let rule = "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO a VALUES (1); INSERT INTO b VALUES (1))";
-        assert_eq!(
-            texts(&format!("{rule}; SELECT 2")),
-            vec![rule.to_string(), "SELECT 2".to_string()]
-        );
-    }
-
-    #[test]
-    fn transaction_control_statements_split_normally() {
-        assert_eq!(texts("BEGIN; SELECT 1; END;"), vec!["BEGIN", "SELECT 1", "END"]);
-    }
-
-    #[test]
-    fn records_the_line_of_each_statement() {
-        let statements = split_statements("-- header\n\nSELECT 1;\nSELECT 2;").unwrap();
-        assert_eq!(statements.iter().map(|s| s.line).collect::<Vec<_>>(), vec![3, 4]);
-    }
-
-    #[test]
-    fn handles_multibyte_characters_before_a_statement() {
-        assert_eq!(texts("SELECT 'é', 'ü'; SELECT 2"), vec!["SELECT 'é', 'ü'", "SELECT 2"]);
-    }
-
-    #[test]
-    fn empty_and_comment_only_files_have_no_statements() {
-        assert!(split_statements("").unwrap().is_empty());
-        assert!(split_statements("-- nothing\n/* here */\n").unwrap().is_empty());
-    }
-
-    #[test]
-    fn statement_words_are_upper_cased_and_skip_comments_strings_and_quoted_names() {
-        let statements = split_statements("create /* c */ index -- d\n concurrently \"Idx\" on t ('x')").unwrap();
-        assert_eq!(statements[0].words, vec!["CREATE", "INDEX", "CONCURRENTLY", "ON", "T"]);
     }
 
     #[test]

@@ -177,49 +177,15 @@ mod tests {
     #[test]
     fn canonical_registry_has_all_matchers() {
         let reg = MatcherRegistry::canonical();
-        let expected = [
-            "function_name_in_set",
-            "grant_kind",
-            "grantee_includes",
-            "cartesian_join",
-            "unbounded_pattern",
-            "security_definer_no_search_path",
-            "role_with_attribute",
-            "role_password_literal",
-            "weak_hash_over_sensitive_column",
-            "select_star_over_pii_columns",
-            "session_mutation",
-            "function_search_path_mutable",
-            "plpgsql_dynamic_sql",
-            "plpgsql_body_unreadable",
-            "policy_references_user_metadata",
-            "policy_always_permissive",
-            "policy_uses_uncached_auth_function",
-            "drop_statement",
-            "create_index_concurrency",
-            "alter_table_rename_column",
-            "constraint_missing_not_valid",
-            "alter_table_rename_table",
-            "truncate_cascade",
-            "alter_column_type",
-            "column_type_disallowed",
-            "add_constraint_without_using_index",
-            "create_domain_with_constraint",
-            "alter_column_drop_not_null",
-            "add_column_not_null_no_default",
-            "check_constraint_always_true",
-            "transaction_incompatible_statement",
-            "enum_value_used_in_same_transaction",
-            "validate_constraint_same_transaction",
-            "unnamed_constraint",
-            "data_change_mixed_with_ddl",
-            "set_not_null_on_existing_column",
-            "volatile_default_table_rewrite",
-            "require_lock_timeout",
-            "blocking_maintenance_statement",
-        ];
-        for name in &expected {
-            assert!(reg.get(name).is_some(), "canonical registry missing matcher: {name}");
+        let specs = crate::audit::canonical_specs();
+        assert!(!specs.is_empty(), "the canonical rule files define no rules");
+        for spec in &specs {
+            assert!(
+                reg.get(&spec.matcher).is_some(),
+                "canonical registry missing matcher {} used by {}",
+                spec.matcher,
+                spec.id
+            );
         }
     }
 }

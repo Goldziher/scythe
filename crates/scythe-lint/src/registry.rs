@@ -75,11 +75,11 @@ impl RuleRegistry {
     /// apply to `dialect`.
     ///
     /// This is the count `scythe audit` needs to stop reporting a clean bill
-    /// of health it did not earn (#167): 49 of the 56 on-by-default canonical
-    /// audit rules declare `dialects = ["postgres"]`, so an audit of a MySQL
-    /// project runs 7 rules, finds nothing, and prints "No findings" —
-    /// indistinguishable, to the reader, from 56 rules running and finding
-    /// nothing.
+    /// of health it did not earn (#167): most on-by-default canonical audit
+    /// rules declare `dialects = ["postgres"]`, so an audit of a MySQL project
+    /// runs only the few dialect-neutral rules, finds nothing, and prints "No
+    /// findings" — indistinguishable, to the reader, from every rule running
+    /// and finding nothing.
     ///
     /// Derived from [`LintRule::is_applicable_to`], the same predicate the
     /// rules gate themselves on, so what is counted here and what is skipped

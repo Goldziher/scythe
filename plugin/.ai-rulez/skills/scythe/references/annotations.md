@@ -158,6 +158,7 @@ array markers (`Item[]`, `[]Item`). `Foo Bar`, `Foo<`, `Foo<>`, `Foo-Bar`, an em
 `array<int32>` becomes `array<nullable<int32>>` (`Array<number | null>` in TypeScript,
 `Vec<Option<i32>>` in Rust, `list[int | None]` in Python). The array itself stays non-null. A
 parameter that is not an array is an `INVALID_ANNOTATION` error.
+`array_elements = "nullable"` under `[scythe]` applies it to every array parameter.
 
 ```sql
 -- @name ByPins

@@ -2442,8 +2442,8 @@ mod tests {
             "REINDEX DATABASE reports;",
             "CLUSTER;",
             "DROP INDEX CONCURRENTLY i;",
-            // The parser rejects it: a parse failure.
             "CREATE TABLESPACE fast LOCATION '/ssd';",
+            // The parser rejects it: a parse failure.
             "ALTER SYSTEM SET work_mem = '64MB';",
             "CREATE SUBSCRIPTION s CONNECTION 'host=db' PUBLICATION p;",
             // The parser reads it.
