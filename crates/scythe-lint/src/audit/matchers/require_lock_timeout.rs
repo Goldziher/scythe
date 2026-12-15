@@ -94,12 +94,7 @@ fn hits(scope: StatementScope<'_>) -> Vec<MatcherHit> {
     if reported_earlier {
         return Vec::new();
     }
-    let mut hit = MatcherHit::with_binding("statement", lock.operation);
-    hit.bindings.insert("target".to_string(), lock.target.name());
-    hit.bindings.insert("lock".to_string(), lock.mode.as_str().to_string());
-    hit.bindings
-        .insert("blocks".to_string(), lock.mode.blocks().to_string());
-    vec![hit]
+    vec![lock.hit()]
 }
 
 #[cfg(test)]

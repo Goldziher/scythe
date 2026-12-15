@@ -35,7 +35,6 @@ use std::sync::OnceLock;
 use sibyl::{Environment, Session};
 
 use scythe_core::SqlDialect;
-use scythe_core::sql_split::UnterminatedRegion;
 
 use crate::executor::{Executor, ObservedRow};
 use crate::fixture::Engine;
@@ -47,10 +46,13 @@ use crate::fixture::Engine;
 /// Double-quoted at the point of use so Oracle takes it verbatim.
 const NAMESPACE_PASSWORD: &str = "Scythe_Conformance1";
 
+/// The SQL dialect this driver's schema files are split under.
+const DIALECT: SqlDialect = SqlDialect::Oracle;
+
 #[derive(Debug, thiserror::Error)]
 pub enum OracleError {
     #[error("splitting the schema into statements: {0}")]
-    Split(#[source] UnterminatedRegion),
+    Split(#[source] super::split::SplitError),
     #[error("parsing the oracle:// URL: {0}")]
     Url(#[source] url::ParseError),
     #[error("creating the OCI environment: {0}")]
@@ -161,7 +163,7 @@ impl Executor for OracleExecutor {
         // trailing `;`, so the schema file is split and each terminator
         // dropped -- unlike Postgres's `batch_execute` or SQLite's
         // `execute_batch`, which take the file verbatim.
-        for statement in super::split_statements(schema_sql, &SqlDialect::Oracle).map_err(OracleError::Split)? {
+        for statement in super::split::split_statements(schema_sql, &DIALECT).map_err(OracleError::Split)? {
             let prepared = self.session.prepare(&statement).await.map_err(OracleError::Query)?;
             prepared.execute(()).await.map_err(OracleError::Query)?;
         }
@@ -227,5 +229,28 @@ impl Executor for OracleExecutor {
             observed.push(ObservedRow::new(columns));
         }
         Ok(observed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executors::split::{SplitError, split_statements};
+
+    #[test]
+    fn splits_plain_ddl_and_dml_at_semicolons() {
+        let statements = split_statements("CREATE TABLE a (id NUMBER);\nINSERT INTO a VALUES (1);\n", &DIALECT)
+            .expect("script splits");
+        assert_eq!(
+            statements,
+            vec!["CREATE TABLE a (id NUMBER)", "INSERT INTO a VALUES (1)"]
+        );
+    }
+
+    #[test]
+    fn rejects_a_plsql_unit_instead_of_sending_it_truncated() {
+        let error =
+            split_statements("CREATE PROCEDURE p AS BEGIN NULL; END;", &DIALECT).expect_err("PL/SQL is unsupported");
+        assert!(matches!(error, SplitError::Unsupported { line: 1, .. }));
     }
 }

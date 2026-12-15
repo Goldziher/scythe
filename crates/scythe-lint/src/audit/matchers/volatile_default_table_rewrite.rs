@@ -120,7 +120,7 @@ pub const NON_VOLATILE_FUNCTIONS: [&str; 24] = [
 ];
 
 /// The types whose columns get a `nextval(...)` default.
-const SERIAL_TYPES: [&str; 6] = ["serial", "serial2", "serial4", "serial8", "smallserial", "bigserial"];
+pub(crate) const SERIAL_TYPES: [&str; 6] = ["serial", "serial2", "serial4", "serial8", "smallserial", "bigserial"];
 
 /// The values of `matcher_args.mode`.
 pub const MODES: &[&str] = &[VOLATILE_MODE, UNKNOWN_VOLATILITY_MODE];
@@ -213,7 +213,8 @@ pub fn match_volatile_default_table_rewrite(ctx: &LintContext<'_>, args: &toml::
         return Vec::new();
     };
     let functions = Volatility::new(args, ctx.file.migration_settings());
-    if functions.volatile.is_empty() || ctx.file.empty_table_created_earlier(&alter.name) {
+    let silent_for_every_default = functions.volatile.is_empty() && !functions.rewrites_any_default();
+    if silent_for_every_default || ctx.file.empty_table_created_earlier(&alter.name) {
         return Vec::new();
     }
     let table = alter.name.to_string();
@@ -317,18 +318,18 @@ fn is_known_non_volatile(ctx: &LintContext<'_>, functions: &Volatility, call: &C
 }
 
 /// Whether `expr` is the literal `NULL`, a default that adds no value to store.
-fn is_null(expr: &Expr) -> bool {
+pub(crate) fn is_null(expr: &Expr) -> bool {
     matches!(expr, Expr::Value(value) if value.value == Value::Null)
 }
 
-fn default_of(column: &ColumnDef) -> Option<&Expr> {
+pub(crate) fn default_of(column: &ColumnDef) -> Option<&Expr> {
     column.options.iter().find_map(|option| match &option.option {
         ColumnOption::Default(expr) => Some(expr),
         _ => None,
     })
 }
 
-fn is_stored_generated(option: &ColumnOption) -> bool {
+pub(crate) fn is_stored_generated(option: &ColumnOption) -> bool {
     matches!(
         option,
         ColumnOption::Generated {
@@ -341,7 +342,7 @@ fn is_stored_generated(option: &ColumnOption) -> bool {
     )
 }
 
-fn is_identity(option: &ColumnOption) -> bool {
+pub(crate) fn is_identity(option: &ColumnOption) -> bool {
     matches!(
         option,
         ColumnOption::Generated {
@@ -758,6 +759,22 @@ mod tests {
     fn silent_without_a_function_list() {
         let sql = "ALTER TABLE events ADD COLUMN external_id uuid DEFAULT gen_random_uuid()";
         assert!(found_with(sql, &[]).is_empty());
+    }
+
+    #[test]
+    fn an_empty_function_list_does_not_silence_the_check_before_postgres_11() {
+        let sql = "ALTER TABLE events ADD COLUMN seen boolean NOT NULL DEFAULT false";
+        let mut no_functions = args(VOLATILE_MODE, &[], &[]);
+        no_functions.insert("functions".to_string(), strings(&[]));
+        for (major, expected) in [(10, 1), (11, 0)] {
+            let hits = run_last_with_settings(
+                match_volatile_default_table_rewrite,
+                sql,
+                &no_functions,
+                settings_with_pg(major),
+            );
+            assert_eq!(hits.len(), expected, "PostgreSQL {major}");
+        }
     }
 
     #[test]

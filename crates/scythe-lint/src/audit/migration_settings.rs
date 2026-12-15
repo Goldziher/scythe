@@ -46,6 +46,10 @@ impl PgVersion {
     /// transaction block, and has `REINDEX CONCURRENTLY`.
     pub const ENUM_ADD_VALUE_IN_TRANSACTION: u32 = 12;
 
+    /// The first version in which `ATTACH PARTITION` takes `SHARE UPDATE
+    /// EXCLUSIVE` on the parent table instead of `ACCESS EXCLUSIVE`.
+    pub const ATTACH_PARTITION_LIGHT_LOCK: u32 = 12;
+
     /// The first version that has `REINDEX CONCURRENTLY`.
     pub const REINDEX_CONCURRENTLY: u32 = 12;
 
@@ -105,8 +109,8 @@ pub struct MigrationSettings {
     /// Functions known to be `STABLE` or `IMMUTABLE`, added to the built-in list
     /// that `SC-MIG25` and `SC-MIG39` read. A name may be qualified
     /// (`public.tenant_slug`); names are compared case-insensitively on their
-    /// last segment, without the schema. An empty name, or one with whitespace,
-    /// is an error.
+    /// last segment, without the schema. An empty name, one with whitespace and
+    /// one with an empty dot-separated segment (`.name`, `a..b`, `name.`) is an error.
     #[serde(deserialize_with = "deserialize_stable_functions")]
     pub stable_functions: Vec<String>,
 }
@@ -167,7 +171,7 @@ where
 {
     let names = Vec::<String>::deserialize(deserializer)?;
     for name in &names {
-        if name.is_empty() || name.chars().any(char::is_whitespace) || stable_function_base_name(name).is_empty() {
+        if name.chars().any(char::is_whitespace) || name.split('.').any(str::is_empty) {
             return Err(serde::de::Error::custom(format!(
                 "stable_functions entry {name:?} is not a function name (expected a name such as \"tenant_slug\" or \"public.tenant_slug\", without whitespace)"
             )));
@@ -238,7 +242,17 @@ mod tests {
 
     #[test]
     fn an_empty_or_blank_stable_function_is_an_error_that_names_the_key() {
-        for entry in ["", " ", "tenant slug", " tenant_slug", "public.", ".tenant_slug "] {
+        for entry in [
+            "",
+            " ",
+            "tenant slug",
+            " tenant_slug",
+            "public.",
+            ".tenant_slug ",
+            ".tenant_slug",
+            "public..tenant_slug",
+            ".",
+        ] {
             let error = parse(&format!("stable_functions = [{entry:?}]\n"))
                 .unwrap_err()
                 .to_string();

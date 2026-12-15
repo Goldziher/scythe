@@ -302,7 +302,7 @@ impl FileContext {
                     .and_then(statement_text::incompatible_in_transaction),
                 lock_timeout: machine.lock_timeout(),
                 locks: if postgres && !inert {
-                    statement_text::statement_locks(view, text)
+                    statement_text::statement_locks(view, text, options.migration.pg_version)
                 } else {
                     Vec::new()
                 },

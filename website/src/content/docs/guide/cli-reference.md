@@ -359,14 +359,14 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 | `--lock-timeout <SECS>` | `30` | How long to wait for the lock held by another runner |
 | `--dry-run` | false | `apply` and `baseline` only: print the plan, change nothing |
 | `--audit` | false | `apply` only: run `scythe audit` over the pending files first and exit 2 on error-severity findings |
-| `--allow-out-of-order` | false | `apply` and `verify`: accept a pending file that sorts before the latest applied one; `baseline --from`: accept a gap in the imported history |
+| `--allow-out-of-order` | false | `apply` and `verify`: accept a pending file that sorts before the latest applied one; `baseline --from`: accept a gap in the imported history (the gap files stay pending, so `apply` and `verify` need the flag too) |
 | `--format <FORMAT>` | `human` | `status` only: `human` or `json` |
 | `--check` | false | `status` only: after printing, exit 3 when a file is pending or changed or a recorded version has no file |
-| `--from <TOOL[=TABLE]>` | (none) | `baseline` only, PostgreSQL only: import another tool's history (`node-pg-migrate`, or `node-pg-migrate=schema.table` for a table other than `pgmigrations`); a recorded name matches the file whose name minus `.up.sql` (or else `.sql`) equals it; cannot be combined with `VERSION`; `--dry-run` reads without the lock |
+| `--from <TOOL[=TABLE]>` | (none) | `baseline` only, PostgreSQL only: import another tool's history (`node-pg-migrate`, or `node-pg-migrate=schema.table` for a table other than `pgmigrations`); a recorded name matches the file whose name minus `.up.sql` (or else `.sql`) equals it; cannot be combined with `VERSION`; `--dry-run` reads without the lock; stop the other tool first, its lock is not honoured; the history relation must be a table |
 | `VERSION` | (every pending file) | `baseline` only: last migration file name to record |
 
 - `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
-- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors; `baseline --from` also exits 2 for a recorded name without a file, a gap in the imported history or two files with one name once `.up.sql` / `.sql` is dropped. `status --check` exits 3 when the files and the history differ. A failed migration exits 1.
+- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors; `baseline --from` also exits 2 for a recorded name without a file, a gap in the imported history or two files with one name once `.up.sql` / `.sql` is dropped; for a recorded name whose file was deleted or squashed away, record the files that exist with `baseline <version>` instead. `status --check` exits 3 when the files and the history differ. A failed migration exits 1.
 - PostgreSQL connections follow `sslmode` and `sslrootcert` (see [PostgreSQL TLS](#postgresql-tls)); with no URL from any source, `PGHOST` or `PGDATABASE` selects the libpq variables.
 
 `scythe migrate [sqlc_config]` (default `sqlc.yaml`, v1 or v2) converts query annotations from sqlc format to scythe format and generates a `scythe.toml`.
@@ -385,7 +385,7 @@ scythe audit [OPTIONS] [files...]
 | `--format` | `human` | Output format: `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0. Besides the default rules it lists the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
 | `--explain <RULE_ID>` | -- | Print the description and CWE refs for a rule by id, then exit 0. Accepts the ids `--list-rules` shows |
-| `--explain-locks` | false | Print the lock each DDL statement of the explicit PostgreSQL file(s) takes, what it blocks and whether it rewrites the table, then exit 0 (see [Reading the lock of a statement](/scythe/guide/audit/#reading-the-lock-of-a-statement)). Runs no rule; conflicts with `--list-rules`, `--explain` and `--cluster-scope` |
+| `--explain-locks` | false | Print the lock each DDL statement of the explicit PostgreSQL file(s) takes, what it blocks and whether it rewrites the table, then exit 0 (see [Reading the lock of a statement](/scythe/guide/audit/#reading-the-lock-of-a-statement)). Runs no rule; text only, so it conflicts with `--list-rules`, `--explain`, `--cluster-scope`, `--severity`, `--exit-zero` and `--ignore-suppressions`, and rejects a `--format` other than `human`. A statement the parser rejects is named on standard error with its file and line and the exit status is non-zero |
 | `--severity <LEVEL>` | -- | Drop findings below this severity (`off`, `warn`, `error`) |
 | `--exit-zero` | false | Exit 0 even if error-severity findings are present (advisory CI gate) |
 | `-o, --output <PATH>` | (stdout) | Write reporter output to a file instead of stdout |
@@ -480,16 +480,26 @@ Every command that connects to PostgreSQL (`check --database-url`, `inspect`, `s
 | `sslmode` | Behavior |
 |-----------|----------|
 | `disable` | Plain text only |
-| `prefer` (default) | Try TLS; fall back to plain text if the server refuses it or the TLS handshake fails (a rejected login is not retried); the certificate is not checked |
-| `require` | TLS only; the certificate is not checked |
+| `allow` | Plain text first; retry with TLS only if the server answers the plain connection with an error (a connection that cannot be opened is not retried); the certificate is not checked |
+| `prefer` (default) | Try TLS; fall back to plain text if the server refuses it, the TLS handshake fails or the server answers the encrypted connection with an error (for example a `pg_hba.conf` that rejects TLS), as libpq does; the certificate is not checked |
+| `require` | TLS only; the certificate is not checked, unless a root certificate file exists (see below), then the chain is verified as in `verify-ca` |
 | `verify-ca` | TLS only; the certificate chain must lead to a trusted root |
 | `verify-full` | TLS only; the chain must be trusted and the certificate must name the host |
 
-`verify-ca` and `verify-full` trust the root certificates of `sslrootcert=<path>` (a PEM file), else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; when none exists the connection fails and names these options. `sslrootcert=system` trusts the bundled Mozilla web PKI roots instead, not the operating system store. `disable`, `prefer` and `require` ignore `sslrootcert`. In a URL, percent-encode the path (`?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem`).
+`verify-ca` and `verify-full` trust the root certificates of `sslrootcert=<path>` (a PEM file), else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; when none exists the connection fails and names these options. `sslrootcert=system` trusts the bundled Mozilla web PKI roots instead, not the operating system store. `require` verifies the chain, without the host name, when `sslrootcert`, `$PGSSLROOTCERT` or `~/.postgresql/root.crt` names a file that exists, and checks nothing otherwise, as libpq does; `disable`, `allow` and `prefer` ignore `sslrootcert`. `sslrootcert=system` is an error with any `sslmode` but `verify-full`, as in libpq 16. In a URL, percent-encode the path (`?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem`).
+
+A server error on the encrypted connection is retried in plain text under `prefer` only when the TLS handshake had completed, so a server without TLS sees one login attempt, not two.
 
 A host list made only of Unix sockets (`host=/var/run/postgresql`) never uses TLS, whatever the `sslmode`. A socket mixed into a TCP list under `require`, `verify-ca` or `verify-full` fails closed and the next host is tried. Under `prefer`, the plain-text retry follows the error of the last host tried. `verify-full` with a `hostaddr` but no `host` fails, as in libpq, because there is no name to verify; an empty host in a list (`host=,db`, `PGHOST=a,,b`) is an error.
 
 The libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` are defaults for every keyword the connection string leaves unset; the string wins over them, also for a URL from `--database-url` or `$DATABASE_URL`. When `inspect`, `snapshot` or `migrate` (PostgreSQL) finds no URL in the flag, `$DATABASE_URL`, `$SCYTHE_DATABASE_URL` or `[inspect].database_url`, and `PGHOST` or `PGDATABASE` is set, the connection is built from them alone. `PGDATABASE` without `PGHOST` connects to `localhost` over TCP; libpq would use its default Unix socket. Error messages name the host, port, database and user and do not print the connection string.
+
+Differences from libpq:
+
+- Certificates are checked by rustls and `webpki`, which are stricter than OpenSSL. A self-signed certificate with `CA:TRUE` is rejected as a server certificate even when it is the trusted root (`CaUsedAsEndEntity`): use a separate CA and server certificate. Under `verify-full` a certificate with no subject alternative name is rejected: the common name is not consulted.
+- `~/.postgresql/root.crt` is looked up in `$HOME`, else `$USERPROFILE`, on every platform; libpq on Windows reads `%APPDATA%\postgresql\root.crt`.
+- Without `PGHOST` and a `host`, `PGDATABASE` connects to `localhost` over TCP; libpq uses its default Unix socket. Set `PGHOST=/var/run/postgresql` (or the socket directory) to use a socket.
+- Client certificates (`sslcert`, `sslkey`), `sslcrl` and `sslpassword` are not supported.
 
 ## Exit Codes
 

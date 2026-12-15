@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:d09034bb02d7c92f7285974eb293995260efeb4e62008ea1aae871f5262f38e9
-Source-Hash: blake3:1767b990409c8dccd714e53efa8a282dd0e560d96fe2d2f21ad57e410cc7b552
+Content-Hash: blake3:50a971863c1b7380a263b66b015dddef9428ff4dd24bfb11be4207f1a56a5acc
+Source-Hash: blake3:c4d7668d458879d7bc626e41d7882c4b25f80ba5b792e69742386fd7ad719915
 Schema-Version: v1
 -->
 
@@ -94,9 +94,9 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
 | `--from node-pg-migrate[=schema.table]` | migrate baseline | Import node-pg-migrate's history table (PostgreSQL only); the run order must hold only up files (`migration_format = "updown"` or an `*.up.sql` glob) |
-| `--allow-out-of-order` | migrate baseline (with `--from`) | Import a history that has gaps instead of exiting 2 |
+| `--allow-out-of-order` | migrate baseline (with `--from`) | Import a history that has gaps instead of exiting 2; the gap files stay pending, so `apply` and `verify` need `--allow-out-of-order` too. A recorded name without a file always exits 2: use `baseline <version>` |
 | `--check` | migrate status | Exit 3 when a file is pending or changed or a recorded version has no file |
-| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL without TLS, MySQL, or a SQLite file) |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL, MySQL, or a SQLite file; PostgreSQL TLS follows `sslmode`) |
 | `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |

@@ -168,9 +168,13 @@ enum Commands {
         explain: Option<String>,
         /// Print the lock each DDL statement of the explicit SQL file(s) takes,
         /// what it blocks and whether it rewrites the table, then exit 0
-        /// (PostgreSQL; honours `[audit] migration_transaction` and
-        /// `[audit.migration]` of the config)
-        #[arg(long, conflicts_with_all = ["list_rules", "explain", "cluster_scope"])]
+        /// (PostgreSQL; text only, so `--format` other than human, `--severity`,
+        /// `--exit-zero` and `--ignore-suppressions` are rejected; honours
+        /// `[audit] migration_transaction` and `[audit.migration]` of the config)
+        #[arg(
+            long,
+            conflicts_with_all = ["list_rules", "explain", "cluster_scope", "severity", "exit_zero", "ignore_suppressions"]
+        )]
         explain_locks: bool,
         /// Drop findings below this severity (off|warn|error)
         #[arg(long, value_name = "LEVEL")]
@@ -366,8 +370,9 @@ enum MigrateCommand {
     /// Record existing migration files as applied without running them, for a
     /// database already migrated by another tool. With --from, record the
     /// files that tool's history names instead (PostgreSQL only); exits 2
-    /// without recording when a recorded name has no file or the history
-    /// has a gap.
+    /// without recording when a recorded name has no file (record the files
+    /// that exist with `baseline <version>` instead) or the history has a
+    /// gap. Stop the other tool while it runs: its lock is not honoured.
     Baseline {
         #[command(flatten)]
         target: MigrateTarget,
@@ -385,7 +390,9 @@ enum MigrateCommand {
         )]
         from: Option<commands::migrate_run::HistorySource>,
         /// With --from, import the history even when a file is not recorded
-        /// but a later one is
+        /// but a later one is. The skipped files stay pending, so `apply` and
+        /// `verify` need --allow-out-of-order too (or record them with
+        /// `baseline <version>`)
         #[arg(long, requires = "from")]
         allow_out_of_order: bool,
         /// Print what would be recorded without recording it

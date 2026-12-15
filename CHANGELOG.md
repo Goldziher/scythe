@@ -10,32 +10,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `scythe migrate baseline --from node-pg-migrate[=schema.table]` adopts a PostgreSQL database that node-pg-migrate
-  migrated: it reads the tool's history table (`pgmigrations` in the current schema by default) and records the
-  matching files, matched by file name without `.up.sql` / `.sql`, as baselined. It exits 2 and records nothing
-  when a recorded name has no file, the history has a gap (`--allow-out-of-order` accepts the gap), an applied
-  file changed or two files share a name once the suffix is dropped; it skips files scythe already recorded, and
-  works with `--dry-run`. A `*.down.sql` file in the run order is reported with a hint to use
-  `migration_format = "updown"` or an `*.up.sql` glob. It cannot be combined with a file name and is refused up front on MySQL and SQLite.
+  migrated: it reads the tool's history table (`pgmigrations` in the current schema by default; it must be a
+  table) and records the matching files, matched by file name without `.up.sql` / `.sql`, as baselined. It exits 2
+  and records nothing when a recorded name has no file (record the files that exist with `baseline <version>`
+  instead), the history has a gap, an applied file changed or two files share a name once the suffix is dropped.
+  `--allow-out-of-order` accepts a gap, but the gap files stay pending, so `apply` and `verify` need
+  `--allow-out-of-order` too (or `baseline <version>`). It skips files scythe already recorded, works with
+  `--dry-run`, and does not honour the other tool's lock, so stop that tool first. A `*.down.sql` file in the run
+  order is reported with a hint to use `migration_format = "updown"` or an `*.up.sql` glob. It cannot be combined
+  with a file name and is refused up front on MySQL and SQLite.
 - `scythe migrate status --check` exits 3 after printing when a file is pending or changed or a recorded
   version has no file, with `--format json` as well.
-- PostgreSQL connections support TLS (rustls). `sslmode` follows libpq: `disable`, `prefer` (the default: TLS
-  is attempted and the connection falls back to plain text if the server refuses it or the handshake fails;
-  a rejected login is not retried, and with several hosts the retry follows the last host's error),
-  `require` (encrypted, certificate not checked), `verify-ca` (chain checked) and `verify-full` (chain and
+- PostgreSQL connections support TLS (rustls). `sslmode` follows libpq: `disable`, `allow` (plain text first,
+  TLS if the server answers the plain connection with an error), `prefer` (the default: TLS
+  is attempted and the connection falls back to plain text if the server refuses it, the handshake fails or
+  the server answers the encrypted connection with an error; with several hosts the retry follows the last
+  host's error), `require` (encrypted; the certificate is not checked unless a root certificate file exists,
+  then the chain is verified as in `verify-ca`), `verify-ca` (chain checked) and `verify-full` (chain and
   host name checked; a `hostaddr` without a `host` fails, as in libpq). A host list made only of Unix
   sockets never uses TLS, whatever the `sslmode`; a socket mixed into a TCP list under `require` or a
   `verify-*` mode fails closed and the next host is tried. An empty host in a list (`host=,db`,
   `PGHOST=a,,b`) is an error. `verify-ca` and `verify-full` take their roots from
   `sslrootcert=<PEM file>`, else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`, and fail when none
-  exists; `sslrootcert=system` selects the bundled Mozilla web PKI roots, not the operating system store.
-  Other modes ignore `sslrootcert`. `scythe inspect`, `scythe snapshot`,
+  exists; `sslrootcert=system` selects the bundled Mozilla web PKI roots, not the operating system store, and
+  is an error with any `sslmode` but `verify-full`, as in libpq 16. `disable`, `allow` and `prefer` ignore
+  `sslrootcert`. rustls is stricter than OpenSSL: a `CA:TRUE` server certificate and, under `verify-full`, a
+  certificate without a subject alternative name are rejected; `~/.postgresql/root.crt` is read from `$HOME`,
+  else `$USERPROFILE`, not `%APPDATA%`. `scythe inspect`, `scythe snapshot`,
   `scythe check --database-url` and `scythe migrate` share one connect path, and `scythe migrate` no longer
   rejects `sslmode=require|verify-ca|verify-full`.
 - PostgreSQL commands (`inspect`, `snapshot`, `migrate`, `check --database-url`) read the libpq variables
   `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` as defaults for
   every keyword the connection string leaves unset, also a URL from `--database-url` or `$DATABASE_URL`. With no database URL from the flag, `$DATABASE_URL`,
   `$SCYTHE_DATABASE_URL` or `[inspect].database_url`, they build the connection when `PGHOST` or `PGDATABASE`
-  is set; `PGDATABASE` alone connects to `localhost` over TCP, where libpq would use its default socket.
+  is set; `PGDATABASE` alone connects to `localhost` over TCP, where libpq would use its default socket. A
+  `hostaddr` without a `host` takes the host name from `PGHOST`.
 - `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
   by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
   is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with
@@ -593,15 +602,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     connection sets `lock_timeout`.
   - `stable_functions = [...]` adds functions to the non-volatile list that SC-MIG25 and SC-MIG39 read,
     by name, whatever the schema and case; a qualified name (`public.tenant_slug`) matches on its
-    last segment, and an empty name or one with whitespace is an error naming the key.
+    last segment, and an empty name, one with whitespace and one with an empty dot-separated segment
+    (`.name`, `a..b`) is an error naming the key.
 - `scythe audit --explain-locks <files>` lists the lock each DDL statement of PostgreSQL files takes,
   what it blocks and whether it rewrites the table, without running any rule (issue #344). It reads each
   file with the `migration_format` of its `[[sql]]` block, as the audit does, and `ADD COLUMN` without a
-  default, generated or identity clause reports no rewrite. Findings
+  default, generated or identity clause reports no rewrite. It prints a report only: `--format` other than
+  `human`, `--severity`, `--exit-zero` and `--ignore-suppressions` are rejected. A statement the parser
+  rejects is reported on standard error with its file and line, and the exit status is non-zero, because its
+  locks are missing from the report. Findings
   of the migration rules in `--format json` and `--format sarif` carry `lock_mode`, `lock_blocks` and
   `table_rewrite` as `properties`, and a rule message can use `{lock}` and `{blocks}` for any statement
   the lock table knows. `scythe_lint::Finding` has a new `properties` field, and `StatementLock` a new
-  `rewrite` field.
+  `rewrite` field (a breaking change for code that builds either), and `scythe_lint::locks_of` takes the
+  `PgVersion` the locks are computed for.
+- `--explain-locks` follows `[audit.migration] pg_version`: before PostgreSQL 11 an `ADD COLUMN` with a
+  non-`NULL` default is reported as rewriting the table, a literal default is `no rewrite` from 11 on, a stored
+  generated, identity or `serial` column always rewrites, and before PostgreSQL 12 `ATTACH PARTITION` locks the
+  parent `ACCESS EXCLUSIVE`.
 
 ### Changed
 
@@ -982,6 +1000,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The conformance suite's MySQL, SQL Server and Oracle drivers no longer send a truncated statement for a schema
+  they cannot split at `;`. SQL Server schemas are split into batches at lines holding only `GO`; a MySQL
+  `DELIMITER` directive and an Oracle PL/SQL unit (`CREATE [OR REPLACE] PROCEDURE`, `FUNCTION`, `PACKAGE`,
+  `TRIGGER`, `TYPE BODY`, `DECLARE` and `BEGIN` blocks) fail with an error naming the line, since those drivers
+  run plain DDL and DML only.
 - A `DO E'...'` escape-string body is recognised as a maintenance statement (`SC-PARSE04` in audit, skipped in
   schema loading), and a maintenance statement behind a nested block comment
   (`/* a /* b */ c */ REINDEX ...`) is skipped in schema loading instead of failing it. In `scythe lint`, an

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-use super::adopt::HistorySource;
+use super::adopt::{ForeignTable, HistorySource};
 use super::engine::{
     Engine, elapsed_millis, not_recorded, open_transaction_error, quote_ident, split_table, statement_error,
 };
@@ -184,23 +184,38 @@ impl Engine for Session {
                 )
             })?,
         };
-        let qualified = format!("{}.{}", quote_ident(&schema, '"'), quote_ident(&table.name, '"'));
-        let exists = self
+        let table = ForeignTable {
+            schema: Some(schema),
+            name: table.name.clone(),
+        };
+        let qualified = table.quoted();
+        let relkind = self
             .client
-            .query_one("SELECT to_regclass($1::text) IS NOT NULL", &[&qualified])
+            .query_one(
+                "SELECT (SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1::text))",
+                &[&qualified],
+            )
             .await
             .map_err(|error| format!("failed to look up {} history table {qualified}: {error}", source.tool()))?
-            .get::<_, bool>(0);
-        if !exists {
+            .get::<_, Option<String>>(0);
+        let Some(relkind) = relkind else {
             return Err(format!(
                 "{} history table {qualified} does not exist; name the right table with --from {}=schema.table",
                 source.tool(),
                 source.tool()
             ));
+        };
+        if !matches!(relkind.as_str(), "r" | "p") {
+            return Err(format!(
+                "{} history relation {qualified} is {}, not a table; name the right table with --from {}=schema.table",
+                source.tool(),
+                relation_kind(&relkind),
+                source.tool()
+            ));
         }
         let rows = self
             .client
-            .query(&source.names_query(&qualified), &[])
+            .query(&source.names_query(&table), &[])
             .await
             .map_err(|error| format!("failed to read {} history table {qualified}: {error}", source.tool()))?;
         rows.iter()
@@ -342,6 +357,19 @@ async fn qualify_table(client: &Client, table: &str) -> Result<String, String> {
     Ok(format!("{}.{}", quote_ident(&schema, '"'), quote_ident(&name, '"')))
 }
 
+// `pg_class.relkind` as the phrase an error names the relation with.
+fn relation_kind(relkind: &str) -> &'static str {
+    match relkind {
+        "v" => "a view",
+        "m" => "a materialized view",
+        "S" => "a sequence",
+        "i" | "I" => "an index",
+        "f" => "a foreign table",
+        "c" => "a composite type",
+        _ => "another kind of relation",
+    }
+}
+
 // The first schema of `search_path` that exists; an error when there is none.
 async fn current_schema(client: &Client) -> Result<String, String> {
     let current: Option<String> = client
@@ -373,5 +401,19 @@ mod tests {
     fn an_unrepresentable_lock_timeout_has_no_deadline() {
         assert!(lock_deadline(Duration::from_secs(30)).is_some());
         assert!(lock_deadline(Duration::MAX).is_none());
+    }
+
+    #[test]
+    fn relation_kinds_are_named_for_the_error() {
+        for (relkind, expected) in [
+            ("v", "a view"),
+            ("m", "a materialized view"),
+            ("S", "a sequence"),
+            ("i", "an index"),
+            ("f", "a foreign table"),
+            ("t", "another kind of relation"),
+        ] {
+            assert_eq!(relation_kind(relkind), expected, "{relkind}");
+        }
     }
 }

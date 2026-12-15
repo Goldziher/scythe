@@ -299,8 +299,8 @@ PostgreSQL manual (Explicit Locking, and the notes of each command). Reads (`ACC
 (SC-MIG32). `LOCK TABLE … NOWAIT` never waits, so SC-MIG20 does not report it, while SC-MIG32 still does:
 it holds the lock until the transaction ends. Storage-parameter changes
 (`SET (…)`), `ANALYZE` and `VACUUM` without `FULL` are not modelled and never reported. The table describes
-the supported PostgreSQL versions, so `ATTACH PARTITION` is `SHARE UPDATE EXCLUSIVE` on the parent as on
-PostgreSQL 12 and later.
+PostgreSQL 12 and later; with `[audit.migration] pg_version` below 12, `ATTACH PARTITION` is `ACCESS EXCLUSIVE` on the
+parent.
 
 SC-MIG20 fires on the first statement of a transaction (or, outside one, of a session) that takes
 `SHARE UPDATE EXCLUSIVE` or a stronger lock on a table the file did not create, when no `lock_timeout` is in
@@ -320,8 +320,11 @@ the rule off for such a project with `[lint.rules] SC-MIG20 = "off"`.
 PostgreSQL files, without running any rule: file and line, the operation, the table or index it locks,
 the lock mode, what the mode blocks, and whether the statement rewrites the table. It honours
 `[audit] migration_transaction`, reads each file with the `migration_format` of the `[[sql]]` block that
-lists it (so a goose or dbmate down section is not listed), ignores `--format`, and exits 0 when the files
-could be read.
+lists it (so a goose or dbmate down section is not listed), and follows `[audit.migration] pg_version`. It has
+no machine-readable form: `--format` other than `human`, `--severity`, `--exit-zero` and
+`--ignore-suppressions` are rejected. It exits 0 when the files could be read and parsed; a statement the
+parser rejects is named on standard error with its file and line, and the exit status is non-zero, because
+the report lacks its locks.
 
 ```text
 migration.sql:1  ALTER TABLE ... ADD COLUMN        accounts  ACCESS EXCLUSIVE        blocks reads and writes                                    no rewrite
@@ -330,8 +333,10 @@ migration.sql:3  CREATE INDEX                      accounts  SHARE UPDATE EXCLUS
 ```
 
 The rewrite column is `rewrites the table` for `VACUUM FULL`, `CLUSTER`, `SET TABLESPACE`, `SET LOGGED` and
-`SET UNLOGGED`; `rewrite depends on the change` for `ADD COLUMN` with a default, a generated or identity column, or a `serial` type (a
-volatile default, a stored generated column) and `ALTER COLUMN … TYPE` (a type that is not binary coercible); and `no rewrite` for the rest.
+`SET UNLOGGED`; `rewrites the table` also for `ADD COLUMN` with a stored generated, identity or `serial` column, and, with
+`pg_version` below 11, with any non-`NULL` default; `rewrite depends on the change` for `ADD COLUMN` with a
+non-constant default on PostgreSQL 11 and later (a volatile function) and `ALTER COLUMN … TYPE` (a type that is not
+binary coercible); and `no rewrite` for the rest, including a literal default on PostgreSQL 11 and later.
 
 The findings of the migration rules carry the same facts. In `--format json` each carries a
 `properties` object, and in `--format sarif` the result's `properties` has the same keys:
@@ -363,10 +368,10 @@ An unknown key, a value of the wrong type or a `pg_version` outside 9 to 99 is a
 | Key | Effect |
 |-----|--------|
 | `pg_version` below 11 | `ADD COLUMN … DEFAULT <expr>` rewrites the table whatever the expression, so SC-MIG25 reports every default except `NULL`, and SC-MIG39 has nothing left to report |
-| `pg_version` below 12 | `ALTER TYPE … ADD VALUE` inside a transaction block is an error, so SC-MIG26 reports it; `REINDEX CONCURRENTLY` does not exist, so SC-MIG29 stays silent |
+| `pg_version` below 12 | `ALTER TYPE … ADD VALUE` inside a transaction block is an error, so SC-MIG26 reports it; `REINDEX CONCURRENTLY` does not exist, so SC-MIG29 stays silent; `ATTACH PARTITION` locks the parent `ACCESS EXCLUSIVE` in the `--explain-locks` report |
 | `pg_version` below 14 | `DETACH PARTITION … CONCURRENTLY` does not exist, so SC-MIG31 stays silent |
 | `lock_timeout_set_externally = true` | SC-MIG20 stays silent: the timeout is not in the files |
-| `stable_functions` | the functions are added to the built-in non-volatile list that SC-MIG25 and SC-MIG39 read, by name, which may be qualified (`public.tenant_slug`): the last segment is compared, whatever the schema and without regard to case; an empty name or one with whitespace is an error; SC-MIG39 no longer reports them and SC-MIG25 no longer reports them as volatile |
+| `stable_functions` | the functions are added to the built-in non-volatile list that SC-MIG25 and SC-MIG39 read, by name, which may be qualified (`public.tenant_slug`): the last segment is compared, whatever the schema and without regard to case; an empty name, one with whitespace and one with an empty dot-separated segment (`.name`, `a..b`) is an error; SC-MIG39 no longer reports them and SC-MIG25 no longer reports them as volatile |
 
 This `pg_version` is the version of the server the migrations run on. It is not the `--pg-version`
 flag, which only picks the parser grammar of `--cluster-scope`.

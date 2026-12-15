@@ -10,6 +10,11 @@
 //!   (no `sslmode`) whose host is `localhost`, and `$SCYTHE_TEST_TLS_ROOT_CERT`, the PEM
 //!   file of the private CA that signed the server certificate. The certificate must
 //!   name `localhost` and not `127.0.0.1`: the wrong-host tests connect to `127.0.0.1`.
+//! - Wrong-CA test: `$SCYTHE_TEST_TLS_WRONG_ROOT_CERT`, the PEM file of a CA that did not sign
+//!   the server certificate.
+//! - `pg_hba.conf` tests: the TLS server rejects TLS for the role `plainonly` and plain text
+//!   for the role `tlsonly` (both trusted otherwise, no password), as they decide
+//!   what `prefer` and `allow` retry.
 //! - Unix socket tests: `$SCYTHE_TEST_SOCKET_DIR`, the directory of the server's socket;
 //!   `$SCYTHE_TEST_SOCKET_PORT` (default 5432) names the socket file, and the role and
 //!   database are `postgres`.
@@ -55,6 +60,13 @@ fn percent_encode(text: &str) -> String {
 fn verifying(base: &str, mode: &str) -> String {
     let root = percent_encode(&required_env("SCYTHE_TEST_TLS_ROOT_CERT"));
     with_param(base, &format!("sslmode={mode}&sslrootcert={root}"))
+}
+
+/// `base` with the user name replaced and no password.
+fn with_user(base: &str, user: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("a URL");
+    let (_, host) = rest.split_once('@').expect("a URL with a user");
+    format!("{scheme}://{user}@{host}")
 }
 
 /// The TLS URL pointed at the loopback address, which the certificate does not name.
@@ -164,8 +176,8 @@ async fn should_verify_the_certificate_with_sslmode_verify_ca() {
 
 #[tokio::test]
 #[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
-async fn should_refuse_a_private_ca_with_sslmode_verify_ca_and_the_bundled_roots() {
-    let message = refusal(&with_param(&tls_url(), "sslmode=verify-ca&sslrootcert=system")).await;
+async fn should_refuse_a_private_ca_with_sslmode_verify_full_and_the_bundled_roots() {
+    let message = refusal(&with_param(&tls_url(), "sslmode=verify-full&sslrootcert=system")).await;
 
     assert!(message.contains("UnknownIssuer"), "{message}");
 }
@@ -187,6 +199,95 @@ async fn should_accept_the_wrong_host_with_sslmode_verify_ca() {
     assert!(is_encrypted(&connection).await);
 }
 
+const TLS_REJECTED_ROLE: &str = "plainonly";
+const PLAIN_REJECTED_ROLE: &str = "tlsonly";
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_retry_in_plain_text_with_sslmode_prefer_when_the_server_rejects_the_tls_connection() {
+    let connection = with_param(&with_user(&tls_url(), TLS_REJECTED_ROLE), "sslmode=prefer");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(!is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_use_tls_with_sslmode_prefer_when_the_server_rejects_plain_text() {
+    let connection = with_param(&with_user(&tls_url(), PLAIN_REJECTED_ROLE), "sslmode=prefer");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_not_retry_in_plain_text_with_sslmode_require_when_the_server_rejects_tls() {
+    let message = refusal(&with_param(
+        &with_user(&tls_url(), TLS_REJECTED_ROLE),
+        "sslmode=require",
+    ))
+    .await;
+
+    assert!(message.contains("pg_hba.conf rejects connection"), "{message}");
+}
+
+#[tokio::test]
+async fn should_connect_in_plain_text_with_sslmode_allow_to_a_server_without_tls() {
+    let connection = with_param(&url(), "sslmode=allow");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(!is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_stay_in_plain_text_with_sslmode_allow_when_the_server_accepts_it() {
+    let connection = with_param(&with_user(&tls_url(), TLS_REJECTED_ROLE), "sslmode=allow");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(!is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_retry_with_tls_with_sslmode_allow_when_the_server_rejects_plain_text() {
+    let connection = with_param(&with_user(&tls_url(), PLAIN_REJECTED_ROLE), "sslmode=allow");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_ROOT_CERT"]
+async fn should_verify_the_chain_with_sslmode_require_when_the_root_certificate_is_the_right_one() {
+    let connection = verifying(&tls_url_by_address(), "require");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_WRONG_ROOT_CERT"]
+async fn should_refuse_a_certificate_from_another_ca_with_sslmode_require_and_a_root_certificate() {
+    let root = percent_encode(&required_env("SCYTHE_TEST_TLS_WRONG_ROOT_CERT"));
+    let message = refusal(&with_param(&tls_url(), &format!("sslmode=require&sslrootcert={root}"))).await;
+
+    assert!(message.contains("UnknownIssuer"), "{message}");
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_not_verify_with_sslmode_require_when_the_root_certificate_file_does_not_exist() {
+    let connection = with_param(
+        &tls_url(),
+        "sslmode=require&sslrootcert=%2Fnonexistent%2Fscythe-root.pem",
+    );
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(is_encrypted(&connection).await);
+}
+
 fn socket_connection(mode: &str) -> String {
     let dir = required_env("SCYTHE_TEST_SOCKET_DIR");
     let port = std::env::var("SCYTHE_TEST_SOCKET_PORT").unwrap_or_else(|_| "5432".to_string());
@@ -196,7 +297,7 @@ fn socket_connection(mode: &str) -> String {
 #[tokio::test]
 #[ignore = "needs SCYTHE_TEST_SOCKET_DIR"]
 async fn should_connect_over_a_unix_socket_in_plain_text_with_every_sslmode() {
-    for mode in ["disable", "prefer", "require"] {
+    for mode in ["disable", "allow", "prefer", "require"] {
         let connection = socket_connection(mode);
 
         assert_eq!(answer(&connection).await, 1, "{mode}");

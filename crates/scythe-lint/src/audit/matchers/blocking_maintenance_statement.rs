@@ -140,7 +140,7 @@ fn statement_locks<'a>(ctx: &LintContext<'a>) -> Cow<'a, [StatementLock]> {
     if ctx.file.state().is_some() {
         Cow::Borrowed(ctx.file.locks())
     } else {
-        Cow::Owned(locks_of(ctx.stmt))
+        Cow::Owned(locks_of(ctx.stmt, ctx.file.migration_settings().pg_version))
     }
 }
 
@@ -154,17 +154,8 @@ fn hits(scope: StatementScope<'_>, locks: &[StatementLock], kinds: &[Kind]) -> V
                 .any(|kind| kind.has_safer_form(pg_version) && kind.matches(lock))
         })
         .filter(|lock| !scope.lock_target_created_earlier(&lock.target))
-        .map(hit)
+        .map(StatementLock::hit)
         .collect()
-}
-
-fn hit(lock: &StatementLock) -> MatcherHit {
-    let mut hit = MatcherHit::with_binding("statement", lock.operation);
-    hit.bindings.insert("target".to_string(), lock.target.name());
-    hit.bindings.insert("lock".to_string(), lock.mode.as_str().to_string());
-    hit.bindings
-        .insert("blocks".to_string(), lock.mode.blocks().to_string());
-    hit
 }
 
 #[cfg(test)]

@@ -302,9 +302,14 @@ reads the history without taking the lock.
 
 The command exits 2 and records nothing when:
 
-- a recorded name has no matching file (it is named);
+- a recorded name has no matching file (it is named), for example after migrations were
+  deleted or squashed. `--from` has no override for this: record the files that exist with
+  `baseline <version>` instead;
 - a file is not recorded but a later file is, so the imported set is not a prefix of the
-  file order (the files are named). `--allow-out-of-order` imports such a history anyway;
+  file order (the files are named). `--allow-out-of-order` imports such a history anyway,
+  but the skipped files stay pending and sort before recorded ones, so `apply` and `verify`
+  exit 2 and `status --check` exits 3 until they run with `--allow-out-of-order` too (or the
+  skipped files are recorded with `baseline <version>`);
 - a file scythe already recorded has changed since, as for any `baseline`;
 - two configured files share a stem (`0001_users.up.sql` and `0001_users.sql`), since a
   recorded name could mean either. Both are named. This covers every configured file, also
@@ -316,7 +321,11 @@ exits 0, and a history table with no rows also exits 0 with its own message. `--
 cannot be combined with a file name, and it works on PostgreSQL only: on a MySQL or SQLite
 block it exits 1 with an error before connecting. The table name is quoted exactly as
 given, so it may hold quotes, spaces and semicolons, but a `.` in it cannot be written
-because the first `.` separates the schema.
+because the first `.` separates the schema. The relation must be a table or partitioned
+table; a view or sequence of that name is an error.
+
+Stop the other tool while the import runs: scythe takes its own migration lock, which the
+other tool does not honour, so a migration it runs in between is not seen.
 
 ## CI
 
@@ -330,11 +339,12 @@ Use `apply --audit` to review the pending migrations in the same step, or run
 
 ## Limits
 
-- PostgreSQL connections use TLS as `sslmode` asks: `prefer` (the default) tries TLS and falls
-  back to plain text (also when the TLS handshake fails; with several hosts the last host's error decides), `require` encrypts without checking the
-  certificate, `verify-ca` checks the certificate chain and `verify-full` also checks the host name.
-  Those two trust `sslrootcert=<PEM file>`, else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`;
-  `sslrootcert=system` selects the bundled Mozilla web PKI roots, not the operating system store. A host
+- PostgreSQL connections use TLS as `sslmode` asks: `allow` connects in plain text and retries with TLS
+  if the server rejects it, `prefer` (the default) tries TLS and falls
+  back to plain text (also when the TLS handshake fails or the server answers the encrypted connection with an error; with several hosts the last host's error decides), `require` encrypts without checking the
+  certificate unless a root certificate file exists, `verify-ca` checks the certificate chain and `verify-full` also checks the host name.
+  These trust `sslrootcert=<PEM file>`, else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`;
+  `sslrootcert=system` (with `verify-full` only) selects the bundled Mozilla web PKI roots, not the operating system store. A host
   list made only of Unix sockets never uses TLS; a socket mixed into a TCP list under `require` or a
   `verify-*` mode fails closed and the next host is tried. The libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`)
   fill any keyword the URL leaves unset, also a URL from `--database-url` or `$DATABASE_URL`.

@@ -126,7 +126,7 @@ fn a_qualified_function_in_stable_functions_matches_by_its_last_segment() {
 
 #[test]
 fn an_empty_or_blank_stable_function_is_rejected_and_the_key_is_named() {
-    for entry in ["", " ", "make ref"] {
+    for entry in ["", " ", "make ref", ".make_ref", "public..make_ref", "make_ref."] {
         let output = run_audit(
             "SELECT 1;\n",
             &migration(&format!("stable_functions = [{entry:?}]")),
@@ -182,6 +182,7 @@ fn an_audit_migration_value_of_the_wrong_type_is_rejected() {
         "pg_version = \"15\"",
         "lock_timeout_set_externally = \"yes\"",
         "stable_functions = \"now\"",
+        "stable_functions = [1]",
     ] {
         let output = run_audit("SELECT 1;\n", &migration(body), &[]);
         let stderr = stderr_of(&output);
@@ -208,42 +209,66 @@ fn an_audit_migration_that_is_not_a_table_is_rejected() {
     assert!(stderr.contains("invalid [audit.migration]"), "{stderr}");
 }
 
-#[test]
-fn config_mode_reads_the_audit_migration_table() {
+/// Run `scythe audit` in config mode (no file arguments) on a project whose
+/// `queries.sql` is `queries` and whose `scythe.toml` ends with `audit_table`.
+fn run_config_mode(queries: &str, audit_table: &str) -> Output {
     let sql_block =
         "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n";
-    let run = |audit_table: &str| {
-        let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("schema.sql"), "CREATE TABLE accounts (id BIGINT);\n").unwrap();
-        std::fs::write(
-            dir.path().join("queries.sql"),
-            "ALTER TABLE accounts ADD COLUMN nickname text;\n",
-        )
-        .unwrap();
-        let config_path = dir.path().join("scythe.toml");
-        std::fs::write(&config_path, format!("{sql_block}{audit_table}")).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_scythe"))
-            .args([
-                "audit",
-                "--config",
-                config_path.to_str().unwrap(),
-                "--format",
-                "json",
-                "--exit-zero",
-            ])
-            .output()
-            .expect("run scythe audit")
-    };
-    let report = |output: &Output| {
-        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        parsed.as_array().unwrap().clone()
-    };
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("schema.sql"), "CREATE TABLE accounts (id BIGINT);\n").unwrap();
+    std::fs::write(dir.path().join("queries.sql"), queries).unwrap();
+    let config_path = dir.path().join("scythe.toml");
+    std::fs::write(&config_path, format!("{sql_block}{audit_table}")).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args([
+            "audit",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "--exit-zero",
+        ])
+        .output()
+        .expect("run scythe audit")
+}
+
+fn config_mode_report(output: &Output) -> Vec<serde_json::Value> {
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    parsed.as_array().unwrap().clone()
+}
+
+#[test]
+fn config_mode_reads_the_audit_migration_table() {
+    let queries = "ALTER TABLE accounts ADD COLUMN nickname text;\n";
+    let run = |audit_table: &str| run_config_mode(queries, audit_table);
+    let report = config_mode_report;
     assert_eq!(lines_of(&report(&run("")), "SC-MIG20"), vec![1]);
     let external = run(&migration("lock_timeout_set_externally = true"));
     assert!(lines_of(&report(&external), "SC-MIG20").is_empty());
     let invalid = run(&migration("pg_versoin = 14"));
     assert!(!invalid.status.success());
     assert!(stderr_of(&invalid).contains("invalid [audit.migration]"));
+}
+
+#[test]
+fn config_mode_honours_pg_version() {
+    let queries = "ALTER TABLE accounts ADD COLUMN seen boolean NOT NULL DEFAULT false;\n";
+    let on_ten = config_mode_report(&run_config_mode(queries, &pg(10)));
+    assert_eq!(lines_of(&on_ten, "SC-MIG25"), vec![1]);
+    let on_default = config_mode_report(&run_config_mode(queries, ""));
+    assert!(lines_of(&on_default, "SC-MIG25").is_empty());
+}
+
+#[test]
+fn config_mode_honours_stable_functions() {
+    let queries = "ALTER TABLE accounts ADD COLUMN ref text DEFAULT make_ref();\n";
+    let undeclared = config_mode_report(&run_config_mode(queries, ""));
+    assert_eq!(lines_of(&undeclared, "SC-MIG39"), vec![1]);
+    let declared = config_mode_report(&run_config_mode(
+        queries,
+        &migration("stable_functions = [\"make_ref\"]"),
+    ));
+    assert!(lines_of(&declared, "SC-MIG39").is_empty());
 }
 
 const LOCK_REPORT_SQL: &str = "ALTER TABLE accounts ADD COLUMN tier text;\n\
@@ -390,8 +415,120 @@ fn explain_locks_rejects_another_dialect() {
 fn explain_locks_conflicts_with_the_other_report_modes() {
     for flag in ["--list-rules", "--cluster-scope"] {
         let output = run_audit("SELECT 1;\n", "", &["--explain-locks", flag]);
+        let stderr = stderr_of(&output);
         assert!(!output.status.success(), "{flag}");
+        assert!(stderr.contains("cannot be used with"), "{flag}: {stderr}");
+        assert!(stderr.contains(flag), "{flag}: {stderr}");
     }
+}
+
+#[test]
+fn explain_locks_conflicts_with_the_flags_that_shape_a_findings_report() {
+    for args in [
+        &["--severity", "error"][..],
+        &["--exit-zero"][..],
+        &["--ignore-suppressions"][..],
+    ] {
+        let flags = [&["--explain-locks"][..], args].concat();
+        let output = run_audit("SELECT 1;\n", "", &flags);
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(stderr.contains("cannot be used with"), "{args:?}: {stderr}");
+        assert!(stderr.contains(args[0]), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn explain_locks_has_no_machine_readable_form() {
+    for format in ["json", "sarif", "github"] {
+        let output = run_audit(LOCK_REPORT_SQL, "", &["--explain-locks", "--format", format]);
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{format}");
+        assert!(output.stdout.is_empty(), "{format}");
+        assert!(stderr.contains("--explain-locks"), "{format}: {stderr}");
+        assert!(stderr.contains(format), "{format}: {stderr}");
+    }
+    let human = run_audit(LOCK_REPORT_SQL, "", &["--explain-locks", "--format", "human"]);
+    assert!(human.status.success(), "{}", stderr_of(&human));
+}
+
+#[test]
+fn explain_locks_reports_a_statement_it_cannot_parse_and_exits_non_zero() {
+    let sql = "ALTER TABLE accounts ADD COLUMN tier text;\nALTER TABLE accounts ADD COLUMN;\n";
+    let output = run_audit(sql, "", &["--explain-locks"]);
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("migration.sql:2: failed to parse statement"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("1 statement(s)"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+}
+
+#[test]
+fn explain_locks_lists_every_file_in_argument_order() {
+    let dir = TempDir::new().unwrap();
+    let first = dir.path().join("1_first.sql");
+    let second = dir.path().join("2_second.sql");
+    std::fs::write(&first, "TRUNCATE accounts;\n").unwrap();
+    std::fs::write(&second, "DROP TABLE accounts;\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
+        .args(["audit", "--explain-locks"])
+        .arg(&first)
+        .arg(&second)
+        .current_dir(dir.path())
+        .output()
+        .expect("run scythe audit");
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert!(
+        lines[0].contains("1_first.sql:1") && lines[0].contains("TRUNCATE"),
+        "{stdout}"
+    );
+    assert!(
+        lines[1].contains("2_second.sql:1") && lines[1].contains("DROP TABLE"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn explain_locks_writes_the_report_to_output_instead_of_stdout() {
+    let dir = TempDir::new().unwrap();
+    let report = dir.path().join("locks.txt");
+    let output = run_audit(
+        LOCK_REPORT_SQL,
+        "",
+        &["--explain-locks", "--output", report.to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(output.stdout.is_empty());
+    let written = std::fs::read_to_string(&report).unwrap();
+    assert_eq!(written.lines().count(), 3, "{written}");
+    assert!(written.contains("ALTER TABLE ... ADD COLUMN"), "{written}");
+}
+
+#[test]
+fn explain_locks_follows_pg_version() {
+    let sql = "ALTER TABLE events ADD COLUMN seen boolean NOT NULL DEFAULT false;\n\
+               ALTER TABLE events ATTACH PARTITION events_2024 FOR VALUES FROM (1) TO (2);\n";
+    let on = |version: u32| {
+        let output = run_audit(sql, &pg(version), &["--explain-locks"]);
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let ten = on(10);
+    assert!(ten.lines().next().unwrap().ends_with("rewrites the table"), "{ten}");
+    assert!(ten.lines().nth(1).unwrap().contains("ACCESS EXCLUSIVE"), "{ten}");
+    let fifteen = on(15);
+    assert!(fifteen.lines().next().unwrap().ends_with("no rewrite"), "{fifteen}");
+    assert!(
+        fifteen.lines().nth(1).unwrap().contains("SHARE UPDATE EXCLUSIVE"),
+        "{fifteen}"
+    );
 }
 
 #[test]

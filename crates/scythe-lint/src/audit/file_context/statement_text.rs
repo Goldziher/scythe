@@ -26,6 +26,7 @@ use sqlparser::ast::Statement;
 use super::StatementView;
 use super::names::ObjectKey;
 use crate::audit::lock_table::{self, LockTarget, Shape, StatementLock};
+use crate::audit::migration_settings::PgVersion;
 
 /// A statement as the forward pass reads it: the parsed statement, or what the
 /// text of one the parser did not read may do to the state the audit tracks.
@@ -575,9 +576,13 @@ fn split_options<'a, 'b>(words: &'a [&'b str]) -> (&'a [&'b str], &'a [&'b str])
 /// statement is classified from its parse tree, except `VACUUM`, which the
 /// parser reads only up to its options, and the statements that have no parse
 /// tree are classified from their text.
-pub(super) fn statement_locks(view: &StatementView<'_>, text: Option<&str>) -> Vec<StatementLock> {
+pub(super) fn statement_locks(
+    view: &StatementView<'_>,
+    text: Option<&str>,
+    pg_version: PgVersion,
+) -> Vec<StatementLock> {
     match view {
-        StatementView::Parsed(stmt) if !matches!(stmt, Statement::Vacuum(_)) => lock_table::locks_of(stmt),
+        StatementView::Parsed(stmt) if !matches!(stmt, Statement::Vacuum(_)) => lock_table::locks_of(stmt, pg_version),
         _ => text.map(locks_from_text).unwrap_or_default(),
     }
 }
@@ -1484,22 +1489,33 @@ mod tests {
         let drop = parse("DROP TABLE orders");
         let vacuum = parse("VACUUM FULL orders");
         assert_eq!(
-            statement_locks(&StatementView::Parsed(&drop), Some("DROP TABLE orders")).len(),
+            statement_locks(
+                &StatementView::Parsed(&drop),
+                Some("DROP TABLE orders"),
+                PgVersion::DEFAULT
+            )
+            .len(),
             1
         );
         assert_eq!(
-            statement_locks(&StatementView::Parsed(&vacuum), Some("VACUUM FULL orders"))[0].shape,
+            statement_locks(
+                &StatementView::Parsed(&vacuum),
+                Some("VACUUM FULL orders"),
+                PgVersion::DEFAULT
+            )[0]
+            .shape,
             Shape::VacuumFull
         );
-        assert!(statement_locks(&StatementView::Parsed(&vacuum), None).is_empty());
+        assert!(statement_locks(&StatementView::Parsed(&vacuum), None, PgVersion::DEFAULT).is_empty());
         assert_eq!(
             statement_locks(
                 &StatementView::Maintenance(MaintenanceKind::Reindex),
-                Some("REINDEX TABLE orders")
+                Some("REINDEX TABLE orders"),
+                PgVersion::DEFAULT
             )[0]
             .shape,
             Shape::Reindex
         );
-        assert!(statement_locks(&StatementView::Unknown, None).is_empty());
+        assert!(statement_locks(&StatementView::Unknown, None, PgVersion::DEFAULT).is_empty());
     }
 }

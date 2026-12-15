@@ -3,27 +3,50 @@
 //! [`connect`] takes a URL (`postgres://…`) or a libpq key/value string
 //! (`host=… dbname=…`) and connects with TLS chosen by `sslmode`, as libpq does:
 //!
-//! | `sslmode`     | TLS                                   | certificate checks              |
-//! |---------------|---------------------------------------|---------------------------------|
-//! | `disable`     | never                                 | -                               |
-//! | `prefer`      | tried, plain text if it does not work | none                            |
-//! | `require`     | required                              | none (the signature is checked) |
-//! | `verify-ca`   | required                              | chain, not the host name        |
-//! | `verify-full` | required                              | chain and host name             |
+//! | `sslmode`     | TLS                                       | certificate checks                      |
+//! |---------------|-------------------------------------------|-----------------------------------------|
+//! | `disable`     | never                                     | -                                       |
+//! | `allow`       | plain text first, TLS if the server       | none                                    |
+//! |               | rejects the plain connection              |                                         |
+//! | `prefer`      | tried, plain text if it does not work     | none                                    |
+//! | `require`     | required                                  | none; chain only when a root cert exists |
+//! | `verify-ca`   | required                                  | chain, not the host name                |
+//! | `verify-full` | required                                  | chain and host name                     |
 //!
-//! `prefer` is the default. It falls back to plain text when the server refuses
-//! TLS and, as libpq does, when the TLS handshake fails after the server agreed
-//! to it; a login rejected by the server is not retried. With several hosts the
-//! retry follows the error of the last host tried. A host list made only of Unix
-//! sockets never uses TLS, whatever the `sslmode`; a socket mixed into a TCP list
-//! fails closed under `require` and the `verify-*` modes, and the next host is tried.
+//! `prefer` is the default. It behaves as libpq does: it falls back to plain text
+//! when the server refuses TLS, when the TLS handshake fails after the server agreed
+//! to it, and when the server answers the TLS connection with an error (a
+//! `pg_hba.conf` that rejects TLS, say). The last case is retried only when the
+//! TLS handshake had completed, so a server without TLS sees one login attempt, not
+//! two. `allow` connects in plain text and retries with TLS (no certificate checks)
+//! only when the server answers the plain connection with an error; a connection
+//! that cannot be opened is not retried. With several hosts the retry follows the
+//! error of the last host tried. A host list made only of Unix sockets never uses TLS,
+//! whatever the `sslmode`; a socket mixed into a TCP list fails closed under
+//! `require` and the `verify-*` modes, and the next host is tried.
 //!
 //! `verify-ca` and `verify-full` take their trust anchors from `sslrootcert=<PEM
 //! file>`, else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; with none of
-//! them the connection fails. `sslrootcert=system` selects the bundled Mozilla
-//! web PKI roots, not the operating system store. The other modes ignore `sslrootcert`. `tokio_postgres` parses neither
-//! `sslrootcert` nor the two `verify-*` modes, so both are read here and removed
-//! before the rest of the string reaches it.
+//! them the connection fails. `require` verifies the chain, as `verify-ca`, when
+//! one of those files exists, and checks nothing otherwise, as libpq does. The
+//! other modes ignore `sslrootcert`. `sslrootcert=system` selects the bundled
+//! Mozilla web PKI roots, not the operating system store, and, as in libpq 16, is
+//! an error with any `sslmode` but `verify-full`. `tokio_postgres` parses neither
+//! `sslrootcert` nor the `allow` and `verify-*` modes, so they are read here and
+//! removed before the rest of the string reaches it.
+//!
+//! # Differences from libpq
+//!
+//! - Certificates are checked by rustls and `webpki`, which are stricter than
+//!   OpenSSL: a self-signed certificate with `CA:TRUE` is rejected as a server
+//!   certificate even when it is the trusted root, and a certificate with no
+//!   subject alternative name is rejected under `verify-full` (the common name is
+//!   not consulted).
+//! - `~/.postgresql/root.crt` is read from `$HOME`, else `$USERPROFILE`; libpq on
+//!   Windows reads `%APPDATA%\postgresql\root.crt`.
+//! - Without a host or `PGHOST`, [`libpq_env_connection_string`] connects to
+//!   `localhost` over TCP; libpq uses its default Unix socket.
+//! - Client certificates, `sslcrl` and `sslpassword` are not supported.
 //!
 //! The libpq environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
 //! `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`) fill every keyword the connection
@@ -32,6 +55,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -80,10 +104,12 @@ const LIBPQ_ENV: [(&str, &str); 7] = [
 pub enum SslMode {
     /// Plain text only.
     Disable,
+    /// Plain text first; TLS if the server answers the plain connection with an error. No certificate checks.
+    Allow,
     /// TLS if the server offers it and it works, plain text otherwise. No certificate checks.
     #[default]
     Prefer,
-    /// TLS only. The certificate is not checked.
+    /// TLS only. The certificate is not checked unless a root certificate file exists, then as `verify-ca`.
     Require,
     /// TLS only. The certificate chain must lead to a trusted root.
     VerifyCa,
@@ -95,12 +121,13 @@ impl SslMode {
     fn parse(value: &str) -> Result<Self, PgConnectError> {
         match value {
             "disable" => Ok(Self::Disable),
+            "allow" => Ok(Self::Allow),
             "prefer" => Ok(Self::Prefer),
             "require" => Ok(Self::Require),
             "verify-ca" => Ok(Self::VerifyCa),
             "verify-full" => Ok(Self::VerifyFull),
             other => Err(PgConnectError::Invalid(format!(
-                "unknown sslmode `{other}`; expected disable, prefer, require, verify-ca or verify-full"
+                "unknown sslmode `{other}`; expected disable, allow, prefer, require, verify-ca or verify-full"
             ))),
         }
     }
@@ -108,14 +135,10 @@ impl SslMode {
     // What `tokio_postgres` is told: it only knows whether TLS is required.
     fn driver_mode(self) -> tokio_postgres::config::SslMode {
         match self {
-            Self::Disable => tokio_postgres::config::SslMode::Disable,
+            Self::Disable | Self::Allow => tokio_postgres::config::SslMode::Disable,
             Self::Prefer => tokio_postgres::config::SslMode::Prefer,
             Self::Require | Self::VerifyCa | Self::VerifyFull => tokio_postgres::config::SslMode::Require,
         }
-    }
-
-    fn verifies_certificate(self) -> bool {
-        matches!(self, Self::VerifyCa | Self::VerifyFull)
     }
 }
 
@@ -191,48 +214,128 @@ async fn connect_with_env(
     on_connection_error: impl FnOnce(tokio_postgres::Error) + Send + 'static,
 ) -> Result<Client, PgConnectError> {
     let target = parse_connection_with_env(connection, &get)?;
+    let mut on_error = Some(on_connection_error);
     if connects_in_plain_text(&target) {
-        return connect_plain(&target.config, on_connection_error).await;
+        return connect_plain(&target.config, &mut on_error).await;
     }
-    let root_cert = target.root_cert.clone().or_else(|| {
-        target
-            .ssl_mode
-            .verifies_certificate()
-            .then(|| default_root_cert(&get))
-            .flatten()
-    });
-    let tls = LibpqTls {
-        make: MakeRustlsConnect::new(tls_client_config(target.ssl_mode, root_cert.as_ref())?),
-        ssl_mode: target.ssl_mode,
-    };
-    match target.config.connect(tls).await {
-        Ok((client, connection)) => {
-            spawn_connection(connection, on_connection_error);
-            Ok(client)
-        }
-        Err(error) if target.ssl_mode == SslMode::Prefer && should_retry_in_plain_text(&error) => {
-            connect_plain(&target.config, on_connection_error).await
-        }
-        Err(error) => Err(PgConnectError::Connect(error)),
+    match target.ssl_mode {
+        SslMode::Allow => connect_allow(&target, &get, &mut on_error).await,
+        SslMode::Prefer => connect_prefer(&target, &get, &mut on_error).await,
+        _ => connect_tls(&target, &get, &mut on_error, &TlsHandshake::default()).await,
     }
 }
 
-async fn connect_plain(
-    config: &Config,
-    on_connection_error: impl FnOnce(tokio_postgres::Error) + Send + 'static,
-) -> Result<Client, PgConnectError> {
-    let mut config = config.clone();
-    config.ssl_mode(tokio_postgres::config::SslMode::Disable);
-    let (client, connection) = config.connect(NoTls).await.map_err(PgConnectError::Connect)?;
-    spawn_connection(connection, on_connection_error);
+// libpq's `allow`: plain text first, TLS when the server answers it with an error.
+async fn connect_allow<F>(
+    target: &ConnectionTarget,
+    get: &impl Fn(&str) -> Option<String>,
+    on_error: &mut Option<F>,
+) -> Result<Client, PgConnectError>
+where
+    F: FnOnce(tokio_postgres::Error) + Send + 'static,
+{
+    match connect_plain(&target.config, on_error).await {
+        Err(PgConnectError::Connect(error)) if error.as_db_error().is_some() => {
+            connect_tls(target, get, on_error, &TlsHandshake::default()).await
+        }
+        other => other,
+    }
+}
+
+// libpq's `prefer`: TLS, then plain text when the TLS attempt breaks or the
+// server answers the encrypted connection with an error.
+async fn connect_prefer<F>(
+    target: &ConnectionTarget,
+    get: &impl Fn(&str) -> Option<String>,
+    on_error: &mut Option<F>,
+) -> Result<Client, PgConnectError>
+where
+    F: FnOnce(tokio_postgres::Error) + Send + 'static,
+{
+    let handshake = TlsHandshake::default();
+    match connect_tls(target, get, on_error, &handshake).await {
+        Err(PgConnectError::Connect(error)) if should_retry_in_plain_text(&error, handshake.completed()) => {
+            connect_plain(&target.config, on_error).await
+        }
+        other => other,
+    }
+}
+
+async fn connect_tls<F>(
+    target: &ConnectionTarget,
+    get: &impl Fn(&str) -> Option<String>,
+    on_error: &mut Option<F>,
+    handshake: &TlsHandshake,
+) -> Result<Client, PgConnectError>
+where
+    F: FnOnce(tokio_postgres::Error) + Send + 'static,
+{
+    let mut config = target.config.clone();
+    if target.ssl_mode == SslMode::Allow {
+        config.ssl_mode(tokio_postgres::config::SslMode::Require);
+    }
+    let tls = LibpqTls {
+        make: MakeRustlsConnect::new(tls_config_for_target(target, get, handshake)?),
+        ssl_mode: target.ssl_mode,
+    };
+    let (client, connection) = config.connect(tls).await.map_err(PgConnectError::Connect)?;
+    spawn_connection(connection, on_error);
     Ok(client)
 }
 
-fn spawn_connection<S, T>(connection: Connection<S, T>, on_error: impl FnOnce(tokio_postgres::Error) + Send + 'static)
+async fn connect_plain<F>(config: &Config, on_error: &mut Option<F>) -> Result<Client, PgConnectError>
+where
+    F: FnOnce(tokio_postgres::Error) + Send + 'static,
+{
+    let mut config = config.clone();
+    config.ssl_mode(tokio_postgres::config::SslMode::Disable);
+    let (client, connection) = config.connect(NoTls).await.map_err(PgConnectError::Connect)?;
+    spawn_connection(connection, on_error);
+    Ok(client)
+}
+
+// The root certificate a connection verifies against, if any: the one the string
+// or `$PGSSLROOTCERT` names, else `~/.postgresql/root.crt`. `require` verifies only
+// when that file exists (an unreadable explicit path means no verification, as in
+// libpq); the `verify-*` modes need one and fail later without it.
+fn root_cert_for(target: &ConnectionTarget, get: &impl Fn(&str) -> Option<String>) -> Option<RootCert> {
+    match (target.ssl_mode, &target.root_cert) {
+        (SslMode::VerifyCa | SslMode::VerifyFull, explicit) => explicit.clone().or_else(|| default_root_cert(get)),
+        (SslMode::Require, Some(RootCert::File(path))) => path.is_file().then(|| RootCert::File(path.clone())),
+        (SslMode::Require, Some(RootCert::System)) => Some(RootCert::System),
+        (SslMode::Require, None) => default_root_cert(get),
+        _ => None,
+    }
+}
+
+fn tls_config_for_target(
+    target: &ConnectionTarget,
+    get: &impl Fn(&str) -> Option<String>,
+    handshake: &TlsHandshake,
+) -> Result<ClientConfig, PgConnectError> {
+    build_tls_config(target.ssl_mode, root_cert_for(target, get).as_ref(), handshake)
+}
+
+/// Whether the TLS handshake of an attempt got as far as the server certificate,
+/// which tells a server error on an encrypted connection from one on a plain one.
+#[derive(Debug, Clone, Default)]
+struct TlsHandshake(Arc<AtomicBool>);
+
+impl TlsHandshake {
+    fn completed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn spawn_connection<S, T, F>(connection: Connection<S, T>, on_error: &mut Option<F>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(tokio_postgres::Error) + Send + 'static,
 {
+    let Some(on_error) = on_error.take() else {
+        return;
+    };
     tokio::spawn(async move {
         if let Err(error) = connection.await {
             on_error(error);
@@ -256,16 +359,25 @@ fn only_unix_sockets(_config: &Config) -> bool {
     false
 }
 
-/// Whether a failed `prefer` connection is tried again in plain text: the TLS
-/// attempt broke after the server agreed to it (handshake, certificate or I/O),
-/// which libpq also answers with a plain-text retry. An error the server sent
-/// (a rejected login) and a connection that never opened are final.
+/// Whether a failed `prefer` connection is tried again in plain text, as libpq
+/// does: the TLS attempt broke after the server agreed to it (handshake,
+/// certificate or I/O), or the server answered the encrypted connection with an
+/// error (`tls_completed`: a `pg_hba.conf` that rejects TLS, a rejected login).
+/// A server error on a connection that never used TLS and a connection that
+/// never opened are final.
 ///
 /// A TLS or I/O failure can also happen after the password was sent. That is
 /// acceptable under `prefer`, where an attacker able to break the handshake can
 /// force plain text anyway, and it matches libpq's retry.
-fn should_retry_in_plain_text(error: &tokio_postgres::Error) -> bool {
-    error.as_db_error().is_none() && matches!(error.to_string().as_str(), TLS_FAILED | IO_FAILED)
+//
+// `tokio_postgres::Error` does not expose its kind and both TLS and I/O failures
+// carry an `io::Error` source, so the kinds are told apart by their `Display`
+// text; the tests pin both strings against the driver.
+fn should_retry_in_plain_text(error: &tokio_postgres::Error, tls_completed: bool) -> bool {
+    if error.as_db_error().is_some() {
+        return tls_completed;
+    }
+    matches!(error.to_string().as_str(), TLS_FAILED | IO_FAILED)
 }
 
 // `tokio_postgres` asks for the TLS host name with an empty string when there is
@@ -351,6 +463,11 @@ pub fn parse_connection_with_env(
     let root_cert = root_cert
         .or_else(|| read("PGSSLROOTCERT"))
         .map(|value| RootCert::parse(&value));
+    if root_cert == Some(RootCert::System) && ssl_mode != SslMode::VerifyFull {
+        return Err(PgConnectError::Invalid(
+            "sslrootcert=system may only be used with sslmode=verify-full".to_string(),
+        ));
+    }
 
     let mut config: Config = rest
         .parse()
@@ -380,7 +497,6 @@ fn reject_empty_hosts(config: &Config) -> Result<(), PgConnectError> {
 
 fn fill_from_env(config: &mut Config, read: impl Fn(&str) -> Option<String>) -> Result<(), PgConnectError> {
     if config.get_hosts().is_empty()
-        && config.get_hostaddrs().is_empty()
         && let Some(hosts) = read("PGHOST")
     {
         for host in hosts.split(',') {
@@ -562,20 +678,37 @@ fn parse_key_values(text: &str) -> Result<Vec<(String, String)>, PgConnectError>
 
 /// Build the rustls client configuration for `ssl_mode`.
 ///
-/// `root_cert` matters for `verify-ca` and `verify-full` only; the other modes
-/// ignore it, as libpq ignores `sslrootcert` there.
+/// `root_cert` is required by `verify-ca` and `verify-full`. `require` verifies
+/// the chain, without the host name, when it is given and checks nothing
+/// otherwise; the other modes ignore it.
 ///
 /// # Errors
 ///
 /// Returns [`PgConnectError::Tls`] when a verifying mode has no `root_cert`, or
 /// when the PEM file cannot be read or holds no certificate.
 pub fn tls_client_config(ssl_mode: SslMode, root_cert: Option<&RootCert>) -> Result<ClientConfig, PgConnectError> {
+    build_tls_config(ssl_mode, root_cert, &TlsHandshake::default())
+}
+
+fn build_tls_config(
+    ssl_mode: SslMode,
+    root_cert: Option<&RootCert>,
+    handshake: &TlsHandshake,
+) -> Result<ClientConfig, PgConnectError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier: Arc<dyn ServerCertVerifier> = match ssl_mode {
-        SslMode::Disable | SslMode::Prefer | SslMode::Require => Arc::new(AcceptAnyCertificate(provider.clone())),
-        SslMode::VerifyCa => Arc::new(ChainOnlyVerifier(chain_verifier(root_cert, provider.clone())?)),
-        SslMode::VerifyFull => chain_verifier(root_cert, provider.clone())?,
+    let inner: Arc<dyn ServerCertVerifier> = match (ssl_mode, root_cert) {
+        (SslMode::VerifyCa, _) | (SslMode::Require, Some(_)) => {
+            Arc::new(ChainOnlyVerifier(chain_verifier(root_cert, provider.clone())?))
+        }
+        (SslMode::VerifyFull, _) => chain_verifier(root_cert, provider.clone())?,
+        (SslMode::Disable | SslMode::Allow | SslMode::Prefer | SslMode::Require, _) => {
+            Arc::new(AcceptAnyCertificate(provider.clone()))
+        }
     };
+    let verifier = Arc::new(NoteHandshake {
+        inner,
+        reached: handshake.0.clone(),
+    });
     Ok(ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| PgConnectError::Tls(error.to_string()))?
@@ -729,6 +862,55 @@ impl ServerCertVerifier for ChainOnlyVerifier {
     }
 }
 
+/// Delegates to `inner` and records that the server sent a certificate, so the
+/// connection code knows the TLS handshake got that far.
+#[derive(Debug)]
+struct NoteHandshake {
+    inner: Arc<dyn ServerCertVerifier>,
+    reached: Arc<AtomicBool>,
+}
+
+impl ServerCertVerifier for NoteHandshake {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let verified = self
+            .inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        if verified.is_ok() {
+            self.reached.store(true, Ordering::Relaxed);
+        }
+        verified
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -767,6 +949,7 @@ mod tests {
     fn should_parse_each_sslmode_in_both_string_forms() {
         let cases = [
             ("disable", SslMode::Disable, tokio_postgres::config::SslMode::Disable),
+            ("allow", SslMode::Allow, tokio_postgres::config::SslMode::Disable),
             ("prefer", SslMode::Prefer, tokio_postgres::config::SslMode::Prefer),
             ("require", SslMode::Require, tokio_postgres::config::SslMode::Require),
             ("verify-ca", SslMode::VerifyCa, tokio_postgres::config::SslMode::Require),
@@ -793,11 +976,35 @@ mod tests {
 
     #[test]
     fn should_reject_an_unknown_sslmode() {
-        for connection in ["postgres://u@h/db?sslmode=allow", "host=h sslmode=verify-everything"] {
+        for connection in [
+            "postgres://u@h/db?sslmode=sometimes",
+            "host=h sslmode=verify-everything",
+        ] {
             let error = parse_error(connection).to_string();
             assert!(error.contains("unknown sslmode"), "{connection}: {error}");
-            assert!(error.contains("verify-full"), "{connection}: {error}");
+            assert!(
+                error.contains("allow") && error.contains("verify-full"),
+                "{connection}: {error}"
+            );
         }
+    }
+
+    #[test]
+    fn should_refuse_sslrootcert_system_with_any_mode_but_verify_full() {
+        for mode in ["disable", "allow", "prefer", "require", "verify-ca"] {
+            for connection in [
+                format!("postgres://u@h/db?sslmode={mode}&sslrootcert=system"),
+                format!("host=h sslmode={mode} sslrootcert=system"),
+            ] {
+                assert_eq!(
+                    parse_error(&connection).to_string(),
+                    "invalid connection string: sslrootcert=system may only be used with sslmode=verify-full",
+                    "{connection}"
+                );
+            }
+        }
+        let from_env = parse_connection_with_env("host=h", env(&[("PGSSLROOTCERT", "system")])).unwrap_err();
+        assert!(from_env.to_string().contains("sslmode=verify-full"), "{from_env}");
     }
 
     #[test]
@@ -973,8 +1180,67 @@ mod tests {
     fn should_ignore_an_unreadable_sslrootcert_unless_the_mode_verifies() {
         let missing = RootCert::File(PathBuf::from("/nonexistent/scythe-root.pem"));
 
-        for mode in [SslMode::Prefer, SslMode::Require] {
+        for mode in [SslMode::Allow, SslMode::Prefer] {
             assert!(tls_client_config(mode, Some(&missing)).is_ok(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn should_report_an_unreadable_sslrootcert_for_require_when_it_is_given_to_the_config() {
+        let missing = RootCert::File(PathBuf::from("/nonexistent/scythe-root.pem"));
+
+        let error = tls_client_config(SslMode::Require, Some(&missing))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("cannot read sslrootcert"), "{error}");
+    }
+
+    #[test]
+    fn should_pick_the_root_certificate_each_mode_verifies_against() {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_str().unwrap().to_string();
+        std::fs::create_dir(home.path().join(".postgresql")).unwrap();
+        let default = home.path().join(".postgresql").join("root.crt");
+        std::fs::write(&default, "x").unwrap();
+        let explicit = home.path().join("explicit.pem");
+        std::fs::write(&explicit, "x").unwrap();
+        let explicit_path = explicit.to_str().unwrap().to_string();
+        let missing = home.path().join("missing.pem").to_str().unwrap().to_string();
+        let home_env = [("HOME", home_path.as_str())];
+        let pick = |connection: &str, extra: &[(&str, &str)]| {
+            let pairs: Vec<(&str, &str)> = home_env.iter().chain(extra).copied().collect();
+            root_cert_for(&target_with(connection, &pairs), &env(&pairs))
+        };
+
+        for mode in ["require", "verify-ca", "verify-full"] {
+            assert_eq!(
+                pick(&format!("host=h sslmode={mode}"), &[]),
+                Some(RootCert::File(default.clone())),
+                "{mode} default"
+            );
+            assert_eq!(
+                pick(&format!("host=h sslmode={mode} sslrootcert='{explicit_path}'"), &[]),
+                Some(RootCert::File(explicit.clone())),
+                "{mode} explicit"
+            );
+        }
+        assert_eq!(
+            pick("host=h sslmode=require", &[("PGSSLROOTCERT", explicit_path.as_str())]),
+            Some(RootCert::File(explicit.clone()))
+        );
+        assert_eq!(
+            pick(&format!("host=h sslmode=require sslrootcert='{missing}'"), &[]),
+            None,
+            "an explicit path that does not exist switches verification off under require"
+        );
+        assert_eq!(
+            pick(&format!("host=h sslmode=verify-ca sslrootcert='{missing}'"), &[]),
+            Some(RootCert::File(PathBuf::from(&missing))),
+            "verify-ca keeps the path so the connection fails naming it"
+        );
+        for mode in ["disable", "allow", "prefer"] {
+            assert_eq!(pick(&format!("host=h sslmode={mode}"), &[]), None, "{mode}");
         }
     }
 
@@ -1002,7 +1268,7 @@ mod tests {
             Some(RootCert::System)
         );
         assert_eq!(
-            target("host=h sslmode=verify-ca sslrootcert=system").root_cert,
+            target("host=h sslmode=verify-full sslrootcert=system").root_cert,
             Some(RootCert::System)
         );
     }
@@ -1129,8 +1395,8 @@ mod tests {
 
         assert_eq!(
             sslmode.to_string(),
-            "invalid connection string: unknown sslmode `sometimes`; expected disable, prefer, require, \
-             verify-ca or verify-full"
+            "invalid connection string: unknown sslmode `sometimes`; expected disable, allow, prefer, \
+             require, verify-ca or verify-full"
         );
         assert_eq!(
             port.to_string(),
@@ -1252,6 +1518,14 @@ mod tests {
         let parsed = target("hostaddr=127.0.0.1 dbname=x");
 
         assert!(parsed.config.get_hosts().is_empty());
+        assert_eq!(parsed.config.get_hostaddrs().len(), 1);
+    }
+
+    #[test]
+    fn should_take_the_host_name_from_pghost_when_only_a_hostaddr_is_given() {
+        let parsed = target_with("hostaddr=127.0.0.1 dbname=x", &[("PGHOST", "db.example.com")]);
+
+        assert_eq!(parsed.config.get_hosts(), [Host::Tcp("db.example.com".to_string())]);
         assert_eq!(parsed.config.get_hostaddrs().len(), 1);
     }
 
@@ -1457,11 +1731,109 @@ mod tests {
         panic!("the handshake neither finished nor failed");
     }
 
-    fn handshake_for(mode: SslMode, certificate: &Leaf, signing_key: &KeyPair) -> Result<(), TlsError> {
-        let config = tls_client_config(mode, None).unwrap();
+    fn handshake_with(config: ClientConfig, certificate: &Leaf, signing_key: &KeyPair) -> Result<(), TlsError> {
         let mut client =
             ClientConnection::new(Arc::new(config), ServerName::try_from("elsewhere.example.com").unwrap()).unwrap();
         handshake(&mut client, &mut server_connection(certificate, signing_key))
+    }
+
+    fn handshake_for(mode: SslMode, certificate: &Leaf, signing_key: &KeyPair) -> Result<(), TlsError> {
+        handshake_with(tls_client_config(mode, None).unwrap(), certificate, signing_key)
+    }
+
+    fn assert_unknown_issuer_error(error: &TlsError, context: &str) {
+        assert!(
+            matches!(error, TlsError::InvalidCertificate(CertificateError::UnknownIssuer)),
+            "{context}: {error:?}"
+        );
+    }
+
+    #[test]
+    fn should_verify_the_chain_without_the_host_name_for_require_when_a_root_certificate_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = authority("scythe trusted ca");
+        let other = authority("scythe other ca");
+        let root = pem_file(dir.path(), "trusted.pem", &trusted);
+        let good = leaf(&trusted, "db.example.com", false);
+        let foreign = leaf(&other, "db.example.com", false);
+        let config = || tls_client_config(SslMode::Require, Some(&root)).unwrap();
+
+        assert!(handshake_with(config(), &good, &good.key).is_ok());
+        let error = handshake_with(config(), &foreign, &foreign.key).unwrap_err();
+        assert_unknown_issuer_error(&error, "require with a root certificate");
+    }
+
+    #[test]
+    fn should_verify_a_require_connection_against_the_default_root_certificate_file() {
+        let home = tempfile::tempdir().unwrap();
+        let trusted = authority("scythe trusted ca");
+        let other = authority("scythe other ca");
+        std::fs::create_dir(home.path().join(".postgresql")).unwrap();
+        std::fs::write(
+            home.path().join(".postgresql").join("root.crt"),
+            trusted.certificate.pem(),
+        )
+        .unwrap();
+        let home_path = home.path().to_str().unwrap().to_string();
+        let get = env(&[("HOME", home_path.as_str())]);
+        let good = leaf(&trusted, "db.example.com", false);
+        let foreign = leaf(&other, "db.example.com", false);
+
+        for mode in ["require", "verify-ca"] {
+            let parsed = target_with(
+                &format!("host=db.example.com sslmode={mode}"),
+                &[("HOME", home_path.as_str())],
+            );
+            let config = || tls_config_for_target(&parsed, &get, &TlsHandshake::default()).unwrap();
+
+            assert!(handshake_with(config(), &good, &good.key).is_ok(), "{mode}");
+            let error = handshake_with(config(), &foreign, &foreign.key).unwrap_err();
+            assert_unknown_issuer_error(&error, mode);
+        }
+        let without_file = target("host=db.example.com sslmode=require");
+        let config = tls_config_for_target(&without_file, &env(&[]), &TlsHandshake::default()).unwrap();
+        assert!(handshake_with(config, &foreign, &foreign.key).is_ok());
+    }
+
+    #[test]
+    fn should_reject_a_ca_certificate_used_as_the_server_certificate_where_openssl_accepts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = authority("scythe self-signed ca");
+        let root = pem_file(dir.path(), "ca.pem", &ca);
+        let server = Leaf {
+            der: ca.certificate.der().clone(),
+            key: KeyPair::generate().unwrap(),
+        };
+
+        for mode in [SslMode::VerifyCa, SslMode::VerifyFull] {
+            let error = verify(mode, &root, &server, "db.example.com").map(|_| ()).unwrap_err();
+
+            assert!(
+                matches!(error, TlsError::InvalidCertificate(_)) && format!("{error:?}").contains("CaUsedAsEndEntity"),
+                "{mode:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_reject_a_certificate_without_a_subject_alternative_name_for_verify_full_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = authority("scythe test ca");
+        let root = pem_file(dir.path(), "ca.pem", &ca);
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.distinguished_name = named("db.example.com");
+        let certificate = params.signed_by(&key, &ca.certificate, &ca.key).unwrap();
+        let common_name_only = Leaf {
+            der: certificate.der().clone(),
+            key,
+        };
+
+        assert!(verify(SslMode::VerifyCa, &root, &common_name_only, "db.example.com").is_ok());
+        let error = verify(SslMode::VerifyFull, &root, &common_name_only, "db.example.com")
+            .map(|_| ())
+            .unwrap_err();
+        assert!(is_name_mismatch(&error), "{error:?}");
     }
 
     #[test]
@@ -1528,7 +1900,7 @@ mod tests {
         .await;
 
         assert_eq!(error.to_string(), TLS_FAILED);
-        assert!(should_retry_in_plain_text(&error));
+        assert!(should_retry_in_plain_text(&error, false));
     }
 
     #[tokio::test]
@@ -1546,11 +1918,11 @@ mod tests {
         .await;
 
         assert_eq!(error.to_string(), IO_FAILED);
-        assert!(should_retry_in_plain_text(&error));
+        assert!(should_retry_in_plain_text(&error, false));
     }
 
     #[tokio::test]
-    async fn should_classify_a_login_rejected_by_the_server_as_final() {
+    async fn should_retry_in_plain_text_after_a_server_error_only_on_a_connection_that_used_tls() {
         let port = serve_once(|mut stream| async move {
             let length = stream.read_i32().await.unwrap();
             let mut startup = vec![0u8; usize::try_from(length).unwrap() - 4];
@@ -1566,7 +1938,8 @@ mod tests {
         let error = failure(&format!("host=127.0.0.1 port={port} user=u"), None).await;
 
         assert!(error.as_db_error().is_some(), "{error}");
-        assert!(!should_retry_in_plain_text(&error));
+        assert!(should_retry_in_plain_text(&error, true));
+        assert!(!should_retry_in_plain_text(&error, false));
     }
 
     #[tokio::test]
@@ -1583,7 +1956,7 @@ mod tests {
         .await;
 
         assert_eq!(error.to_string(), "error connecting to server");
-        assert!(!should_retry_in_plain_text(&error));
+        assert!(!should_retry_in_plain_text(&error, true));
     }
 
     const SSL_REQUEST_CODE: i32 = 80_877_103;
@@ -1664,6 +2037,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_try_plain_text_first_with_allow_and_retry_with_tls_after_a_server_error() {
+        let (port, codes) = serve_broken_tls().await;
+        let none = |_: &str| None;
+
+        let error = connect_with_env(
+            &format!("host=127.0.0.1 port={port} user=u sslmode=allow"),
+            none,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains(TLS_FAILED), "{error}");
+        assert_eq!(*codes.lock().unwrap(), [PROTOCOL_3_0, SSL_REQUEST_CODE]);
+    }
+
+    #[tokio::test]
+    async fn should_not_retry_with_tls_after_allow_failed_to_open_the_connection() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let none = |_: &str| None;
+
+        let error = connect_with_env(&format!("host=127.0.0.1 port={port} sslmode=allow"), none, |_| {})
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().starts_with("error connecting to server"), "{error}");
+    }
+
+    #[tokio::test]
     async fn should_refuse_verify_full_for_a_hostaddr_without_a_host_name() {
         let dir = tempfile::tempdir().unwrap();
         let root = pem_file(dir.path(), "ca.pem", &authority("scythe test ca"));
@@ -1693,6 +2098,13 @@ mod tests {
         assert!(!codes.lock().unwrap().contains(&PROTOCOL_3_0));
     }
 
+    fn percent_encode_path(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('%', "%25")
+            .replace('&', "%26")
+            .replace(' ', "%20")
+    }
+
     #[tokio::test]
     async fn should_not_put_the_password_in_a_connect_error() {
         let port = {
@@ -1700,9 +2112,16 @@ mod tests {
             listener.local_addr().unwrap().port()
         };
         let none = |_: &str| None;
+        let dir = tempfile::tempdir().unwrap();
+        let RootCert::File(root) = pem_file(dir.path(), "ca.pem", &authority("scythe test ca")) else {
+            unreachable!("pem_file returns a file")
+        };
 
-        for mode in ["disable", "prefer", "require", "verify-ca"] {
-            let url = format!("postgres://scythe:hunter2-s3cret@127.0.0.1:{port}/db?sslmode={mode}&sslrootcert=system");
+        for mode in ["disable", "allow", "prefer", "require", "verify-ca"] {
+            let url = format!(
+                "postgres://scythe:hunter2-s3cret@127.0.0.1:{port}/db?sslmode={mode}&sslrootcert={}",
+                percent_encode_path(&root)
+            );
             let error = connect_with_env(&url, none, |_| {}).await.unwrap_err();
 
             assert!(matches!(error, PgConnectError::Connect(_)), "{mode}: {error}");

@@ -10,15 +10,17 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, Row as MySqlRow, Value};
 
 use scythe_core::SqlDialect;
-use scythe_core::sql_split::UnterminatedRegion;
 
 use crate::executor::{Executor, ObservedRow};
 use crate::fixture::Engine;
 
+/// The SQL dialect this driver's schema files are split under.
+const DIALECT: SqlDialect = SqlDialect::MySQL;
+
 #[derive(Debug, thiserror::Error)]
 pub enum MySqlError {
     #[error("splitting the schema into statements: {0}")]
-    Split(#[source] UnterminatedRegion),
+    Split(#[source] super::split::SplitError),
     #[error("connecting: {0}")]
     Connect(#[source] mysql_async::Error),
     #[error("preparing an isolated database: {0}")]
@@ -95,7 +97,7 @@ impl<E: EngineMarker + Send> Executor for MySqlExecutor<E> {
         // `execute_batch`, `mysql_async` does not execute multiple
         // statements in one round trip by default, so each `CREATE TABLE`
         // must be sent individually.
-        for statement in super::split_statements(schema_sql, &SqlDialect::MySQL).map_err(MySqlError::Split)? {
+        for statement in super::split::split_statements(schema_sql, &DIALECT).map_err(MySqlError::Split)? {
             self.conn.query_drop(statement).await.map_err(MySqlError::Query)?;
         }
         Ok(())
@@ -124,5 +126,24 @@ impl<E: EngineMarker + Send> Executor for MySqlExecutor<E> {
             observed.push(ObservedRow::new(columns));
         }
         Ok(observed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executors::split::{SplitError, split_statements};
+
+    #[test]
+    fn splits_under_the_mysql_dialect_where_a_backslash_escapes_a_quote() {
+        let statements =
+            split_statements(r"INSERT INTO t (v) VALUES ('a\';b'); SELECT 1;", &DIALECT).expect("script splits");
+        assert_eq!(statements, vec![r"INSERT INTO t (v) VALUES ('a\';b')", "SELECT 1"]);
+    }
+
+    #[test]
+    fn rejects_a_delimiter_directive() {
+        let error = split_statements("DELIMITER //\nSELECT 1//\n", &DIALECT).expect_err("DELIMITER is unsupported");
+        assert!(matches!(error, SplitError::Unsupported { line: 1, .. }));
     }
 }

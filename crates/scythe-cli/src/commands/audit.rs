@@ -90,6 +90,13 @@ pub fn run_audit(opts: RunAuditOpts) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if opts.explain_locks {
+        if format != Format::Human {
+            return Err(format!(
+                "scythe audit --explain-locks prints a text report: --format '{}' is not supported (omit it or use 'human')",
+                opts.format
+            )
+            .into());
+        }
         return run_explain_locks(&opts, dialect.as_deref());
     }
 
@@ -226,7 +233,9 @@ fn run_cluster_scope_gate(opts: &RunAuditOpts, format: Format) -> Result<(), Box
 /// (`--explain-locks`): one row per lock, with the statement's file and line,
 /// the operation, what it locks, the mode, what the mode blocks and whether the
 /// statement rewrites the table. Nothing is audited and no rule runs, so the
-/// exit status says only whether the files could be read.
+/// exit status says only whether the files could be read and parsed: a
+/// statement the parser rejects is reported on stderr with its file and line,
+/// and the exit status is non-zero, because its lock is missing from the report.
 fn run_explain_locks(opts: &RunAuditOpts, dialect: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     if opts.files.is_empty() {
         return Err("scythe audit --explain-locks requires explicit SQL file(s)".into());
@@ -244,13 +253,16 @@ fn run_explain_locks(opts: &RunAuditOpts, dialect: Option<&str>) -> Result<(), B
     let contents = selector.read_up_sections(&opts.files, &selected, &sql_dialect)?;
 
     let mut rows = Vec::new();
+    let mut failures = Vec::new();
     for (path, resolved) in opts
         .files
         .iter()
         .zip(collect_explicit_fragments(&opts.files, &contents, sql_dialect))
     {
         let (_, sql) = resolved?;
-        rows.extend(lock_rows(path, &sql, &sql_dialect, file_options.clone()));
+        let report = lock_rows(path, &sql, &sql_dialect, file_options.clone());
+        rows.extend(report.rows);
+        failures.extend(report.failures);
     }
 
     let mut out: Box<dyn Write> = open_output(opts.output.as_deref())?;
@@ -258,6 +270,16 @@ fn run_explain_locks(opts: &RunAuditOpts, dialect: Option<&str>) -> Result<(), B
     out.flush()?;
     if rows.is_empty() {
         eprintln!("no statement takes a lock that the audit knows");
+    }
+    if !failures.is_empty() {
+        for failure in &failures {
+            eprintln!("{failure}");
+        }
+        return Err(format!(
+            "audit could not parse {} statement(s); the lock report is incomplete",
+            failures.len()
+        )
+        .into());
     }
     Ok(())
 }
@@ -289,9 +311,16 @@ impl LockRow {
     }
 }
 
+/// The lock rows of one file, and a message for each statement the parser
+/// rejected (whose locks are not in the rows).
+struct LockReport {
+    rows: Vec<LockRow>,
+    failures: Vec<String>,
+}
+
 /// The locks of every statement of `sql` that the migration runner runs, in
 /// file order, with the line each statement starts on.
-fn lock_rows(path: &str, sql: &str, dialect: &SqlDialect, options: FileOptions) -> Vec<LockRow> {
+fn lock_rows(path: &str, sql: &str, dialect: &SqlDialect, options: FileOptions) -> LockReport {
     let LenientParse {
         statements,
         failures,
@@ -304,7 +333,7 @@ fn lock_rows(path: &str, sql: &str, dialect: &SqlDialect, options: FileOptions) 
         .chain(failures.iter().map(|failure| (failure.index, failure.line)))
         .collect();
     located.sort_unstable();
-    located
+    let rows = located
         .into_iter()
         .filter(|(index, _)| !file.scope(*index).is_inert())
         .flat_map(|(index, line)| {
@@ -313,7 +342,18 @@ fn lock_rows(path: &str, sql: &str, dialect: &SqlDialect, options: FileOptions) 
                 .iter()
                 .map(move |lock| LockRow::new(path, line, lock))
         })
-        .collect()
+        .collect();
+    let failures = failures
+        .iter()
+        .filter(|failure| !file.scope(failure.index).is_inert())
+        .map(|failure| {
+            format!(
+                "{path}:{}: failed to parse statement: {}",
+                failure.line, failure.message
+            )
+        })
+        .collect();
+    LockReport { rows, failures }
 }
 
 /// Write `rows` as aligned columns.

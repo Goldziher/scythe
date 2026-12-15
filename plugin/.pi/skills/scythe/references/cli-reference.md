@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:e06105a74d7e9215ed217bbac2ade0789211f3809c64e95ab0ab7eee0ebb66e5
-Source-Hash: blake3:1767b990409c8dccd714e53efa8a282dd0e560d96fe2d2f21ad57e410cc7b552
+Content-Hash: blake3:49708aafc3ff0e4583692e2abf9052e5a636b06554a4649c145d49bbb165bf96
+Source-Hash: blake3:c4d7668d458879d7bc626e41d7882c4b25f80ba5b792e69742386fd7ad719915
 Schema-Version: v1
 -->
 
@@ -93,6 +93,7 @@ scythe audit [--config <path>] [--format <fmt>] [--severity <level>] [--exit-zer
 | `--format` | `human` | `human`, `sarif`, `json`, `github`, `junit`, `gitlab`, or `gcc` (see [Output formats](#output-formats)) |
 | `--list-rules` | false | Print the rule catalog (id, name, severity, category) and exit 0; includes the parse rules audit emits, `SC-PARSE01` and `SC-PARSE04` (not `SC-PARSE02`) |
 | `--explain <RULE_ID>` | none | Print a rule's description and CWE references, then exit 0; accepts the ids `--list-rules` shows |
+| `--explain-locks` | false | Print the lock each DDL statement of the explicit PostgreSQL file(s) takes, what it blocks and whether it rewrites the table, then exit 0; runs no rule, takes no `--format` other than human, `--severity`, `--exit-zero` or `--ignore-suppressions`; exits non-zero and names the file and line of a statement it cannot parse |
 | `--severity <LEVEL>` | none | Drop findings below `off`, `warn`, or `error` |
 | `--exit-zero` | false | Exit 0 even when error-severity findings are present |
 | `-o, --output` | stdout | Write reporter output to a file |
@@ -113,7 +114,18 @@ scythe inspect [database_url] [--format <fmt>] [--severity <level>] [--exit-zero
 ```
 
 The connection URL resolves in order: positional argument, `$DATABASE_URL`,
-`$SCYTHE_DATABASE_URL`, then `[inspect].database_url` in `scythe.toml`.
+`$SCYTHE_DATABASE_URL`, then `[inspect].database_url` in `scythe.toml`, then (PostgreSQL)
+the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and
+`PGSSLROOTCERT` when `PGHOST` or `PGDATABASE` is set; those variables also fill any keyword a URL leaves
+unset, including a URL from `--database-url` or `$DATABASE_URL`. PostgreSQL TLS follows the URL's `sslmode` (`disable`, `allow` (plain text first, TLS if the server rejects it),
+`prefer` (default: TLS, plain-text fallback, also after a server error on the encrypted connection),
+`require`, `verify-ca`, `verify-full`); `verify-ca` and `verify-full` trust `sslrootcert=<pem>`, else
+`$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; `require` verifies the chain too when one of those files exists;
+`sslrootcert=system` selects the bundled Mozilla web PKI roots, not the operating system store, and needs
+`verify-full`. rustls is stricter than OpenSSL: a `CA:TRUE` server certificate and a certificate without a
+subject alternative name (`verify-full`) are rejected. A host list made only of Unix sockets never uses TLS; a socket mixed into a
+TCP list under `require` or `verify-*` fails closed and the next host is tried. With several hosts the
+`prefer` plain-text retry follows the last host's error.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -137,7 +149,7 @@ scythe snapshot [--database-url <url>] [--schema <name>]... [--exclude-schema <n
 ```
 
 The URL resolves from `--database-url`, `$DATABASE_URL`, then
-`$SCYTHE_DATABASE_URL`. Objects matching `[check] ignore_objects` or
+`$SCYTHE_DATABASE_URL`, then the libpq variables. Objects matching `[check] ignore_objects` or
 `--exclude` are left out, and so are views that read them (with a warning).
 Objects are written in dependency order (extensions after the ones they
 require; objects that wait for each other are written together, in name order,
@@ -148,7 +160,7 @@ collations and `NOT VALID` constraints, `OWNED BY`, identity options,
 partitions (`PARTITION BY` / `PARTITION OF`). A skipped foreign key,
 extension, base type, view, invalid index or exclusion constraint is a warning; a table, type, function, index or check constraint that
 needs a type, sequence, function or extension that is not selected or is
-excluded, or a partition whose parent is not selected, is an error. No TLS (as `scythe inspect`).
+excluded, or a partition whose parent is not selected, is an error. TLS follows `sslmode` (as `scythe inspect`).
 Not written: triggers, rules, policies, grants, ownership, exclusion
 constraints, invalid indexes, storage parameters, base types.
 
@@ -211,7 +223,7 @@ scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs fi
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; `baseline --from` also exits 2 for a recorded name without a file, a gap in the history (`--allow-out-of-order` accepts the gap), a changed applied file or two files with one name once `.up.sql` / `.sql` is dropped (a recorded name matches the file whose name minus `.up.sql`, else `.sql`, equals it; `--from` is refused on MySQL and SQLite); `status --check` exits 3 when a file is pending or changed or a recorded version has no file; exit 1 for a failed migration. PostgreSQL connections use no TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected. MySQL files always run statement by statement (DDL commits implicitly).
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; `baseline --from` also exits 2 for a recorded name without a file, a gap in the history (`--allow-out-of-order` accepts the gap, but the gap files stay pending, so `apply` and `verify` need the flag too), a changed applied file or two files with one name once `.up.sql` / `.sql` is dropped (a recorded name without a file has no override: use `baseline <version>`; stop the other tool while importing; a recorded name matches the file whose name minus `.up.sql`, else `.sql`, equals it; `--from` is refused on MySQL and SQLite); `status --check` exits 3 when a file is pending or changed or a recorded version has no file; exit 1 for a failed migration. PostgreSQL TLS follows `sslmode` and `sslrootcert`. MySQL files always run statement by statement (DDL commits implicitly).
 
 ## Exit Codes
 

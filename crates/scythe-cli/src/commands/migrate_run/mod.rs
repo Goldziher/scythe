@@ -474,14 +474,6 @@ async fn adopt_history(
     dry_run: bool,
 ) -> Result<Outcome, BoxError> {
     let recorded = session.foreign_history(source).await?;
-    if recorded.is_empty() {
-        println!(
-            "{} recorded no migrations in {}; nothing to baseline",
-            source.tool(),
-            source.table()
-        );
-        return Ok(Outcome::Clean);
-    }
     let applied = session.applied().await?;
     let plan = build_plan(files, &applied);
     if refuse_changed(&plan) {
@@ -496,6 +488,14 @@ async fn adopt_history(
             return Ok(Outcome::Refused);
         }
     };
+    if recorded.is_empty() {
+        println!(
+            "{} recorded no migrations in {}; nothing to baseline",
+            source.tool(),
+            source.table()
+        );
+        return Ok(Outcome::Clean);
+    }
     if refuse_import(&import, source, allow_out_of_order) {
         return Ok(Outcome::Refused);
     }
@@ -539,19 +539,27 @@ fn refuse_import(import: &adopt::Import<'_>, source: &HistorySource, allow_out_o
     if import.unmatched.is_empty() && !gaps_refused {
         return false;
     }
-    let names_down_file = import
-        .unmatched
+    if !import.unmatched.is_empty() {
+        eprintln!(
+            "hint: to adopt the history without the missing files, record the files that exist with \
+             `scythe migrate baseline <version>`"
+        );
+    }
+    let gaps_name_down_file = import
+        .gaps
         .iter()
-        .map(|name| name.as_str())
-        .chain(import.gaps.iter().map(|file| file.version.as_str()))
-        .any(|name| strip_suffix_ignore_case(name, DOWN_SUFFIX).is_some());
-    if names_down_file {
+        .any(|file| strip_suffix_ignore_case(&file.version, DOWN_SUFFIX).is_some());
+    if gaps_name_down_file {
         eprintln!(
             "hint: `*.down.sql` files are in the run order; set `migration_format = \"updown\"` \
              or glob only `*.up.sql`"
         );
-    } else if gaps_refused {
-        eprintln!("pass --allow-out-of-order to import the history with gaps");
+    }
+    if gaps_refused {
+        eprintln!(
+            "pass --allow-out-of-order to import the history with gaps; the gap files stay pending, \
+             so `apply` then needs --allow-out-of-order too (or record them with `baseline <version>`)"
+        );
     }
     eprintln!("refusing to continue: nothing was recorded");
     true

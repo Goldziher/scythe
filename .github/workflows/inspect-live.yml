@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "crates/scythe-inspect/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       # Drift-rule default severities live here, and the live drift suite
       # asserts them.
       - "crates/scythe-lint/src/rules/drift.rs"
@@ -17,6 +19,8 @@ on:
       - "crates/scythe-cli/src/commands/lint_cmd.rs"
       - "crates/scythe-cli/src/commands/generate.rs"
       - "crates/scythe-cli/src/commands/inspect.rs"
+      - "crates/scythe-cli/src/commands/snapshot.rs"
+      - "crates/scythe-cli/src/commands/shared.rs"
       - "crates/scythe-cli/tests/lint_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
@@ -26,11 +30,15 @@ on:
   pull_request:
     paths:
       - "crates/scythe-inspect/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "crates/scythe-lint/src/rules/drift.rs"
       - "crates/scythe-lint/src/audit/**"
       - "crates/scythe-cli/src/commands/lint_cmd.rs"
       - "crates/scythe-cli/src/commands/generate.rs"
       - "crates/scythe-cli/src/commands/inspect.rs"
+      - "crates/scythe-cli/src/commands/snapshot.rs"
+      - "crates/scythe-cli/src/commands/shared.rs"
       - "crates/scythe-cli/tests/lint_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
@@ -212,8 +220,21 @@ jobs:
           printf 'subjectAltName=DNS:localhost\n' > san.ext
           openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
             -days 2 -extfile san.ext -out server.crt
+          # A CA that signed nothing: a root certificate the server certificate must not satisfy.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=scythe wrong CA" \
+            -keyout wrong-ca.key -out wrong-ca.crt
+          # `plainonly` may not use TLS and `tlsonly` may not use plain text; they decide
+          # what sslmode=prefer and sslmode=allow retry. Every other role needs its password.
+          cat > pg_hba.conf <<'HBA'
+          local all all trust
+          hostssl all plainonly all reject
+          hostnossl all plainonly all trust
+          hostnossl all tlsonly all reject
+          hostssl all tlsonly all trust
+          host all all all scram-sha-256
+          HBA
           # The alpine image runs the server as uid 70, which must own a 0600 key.
-          sudo chown 70:70 server.key server.crt
+          sudo chown 70:70 server.key server.crt pg_hba.conf
           sudo chmod 600 server.key
 
       - name: Start a plain server with a socket directory and a TLS server
@@ -228,7 +249,8 @@ jobs:
             -e POSTGRES_USER=scythe -e POSTGRES_PASSWORD=scythe -e POSTGRES_DB=scythe_inspect_test \
             -p 5433:5432 -v "$RUNNER_TEMP/certs:/certs:ro" \
             postgres:17-alpine \
-            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key \
+            -c hba_file=/certs/pg_hba.conf
           for name in scythe-pg-plain scythe-pg-tls; do
             ready=
             for _ in $(seq 1 60); do
@@ -244,14 +266,17 @@ jobs:
               exit 1
             fi
           done
-          docker exec scythe-pg-plain psql -U scythe -d scythe_inspect_test \
-            -c "CREATE ROLE postgres LOGIN SUPERUSER" -c "CREATE DATABASE postgres OWNER postgres"
+          # The `postgres` database exists already; the socket test only needs the role to log in.
+          docker exec scythe-pg-plain psql -U scythe -d scythe_inspect_test -c "CREATE ROLE postgres LOGIN"
+          docker exec scythe-pg-tls psql -U scythe -d scythe_inspect_test \
+            -c "CREATE ROLE plainonly LOGIN" -c "CREATE ROLE tlsonly LOGIN"
 
       - name: Run the connect-helper live tests, TLS and socket included
         env:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_inspect_test
           SCYTHE_TEST_TLS_DATABASE_URL: postgres://scythe:scythe@localhost:5433/scythe_inspect_test
           SCYTHE_TEST_TLS_ROOT_CERT: ${{ runner.temp }}/certs/ca.crt
+          SCYTHE_TEST_TLS_WRONG_ROOT_CERT: ${{ runner.temp }}/certs/wrong-ca.crt
           SCYTHE_TEST_SOCKET_DIR: ${{ runner.temp }}/pgsock
           SCYTHE_TEST_SOCKET_PORT: "5432"
         run: >-

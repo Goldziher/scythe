@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::engine::quote_ident;
 use super::plan::MigrationFile;
 use crate::commands::shared::{UP_SUFFIX, strip_suffix_ignore_case};
 
@@ -21,6 +22,17 @@ pub struct ForeignTable {
     pub schema: Option<String>,
     /// Table name, matched exactly (the tool created it quoted).
     pub name: String,
+}
+
+impl ForeignTable {
+    /// The table as a double-quoted SQL identifier, schema first when given.
+    pub fn quoted(&self) -> String {
+        let name = quote_ident(&self.name, '"');
+        match &self.schema {
+            Some(schema) => format!("{}.{name}", quote_ident(schema, '"')),
+            None => name,
+        }
+    }
 }
 
 impl std::fmt::Display for ForeignTable {
@@ -87,10 +99,10 @@ impl HistorySource {
     }
 
     /// Query listing the recorded migration names and their ids as text,
-    /// oldest first, from the already quoted `qualified_table`.
-    pub fn names_query(&self, qualified_table: &str) -> String {
+    /// oldest first, from `table` (quoted here, schema first when it has one).
+    pub fn names_query(&self, table: &ForeignTable) -> String {
         match self {
-            Self::NodePgMigrate { .. } => format!("SELECT name::text, id::text FROM {qualified_table} ORDER BY id"),
+            Self::NodePgMigrate { .. } => format!("SELECT name::text, id::text FROM {} ORDER BY id", table.quoted()),
         }
     }
 }
@@ -265,10 +277,42 @@ mod tests {
     fn the_names_query_reads_the_name_column_in_id_order() {
         let source = HistorySource::parse("node-pg-migrate").unwrap();
         assert_eq!(source.tool(), "node-pg-migrate");
+        let table = ForeignTable {
+            schema: Some("public".to_string()),
+            name: "pgmigrations".to_string(),
+        };
         assert_eq!(
-            source.names_query("\"public\".\"pgmigrations\""),
+            source.names_query(&table),
             "SELECT name::text, id::text FROM \"public\".\"pgmigrations\" ORDER BY id"
         );
+    }
+
+    #[test]
+    fn the_names_query_quotes_the_schema_and_table_it_is_given() {
+        let source = HistorySource::parse("node-pg-migrate=we\"ird.Hist; DROP").unwrap();
+        assert_eq!(
+            source.names_query(source.table()),
+            "SELECT name::text, id::text FROM \"we\"\"ird\".\"Hist; DROP\" ORDER BY id"
+        );
+    }
+
+    #[test]
+    fn a_table_without_a_schema_is_quoted_by_name_alone() {
+        let source = HistorySource::parse("node-pg-migrate").unwrap();
+        assert_eq!(
+            source.names_query(source.table()),
+            "SELECT name::text, id::text FROM \"pgmigrations\" ORDER BY id"
+        );
+    }
+
+    #[test]
+    fn recorded_names_match_case_sensitively() {
+        let files = [file("0001_users.sql")];
+
+        let import = match_history(&files, &recorded(&["0001_Users"]), &HashSet::new()).unwrap();
+
+        assert!(import.matched.is_empty());
+        assert_eq!(import.unmatched, ["0001_Users"]);
     }
 
     #[test]

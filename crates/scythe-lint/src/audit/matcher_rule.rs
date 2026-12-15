@@ -95,7 +95,7 @@ fn statement_locks(ctx: &LintContext<'_>) -> Vec<StatementLock> {
     if ctx.file.state().is_some() {
         ctx.file.locks().to_vec()
     } else {
-        locks_of(ctx.stmt)
+        locks_of(ctx.stmt, ctx.file.migration_settings().pg_version)
     }
 }
 
@@ -215,6 +215,7 @@ impl LintRule for MatcherRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::migration_settings::PgVersion;
     use ahash::AHashMap;
 
     #[test]
@@ -552,9 +553,10 @@ mod tests {
 
     #[test]
     fn lock_bindings_name_the_strongest_lock_of_the_statement() {
-        let locks = locks_of(&parse_stmt(
-            "ALTER TABLE orders ADD CONSTRAINT orders_a_fk FOREIGN KEY (a_id) REFERENCES accounts (id)",
-        ));
+        let locks = locks_of(
+            &parse_stmt("ALTER TABLE orders ADD CONSTRAINT orders_a_fk FOREIGN KEY (a_id) REFERENCES accounts (id)"),
+            PgVersion::DEFAULT,
+        );
         assert_eq!(
             lock_bindings(&locks),
             [

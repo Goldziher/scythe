@@ -686,3 +686,25 @@ fn baseline_from_node_pg_migrate_is_refused_on_sqlite_and_records_nothing() {
     assert!(!fx.table_exists("history"));
     assert_eq!(fx.history_versions(), "");
 }
+
+#[test]
+fn baseline_from_node_pg_migrate_is_refused_on_a_mysql_block_before_connecting() {
+    let fx = Fixture::new();
+    fs::write(
+        fx.dir.path().join("scythe.toml"),
+        "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"mysql\"\n\
+         schema = [\"migrations/*.sql\"]\nqueries = [\"q.sql\"]\n",
+    )
+    .unwrap();
+    fx.write("001_a.sql", "SELECT 1;");
+
+    let result = fx.run(&["baseline", "--from", "node-pg-migrate"]).failure().code(1);
+
+    assert!(
+        stderr(&result).contains(
+            "--from node-pg-migrate reads a PostgreSQL history table and cannot be used with a mysql [[sql]] block"
+        ),
+        "{}",
+        stderr(&result)
+    );
+}
