@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:078101897566e39997900a86474c14b088d231e4165e7e132f73651c82b468b6
-Source-Hash: blake3:9731fd5690ad288b1b6ddd0f156cbc89e2dee82be67dc99a9327797d42efea8d
+Content-Hash: blake3:15d3ba0cff8c791494f5c28f55358643324bec7a2d2e9b72629897c3f786773d
+Source-Hash: blake3:121d20ee602e62d7cac436e8fd9e33f818888e4f1529500b57b1e19b76215432
 Schema-Version: v1
 -->
 
@@ -145,7 +145,7 @@ All annotations use `-- @` prefix in SQL comments.
 
 ### @optional rewriting
 
-`@optional` rewrites `WHERE col = $1` into `WHERE ($1 IS NULL OR col = $1)`. Works with: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`.
+`@optional` rewrites `WHERE col = $1` into `WHERE ($1 IS NULL OR col = $1)`. Works with: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`. The column side may be a function call, a cast or a JSON access chain (`doc -> 'a' ->> 'b' = $1`, `doc #>> '{a,b}' = $1`).
 
 ```sql
 -- @name SearchUsers

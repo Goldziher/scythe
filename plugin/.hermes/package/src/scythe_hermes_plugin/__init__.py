@@ -1,6 +1,6 @@
 # AI-RULEZ :: GENERATED FILE — DO NOT EDIT
 # Content-Hash: blake3:11e276321c89897fcb3514317d4fdfad5224fc29ddf19260eabe06edbc305fd5
-# Source-Hash: blake3:9731fd5690ad288b1b6ddd0f156cbc89e2dee82be67dc99a9327797d42efea8d
+# Source-Hash: blake3:121d20ee602e62d7cac436e8fd9e33f818888e4f1529500b57b1e19b76215432
 # Schema-Version: v1
 
 """Hermes Agent plugin package."""

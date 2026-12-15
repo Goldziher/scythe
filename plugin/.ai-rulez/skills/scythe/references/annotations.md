@@ -54,7 +54,8 @@ SELECT id, name FROM users WHERE status = $1 AND name ILIKE $2;
 Rewritten: `WHERE ($1 IS NULL OR status = $1) AND ($2 IS NULL OR name ILIKE $2)`
 
 Supported placements: `col <op> $N` or `$N <op> col` with `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`,
-`[NOT] LIKE`, `[NOT] ILIKE`; `col = ANY($N::int[])` (also `ALL`, `SOME`); a row value
+`[NOT] LIKE`, `[NOT] ILIKE`, where `col` may also be a function call (`lower(name) = $N`), a cast or a JSON
+access chain (`doc -> 'a' ->> 'b' = $N`, `doc #>> '{a,b}' = $N`); `col = ANY($N::int[])` (also `ALL`, `SOME`); a row value
 `(a, b) < ($N, $M)`; and `LIMIT $N` / `OFFSET $N` on PostgreSQL and CockroachDB, where NULL means no
 limit and the SQL is left as written. A cast written on the placeholder (`$N::timestamptz`) stays
 inside the predicate. The right side may be a `||` concatenation containing the placeholder

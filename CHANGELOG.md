@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `-- @optional` guards a predicate whose column side is a JSON access chain (`doc -> 'a' ->> 'b' = $1`,
+  `doc #>> '{a,b}' = $1`, `doc -> 0 = $1`) the same way as a column, function call or cast operand. The
+  guard stays `($1 IS NULL OR <predicate>)` and the parameter is typed from the expression (issue #397).
 - `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
   by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
   is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with

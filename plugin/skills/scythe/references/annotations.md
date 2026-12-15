@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:3bed89d4c21777777b620425fe5035d384ac81b3f59b9746f137144e9653c726
-Source-Hash: blake3:9731fd5690ad288b1b6ddd0f156cbc89e2dee82be67dc99a9327797d42efea8d
+Content-Hash: blake3:55283e758eb04168119e8b3a3b558fa961f667db33946ab9769524800da02dc3
+Source-Hash: blake3:121d20ee602e62d7cac436e8fd9e33f818888e4f1529500b57b1e19b76215432
 Schema-Version: v1
 -->
 
@@ -61,7 +61,8 @@ SELECT id, name FROM users WHERE status = $1 AND name ILIKE $2;
 Rewritten: `WHERE ($1 IS NULL OR status = $1) AND ($2 IS NULL OR name ILIKE $2)`
 
 Supported placements: `col <op> $N` or `$N <op> col` with `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`,
-`[NOT] LIKE`, `[NOT] ILIKE`; `col = ANY($N::int[])` (also `ALL`, `SOME`); a row value
+`[NOT] LIKE`, `[NOT] ILIKE`, where `col` may also be a function call (`lower(name) = $N`), a cast or a JSON
+access chain (`doc -> 'a' ->> 'b' = $N`, `doc #>> '{a,b}' = $N`); `col = ANY($N::int[])` (also `ALL`, `SOME`); a row value
 `(a, b) < ($N, $M)`; and `LIMIT $N` / `OFFSET $N` on PostgreSQL and CockroachDB, where NULL means no
 limit and the SQL is left as written. A cast written on the placeholder (`$N::timestamptz`) stays
 inside the predicate. The right side may be a `||` concatenation containing the placeholder

@@ -100,6 +100,7 @@ them is wrapped; a cast written on the placeholder stays inside the predicate an
 | Placement | Rewritten form |
 |-----------|----------------|
 | `col = $1`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE` (either operand order) | `($1 IS NULL OR col = $1)` |
+| `doc -> 'a' ->> 'b' = $1`, `doc #>> '{a,b}' = $1`, `lower(name) = $1` (any column, call, cast or JSON access chain on the other side) | `($1 IS NULL OR doc -> 'a' ->> 'b' = $1)` |
 | `col = $1::timestamptz` | `($1::timestamptz IS NULL OR col = $1::timestamptz)` |
 | `col = ANY($1::int[])`, `ALL`, `SOME` | `($1::int[] IS NULL OR col = ANY($1::int[]))` |
 | `name ILIKE '%' \|\| $1 \|\| '%'` (a `\|\|` concatenation containing the placeholder on the right) | `($1 IS NULL OR name ILIKE '%' \|\| $1 \|\| '%')` |
