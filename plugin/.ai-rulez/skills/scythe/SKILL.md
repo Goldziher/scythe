@@ -147,7 +147,7 @@ All annotations use `-- @` prefix in SQL comments.
 
 ### @optional rewriting
 
-`@optional` rewrites `WHERE col = $1` into `WHERE ($1 IS NULL OR col = $1)`. Works with: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`.
+`@optional` rewrites `WHERE col = $1` into `WHERE ($1 IS NULL OR col = $1)`. Works with: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`. The column side may be a function call, a cast or a JSON access chain (`doc -> 'a' ->> 'b' = $1`, `doc #>> '{a,b}' = $1`).
 
 ```sql
 -- @name SearchUsers

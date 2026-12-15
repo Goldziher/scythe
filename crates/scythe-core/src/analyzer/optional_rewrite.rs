@@ -21,7 +21,8 @@
 //! occurrence is
 //!
 //! - inside a predicate the rewrite wraps: a comparison `operand <op> $N` or
-//!   `$N <op> operand`, with `<op>` one of `=`, `<>`, `!=`, `<`, `<=`, `>`,
+//!   `$N <op> operand`, where an operand is a column, a function call, a cast
+//!   or a JSON access chain (`doc -> 'a' ->> 'b'`, `doc #>> '{a,b}'`), with with `<op>` one of `=`, `<>`, `!=`, `<`, `<=`, `>`,
 //!   `>=`, `[NOT] LIKE`, `[NOT] ILIKE`; the right side may be a `||`
 //!   concatenation containing the parameter (`name ILIKE '%' || $N || '%'`);
 //!   a quantified comparison `operand <op> ANY|ALL|SOME ($N)`; or a row-value
@@ -52,6 +53,8 @@ use crate::sql_scan::{SqlSpanKind, char_kinds};
 
 const COMPARISON_OPERATORS: [&str; 7] = [">=", "<=", "<>", "!=", ">", "<", "="];
 const PATTERN_OPERATORS: [&str; 4] = ["not ilike", "not like", "ilike", "like"];
+// JSON access operators, longest first so `->>` is not read as `->`.
+const JSON_OPERATORS: [&str; 4] = ["->>", "#>>", "->", "#>"];
 const QUANTIFIERS: [&str; 3] = ["any", "all", "some"];
 // Words that can precede `=`-style punctuation but never name an operand.
 const RESERVED_OPERAND_WORDS: [&str; 8] = ["not", "and", "or", "is", "null", "where", "on", "when"];
@@ -702,6 +705,59 @@ fn parse_operator(scan: &Scan, j: usize, allow_patterns: bool) -> Option<usize> 
 // bracket opens a name only where a name starts (`[t].[c]`), never after one
 // (`arr[1]`).
 fn parse_column_operand(scan: &Scan, start: usize) -> Option<usize> {
+    parse_name_operand(scan, start).map(|end| skip_json_accessors(scan, end))
+}
+
+// The JSON access operators and their keys after an operand
+// (`-> 'a' ->> 'b'`, `#>> '{a,b}'`, `-> 0`); `end` when none follows.
+fn skip_json_accessors(scan: &Scan, mut end: usize) -> usize {
+    loop {
+        let operator = skip_whitespace(scan, end);
+        let Some(after_operator) = parse_json_operator(scan, operator) else {
+            return end;
+        };
+        let key = skip_whitespace(scan, after_operator);
+        let Some(after_key) = parse_json_key(scan, key) else {
+            return end;
+        };
+        end = after_key;
+    }
+}
+
+fn parse_json_operator(scan: &Scan, j: usize) -> Option<usize> {
+    if scan.is_comment(j) {
+        return None;
+    }
+    JSON_OPERATORS.iter().find_map(|operator| {
+        operator
+            .chars()
+            .enumerate()
+            .all(|(k, c)| scan.get(j + k) == Some(&c))
+            .then(|| j + operator.len())
+    })
+}
+
+// A JSON key: a string literal, an integer index or a name-like operand.
+fn parse_json_key(scan: &Scan, start: usize) -> Option<usize> {
+    if let Some(end) = parse_literal(scan, start) {
+        return Some(end);
+    }
+    let digits_start = if scan.get(start) == Some(&'-') {
+        start + 1
+    } else {
+        start
+    };
+    let mut j = digits_start;
+    while scan.get(j).is_some_and(char::is_ascii_digit) {
+        j += 1;
+    }
+    if j > digits_start {
+        return Some(j);
+    }
+    parse_name_operand(scan, start)
+}
+
+fn parse_name_operand(scan: &Scan, start: usize) -> Option<usize> {
     let mut j = start;
     while j < scan.len() {
         if matches!(scan[j], '"' | '`') || (scan[j] == '[' && (j == start || scan[j - 1] == '.')) {
@@ -1366,6 +1422,58 @@ mod tests {
         let error = check_error("SELECT concat('%', $1, '%') FROM t");
         assert!(error.contains("not a predicate it can guard"), "{error}");
         assert!(error.contains("`column ILIKE '%' || $N || '%'`"), "{error}");
+    }
+
+    /// #397: a JSON access chain is an operand like a column, in either orientation.
+    #[test]
+    fn wraps_a_predicate_whose_operand_is_a_json_access_chain() {
+        for (sql, expected) in [
+            (
+                "WHERE part -> 'result' ->> 'contentType' = $1",
+                "WHERE ($1 IS NULL OR part -> 'result' ->> 'contentType' = $1)",
+            ),
+            (
+                "WHERE part->'result'->>'contentType'=$1",
+                "WHERE ($1 IS NULL OR part->'result'->>'contentType'=$1)",
+            ),
+            (
+                "WHERE doc #>> '{a,b}' = $1",
+                "WHERE ($1 IS NULL OR doc #>> '{a,b}' = $1)",
+            ),
+            (
+                "WHERE t.doc #> '{a}' ->> 'b' <> $1 AND id > 0",
+                "WHERE ($1 IS NULL OR t.doc #> '{a}' ->> 'b' <> $1) AND id > 0",
+            ),
+            (
+                "WHERE doc -> 0 ->> 'k' = $1",
+                "WHERE ($1 IS NULL OR doc -> 0 ->> 'k' = $1)",
+            ),
+            (
+                "WHERE doc ->> key_col ILIKE $1",
+                "WHERE ($1 IS NULL OR doc ->> key_col ILIKE $1)",
+            ),
+            ("WHERE $1 = doc ->> 'k'", "WHERE ($1 IS NULL OR $1 = doc ->> 'k')"),
+            (
+                "WHERE lower(doc ->> 'k') = $1",
+                "WHERE ($1 IS NULL OR lower(doc ->> 'k') = $1)",
+            ),
+            (
+                "WHERE doc ->> 'k' = $1::text",
+                "WHERE ($1::text IS NULL OR doc ->> 'k' = $1::text)",
+            ),
+        ] {
+            assert_eq!(rewrite(sql, "p", "string"), expected, "{sql}");
+            assert!(check(sql, "p", true).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_json_access_chain_inside_a_larger_expression_is_not_wrapped() {
+        for sql in ["WHERE doc ->> 'k' = $1 -> 'x'", "WHERE doc ->> 'k' = $1 + 1"] {
+            assert_eq!(rewrite(sql, "p", "string"), sql, "{sql}");
+            let error = check_error(sql);
+            assert!(error.contains("not a predicate it can guard"), "{sql}: {error}");
+        }
     }
 
     /// A call holding the placeholder is part of the operand: the predicate is

@@ -253,6 +253,63 @@ fn optional_rewrites_a_placement_that_only_adds_rows() {
     }
 }
 
+/// #397: `@optional` guards a predicate whose left side is any expression, and
+/// the parameter takes the expression's type.
+#[test]
+fn optional_guards_a_predicate_over_a_json_path_or_function_expression() {
+    let cases = [
+        (
+            "SELECT id FROM events WHERE payload -> 'result' ->> 'contentType' = $1;",
+            "SELECT id FROM events WHERE ($1 IS NULL OR payload -> 'result' ->> 'contentType' = $1);",
+        ),
+        (
+            "SELECT id FROM events WHERE payload #>> '{result,contentType}' = $1;",
+            "SELECT id FROM events WHERE ($1 IS NULL OR payload #>> '{result,contentType}' = $1);",
+        ),
+        (
+            "SELECT id FROM users WHERE lower(name) = $1;",
+            "SELECT id FROM users WHERE ($1 IS NULL OR lower(name) = $1);",
+        ),
+        (
+            "SELECT id FROM events WHERE payload ->> 'contentType' = $1::text;",
+            "SELECT id FROM events WHERE ($1::text IS NULL OR payload ->> 'contentType' = $1::text);",
+        ),
+    ];
+    for (sql, expected) in cases {
+        let query = analyzed(&format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"));
+        assert_eq!(
+            rewrite_optional_params(
+                &query.sql,
+                SqlDialect::PostgreSQL,
+                &query.optional_params,
+                &query.params
+            )
+            .unwrap(),
+            expected,
+            "{sql}"
+        );
+        assert_eq!(
+            query
+                .params
+                .iter()
+                .map(|param| (param.neutral_type.as_str(), param.nullable))
+                .collect::<Vec<_>>(),
+            [("string", true)],
+            "{sql}"
+        );
+    }
+}
+
+/// #397: a JSON key that is itself the optional parameter is not a predicate
+/// the rewrite can guard, and stays an error.
+#[test]
+fn optional_on_a_json_key_placeholder_is_rejected() {
+    assert_invalid_annotation(
+        "-- @name Q\n-- @returns :many\n-- @optional $1\nSELECT id FROM events WHERE payload ->> $1::text = 'x';",
+        "@optional cannot be applied to parameter",
+    );
+}
+
 /// #369: a double negation, a scalar function around the placeholder and an
 /// `EXISTS` with a positive `LIMIT` read a NULL argument as "skip this filter",
 /// and the SQL is rewritten in place.
