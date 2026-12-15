@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `set_config(text, text, boolean)` and `current_setting(text [, boolean])` are in the PostgreSQL function
+  catalog: both return text, placeholder arguments are typed text, and `current_setting` is nullable only
+  with `missing_ok` (issue #398).
 - `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
   by default (`non_null` unless set). `-- @nullable_elements` still applies to one parameter. Any other value
   is a config error (issue #321). New public API: `scythe_core::analyzer::analyze_with_options` with
@@ -957,6 +960,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The PostgreSQL operators `?`, `?|`, `?&`, `@>`, `<@`, `@?` and `@@` infer `bool` in a projection and
+  inside `CASE` branches, not `json` (issue #394).
 - A correlated column inside `x = ANY (SELECT ...)` or `x <> ALL (SELECT ...)` resolves against the enclosing
   query, and an unknown column in such a subquery is reported as `UNKNOWN_COLUMN` instead of being dropped
   without an error.

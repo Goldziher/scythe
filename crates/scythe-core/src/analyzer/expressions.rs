@@ -210,7 +210,16 @@ impl<'a> Analyzer<'a> {
                     | BinaryOperator::PGRegexMatch
                     | BinaryOperator::PGRegexIMatch
                     | BinaryOperator::PGRegexNotMatch
-                    | BinaryOperator::PGRegexNotIMatch => {
+                    | BinaryOperator::PGRegexNotIMatch
+                    // jsonb key-existence, containment and jsonpath/text-search
+                    // match operators are predicates wherever they appear (#394).
+                    | BinaryOperator::Question
+                    | BinaryOperator::QuestionPipe
+                    | BinaryOperator::QuestionAnd
+                    | BinaryOperator::AtArrow
+                    | BinaryOperator::ArrowAt
+                    | BinaryOperator::AtQuestion
+                    | BinaryOperator::AtAt => {
                         // SQL is three-valued: a comparison (or AND/OR) with
                         // a NULL operand yields NULL, not `false` (#119).
                         // `false AND NULL = false` is a stricter true
@@ -1095,6 +1104,15 @@ impl<'a> Analyzer<'a> {
             "gen_random_uuid" | "uuid_generate_v4" => TypeInfo::new("uuid", false),
             "nextval" | "currval" | "lastval" | "setval" => TypeInfo::new("int64", false),
             "pg_typeof" => TypeInfo::new("string", false),
+            "set_config" => {
+                self.register_function_arg_types(func, &["string", "string", "bool"]);
+                TypeInfo::new("string", false)
+            }
+            "current_setting" => {
+                self.register_function_arg_types(func, &["string", "bool"]);
+                // With `missing_ok` an unknown setting yields NULL instead of an error.
+                TypeInfo::new("string", self.get_function_args(func).len() > 1)
+            }
 
             _ => self.infer_catalog_function_type(func, scope).unwrap_or_else(|| {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
@@ -2476,6 +2494,42 @@ mod tests {
         let ti = analyzer.infer_function_type(&func, &scope);
         assert_eq!(ti.neutral_type, "json");
         assert!(!ti.nullable);
+    }
+
+    #[test]
+    fn test_set_config_returns_non_nullable_string() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let scope = empty_scope();
+        let func = make_func(
+            "set_config",
+            vec![string_literal("lock_timeout"), string_literal("5s"), int_literal()],
+        );
+        let ti = analyzer.infer_function_type(&func, &scope);
+        assert_eq!(ti.neutral_type, "string");
+        assert!(!ti.nullable);
+    }
+
+    #[test]
+    fn test_current_setting_is_non_nullable_without_missing_ok() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let scope = empty_scope();
+        let func = make_func("current_setting", vec![string_literal("lock_timeout")]);
+        let ti = analyzer.infer_function_type(&func, &scope);
+        assert_eq!(ti.neutral_type, "string");
+        assert!(!ti.nullable);
+    }
+
+    #[test]
+    fn test_current_setting_with_missing_ok_is_nullable() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let scope = empty_scope();
+        let func = make_func("current_setting", vec![string_literal("app.tenant"), int_literal()]);
+        let ti = analyzer.infer_function_type(&func, &scope);
+        assert_eq!(ti.neutral_type, "string");
+        assert!(ti.nullable);
     }
 
     #[test]
