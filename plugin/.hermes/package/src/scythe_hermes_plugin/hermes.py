@@ -1,6 +1,6 @@
 # AI-RULEZ :: GENERATED FILE — DO NOT EDIT
 # Content-Hash: blake3:6493876cbf379aa936215bfc8580764781d62c6f8fa6d45e83f52ee70e7d9dd8
-# Source-Hash: blake3:424598599cc064d04325fb82ffcf89a4d798a8063fe37fed13a1692a5b03618a
+# Source-Hash: blake3:be60081a5b06406d9ea29628b164232d1d1316c846993a52d479e9596b7c835c
 # Schema-Version: v1
 
 """Register the bundled Scythe skill with Hermes Agent."""

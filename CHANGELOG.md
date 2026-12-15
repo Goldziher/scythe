@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-15
+
 ### Added
 
 - `scythe migrate baseline --from node-pg-migrate[=schema.table]` adopts a PostgreSQL database that
@@ -407,8 +409,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not). The rules below read it, and their messages name the lock and what it blocks (issue #344).
   SC-MIG03 and SC-MIG05 name the lock the table gives: `SHARE` for a plain `CREATE INDEX` (writes wait,
   reads run), `ACCESS EXCLUSIVE` for a `CHECK` and `SHARE ROW EXCLUSIVE` for a `FOREIGN KEY`.
-- SC-MIG20 require-lock-timeout: a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on a
-  table the file did not create, with no `lock_timeout` in effect. `SET`, `SET LOCAL`, `set_config`,
+- SC-MIG20 require-lock-timeout: a statement that takes `SHARE` or a stronger lock (one that blocks writes) on
+  a table the file did not create, with no `lock_timeout` in effect. `SHARE UPDATE EXCLUSIVE` statements
+  (`CREATE INDEX CONCURRENTLY`, `VALIDATE CONSTRAINT`) block no reads or writes while they wait. `SET`, `SET LOCAL`, `set_config`,
   `RESET`, a rollback and `0` (no timeout) are followed per statement through the migration context;
   it reports once per transaction, on the first statement whose finding is not suppressed inline (issue
   #333). `LOCK TABLE ... NOWAIT` never waits and is not reported. A `DO` block whose code names

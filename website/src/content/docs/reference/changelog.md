@@ -9,6 +9,38 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-15
+
+### Added
+
+- `scythe migrate apply | status | baseline | verify` runs migration files on
+  PostgreSQL, MySQL/MariaDB and SQLite, with checksums, an advisory lock and
+  `apply --audit`; `baseline --from node-pg-migrate` adopts a database another
+  tool migrated, and `status --check` exits 3 when anything is pending.
+- PostgreSQL connections support TLS (`sslmode`, `sslrootcert`) and read the
+  libpq `PG*` environment variables when no URL is given.
+- `scythe snapshot` writes a live PostgreSQL schema as deterministic DDL.
+- `scythe audit` follows each migration file's transaction and lock state:
+  new rules for lock timeouts, concurrent index builds, table rewrites, enum
+  values and constraint validation, and `--explain-locks` lists each
+  statement's lock.
+- `scythe inspect` gains index-health, row-level-security, `plpgsql_check` and
+  materialized-view checks.
+- Annotations: `@row`, `@fragment` / `@include`, `@variants`, `@nullable`,
+  `@nullable_elements`, `@json`, `@type $N`, and `@optional` on JSON access
+  chains.
+- TypeScript: `output_layout = "per_file"`, `zod_parse`, and
+  `json_types_import` for typed JSON columns.
+- `schema_external` for type-only schema files, `[check] ignore_objects`,
+  `migration_format`, `generate --strict` and `--format github|junit|gitlab|gcc`.
+
+### Changed
+
+- Parameter types and nullability are inferred in more places, and an
+  uninferable parameter fails with `UNRESOLVED_TYPE`.
+- `@optional` placement is checked against an allowlist of positions; see the
+  repository CHANGELOG for this and the other breaking changes.
+
 ## [0.21.0] - 2026-12-01
 
 ### Added
