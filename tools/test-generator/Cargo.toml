@@ -3,6 +3,7 @@ name = "test-generator"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+publish = false
 description = "Test fixture code generator for scythe"
 repository = "https://github.com/Goldziher/scythe"
 authors = ["Na'aman Hirschfeld"]

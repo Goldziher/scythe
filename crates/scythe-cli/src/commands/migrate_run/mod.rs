@@ -30,6 +30,7 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
+use scythe_core::dialect::SqlDialect;
 use scythe_inspect::parse_inspect_section;
 use serde::Deserialize;
 
@@ -45,7 +46,7 @@ pub use adopt::HistorySource;
 use adopt::match_history;
 use engine::{Engine, EngineKind, foreign_history_unsupported};
 use plan::{
-    MigrationFile, MigrationState, Plan, baseline_targets, build_plan, load_migrations, prepare, render_plan,
+    MigrationFile, MigrationState, Plan, Prepared, baseline_targets, build_plan, load_migrations, prepare, render_plan,
     render_plan_json, short_checksum,
 };
 
@@ -415,10 +416,33 @@ async fn preview_apply(session: &impl Engine, files: &[MigrationFile], gate: &Ga
     println!("would apply {} migration(s):", pending.len());
     let project_dialect = gate.engine.dialect();
     for file in pending {
-        let prepared = prepare(file, &project_dialect, |statement| session.needs_autocommit(statement))?;
+        let prepared = prepare_for(session, file, &project_dialect)?;
         println!("  {}  ({})", file.version, session.describe_mode(&prepared.mode));
     }
     Ok(Outcome::Clean)
+}
+
+// `file` split into statements and resolved to an execution mode for `session`'s
+// engine, or an error when the engine refuses one of its statements.
+fn prepare_for<'a>(
+    session: &impl Engine,
+    file: &'a MigrationFile,
+    dialect: &SqlDialect,
+) -> Result<Prepared<'a>, String> {
+    let prepared = prepare(file, dialect, |statement| session.needs_autocommit(statement))?;
+    match prepared
+        .statements
+        .iter()
+        .find_map(|statement| session.rejects(statement).map(|reason| (statement, reason)))
+    {
+        Some((statement, reason)) => Err(format!(
+            "{}: statement at line {} {reason}\n    {}",
+            file.version,
+            statement.line,
+            statement.excerpt()
+        )),
+        None => Ok(prepared),
+    }
 }
 
 async fn apply(session: &impl Engine, files: &[MigrationFile], gate: &Gate<'_>) -> Result<Outcome, BoxError> {
@@ -433,7 +457,7 @@ async fn apply(session: &impl Engine, files: &[MigrationFile], gate: &Gate<'_>) 
     let prepared = plan
         .pending()
         .into_iter()
-        .map(|file| prepare(file, &project_dialect, |statement| session.needs_autocommit(statement)))
+        .map(|file| prepare_for(session, file, &project_dialect))
         .collect::<Result<Vec<_>, _>>()?;
     if prepared.is_empty() {
         println!("nothing to apply");

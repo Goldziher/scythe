@@ -150,3 +150,30 @@ fn an_unreadable_plpgsql_procedure_body_is_reported_as_not_inspected() {
     );
     assert_eq!(with_rule(&findings, "SC-PARSE01").len(), 0, "{findings:?}");
 }
+
+#[test]
+fn every_procedure_of_a_file_with_many_procedures_is_reported_at_its_own_line() {
+    const PROCEDURES: usize = 60;
+    let sql: String = (0..PROCEDURES)
+        .map(|index| {
+            format!(
+                "CREATE PROCEDURE p{index}(tbl text) LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE 'DROP TABLE ' || tbl; END $$;\n"
+            )
+        })
+        .collect();
+
+    let (findings, code) = audit(&sql);
+
+    let sec13 = with_rule(&findings, "SC-SEC13");
+    assert_eq!(sec13.len(), PROCEDURES, "findings: {findings:?}");
+    for (index, finding) in sec13.iter().enumerate() {
+        assert_eq!(finding["line"], index + 1, "{finding}");
+        assert!(
+            finding["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with(&format!("procedure `p{index}` "))),
+            "{finding}"
+        );
+    }
+    assert_eq!(code, Some(2));
+}

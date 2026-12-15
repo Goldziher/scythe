@@ -7,12 +7,17 @@
 //! a failing file is rolled back alone and the files before it are committed
 //! when the lock is released. A standalone file cannot run inside a
 //! transaction, so the lock transaction is committed before it and taken again
-//! after it; the database is not locked while a standalone file runs. Besides
+//! after it; the database is not locked while a standalone file runs, so a
+//! sidecar lock file (`<database>.scythe-lock`, an advisory file lock) is held
+//! for the whole run and keeps every other runner out meanwhile. Besides
 //! `VACUUM` and its own transaction statements, a file with `ATTACH`, `DETACH`,
 //! `PRAGMA foreign_keys` or `PRAGMA journal_mode` runs standalone, since those
 //! need autocommit. The history table lives in `main`: an attached database does
 //! not exist yet when the table is created.
 
+use std::cell::RefCell;
+use std::fs::{File, TryLockError};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, params};
@@ -29,6 +34,13 @@ const DEFAULT_SCHEMA: &str = "main";
 // Name of the savepoint one file or baseline runs in.
 const SAVEPOINT: &str = "scythe_migrate";
 
+// Suffix of the sidecar file whose advisory lock keeps other runners out for the
+// whole run, including the stretches where a standalone file runs unlocked.
+const LOCK_FILE_SUFFIX: &str = ".scythe-lock";
+
+// Delay between attempts to take the sidecar lock.
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 // Longest busy timeout SQLite accepts, in milliseconds.
 const MAX_BUSY_TIMEOUT_MS: u128 = i32::MAX as u128;
 
@@ -41,6 +53,10 @@ pub struct Session {
     schema: String,
     // History table name, as written.
     name: String,
+    // The sidecar lock file for a database on disk.
+    lock_path: Option<PathBuf>,
+    // The open sidecar lock file while this run holds the lock.
+    lock_file: RefCell<Option<File>>,
 }
 
 impl Session {
@@ -63,8 +79,45 @@ impl Session {
             table: format!("{}.{}", quote_ident(schema, '"'), quote_ident(name, '"')),
             schema: schema.to_string(),
             name: name.to_string(),
+            lock_path: lock_file_path(url),
+            lock_file: RefCell::new(None),
             connection,
         })
+    }
+
+    // Take the advisory lock on the sidecar file, polling until `timeout`
+    // elapses. A database without a file (in memory) has nothing to lock.
+    fn take_file_lock(&self, timeout: Duration) -> Result<(), String> {
+        let Some(path) = &self.lock_path else {
+            return Ok(());
+        };
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(|error| format!("failed to open the lock file `{}`: {error}", path.display()))?;
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => {
+                    return Err(format!("failed to take the lock file `{}`: {error}", path.display()));
+                }
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(lock_held_error(timeout));
+            }
+            std::thread::sleep(LOCK_POLL_INTERVAL);
+        }
+        *self.lock_file.borrow_mut() = Some(file);
+        Ok(())
+    }
+
+    // Closing the file releases its lock.
+    fn release_file_lock(&self) {
+        self.lock_file.borrow_mut().take();
     }
 
     fn exec(&self, sql: &str) -> Result<(), String> {
@@ -83,6 +136,15 @@ impl Session {
     }
 
     fn take_lock(&self, timeout: Duration) -> Result<(), String> {
+        self.take_file_lock(timeout)?;
+        let result = self.take_database_lock(timeout);
+        if result.is_err() {
+            self.release_file_lock();
+        }
+        result
+    }
+
+    fn take_database_lock(&self, timeout: Duration) -> Result<(), String> {
         let millis = timeout.as_millis().min(MAX_BUSY_TIMEOUT_MS);
         let busy_timeout = Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX));
         self.connection
@@ -90,10 +152,7 @@ impl Session {
             .map_err(|error| format!("failed to set the lock timeout: {error}"))?;
         self.connection.execute_batch("BEGIN EXCLUSIVE").map_err(|error| {
             if is_busy(&error) {
-                format!(
-                    "another migration run holds the lock; gave up after {}s (--lock-timeout)",
-                    timeout.as_secs()
-                )
+                lock_held_error(timeout)
             } else {
                 format!("failed to take the migration lock: {error}")
             }
@@ -216,7 +275,9 @@ impl Engine for Session {
     /// Commit the lock transaction, and with it every file recorded in it. A
     /// run that stopped at a failing file still keeps the files before it.
     async fn unlock(&self) -> Result<(), String> {
-        self.commit()
+        let result = self.commit();
+        self.release_file_lock();
+        result
     }
 
     /// Create the history table if it does not exist.
@@ -277,6 +338,24 @@ fn needs_autocommit(words: &[String]) -> bool {
             .any(|word| matches!(*word, "FOREIGN_KEYS" | "JOURNAL_MODE")),
         _ => false,
     }
+}
+
+fn lock_held_error(timeout: Duration) -> String {
+    format!(
+        "another migration run holds the lock; gave up after {}s (--lock-timeout)",
+        timeout.as_secs()
+    )
+}
+
+// The sidecar lock file of the database at `url`, or `None` for one that lives
+// in memory. A `file:` URI loses its scheme and query.
+fn lock_file_path(url: &str) -> Option<PathBuf> {
+    let path = url.strip_prefix("file:").unwrap_or(url);
+    let path = path.split('?').next().unwrap_or(path);
+    if path.is_empty() || path == ":memory:" || url.contains("mode=memory") {
+        return None;
+    }
+    Some(PathBuf::from(format!("{path}{LOCK_FILE_SUFFIX}")))
 }
 
 fn is_busy(error: &rusqlite::Error) -> bool {
@@ -343,6 +422,55 @@ mod tests {
             "CREATE TABLE attach (id)",
         ] {
             assert!(!needs_autocommit(&words(sql)), "{sql}");
+        }
+    }
+
+    fn session_on(path: &std::path::Path) -> Session {
+        Session::connect(&path.display().to_string(), "history").unwrap()
+    }
+
+    #[test]
+    fn another_runner_stays_out_while_a_standalone_file_runs_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("app.db");
+        let first = session_on(&database);
+        let second = session_on(&database);
+        first.take_lock(Duration::from_secs(1)).unwrap();
+        // What `apply_standalone` does before it runs the file.
+        first.commit().unwrap();
+
+        let error = second.take_lock(Duration::ZERO).unwrap_err();
+
+        assert_eq!(
+            error,
+            "another migration run holds the lock; gave up after 0s (--lock-timeout)"
+        );
+    }
+
+    #[test]
+    fn a_runner_can_take_the_lock_once_the_other_runner_released_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("app.db");
+        let first = session_on(&database);
+        let second = session_on(&database);
+        first.take_lock(Duration::from_secs(1)).unwrap();
+        first.commit().unwrap();
+        first.release_file_lock();
+
+        second.take_lock(Duration::ZERO).unwrap();
+        second.commit().unwrap();
+        second.release_file_lock();
+    }
+
+    #[test]
+    fn the_lock_file_follows_the_database_path() {
+        assert_eq!(lock_file_path("app.db"), Some(PathBuf::from("app.db.scythe-lock")));
+        assert_eq!(
+            lock_file_path("file:/tmp/app.db?mode=rwc"),
+            Some(PathBuf::from("/tmp/app.db.scythe-lock"))
+        );
+        for url in [":memory:", "", "file::memory:", "file:app?mode=memory&cache=shared"] {
+            assert_eq!(lock_file_path(url), None, "{url:?}");
         }
     }
 

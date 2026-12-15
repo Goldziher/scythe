@@ -475,6 +475,10 @@ The snapshot reads in one `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` tran
 
 A default `scythe.toml` that cannot be parsed is set aside with a warning when `--config` is not given; an explicit `--config` that cannot be read is an error. A failed connection prints the host, port, database and user; the connection string, which may hold a password, is not printed.
 
+### MySQL and MariaDB TLS
+
+`inspect`, `schema-diff` and `migrate` connect to MySQL and MariaDB with rustls. TLS is requested in the URL as `mysql_async` parses it: `?require_ssl=true` turns it on, `verify_ca=false` accepts an untrusted certificate chain and `verify_identity=false` skips the host name check (both default to checking). Without `require_ssl` the connection is plain text. A server that does not offer TLS fails a connection that asked for it.
+
 ### PostgreSQL TLS
 
 Every command that connects to PostgreSQL (`check --database-url`, `inspect`, `snapshot`, `migrate`) reads TLS settings from the connection string, a `postgres://` URL or a `host=... dbname=...` key/value string:
@@ -502,7 +506,8 @@ Differences from libpq:
 - Under `require`, an explicit `sslrootcert` (or `$PGSSLROOTCERT`) file that does not exist fails the connection and names the file; libpq connects without verification there. Only the implicit `~/.postgresql/root.crt` is skipped when absent.
 - `~/.postgresql/root.crt` is looked up in `$HOME`, else `$USERPROFILE`, on every platform; libpq on Windows reads `%APPDATA%\postgresql\root.crt`.
 - Without `PGHOST` and a `host`, `PGDATABASE` connects to `localhost` over TCP; libpq uses its default Unix socket. Set `PGHOST=/var/run/postgresql` (or the socket directory) to use a socket.
-- Client certificates (`sslcert`, `sslkey`), `sslcrl` and `sslpassword` are not supported.
+- Client certificates (`sslcert`, `sslkey`), `sslcrl` and `sslpassword` are not supported. Setting `$PGSSLCERT`, `$PGSSLKEY`, `$PGSSLCRL` or `$PGSSLCRLDIR` is an error naming the variable (unless `sslmode=disable`), instead of being ignored. `$PGREQUIRESSL=1` means `sslmode=require` when neither the string nor `$PGSSLMODE` sets a mode.
+- A `sslrootcert` bundle may hold certificates rustls cannot use; they are skipped, and the connection fails only when none is usable.
 
 ## Exit Codes
 

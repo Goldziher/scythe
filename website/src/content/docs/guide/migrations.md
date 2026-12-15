@@ -96,9 +96,12 @@ PostgreSQL, `DATETIME(3)` and `BOOLEAN` on MySQL, `TEXT` and `INTEGER` on SQLite
 | `execution_time_ms` | How long it ran (0 for a baselined file) |
 | `baselined` | `true` when recorded by `baseline` without running |
 
-The checksum is taken over the content after removing a leading byte-order mark,
-converting `\r\n` to `\n` and trimming trailing whitespace, so those edits do not
-count as changes. Any other edit does.
+The checksum is the SHA-256 of the file's SQL after removing a leading byte-order mark,
+converting `\r\n` to `\n` and trimming leading and trailing whitespace, so those edits
+do not count as changes, and a file hashes the same on Linux and on a Windows checkout.
+For a dbmate, goose or node-pg-migrate file it covers the up section only: the markers
+(and their options, such as `transaction:false`), the text above the up marker and the
+down section are not part of it. Any other edit to the up section does count.
 
 ## Edited migrations
 
@@ -171,13 +174,16 @@ statement rolls the whole file back, nothing after it runs, and the command exit
 
 A file runs without a transaction, statement by statement, when it:
 
-- starts with a `-- scythe:no-transaction` comment line (before any SQL), or
+- starts with a `-- scythe:no-transaction` comment line (before any SQL), or carries the
+  tool's own directive: goose `-- +goose NO TRANSACTION` (anywhere in the file) or
+  `transaction:false` on dbmate's `-- migrate:up` marker, the same directives
+  `scythe audit` reads (node-pg-migrate has none in the file), or
 - contains a statement PostgreSQL cannot run in a transaction block, or one that
   would end the transaction the runner wraps the file in:
   `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
   `REINDEX ... CONCURRENTLY`, `REINDEX DATABASE` and `REINDEX SYSTEM`,
   `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`, `VACUUM`, a bare `CLUSTER`,
-  `DISCARD ALL`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`,
+  `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`,
   `ALTER DATABASE ... SET TABLESPACE`, `ALTER SYSTEM`,
   `CREATE`/`ALTER`/`DROP SUBSCRIPTION` (all treated as non-transactional, although
   some forms are allowed in a transaction), `PREPARE TRANSACTION`,
@@ -206,6 +212,12 @@ semicolon outside all of these are not recognized.
 
 A leading byte-order mark is removed from every file before the header is
 detected and the statements run.
+
+A file with `DISCARD ALL` or `SELECT pg_advisory_unlock_all()` is refused before anything
+runs, naming the statement: both release the session's advisory locks, the migration lock
+included, so another runner could take it and apply the same files while this one is still
+running. Re-taking the lock afterwards cannot close that window. Use `RESET ALL` or
+`DEALLOCATE ALL` instead.
 
 After each file, session settings the file changed (`SET search_path`, `SET
 ROLE`, ...) are reset, so they do not reach the next file. The history table is
@@ -244,7 +256,7 @@ transaction (`VACUUM`, `ATTACH`, `DETACH`, `PRAGMA foreign_keys`, `PRAGMA journa
 `BEGIN`, `COMMIT`, `ROLLBACK`), runs statement
 by statement outside it: the runner commits what ran so far, runs the file, and
 takes the lock again. A file that fails halfway keeps its earlier statements and
-is not recorded.
+is not recorded. Another `scythe migrate` stays excluded meanwhile (see [Locking](#locking)).
 
 ## Locking
 
@@ -257,8 +269,13 @@ On SQLite the lock is an exclusive transaction (`BEGIN EXCLUSIVE`) on the
 database file: while it is held no other connection writes the database, and
 `--lock-timeout` is the busy timeout. In the default rollback-journal mode
 readers are blocked too; in WAL mode they keep reading the last committed state.
-A runner that cannot get the lock in time exits 1. The database is not locked
-while a file without a transaction runs. `status` and `verify` read without the
+A runner that cannot get the lock in time exits 1. A file without a transaction
+cannot run inside that transaction, so the database itself is unlocked while it runs;
+to keep another runner out for that stretch too, every run also holds an advisory
+lock on a sidecar file, `<database>.scythe-lock` (created next to the database, not
+for an in-memory one), from before `BEGIN EXCLUSIVE` until the run ends. A second
+runner waits for it up to `--lock-timeout` and then exits 1, so the file never runs
+twice. Other programs that write the database are not excluded. `status` and `verify` read without the
 lock, so in rollback-journal mode they wait for it only as long as SQLite's
 default busy timeout.
 
@@ -359,11 +376,10 @@ Use `apply --audit` to review the pending migrations in the same step, or run
   `verify-*` mode fails closed and the next host is tried. The libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`)
   fill any keyword the URL leaves unset, also a URL from `--database-url` or `$DATABASE_URL`.
 - Statements are split with the engine's lexer, so MySQL `#` comments and
-  backslash escapes and `CREATE TRIGGER ... BEGIN ... END` bodies stay whole. The
-  MySQL client's `DELIMITER` command is not SQL and is not supported, and a
-  stored procedure or function body (`BEGIN ... END` outside a trigger) is split
-  at its semicolons: put such a routine in a file of its own written as one
-  statement the server accepts, or create it outside the runner.
+  backslash escapes, Oracle `q'[...]'` literals, and the `BEGIN ... END` bodies
+  of `CREATE [OR REPLACE] [DEFINER = ...] TRIGGER` (and, on MySQL and MariaDB,
+  `CREATE PROCEDURE`, `FUNCTION` and `EVENT`) stay whole. The MySQL client's
+  `DELIMITER` command is not SQL and is not supported.
 - Migrations are forward only: there is no rollback command.
 - Order is checked against the file order, not against `applied_at`: a pending
   file before the latest applied one is refused unless `--allow-out-of-order`.

@@ -3,6 +3,7 @@ name = "integration-test-generator"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+publish = false
 description = "Integration test generator for scythe — renders language-specific tests from templates"
 repository = "https://github.com/Goldziher/scythe"
 authors = ["Na'aman Hirschfeld"]

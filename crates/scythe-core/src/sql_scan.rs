@@ -43,6 +43,9 @@ pub(crate) struct LexOptions {
     pub backtick_identifiers: bool,
     /// Whether `[...]` quotes an identifier, with `]]` as the escape.
     pub bracket_identifiers: bool,
+    /// Whether `q'[...]'` alternative-quoting literals exist (Oracle): the
+    /// delimiter after `q'` closes the literal only when followed by `'`.
+    pub oracle_q_quotes: bool,
 }
 
 impl LexOptions {
@@ -57,6 +60,7 @@ impl LexOptions {
         double_slash_comments: false,
         backtick_identifiers: false,
         bracket_identifiers: false,
+        oracle_q_quotes: false,
     };
 
     /// PostgreSQL's rules, also the ones used for PostgreSQL-only rewrites.
@@ -101,7 +105,10 @@ impl LexOptions {
                 bracket_identifiers: true,
                 ..Self::STANDARD
             },
-            SqlDialect::Oracle => Self::STANDARD,
+            SqlDialect::Oracle => Self {
+                oracle_q_quotes: true,
+                ..Self::STANDARD
+            },
         }
     }
 }
@@ -126,6 +133,9 @@ pub(crate) fn is_identifier_byte(byte: u8) -> bool {
 ///   [`LexOptions::dash_comments_need_space`]), and likewise `# ...` when
 ///   [`LexOptions::hash_comments`] and `// ...` when
 ///   [`LexOptions::double_slash_comments`];
+/// - `q'[...]'` and the other `q'<delimiter>...<delimiter>'` literals when
+///   [`LexOptions::oracle_q_quotes`], where `[`, `{`, `(` and `<` close with their
+///   mirror and any other delimiter closes with itself;
 /// - `/* ... */`, which nests only when [`LexOptions::nested_comments`];
 /// - `$$ ... $$` and `$tag$ ... $tag$` when [`LexOptions::dollar_quotes`].
 ///
@@ -379,6 +389,13 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
     let next_is = |byte: u8| bytes.get(start + 1) == Some(&byte);
     match bytes[start] {
         b'\'' => {
+            if let Some(quoted) = options
+                .oracle_q_quotes
+                .then(|| oracle_q_quote_end(sql, start))
+                .flatten()
+            {
+                return Some(Region::quoted(quoted));
+            }
             let backslash = match options.backslash_escapes {
                 BackslashEscapes::Never => false,
                 BackslashEscapes::EscapeStringsOnly => is_escape_string(bytes, start),
@@ -409,6 +426,39 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
         b'$' if options.dollar_quotes => dollar_quote_end(sql, start).map(Region::quoted),
         _ => None,
     }
+}
+
+/// End of the Oracle `q'<delimiter>...<delimiter>'` literal whose opening quote
+/// is at `quote`, or `None` when the quote does not follow a `q` / `Q` that
+/// starts a word or no usable delimiter follows it.
+fn oracle_q_quote_end(sql: &str, quote: usize) -> Option<(usize, bool)> {
+    let bytes = sql.as_bytes();
+    let prefix = quote.checked_sub(1)?;
+    if !matches!(bytes[prefix], b'q' | b'Q')
+        || prefix
+            .checked_sub(1)
+            .is_some_and(|before| continues_word(bytes[before]))
+    {
+        return None;
+    }
+    let open = sql[quote + 1..].chars().next()?;
+    if open.is_whitespace() || open == '\'' {
+        return None;
+    }
+    let close = match open {
+        '[' => ']',
+        '{' => '}',
+        '(' => ')',
+        '<' => '>',
+        other => other,
+    };
+    let body = quote + 1 + open.len_utf8();
+    let closing = format!("{close}'");
+    Some(
+        sql[body..]
+            .find(&closing)
+            .map_or((sql.len(), false), |found| (body + found + closing.len(), true)),
+    )
 }
 
 fn dash_comment_opens(sql: &str, start: usize, options: LexOptions) -> bool {
@@ -827,6 +877,18 @@ mod tests {
                 format!("a {} ; */ d", masked(12)),
             ),
             (SqlDialect::Oracle, "a # `x [y ; c", "a # `x [y ; c".to_string()),
+            (SqlDialect::Oracle, "q'[it's;]' c", format!("q{} c", masked(9))),
+            (SqlDialect::Oracle, "Q'{a--b}' c", format!("Q{} c", masked(8))),
+            (SqlDialect::Oracle, "q'(a;b)' c", format!("q{} c", masked(7))),
+            (SqlDialect::Oracle, "q'<a;b>' c", format!("q{} c", masked(7))),
+            (SqlDialect::Oracle, "q'!a;b's!' c", format!("q{} c", masked(9))),
+            (SqlDialect::Oracle, "q'[]' c", format!("q{} c", masked(4))),
+            (SqlDialect::Oracle, "xq'[a;b]' c", format!("xq{} c", masked(7))),
+            (
+                SqlDialect::PostgreSQL,
+                "q'[it's;]' c",
+                format!("q{}s;]{}", masked(5), masked(3)),
+            ),
             (
                 SqlDialect::PostgreSQL,
                 "a 'x\\' ; 'y' c",
@@ -906,6 +968,13 @@ mod tests {
             (SqlDialect::SQLite, "SELECT 'a\\';b';", vec![11]),
             (SqlDialect::MsSql, "SELECT 'a\\';b';", vec![11]),
             (SqlDialect::Oracle, "SELECT 'a\\';b';", vec![11]),
+            (SqlDialect::Oracle, "SELECT q'[a;b's]'; SELECT 2;", vec![17, 27]),
+            (
+                SqlDialect::Oracle,
+                "SELECT q'{a;b}', q'(c;d)', q'<e;f>', q'!g;h!';",
+                vec![45],
+            ),
+            (SqlDialect::PostgreSQL, "SELECT q'[a;b's]'; SELECT 2;", vec![]),
             (SqlDialect::MySQL, "SELECT 'a\\';b';", vec![14]),
             (SqlDialect::Snowflake, "SELECT 'a\\';b';", vec![14]),
             (SqlDialect::MySQL, "SELECT [a;'b] FROM t;", vec![9]),

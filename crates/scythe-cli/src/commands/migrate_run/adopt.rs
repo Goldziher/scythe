@@ -207,6 +207,7 @@ mod tests {
             path: PathBuf::from(version),
             checksum: String::new(),
             sql: String::new(),
+            no_transaction: false,
         }
     }
 

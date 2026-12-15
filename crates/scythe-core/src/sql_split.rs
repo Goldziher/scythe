@@ -8,7 +8,7 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::dialect::SqlDialect;
-use crate::sql_scan::{LexOptions, Token, TokenKind, code_token_iter, unterminated_region_start};
+use crate::sql_scan::{LexOptions, Token, TokenKind, code_byte_mask, code_token_iter, unterminated_region_start};
 
 /// One statement of a SQL script, without its terminating semicolon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +54,8 @@ impl std::error::Error for UnterminatedRegion {}
 /// comment (nested where the dialect nests them), a dollar-quoted body
 /// (PostgreSQL and Snowflake), parentheses (`CREATE RULE ... DO ALSO (a; b)`)
 /// a `BEGIN ATOMIC ... END` function body or the `BEGIN ... END` body of a
-/// `CREATE TRIGGER` (SQLite, MySQL), where a nested `CASE ... END` is tracked
+/// `CREATE TRIGGER` (SQLite, MySQL) or MySQL `CREATE PROCEDURE`, `FUNCTION`
+/// or `EVENT`, where a nested `CASE ... END` is tracked
 /// too. The last statement needs no terminating semicolon, and a
 /// script of only whitespace and comments has no statements.
 ///
@@ -82,8 +83,10 @@ pub fn split_sql_statements(sql: &str, dialect: &SqlDialect) -> Result<Vec<SqlSt
             statements.extend(open.take().map(|statement| statement.close(sql, &line_starts)));
             continue;
         }
-        let in_trigger = open.as_ref().is_some_and(OpenStatement::creates_a_trigger);
-        nesting.observe(sql, token, next, in_trigger);
+        let in_body = open
+            .as_ref()
+            .is_some_and(|statement| statement.has_begin_end_body(dialect));
+        nesting.observe(sql, token, next, in_body);
         let statement = open.get_or_insert_with(|| OpenStatement {
             range: token.span.clone(),
             words: Vec::new(),
@@ -95,16 +98,184 @@ pub fn split_sql_statements(sql: &str, dialect: &SqlDialect) -> Result<Vec<SqlSt
     Ok(statements)
 }
 
+// Objects whose `CREATE` statement can carry a `BEGIN ... END` body.
+const BODY_KINDS: [&str; 4] = ["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"];
+
+// Words that may sit between `CREATE` and the object kind.
+const CREATE_MODIFIERS: [&str; 6] = ["OR", "REPLACE", "TEMP", "TEMPORARY", "CONSTRAINT", "DEFINER"];
+
+// Words after `DEFINER = <user>` that show the object is not a routine: the
+// user itself is unquoted words, so these end the skip.
+const DEFINER_ENDERS: [&str; 4] = ["VIEW", "SQL", "TABLE", "ALGORITHM"];
+
+/// A line of a T-SQL script that holds only `GO`, the batch separator of
+/// `sqlcmd` and SSMS: a client command, not SQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoLine {
+    /// Byte range of the line without its line terminator, so the separator
+    /// can be blanked without moving anything after it.
+    pub range: Range<usize>,
+    /// 1-based line of the separator.
+    pub line: usize,
+    /// Whether the line is `GO <count>`, which repeats the batch.
+    pub counted: bool,
+    /// Byte offset where the next batch starts: the start of the next line, or
+    /// past the block comment the line leaves open.
+    pub resume: usize,
+}
+
+/// The `GO` batch-separator lines of `sql` under the T-SQL lexical rules.
+///
+/// A line is a separator when only whitespace and comments follow `GO` (any
+/// case), or, for `GO <count>`, one number and comments. A comment may stay
+/// open at the end of the line: the lines it spans belong to the separator. A
+/// `GO` that starts inside a block comment, a multi-line string or a quoted
+/// identifier is text, and so is a line with other code after `GO`. Any other
+/// dialect has no batch separator, so its result is empty.
+pub fn go_separator_lines(sql: &str, dialect: &SqlDialect) -> Vec<GoLine> {
+    if *dialect != SqlDialect::MsSql {
+        return Vec::new();
+    }
+    let code = code_byte_mask(sql, dialect);
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for (index, line) in sql.split_inclusive('\n').enumerate() {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let line_end = offset + line.len();
+        if let Some(counted) = classify_go_line(content, &code[offset..offset + content.len()]) {
+            lines.push(GoLine {
+                range: offset..offset + content.len(),
+                line: index + 1,
+                counted,
+                resume: resume_after_open_comment(&code, line_end),
+            });
+        }
+        offset = line_end;
+    }
+    lines
+}
+
+// Where the next batch starts after a line ending at `line_end`: there, or past
+// the block comment the line leaves open.
+fn resume_after_open_comment(code: &[bool], line_end: usize) -> usize {
+    if line_end == 0 || code[line_end - 1] {
+        return line_end;
+    }
+    code[line_end..]
+        .iter()
+        .position(|is_code| *is_code)
+        .map_or(code.len(), |gap| line_end + gap)
+}
+
+// `Some(counted)` when `line`, whose per-byte code mask is `code`, is a `GO`
+// separator.
+fn classify_go_line(line: &str, code: &[bool]) -> Option<bool> {
+    let leading = line.len() - line.trim_start().len();
+    if !code.get(leading).copied().unwrap_or(false) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    if !bytes.get(leading..leading + 2)?.eq_ignore_ascii_case(b"go") {
+        return None;
+    }
+    let after = leading + 2;
+    let rest: Vec<usize> = (after..bytes.len())
+        .filter(|&index| code[index] && !bytes[index].is_ascii_whitespace())
+        .collect();
+    if rest.is_empty() {
+        return Some(false);
+    }
+    let is_count = bytes[after].is_ascii_whitespace()
+        && rest.iter().all(|&index| bytes[index].is_ascii_digit())
+        && rest.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    is_count.then_some(true)
+}
+
+/// A run of a T-SQL script between `GO` separator lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoBatch<'a> {
+    /// The batch text, without the separator lines.
+    pub text: &'a str,
+    /// Byte offset of `text` in the script.
+    pub offset: usize,
+    /// 1-based line of the script on which `text` starts.
+    pub line: usize,
+}
+
+/// The batches of `sql` between its [`go_separator_lines`], and the first line
+/// holding a `GO <count>` that repeats a batch (which a caller that cannot
+/// repeat a batch should reject).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoBatches<'a> {
+    pub batches: Vec<GoBatch<'a>>,
+    pub counted_line: Option<usize>,
+}
+
+/// Split `sql` into the batches its `GO` lines separate; a script without one
+/// is a single batch. Every separator line ends a batch, a counted one too.
+pub fn split_go_batches<'a>(sql: &'a str, dialect: &SqlDialect) -> GoBatches<'a> {
+    let separators = go_separator_lines(sql, dialect);
+    let counted_line = separators
+        .iter()
+        .find(|separator| separator.counted)
+        .map(|separator| separator.line);
+    let mut batches = Vec::with_capacity(separators.len() + 1);
+    let (mut start, mut start_line) = (0, 1);
+    for separator in &separators {
+        batches.push(GoBatch {
+            text: &sql[start..separator.range.start],
+            offset: start,
+            line: start_line,
+        });
+        start = separator.resume;
+        start_line = separator.line + sql[separator.range.end..separator.resume].matches('\n').count();
+    }
+    batches.push(GoBatch {
+        text: &sql[start..],
+        offset: start,
+        line: start_line,
+    });
+    GoBatches { batches, counted_line }
+}
+
 struct OpenStatement {
     range: Range<usize>,
     words: Vec<String>,
 }
 
 impl OpenStatement {
-    // `CREATE [TEMP | TEMPORARY] TRIGGER [IF NOT EXISTS] ...` so far.
-    fn creates_a_trigger(&self) -> bool {
-        self.words.first().is_some_and(|word| word == "CREATE")
-            && self.words.iter().take(3).any(|word| word == "TRIGGER")
+    // Whether the statement so far is a `CREATE` of an object whose body is a
+    // `BEGIN ... END` block: a trigger in any dialect, and a procedure,
+    // function or event in MySQL and MariaDB.
+    fn has_begin_end_body(&self, dialect: &SqlDialect) -> bool {
+        match self.created_kind() {
+            Some("TRIGGER") => true,
+            Some(_) => *dialect == SqlDialect::MySQL,
+            None => false,
+        }
+    }
+
+    // The `TRIGGER`, `PROCEDURE`, `FUNCTION` or `EVENT` a `CREATE` statement
+    // creates, past modifiers such as `OR REPLACE`, `TEMP`, `CONSTRAINT` and
+    // `DEFINER = <user>` (quoted, `user@host`, `CURRENT_USER`, `CURRENT_USER()`).
+    fn created_kind(&self) -> Option<&str> {
+        let mut words = self.words.iter().map(String::as_str);
+        if words.next() != Some("CREATE") {
+            return None;
+        }
+        let mut in_definer = false;
+        for word in words {
+            if BODY_KINDS.contains(&word) {
+                return Some(word);
+            }
+            match word {
+                "DEFINER" => in_definer = true,
+                _ if in_definer && DEFINER_ENDERS.contains(&word) => return None,
+                _ if in_definer || CREATE_MODIFIERS.contains(&word) => {}
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn close(self, sql: &str, line_starts: &[usize]) -> SqlStatementSpan {
@@ -122,7 +293,7 @@ fn is_terminator(sql: &str, token: &Token) -> bool {
 }
 
 // The upper-cased text of `token` when it is a keyword or identifier of the
-// statement: not a number, and not the `E`, `N`, `X` or `B` prefix of a string
+// statement: not a number, and not the `E`, `N`, `X`, `B` or `Q` prefix of a string
 // literal that follows it directly.
 fn statement_word(sql: &str, token: &Token, next: Option<&Token>) -> Option<String> {
     if token.kind != TokenKind::Word {
@@ -142,11 +313,11 @@ fn is_literal_prefix(sql: &str, token: &Token, next: Option<&Token>) -> bool {
     adjacent_quote
         && matches!(
             sql[token.span.clone()].to_ascii_uppercase().as_str(),
-            "E" | "N" | "X" | "B"
+            "E" | "N" | "X" | "B" | "Q"
         )
 }
 
-// Open parentheses and `BEGIN ATOMIC` / trigger `BEGIN` / `CASE` blocks at the
+// Open parentheses and `BEGIN ATOMIC` / routine `BEGIN` / `CASE` blocks at the
 // current token.
 #[derive(Default)]
 struct Nesting {
@@ -162,26 +333,27 @@ impl Nesting {
         self.parens == 0 && self.blocks == 0
     }
 
-    fn observe(&mut self, sql: &str, token: &Token, next: Option<&Token>, in_trigger: bool) {
+    fn observe(&mut self, sql: &str, token: &Token, next: Option<&Token>, in_body: bool) {
         match (token.kind, &sql[token.span.clone()]) {
             (TokenKind::Symbol, "(") => self.parens += 1,
             (TokenKind::Symbol, ")") => self.parens = self.parens.saturating_sub(1),
-            (TokenKind::Word, word) => self.observe_word(sql, word, next, in_trigger),
+            (TokenKind::Word, word) => self.observe_word(sql, word, next, in_body),
             _ => {}
         }
     }
 
-    // `BEGIN ATOMIC`, and the first `BEGIN` of a `CREATE TRIGGER`, open a
-    // block; inside a trigger body a nested `BEGIN` opens one too, and inside
+    // `BEGIN ATOMIC`, and the first `BEGIN` of a `CREATE TRIGGER` (or MySQL
+    // `CREATE PROCEDURE`, `FUNCTION`, `EVENT`), open a block; inside such a
+    // body a nested `BEGIN` opens one too, and inside
     // any block `CASE` opens a nested block. `END` closes the innermost one (a
     // plain `END` statement outside a block has nothing to close). `END IF`,
     // `END LOOP`, `END WHILE` and `END REPEAT` close constructs this scanner
     // never opened, so they leave the depth alone; `END CASE` closes a `CASE`
     // statement.
-    fn observe_word(&mut self, sql: &str, word: &str, next: Option<&Token>, in_trigger: bool) {
+    fn observe_word(&mut self, sql: &str, word: &str, next: Option<&Token>, in_body: bool) {
         let next_is_atomic = next.is_some_and(|next| next.is_keyword(sql, "ATOMIC"));
         match word.to_ascii_lowercase().as_str() {
-            "begin" if next_is_atomic || in_trigger => self.blocks += 1,
+            "begin" if next_is_atomic || in_body => self.blocks += 1,
             "case" if self.closing_case => self.closing_case = false,
             "case" if self.blocks > 0 => self.blocks += 1,
             "end" if !next.is_some_and(|next| ends_untracked_construct(sql, next)) => {
@@ -273,6 +445,181 @@ mod tests {
         let statements = texts(sql, SqlDialect::MySQL);
         assert_eq!(statements.len(), 2, "{statements:?}");
         assert!(statements[0].ends_with("SET w = 3; END"), "{statements:?}");
+    }
+
+    #[test]
+    fn keeps_a_mysql_trigger_with_or_replace_or_a_definer_whole() {
+        for head in [
+            "CREATE OR REPLACE TRIGGER t",
+            "CREATE DEFINER = CURRENT_USER TRIGGER t",
+            "CREATE DEFINER = CURRENT_USER() TRIGGER t",
+            "CREATE DEFINER=root@localhost TRIGGER t",
+            "CREATE DEFINER = 'app'@'%' TRIGGER t",
+            "CREATE OR REPLACE DEFINER = `a`@`b` TRIGGER IF NOT EXISTS t",
+        ] {
+            let sql =
+                format!("{head} BEFORE INSERT ON a FOR EACH ROW BEGIN SET NEW.x = 1; SET NEW.y = 2; END;\nSELECT 1;");
+            let statements = texts(&sql, SqlDialect::MySQL);
+            assert_eq!(statements.len(), 2, "{head}: {statements:?}");
+            assert!(statements[0].ends_with("SET NEW.y = 2; END"), "{head}: {statements:?}");
+            assert_eq!(statements[1], "SELECT 1");
+        }
+    }
+
+    #[test]
+    fn keeps_a_mysql_procedure_function_or_event_body_whole() {
+        let bodies = [
+            "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END",
+            "CREATE DEFINER = root@localhost PROCEDURE p(IN a INT) BEGIN SELECT 1; SELECT 2; END",
+            "CREATE FUNCTION f() RETURNS INT DETERMINISTIC BEGIN DECLARE x INT; SET x = 1; RETURN x; END",
+            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN DELETE FROM a; DELETE FROM b; END",
+            "CREATE PROCEDURE p() lbl: BEGIN IF 1 THEN SELECT 1; END IF; BEGIN SELECT 2; END; \
+             w: WHILE 1 DO SELECT 3; END WHILE w; CASE 1 WHEN 1 THEN SELECT 4; END CASE; END lbl",
+        ];
+        for body in bodies {
+            let statements = texts(&format!("{body};\nSELECT 9;"), SqlDialect::MySQL);
+            assert_eq!(statements, vec![body.to_string(), "SELECT 9".to_string()], "{body}");
+        }
+    }
+
+    #[test]
+    fn splits_a_mysql_function_without_begin_and_non_mysql_routines_normally() {
+        assert_eq!(
+            texts("CREATE FUNCTION f() RETURNS INT RETURN 1; SELECT 2;", SqlDialect::MySQL),
+            vec!["CREATE FUNCTION f() RETURNS INT RETURN 1", "SELECT 2"]
+        );
+        assert_eq!(
+            texts(
+                "CREATE DEFINER = x ALGORITHM = MERGE VIEW v AS SELECT event FROM t; SELECT 2;",
+                SqlDialect::MySQL
+            ),
+            vec![
+                "CREATE DEFINER = x ALGORITHM = MERGE VIEW v AS SELECT event FROM t",
+                "SELECT 2"
+            ]
+        );
+        assert_eq!(
+            postgres(
+                "CREATE OR REPLACE TRIGGER t BEFORE INSERT ON a FOR EACH ROW EXECUTE FUNCTION f(); BEGIN; COMMIT;"
+            ),
+            vec![
+                "CREATE OR REPLACE TRIGGER t BEFORE INSERT ON a FOR EACH ROW EXECUTE FUNCTION f()",
+                "BEGIN",
+                "COMMIT"
+            ]
+        );
+        assert_eq!(
+            postgres("CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1'; BEGIN; SELECT 2; END;"),
+            vec![
+                "CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1'",
+                "BEGIN",
+                "SELECT 2",
+                "END"
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_an_oracle_alternative_quoted_literal_whole() {
+        for literal in [
+            "q'[it's; -- ok]'",
+            "Q'{a;b's}'",
+            "q'(a;b)'",
+            "q'<a;b>'",
+            "q'!a;b's!'",
+            "q'[]'",
+        ] {
+            assert_eq!(
+                texts(&format!("SELECT {literal} FROM dual; SELECT 2"), SqlDialect::Oracle),
+                vec![format!("SELECT {literal} FROM dual"), "SELECT 2".to_string()],
+                "{literal}"
+            );
+        }
+        let unterminated = split_sql_statements("SELECT q'[a; b'", &SqlDialect::Oracle);
+        assert_eq!(unterminated, Err(UnterminatedRegion { offset: 8, line: 1 }));
+    }
+
+    #[test]
+    fn finds_go_separator_lines_only_in_t_sql_code() {
+        let script = "SELECT 1\n  go  -- end\nSELECT 'x\nGO\ny'\n/* a\nGO\n*/\nGo /* done */\nGO 3\nGOTO x\nGO;\n";
+        let lines = go_separator_lines(script, &SqlDialect::MsSql);
+        assert_eq!(
+            lines.iter().map(|line| (line.line, line.counted)).collect::<Vec<_>>(),
+            vec![(2, false), (9, false), (10, true)]
+        );
+        assert_eq!(&script[lines[0].range.clone()], "  go  -- end");
+        assert!(go_separator_lines(script, &SqlDialect::PostgreSQL).is_empty());
+        assert!(go_separator_lines(script, &SqlDialect::MySQL).is_empty());
+    }
+
+    #[test]
+    fn a_go_line_with_code_between_comments_or_after_a_count_is_text() {
+        for rest in [
+            "/* a */ DROP TABLE t /* b */",
+            "/* a */ INSERT INTO t VALUES (1) /* b */",
+            "5 6",
+            "5 SELECT 1",
+        ] {
+            let script = format!("SELECT 1\nGO {rest}\nSELECT 2");
+            assert!(go_separator_lines(&script, &SqlDialect::MsSql).is_empty(), "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_go_line_with_a_comment_that_stays_open_owns_the_lines_the_comment_spans() {
+        let script = "CREATE TABLE a (id INT)\nGO /* batch\n end */\nCREATE VIEW v AS SELECT id FROM a\n";
+        let split = split_go_batches(script, &SqlDialect::MsSql);
+
+        assert_eq!(
+            split
+                .batches
+                .iter()
+                .map(|batch| (batch.text.trim(), batch.line))
+                .collect::<Vec<_>>(),
+            vec![("CREATE TABLE a (id INT)", 1), ("CREATE VIEW v AS SELECT id FROM a", 3)]
+        );
+        assert_eq!(split.counted_line, None);
+    }
+
+    #[test]
+    fn a_counted_go_followed_by_a_comment_is_still_counted() {
+        for line in ["GO 5 -- x", "GO 5 /* x */", "GO /* x */ 5", "go 12\t-- x"] {
+            let script = format!("SELECT 1\n{line}\nSELECT 2");
+            let split = split_go_batches(&script, &SqlDialect::MsSql);
+            assert_eq!(split.counted_line, Some(2), "{line}");
+        }
+        assert_eq!(
+            split_go_batches("SELECT 1\nGO5\nSELECT 2", &SqlDialect::MsSql).counted_line,
+            None
+        );
+    }
+
+    #[test]
+    fn splits_a_t_sql_script_into_go_batches_with_their_offsets_and_lines() {
+        let script = "CREATE TABLE a (id INT)\nGO\nCREATE VIEW v AS SELECT id FROM a\r\n go\r\nSELECT 1\nGO 2\n";
+        let split = split_go_batches(script, &SqlDialect::MsSql);
+        assert_eq!(split.counted_line, Some(6));
+        assert_eq!(
+            split
+                .batches
+                .iter()
+                .map(|batch| (batch.text, batch.line))
+                .collect::<Vec<_>>(),
+            vec![
+                ("CREATE TABLE a (id INT)\n", 1),
+                ("CREATE VIEW v AS SELECT id FROM a\r\n", 3),
+                ("SELECT 1\n", 5),
+                ("", 7)
+            ]
+        );
+        for batch in &split.batches {
+            assert_eq!(&script[batch.offset..batch.offset + batch.text.len()], batch.text);
+        }
+        let single = split_go_batches("SELECT 1\nGO", &SqlDialect::MsSql);
+        assert_eq!(single.batches.len(), 2);
+        assert_eq!(single.batches[1].text, "");
+        assert_eq!(single.counted_line, None);
+        assert_eq!(split_go_batches("SELECT 1\nGO\n", &SqlDialect::MySQL).batches.len(), 1);
     }
 
     fn postgres(sql: &str) -> Vec<String> {

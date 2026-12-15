@@ -12,7 +12,6 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,6 +19,9 @@ env:
 jobs:
   validate:
     uses: xberg-io/actions/.github/workflows/reusable-validate.yml@v1
+    permissions:
+      contents: read
+      id-token: write
     with:
       setup-rust: true
 
@@ -644,9 +646,14 @@ jobs:
       # dependency, and a global require would still mutate the runner's
       # composer state on every run instead of fetching one pinned artifact.
       - name: Install PHPStan
+        env:
+          PHPSTAN_VERSION: "2.2.8"
+          PHPSTAN_SHA256: ab9ea72523fe453b9f4dd19f12b1e403a91efa894cd25d9b0cb3ef62b7d20bf2
         run: |
-          curl -sL https://github.com/phpstan/phpstan/releases/download/2.2.8/phpstan.phar -o /usr/local/bin/phpstan
-          chmod +x /usr/local/bin/phpstan
+          set -euo pipefail
+          curl -fsSL "https://github.com/phpstan/phpstan/releases/download/${PHPSTAN_VERSION}/phpstan.phar" -o phpstan.phar
+          echo "${PHPSTAN_SHA256}  phpstan.phar" | sha256sum -c -
+          sudo install -m 0755 phpstan.phar /usr/local/bin/phpstan
       - name: Verify every checker is on PATH
         run: |
           set -euo pipefail
@@ -824,8 +831,13 @@ jobs:
         with:
           php-version: "8.4"
       - name: Install Kotlin
+        env:
+          KOTLIN_VERSION: "2.1.20"
+          KOTLIN_SHA256: a118197b0de55ffab2bc8d5cd03a5e39033cfb53383d6931bc761dec0784891a
         run: |
-          curl -sL https://github.com/JetBrains/kotlin/releases/download/v2.1.20/kotlin-compiler-2.1.20.zip -o kotlin.zip
+          set -euo pipefail
+          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o kotlin.zip
+          echo "${KOTLIN_SHA256}  kotlin.zip" | sha256sum -c -
           unzip -q kotlin.zip -d /opt/kotlin
           echo "/opt/kotlin/kotlinc/bin" >> "$GITHUB_PATH"
       - name: Install TypeScript

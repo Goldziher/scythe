@@ -671,6 +671,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   non-`NULL` default is reported as rewriting the table, a literal default is `no rewrite` from 11 on, a stored
   generated, identity or `serial` column always rewrites, and before PostgreSQL 12 `ATTACH PARTITION` locks the
   parent `ACCESS EXCLUSIVE`.
+- MySQL and MariaDB connections (`scythe inspect`, `schema-diff`, `migrate`) support TLS through rustls: a URL
+  with `require_ssl=true` (and `verify_ca` / `verify_identity`) encrypts the connection and fails when the
+  server does not offer TLS, instead of being sent in plain text.
 
 ### Changed
 
@@ -1051,6 +1054,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scythe migrate` checksums no longer change with a byte-order mark, CRLF line endings, edits above the up marker
+  or a changed marker option: a dbmate, goose or node-pg-migrate file is hashed over its trimmed up section only,
+  so an applied file is not reported as changed after a Windows save or a checkout with autocrlf.
+- `scythe migrate` refuses a PostgreSQL file with `DISCARD ALL` or `pg_advisory_unlock_all()`, which would release
+  the migration lock mid-run and let a second runner apply the same files, and it runs a goose
+  `-- +goose NO TRANSACTION` or dbmate `transaction:false` file without a transaction, as `scythe audit` already
+  assumed.
+- `scythe migrate` on SQLite keeps another runner out while a standalone file (`VACUUM`, `ATTACH`,
+  `PRAGMA foreign_keys`) runs, through an advisory lock on `<database>.scythe-lock`; the file no longer runs twice.
+- `scythe audit` finds migration section markers only where a `--` comment opens a line outside strings, block
+  comments and dollar-quoted bodies, so a `-- migrate:down` inside a function body no longer splits the file, and
+  it lexes only the statement of a parsed `CREATE PROCEDURE` instead of the whole file for every rule.
+- The conformance executor no longer drops code on a T-SQL `GO /* a */ <statement> /* b */` line, treats
+  `GO /* multi-line` as a separator and rejects `GO 5 -- x` as a counted `GO`; a MySQL routine or event body stays
+  one statement instead of being rejected.
+- `CREATE OR REPLACE TRIGGER` and `CREATE DEFINER = <user> TRIGGER` (quoted, `user@host`, `CURRENT_USER`,
+  `CURRENT_USER()`) keep their `BEGIN ... END` body whole in the statement splitter, and so does a MySQL or
+  MariaDB `CREATE [DEFINER = ...] PROCEDURE`, `FUNCTION` or `EVENT` body (labels, nested `BEGIN`, `END IF`,
+  `END LOOP`, `END WHILE`, `END REPEAT` and `END CASE` included); they were cut at the first inner `;`.
+  `CREATE FUNCTION ... RETURN <expr>` without a `BEGIN` still splits normally.
+- `-- @optional` treats a typed or prefixed literal (`DATE '...'`, `TIMESTAMP [WITH[OUT] TIME ZONE] '...'`,
+  `INTERVAL '...'`, `E'..'`, `N'..'`, `X'..'`, `B'..'`, `U&'..'`) as one operand instead of wrapping the
+  type word alone, which emitted `(... = DATE) '2024-01-01'`. A match directly followed by a string literal
+  is no longer rewritten, so it is reported as unguarded.
+- A `-- @json` type or an `-- @include` chain nested far deeper than the limits (64 generic levels, 16
+  include levels) is rejected with the usual error instead of overflowing the stack and aborting scythe.
+- Oracle `q'[...]'`, `q'{...}'`, `q'(...)'`, `q'<...>'` and `q'!...!'` literals are lexed as one string, so a
+  `;`, `--` or `'` inside one no longer splits a statement, opens a comment or reports an unterminated string.
+- A T-SQL schema with `GO` batch-separator lines loads (`generate`, `check`, `lint`): a line holding only `GO`
+  (any case, optionally with a trailing comment, not inside a string or block comment) ends the statement
+  before it instead of failing to parse.
 - The conformance suite's MySQL, SQL Server and Oracle drivers no longer send a truncated statement for a schema
   they cannot split at `;`. SQL Server schemas are split into batches at lines holding only `GO` (not inside a
   block comment or multi-line string; `GO <count>` is an error); a MySQL `DELIMITER` directive, a MySQL
@@ -1467,6 +1501,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `scythe lint` inspect connection warning no longer prints a password from a URL query string.
 - `scythe inspect` no longer reports a version-skip note for a check disabled with `enabled = false`, and a
   failed run no longer leaves the previous run's skip notes behind.
+- `scythe generate` and `scythe check` refuse an `output` that resolves outside the project through a symlink
+  (a symlinked output directory, a symlinked subdirectory of a `per_file` output or a symlinked module file),
+  not only through `..` or an absolute path, unless `--allow-output-escape` is set; stale-module deletion
+  therefore never reaches files outside the project.
+- `scythe fmt` rewrites files matched by the config's globs only when they lie inside the project once
+  symlinks are resolved; a glob match outside it is an error naming the file and nothing is written.
+- `scythe inspect` on MySQL and MariaDB binds the schema names of the `information_schema` query as
+  parameters. A schema name with a backslash or quote in the committed DDL no longer alters the query.
+- `scythe inspect` no longer prints a database URL or key/value connection string in its engine error: it
+  names the engine only from a `scheme://` prefix, reads a libpq `key=value` string as PostgreSQL and says the
+  engine cannot be determined for anything else. The engine now follows the URL from `$DATABASE_URL`,
+  `$SCYTHE_DATABASE_URL` and `[inspect].database_url` too, so `DATABASE_URL=mysql://...` selects MySQL.
+- PostgreSQL connections fail with an error naming `$PGSSLCERT`, `$PGSSLKEY`, `$PGSSLCRL` or `$PGSSLCRLDIR` when
+  one is set (unless `sslmode=disable`) instead of ignoring it, and `$PGREQUIRESSL=1` means `sslmode=require`
+  when neither the string nor `$PGSSLMODE` sets a mode.
+- A `sslrootcert` bundle that holds a certificate rustls cannot use loads the others, as libpq does; the
+  connection fails only when none is usable.
 
 ### Breaking
 

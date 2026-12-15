@@ -111,7 +111,11 @@ them is wrapped; a cast written on the placeholder stays inside the predicate an
 Operands can be qualified, function calls or cast (`lower(email) = $1`, `created_at :: date = $1`), and
 quoted as `"a"`, `` `a` `` (MySQL) or `[a]` (SQL Server). String literals, dollar-quoted bodies and
 comments are never read as predicates. A backslash inside a MySQL string literal, and inside a
-PostgreSQL `E'...'` string, escapes the next character, so `'it\'s'` is one literal.
+PostgreSQL `E'...'` string, escapes the next character, so `'it\'s'` is one literal. A typed or prefixed
+literal on the other side (`DATE '2024-01-01'`, `TIMESTAMP WITH TIME ZONE '...'`, `INTERVAL '1 day'`,
+`E'..'`, `N'..'`, `X'..'`, `B'..'`, `U&'..'`) is one operand and is wrapped whole. A predicate that a
+string literal directly follows is not rewritten, so the occurrence is reported as unguarded rather than
+emitted as broken SQL.
 
 A predicate is rewritten only where skipping it can only add rows to the result. The check is made on
 the parsed statement, as an allowlist. `@optional` is accepted in:

@@ -54,7 +54,11 @@
 //!   Windows reads `%APPDATA%\postgresql\root.crt`.
 //! - Without a host or `PGHOST`, [`libpq_env_connection_string`] connects to
 //!   `localhost` over TCP; libpq uses its default Unix socket.
-//! - Client certificates, `sslcrl` and `sslpassword` are not supported.
+//! - Client certificates, `sslcrl` and `sslpassword` are not supported. Setting
+//!   `$PGSSLCERT`, `$PGSSLKEY`, `$PGSSLCRL` or `$PGSSLCRLDIR` is an error (unless the
+//!   mode is `disable`), because ignoring them would skip a check or a login the
+//!   caller configured. `$PGREQUIRESSL=1` means `sslmode=require` when neither the
+//!   string nor `$PGSSLMODE` sets a mode, as in libpq.
 //!
 //! The libpq environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
 //! `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`) fill every keyword the connection
@@ -85,6 +89,8 @@ use crate::error::error_chain;
 const SSL_MODE_KEY: &str = "sslmode";
 const SSL_ROOT_CERT_KEY: &str = "sslrootcert";
 const SYSTEM_ROOT_CERT: &str = "system";
+/// libpq variables that change how TLS is used and that this module cannot honour.
+const UNSUPPORTED_TLS_ENV: [&str; 4] = ["PGSSLCERT", "PGSSLKEY", "PGSSLCRL", "PGSSLCRLDIR"];
 const URL_SCHEMES: [&str; 2] = ["postgres://", "postgresql://"];
 const HOST_WITHOUT_PGHOST: &str = "localhost";
 const DEFAULT_ROOT_CERT_PATH: [&str; 2] = [".postgresql", "root.crt"];
@@ -516,8 +522,10 @@ pub fn parse_connection_with_env(
     let ssl_mode = match (ssl_mode.or_else(|| read("PGSSLMODE")), &root_cert) {
         (Some(value), _) => SslMode::parse(&value)?,
         (None, Some(RootCert::System)) => SslMode::VerifyFull,
+        (None, _) if read("PGREQUIRESSL").as_deref() == Some("1") => SslMode::Require,
         (None, _) => SslMode::default(),
     };
+    reject_unsupported_tls_env(ssl_mode, &read)?;
     if root_cert == Some(RootCert::System) && ssl_mode != SslMode::VerifyFull {
         return Err(PgConnectError::Invalid(
             "sslrootcert=system may only be used with sslmode=verify-full".to_string(),
@@ -535,6 +543,21 @@ pub fn parse_connection_with_env(
         ssl_mode,
         root_cert,
     })
+}
+
+// A TLS setting that cannot be honoured fails the connection instead of being dropped,
+// like the matching connection-string keywords. `disable` never reaches TLS, so they
+// are inert there.
+fn reject_unsupported_tls_env(ssl_mode: SslMode, read: &impl Fn(&str) -> Option<String>) -> Result<(), PgConnectError> {
+    if ssl_mode == SslMode::Disable {
+        return Ok(());
+    }
+    match UNSUPPORTED_TLS_ENV.iter().find(|name| read(name).is_some()) {
+        Some(name) => Err(PgConnectError::Invalid(format!(
+            "${name} is set but not supported (client certificates and revocation lists are not implemented); unset it"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn reject_empty_hosts(config: &Config) -> Result<(), PgConnectError> {
@@ -798,21 +821,24 @@ fn chain_verifier(
 fn roots_from_pem(path: &Path) -> Result<RootCertStore, PgConnectError> {
     let pem = std::fs::read(path)
         .map_err(|error| PgConnectError::Tls(format!("cannot read sslrootcert `{}`: {error}", path.display())))?;
-    let mut roots = RootCertStore::empty();
+    let mut certificates = Vec::new();
     for certificate in CertificateDer::pem_slice_iter(&pem) {
-        let certificate = certificate.map_err(|error| {
+        certificates.push(certificate.map_err(|error| {
             PgConnectError::Tls(format!("sslrootcert `{}` is not valid PEM: {error}", path.display()))
-        })?;
-        roots.add(certificate).map_err(|error| {
-            PgConnectError::Tls(format!(
-                "sslrootcert `{}` holds a bad certificate: {error}",
-                path.display()
-            ))
-        })?;
+        })?);
     }
-    if roots.is_empty() {
+    if certificates.is_empty() {
         return Err(PgConnectError::Tls(format!(
             "sslrootcert `{}` holds no certificate",
+            path.display()
+        )));
+    }
+    // OpenSSL, which libpq uses, skips the certificates of a bundle it cannot use.
+    let mut roots = RootCertStore::empty();
+    let (added, _skipped) = roots.add_parsable_certificates(certificates);
+    if added == 0 {
+        return Err(PgConnectError::Tls(format!(
+            "sslrootcert `{}` holds no usable certificate",
             path.display()
         )));
     }
@@ -1219,6 +1245,75 @@ mod tests {
         assert!(
             error.contains("cannot read sslrootcert `/nonexistent/scythe-root.pem`"),
             "{error}"
+        );
+    }
+
+    const UNUSABLE_CERTIFICATE_PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn should_load_the_usable_certificates_of_a_bundle_with_an_unusable_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = authority("bundle root");
+        let path = dir.path().join("bundle.pem");
+        std::fs::write(
+            &path,
+            format!("{UNUSABLE_CERTIFICATE_PEM}{}", authority.certificate.pem()),
+        )
+        .unwrap();
+
+        let roots = roots_from_pem(&path).unwrap();
+
+        assert_eq!(roots.len(), 1);
+    }
+
+    #[test]
+    fn should_report_an_sslrootcert_whose_certificates_are_all_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.pem");
+        std::fs::write(&path, UNUSABLE_CERTIFICATE_PEM).unwrap();
+
+        let error = roots_from_pem(&path).unwrap_err().to_string();
+
+        assert!(error.contains("holds no usable certificate"), "{error}");
+    }
+
+    #[test]
+    fn should_reject_unsupported_libpq_tls_variables_naming_the_variable() {
+        for name in ["PGSSLCERT", "PGSSLKEY", "PGSSLCRL", "PGSSLCRLDIR"] {
+            let error = parse_connection_with_env("host=h", env(&[(name, "/etc/x.pem")]))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("${name}")), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn should_ignore_unsupported_libpq_tls_variables_when_tls_is_disabled() {
+        let parsed = target_with("host=h sslmode=disable", &[("PGSSLCRL", "/etc/crl.pem")]);
+        assert_eq!(parsed.ssl_mode, SslMode::Disable);
+    }
+
+    #[test]
+    fn should_treat_pgrequiressl_as_sslmode_require_when_no_mode_is_set() {
+        assert_eq!(
+            target_with("host=h", &[("PGREQUIRESSL", "1")]).ssl_mode,
+            SslMode::Require
+        );
+        assert_eq!(
+            target_with("host=h", &[("PGREQUIRESSL", "0")]).ssl_mode,
+            SslMode::Prefer
+        );
+    }
+
+    #[test]
+    fn should_let_an_explicit_sslmode_override_pgrequiressl() {
+        assert_eq!(
+            target_with("host=h", &[("PGREQUIRESSL", "1"), ("PGSSLMODE", "verify-ca")]).ssl_mode,
+            SslMode::VerifyCa
+        );
+        assert_eq!(
+            target_with("host=h sslmode=disable", &[("PGREQUIRESSL", "1")]).ssl_mode,
+            SslMode::Disable
         );
     }
 

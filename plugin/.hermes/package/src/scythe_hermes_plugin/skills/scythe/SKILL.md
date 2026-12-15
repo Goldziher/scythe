@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:0d525df4177e8a279dc5c3359820009ce75a6229d10b34cc435010fc60dc32fb
-Source-Hash: blake3:be60081a5b06406d9ea29628b164232d1d1316c846993a52d479e9596b7c835c
+Content-Hash: blake3:55dbbae4662db64409f66e908299e80f222cc2dc79e72c225096250ecbf730cb
+Source-Hash: blake3:3cd6aed06935320c6320737123cfd768c9588885b5abdd52291029c2a99d78c4
 Schema-Version: v1
 -->
 
@@ -93,8 +93,8 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
-| `--from node-pg-migrate[=schema.table]` | migrate baseline | Import node-pg-migrate's history table (PostgreSQL only); the run order must hold only up files (`migration_format = "updown"` or an `*.up.sql` glob) |
-| `--allow-out-of-order` | migrate baseline (with `--from`) | Import a history that has gaps instead of exiting 2; the gap files stay pending, so `apply` and `verify` need `--allow-out-of-order` too. A recorded name without a file always exits 2: use `baseline <version>` |
+| `--from node-pg-migrate[=schema.table]` | migrate baseline | Import node-pg-migrate's history table (PostgreSQL, up files only) |
+| `--allow-out-of-order` | migrate baseline (with `--from`) | Import a history with gaps; the gap files stay pending |
 | `--check` | migrate status | Exit 3 when a file is pending or changed or a recorded version has no file |
 | `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL, MySQL, or a SQLite file; PostgreSQL TLS follows `sslmode`) |
 | `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
@@ -103,12 +103,12 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` (alias `compact`); see [Output formats](references/cli-reference.md#output-formats) |
 | `-o, --output` | check, lint, audit, inspect, snapshot | Write findings, or the snapshot DDL, to a file instead of stdout |
 | `--severity` | audit, inspect | Drop findings below `off`, `warn`, or `error` |
-| `--explain-locks` | audit | Print the lock each DDL statement of the explicit PostgreSQL files takes, what it blocks and whether it rewrites the table; runs no rule and rejects `--format` other than human, `--severity`, `--exit-zero` and `--ignore-suppressions` |
+| `--explain-locks` | audit | Print each PostgreSQL DDL statement's lock, what it blocks and whether it rewrites the table; runs no rule |
 | `--exit-zero` | check, lint, audit, inspect | Exit 0 even when error-severity findings are present |
 | `files...` | lint, fmt, audit | Specific SQL files (if empty, uses config) |
 
 **Exit codes:** 0 clean, **2** on error-severity findings from `check`, `lint`,
-`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), or a refused `migrate baseline --from` (a missing file, a gap or a duplicate name; an engine other than PostgreSQL exits 1), **3** when `migrate status --check` finds a pending or changed file or a recorded version without a file, 1 on operational failure (unreadable config or I/O error). Query parse and
+`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), or a refused `migrate baseline --from`, **3** when `migrate status --check` finds a pending, changed or missing file, 1 on operational failure (unreadable config or I/O error). Query parse and
 analysis findings from `check`, `lint` and `audit` use exit 2. `--exit-zero` collapses 2 to 0 and leaves 1 alone. Findings failures and
 "scythe could not run" are deliberately distinguishable, so CI never mistakes a
 crashed run for a clean one.

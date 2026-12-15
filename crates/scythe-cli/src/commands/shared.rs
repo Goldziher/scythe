@@ -9,7 +9,9 @@ use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::errors::ScytheError;
 use scythe_core::fragments::{BlockSource, FragmentLibrary, SourceFile};
-use scythe_core::migration::{SectionFormat, up_section, without_byte_order_mark, without_down_section};
+use scythe_core::migration::{
+    SectionFormat, UpSection, read_up_section, without_byte_order_mark, without_down_section,
+};
 use scythe_core::parser::{Query, parse_sql_statement};
 use scythe_core::variants::{self, uses_variants};
 use scythe_lint::{LintContext, LintEngine, LintReport, QueryViolation, Severity, Violation};
@@ -385,9 +387,19 @@ fn read_up_content(request: &CatalogLoadRequest<'_>, path: &str, format: Migrati
 /// layout without sections, else the file with everything outside the up
 /// section blanked, so line numbers still point into the file.
 pub fn read_up_sql(content: &str, format: MigrationFormat, dialect: &SqlDialect) -> Result<String, String> {
+    read_up_migration(content, format, dialect).map(|section| section.sql)
+}
+
+/// [`read_up_sql`] together with whether the file's own markers (goose
+/// `NO TRANSACTION`, dbmate `transaction:false`) ask for it to run outside a
+/// transaction.
+pub fn read_up_migration(content: &str, format: MigrationFormat, dialect: &SqlDialect) -> Result<UpSection, String> {
     match format.section_format() {
-        None => Ok(without_byte_order_mark(content).into_owned()),
-        Some(section) => up_section(content, section, dialect).map_err(|error| error.message),
+        None => Ok(UpSection {
+            sql: without_byte_order_mark(content).into_owned(),
+            no_transaction: false,
+        }),
+        Some(section) => read_up_section(content, section, dialect).map_err(|error| error.message),
     }
 }
 
@@ -1066,7 +1078,8 @@ pub fn output_escapes_base(output: &Path) -> bool {
 }
 
 /// Join `output` onto `base_dir`, rejecting the result when it escapes
-/// `base_dir` (see [`output_escapes_base`]) unless `allow_escape` is set.
+/// `base_dir` unless `allow_escape` is set: lexically (see
+/// [`output_escapes_base`]) or through a symlink (see [`ensure_contained_path`]).
 ///
 /// `label` identifies the config entry in the error message (e.g. the
 /// backend name) so a rejected path can be traced back to the `[[sql.gen]]`
@@ -1078,15 +1091,81 @@ pub fn resolve_contained_output(
     allow_escape: bool,
 ) -> Result<PathBuf, String> {
     let joined = base_dir.join(output);
-    if allow_escape || !output_escapes_base(Path::new(output)) {
+    if allow_escape {
         return Ok(joined);
     }
+    if output_escapes_base(Path::new(output)) {
+        return Err(format!(
+            "{label}: output '{output}' escapes the project root '{base}'; scythe refuses to create \
+             directories or write files outside the project by default -- pass --allow-output-escape \
+             if writing there is deliberate",
+            base = base_dir.display(),
+        ));
+    }
+    ensure_contained_path(base_dir, &joined, label, false)?;
+    Ok(joined)
+}
+
+/// Whether `path`, with every symlink along it resolved, leaves `base_dir` (also resolved).
+///
+/// Only the longest existing prefix of each path can be resolved, so the part of
+/// `path` that does not exist yet is taken as written. A symlink that points at
+/// nothing counts as leaving: writing through it would create its target.
+pub fn resolves_outside_base(base_dir: &Path, path: &Path) -> bool {
+    let base = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir
+    };
+    match (resolve_through_symlinks(base), resolve_through_symlinks(path)) {
+        (Some(base), Some(path)) => !path.starts_with(base),
+        _ => true,
+    }
+}
+
+/// Fail when `path` resolves outside `base_dir` (see [`resolves_outside_base`]),
+/// unless `allow_escape` is set.
+pub fn ensure_contained_path(base_dir: &Path, path: &Path, label: &str, allow_escape: bool) -> Result<(), String> {
+    if allow_escape || !resolves_outside_base(base_dir, path) {
+        return Ok(());
+    }
     Err(format!(
-        "{label}: output '{output}' escapes the project root '{base}'; scythe refuses to create \
-         directories or write files outside the project by default -- pass --allow-output-escape \
-         if writing there is deliberate",
+        "{label}: '{path}' resolves outside the project root '{base}' (through a symlink or a dangling link); scythe \
+         refuses to write or delete files outside the project by default -- pass --allow-output-escape if that is \
+         deliberate",
+        path = path.display(),
         base = base_dir.display(),
     ))
+}
+
+// `path` made absolute with the symlinks of its longest existing prefix resolved and the rest,
+// which has no file system entry yet, appended as written. `None` when the path runs through a
+// dangling symlink.
+fn resolve_through_symlinks(path: &Path) -> Option<PathBuf> {
+    let mut existing = std::path::absolute(path).ok()?;
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(canonical) => {
+                return Some(
+                    missing
+                        .iter()
+                        .rev()
+                        .fold(canonical, |resolved, name| resolved.join(name)),
+                );
+            }
+            Err(_) if existing.symlink_metadata().is_ok() => return None,
+            Err(_) if existing.ends_with("..") => {
+                // `name/..` where `name` does not exist: nothing to resolve, so it cancels out.
+                existing.pop();
+                existing.pop();
+            }
+            Err(_) => {
+                missing.push(existing.file_name()?.to_os_string());
+                existing.pop();
+            }
+        }
+    }
 }
 
 /// Rebase a single glob pattern onto `base_dir`, unless the pattern is
@@ -2457,6 +2536,100 @@ mod tests {
     fn resolve_contained_output_allows_escape_with_opt_out() {
         let result = resolve_contained_output(Path::new("proj"), "../../ESCAPED", "python-psycopg3", true);
         assert!(result.is_ok());
+    }
+
+    #[cfg(unix)]
+    mod symlink_containment {
+        use std::os::unix::fs::symlink;
+
+        use super::super::*;
+
+        // A project directory and a sibling directory outside it.
+        fn project_and_outside() -> (tempfile::TempDir, PathBuf, PathBuf) {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().join("project");
+            let outside = root.path().join("outside");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&outside).unwrap();
+            (root, project, outside)
+        }
+
+        #[test]
+        fn resolve_contained_output_rejects_a_symlinked_output_directory() {
+            let (_root, project, outside) = project_and_outside();
+            symlink(&outside, project.join("gen")).unwrap();
+
+            let err = resolve_contained_output(&project, "gen", "typescript-pg", false).unwrap_err();
+
+            assert!(err.contains("typescript-pg"), "{err}");
+            assert!(err.contains("resolves outside the project root"), "{err}");
+            assert!(err.contains("--allow-output-escape"), "{err}");
+        }
+
+        #[test]
+        fn resolve_contained_output_rejects_a_not_yet_created_directory_below_a_symlink() {
+            let (_root, project, outside) = project_and_outside();
+            symlink(&outside, project.join("gen")).unwrap();
+
+            assert!(resolve_contained_output(&project, "gen/new/deeper", "rust-sqlx", false).is_err());
+        }
+
+        #[test]
+        fn resolve_contained_output_allows_a_symlink_that_stays_inside_the_project() {
+            let (_root, project, _outside) = project_and_outside();
+            std::fs::create_dir(project.join("real")).unwrap();
+            symlink(project.join("real"), project.join("gen")).unwrap();
+
+            assert_eq!(
+                resolve_contained_output(&project, "gen", "rust-sqlx", false).unwrap(),
+                project.join("gen")
+            );
+        }
+
+        #[test]
+        fn resolve_contained_output_allows_a_symlinked_escape_with_the_opt_out() {
+            let (_root, project, outside) = project_and_outside();
+            symlink(&outside, project.join("gen")).unwrap();
+
+            assert!(resolve_contained_output(&project, "gen", "rust-sqlx", true).is_ok());
+        }
+
+        #[test]
+        fn resolve_contained_output_allows_a_balanced_parent_below_a_missing_directory() {
+            let (_root, project, _outside) = project_and_outside();
+
+            assert!(resolve_contained_output(&project, "sub/../thing", "rust-sqlx", false).is_ok());
+        }
+
+        #[test]
+        fn ensure_contained_path_rejects_a_symlinked_subdirectory() {
+            let (_root, project, outside) = project_and_outside();
+            std::fs::create_dir(project.join("gen")).unwrap();
+            symlink(&outside, project.join("gen/sub")).unwrap();
+
+            let module = project.join("gen/sub/queries.ts");
+
+            assert!(ensure_contained_path(&project, &module, "typescript-pg", false).is_err());
+            assert!(ensure_contained_path(&project, &module, "typescript-pg", true).is_ok());
+        }
+
+        #[test]
+        fn ensure_contained_path_rejects_a_symlinked_file_and_a_dangling_symlink() {
+            let (_root, project, outside) = project_and_outside();
+            std::fs::write(outside.join("victim.ts"), "x").unwrap();
+            symlink(outside.join("victim.ts"), project.join("linked.ts")).unwrap();
+            symlink(outside.join("not-yet.ts"), project.join("dangling.ts")).unwrap();
+
+            assert!(ensure_contained_path(&project, &project.join("linked.ts"), "l", false).is_err());
+            assert!(ensure_contained_path(&project, &project.join("dangling.ts"), "l", false).is_err());
+        }
+
+        #[test]
+        fn ensure_contained_path_allows_a_plain_new_file_below_the_project() {
+            let (_root, project, _outside) = project_and_outside();
+
+            assert!(ensure_contained_path(&project, &project.join("gen/queries.ts"), "l", false).is_ok());
+        }
     }
 
     #[test]

@@ -18,6 +18,15 @@ use super::engine::{
 use super::plan::{AppliedMigration, MigrationFile, Prepared};
 use super::split::{SqlStatement, TransactionMode};
 
+// Statements that release the session's advisory lock, which is the migration
+// lock: `DISCARD ALL` runs `pg_advisory_unlock_all()`. Another runner could take
+// the lock and apply the same files while this one is still running. Re-taking
+// the lock afterwards cannot close that window, so the file is refused.
+fn releases_migration_lock(statement: &SqlStatement) -> bool {
+    let words: Vec<&str> = statement.words.iter().map(String::as_str).collect();
+    matches!(words.as_slice(), ["DISCARD", "ALL", ..]) || words.contains(&"PG_ADVISORY_UNLOCK_ALL")
+}
+
 // Text hashed server-side into the advisory lock key, after the prefix.
 const LOCK_NAME_PREFIX: &str = "scythe migrate";
 
@@ -90,6 +99,16 @@ impl Engine for Session {
             )
             .await;
         Ok(())
+    }
+
+    /// `DISCARD ALL` and `pg_advisory_unlock_all()` release the advisory lock
+    /// that keeps other runners out.
+    fn rejects(&self, statement: &SqlStatement) -> Option<String> {
+        releases_migration_lock(statement).then(|| {
+            "releases the session's advisory locks, which includes the migration lock; use `RESET ALL` or \
+             `DEALLOCATE ALL` for the part of the session state you need to reset"
+                .to_string()
+        })
     }
 
     /// Create the history table if it does not exist.
@@ -395,7 +414,42 @@ fn statement_failure(file: &MigrationFile, statement: &SqlStatement, error: &tok
 
 #[cfg(test)]
 mod tests {
+    use scythe_core::SqlDialect;
+
+    use super::super::split::split_statements;
     use super::*;
+
+    fn releases_lock(sql: &str) -> bool {
+        let statements = split_statements(sql, &SqlDialect::PostgreSQL).unwrap();
+        statements.iter().any(releases_migration_lock)
+    }
+
+    #[test]
+    fn statements_that_release_the_session_advisory_locks_are_recognised() {
+        for sql in [
+            "DISCARD ALL",
+            "discard /* x */ all",
+            "SELECT pg_advisory_unlock_all()",
+            "SELECT pg_catalog.pg_advisory_unlock_all()",
+            "CREATE TABLE t (id int);\nDISCARD ALL;",
+        ] {
+            assert!(releases_lock(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_that_keep_the_session_advisory_locks_are_not_recognised() {
+        for sql in [
+            "RESET ALL",
+            "DISCARD PLANS",
+            "DISCARD TEMP",
+            "SELECT 'DISCARD ALL'",
+            "SELECT pg_advisory_lock(1)",
+            "CREATE TABLE discard_all (id int)",
+        ] {
+            assert!(!releases_lock(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn an_unrepresentable_lock_timeout_has_no_deadline() {

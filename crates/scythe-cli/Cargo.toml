@@ -48,7 +48,7 @@ live-tests = []
 ahash = { version = "0.8", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 glob = "0.3"
-mysql_async = "0.37"
+mysql_async = { version = "0.37", features = ["default-rustls"] }
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 scythe-backend = { path = "../scythe-backend", version = "0.22.0" }

@@ -386,6 +386,9 @@ fn parse_json_mapping(value: &str) -> Result<JsonMapping, ScytheError> {
     })
 }
 
+/// The deepest nesting of generic arguments a `@json` type may have.
+const MAX_JSON_TYPE_DEPTH: usize = 64;
+
 /// The prefix of a `json_typed<...>` neutral type, whose argument is a user-written type.
 pub const JSON_TYPED_PREFIX: &str = "json_typed<";
 
@@ -393,7 +396,7 @@ pub const JSON_TYPED_PREFIX: &str = "json_typed<";
 /// [`validate_json_type_name`]). A `@type ... = json_typed<...>` argument is only held to
 /// this grammar by a backend that has to parse it, such as the TypeScript `json_types_import`.
 pub fn is_json_type_name(type_name: &str) -> bool {
-    type_expression_rest(type_name) == Some("")
+    type_expression_rest(type_name, 0) == Some("")
 }
 
 /// A `@json` type is written the way the target language spells a type, and
@@ -416,15 +419,19 @@ fn validate_json_type_name(target: &str, type_name: &str) -> Result<(), ScytheEr
 
 /// Consume one type expression from the front of `s` and return what follows
 /// it, or `None` when `s` does not start with one:
-/// `[]* path [ '<' type { ',' ' '* type } '>' ] []*`.
-fn type_expression_rest(s: &str) -> Option<&str> {
+/// `[]* path [ '<' type { ',' ' '* type } '>' ] []*`. Generic arguments nested
+/// deeper than [`MAX_JSON_TYPE_DEPTH`] are not a type, so the recursion is bounded.
+fn type_expression_rest(s: &str, depth: usize) -> Option<&str> {
+    if depth > MAX_JSON_TYPE_DEPTH {
+        return None;
+    }
     let mut rest = s;
     while let Some(after) = rest.strip_prefix("[]") {
         rest = after;
     }
     rest = type_path_rest(rest)?;
     if let Some(args) = rest.strip_prefix('<') {
-        rest = type_arguments_rest(args)?;
+        rest = type_arguments_rest(args, depth + 1)?;
     }
     while let Some(after) = rest.strip_prefix("[]") {
         rest = after;
@@ -443,10 +450,10 @@ fn type_path_rest(s: &str) -> Option<&str> {
 
 /// Consume `type { ',' ' '* type } '>'`, the inside of a generic argument list
 /// and its closing bracket.
-fn type_arguments_rest(s: &str) -> Option<&str> {
+fn type_arguments_rest(s: &str, depth: usize) -> Option<&str> {
     let mut rest = s;
     loop {
-        rest = type_expression_rest(rest)?;
+        rest = type_expression_rest(rest, depth)?;
         if let Some(after) = rest.strip_prefix('>') {
             return Some(after);
         }
@@ -1514,6 +1521,40 @@ SELECT id FROM users WHERE id = $1";
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_json_type_nested_deeper_than_the_limit_is_rejected_without_overflowing_the_stack() {
+        let deep = "A<".repeat(200_000);
+        let unbalanced = deep.clone();
+        let balanced = format!("{}A{}", "A<".repeat(200_000), ">".repeat(200_000));
+        let results = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || (is_json_type_name(&unbalanced), is_json_type_name(&balanced)))
+            .unwrap()
+            .join()
+            .expect("the grammar check must not overflow a small stack");
+        assert_eq!(results, (false, false));
+
+        let input = format!("-- @name Foo\n-- @returns :one\n-- @json data = {deep}\nSELECT 1");
+        let error = parse(&input).expect_err("a type nested this deep is not a type name");
+        assert_eq!(error.code, ErrorCode::InvalidAnnotation);
+    }
+
+    #[test]
+    fn test_json_type_nested_within_the_limit_is_accepted() {
+        let nested = format!(
+            "{}A{}",
+            "A<".repeat(MAX_JSON_TYPE_DEPTH),
+            ">".repeat(MAX_JSON_TYPE_DEPTH)
+        );
+        assert!(is_json_type_name(&nested));
+        let too_deep = format!(
+            "{}A{}",
+            "A<".repeat(MAX_JSON_TYPE_DEPTH + 1),
+            ">".repeat(MAX_JSON_TYPE_DEPTH + 1)
+        );
+        assert!(!is_json_type_name(&too_deep));
     }
 
     #[test]

@@ -95,8 +95,10 @@ impl TransactionMode {
 }
 
 /// Decide the execution mode of a file from its header and statements.
-pub fn transaction_mode(sql: &str, statements: &[SqlStatement]) -> TransactionMode {
-    if has_no_transaction_header(sql) {
+/// `opted_out` is the file's own tool directive (goose `NO TRANSACTION`, dbmate
+/// `transaction:false`), which the audit honours too.
+pub fn transaction_mode(sql: &str, statements: &[SqlStatement], opted_out: bool) -> TransactionMode {
+    if opted_out || has_no_transaction_header(sql) {
         return TransactionMode::Standalone(StandaloneReason::Header);
     }
     statements
@@ -139,7 +141,7 @@ mod tests {
     use super::*;
 
     fn mode(sql: &str) -> TransactionMode {
-        transaction_mode(sql, &split_statements(sql, &SqlDialect::PostgreSQL).unwrap())
+        transaction_mode(sql, &split_statements(sql, &SqlDialect::PostgreSQL).unwrap(), false)
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //! statement per prepare. PostgreSQL (`batch_execute`) and SQLite
 //! (`execute_batch`) send the file verbatim and never call this.
 
-use scythe_core::sql_split::{UnterminatedRegion, split_sql_statements};
-use scythe_core::{SqlDialect, code_byte_mask};
+use scythe_core::SqlDialect;
+use scythe_core::sql_split::{GoBatch, UnterminatedRegion, split_go_batches, split_sql_statements};
 
 /// Why a schema file could not be split into statements. Lines are 1-based
 /// within the schema file; the runner adds the fixture and engine.
@@ -22,35 +22,21 @@ pub enum SplitError {
     Unsupported { line: usize, construct: &'static str },
 }
 
-/// Most words a MySQL `DEFINER = user@host` clause contributes before the
-/// object kind (`user` and `host`, unquoted, plus the kind itself).
-const MYSQL_DEFINER_WORDS: usize = 3;
-
-/// A run of the script sent as one unit: the whole file, or for T-SQL one
-/// `GO`-separated batch.
-struct Batch<'a> {
-    text: &'a str,
-    /// Byte offset of `text` in the script.
-    offset: usize,
-    /// 1-based line of the script on which `text` starts.
-    line: usize,
-}
-
 /// Splits `sql` into statements under the lexical rules of `dialect`, each
 /// without its terminating `;`.
 ///
 /// A `;` inside a string literal, quoted identifier, comment, dollar-quoted
 /// body or trigger body does not end a statement; see
 /// [`scythe_core::sql_split::split_sql_statements`]. For T-SQL a line holding
-/// only `GO` (any case, optionally followed by a `--` or `/* */` comment)
-/// first ends a batch, so `CREATE` statements after it start their own batch; a
-/// `GO` inside a block comment or multi-line string is text, and `GO <count>` is
-/// rejected.
+/// only `GO` (any case, optionally followed by comments) first ends a batch, so
+/// `CREATE` statements after it start their own batch; a `GO` inside a block
+/// comment or multi-line string is text, and `GO <count>` is rejected (see
+/// [`scythe_core::sql_split::split_go_batches`]). A MySQL routine or event body
+/// stays one statement.
 ///
-/// Stored routines are out of scope: a `DELIMITER` directive (MySQL) and a
+/// Some stored routines are out of scope: a `DELIMITER` directive (MySQL), a
 /// PL/SQL unit (Oracle: `CREATE [OR REPLACE] PROCEDURE`, `FUNCTION`, `PACKAGE`,
-/// `TRIGGER`, `TYPE BODY`, and `DECLARE`/`BEGIN` blocks), a MySQL
-/// `CREATE [DEFINER = ...] PROCEDURE`, `FUNCTION` or `EVENT`, and a T-SQL
+/// `TRIGGER`, `TYPE BODY`, and `DECLARE`/`BEGIN` blocks) and a T-SQL
 /// `CREATE [OR ALTER] PROCEDURE`, `FUNCTION`, `TRIGGER` need terminators this
 /// splitter strips or have bodies it cannot delimit, so they are rejected
 /// instead of being sent truncated.
@@ -63,7 +49,7 @@ struct Batch<'a> {
 pub(crate) fn split_statements(sql: &str, dialect: &SqlDialect) -> Result<Vec<String>, SplitError> {
     let batches = match dialect {
         SqlDialect::MsSql => go_batches(sql, dialect)?,
-        _ => vec![Batch {
+        _ => vec![GoBatch {
             text: sql,
             offset: 0,
             line: 1,
@@ -91,67 +77,15 @@ pub(crate) fn split_statements(sql: &str, dialect: &SqlDialect) -> Result<Vec<St
     Ok(statements)
 }
 
-fn go_batches<'a>(sql: &'a str, dialect: &SqlDialect) -> Result<Vec<Batch<'a>>, SplitError> {
-    let code = code_byte_mask(sql, dialect);
-    let mut batches = Vec::new();
-    let (mut start, mut start_line, mut offset) = (0, 1, 0);
-    for (index, line) in sql.split_inclusive('\n').enumerate() {
-        match go_line(line, &code[offset..offset + line.len()]) {
-            GoLine::No => {}
-            GoLine::Counted => {
-                return Err(SplitError::Unsupported {
-                    line: index + 1,
-                    construct: "`GO <count>` repeats a batch, which is a client command, not SQL",
-                });
-            }
-            GoLine::Separator => {
-                batches.push(Batch {
-                    text: &sql[start..offset],
-                    offset: start,
-                    line: start_line,
-                });
-                start = offset + line.len();
-                start_line = index + 2;
-            }
-        }
-        offset += line.len();
+fn go_batches<'a>(sql: &'a str, dialect: &SqlDialect) -> Result<Vec<GoBatch<'a>>, SplitError> {
+    let split = split_go_batches(sql, dialect);
+    match split.counted_line {
+        Some(line) => Err(SplitError::Unsupported {
+            line,
+            construct: "`GO <count>` repeats a batch, which is a client command, not SQL",
+        }),
+        None => Ok(split.batches),
     }
-    batches.push(Batch {
-        text: &sql[start..],
-        offset: start,
-        line: start_line,
-    });
-    Ok(batches)
-}
-
-enum GoLine {
-    No,
-    Separator,
-    Counted,
-}
-
-// Classifies `line`, whose per-byte code mask is `code`. A `GO` that starts
-// inside a multi-line string or block comment is text, not a separator.
-fn go_line(line: &str, code: &[bool]) -> GoLine {
-    let trimmed = line.trim_start();
-    let leading = line.len() - trimmed.len();
-    if !code.get(leading).copied().unwrap_or(false) {
-        return GoLine::No;
-    }
-    let trimmed = trimmed.trim_end();
-    let Some(head) = trimmed.get(..2) else {
-        return GoLine::No;
-    };
-    if !head.eq_ignore_ascii_case("go") {
-        return GoLine::No;
-    }
-    let rest = trimmed[2..].trim_start();
-    if rest.is_empty() || rest.starts_with("--") || (rest.starts_with("/*") && rest.ends_with("*/")) {
-        return GoLine::Separator;
-    }
-    let is_count = trimmed.as_bytes().get(2).is_some_and(|byte| byte.is_ascii_whitespace())
-        && rest.bytes().all(|byte| byte.is_ascii_digit());
-    if is_count { GoLine::Counted } else { GoLine::No }
 }
 
 fn unsupported_construct(dialect: &SqlDialect, words: &[String]) -> Option<&'static str> {
@@ -159,24 +93,9 @@ fn unsupported_construct(dialect: &SqlDialect, words: &[String]) -> Option<&'sta
         SqlDialect::MySQL if words.first().is_some_and(|word| word == "DELIMITER") => {
             Some("a DELIMITER directive is a mysql client command, not SQL")
         }
-        SqlDialect::MySQL if is_mysql_routine(words) => Some("a stored routine or event body cannot be split at `;`"),
         SqlDialect::MsSql if is_tsql_routine(words) => Some("a T-SQL routine or trigger body cannot be split at `;`"),
         SqlDialect::Oracle if is_plsql_unit(words) => Some("a PL/SQL unit cannot be split at `;`"),
         _ => None,
-    }
-}
-
-// `CREATE [DEFINER = user] PROCEDURE | FUNCTION | EVENT`. A quoted definer
-// contributes no word and an unquoted `user@host` at most two, so the object
-// kind is within `MYSQL_DEFINER_WORDS` words after `DEFINER`.
-fn is_mysql_routine(words: &[String]) -> bool {
-    let is_kind = |word: &String| matches!(word.as_str(), "PROCEDURE" | "FUNCTION" | "EVENT");
-    match words {
-        [create, definer, rest @ ..] if create == "CREATE" && definer == "DEFINER" => {
-            rest.iter().take(MYSQL_DEFINER_WORDS).any(is_kind)
-        }
-        [create, kind, ..] if create == "CREATE" => is_kind(kind),
-        _ => false,
     }
 }
 
@@ -307,6 +226,63 @@ mod tests {
     }
 
     #[test]
+    fn a_go_line_followed_by_code_between_comments_is_not_a_separator() {
+        for rest in ["DROP TABLE t", "INSERT INTO t VALUES (1)"] {
+            let script = format!("CREATE TABLE t (id INT)\nGO /* a */ {rest} /* b */\nSELECT 1");
+
+            let statements = split_statements(&script, &SqlDialect::MsSql).expect("script splits");
+
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            assert!(statements[0].contains(rest), "{statements:?}");
+        }
+    }
+
+    #[test]
+    fn a_go_line_whose_block_comment_continues_on_the_next_lines_is_a_separator() {
+        let script = "CREATE TABLE a (id INT)\nGO /* batch\n end */\nCREATE VIEW v AS SELECT id FROM a\n";
+
+        let statements = split_statements(script, &SqlDialect::MsSql).expect("script splits");
+
+        assert_eq!(
+            statements,
+            vec!["CREATE TABLE a (id INT)", "CREATE VIEW v AS SELECT id FROM a"]
+        );
+    }
+
+    #[test]
+    fn the_batch_after_a_go_with_an_open_comment_reports_its_own_lines() {
+        let script = "CREATE TABLE a (id INT)\nGO /* one\ntwo\n*/\nCREATE VIEW v AS SELECT 'open";
+
+        let error = split_statements(script, &SqlDialect::MsSql).expect_err("string is never closed");
+
+        assert!(
+            matches!(error, SplitError::Unterminated(region) if region.line == 5),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_counted_go_followed_by_a_comment() {
+        for line in ["GO 5 -- x", "GO 5 /* x */", "GO /* x */ 5", "go 12\t-- x"] {
+            let error = split_statements(&format!("SELECT 1\n{line}\nSELECT 2"), &SqlDialect::MsSql)
+                .expect_err("GO <n> is unsupported");
+            assert!(
+                matches!(error, SplitError::Unsupported { line: 2, .. }),
+                "{line}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_that_does_not_follow_go_after_a_space_is_not_a_count() {
+        for line in ["GO5", "GO 5 6", "GO 5 SELECT 1"] {
+            let statements =
+                split_statements(&format!("SELECT 1\n{line}\nSELECT 2;"), &SqlDialect::MsSql).expect("script splits");
+            assert_eq!(statements.len(), 1, "{line}: {statements:?}");
+        }
+    }
+
+    #[test]
     fn rejects_a_counted_go_with_its_line() {
         let error = split_statements("SELECT 1\nGO 5\n", &SqlDialect::MsSql).expect_err("GO <n> is unsupported");
         assert!(matches!(error, SplitError::Unsupported { line: 2, .. }));
@@ -362,18 +338,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mysql_routines_and_events_with_their_line() {
+    fn keeps_a_mysql_routine_or_event_body_whole() {
         for unit in [
             "CREATE PROCEDURE p() BEGIN SELECT 1; END",
             "CREATE DEFINER = admin@localhost PROCEDURE p() BEGIN SELECT 1; END",
             "CREATE DEFINER = CURRENT_USER FUNCTION f() RETURNS INT DETERMINISTIC BEGIN RETURN 1; END",
             "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN SELECT 1; END",
         ] {
-            let script = format!("CREATE TABLE a (id INT);\n{unit};\n");
-            let error = split_statements(&script, &SqlDialect::MySQL).expect_err(unit);
-            assert!(
-                matches!(error, SplitError::Unsupported { line: 2, .. }),
-                "{unit}: {error}"
+            let script = format!("CREATE TABLE a (id INT);\n{unit};\nCREATE TABLE b (id INT);\n");
+
+            let statements = split_statements(&script, &SqlDialect::MySQL).expect(unit);
+
+            assert_eq!(
+                statements,
+                vec!["CREATE TABLE a (id INT)", unit, "CREATE TABLE b (id INT)"],
+                "{unit}"
             );
         }
     }

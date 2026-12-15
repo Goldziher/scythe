@@ -197,7 +197,11 @@ async fn should_refuse_a_private_ca_with_sslmode_verify_full_and_the_bundled_roo
 async fn should_refuse_the_wrong_host_with_sslmode_verify_full() {
     let message = refusal(&verifying(&tls_url_by_address(), "verify-full")).await;
 
-    assert!(message.contains("NotValidForName"), "{message}");
+    // rustls renders the name mismatch as `NotValidForName` or, in newer releases, in words.
+    assert!(
+        message.contains("NotValidForName") || message.contains("certificate not valid for name \"127.0.0.1\""),
+        "{message}"
+    );
 }
 
 #[tokio::test]

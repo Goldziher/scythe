@@ -26,6 +26,7 @@ use crate::sql_scan::{
     LexOptions, Token, code_token_iter, code_tokens, is_identifier_byte, skip_leading_comments, sql_outside_mask,
     terminator_offsets,
 };
+use crate::sql_split::go_separator_lines;
 
 use dependencies::Dependency;
 use functions::FunctionRemovals;
@@ -628,8 +629,10 @@ impl Catalog {
     // `search_path` becomes a [`ReplayChunk::SearchPath`] at its position;
     // Oracle `CREATE SEQUENCE` and triggers contribute nothing and are
     // dropped. A `BEGIN ATOMIC ... END` function body stays in its statement,
-    // so its `END` is never read as a `COMMIT`.
+    // so its `END` is never read as a `COMMIT`. A T-SQL `GO` line ends the
+    // statement before it like a `;` (see [`blank_go_separators`]).
     fn split_replay_chunks(sql: &str, dialect: &SqlDialect) -> Vec<ReplayChunk> {
+        let sql = &*blank_go_separators(sql, dialect);
         let mut chunks = Vec::new();
         let mut result = String::with_capacity(sql.len());
         let options = LexOptions::for_dialect(dialect);
@@ -2328,6 +2331,35 @@ fn without_set_tablespace_actions(statement: &str) -> Option<String> {
 }
 
 // Hand the SQL gathered so far to the replay as one chunk.
+// `sql` with every T-SQL `GO` batch-separator line replaced by a `;` and
+// spaces of the same byte length, so the statement before it ends there even
+// without a terminator and every later byte and line keeps its place. A `GO`
+// in a comment or string is text, and another dialect has no separator.
+fn blank_go_separators<'a>(sql: &'a str, dialect: &SqlDialect) -> Cow<'a, str> {
+    let separators = go_separator_lines(sql, dialect);
+    if separators.is_empty() {
+        return Cow::Borrowed(sql);
+    }
+    let mut blanked = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for separator in separators {
+        // A block comment the GO line leaves open belongs to the separator, up to `resume`.
+        let end = separator.resume.max(separator.range.end);
+        blanked.push_str(&sql[copied..separator.range.start]);
+        blanked.push(';');
+        blanked.extend(sql.as_bytes()[separator.range.start + 1..end].iter().map(|byte| {
+            if matches!(byte, b'\n' | b'\r') {
+                char::from(*byte)
+            } else {
+                ' '
+            }
+        }));
+        copied = end;
+    }
+    blanked.push_str(&sql[copied..]);
+    Cow::Owned(blanked)
+}
+
 fn flush_sql(chunks: &mut Vec<ReplayChunk>, sql: &mut String) {
     if !sql.is_empty() {
         chunks.push(ReplayChunk::Sql(std::mem::take(sql)));
@@ -6765,5 +6797,45 @@ ALTER TABLE ONLY public.orders
         );
         assert_eq!(chunks.len(), 3);
         assert!(matches!(&chunks[1], ReplayChunk::CreateSchema(schema) if schema == "tenant"));
+    }
+
+    #[test]
+    fn should_treat_a_go_line_as_a_batch_separator_in_a_t_sql_schema() {
+        let ddl = "CREATE TABLE a (id INT);\nGO\nCREATE TABLE b (id INT)\n  go  -- end of batch\nCREATE TABLE c (id INT);\nGo /* done */\n";
+        let catalog = Catalog::from_ddl_with_dialect(&[ddl], &SqlDialect::MsSql).unwrap();
+        for table in ["a", "b", "c"] {
+            assert!(catalog.get_table(table).is_some(), "{table}");
+        }
+    }
+
+    #[test]
+    fn should_keep_the_text_of_a_go_inside_a_string_or_block_comment() {
+        let sql =
+            "CREATE TABLE a (id INT, note VARCHAR(10) DEFAULT 'x\nGO\ny');\n/* note\nGO\n*/ CREATE TABLE b (id INT);";
+        assert!(matches!(blank_go_separators(sql, &SqlDialect::MsSql), Cow::Borrowed(_)));
+        let catalog = Catalog::from_ddl_with_dialect(&[sql], &SqlDialect::MsSql).unwrap();
+        assert!(catalog.get_table("a").is_some() && catalog.get_table("b").is_some());
+    }
+
+    #[test]
+    fn should_blank_a_go_line_without_moving_later_bytes_and_only_for_t_sql() {
+        let sql = "SELECT 1\n  GO -- é\nSELECT 2\r\ngo\r\n";
+        let blanked = blank_go_separators(sql, &SqlDialect::MsSql);
+        assert_eq!(blanked.len(), sql.len());
+        assert_eq!(blanked, format!("SELECT 1\n;{}\nSELECT 2\r\n; \r\n", " ".repeat(9)));
+        assert!(matches!(
+            blank_go_separators(sql, &SqlDialect::PostgreSQL),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn should_blank_the_block_comment_a_go_line_leaves_open() {
+        let sql = "SELECT 1\nGO /* batch\nends */\nSELECT 2\n";
+        let blanked = blank_go_separators(sql, &SqlDialect::MsSql);
+        assert_eq!(
+            blanked,
+            format!("SELECT 1\n;{}\n{}\nSELECT 2\n", " ".repeat(10), " ".repeat(7))
+        );
     }
 }

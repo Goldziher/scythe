@@ -827,8 +827,16 @@ jobs:
 
       - name: Install sqlcmd
         run: |
-          curl https://packages.microsoft.com/keys/microsoft.asc | sudo tee /etc/apt/trusted.gpg.d/microsoft.asc
-          curl "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list" | sudo tee /etc/apt/sources.list.d/mssql-release.list
+          set -euo pipefail
+          MICROSOFT_KEY_FINGERPRINT=BC528686B50D79E339D3721CEB3E94ADBE1229CF
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o "$RUNNER_TEMP/microsoft.asc"
+          actual=$(gpg --show-keys --with-colons "$RUNNER_TEMP/microsoft.asc" | awk -F: '$1 == "fpr" {print $10; exit}')
+          if [ "$actual" != "$MICROSOFT_KEY_FINGERPRINT" ]; then
+            echo "::error::Microsoft signing key fingerprint $actual does not match $MICROSOFT_KEY_FINGERPRINT"
+            exit 1
+          fi
+          sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg "$RUNNER_TEMP/microsoft.asc"
+          curl -fsSL "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list" | sudo tee /etc/apt/sources.list.d/mssql-release.list
           sudo apt-get update
           sudo ACCEPT_EULA=Y apt-get install -y mssql-tools18
 
@@ -897,8 +905,16 @@ jobs:
 
       - name: Install ODBC driver for SQL Server
         run: |
-          curl https://packages.microsoft.com/keys/microsoft.asc | sudo tee /etc/apt/trusted.gpg.d/microsoft.asc
-          curl "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list" | sudo tee /etc/apt/sources.list.d/mssql-release.list
+          set -euo pipefail
+          MICROSOFT_KEY_FINGERPRINT=BC528686B50D79E339D3721CEB3E94ADBE1229CF
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc -o "$RUNNER_TEMP/microsoft.asc"
+          actual=$(gpg --show-keys --with-colons "$RUNNER_TEMP/microsoft.asc" | awk -F: '$1 == "fpr" {print $10; exit}')
+          if [ "$actual" != "$MICROSOFT_KEY_FINGERPRINT" ]; then
+            echo "::error::Microsoft signing key fingerprint $actual does not match $MICROSOFT_KEY_FINGERPRINT"
+            exit 1
+          fi
+          sudo gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg "$RUNNER_TEMP/microsoft.asc"
+          curl -fsSL "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/prod.list" | sudo tee /etc/apt/sources.list.d/mssql-release.list
           sudo apt-get update
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc-dev
 

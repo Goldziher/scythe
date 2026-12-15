@@ -52,7 +52,9 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
     let inspect_config: Option<InspectConfig> = parse_inspect_section(Path::new(&opts.config_path))
         .map_err(|e| format!("could not parse [inspect] config: {e}"))?;
 
-    let engine = resolve_engine(opts.dialect.as_deref(), opts.database_url.as_deref())?;
+    let config_db_url = inspect_config.as_ref().and_then(|c| c.database_url.as_deref());
+    let engine_url = resolve_url(opts.database_url.as_deref(), config_db_url).ok();
+    let engine = resolve_engine(opts.dialect.as_deref(), engine_url.as_deref())?;
 
     let registry = build_registry(opts.config_path.as_str(), &engine, &inspect_config)?;
 
@@ -77,7 +79,6 @@ pub fn run_inspect(opts: RunInspectOpts) -> Result<(), Box<dyn std::error::Error
         None => None,
     };
 
-    let config_db_url = inspect_config.as_ref().and_then(|c| c.database_url.as_deref());
     let url = if engine == "postgres" {
         resolve_postgres_url(opts.database_url.as_deref(), config_db_url)?
     } else {
@@ -222,7 +223,7 @@ pub(crate) fn build_driver_with_config(
 /// reaches `build_driver_with_config`'s fallback today, but connecting with
 /// it fails loudly at the driver, which is not the same silent-success
 /// failure mode `--dialect` has for the no-connection `--list-checks` path.
-fn resolve_engine(dialect: Option<&str>, url: Option<&str>) -> Result<String, String> {
+pub(crate) fn resolve_engine(dialect: Option<&str>, url: Option<&str>) -> Result<String, String> {
     const KNOWN_ENGINES: &[&str] = &["postgres", "postgresql", "mysql", "mariadb"];
 
     if let Some(d) = dialect {
@@ -236,16 +237,47 @@ fn resolve_engine(dialect: Option<&str>, url: Option<&str>) -> Result<String, St
             )),
         };
     }
-    if let Some(u) = url
-        && let Some(scheme) = u.split("://").next()
+    match url {
+        Some(u) => engine_from_url(u),
+        None => Ok("postgres".to_string()),
+    }
+}
+
+/// The engine a database URL names. Only the scheme is ever read or reported: the
+/// rest of the string holds the password.
+///
+/// A libpq key/value string (`host=db dbname=shop`) has no scheme and is PostgreSQL.
+/// Anything else without a `scheme://` prefix cannot be told apart, so it is refused
+/// without echoing it.
+fn engine_from_url(url: &str) -> Result<String, String> {
+    if let Some((scheme, _)) = url.split_once("://")
+        && !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     {
-        return Ok(match scheme {
+        return Ok(match scheme.to_ascii_lowercase().as_str() {
             "postgres" | "postgresql" => "postgres".to_string(),
             "mysql" | "mariadb" => "mysql".to_string(),
             other => other.to_string(),
         });
     }
-    Ok("postgres".to_string())
+    if is_key_value_connection_string(url) {
+        return Ok("postgres".to_string());
+    }
+    Err(
+        "cannot determine the database engine from the database URL: it has no `scheme://` prefix \
+         and is not a `key=value` connection string; use a `postgres://` or `mysql://` URL or pass --dialect"
+            .to_string(),
+    )
+}
+
+fn is_key_value_connection_string(text: &str) -> bool {
+    text.split_whitespace().next().is_some_and(|first| {
+        first
+            .split_once('=')
+            .is_some_and(|(key, _)| !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+    })
 }
 
 /// Resolve the database URL with the full precedence chain:
@@ -447,6 +479,45 @@ mod tests {
         assert_eq!(resolve_engine(None, Some("postgresql://u@h/db")).unwrap(), "postgres");
         assert_eq!(resolve_engine(None, Some("mysql://u@h/db")).unwrap(), "mysql");
         assert_eq!(resolve_engine(None, Some("mariadb://u@h/db")).unwrap(), "mysql");
+    }
+
+    #[test]
+    fn resolve_engine_never_echoes_a_connection_string_without_a_scheme() {
+        for url in ["app:s3cret@db/shop", "db.example.com:5432/shop?password=s3cret"] {
+            let err = resolve_engine(None, Some(url)).unwrap_err();
+            assert!(!err.contains("s3cret"), "{err}");
+            assert!(!err.contains("db"), "{err}");
+            assert!(err.contains("cannot determine the database engine"), "{err}");
+        }
+    }
+
+    #[test]
+    fn resolve_engine_never_echoes_a_scheme_that_holds_a_password() {
+        let err = resolve_engine(None, Some("user:s3cret@host://x")).unwrap_err();
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+
+    #[test]
+    fn resolve_engine_treats_a_key_value_string_as_postgres() {
+        assert_eq!(
+            resolve_engine(None, Some("host=db.example.com dbname=shop user=app password=s3cret")).unwrap(),
+            "postgres"
+        );
+    }
+
+    #[test]
+    fn resolve_engine_names_an_unsupported_scheme_only() {
+        assert_eq!(resolve_engine(None, Some("sqlite://u:pw@h/db")).unwrap(), "sqlite");
+    }
+
+    #[test]
+    fn resolve_engine_follows_the_url_from_every_source() {
+        let from_env = resolve_url_inner(None, Some("mysql://u@h/db"), None, None).unwrap();
+        assert_eq!(resolve_engine(None, Some(&from_env)).unwrap(), "mysql");
+        let from_scythe_env = resolve_url_inner(None, None, Some("mariadb://u@h/db"), None).unwrap();
+        assert_eq!(resolve_engine(None, Some(&from_scythe_env)).unwrap(), "mysql");
+        let from_config = resolve_url_inner(None, None, None, Some("mysql://u@h/db")).unwrap();
+        assert_eq!(resolve_engine(None, Some(&from_config)).unwrap(), "mysql");
     }
 
     #[test]

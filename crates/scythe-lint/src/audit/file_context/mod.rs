@@ -269,7 +269,7 @@ impl FileContext {
     /// incompatibility; a statement without an offset is placed in the first
     /// section that the runner runs and has no text.
     pub fn build(sql: &str, options: FileOptions, starts: &[usize], statements: &[StatementView<'_>]) -> Self {
-        let sections = options.migration_transaction.sections(sql, starts);
+        let sections = options.migration_transaction.sections(sql, &options.dialect, starts);
         let postgres = options.dialect == SqlDialect::PostgreSQL;
         let mut machine = Machine::new();
         let mut facts = Facts::new();

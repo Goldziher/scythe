@@ -345,7 +345,10 @@ jobs:
       # lint_integration.rs by #162), check_mixed_engine_integration.rs's
       # single live test and migrate_runner_live.rs (the `scythe migrate`
       # runner: locking, rollback, non-transactional files, audit) and
-      # migrate_runner_mysql_live.rs (the same runner against MySQL). They gate
+      # migrate_runner_mysql_live.rs (the same runner against MySQL),
+      # history_table_live.rs and schema_external_live.rs (`scythe check` drift
+      # against a live schema; they seed fixed table names, hence the single
+      # test thread). They gate
       # on the `live-tests` feature plus $SCYTHE_TEST_DATABASE_URL (the MySQL
       # one on $SCYTHE_TEST_MYSQL_DATABASE_URL), so they compile away entirely wherever no
       # postgres service exists -- see `lint_integration.rs`'s
@@ -355,4 +358,4 @@ jobs:
         env:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_cli_live_test
           SCYTHE_TEST_MYSQL_DATABASE_URL: mysql://root:scythe@127.0.0.1:3306/
-        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live -- --test-threads=1
+        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live -- --test-threads=1

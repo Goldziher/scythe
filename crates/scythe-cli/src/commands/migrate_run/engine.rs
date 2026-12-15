@@ -104,6 +104,12 @@ pub trait Engine {
         false
     }
 
+    /// Why this engine refuses to run `statement` at all, when it does: a
+    /// statement that would drop the session's migration lock mid-run.
+    fn rejects(&self, _statement: &SqlStatement) -> Option<String> {
+        None
+    }
+
     /// How `mode` plays out on this engine, for plan output. An engine whose
     /// transactions do not cover everything a file does says so here.
     fn describe_mode(&self, mode: &TransactionMode) -> String {

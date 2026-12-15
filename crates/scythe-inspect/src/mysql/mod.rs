@@ -162,16 +162,35 @@ fn query_error(step: &str, error: mysql_async::Error) -> InspectError {
     }
 }
 
-/// Quote a value for interpolation into a `TABLE_SCHEMA IN (...)` list.
+/// The `information_schema` query for the tables and columns of `scope_len`
+/// schemas, with one `?` placeholder per schema.
 ///
-/// Schema names here originate from `SELECT DATABASE()` (the server's own
-/// answer) and from the committed DDL's own schema qualifiers, not from
-/// unvalidated external input — but doubling an embedded `'` is the
-/// ANSI-standard SQL string-literal escape and costs nothing to apply
-/// unconditionally, so a database or DDL-declared name that happens to
-/// contain a quote still round-trips instead of breaking the query.
-fn quote_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+/// Schema names reach this query from the committed DDL's own qualifiers, so
+/// they are bound as parameters ([`scope_params`]) rather than spliced into the
+/// text: MySQL treats `\` as an escape inside string literals, which no
+/// quote-doubling can make safe.
+fn catalog_query(scope_len: usize) -> String {
+    let placeholders = vec!["?"; scope_len].join(", ");
+    // Column order fixed here and read positionally in `text_column` below —
+    // 0 schema, 1 table, 2 table_type, 3 column, 4 data_type, 5 column_type,
+    // 6 is_nullable, 7 column_key.
+    format!(
+        "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, t.TABLE_TYPE, c.COLUMN_NAME, \
+                c.DATA_TYPE, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY \
+         FROM information_schema.COLUMNS c \
+         JOIN information_schema.TABLES t \
+           ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
+         WHERE c.TABLE_SCHEMA IN ({placeholders}) \
+         ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION"
+    )
+}
+
+/// The bound parameters for [`catalog_query`]: each schema name, byte for byte.
+fn scope_params(scope: &[String]) -> Vec<Value> {
+    scope
+        .iter()
+        .map(|schema| Value::Bytes(schema.clone().into_bytes()))
+        .collect()
 }
 
 /// The database this connection defaults to, or `None` when it has none
@@ -216,23 +235,8 @@ async fn fetch_tables(
     scope: &[String],
     description: &mut SchemaDescription,
 ) -> Result<(), InspectError> {
-    let schema_list = scope.iter().map(|s| quote_literal(s)).collect::<Vec<_>>().join(", ");
-
-    // Column order fixed here and read positionally in `text_column` below —
-    // 0 schema, 1 table, 2 table_type, 3 column, 4 data_type, 5 column_type,
-    // 6 is_nullable, 7 column_key.
-    let sql = format!(
-        "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, t.TABLE_TYPE, c.COLUMN_NAME, \
-                c.DATA_TYPE, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_KEY \
-         FROM information_schema.COLUMNS c \
-         JOIN information_schema.TABLES t \
-           ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
-         WHERE c.TABLE_SCHEMA IN ({schema_list}) \
-         ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION"
-    );
-
     let rows: Vec<Row> = conn
-        .query(sql.as_str())
+        .exec(catalog_query(scope.len()), scope_params(scope))
         .await
         .map_err(|e| query_error("information_schema.columns", e))?;
 
@@ -498,9 +502,23 @@ mod tests {
     }
 
     #[test]
-    fn quote_literal_doubles_an_embedded_quote() {
-        assert_eq!(quote_literal("app"), "'app'");
-        assert_eq!(quote_literal("weird'db"), "'weird''db'");
+    fn catalog_query_binds_one_placeholder_per_schema() {
+        let sql = catalog_query(3);
+        assert!(sql.contains("c.TABLE_SCHEMA IN (?, ?, ?)"), "{sql}");
+        assert!(
+            !sql.contains('\''),
+            "no schema text may be spliced into the query: {sql}"
+        );
+    }
+
+    #[test]
+    fn scope_params_pass_a_backslash_quote_name_through_unchanged() {
+        let hostile = "x\\' ) UNION SELECT 1 -- ".to_string();
+        let params = scope_params(&[hostile.clone(), "app".to_string()]);
+        assert_eq!(
+            params,
+            vec![Value::Bytes(hostile.into_bytes()), Value::Bytes(b"app".to_vec())]
+        );
     }
 
     #[test]

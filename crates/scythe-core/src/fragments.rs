@@ -515,6 +515,19 @@ fn resolve(
     if resolved.contains_key(name) {
         return Ok(());
     }
+    if stack.len() > MAX_INCLUDE_DEPTH + 1 {
+        // Refuse before recursing further: a longer chain would overflow the stack
+        // before the depth of the fragments above it is known.
+        let top = &definitions[&stack[0]];
+        return Err(at(
+            &top.path,
+            top.line,
+            format!(
+                "fragment \"{}\" nests includes more than {MAX_INCLUDE_DEPTH} levels deep",
+                top.name
+            ),
+        ));
+    }
     let definition = &definitions[name];
     stack.push(name.to_string());
     let mut lines: Vec<String> = Vec::with_capacity(definition.body.len());
@@ -1249,6 +1262,27 @@ mod tests {
         );
         let within_limit = text.replace("-- @fragment f17\n-- @include f16\n-- @end\n", "");
         assert!(FragmentLibrary::collect(&[file("f.sql", &within_limit)], PG).is_ok());
+    }
+
+    #[test]
+    fn a_very_long_include_chain_is_rejected_without_overflowing_the_stack() {
+        let length = 20_000;
+        let mut text = "-- @fragment f0\nx = 1\n-- @end\n".to_string();
+        for n in 1..length {
+            text.push_str(&format!("-- @fragment f{n}\n-- @include f{}\n-- @end\n", n - 1));
+        }
+        let error = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || FragmentLibrary::collect(&[file("f.sql", &text)], PG).map(|_| ()))
+            .unwrap()
+            .join()
+            .expect("resolving the chain must not overflow a small stack")
+            .unwrap_err()
+            .message;
+        assert!(
+            error.starts_with("f.sql:") && error.ends_with("nests includes more than 16 levels deep"),
+            "{error}"
+        );
     }
 
     #[test]

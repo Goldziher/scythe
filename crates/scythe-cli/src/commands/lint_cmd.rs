@@ -813,6 +813,14 @@ fn lint_from_config(
                     None => (Vec::new(), content.clone()),
                 };
                 if fixed != content {
+                    if super::shared::resolves_outside_base(base_dir, std::path::Path::new(query_file.as_str())) {
+                        return Err(format!(
+                            "'{query_file}' resolves outside the project root '{}' (a glob that leaves it, or a \
+                             symlink); scythe lint --fix only rewrites files inside the project",
+                            base_dir.display()
+                        )
+                        .into());
+                    }
                     std::fs::write(query_file, &fixed)
                         .map_err(|e| format!("failed to write '{}': {}", query_file, e))?;
                     eprintln!("fixed {}", query_file);
@@ -1084,7 +1092,14 @@ fn try_run_inspect(config_path: &str, explicit_url: Option<&str>, engine_overrid
         }
     };
 
-    let engine = engine_override.unwrap_or("postgres");
+    let engine = match super::inspect::resolve_engine(engine_override, Some(&url)) {
+        Ok(engine) => engine,
+        Err(e) => {
+            eprintln!("scythe lint: warning: skipping live inspect: {e}");
+            return Vec::new();
+        }
+    };
+    let engine = engine.as_str();
 
     let registry = match build_registry(config_path, engine, &inspect_config) {
         Ok(r) => r,

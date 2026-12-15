@@ -8,7 +8,16 @@
 //! nothing a section does is visible to the other. node-pg-migrate's markers
 //! are plain comments, so they count only in a file with no dbmate, goose or
 //! sql-migrate marker.
+//!
+//! A marker is a `--` comment that is the only thing on its line and starts
+//! outside any string, block comment or dollar-quoted body, as in
+//! [`scythe_core::migration`]. The no-transaction directives of goose and
+//! dbmate are read with that module's definitions, so the runner and the audit
+//! agree on them.
 
+use scythe_core::dialect::SqlDialect;
+use scythe_core::migration::{is_dbmate_no_transaction, is_goose_no_transaction};
+use scythe_core::sql_scan::code_byte_mask;
 use serde::Deserialize;
 
 use super::TransactionOrigin;
@@ -70,10 +79,10 @@ impl Sections {
 }
 
 impl MigrationTransaction {
-    /// The sections of the file whose text is `sql`, given the byte offset at
-    /// which each of its statements starts.
-    pub(super) fn sections(self, sql: &str, statement_starts: &[usize]) -> Sections {
-        let markers = Markers::scan(sql);
+    /// The sections of the file whose text is `sql` in `dialect`, given the
+    /// byte offset at which each of its statements starts.
+    pub(super) fn sections(self, sql: &str, dialect: &SqlDialect, statement_starts: &[usize]) -> Sections {
+        let markers = Markers::scan(sql, dialect);
         let mut boundaries = vec![SectionMarker::unmarked()];
         boundaries.extend(markers.sections.iter().copied());
         let mut sections = Vec::with_capacity(boundaries.len());
@@ -150,11 +159,20 @@ struct Markers {
 }
 
 impl Markers {
-    fn scan(sql: &str) -> Self {
+    fn scan(sql: &str, dialect: &SqlDialect) -> Self {
         let mut markers = Self::default();
+        let code = code_byte_mask(sql, dialect);
         let mut start = 0;
         for line in sql.split_inclusive('\n') {
-            if let Some(comment) = line.trim_start().strip_prefix("--") {
+            // The line starts in code when the byte before it, the previous
+            // line's `\n`, is code, and its `--` opens a comment of its own.
+            let starts_in_code = start == 0 || code[start - 1];
+            let trimmed = line.trim_start();
+            let dashes = start + line.len() - trimmed.len();
+            if starts_in_code
+                && !code[dashes..].first().copied().unwrap_or(true)
+                && let Some(comment) = trimmed.strip_prefix("--")
+            {
                 markers.read_comment(comment.trim(), start);
             }
             start += line.len();
@@ -171,16 +189,17 @@ impl Markers {
             self.open_section(start, options.contains(&"notransaction"), false);
             return;
         }
+        if is_goose_no_transaction(comment) {
+            self.runner_file = true;
+            self.file_opts_out = true;
+            return;
+        }
         let lowercase = comment.to_ascii_lowercase();
         let words: Vec<&str> = lowercase.split_whitespace().collect();
         match words.as_slice() {
-            ["+goose", "no", "transaction", ..] => {
-                self.runner_file = true;
-                self.file_opts_out = true;
-            }
             ["+goose", direction, ..] if is_direction(direction) => self.open_section(start, false, false),
-            [first, rest @ ..] if matches!(*first, "migrate:up" | "migrate:down") => {
-                self.open_section(start, rest.contains(&"transaction:false"), true);
+            [first, ..] if matches!(*first, "migrate:up" | "migrate:down") => {
+                self.open_section(start, is_dbmate_no_transaction(comment), true);
             }
             _ if is_node_pg_migrate_marker(comment) => self.node_pg_migrate_sections.push(SectionMarker {
                 start,
@@ -237,7 +256,7 @@ mod tests {
     /// lines.
     fn wraps(mode: MigrationTransaction, sql: &str) -> Vec<Option<TransactionOrigin>> {
         let starts: Vec<usize> = sql.match_indices("SELECT").map(|(offset, _)| offset).collect();
-        let sections = mode.sections(sql, &starts);
+        let sections = mode.sections(sql, &SqlDialect::PostgreSQL, &starts);
         (0..sections.0.len()).map(|index| sections.get(index).wrap).collect()
     }
 
@@ -403,7 +422,7 @@ mod tests {
     #[test]
     fn text_before_the_first_marker_is_inert_and_never_wrapped() {
         let inert = |mode: MigrationTransaction, sql: &str| {
-            let sections = mode.sections(sql, &[]);
+            let sections = mode.sections(sql, &SqlDialect::PostgreSQL, &[]);
             (0..sections.0.len())
                 .map(|index| (sections.get(index).inert, sections.get(index).wrap))
                 .collect::<Vec<_>>()
@@ -492,7 +511,7 @@ mod tests {
     #[test]
     fn statement_offsets_map_to_the_section_that_contains_them() {
         let sql = "SELECT 0;\n-- migrate:up\nSELECT 1;\n-- migrate:down\nSELECT 2;\n";
-        let sections = MigrationTransaction::Auto.sections(sql, &[0, 24, 51]);
+        let sections = MigrationTransaction::Auto.sections(sql, &SqlDialect::PostgreSQL, &[0, 24, 51]);
         let indices: Vec<usize> = [Some(0), Some(24), Some(51), None]
             .into_iter()
             .map(|offset| sections.index_of(offset))
@@ -502,17 +521,43 @@ mod tests {
 
     #[test]
     fn a_statement_without_an_offset_is_in_the_first_section_the_runner_runs() {
-        let marked = MigrationTransaction::Auto.sections("SELECT 0;\n-- migrate:up\nSELECT 1;\n", &[]);
+        let marked =
+            MigrationTransaction::Auto.sections("SELECT 0;\n-- migrate:up\nSELECT 1;\n", &SqlDialect::PostgreSQL, &[]);
         assert!(marked.get(0).inert);
         assert_eq!(marked.index_of(None), 1);
-        let plain = MigrationTransaction::Auto.sections("SELECT 0;\n", &[]);
+        let plain = MigrationTransaction::Auto.sections("SELECT 0;\n", &SqlDialect::PostgreSQL, &[]);
         assert_eq!(plain.index_of(None), 0);
     }
 
     #[test]
     fn marker_inside_a_statement_line_is_ignored() {
-        let sections = MigrationTransaction::Auto.sections("SELECT 1; -- migrate:up\n", &[0]);
+        let sections = MigrationTransaction::Auto.sections("SELECT 1; -- migrate:up\n", &SqlDialect::PostgreSQL, &[0]);
         assert_eq!(sections.0.len(), 1);
         assert_eq!(sections.get(0).wrap, None);
+    }
+
+    #[test]
+    fn a_marker_inside_a_body_string_or_block_comment_is_text() {
+        let runner = Some(TransactionOrigin::Runner);
+        let cases = [
+            "-- migrate:up\nCREATE FUNCTION f() RETURNS int AS $$\n-- migrate:down\nSELECT 1;\n$$ LANGUAGE sql;\nSELECT 2;\n",
+            "-- +goose Up\nSELECT 'a\n-- +goose Down\nb';\nSELECT 2;\n",
+            "-- migrate:up\n/*\n-- migrate:down transaction:false\n*/\nSELECT 2;\n",
+            "-- +goose Up\nCREATE FUNCTION f() RETURNS int AS $tag$\n  -- +goose NO TRANSACTION\n$tag$ LANGUAGE sql;\n",
+        ];
+        for sql in cases {
+            let wrapped = wraps(MigrationTransaction::Auto, sql);
+            assert_eq!(wrapped, [None, runner], "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_marker_after_a_comment_line_or_a_closed_body_still_counts() {
+        let sql = "-- note\n-- migrate:up\nCREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;\n-- migrate:down transaction:false\nSELECT 2;\n";
+
+        assert_eq!(
+            wraps(MigrationTransaction::Auto, sql),
+            [None, Some(TransactionOrigin::Runner), None]
+        );
     }
 }

@@ -35,7 +35,12 @@ The connection URL is resolved in order: positional argument →
 `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`) when `PGHOST` or `PGDATABASE` is set; the same variables
 also fill any keyword a URL leaves unset, including a URL from the argument or `$DATABASE_URL`. If none is set,
 `scythe inspect` exits with a clear error. PostgreSQL TLS follows the URL's `sslmode` and `sslrootcert`;
-see [PostgreSQL TLS](/scythe/guide/cli-reference/#postgresql-tls).
+see [PostgreSQL TLS](/scythe/guide/cli-reference/#postgresql-tls). MySQL and MariaDB use TLS when the URL
+asks for it (`?require_ssl=true`); see [MySQL and MariaDB TLS](/scythe/guide/cli-reference/#mysql-and-mariadb-tls).
+
+Without `--dialect`, the engine comes from the resolved URL: its `scheme://` (`postgres`, `postgresql`, `mysql`,
+`mariadb`), or PostgreSQL for a libpq `key=value` string. Any other string without a scheme is refused with an
+error that does not repeat it.
 
 ## Check catalog
 

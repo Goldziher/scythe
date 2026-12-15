@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use scythe_core::dialect::SqlDialect;
 use sha2::{Digest, Sha256};
 
-use super::super::shared::{MigrationFormat, read_up_sql};
+use super::super::shared::{MigrationFormat, read_up_migration};
 use super::split::{SqlStatement, StandaloneReason, TransactionMode, split_statements, transaction_mode};
 
 // Leading characters of a checksum shown in human output.
@@ -22,8 +22,13 @@ pub struct MigrationFile {
     pub path: PathBuf,
     /// SHA-256 over the normalized content, lowercase hex.
     pub checksum: String,
-    /// File content without a leading byte-order mark.
+    /// The up part of the file, as [`read_up_migration`] returns it: the whole
+    /// file for a layout without sections, else the file with everything
+    /// outside the up section blanked.
     pub sql: String,
+    /// The file's own markers (goose `NO TRANSACTION`, dbmate `transaction:false`)
+    /// ask for it to run outside a transaction.
+    pub no_transaction: bool,
 }
 
 /// A row of the history table.
@@ -131,15 +136,18 @@ pub fn short_checksum(checksum: &str) -> &str {
 }
 
 /// Checksum of a migration's content: SHA-256 over the text with a leading
-/// byte-order mark removed, line endings normalized to `\n` and trailing
-/// whitespace trimmed, so those edits do not count as changes. Files read by
-/// [`load_migrations`] already lack the byte-order mark.
+/// byte-order mark removed, line endings normalized to `\n` and leading and
+/// trailing whitespace trimmed, so those edits do not count as changes. The
+/// content of a file read by [`load_migrations`] is its up section with
+/// everything before it blanked (a byte-order mark and the marker lines
+/// included), which the leading trim removes: the checksum covers the up
+/// section's SQL and comments only.
 pub fn checksum(content: &str) -> String {
     let normalized = content
         .strip_prefix('\u{feff}')
         .unwrap_or(content)
         .replace("\r\n", "\n");
-    Sha256::digest(normalized.trim_end().as_bytes())
+    Sha256::digest(normalized.trim().as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -181,7 +189,7 @@ fn read_migration(path: &Path, format: MigrationFormat, dialect: &SqlDialect) ->
         .ok_or_else(|| format!("migration path `{}` has no file name", path.display()))?;
     let raw = std::fs::read_to_string(path)
         .map_err(|error| format!("failed to read migration file `{}`: {error}", path.display()))?;
-    let sql = read_up_sql(&raw, format, dialect).map_err(|error| {
+    let up = read_up_migration(&raw, format, dialect).map_err(|error| {
         format!(
             "migration file `{}` (migration_format={format}): {error}",
             path.display()
@@ -190,8 +198,9 @@ fn read_migration(path: &Path, format: MigrationFormat, dialect: &SqlDialect) ->
     Ok(MigrationFile {
         version,
         path: path.to_path_buf(),
-        checksum: checksum(&sql),
-        sql,
+        checksum: checksum(&up.sql),
+        sql: up.sql,
+        no_transaction: up.no_transaction,
     })
 }
 
@@ -254,7 +263,7 @@ pub fn prepare<'a>(
     engine_needs_autocommit: impl Fn(&SqlStatement) -> bool,
 ) -> Result<Prepared<'a>, String> {
     let statements = split_statements(&file.sql, dialect).map_err(|error| format!("{}: {error}", file.version))?;
-    let mode = match transaction_mode(&file.sql, &statements) {
+    let mode = match transaction_mode(&file.sql, &statements, file.no_transaction) {
         TransactionMode::Transactional => statements
             .iter()
             .find(|statement| engine_needs_autocommit(statement))
@@ -339,6 +348,7 @@ mod tests {
             path: PathBuf::from(version),
             checksum: checksum(sql),
             sql: sql.to_string(),
+            no_transaction: false,
         }
     }
 
@@ -365,6 +375,7 @@ mod tests {
         let base = checksum("CREATE TABLE a (id int);\nSELECT 1;");
         assert_eq!(checksum("CREATE TABLE a (id int);\r\nSELECT 1;\r\n"), base);
         assert_eq!(checksum("\u{feff}CREATE TABLE a (id int);\nSELECT 1;\n\n"), base);
+        assert_eq!(checksum("   CREATE TABLE a (id int);\nSELECT 1;"), base);
         assert_ne!(checksum("CREATE TABLE a (id bigint);\nSELECT 1;"), base);
     }
 
@@ -647,5 +658,93 @@ mod tests {
             error.contains("001_t.sql") && error.contains("migration_format=goose"),
             "{error}"
         );
+    }
+
+    fn load_one(dir: &Path, name: &str, content: &str, format: MigrationFormat) -> MigrationFile {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        load_migrations(&[path.display().to_string()], format, &SqlDialect::PostgreSQL)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn the_checksum_of_a_section_file_ignores_a_byte_order_mark_and_crlf_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let unix = "-- migrate:up\nCREATE TABLE t (id int);\nSELECT 1;\n-- migrate:down\nDROP TABLE t;\n";
+        let windows = format!("\u{feff}{}", unix.replace('\n', "\r\n"));
+
+        for format in [MigrationFormat::Dbmate, MigrationFormat::Plain] {
+            let lf = load_one(dir.path(), "001_lf.sql", unix, format);
+            let crlf = load_one(dir.path(), "001_crlf.sql", &windows, format);
+            assert_eq!(lf.checksum, crlf.checksum, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn the_checksum_of_a_section_file_ignores_edits_above_the_up_marker_and_to_its_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = load_one(
+            dir.path(),
+            "001_a.sql",
+            "-- migrate:up\nSELECT 1;\n-- migrate:down\nSELECT 2;\n",
+            MigrationFormat::Dbmate,
+        );
+        let edited = load_one(
+            dir.path(),
+            "001_b.sql",
+            "-- a longer note about the change\n-- migrate:up transaction:false\nSELECT 1;\n-- migrate:down\nSELECT 3;\n",
+            MigrationFormat::Dbmate,
+        );
+        let changed = load_one(
+            dir.path(),
+            "001_c.sql",
+            "-- migrate:up\nSELECT 9;\n-- migrate:down\nSELECT 2;\n",
+            MigrationFormat::Dbmate,
+        );
+
+        assert_eq!(base.checksum, edited.checksum);
+        assert_ne!(base.checksum, changed.checksum);
+    }
+
+    #[test]
+    fn a_no_transaction_directive_of_the_tool_runs_the_file_without_a_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                MigrationFormat::Goose,
+                "-- +goose NO TRANSACTION\n-- +goose Up\nALTER TYPE mood ADD VALUE 'x';\nUPDATE t SET m = 'x';\n",
+            ),
+            (
+                MigrationFormat::Dbmate,
+                "-- migrate:up transaction:false\nALTER TYPE mood ADD VALUE 'x';\nUPDATE t SET m = 'x';\n",
+            ),
+        ];
+        for (format, content) in cases {
+            let file = load_one(dir.path(), "001_enum.sql", content, format);
+
+            let prepared = prepare(&file, &SqlDialect::PostgreSQL, |_| false).unwrap();
+
+            assert_eq!(
+                prepared.mode,
+                TransactionMode::Standalone(super::super::split::StandaloneReason::Header),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_section_file_without_a_no_transaction_directive_stays_transactional() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = load_one(
+            dir.path(),
+            "001_t.sql",
+            "-- migrate:up\nSELECT 1;\n-- migrate:down transaction:false\nSELECT 2;\n",
+            MigrationFormat::Dbmate,
+        );
+
+        let prepared = prepare(&file, &SqlDialect::PostgreSQL, |_| false).unwrap();
+
+        assert_eq!(prepared.mode, TransactionMode::Transactional);
     }
 }

@@ -409,7 +409,7 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   statements without opening a section. node-pg-migrate's markers are comments that are exactly
   `Up Migration` or `Down Migration` (any case, any number of leading dashes and spaces, nothing else:
   `-- Up migration for posts` is not one), and they count only in a file with no dbmate, goose or
-  sql-migrate marker. Marker lines are read the same with CRLF line endings. Marker sections are found whatever
+  sql-migrate marker. Marker lines are read the same with CRLF line endings. A marker is a `--` comment that opens a line outside any string, block comment or dollar-quoted body: a `-- migrate:down` inside a function body is text. `scythe migrate` reads goose's and dbmate's no-transaction directives the same way, so it runs such a file without a transaction too. Marker sections are found whatever
   the SQL dialect, but only PostgreSQL files get the statement-text analysis described below.
 - **dbmate `transaction:false`.** dbmate sends such a section to the server as one multi-statement
   string, which PostgreSQL runs as an implicit transaction. A `CONCURRENTLY` statement that shares

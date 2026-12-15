@@ -132,6 +132,10 @@ const ARM_TERMINATORS: [&str; 13] = [
     "join",
     "on",
 ];
+// Type names that may precede a string literal (`DATE '2024-01-01'`).
+const TYPED_LITERAL_TYPES: [&str; 6] = ["date", "time", "timestamp", "timestamptz", "timetz", "interval"];
+// Single letters that prefix a string literal when written directly before its quote.
+const LITERAL_PREFIXES: [&str; 5] = ["e", "n", "x", "b", "q"];
 // Characters of context shown on each side of an occurrence in an error.
 const SNIPPET_CONTEXT: usize = 20;
 
@@ -524,7 +528,14 @@ fn match_predicate(scan: &Scan, i: usize, position: i64) -> Option<Match> {
         .or_else(|| match_quantified(scan, i, position))
         .or_else(|| match_operand_op_operand(scan, i, position))
         .or_else(|| match_placeholder_op_operand(scan, i, position))?;
-    (!continues_expression(scan, found.end)).then_some(found)
+    (!continues_expression(scan, found.end) && !followed_by_quote(scan, found.end)).then_some(found)
+}
+
+// Whether a string literal opens right after `end`: the match stopped inside a
+// literal form it does not parse (`'a' 'b'` continuation, an unlisted type
+// prefix), and wrapping it would split the literal from its prefix.
+fn followed_by_quote(scan: &Scan, end: usize) -> bool {
+    scan.get(skip_whitespace(scan, end)) == Some(&'\'')
 }
 
 // A predicate starts at a token boundary that no other operator governs: not
@@ -687,6 +698,43 @@ fn parse_literal(scan: &Scan, start: usize) -> Option<usize> {
     (scan.get(start) == Some(&'\'')).then(|| skip_casts(scan, scan.opaque_end(start).unwrap_or(scan.len())))
 }
 
+// A typed or prefixed string literal and its cast chain: `DATE '...'`,
+// `TIMESTAMP [WITH[OUT] TIME ZONE] '...'`, `INTERVAL '...' [field]`, and the
+// `E`, `N`, `X`, `B`, `Q` and `U&` prefixes written directly before the quote.
+// It is one operand, never a name followed by a stray literal.
+fn parse_typed_literal(scan: &Scan, start: usize) -> Option<usize> {
+    let mut j = start;
+    while scan.get(j).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
+    let word = scan.text(start..j).to_ascii_lowercase();
+    let quote = if scan.get(j) == Some(&'\'') && LITERAL_PREFIXES.contains(&word.as_str()) {
+        j
+    } else if word == "u" && scan.get(j) == Some(&'&') && scan.get(j + 1) == Some(&'\'') {
+        j + 1
+    } else if TYPED_LITERAL_TYPES.contains(&word.as_str()) {
+        let after_tail = end_of_type_tail(scan, &word, j).unwrap_or(j);
+        let quote = skip_whitespace(scan, after_tail);
+        (scan.get(quote) == Some(&'\'')).then_some(quote)?
+    } else {
+        return None;
+    };
+    let after_literal = scan.opaque_end(quote)?;
+    let after_field = if word == "interval" {
+        let field = skip_whitespace(scan, after_literal);
+        INTERVAL_FIELDS
+            .iter()
+            .find_map(|field_name| match_keyword(scan, field, field_name))
+            .unwrap_or(after_literal)
+    } else {
+        after_literal
+    };
+    Some(skip_casts(scan, after_field))
+}
+
 // Parse a comparison operator at `j`; `allow_patterns` adds `[NOT] LIKE|ILIKE`.
 fn parse_operator(scan: &Scan, j: usize, allow_patterns: bool) -> Option<usize> {
     let symbolic = COMPARISON_OPERATORS.iter().find_map(|operator| {
@@ -703,7 +751,9 @@ fn parse_operator(scan: &Scan, j: usize, allow_patterns: bool) -> Option<usize> 
 // A column-like operand: a name or a parenthesised expression, then any JSON
 // accessors.
 fn parse_column_operand(scan: &Scan, start: usize) -> Option<usize> {
-    let end = if scan.get(start) == Some(&'(') {
+    let end = if let Some(end) = parse_typed_literal(scan, start) {
+        end
+    } else if scan.get(start) == Some(&'(') {
         parse_parenthesised_operand(scan, start)?
     } else {
         parse_name_operand(scan, start)?
@@ -2111,6 +2161,60 @@ mod tests {
         ] {
             assert_eq!(rewrite(sql, "p", "string"), sql, "{sql}");
         }
+    }
+
+    #[test]
+    fn wraps_a_typed_or_prefixed_literal_operand_whole() {
+        for literal in [
+            "DATE '2024-01-01'",
+            "date\n'2024-01-01'",
+            "TIMESTAMP '2024-01-01 00:00:00'",
+            "TIMESTAMP WITH TIME ZONE '2024-01-01 00:00:00+00'",
+            "timestamp without time zone '2024-01-01 00:00:00'",
+            "TIME '10:00'",
+            "INTERVAL '1 day'",
+            "INTERVAL '1' DAY",
+            "INTERVAL '1-2' YEAR TO MONTH",
+            "E'a\\nb'",
+            "N'text'",
+            "X'1F'",
+            "B'101'",
+            "U&'d\\0061ta'",
+            "DATE '2024-01-01'::timestamp",
+        ] {
+            let after = format!("WHERE $1::date = {literal} AND z = 1");
+            assert_eq!(
+                rewrite(&after, "p", "string"),
+                format!("WHERE ($1::date IS NULL OR $1::date = {literal}) AND z = 1"),
+                "{literal}"
+            );
+            let before = format!("WHERE {literal} = $1");
+            assert_eq!(
+                rewrite(&before, "p", "string"),
+                format!("WHERE ($1 IS NULL OR {literal} = $1)"),
+                "{literal} on the left"
+            );
+        }
+        assert_eq!(
+            rewrite("WHERE date_trunc('day', $1) = DATE '2024-01-01'", "p", "string"),
+            "WHERE ($1 IS NULL OR date_trunc('day', $1) = DATE '2024-01-01')"
+        );
+    }
+
+    #[test]
+    fn leaves_a_predicate_unwrapped_when_a_string_literal_follows_the_match() {
+        for sql in ["WHERE c = $1 'continued'", "WHERE c = $1\n'continued'"] {
+            assert_eq!(rewrite(sql, "p", "string"), sql);
+            assert!(check(sql, "p", true).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_column_named_like_a_type_is_still_a_name() {
+        assert_eq!(
+            rewrite("WHERE date = $1 AND time = interval", "p", "string"),
+            "WHERE ($1 IS NULL OR date = $1) AND time = interval"
+        );
     }
 
     #[test]

@@ -1949,13 +1949,16 @@ dependencies = [
  "mysql_common",
  "percent-encoding",
  "rand",
+ "rustls",
  "serde",
  "socket2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "twox-hash",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

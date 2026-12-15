@@ -120,7 +120,7 @@ unset, including a URL from `--database-url` or `$DATABASE_URL`. PostgreSQL TLS 
 reports both attempts' errors. rustls is stricter than OpenSSL: a `CA:TRUE` server certificate and a certificate without a
 subject alternative name (`verify-full`) are rejected. A host list made only of Unix sockets never uses TLS; a socket mixed into a
 TCP list under `require` or `verify-*` fails closed and the next host is tried. With several hosts the
-`prefer` plain-text retry follows the last host's error.
+`prefer` plain-text retry follows the last host's error. `$PGSSLCERT`, `$PGSSLKEY`, `$PGSSLCRL` and `$PGSSLCRLDIR` are an error (unless `sslmode=disable`); `$PGREQUIRESSL=1` means `sslmode=require` when no mode is set; unusable certificates in an `sslrootcert` bundle are skipped. MySQL/MariaDB use rustls: `?require_ssl=true` (with `verify_ca` and `verify_identity`) requests TLS, and without it the connection is plain text.
 
 | Flag | Default | Description |
 |------|---------|-------------|

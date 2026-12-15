@@ -67,6 +67,8 @@ enum Directive {
     Down,
     StatementBegin,
     StatementEnd,
+    // goose `-- +goose NO TRANSACTION`, which applies to the whole file.
+    NoTransaction,
 }
 
 // One line of a migration file and the marker it holds, if any.
@@ -75,6 +77,8 @@ struct Line {
     start: usize,
     end: usize,
     marker: Option<(SectionFormat, Directive)>,
+    // The marker tells the tool to run the file without a transaction.
+    no_transaction: bool,
 }
 
 // The format and meaning of a migration marker line, or `None` for any other
@@ -96,6 +100,9 @@ fn parse_dbmate(comment: &str) -> Option<(SectionFormat, Directive)> {
 }
 
 fn parse_goose(comment: &str) -> Option<(SectionFormat, Directive)> {
+    if is_goose_no_transaction(comment) {
+        return Some((SectionFormat::Goose, Directive::NoTransaction));
+    }
     let mut words = comment.split_whitespace();
     if !words.next()?.eq_ignore_ascii_case("+goose") {
         return None;
@@ -108,6 +115,36 @@ fn parse_goose(comment: &str) -> Option<(SectionFormat, Directive)> {
         _ => return None,
     };
     Some((SectionFormat::Goose, directive))
+}
+
+/// Whether `comment`, the text after a `--`, is goose's `+goose NO TRANSACTION`
+/// directive, which runs the whole file outside a transaction.
+pub fn is_goose_no_transaction(comment: &str) -> bool {
+    let mut words = comment.split_whitespace();
+    let mut next_is = |expected: &str| words.next().is_some_and(|word| word.eq_ignore_ascii_case(expected));
+    next_is("+goose") && next_is("no") && next_is("transaction")
+}
+
+/// Whether `comment`, the text after a `--`, is a dbmate `migrate:up` or
+/// `migrate:down` marker carrying the `transaction:false` option, which runs
+/// that section outside a transaction.
+pub fn is_dbmate_no_transaction(comment: &str) -> bool {
+    let mut words = comment.split_whitespace();
+    let is_marker = words
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("migrate:up") || word.eq_ignore_ascii_case("migrate:down"));
+    is_marker && words.any(|word| word.eq_ignore_ascii_case("transaction:false"))
+}
+
+// Whether the marker on `raw` opts the file out of its transaction: goose's
+// `NO TRANSACTION` anywhere, or `transaction:false` on dbmate's up marker.
+fn opts_out_of_transaction(marker: Option<(SectionFormat, Directive)>, raw: &str) -> bool {
+    let comment = raw.trim().strip_prefix("--").unwrap_or_default();
+    match marker {
+        Some((SectionFormat::Goose, Directive::NoTransaction)) => true,
+        Some((SectionFormat::Dbmate, Directive::Up)) => is_dbmate_no_transaction(comment),
+        _ => false,
+    }
 }
 
 // node-pg-migrate's own pattern, `--[\s-]*(up|down)\s+migration` ignoring
@@ -148,11 +185,13 @@ fn lines(text: &str, regions: &[Range<usize>]) -> Vec<Line> {
             let end = start + raw.len();
             let first_byte = end - raw.trim_start().len();
             let opens_region = regions.binary_search_by_key(&first_byte, |region| region.start).is_ok();
+            let marker = if opens_region { parse_directive(raw) } else { None };
             let line = Line {
                 number: index + 1,
                 start,
                 end,
-                marker: if opens_region { parse_directive(raw) } else { None },
+                marker,
+                no_transaction: opts_out_of_transaction(marker, raw),
             };
             start = end;
             line
@@ -214,16 +253,34 @@ pub fn without_down_section<'a>(sql: &'a str, dialect: &SqlDialect) -> Cow<'a, s
 /// marker, or unbalanced goose `StatementBegin` / `StatementEnd` markers in the
 /// up section. Markers of the other format are ordinary comments.
 pub fn up_section(sql: &str, format: SectionFormat, dialect: &SqlDialect) -> Result<String, ScytheError> {
+    read_up_section(sql, format, dialect).map(|section| section.sql)
+}
+
+/// The up section of a migration file, as [`up_section`] returns it, and whether
+/// the file's own markers ask the tool to run it outside a transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpSection {
+    /// The whole file with everything outside the up section blanked.
+    pub sql: String,
+    /// goose `-- +goose NO TRANSACTION`, or `transaction:false` on dbmate's up
+    /// marker (see [`is_goose_no_transaction`] and [`is_dbmate_no_transaction`]).
+    pub no_transaction: bool,
+}
+
+/// [`up_section`] together with the no-transaction directive of the file.
+pub fn read_up_section(sql: &str, format: SectionFormat, dialect: &SqlDialect) -> Result<UpSection, ScytheError> {
     let options = LexOptions::for_dialect(dialect);
     let text = without_byte_order_mark(sql);
     let regions = sql_regions(&text, options);
-    let up = up_range(
-        &text,
-        &lines(&text, &regions),
-        &outside_mask(text.len(), &regions),
-        format,
-    )?;
-    Ok(blank_outside(&text, &up))
+    let lines = lines(&text, &regions);
+    let up = up_range(&text, &lines, &outside_mask(text.len(), &regions), format)?;
+    let no_transaction = lines
+        .iter()
+        .any(|line| line.no_transaction && line.marker.is_some_and(|(found, _)| found == format));
+    Ok(UpSection {
+        sql: blank_outside(&text, &up),
+        no_transaction,
+    })
 }
 
 fn up_range(text: &str, lines: &[Line], outside: &[bool], format: SectionFormat) -> Result<Range<usize>, ScytheError> {
@@ -271,7 +328,7 @@ fn up_range(text: &str, lines: &[Line], outside: &[bool], format: SectionFormat)
                     ));
                 }
             }
-            (Some(Directive::StatementBegin | Directive::StatementEnd) | None, _) => {}
+            (Some(Directive::StatementBegin | Directive::StatementEnd | Directive::NoTransaction) | None, _) => {}
         }
     }
 
@@ -726,6 +783,73 @@ mod tests {
         assert_eq!(
             read_up(input, SectionFormat::NodePgMigrate),
             format!("{}SELECT 1;\n", blank("\u{FEFF}-- Up Migration\n"))
+        );
+    }
+
+    fn opts_out(sql: &str, format: SectionFormat) -> bool {
+        read_up_section(sql, format, &SqlDialect::PostgreSQL)
+            .unwrap()
+            .no_transaction
+    }
+
+    #[test]
+    fn should_report_the_no_transaction_directive_of_each_format() {
+        let cases = [
+            (
+                "-- +goose NO TRANSACTION\n-- +goose Up\nSELECT 1;\n",
+                SectionFormat::Goose,
+                true,
+            ),
+            (
+                "-- +goose no transaction\n-- +goose Up\nSELECT 1;\n",
+                SectionFormat::Goose,
+                true,
+            ),
+            (
+                "-- +goose Up\nSELECT 1;\n-- +goose NO TRANSACTION\n",
+                SectionFormat::Goose,
+                true,
+            ),
+            ("-- +goose Up\nSELECT 1;\n", SectionFormat::Goose, false),
+            (
+                "-- migrate:up transaction:false\nSELECT 1;\n",
+                SectionFormat::Dbmate,
+                true,
+            ),
+            (
+                "-- migrate:up\nSELECT 1;\n-- migrate:down transaction:false\n",
+                SectionFormat::Dbmate,
+                false,
+            ),
+            ("-- migrate:up\nSELECT 1;\n", SectionFormat::Dbmate, false),
+            (
+                "-- migrate:up\n-- +goose NO TRANSACTION\nSELECT 1;\n",
+                SectionFormat::Dbmate,
+                false,
+            ),
+            ("-- Up Migration\nSELECT 1;\n", SectionFormat::NodePgMigrate, false),
+        ];
+        for (sql, format, expected) in cases {
+            assert_eq!(opts_out(sql, format), expected, "{format:?} {sql:?}");
+        }
+    }
+
+    #[test]
+    fn should_not_take_a_no_transaction_directive_inside_a_body_for_an_opt_out() {
+        let sql = "-- +goose Up\nCREATE FUNCTION f() RETURNS int AS $$\n-- +goose NO TRANSACTION\nSELECT 1;\n$$ LANGUAGE sql;\n";
+
+        assert!(!opts_out(sql, SectionFormat::Goose));
+    }
+
+    #[test]
+    fn should_keep_the_up_sql_when_reading_the_no_transaction_directive() {
+        let sql = "-- +goose NO TRANSACTION\n-- +goose Up\nSELECT 1;\n";
+
+        let section = read_up_section(sql, SectionFormat::Goose, &SqlDialect::PostgreSQL).unwrap();
+
+        assert_eq!(
+            section.sql,
+            format!("{}SELECT 1;\n", blank("-- +goose NO TRANSACTION\n-- +goose Up\n"))
         );
     }
 }

@@ -1687,7 +1687,7 @@ pub(crate) fn run_security_rules_over_sql(
         let stmt_line = original_line(statement.line);
 
         let (stmt, rule_sql) = match &statement.body {
-            StatementBody::Parsed(stmt) => (stmt, sql),
+            StatementBody::Parsed(stmt) => (stmt, statement_source(sql, &starts, idx)),
             StatementBody::Recovered { statement, source } => (statement, source.as_str()),
             StatementBody::Unparsed { kind, parse_error } => {
                 if parse_severities.unanalysed != Severity::Off
@@ -1740,6 +1740,14 @@ pub(crate) fn run_security_rules_over_sql(
     }
 
     findings.in_statement_order()
+}
+
+/// The source text of the statement with 0-based index `idx`, from its start to
+/// the start of the next one. A rule that re-reads the statement's text (the
+/// PL/pgSQL matchers) then lexes that statement only, not the whole file.
+fn statement_source<'a>(sql: &'a str, starts: &[usize], idx: usize) -> &'a str {
+    let end = starts.get(idx + 1).copied().unwrap_or(sql.len());
+    sql.get(starts[idx]..end).unwrap_or(sql)
 }
 
 /// The per-file migration context: transaction state, search path and
@@ -2263,6 +2271,18 @@ mod tests {
     // The `CREATE POLICY` statement parses up to `NOT` (a bare `NOT` does not
     // continue the `USING` expression), so it fails through the leftover-token
     // path, not the parse-error path.
+    #[test]
+    fn a_statement_source_runs_from_its_start_to_the_start_of_the_next_statement() {
+        let sql = "SELECT 1;\nSELECT 'é';\n  SELECT 3";
+        let starts = parse_statements_lenient(&SqlDialect::PostgreSQL, sql).starts;
+
+        let sources: Vec<&str> = (0..starts.len())
+            .map(|idx| statement_source(sql, &starts, idx))
+            .collect();
+
+        assert_eq!(sources, ["SELECT 1;\n", "SELECT 'é';\n  ", "SELECT 3"]);
+    }
+
     #[test]
     fn statement_starts_are_byte_offsets_that_skip_empty_statements() {
         let sql = "SELECT 1;;\nREINDEX INDEX i;\n  CREATE POLICY p ON t USING (true) NOT VALID GARBAGE;\nSELECT 2";

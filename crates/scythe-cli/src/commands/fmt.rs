@@ -4,7 +4,8 @@ use scythe_lint::sqruff_adapter;
 use scythe_lint::types::SqruffConfig;
 
 use super::shared::{
-    config_dir, dialect_from_config, engine_to_sqruff_dialect, rebase_pattern, resolve_globs, validate_dialect,
+    config_dir, dialect_from_config, engine_to_sqruff_dialect, rebase_pattern, resolve_globs, resolves_outside_base,
+    validate_dialect,
 };
 
 /// Run the `fmt` command: format SQL files using sqruff.
@@ -23,7 +24,10 @@ use super::shared::{
 ///   naming files to leave untouched, e.g. applied migrations listed under
 ///   `schema` (#316). They apply to explicit `files` too, so a pre-commit hook
 ///   that passes every staged filename honours them.
-/// - Otherwise: write formatted SQL back to files.
+/// - Otherwise: write formatted SQL back to files. Files that come from the
+///   config's globs must lie inside the config's directory once symlinks are
+///   resolved; one that does not is an error naming it, and nothing is written.
+///   Files named on the command line are the caller's own choice and are not checked.
 pub fn run_fmt(
     config_path: &str,
     check_only: bool,
@@ -57,6 +61,9 @@ pub fn run_fmt(
     let patterns: Vec<String> = config_exclude.iter().chain(exclude).cloned().collect();
     let matcher = ExcludeMatcher::new(&patterns, config_dir(config_path), &cwd)?;
     let file_paths = matcher.retain(candidates);
+    if files.is_empty() && !check_only && !diff {
+        ensure_files_inside_project(&file_paths, config_dir(config_path))?;
+    }
 
     // `--dialect` is validated before it can reach sqruff-lib, which panics
     // (exit 101) on a value `DialectKind::from_str` does not recognize --
@@ -131,6 +138,22 @@ pub fn run_fmt(
     }
 
     Ok(())
+}
+
+// A file matched by the config's globs is only rewritten when it lies inside the project, so a
+// pattern such as `../../shared/*.sql` or a symlink in the tree cannot make `fmt` write elsewhere.
+fn ensure_files_inside_project(files: &[String], project: &Path) -> Result<(), String> {
+    match files
+        .iter()
+        .find(|file| resolves_outside_base(project, Path::new(file)))
+    {
+        Some(file) => Err(format!(
+            "'{file}' resolves outside the project root '{}' (a glob that leaves it, or a symlink); \
+             scythe fmt only rewrites files inside the project",
+            project.display()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Resolved files, dialect, and `[lint.sqruff]` config from the scythe config.

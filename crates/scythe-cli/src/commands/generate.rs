@@ -20,8 +20,8 @@ use scythe_lint::{LintEngine, QueryViolation, RuleRegistry, Severity, default_re
 
 use super::shared::{
     AnalysisSettings, BlockSources, FragmentDefinitionError, LocatedBlock, MigrationFormat, ParseSeverities,
-    SchemaBlock, SchemaSource, config_dir, describe_connection, expand_blocks_lenient, expanded_query_blocks,
-    has_unannotated_sql, ignoring_migration_history, load_block_sources, query_rule_violations,
+    SchemaBlock, SchemaSource, config_dir, describe_connection, ensure_contained_path, expand_blocks_lenient,
+    expanded_query_blocks, has_unannotated_sql, ignoring_migration_history, load_block_sources, query_rule_violations,
     resolve_and_load_schema, resolve_contained_output, resolve_globs, validate_schema_source,
 };
 use super::ts_modules::{
@@ -1176,7 +1176,9 @@ fn resolve_block(
 
         let claimant = target_claimant(&sql_config.name, &target.backend);
         for module in target_module_paths(backend.as_ref(), layout, &block.query_files, &block.query_root)? {
-            claim_destination(seen_paths, &Path::new(&output_dir).join(&module), &claimant)?;
+            let destination = Path::new(&output_dir).join(&module);
+            ensure_contained_path(base_dir, &destination, &target.backend, allow_output_escape)?;
+            claim_destination(seen_paths, &destination, &claimant)?;
         }
 
         outputs.push(ResolvedOutput {
