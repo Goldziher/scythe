@@ -13,13 +13,15 @@
 //!
 //! `prefer` is the default. It falls back to plain text when the server refuses
 //! TLS and, as libpq does, when the TLS handshake fails after the server agreed
-//! to it; a login rejected by the server is not retried. Connections to a Unix
-//! socket never use TLS, whatever the `sslmode`.
+//! to it; a login rejected by the server is not retried. With several hosts the
+//! retry follows the error of the last host tried. A host list made only of Unix
+//! sockets never uses TLS, whatever the `sslmode`; a socket mixed into a TCP list
+//! fails closed under `require` and the `verify-*` modes, and the next host is tried.
 //!
 //! `verify-ca` and `verify-full` take their trust anchors from `sslrootcert=<PEM
 //! file>`, else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; with none of
-//! them the connection fails. `sslrootcert=system` selects the bundled web PKI
-//! roots. The other modes ignore `sslrootcert`. `tokio_postgres` parses neither
+//! them the connection fails. `sslrootcert=system` selects the bundled Mozilla
+//! web PKI roots, not the operating system store. The other modes ignore `sslrootcert`. `tokio_postgres` parses neither
 //! `sslrootcert` nor the two `verify-*` modes, so both are read here and removed
 //! before the rest of the string reaches it.
 //!
@@ -41,6 +43,7 @@ use rustls::{
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_postgres::config::Host;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, Config, Connection, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -198,10 +201,10 @@ async fn connect_with_env(
             .then(|| default_root_cert(&get))
             .flatten()
     });
-    let tls = LibpqTls(MakeRustlsConnect::new(tls_client_config(
-        target.ssl_mode,
-        root_cert.as_ref(),
-    )?));
+    let tls = LibpqTls {
+        make: MakeRustlsConnect::new(tls_client_config(target.ssl_mode, root_cert.as_ref())?),
+        ssl_mode: target.ssl_mode,
+    };
     match target.config.connect(tls).await {
         Ok((client, connection)) => {
             spawn_connection(connection, on_connection_error);
@@ -244,8 +247,6 @@ fn connects_in_plain_text(target: &ConnectionTarget) -> bool {
 
 #[cfg(unix)]
 fn only_unix_sockets(config: &Config) -> bool {
-    use tokio_postgres::config::Host;
-
     let hosts = config.get_hosts();
     config.get_hostaddrs().is_empty() && !hosts.is_empty() && hosts.iter().all(|host| matches!(host, Host::Unix(_)))
 }
@@ -259,15 +260,32 @@ fn only_unix_sockets(_config: &Config) -> bool {
 /// attempt broke after the server agreed to it (handshake, certificate or I/O),
 /// which libpq also answers with a plain-text retry. An error the server sent
 /// (a rejected login) and a connection that never opened are final.
+///
+/// A TLS or I/O failure can also happen after the password was sent. That is
+/// acceptable under `prefer`, where an attacker able to break the handshake can
+/// force plain text anyway, and it matches libpq's retry.
 fn should_retry_in_plain_text(error: &tokio_postgres::Error) -> bool {
     error.as_db_error().is_none() && matches!(error.to_string().as_str(), TLS_FAILED | IO_FAILED)
 }
 
-// `tokio_postgres` asks for the TLS host name of a Unix socket too, with an
-// empty string that `MakeRustlsConnect` refuses. The handshake is never made for
-// a socket (the server answers the SSL request with `N`), so any valid name does.
+// `tokio_postgres` asks for the TLS host name with an empty string when there is
+// no `host` (a Unix socket, or only a `hostaddr`), which `MakeRustlsConnect`
+// refuses. Where nothing is verified a stand-in name does: no handshake is made
+// for a socket and the certificate name is not checked. `verify-full` has no
+// name to check, so it fails, as libpq does.
 #[derive(Clone)]
-struct LibpqTls(MakeRustlsConnect);
+struct LibpqTls {
+    make: MakeRustlsConnect,
+    ssl_mode: SslMode,
+}
+
+#[derive(Debug, Error)]
+enum TlsNameError {
+    #[error("host name must be specified for a verified SSL connection")]
+    MissingHost,
+    #[error(transparent)]
+    Invalid(#[from] InvalidDnsNameError),
+}
 
 impl<S> MakeTlsConnect<S> for LibpqTls
 where
@@ -275,11 +293,14 @@ where
 {
     type Stream = <MakeRustlsConnect as MakeTlsConnect<S>>::Stream;
     type TlsConnect = <MakeRustlsConnect as MakeTlsConnect<S>>::TlsConnect;
-    type Error = InvalidDnsNameError;
+    type Error = TlsNameError;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        if domain.is_empty() && self.ssl_mode == SslMode::VerifyFull {
+            return Err(TlsNameError::MissingHost);
+        }
         let domain = if domain.is_empty() { HOSTLESS_TLS_NAME } else { domain };
-        MakeTlsConnect::<S>::make_tls_connect(&mut self.0, domain)
+        Ok(MakeTlsConnect::<S>::make_tls_connect(&mut self.make, domain)?)
     }
 }
 
@@ -335,12 +356,26 @@ pub fn parse_connection_with_env(
         .parse()
         .map_err(|error: tokio_postgres::Error| PgConnectError::Invalid(error.to_string()))?;
     fill_from_env(&mut config, read)?;
+    reject_empty_hosts(&config)?;
     config.ssl_mode(ssl_mode.driver_mode());
     Ok(ConnectionTarget {
         config,
         ssl_mode,
         root_cert,
     })
+}
+
+fn reject_empty_hosts(config: &Config) -> Result<(), PgConnectError> {
+    if config
+        .get_hosts()
+        .iter()
+        .any(|host| matches!(host, Host::Tcp(name) if name.is_empty()))
+    {
+        return Err(PgConnectError::Invalid(
+            "the host list has an empty host name (check `host=` and PGHOST for a stray comma)".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn fill_from_env(config: &mut Config, read: impl Fn(&str) -> Option<String>) -> Result<(), PgConnectError> {
@@ -697,8 +732,6 @@ impl ServerCertVerifier for ChainOnlyVerifier {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-
-    use tokio_postgres::config::Host;
 
     use super::*;
 
@@ -1151,12 +1184,75 @@ mod tests {
 
     #[test]
     fn should_make_a_connector_for_the_empty_host_name_of_a_unix_socket() {
-        let config = tls_client_config(SslMode::Prefer, None).unwrap();
-        let mut tls = LibpqTls(MakeRustlsConnect::new(config));
+        let mut tls = libpq_tls(SslMode::Prefer);
 
         assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "").is_ok());
         assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "db.example.com").is_ok());
         assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "not a host").is_err());
+    }
+
+    fn libpq_tls(ssl_mode: SslMode) -> LibpqTls {
+        LibpqTls {
+            make: MakeRustlsConnect::new(tls_client_config(ssl_mode, Some(&RootCert::System)).unwrap()),
+            ssl_mode,
+        }
+    }
+
+    #[test]
+    fn should_use_a_stand_in_name_for_a_missing_host_unless_the_mode_verifies_the_name() {
+        for mode in [SslMode::Prefer, SslMode::Require, SslMode::VerifyCa] {
+            let mut tls = libpq_tls(mode);
+
+            assert!(
+                MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "").is_ok(),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_refuse_verify_full_without_a_host_name() {
+        let mut tls = libpq_tls(SslMode::VerifyFull);
+
+        let error = MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "")
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "host name must be specified for a verified SSL connection"
+        );
+        assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "db.example.com").is_ok());
+    }
+
+    #[test]
+    fn should_reject_empty_host_elements() {
+        for (connection, pairs) in [
+            ("host=,db.example.com", vec![]),
+            ("host=db.example.com,", vec![]),
+            ("host=''", vec![]),
+            ("dbname=x", vec![("PGHOST", "a,,b")]),
+            ("dbname=x", vec![("PGHOST", "a, ,b")]),
+        ] {
+            let error = parse_connection_with_env(connection, env(&pairs)).unwrap_err();
+
+            assert!(
+                matches!(error, PgConnectError::Invalid(_)),
+                "{connection} {pairs:?}: {error}"
+            );
+            assert!(
+                error.to_string().contains("empty host name"),
+                "{connection} {pairs:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_accept_a_hostaddr_without_a_host() {
+        let parsed = target("hostaddr=127.0.0.1 dbname=x");
+
+        assert!(parsed.config.get_hosts().is_empty());
+        assert_eq!(parsed.config.get_hostaddrs().len(), 1);
     }
 
     #[test]
@@ -1411,10 +1507,7 @@ mod tests {
         let config: Config = config.parse().unwrap();
         match tls {
             None => config.connect(NoTls).await.err().unwrap(),
-            Some(mode) => {
-                let tls = LibpqTls(MakeRustlsConnect::new(tls_client_config(mode, None).unwrap()));
-                config.connect(tls).await.err().unwrap()
-            }
+            Some(mode) => config.connect(libpq_tls(mode)).await.err().unwrap(),
         }
     }
 
@@ -1439,7 +1532,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_not_retry_in_plain_text_when_the_server_rejects_the_login() {
+    async fn should_retry_in_plain_text_when_the_server_closes_the_socket_on_the_ssl_request() {
+        let port = serve_once(|mut stream| async move {
+            let mut request = [0u8; 8];
+            stream.read_exact(&mut request).await.unwrap();
+        })
+        .await;
+
+        let error = failure(
+            &format!("host=127.0.0.1 port={port} user=u sslmode=prefer"),
+            Some(SslMode::Prefer),
+        )
+        .await;
+
+        assert_eq!(error.to_string(), IO_FAILED);
+        assert!(should_retry_in_plain_text(&error));
+    }
+
+    #[tokio::test]
+    async fn should_classify_a_login_rejected_by_the_server_as_final() {
         let port = serve_once(|mut stream| async move {
             let length = stream.read_i32().await.unwrap();
             let mut startup = vec![0u8; usize::try_from(length).unwrap() - 4];
@@ -1473,6 +1584,113 @@ mod tests {
 
         assert_eq!(error.to_string(), "error connecting to server");
         assert!(!should_retry_in_plain_text(&error));
+    }
+
+    const SSL_REQUEST_CODE: i32 = 80_877_103;
+    const PROTOCOL_3_0: i32 = 196_608;
+
+    // A server that answers `S` to an SSLRequest and then sends bytes that are no
+    // TLS record, and rejects every plain StartupMessage. Records the code of the
+    // first message of each connection it accepts.
+    async fn serve_broken_tls() -> (u16, Arc<std::sync::Mutex<Vec<i32>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let codes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = codes.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let length = stream.read_i32().await.unwrap();
+                    let code = stream.read_i32().await.unwrap();
+                    recorded.lock().unwrap().push(code);
+                    if code == SSL_REQUEST_CODE {
+                        stream.write_all(b"S").await.unwrap();
+                        stream.write_all(b"this is not a TLS record").await.unwrap();
+                        return;
+                    }
+                    let mut rest = vec![0u8; usize::try_from(length).unwrap() - 8];
+                    stream.read_exact(&mut rest).await.unwrap();
+                    let fields = b"SFATAL\0C28P01\0Mpassword authentication failed\0\0";
+                    let mut reply = vec![b'E'];
+                    reply.extend_from_slice(&i32::try_from(fields.len() + 4).unwrap().to_be_bytes());
+                    reply.extend_from_slice(fields);
+                    stream.write_all(&reply).await.unwrap();
+                });
+            }
+        });
+        (port, codes)
+    }
+
+    #[tokio::test]
+    async fn should_not_fall_back_to_plain_text_when_the_tls_handshake_fails_in_require_and_verify_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = pem_file(dir.path(), "ca.pem", &authority("scythe test ca"));
+        let RootCert::File(root_path) = &root else {
+            unreachable!("pem_file returns a file")
+        };
+        let none = |_: &str| None;
+
+        for mode in ["require", "verify-full"] {
+            let (port, codes) = serve_broken_tls().await;
+            let connection = format!(
+                "host=127.0.0.1 port={port} user=u sslmode={mode} sslrootcert='{}'",
+                root_path.display()
+            );
+
+            let error = connect_with_env(&connection, none, |_| {}).await.unwrap_err();
+
+            assert!(matches!(error, PgConnectError::Connect(_)), "{mode}: {error}");
+            assert_eq!(*codes.lock().unwrap(), [SSL_REQUEST_CODE], "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn should_fall_back_to_a_plain_text_startup_when_the_tls_handshake_fails_in_prefer() {
+        let (port, codes) = serve_broken_tls().await;
+        let none = |_: &str| None;
+
+        let error = connect_with_env(
+            &format!("host=127.0.0.1 port={port} user=u sslmode=prefer"),
+            none,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("password authentication failed"), "{error}");
+        assert_eq!(*codes.lock().unwrap(), [SSL_REQUEST_CODE, PROTOCOL_3_0]);
+    }
+
+    #[tokio::test]
+    async fn should_refuse_verify_full_for_a_hostaddr_without_a_host_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = pem_file(dir.path(), "ca.pem", &authority("scythe test ca"));
+        let RootCert::File(root_path) = &root else {
+            unreachable!("pem_file returns a file")
+        };
+        let (port, codes) = serve_broken_tls().await;
+        let none = |_: &str| None;
+
+        let error = connect_with_env(
+            &format!(
+                "hostaddr=127.0.0.1 port={port} user=u sslmode=verify-full sslrootcert='{}'",
+                root_path.display()
+            ),
+            none,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("host name must be specified for a verified SSL connection"),
+            "{error}"
+        );
+        assert!(!codes.lock().unwrap().contains(&PROTOCOL_3_0));
     }
 
     #[tokio::test]

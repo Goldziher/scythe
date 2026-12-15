@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:8dbf228bb20619b9dd6d3575e5984c7f6b10ea002fff7bcc74d0f6a52c73e729
-Source-Hash: blake3:7a4769cb48e38d6007c8ffdd9285e4a5a6a8ac8186a86a31b95bbf48028bbb09
+Content-Hash: blake3:72b680da3d17c000503815f3b8d591520e1ad999359901a0a2d44b743798a274
+Source-Hash: blake3:fc0a654f834ccc9032dbb077af01d2e108841528bb2081d2a93e660c08202b5e
 Schema-Version: v1
 -->
 
@@ -116,10 +116,12 @@ The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 `$SCYTHE_DATABASE_URL`, then `[inspect].database_url` in `scythe.toml`, then (PostgreSQL)
 the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and
 `PGSSLROOTCERT` when `PGHOST` or `PGDATABASE` is set; those variables also fill any keyword a URL leaves
-unset. PostgreSQL TLS follows the URL's `sslmode` (`disable`, `prefer` (default: TLS, plain-text fallback),
+unset, including a URL from `--database-url` or `$DATABASE_URL`. PostgreSQL TLS follows the URL's `sslmode` (`disable`, `prefer` (default: TLS, plain-text fallback),
 `require`, `verify-ca`, `verify-full`); `verify-ca` and `verify-full` trust `sslrootcert=<pem>`, else
-`$PGSSLROOTCERT`, else `~/.postgresql/root.crt`, and `sslrootcert=system` selects the bundled web PKI roots.
-Unix sockets never use TLS.
+`$PGSSLROOTCERT`, else `~/.postgresql/root.crt`, and `sslrootcert=system` selects the bundled Mozilla web PKI roots,
+not the operating system store. A host list made only of Unix sockets never uses TLS; a socket mixed into a
+TCP list under `require` or `verify-*` fails closed and the next host is tried. With several hosts the
+`prefer` plain-text retry follows the last host's error.
 
 | Flag | Default | Description |
 |------|---------|-------------|
