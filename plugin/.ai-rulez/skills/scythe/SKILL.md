@@ -74,7 +74,7 @@ scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
 scythe snapshot [-o path] [--check]            # Live schema as a replayable DDL file
 scythe fmt [--config <path>] [--check] [--exclude <glob>] [files] # Format SQL files
-scythe migrate apply|status|baseline|verify    # Run and track PostgreSQL migrations
+scythe migrate apply|status|baseline|verify    # Run and track PostgreSQL, MySQL or SQLite migrations
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```
 
@@ -92,7 +92,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
-| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL only, no TLS) |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL without TLS, MySQL, or a SQLite file) |
 | `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |

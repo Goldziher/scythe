@@ -114,12 +114,12 @@ fn has_no_transaction_header(sql: &str) -> bool {
         .any(|line| line.trim_start_matches('-').trim() == NO_TRANSACTION_HEADER)
 }
 
-/// Split PostgreSQL source into statements with [`split_sql_statements`]: a
-/// semicolon does not split inside string literals (including `E'...'`), tagged
-/// dollar-quoted bodies, comments (nested block comments included),
-/// parentheses or a `BEGIN ATOMIC ... END` function body.
-pub fn split_statements(sql: &str) -> Result<Vec<SqlStatement>, String> {
-    split_sql_statements(sql, &SqlDialect::PostgreSQL)
+/// Split source in `dialect` into statements with [`split_sql_statements`]: a
+/// semicolon does not split inside string literals, quoted identifiers,
+/// dollar-quoted bodies, comments, parentheses, a `BEGIN ATOMIC ... END`
+/// function body or a trigger body.
+pub fn split_statements(sql: &str, dialect: &SqlDialect) -> Result<Vec<SqlStatement>, String> {
+    split_sql_statements(sql, dialect)
         .map(|spans| spans.into_iter().map(SqlStatement::from).collect())
         .map_err(|error| format!("cannot tokenize SQL: {error}"))
 }
@@ -139,12 +139,12 @@ mod tests {
     use super::*;
 
     fn mode(sql: &str) -> TransactionMode {
-        transaction_mode(sql, &split_statements(sql).unwrap())
+        transaction_mode(sql, &split_statements(sql, &SqlDialect::PostgreSQL).unwrap())
     }
 
     #[test]
     fn an_unterminated_string_is_a_tokenizer_error() {
-        let error = split_statements("SELECT 'unterminated").unwrap_err();
+        let error = split_statements("SELECT 'unterminated", &SqlDialect::PostgreSQL).unwrap_err();
         assert_eq!(
             error,
             "cannot tokenize SQL: unterminated string, quoted identifier, comment or dollar-quoted body opened at line 1"
@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn carries_the_text_line_and_words_of_each_statement() {
-        let statements = split_statements("-- header\n\nSELECT 'a;b';\nvacuum t").unwrap();
+        let statements = split_statements("-- header\n\nSELECT 'a;b';\nvacuum t", &SqlDialect::PostgreSQL).unwrap();
         assert_eq!(
             statements,
             vec![

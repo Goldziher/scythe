@@ -53,8 +53,9 @@ impl std::error::Error for UnterminatedRegion {}
 /// PostgreSQL `E'...'` and a MySQL backslash escape), a quoted identifier, a
 /// comment (nested where the dialect nests them), a dollar-quoted body
 /// (PostgreSQL and Snowflake), parentheses (`CREATE RULE ... DO ALSO (a; b)`)
-/// or a `BEGIN ATOMIC ... END` function body, where a nested `CASE ... END` is
-/// tracked too. The last statement needs no terminating semicolon, and a
+/// a `BEGIN ATOMIC ... END` function body or the `BEGIN ... END` body of a
+/// `CREATE TRIGGER` (SQLite, MySQL), where a nested `CASE ... END` is tracked
+/// too. The last statement needs no terminating semicolon, and a
 /// script of only whitespace and comments has no statements.
 ///
 /// # Errors
@@ -81,7 +82,8 @@ pub fn split_sql_statements(sql: &str, dialect: &SqlDialect) -> Result<Vec<SqlSt
             statements.extend(open.take().map(|statement| statement.close(sql, &line_starts)));
             continue;
         }
-        nesting.observe(sql, token, next);
+        let in_trigger = open.as_ref().is_some_and(OpenStatement::creates_a_trigger);
+        nesting.observe(sql, token, next, in_trigger);
         let statement = open.get_or_insert_with(|| OpenStatement {
             range: token.span.clone(),
             words: Vec::new(),
@@ -99,6 +101,12 @@ struct OpenStatement {
 }
 
 impl OpenStatement {
+    // `CREATE [TEMP | TEMPORARY] TRIGGER [IF NOT EXISTS] ...` so far.
+    fn creates_a_trigger(&self) -> bool {
+        self.words.first().is_some_and(|word| word == "CREATE")
+            && self.words.iter().take(3).any(|word| word == "TRIGGER")
+    }
+
     fn close(self, sql: &str, line_starts: &[usize]) -> SqlStatementSpan {
         SqlStatementSpan {
             text: sql[self.range.clone()].to_string(),
@@ -138,7 +146,8 @@ fn is_literal_prefix(sql: &str, token: &Token, next: Option<&Token>) -> bool {
         )
 }
 
-// Open parentheses and `BEGIN ATOMIC` / `CASE` blocks at the current token.
+// Open parentheses and `BEGIN ATOMIC` / trigger `BEGIN` / `CASE` blocks at the
+// current token.
 #[derive(Default)]
 struct Nesting {
     parens: usize,
@@ -150,22 +159,23 @@ impl Nesting {
         self.parens == 0 && self.blocks == 0
     }
 
-    fn observe(&mut self, sql: &str, token: &Token, next: Option<&Token>) {
+    fn observe(&mut self, sql: &str, token: &Token, next: Option<&Token>, in_trigger: bool) {
         match (token.kind, &sql[token.span.clone()]) {
             (TokenKind::Symbol, "(") => self.parens += 1,
             (TokenKind::Symbol, ")") => self.parens = self.parens.saturating_sub(1),
-            (TokenKind::Word, word) => self.observe_word(sql, word, next),
+            (TokenKind::Word, word) => self.observe_word(sql, word, next, in_trigger),
             _ => {}
         }
     }
 
-    // `BEGIN ATOMIC` opens a block; inside one, `CASE` opens a nested block.
-    // Every `END` closes the innermost one (a plain `END` statement outside a
-    // block has nothing to close).
-    fn observe_word(&mut self, sql: &str, word: &str, next: Option<&Token>) {
+    // `BEGIN ATOMIC`, and the first `BEGIN` of a `CREATE TRIGGER`, open a
+    // block; inside one, `CASE` opens a nested block. Every `END` closes the
+    // innermost one (a plain `END` statement outside a block has nothing to
+    // close).
+    fn observe_word(&mut self, sql: &str, word: &str, next: Option<&Token>, in_trigger: bool) {
         let next_is_atomic = next.is_some_and(|next| next.is_keyword(sql, "ATOMIC"));
         match word.to_ascii_lowercase().as_str() {
-            "begin" if next_is_atomic => self.blocks += 1,
+            "begin" if next_is_atomic || (in_trigger && self.blocks == 0) => self.blocks += 1,
             "case" if self.blocks > 0 => self.blocks += 1,
             "end" => self.blocks = self.blocks.saturating_sub(1),
             _ => {}
@@ -194,6 +204,33 @@ mod tests {
             .into_iter()
             .map(|statement| statement.text)
             .collect()
+    }
+
+    #[test]
+    fn keeps_a_trigger_body_whole() {
+        let sql = "CREATE TRIGGER audit_insert AFTER INSERT ON accounts BEGIN \
+                   INSERT INTO audit VALUES (new.id, CASE WHEN new.id > 0 THEN 'up' ELSE 'down' END); \
+                   UPDATE totals SET n = n + 1; END;\nSELECT 1;";
+        for dialect in [SqlDialect::SQLite, SqlDialect::MySQL] {
+            let statements = texts(sql, dialect);
+            assert_eq!(statements.len(), 2, "{dialect:?} {statements:?}");
+            assert!(
+                statements[0].ends_with("UPDATE totals SET n = n + 1; END"),
+                "{dialect:?}"
+            );
+            assert_eq!(statements[1], "SELECT 1");
+        }
+        assert_eq!(
+            texts(
+                "CREATE TEMP TRIGGER t AFTER DELETE ON a BEGIN DELETE FROM b; END; BEGIN; COMMIT;",
+                SqlDialect::SQLite
+            ),
+            vec![
+                "CREATE TEMP TRIGGER t AFTER DELETE ON a BEGIN DELETE FROM b; END",
+                "BEGIN",
+                "COMMIT"
+            ]
+        );
     }
 
     fn postgres(sql: &str) -> Vec<String> {

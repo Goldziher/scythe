@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:78cbcd3ab6ee2269adae19a29f87ad548d5b77ccb074aa1f9c69d167a6ed3a03
-Source-Hash: blake3:7600ef27a02eabb197ac380fbd30c8858a25020e793875d7d7a6ddbb83acade2
+Content-Hash: blake3:078101897566e39997900a86474c14b088d231e4165e7e132f73651c82b468b6
+Source-Hash: blake3:9731fd5690ad288b1b6ddd0f156cbc89e2dee82be67dc99a9327797d42efea8d
 Schema-Version: v1
 -->
 
@@ -75,7 +75,7 @@ scythe audit [--config <path>] [files]         # Security scan (SC-SEC*)
 scythe inspect [database_url]                  # Operational checks on a live database
 scythe snapshot [-o path] [--check]            # Live schema as a replayable DDL file
 scythe fmt [--config <path>] [--check] [--exclude <glob>] [files] # Format SQL files
-scythe migrate apply|status|baseline|verify    # Run and track PostgreSQL migrations
+scythe migrate apply|status|baseline|verify    # Run and track PostgreSQL, MySQL or SQLite migrations
 scythe migrate [sqlc_config]                   # Convert sqlc project
 ```
 
@@ -93,7 +93,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
-| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL only, no TLS) |
+| `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL without TLS, MySQL, or a SQLite file) |
 | `--audit`, `--allow-out-of-order` | migrate apply (`--allow-out-of-order` also verify) | Audit pending files first; accept a pending file that sorts before the latest applied one |
 | `--database-url` | check | Verify types and detect schema drift against a live database (PostgreSQL only) |
 | `--database-url` | lint | Also run the live-database `inspect` checks as part of `lint` (PostgreSQL or MySQL/MariaDB) |

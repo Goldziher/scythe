@@ -193,7 +193,7 @@ finding) is attributed to `<unknown>`, and `github` emits it as a run-level anno
 
 ### migrate
 
-Apply and track database migrations (PostgreSQL), or convert a sqlc project.
+Apply and track database migrations (PostgreSQL, MySQL/MariaDB, SQLite), or convert a sqlc project.
 
 ```bash
 scythe migrate apply [--dry-run] [--audit] [--allow-out-of-order]  # Run pending files
@@ -203,7 +203,7 @@ scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs fi
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. No TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected.
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. PostgreSQL connections use no TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected. MySQL files always run statement by statement (DDL commits implicitly).
 
 ## Exit Codes
 

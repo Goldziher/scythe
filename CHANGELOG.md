@@ -568,6 +568,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     error-severity findings; `--dry-run --audit` previews that check.
   - Connections do not use TLS: a URL with `sslmode=require`, `verify-ca` or `verify-full` fails
     immediately with a message saying so.
+- `scythe migrate` also runs `engine = "mysql"` / `"mariadb"` and `"sqlite"` blocks (issue #360). The history
+  table has the same columns and checksums on every engine. MySQL takes a `GET_LOCK` named after the history
+  table (`--lock-timeout` is its wait) and runs every file statement by statement, since DDL commits
+  implicitly there: a failing file keeps the statements that ran before the failure and is not recorded,
+  and `apply --dry-run` says so. SQLite takes a `BEGIN EXCLUSIVE` lock for the run (`--lock-timeout` is the
+  busy timeout) and runs each file in a savepoint, so a failing file rolls back alone; a
+  `-- scythe:no-transaction` file, or one with `VACUUM`, `ATTACH`, `DETACH`, `PRAGMA foreign_keys` or
+  `PRAGMA journal_mode`, commits, runs outside the lock and takes it again. MySQL compares history versions
+  case-sensitively like the other engines. Files are split with the engine's lexer, and a `CREATE TRIGGER ...
+  BEGIN ... END` body stays one statement. `--audit` lints with the engine's dialect.
 
 ### Changed
 
