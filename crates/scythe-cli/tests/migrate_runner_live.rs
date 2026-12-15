@@ -984,3 +984,44 @@ fn baseline_from_node_pg_migrate_names_the_table_and_row_of_a_null_name() {
     );
     assert!(!fx.table_exists("history"));
 }
+
+fn write_up_down_pairs(fx: &Fixture) {
+    for name in ["0001_a", "0002_b"] {
+        fx.write(&format!("{name}.up.sql"), "SELECT 1/0;");
+        fx.write(&format!("{name}.down.sql"), "SELECT 1/0;");
+    }
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_a", "0002_b"]);
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_hints_at_down_files_in_the_run_order_and_records_nothing() {
+    let fx = Fixture::new("adopt_down_hint");
+    write_up_down_pairs(&fx);
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.from_default_table()])
+        .failure()
+        .code(2);
+
+    let message = stderr(&result);
+    assert!(
+        message.contains(
+            "hint: `*.down.sql` files are in the run order; set `migration_format = \"updown\"` \
+             or glob only `*.up.sql`"
+        ),
+        "{message}"
+    );
+    assert!(!message.contains("--allow-out-of-order"), "{message}");
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_with_the_updown_format_baselines_both_up_files() {
+    let fx = Fixture::new("adopt_down_updown");
+    updown_config(&fx);
+    write_up_down_pairs(&fx);
+
+    fx.run(&["baseline", "--from", &fx.from_default_table()]).success();
+
+    assert_eq!(fx.baselined_versions(), "0001_a.up.sql,0002_b.up.sql");
+}

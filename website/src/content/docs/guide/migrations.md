@@ -285,6 +285,10 @@ scythe migrate baseline --from node-pg-migrate             # table `pgmigrations
 scythe migrate baseline --from node-pg-migrate=ops.migrations_log
 ```
 
+When the other tool kept paired up and down files, the run order must contain only the up
+files: set `migration_format = "updown"` or glob only `*.up.sql`. A `*.down.sql` file left in
+the run order is reported as a gap, with a hint to that effect.
+
 `--from node-pg-migrate` reads the `name` column of `pgmigrations` in the current
 schema; `=schema.table` (or `=table`) names another table. Each recorded name is matched
 to the configured file whose name, minus a trailing `.up.sql` (or else `.sql`), equals it
@@ -302,7 +306,8 @@ The command exits 2 and records nothing when:
   file order (the files are named). `--allow-out-of-order` imports such a history anyway;
 - a file scythe already recorded has changed since, as for any `baseline`;
 - two configured files share a stem (`0001_users.up.sql` and `0001_users.sql`), since a
-  recorded name could mean either. Both are named.
+  recorded name could mean either. Both are named. This covers every configured file, also
+  those whose names the history does not record.
 
 It exits 1 when the source table does not exist or a recorded name is NULL. Files scythe
 already recorded are skipped; when every matched file is recorded, the command says so and

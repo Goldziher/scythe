@@ -38,10 +38,10 @@ use scythe_lint::{Severity, emit_findings};
 
 use super::audit::audit_explicit_files;
 use super::inspect::resolve_url;
-use super::shared::{MigrationFormat, config_dir, resolve_schema_globs};
+use super::shared::{DOWN_SUFFIX, MigrationFormat, config_dir, resolve_schema_globs, strip_suffix_ignore_case};
 pub use adopt::HistorySource;
 use adopt::match_history;
-use engine::{Engine, EngineKind};
+use engine::{Engine, EngineKind, foreign_history_unsupported};
 use plan::{
     MigrationFile, MigrationState, Plan, baseline_targets, build_plan, load_migrations, prepare, render_plan,
     render_plan_json, short_checksum,
@@ -257,10 +257,9 @@ fn require_history_engine(engine: EngineKind, source: &HistorySource) -> Result<
     if engine == EngineKind::Postgres {
         return Ok(());
     }
-    Err(format!(
-        "--from {} reads a PostgreSQL history table and cannot be used with a {} [[sql]] block",
-        source.tool(),
-        engine.audit_dialect()
+    Err(foreign_history_unsupported(
+        source,
+        &format!("a {} [[sql]] block", engine.audit_dialect()),
     ))
 }
 
@@ -537,7 +536,18 @@ fn refuse_import(import: &adopt::Import<'_>, source: &HistorySource, allow_out_o
     if import.unmatched.is_empty() && !gaps_refused {
         return false;
     }
-    if gaps_refused {
+    let names_down_file = import
+        .unmatched
+        .iter()
+        .map(|name| name.as_str())
+        .chain(import.gaps.iter().map(|file| file.version.as_str()))
+        .any(|name| strip_suffix_ignore_case(name, DOWN_SUFFIX).is_some());
+    if names_down_file {
+        eprintln!(
+            "hint: `*.down.sql` files are in the run order; set `migration_format = \"updown\"` \
+             or glob only `*.up.sql`"
+        );
+    } else if gaps_refused {
         eprintln!("pass --allow-out-of-order to import the history with gaps");
     }
     eprintln!("refusing to continue: nothing was recorded");

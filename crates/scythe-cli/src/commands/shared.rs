@@ -1095,7 +1095,7 @@ fn expand_pattern(pattern: &str, base_dir: &Path, label: &str) -> Result<Vec<Pat
     Ok(matches)
 }
 
-const DOWN_SUFFIX: &str = ".down.sql";
+pub(crate) const DOWN_SUFFIX: &str = ".down.sql";
 pub(crate) const UP_SUFFIX: &str = ".up.sql";
 
 // Drop the `*.down.sql` files of an up/down migration set, checking that each

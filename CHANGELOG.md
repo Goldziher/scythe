@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching files, matched by file name without `.up.sql` / `.sql`, as baselined. It exits 2 and records nothing
   when a recorded name has no file, the history has a gap (`--allow-out-of-order` accepts the gap), an applied
   file changed or two files share a name once the suffix is dropped; it skips files scythe already recorded, and
-  works with `--dry-run`. It cannot be combined with a file name and is refused up front on MySQL and SQLite.
+  works with `--dry-run`. A `*.down.sql` file in the run order is reported with a hint to use
+  `migration_format = "updown"` or an `*.up.sql` glob. It cannot be combined with a file name and is refused up front on MySQL and SQLite.
 - `scythe migrate status --check` exits 3 after printing when a file is pending or changed or a recorded
   version has no file, with `--format json` as well.
 - `array_elements = "nullable" | "non_null"` under `[scythe]` sets whether array parameters take NULL elements
