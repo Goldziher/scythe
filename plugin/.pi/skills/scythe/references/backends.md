@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:4ef9c3e89aae4bddf58986dc989fd386d4b17af9645df6765d2706b64b027200
-Source-Hash: blake3:c4d7668d458879d7bc626e41d7882c4b25f80ba5b792e69742386fd7ad719915
+Content-Hash: blake3:39cd00357039003433d2abb05dfdce3fba4e042d5ad3880f91a616b5167176e1
+Source-Hash: blake3:424598599cc064d04325fb82ffcf89a4d798a8063fe37fed13a1692a5b03618a
 Schema-Version: v1
 -->
 
@@ -122,6 +122,7 @@ structs_only = "true"
 - `bigint` (`typescript-pg`, `javascript-pg`): `string` (default), `number` or `bigint`. For `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up, or `int8` values stay strings.
 - `zod_parse` (`typescript-pg` only): `"true"` returns `Schema.parse(row)`; requires `row_type = "zod"`.
 - `output_layout` (TypeScript backends, not `javascript-*`): `single` (default) or `per_file`, one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to, and `scythe generate` deletes such stale modules (only files with a matching scythe provenance header).
+- `json_types_import` (TypeScript backends, not `javascript-*`): module the `-- @json` types are imported from; emits one `import type { ... } from "<module>";` of the referenced non-built-in types, none when no `@json` type is used.
 
 ```toml
 [[sql.gen]]

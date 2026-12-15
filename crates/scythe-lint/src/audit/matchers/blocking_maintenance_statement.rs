@@ -8,7 +8,7 @@
 //! - `reindex` — `REINDEX` without `CONCURRENTLY` (`INDEX`, `TABLE`, `SCHEMA`,
 //!   `DATABASE` and `SYSTEM`).
 //! - `refresh_materialized_view` — `REFRESH MATERIALIZED VIEW` without
-//!   `CONCURRENTLY`.
+//!   `CONCURRENTLY`, except `WITH NO DATA`, which cannot be concurrent.
 //! - `detach_partition` — `ALTER TABLE ... DETACH PARTITION` without
 //!   `CONCURRENTLY` (or `FINALIZE`).
 //! - `table_rewrite` — `VACUUM FULL`, `CLUSTER`, `ALTER TABLE ... SET
@@ -140,7 +140,7 @@ fn statement_locks<'a>(ctx: &LintContext<'a>) -> Cow<'a, [StatementLock]> {
     if ctx.file.state().is_some() {
         Cow::Borrowed(ctx.file.locks())
     } else {
-        Cow::Owned(locks_of(ctx.stmt, ctx.file.migration_settings().pg_version))
+        Cow::Owned(locks_of(ctx.stmt, ctx.file.migration_settings()))
     }
 }
 
@@ -286,9 +286,17 @@ mod tests {
         assert_eq!(
             targets(
                 "refresh_materialized_view",
-                "REFRESH MATERIALIZED VIEW daily_totals WITH NO DATA;"
+                "REFRESH MATERIALIZED VIEW daily_totals WITH DATA;"
             ),
             ["daily_totals"]
+        );
+        // `WITH NO DATA` cannot be `CONCURRENTLY`: there is no safer form to ask for.
+        assert!(
+            targets(
+                "refresh_materialized_view",
+                "REFRESH MATERIALIZED VIEW daily_totals WITH NO DATA;"
+            )
+            .is_empty()
         );
         assert!(
             targets(

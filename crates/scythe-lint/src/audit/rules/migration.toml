@@ -261,7 +261,7 @@ category = "migration"
 severity = "warn"
 dialects = ["postgres"]
 cwe = []
-description = "a statement that takes SHARE UPDATE EXCLUSIVE or a stronger lock on an existing table (ALTER TABLE actions, CREATE INDEX, DROP TABLE and INDEX, TRUNCATE, LOCK TABLE, REINDEX, REFRESH MATERIALIZED VIEW, VACUUM FULL, CLUSTER, ...) without a `SET lock_timeout` earlier in the same transaction or session waits behind every transaction that holds a conflicting lock, and while it waits the requests that conflict with it queue behind it — a one-line ALTER TABLE becomes an outage. `SET LOCAL` covers its own transaction, `SET lock_timeout = 0` is no timeout, and a table created earlier in the file is exempt. One finding per transaction or session section. A timeout set by the role, database or connection is not visible in the file: set `[audit.migration] lock_timeout_set_externally = true` for such a project and the rule stays silent. Fires under `scythe audit` only"
+description = "a statement that takes SHARE or a stronger lock (every mode that conflicts with ROW EXCLUSIVE) on an existing table (ALTER TABLE actions, CREATE INDEX, DROP TABLE and INDEX, TRUNCATE, LOCK TABLE, REINDEX, REFRESH MATERIALIZED VIEW, VACUUM FULL, CLUSTER, ...) without a `SET lock_timeout` earlier in the same transaction or session waits behind every transaction that holds a conflicting lock, and while it waits the requests that conflict with it queue behind it — a one-line ALTER TABLE becomes an outage. `SET LOCAL` covers its own transaction, `SET lock_timeout = 0` is no timeout, a statement that takes only SHARE UPDATE EXCLUSIVE (the CONCURRENTLY forms, VALIDATE CONSTRAINT) holds up no read or write and is exempt, and a table created earlier in the file is exempt. One finding per transaction or session section. A timeout set by the role, database or connection is not visible in the file: set `[audit.migration] lock_timeout_set_externally = true` for such a project and the rule stays silent. Fires under `scythe audit` only"
 message = "{statement} on `{target}` takes {lock}, which {blocks}, and no `lock_timeout` is set: the request waits behind any transaction that holds a conflicting lock, and while it waits the requests that conflict with {lock} queue behind it — `SET lock_timeout = '5s';` first (`SET LOCAL lock_timeout` inside a transaction)"
 matcher = "require_lock_timeout"
 
@@ -383,7 +383,7 @@ category = "migration"
 severity = "warn"
 dialects = ["postgres"]
 cwe = []
-description = "REFRESH MATERIALIZED VIEW without CONCURRENTLY takes ACCESS EXCLUSIVE on the view, so every query that reads it waits for the whole refresh — REFRESH MATERIALIZED VIEW CONCURRENTLY takes only EXCLUSIVE, which still allows reads (it needs a unique index on the view and an already populated view). A view created earlier in the same file is exempt"
+description = "REFRESH MATERIALIZED VIEW without CONCURRENTLY takes ACCESS EXCLUSIVE on the view, so every query that reads it waits for the whole refresh — REFRESH MATERIALIZED VIEW CONCURRENTLY takes only EXCLUSIVE, which still allows reads (it needs a unique index on the view and an already populated view). `WITH NO DATA`, which cannot be concurrent, and a view created earlier in the same file are exempt"
 message = "REFRESH MATERIALIZED VIEW `{target}` takes {lock}, which {blocks} for the whole refresh — use `REFRESH MATERIALIZED VIEW CONCURRENTLY` (EXCLUSIVE; reads keep running; needs a unique index on the view)"
 matcher = "blocking_maintenance_statement"
 

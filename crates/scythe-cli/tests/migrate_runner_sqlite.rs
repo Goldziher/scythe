@@ -755,3 +755,65 @@ fn a_file_in_both_schema_and_schema_external_is_refused() {
     );
     assert!(!fx.table_exists("users"));
 }
+
+fn write_external_config(fx: &Fixture, external_glob: &str) {
+    fs::write(
+        fx.dir.path().join("scythe.toml"),
+        format!(
+            "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"sqlite\"\n\
+             schema = [\"migrations/*.sql\"]\nschema_external = [\"{external_glob}\"]\nqueries = [\"q.sql\"]\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_schema_external_glob_matching_nothing_does_not_stop_migrate() {
+    let fx = Fixture::new();
+    fx.write("001_users.sql", "CREATE TABLE users (id integer PRIMARY KEY);");
+    write_external_config(&fx, "missing/*.sql");
+
+    let applied = stdout(&fx.run(&["apply"]).success());
+
+    assert!(applied.ends_with("applied 1 migration(s)\n"), "{applied}");
+    assert_eq!(fx.history_versions(), "001_users.sql");
+}
+
+#[test]
+fn verify_and_baseline_ignore_schema_external_files() {
+    let fx = Fixture::new();
+    fx.write("001_users.sql", "CREATE TABLE users (id integer PRIMARY KEY);");
+    fs::write(
+        fx.dir.path().join("external.sql"),
+        "CREATE TABLE job_queue (id integer PRIMARY KEY);",
+    )
+    .unwrap();
+    write_external_config(&fx, "external.sql");
+
+    fx.run(&["verify"]).success();
+    let dry_run = stdout(&fx.run(&["baseline", "--dry-run"]).success());
+    assert_eq!(dry_run, "would baseline 001_users.sql\n");
+    fx.run(&["baseline"]).success();
+
+    assert_eq!(fx.history_versions(), "001_users.sql");
+    assert!(!fx.table_exists("job_queue"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_external_glob_through_an_unreadable_directory_does_not_stop_migrate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    fx.write("001_users.sql", "CREATE TABLE users (id integer PRIMARY KEY);");
+    let locked = fx.dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    write_external_config(&fx, "locked/*.sql");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = fx.run(&["apply"]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let applied = stdout(&result.success());
+    assert!(applied.ends_with("applied 1 migration(s)\n"), "{applied}");
+}

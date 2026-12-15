@@ -109,11 +109,18 @@ fn add_value_in_transaction(ctx: &LintContext<'_>, origin: TransactionOrigin) ->
         return Vec::new();
     };
     vec![hit(
-        &alter.name.to_string(),
+        &written_type_name(&alter.name),
         &add.value.value,
         ADDED_PROBLEM,
         &scope_message(origin, &ADD_VALUE_REMEDY),
     )]
+}
+
+/// The `{type}` binding of the type `name` as the statement wrote it: its
+/// unqualified, case-folded name, the same form [`used_values`] reports for a
+/// type the file added a value to.
+fn written_type_name(name: &ObjectName) -> String {
+    ObjectKey::from_object_name(name).map_or_else(|| name.to_string(), |key| key.name().to_string())
 }
 
 fn hit(enum_type: &str, value: &str, problem: &str, scope: &str) -> MatcherHit {
@@ -1309,6 +1316,14 @@ mod tests {
                 "PostgreSQL {pg_version}"
             );
         }
+    }
+
+    #[test]
+    fn the_type_binding_of_an_add_value_is_the_unqualified_folded_name() {
+        let added = added_in_transaction("BEGIN;\nALTER TYPE public.Mood ADD VALUE 'ok';", 11);
+        assert_eq!(added[0].0, "mood");
+        let written = added_in_transaction("BEGIN;\nALTER TYPE \"Mood\" ADD VALUE 'ok';", 11);
+        assert_eq!(written[0].0, "Mood");
     }
 
     #[test]

@@ -1,8 +1,7 @@
 //! Matcher `"require_lock_timeout"` — SC-MIG20 require-lock-timeout.
 //!
 //! Takes no `matcher_args`. Fires on the first statement of a transaction (or,
-//! outside one, of a session) that takes a lock of `SHARE UPDATE EXCLUSIVE` or
-//! stronger on a table the file did not create, when no `lock_timeout` is in
+//! outside one, of a session) that takes a lock of `SHARE` or stronger on a table the file did not create, when no `lock_timeout` is in
 //! effect there. Emits a hit with bindings `statement` (the operation), `target`
 //! (the table, index or tables locked), `lock` (the lock mode) and `blocks`
 //! (what the mode blocks).
@@ -46,7 +45,7 @@ use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
 /// SC-MIG20 on a parsed statement: a hit for the first statement of a
-/// transaction (or session section) whose lock of `SHARE UPDATE EXCLUSIVE` or
+/// transaction (or session section) whose lock of `SHARE` or
 /// stronger is requested with no `lock_timeout` in effect.
 pub fn match_require_lock_timeout(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     hits(ctx.file)
@@ -142,11 +141,6 @@ mod tests {
                 "CREATE INDEX",
                 "SHARE",
             ),
-            (
-                "CREATE INDEX CONCURRENTLY accounts_idx ON accounts (nickname);",
-                "CREATE INDEX",
-                "SHARE UPDATE EXCLUSIVE",
-            ),
             ("DROP TABLE accounts;", "DROP TABLE", "ACCESS EXCLUSIVE"),
             ("TRUNCATE accounts;", "TRUNCATE", "ACCESS EXCLUSIVE"),
             ("LOCK TABLE accounts IN SHARE MODE;", "LOCK TABLE", "SHARE"),
@@ -171,11 +165,6 @@ mod tests {
                 "ACCESS EXCLUSIVE",
             ),
             (
-                "ALTER TABLE accounts VALIDATE CONSTRAINT accounts_org_fk;",
-                "ALTER TABLE ... VALIDATE CONSTRAINT",
-                "SHARE UPDATE EXCLUSIVE",
-            ),
-            (
                 "REFRESH MATERIALIZED VIEW daily_totals;",
                 "REFRESH MATERIALIZED VIEW",
                 "ACCESS EXCLUSIVE",
@@ -187,6 +176,45 @@ mod tests {
             assert_eq!(hits[0].bindings["statement"], statement, "{sql}");
             assert_eq!(hits[0].bindings["lock"], lock, "{sql}");
         }
+    }
+
+    #[test]
+    fn share_update_exclusive_statements_need_no_timeout() {
+        // `SHARE UPDATE EXCLUSIVE` conflicts only with itself and stronger modes,
+        // so waiting for it never blocks a plain read or write.
+        for sql in [
+            "CREATE INDEX CONCURRENTLY accounts_idx ON accounts (nickname);",
+            "ALTER TABLE accounts VALIDATE CONSTRAINT accounts_org_fk;",
+            "LOCK TABLE accounts IN SHARE UPDATE EXCLUSIVE MODE;",
+        ] {
+            assert!(found(sql).is_empty(), "{sql}");
+        }
+        assert_eq!(
+            fired_on(
+                &[
+                    "REINDEX TABLE CONCURRENTLY accounts",
+                    "DROP INDEX CONCURRENTLY accounts_idx",
+                    "ALTER TABLE accounts DETACH PARTITION accounts_2024 CONCURRENTLY;"
+                ],
+                PLAIN
+            ),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn fires_on_a_create_table_that_locks_an_existing_table() {
+        let hits = found("CREATE TABLE orders (id bigint, account_id bigint REFERENCES accounts (id));");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].bindings["target"], "accounts");
+        assert_eq!(hits[0].bindings["lock"], "SHARE ROW EXCLUSIVE");
+        let hits = found("CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM (1) TO (2);");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].bindings["target"], "events");
+        assert_eq!(hits[0].bindings["lock"], "ACCESS EXCLUSIVE");
+        let created = "CREATE TABLE accounts (id bigint PRIMARY KEY);\n\
+                       CREATE TABLE orders (id bigint, account_id bigint REFERENCES accounts (id));";
+        assert!(found(created).is_empty());
     }
 
     #[test]
@@ -345,7 +373,6 @@ mod tests {
             "REINDEX TABLE accounts",
             "VACUUM FULL accounts",
             "CLUSTER accounts USING accounts_pkey",
-            "DROP INDEX CONCURRENTLY accounts_idx",
             "ALTER TABLE accounts SET TABLESPACE fast",
         ];
         for statement in unparsed {
@@ -355,6 +382,7 @@ mod tests {
                 "{statement}"
             );
         }
+        assert!(fired_on(&["DROP INDEX CONCURRENTLY accounts_idx"], PLAIN).is_empty());
     }
 
     #[test]

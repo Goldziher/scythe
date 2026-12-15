@@ -100,7 +100,7 @@ them is wrapped; a cast written on the placeholder stays inside the predicate an
 | Placement | Rewritten form |
 |-----------|----------------|
 | `col = $1`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE` (either operand order) | `($1 IS NULL OR col = $1)` |
-| `doc -> 'a' ->> 'b' = $1`, `doc #>> '{a,b}' = $1`, `lower(name) = $1` (any column, call, cast or JSON access chain on the other side) | `($1 IS NULL OR doc -> 'a' ->> 'b' = $1)` |
+| `doc -> 'a' ->> 'b' = $1`, `doc #>> '{a,b}' = $1`, `lower(name) = $1` (any column, call, cast, parenthesised expression or JSON access chain on the other side) | `($1 IS NULL OR doc -> 'a' ->> 'b' = $1)` |
 | `col = $1::timestamptz` | `($1::timestamptz IS NULL OR col = $1::timestamptz)` |
 | `col = ANY($1::int[])`, `ALL`, `SOME` | `($1::int[] IS NULL OR col = ANY($1::int[]))` |
 | `name ILIKE '%' \|\| $1 \|\| '%'` (a `\|\|` concatenation containing the placeholder on the right) | `($1 IS NULL OR name ILIKE '%' \|\| $1 \|\| '%')` |
@@ -373,8 +373,9 @@ FROM notes;
 Format: `-- @type <column> = <neutral_type>`. The override is applied to the query's output column
 before unresolved-column rejection, so it can rescue a column that would otherwise fail analysis. The
 value must be a neutral type: a scalar (`string`, `int64`, `float64`, `json`, ...), `array<scalar>`,
-`enum::<name>`, `composite::<name>`, or `json_typed<<type>>`. An unknown column or an invalid neutral
-type is an error. Use `@json` when you want a typed object from a JSON column.
+`enum::<name>`, `composite::<name>`, or `json_typed<<type>>` (any non-empty type, pasted into the generated
+code as written; a TypeScript target with `json_types_import` needs a type name there). An unknown column or
+an invalid neutral type is an error. Use `@json` when you want a typed object from a JSON column.
 
 `-- @type $N = <neutral_type>` declares the type of parameter `$N` instead. It is the escape hatch for
 a placeholder whose type inference cannot choose, such as the key of a `json ->` accessor, where a cast

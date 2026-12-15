@@ -2157,18 +2157,111 @@ fn jsonb_predicate_operators_in_a_projection_infer_bool() {
     }
 }
 
+/// Every jsonb predicate operator with a non-null and a nullable right operand of the type it takes.
+const JSONB_PREDICATE_OPERANDS: [(&str, &str, &str); 7] = [
+    ("?", "'flag'", "name"),
+    ("?|", "ARRAY['a', 'b']", "tags"),
+    ("?&", "ARRAY['a', 'b']", "tags"),
+    ("@>", "'{\"a\": 1}'::jsonb", "attrs"),
+    ("<@", "'{\"a\": 1}'::jsonb", "attrs"),
+    ("@?", "'$.a'", "name"),
+    ("@@", "'$.a == 1'", "name"),
+];
+
 #[test]
 fn jsonb_predicate_operator_on_non_null_operands_is_not_nullable() {
-    for operator in ["?", "@>", "<@"] {
-        let operand = if operator == "?" {
-            "'flag'"
-        } else {
-            "'{\"a\": 1}'::jsonb"
-        };
+    for (operator, operand, _) in JSONB_PREDICATE_OPERANDS {
         let sql = format!("SELECT '{{\"a\": 1}}'::jsonb {operator} {operand} AS hit FROM users;");
-        let expected = vec![("bool".to_string(), false)];
-        assert_eq!(projected_columns(&sql), expected, "{sql}");
+        assert_eq!(projected_columns(&sql), vec![("bool".to_string(), false)], "{sql}");
     }
+}
+
+#[test]
+fn jsonb_predicate_operator_with_a_nullable_right_operand_is_nullable() {
+    for (operator, _, nullable_operand) in JSONB_PREDICATE_OPERANDS {
+        let sql = format!("SELECT '{{\"a\": 1}}'::jsonb {operator} {nullable_operand} AS hit FROM users;");
+        assert_eq!(projected_columns(&sql), vec![("bool".to_string(), true)], "{sql}");
+    }
+}
+
+#[test]
+fn jsonb_predicate_operator_placeholders_take_the_operator_operand_type_in_where() {
+    for (operator, written, name, neutral_type) in [
+        ("?", "$1", "key", "string"),
+        ("?|", "$1", "keys", "array<string>"),
+        ("?&", "$1", "keys", "array<string>"),
+        ("@>", "$1", "value", "json"),
+        ("<@", "$1", "value", "json"),
+        ("@?", "$1", "path", "string"),
+        ("@@", "$1", "path", "string"),
+    ] {
+        let sql = format!("SELECT id FROM users WHERE attrs {operator} {written};");
+        assert_eq!(bound_params(&sql), expected(&[(name, neutral_type, false)]), "{sql}");
+    }
+}
+
+#[test]
+fn jsonb_predicate_operator_placeholders_take_the_operator_operand_type_in_a_projection() {
+    for (operator, name, neutral_type) in [
+        ("?", "key", "string"),
+        ("?|", "keys", "array<string>"),
+        ("?&", "keys", "array<string>"),
+        ("@>", "value", "json"),
+        ("<@", "value", "json"),
+        ("@?", "path", "string"),
+        ("@@", "path", "string"),
+    ] {
+        let sql = format!("SELECT attrs {operator} $1 AS hit FROM users;");
+        assert_eq!(bound_params(&sql), expected(&[(name, neutral_type, false)]), "{sql}");
+    }
+}
+
+#[test]
+fn jsonb_containment_types_a_placeholder_on_the_left_from_the_right_operand() {
+    for operator in ["@>", "<@"] {
+        let sql = format!("SELECT id FROM users WHERE $1 {operator} attrs;");
+        assert_eq!(bound_params(&sql), expected(&[("value", "json", false)]), "{sql}");
+    }
+}
+
+/// A range, hstore, ltree or geometric operand also has `@>` and `<@`, so a placeholder opposite
+/// one is not a json value.
+#[test]
+fn containment_against_a_range_column_does_not_bind_a_json_value() {
+    let catalog =
+        Catalog::from_ddl(&["CREATE TABLE bookings (id INT NOT NULL PRIMARY KEY, during DATERANGE NOT NULL);"])
+            .unwrap();
+    for sql in [
+        "SELECT id FROM bookings WHERE during @> $1;",
+        "SELECT id FROM bookings WHERE $1 <@ during;",
+    ] {
+        let query = parse_query(&query_source(sql)).unwrap();
+        let err = analyze(&catalog, &query).expect_err(sql);
+        assert_eq!(err.code, ErrorCode::UnresolvedType, "{sql}: {err}");
+    }
+}
+
+/// A placeholder inside a function call is typed by the call, not by the operator around it.
+#[test]
+fn jsonb_predicate_operators_bind_only_a_bare_cast_or_parenthesized_placeholder() {
+    assert_eq!(
+        bound_params("SELECT id FROM users WHERE attrs @> jsonb_build_object('id', $1::int);"),
+        expected(&[("p1", "int32", false)])
+    );
+    assert_eq!(
+        bound_params("SELECT id FROM users WHERE email @@ to_tsquery('english', $1::text);"),
+        expected(&[("p1", "string", false)])
+    );
+    assert_eq!(
+        bound_params("SELECT id FROM users WHERE attrs ? ($1);"),
+        expected(&[("key", "string", false)])
+    );
+}
+
+#[test]
+fn jsonb_containment_of_an_array_column_types_a_placeholder_as_that_array() {
+    let sql = "SELECT id FROM users WHERE tags @> $1;";
+    assert_eq!(bound_params(sql), expected(&[("value", "array<string>", false)]));
 }
 
 #[test]
@@ -2209,4 +2302,55 @@ fn current_setting_is_nullable_only_with_missing_ok() {
 fn current_setting_types_a_placeholder_name_as_text() {
     let sql = "SELECT current_setting($1, true) AS v;";
     assert_eq!(bound_params(sql), expected(&[("p1", "string", false)]));
+}
+
+#[test]
+fn current_setting_with_missing_ok_and_a_placeholder_name_is_nullable() {
+    assert_eq!(
+        projected_columns("SELECT current_setting($1, true) AS v;"),
+        vec![("string".to_string(), true)]
+    );
+}
+
+#[test]
+fn current_setting_with_a_literal_false_missing_ok_is_not_nullable() {
+    assert_eq!(
+        projected_columns("SELECT current_setting('lock_timeout', false) AS v;"),
+        vec![("string".to_string(), false)]
+    );
+    assert_eq!(
+        projected_columns("SELECT current_setting('app.tenant', true) AS v;"),
+        vec![("string".to_string(), true)]
+    );
+}
+
+#[test]
+fn schema_qualified_aggregates_are_aggregates_in_a_scalar_subquery_and_a_having_bound() {
+    assert_eq!(
+        projected_columns("SELECT (SELECT pg_catalog.count(*) FROM users) AS n;"),
+        vec![("int64".to_string(), false)]
+    );
+    assert_eq!(
+        bound_params("SELECT created_by FROM users GROUP BY created_by HAVING pg_catalog.count(*) > $1;"),
+        expected(&[("min_count", "int64", false)])
+    );
+}
+
+#[test]
+fn schema_qualified_set_config_and_current_setting_type_like_the_unqualified_calls() {
+    let sql = "SELECT pg_catalog.set_config('lock_timeout', $1, true) AS applied;";
+    assert_eq!(bound_params(sql), expected(&[("p1", "string", false)]));
+    assert_eq!(projected_columns(sql), vec![("string".to_string(), false)]);
+    assert_eq!(
+        projected_columns("SELECT pg_catalog.current_setting('app.tenant', true) AS v;"),
+        vec![("string".to_string(), true)]
+    );
+    assert_eq!(
+        projected_columns("SELECT pg_catalog.current_setting('lock_timeout') AS v;"),
+        vec![("string".to_string(), false)]
+    );
+    assert_eq!(
+        projected_columns("SELECT pg_catalog.pg_typeof(id) AS v FROM users;"),
+        vec![("string".to_string(), false)]
+    );
 }

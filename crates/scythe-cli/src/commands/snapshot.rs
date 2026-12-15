@@ -10,7 +10,8 @@
 //! `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`, then the libpq variables
 //! (`PGHOST`, `PGDATABASE`, ...). TLS follows the `sslmode` of the URL, as for
 //! `scythe inspect`. Objects matching `[check] ignore_objects`
-//! in `scythe.toml` (when the file exists) or `--exclude` are left out.
+//! in `scythe.toml` (when the file exists) or `--exclude` are left out, and so
+//! is scythe's own migration history table, as for the drift check.
 
 use std::io::Write;
 use std::path::Path;
@@ -19,7 +20,7 @@ use scythe_inspect::{IgnoreObjects, SnapshotOptions, snapshot_schema};
 
 use super::generate::CheckConfig;
 use super::inspect::resolve_postgres_url;
-use super::shared::describe_connection;
+use super::shared::{describe_connection, ignoring_migration_history};
 
 // The config file read when `--config` is not given.
 const DEFAULT_CONFIG: &str = "scythe.toml";
@@ -61,7 +62,7 @@ struct SnapshotConfigFile {
 
 /// Read the schema of the database, then write, print or `--check` it as `opts` say.
 pub fn run_snapshot(opts: RunSnapshotOpts) -> Result<SnapshotOutcome, Box<dyn std::error::Error>> {
-    let ignore = resolve_ignore(opts.config_path.as_deref(), &opts.exclude)?;
+    let ignore = ignoring_migration_history(&resolve_ignore(opts.config_path.as_deref(), &opts.exclude)?);
     let url = resolve_postgres_url(opts.database_url.as_deref(), None)?;
     let options = SnapshotOptions {
         schemas: opts.schemas,

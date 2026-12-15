@@ -228,7 +228,7 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
     validate_schema_source("lint", &first.name, engine_label, first.schema_source)?;
 
     let base_dir = config_dir(config_path);
-    if first.schema.is_empty() {
+    if first.schema.is_empty() && first.schema_external.is_empty() {
         return Ok(None);
     }
 

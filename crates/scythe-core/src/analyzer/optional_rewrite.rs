@@ -21,9 +21,10 @@
 //! occurrence is
 //!
 //! - inside a predicate the rewrite wraps: a comparison `operand <op> $N` or
-//!   `$N <op> operand`, where an operand is a column, a function call, a cast
-//!   or a JSON access chain (`doc -> 'a' ->> 'b'`, `doc #>> '{a,b}'`), with with `<op>` one of `=`, `<>`, `!=`, `<`, `<=`, `>`,
-//!   `>=`, `[NOT] LIKE`, `[NOT] ILIKE`; the right side may be a `||`
+//!   `$N <op> operand`, where an operand is a column, a function call, a cast,
+//!   a parenthesised expression (`(doc ->> 'k')::int`) or a JSON access chain
+//!   (`doc -> 'a' ->> 'b'`, `doc #>> '{a,b}'`), with `<op>` one of `=`, `<>`,
+//!   `!=`, `<`, `<=`, `>`, `>=`, `[NOT] LIKE`, `[NOT] ILIKE`; the right side may be a `||`
 //!   concatenation containing the parameter (`name ILIKE '%' || $N || '%'`);
 //!   a quantified comparison `operand <op> ANY|ALL|SOME ($N)`; or a row-value
 //!   comparison `(a, b) <op> ($N, $M)`; an operand may be a function call holding
@@ -48,7 +49,7 @@ use super::unwrap_neutral_containers;
 use crate::SqlDialect;
 use crate::dialect::is_postgresql_engine;
 use crate::errors::ScytheError;
-use crate::parser::parse_statement;
+use crate::parser::{JSON_TYPED_PREFIX, parse_statement};
 use crate::sql_scan::{SqlSpanKind, char_kinds};
 
 const COMPARISON_OPERATORS: [&str; 7] = [">=", "<=", "<>", "!=", ">", "<", "="];
@@ -66,8 +67,9 @@ const ROW_VALUE_CONTEXT_WORDS: [&str; 8] = ["where", "and", "or", "on", "when", 
 const GUARD_CONTEXT_WORDS: [&str; 4] = ["where", "on", "having", "when"];
 // Symbols after which the matched text continues as a larger expression the
 // rewrite cannot wrap one side of: arithmetic, concatenation and comparison
-// (`a = $1 * 2`, `a = $1 = b`).
-const TRAILING_SYMBOLS: &str = "+-*/%|^&~<>=!";
+// (`a = $1 * 2`, `a = $1 = b`) and the JSON and containment operators
+// (`doc #>> '{a}'`, `@>`, `?`).
+const TRAILING_SYMBOLS: &str = "+-*/%|^&~<>=!#@?";
 // Keywords after which the matched text continues as a larger expression:
 // wrapping would give `(...) AT TIME ZONE`, `(...) COLLATE`, `(...) IS NULL`.
 const TRAILING_KEYWORDS: [&str; 9] = [
@@ -83,8 +85,9 @@ const TRAILING_KEYWORDS: [&str; 9] = [
 ];
 // Symbols after which an operand is not the start of a predicate: it belongs
 // to the expression before it (`a = b = $1`, `x::int = $1`) or to a list
-// (`SET a = $1, b = $2`).
-const PRECEDING_BLOCKERS: &str = "+-*/%|^&~<>=!,:";
+// (`SET a = $1, b = $2`). `?`, `@` and `#` end the jsonb key-existence, jsonpath and
+// path operators (`attrs ? key = $1`, `@?`, `@@`, `#-`).
+const PRECEDING_BLOCKERS: &str = "+-*/%|^&~<>=!,:?@#";
 // Interval fields and field ranges that follow `interval`, longest first.
 const INTERVAL_FIELDS: [&str; 13] = [
     "year to month",
@@ -449,7 +452,7 @@ fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
         // Composite parameters are bound as their text form (`encode{Name}`).
         return Some(format!("text::{composite_name}"));
     }
-    if neutral_type.starts_with("json_typed<") {
+    if neutral_type.starts_with(JSON_TYPED_PREFIX) {
         return Some("jsonb".to_string());
     }
     if let Some(inner) = neutral_type
@@ -687,10 +690,9 @@ fn parse_literal(scan: &Scan, start: usize) -> Option<usize> {
 // Parse a comparison operator at `j`; `allow_patterns` adds `[NOT] LIKE|ILIKE`.
 fn parse_operator(scan: &Scan, j: usize, allow_patterns: bool) -> Option<usize> {
     let symbolic = COMPARISON_OPERATORS.iter().find_map(|operator| {
-        let end = j + operator.len();
-        let matches = operator.chars().enumerate().all(|(k, c)| scan.get(j + k) == Some(&c));
+        let end = match_symbol(scan, j, operator)?;
         // `=>` is a named-argument arrow, not a comparison.
-        (matches && !(*operator == "=" && scan.get(end) == Some(&'>'))).then_some(end)
+        (!(*operator == "=" && scan.get(end) == Some(&'>'))).then_some(end)
     });
     if symbolic.is_some() || !allow_patterns {
         return symbolic;
@@ -698,14 +700,51 @@ fn parse_operator(scan: &Scan, j: usize, allow_patterns: bool) -> Option<usize> 
     PATTERN_OPERATORS.iter().find_map(|word| match_keyword(scan, j, word))
 }
 
-// A column-like operand: a (qualified, possibly quoted) name, an optional call
-// and an optional cast chain. A reserved word is not an operand.
-//
-// A name part is an identifier, `"quoted"`, `` `quoted` `` or `[quoted]`; a
-// bracket opens a name only where a name starts (`[t].[c]`), never after one
-// (`arr[1]`).
+// A column-like operand: a name or a parenthesised expression, then any JSON
+// accessors.
 fn parse_column_operand(scan: &Scan, start: usize) -> Option<usize> {
-    parse_name_operand(scan, start).map(|end| skip_json_accessors(scan, end))
+    let end = if scan.get(start) == Some(&'(') {
+        parse_parenthesised_operand(scan, start)?
+    } else {
+        parse_name_operand(scan, start)?
+    };
+    Some(skip_json_accessors(scan, end))
+}
+
+// A parenthesised expression and its cast chain (`(doc ->> 'k')::int`). It is
+// an operand only when it is a single expression without placeholders: a comma
+// makes it a row value, and a placeholder inside it belongs to a predicate of
+// its own (`a = (SELECT ... WHERE b = $1)`), which the rewrite must wrap alone.
+fn parse_parenthesised_operand(scan: &Scan, start: usize) -> Option<usize> {
+    if opens_call(scan, start) {
+        return None;
+    }
+    let end = end_of_parentheses(scan, start)?;
+    if has_top_level_comma(scan, start + 1..end - 1) || !placeholders_between(scan, start..end).is_empty() {
+        return None;
+    }
+    Some(skip_casts(scan, end))
+}
+
+// Whether a comma sits in `range` outside any nested parentheses, literal or
+// comment.
+fn has_top_level_comma(scan: &Scan, range: Range<usize>) -> bool {
+    let mut depth = 0usize;
+    let mut j = range.start;
+    while j < range.end {
+        if let Some(end) = scan.opaque_end(j) {
+            j = end;
+            continue;
+        }
+        match scan[j] {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return true,
+            _ => {}
+        }
+        j += 1;
+    }
+    false
 }
 
 // The JSON access operators and their keys after an operand
@@ -725,16 +764,18 @@ fn skip_json_accessors(scan: &Scan, mut end: usize) -> usize {
 }
 
 fn parse_json_operator(scan: &Scan, j: usize) -> Option<usize> {
-    if scan.is_comment(j) {
-        return None;
-    }
-    JSON_OPERATORS.iter().find_map(|operator| {
-        operator
-            .chars()
-            .enumerate()
-            .all(|(k, c)| scan.get(j + k) == Some(&c))
-            .then(|| j + operator.len())
-    })
+    JSON_OPERATORS
+        .iter()
+        .find_map(|operator| match_symbol(scan, j, operator))
+}
+
+// The index after `symbol` when it is written at `j`.
+fn match_symbol(scan: &Scan, j: usize, symbol: &str) -> Option<usize> {
+    symbol
+        .chars()
+        .enumerate()
+        .all(|(k, c)| scan.get(j + k) == Some(&c))
+        .then(|| j + symbol.len())
 }
 
 // A JSON key: a string literal, an integer index or a name-like operand.
@@ -757,6 +798,12 @@ fn parse_json_key(scan: &Scan, start: usize) -> Option<usize> {
     parse_name_operand(scan, start)
 }
 
+// A (qualified, possibly quoted) name, an optional call and an optional cast
+// chain. A reserved word is not an operand.
+//
+// A name part is an identifier, `"quoted"`, `` `quoted` `` or `[quoted]`; a
+// bracket opens a name only where a name starts (`[t].[c]`), never after one
+// (`arr[1]`).
 fn parse_name_operand(scan: &Scan, start: usize) -> Option<usize> {
     let mut j = start;
     while j < scan.len() {
@@ -1467,9 +1514,121 @@ mod tests {
         }
     }
 
+    /// Key forms after a JSON operator: negative index, quoted names, calls,
+    /// literals holding operator text and placeholders, and comments.
+    #[test]
+    fn wraps_a_json_access_chain_with_every_supported_key_form() {
+        for (sql, expected) in [
+            ("WHERE doc -> -1 = $1", "WHERE ($1 IS NULL OR doc -> -1 = $1)"),
+            ("WHERE doc->-1=$1", "WHERE ($1 IS NULL OR doc->-1=$1)"),
+            (
+                "WHERE \"Doc\" -> \"k\" = $1",
+                "WHERE ($1 IS NULL OR \"Doc\" -> \"k\" = $1)",
+            ),
+            (
+                "WHERE doc ->> lower(k) = $1",
+                "WHERE ($1 IS NULL OR doc ->> lower(k) = $1)",
+            ),
+            (
+                "WHERE doc ->> coalesce(k, 'x') = $1",
+                "WHERE ($1 IS NULL OR doc ->> coalesce(k, 'x') = $1)",
+            ),
+            ("WHERE doc ->> 'a=$1' = $1", "WHERE ($1 IS NULL OR doc ->> 'a=$1' = $1)"),
+            (
+                "WHERE doc ->> 'a ->> b' = $1",
+                "WHERE ($1 IS NULL OR doc ->> 'a ->> b' = $1)",
+            ),
+            (
+                "WHERE doc /* c */ ->> 'k' = $1",
+                "WHERE ($1 IS NULL OR doc /* c */ ->> 'k' = $1)",
+            ),
+            (
+                "WHERE doc ->> -- c\n 'k' = $1",
+                "WHERE ($1 IS NULL OR doc ->> -- c\n 'k' = $1)",
+            ),
+            (
+                "WHERE NOT NOT doc ->> 'k' = $1",
+                "WHERE NOT NOT ($1 IS NULL OR doc ->> 'k' = $1)",
+            ),
+        ] {
+            assert_eq!(rewrite(sql, "p", "string"), expected, "{sql}");
+            assert!(check(sql, "p", true).is_ok(), "{sql}");
+        }
+    }
+
+    /// A key the chain parser does not read leaves the parameter unwrapped, so
+    /// the check rejects it.
+    #[test]
+    fn a_json_key_the_chain_cannot_read_is_not_wrapped() {
+        for sql in [
+            "WHERE doc ->> E'k' = $1",
+            "WHERE doc -> $1 = name",
+            "WHERE doc ->> $1::text = name",
+        ] {
+            assert_eq!(rewrite(sql, "p", "string"), sql, "{sql}");
+            let error = check_error(sql);
+            assert!(error.contains("not a predicate it can guard"), "{sql}: {error}");
+        }
+    }
+
+    /// A parenthesised expression is an operand, with its casts and accessors;
+    /// a row value, a call and a subquery holding the placeholder are not.
+    #[test]
+    fn wraps_a_predicate_whose_operand_is_parenthesised() {
+        for (sql, expected) in [
+            (
+                "WHERE (doc ->> 'k')::int = $1",
+                "WHERE ($1 IS NULL OR (doc ->> 'k')::int = $1)",
+            ),
+            ("WHERE (doc ->> 'k') = $1", "WHERE ($1 IS NULL OR (doc ->> 'k') = $1)"),
+            (
+                "WHERE $1 = (doc ->> 'k')::int",
+                "WHERE ($1 IS NULL OR $1 = (doc ->> 'k')::int)",
+            ),
+            (
+                "WHERE ((doc ->> 'k')::int) = $1",
+                "WHERE ($1 IS NULL OR ((doc ->> 'k')::int) = $1)",
+            ),
+            (
+                "WHERE (doc -> 'a') ->> 'b' = $1",
+                "WHERE ($1 IS NULL OR (doc -> 'a') ->> 'b' = $1)",
+            ),
+            (
+                "WHERE x IN (1, 2) AND (doc ->> 'k') = $1",
+                "WHERE x IN (1, 2) AND ($1 IS NULL OR (doc ->> 'k') = $1)",
+            ),
+            (
+                "WHERE (a, b) = (c, d) AND e = $1",
+                "WHERE (a, b) = (c, d) AND ($1 IS NULL OR e = $1)",
+            ),
+            ("WHERE (a, b) = ($1, 2)", "WHERE ($1 IS NULL OR (a, b) = ($1, 2))"),
+            (
+                "WHERE a = (SELECT x FROM t WHERE y = $1)",
+                "WHERE a = (SELECT x FROM t WHERE ($1 IS NULL OR y = $1))",
+            ),
+        ] {
+            assert_eq!(rewrite(sql, "p", "int32"), expected, "{sql}");
+            assert!(check(sql, "p", true).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_parenthesised_operand_inside_a_larger_expression_is_not_wrapped() {
+        let sql = "WHERE (doc ->> 'k')::int = $1 + 1";
+        assert_eq!(rewrite(sql, "p", "int32"), sql);
+        assert!(check_error(sql).contains("not a predicate it can guard"));
+    }
+
     #[test]
     fn a_json_access_chain_inside_a_larger_expression_is_not_wrapped() {
-        for sql in ["WHERE doc ->> 'k' = $1 -> 'x'", "WHERE doc ->> 'k' = $1 + 1"] {
+        for sql in [
+            "WHERE doc ->> 'k' = $1 -> 'x'",
+            "WHERE doc ->> 'k' = $1 + 1",
+            "WHERE doc ->> 'k' = $1 #>> '{b}'",
+            "WHERE doc ->> 'k' = $1 #> '{a}'",
+            "WHERE $1 = doc #>> '{a}' @> x",
+            "WHERE doc ->> 'k' = $1 ? 'x'",
+        ] {
             assert_eq!(rewrite(sql, "p", "string"), sql, "{sql}");
             let error = check_error(sql);
             assert!(error.contains("not a predicate it can guard"), "{sql}: {error}");
@@ -1940,6 +2099,18 @@ mod tests {
         let sql = "WHERE tags[1] = $1";
         assert_eq!(rewrite(sql, "p", "string"), sql);
         assert!(check(sql, "p", true).is_err());
+    }
+
+    #[test]
+    fn a_predicate_after_a_jsonb_operator_is_not_rewritten_inside_the_operator() {
+        for sql in [
+            "WHERE attrs ? key_col = $1",
+            "WHERE attrs @? path_col = $1",
+            "WHERE doc @@ query_col = $1",
+            "WHERE attrs #- path_col = $1",
+        ] {
+            assert_eq!(rewrite(sql, "p", "string"), sql, "{sql}");
+        }
     }
 
     #[test]

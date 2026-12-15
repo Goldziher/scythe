@@ -8,6 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use scythe_backend::manifest::BackendManifest;
+use scythe_core::parser::{JSON_TYPED_PREFIX, is_json_type_name};
+
 /// A top-level declaration a TypeScript module exports: its name and whether it is a type
 /// (`interface`/`type`, erased at runtime) rather than a value.
 pub(super) type ExportedName = (String, bool);
@@ -115,46 +118,122 @@ pub(super) fn import_shared_declarations(module: &str, shared_exports: &[Exporte
 /// Insert `import type { ... } from "<specifier>";` after `module`'s leading import block, naming
 /// the user-written types of every `@json` mapping the module's queries reference. Returns `module`
 /// unchanged when `names` is empty.
-pub(super) fn import_json_types(module: &str, names: &BTreeSet<String>, specifier: &str) -> String {
+///
+/// A name that the module already declares or imports would be a duplicate identifier in the
+/// generated code: it is an error naming the type, so the user can rename it.
+pub(super) fn import_json_types(module: &str, names: &BTreeSet<String>, specifier: &str) -> Result<String, String> {
     if names.is_empty() {
-        return module.to_string();
+        return Ok(module.to_string());
+    }
+    let code = mask_code(module);
+    let taken = declared_names(module, &code);
+    if let Some(name) = names.iter().find(|name| taken.contains(name.as_str())) {
+        return Err(format!(
+            "the @json type '{name}' imported from \"{specifier}\" has the same name as a declaration or import \
+             of the generated module; rename the type, or the enum, row type or query it collides with"
+        ));
     }
     let names = names.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
     let import = format!("import type {{ {names} }} from \"{specifier}\";");
-    insert_after_imports(module, &mask_code(module), &import)
+    Ok(insert_after_imports(module, &code, &import))
+}
+
+// Every name `module` exports or binds with an import. `code` is `module` masked.
+fn declared_names(module: &str, code: &str) -> BTreeSet<String> {
+    let lines: Vec<&str> = module.lines().collect();
+    let masked: Vec<&str> = code.lines().collect();
+    let mut taken: BTreeSet<String> = exported_names(module).into_iter().map(|(name, _)| name).collect();
+    for statement in import_statements(&lines, &masked) {
+        taken.extend(statement.default);
+        taken.extend(statement.namespace);
+        taken.extend(statement.named.into_iter().map(|specifier| specifier.local));
+    }
+    taken
 }
 
 /// The identifiers a TypeScript module has to import to use the `@json` types named by
-/// `neutral_type`: the root identifier of every type path written inside `json_typed<...>`, minus
-/// the TypeScript built-in types (`Array`, `Record`, `string`, ...). `Vec<Item>` yields `Vec` and
-/// `Item`, `models.Payload` yields `models`, `Item[]` yields `Item`. Empty for a neutral type that
-/// holds no `json_typed<...>`.
-pub(super) fn json_typed_import_names(neutral_type: &str) -> Vec<String> {
-    let mut names = Vec::new();
+/// `neutral_type`: the root identifier of every type path written inside `json_typed<...>` that the
+/// backend's `manifest` does not resolve and TypeScript does not provide.
+///
+/// Left out are the neutral names the resolver maps (`[types.scalars]` and `[types.containers]`
+/// keys, `enum::` and `composite::` references, which a `json_typed<...>` argument may mix with
+/// user types) and the TypeScript globals (`Array`, `Record`, `Date`, `Awaited`, ...). A user type
+/// that shares a global's name is therefore never imported. `Vec<Item>` yields `Vec` and `Item`,
+/// `models.Payload` yields `models`, `Item[]` yields `Item`. Empty for a neutral type that holds no
+/// `json_typed<...>`.
+pub(super) fn json_typed_import_names(neutral_type: &str, manifest: &BackendManifest) -> Vec<String> {
+    json_typed_arguments(neutral_type)
+        .into_iter()
+        .flat_map(|argument| type_path_roots(argument, manifest))
+        .collect()
+}
+
+/// Reject a `json_typed<...>` argument in `neutral_type` that is not a type name, since the
+/// import is computed from the identifiers of its type paths and cannot read any other spelling
+/// (`typeof thing`, `Foo | null`).
+pub(super) fn reject_unparsable_json_typed(neutral_type: &str) -> Result<(), String> {
+    match json_typed_arguments(neutral_type)
+        .into_iter()
+        .find(|argument| !is_json_type_name(argument))
+    {
+        Some(argument) => Err(format!(
+            "the json_typed<...> argument must be a type name when json_types_import is set (identifiers \
+             joined by `.` or `::`, with optional generic arguments and `[]` array markers), got '{argument}'"
+        )),
+        None => Ok(()),
+    }
+}
+
+// The text between the brackets of every `json_typed<...>` in `neutral_type`.
+fn json_typed_arguments(neutral_type: &str) -> Vec<&str> {
+    let mut arguments = Vec::new();
     let mut rest = neutral_type;
     while let Some(start) = rest.find(JSON_TYPED_PREFIX) {
         let body = &rest[start + JSON_TYPED_PREFIX.len()..];
         let end = matching_angle_end(body);
-        names.extend(type_path_roots(&body[..end]));
+        arguments.push(&body[..end]);
         rest = &body[end..];
     }
-    names
+    arguments
 }
 
-const JSON_TYPED_PREFIX: &str = "json_typed<";
-
-// Types TypeScript resolves without an import, so a `@json` type naming one needs none.
-const TYPESCRIPT_BUILT_IN_TYPES: &[&str] = &[
+// Names TypeScript resolves without an import (primitives, literals, utility types and the
+// standard library's global types), so a `@json` type naming one needs none.
+const TYPESCRIPT_GLOBAL_NAMES: &[&str] = &[
     "any",
     "Array",
+    "ArrayBuffer",
+    "ArrayLike",
+    "AsyncIterable",
+    "AsyncIterableIterator",
+    "AsyncIterator",
+    "Awaited",
     "bigint",
     "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
     "boolean",
     "Boolean",
     "Buffer",
+    "Capitalize",
+    "ConstructorParameters",
+    "DataView",
     "Date",
+    "Error",
     "Exclude",
     "Extract",
+    "false",
+    "Float32Array",
+    "Float64Array",
+    "Function",
+    "InstanceType",
+    "Int16Array",
+    "Int32Array",
+    "Int8Array",
+    "Iterable",
+    "IterableIterator",
+    "Iterator",
+    "Lowercase",
     "Map",
     "never",
     "NonNullable",
@@ -164,23 +243,37 @@ const TYPESCRIPT_BUILT_IN_TYPES: &[&str] = &[
     "object",
     "Object",
     "Omit",
+    "Parameters",
     "Partial",
     "Pick",
     "Promise",
+    "PromiseLike",
     "Readonly",
     "ReadonlyArray",
     "ReadonlyMap",
     "ReadonlySet",
     "Record",
+    "RegExp",
     "Required",
+    "ReturnType",
     "Set",
+    "SharedArrayBuffer",
     "string",
     "String",
     "symbol",
+    "Symbol",
+    "true",
+    "Uint16Array",
+    "Uint32Array",
     "Uint8Array",
+    "Uint8ClampedArray",
+    "Uncapitalize",
     "undefined",
     "unknown",
+    "Uppercase",
     "void",
+    "WeakMap",
+    "WeakSet",
 ];
 
 // The byte offset of the `>` closing the argument list `body` starts in, or its length when the
@@ -202,27 +295,26 @@ fn matching_angle_end(body: &str) -> usize {
     body.len()
 }
 
-// The first identifier of every type path in `expression`, built-in types left out. A path's later
-// segments (`Payload` in `models.Payload` or `crate::models::Payload`) are reached through its
-// first.
-fn type_path_roots(expression: &str) -> Vec<String> {
-    let mut roots = Vec::new();
-    let mut identifier = String::new();
-    let mut qualified = false;
-    for c in expression.chars().chain(std::iter::once(' ')) {
-        if is_identifier_char(c) {
-            identifier.push(c);
-            continue;
-        }
-        if !identifier.is_empty() {
-            if !qualified && !TYPESCRIPT_BUILT_IN_TYPES.contains(&identifier.as_str()) {
-                roots.push(std::mem::take(&mut identifier));
-            }
-            identifier.clear();
-        }
-        qualified = matches!(c, '.' | ':');
-    }
-    roots
+// The first identifier of every type path in `expression` that is neither a name the manifest
+// resolves nor a TypeScript global. A path (`models.Payload`, `crate::models::Payload`) is a run
+// of identifier characters, `.` and `:`; its later segments are reached through its first.
+fn type_path_roots(expression: &str, manifest: &BackendManifest) -> Vec<String> {
+    expression
+        .split(|c: char| !is_identifier_char(c) && c != '.' && c != ':')
+        .filter(|path| !is_neutral_path(path, manifest))
+        .filter_map(|path| path.split(['.', ':']).next())
+        .filter(|root| !root.is_empty() && !TYPESCRIPT_GLOBAL_NAMES.contains(root))
+        .map(str::to_string)
+        .collect()
+}
+
+// Whether the resolver maps `path` itself: a scalar or container name, or an `enum::` or
+// `composite::` reference.
+fn is_neutral_path(path: &str, manifest: &BackendManifest) -> bool {
+    path.starts_with("enum::")
+        || path.starts_with("composite::")
+        || manifest.types.scalars.contains_key(path)
+        || manifest.types.containers.contains_key(path)
 }
 
 // `module` with `import` inserted after its leading import block, followed by a blank line when the
@@ -870,8 +962,16 @@ mod tests {
         assert_eq!(prune_unused_imports(module), module);
     }
 
+    fn typescript_manifest() -> BackendManifest {
+        scythe_codegen::get_backend("typescript-pg", "postgresql")
+            .expect("typescript-pg should load")
+            .manifest()
+            .clone()
+    }
+
     #[test]
     fn json_typed_import_names_keep_the_root_of_every_user_written_type_path() {
+        let manifest = typescript_manifest();
         let cases: [(&str, &[&str]); 11] = [
             ("json_typed<SourceThread>", &["SourceThread"]),
             ("json_typed<models.Payload>", &["models"]),
@@ -886,7 +986,87 @@ mod tests {
             ("array<string>", &[]),
         ];
         for (neutral_type, expected) in cases {
-            assert_eq!(json_typed_import_names(neutral_type), expected, "{neutral_type}");
+            assert_eq!(
+                json_typed_import_names(neutral_type, &manifest),
+                expected,
+                "{neutral_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_typed_import_names_skip_typescript_globals_and_neutral_names() {
+        let manifest = typescript_manifest();
+        let cases = [
+            "json_typed<Awaited<Promise<Item>>>",
+            "json_typed<Uppercase<string>>",
+            "json_typed<Error>",
+            "json_typed<RegExp>",
+            "json_typed<WeakMap<object, Item>>",
+            "json_typed<WeakSet<object>>",
+            "json_typed<Float64Array>",
+            "json_typed<ArrayBuffer>",
+            "json_typed<Iterable<Item>>",
+            "json_typed<AsyncIterable<Item>>",
+            "json_typed<PromiseLike<Item>>",
+            "json_typed<Function>",
+            "json_typed<true>",
+            "json_typed<false>",
+            "json_typed<int32>",
+            "json_typed<bool>",
+            "json_typed<uuid>",
+            "json_typed<datetime>",
+            "json_typed<json>",
+            "json_typed<bytes>",
+            "json_typed<decimal>",
+            "json_typed<array<int32>>",
+            "json_typed<enum::status>",
+            "json_typed<composite::address>",
+            "json_typed<Record<string, enum::status>>",
+        ];
+        for neutral_type in cases {
+            let expected: &[&str] = if neutral_type.contains("Item") { &["Item"] } else { &[] };
+            assert_eq!(
+                json_typed_import_names(neutral_type, &manifest),
+                expected,
+                "{neutral_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_typed_import_names_treat_a_manifest_scalar_key_as_neutral() {
+        let mut manifest = typescript_manifest();
+        manifest.types.scalars.insert("money".to_string(), "string".to_string());
+
+        assert!(json_typed_import_names("json_typed<money>", &manifest).is_empty());
+        assert_eq!(json_typed_import_names("json_typed<cash>", &manifest), ["cash"]);
+    }
+
+    #[test]
+    fn reject_unparsable_json_typed_accepts_type_names_and_rejects_other_spellings() {
+        for accepted in [
+            "json_typed<Payload>",
+            "json_typed<models.Payload>",
+            "json_typed<Record<string, Item>>",
+            "array<json_typed<Item[]>>",
+            "string",
+        ] {
+            assert_eq!(reject_unparsable_json_typed(accepted), Ok(()), "{accepted}");
+        }
+        for (rejected, argument) in [
+            ("json_typed<typeof thing>", "typeof thing"),
+            ("json_typed<Foo | null>", "Foo | null"),
+            ("json_typed<A & B>", "A & B"),
+            ("json_typed<Optional[Foo]>", "Optional[Foo]"),
+            ("array<json_typed<Foo?>>", "Foo?"),
+        ] {
+            let error = reject_unparsable_json_typed(rejected).unwrap_err();
+            assert!(
+                error.contains("the json_typed<...> argument must be a type name"),
+                "{error}"
+            );
+            assert!(error.ends_with(&format!("got '{argument}'")), "{error}");
         }
     }
 
@@ -896,7 +1076,7 @@ mod tests {
         let names: BTreeSet<String> = ["Zeta", "Alpha"].iter().map(|name| (*name).to_string()).collect();
 
         assert_eq!(
-            import_json_types(module, &names, "../types/json"),
+            import_json_types(module, &names, "../types/json").unwrap(),
             "// header\nimport type { PoolClient } from \"pg\";\nimport type { Alpha, Zeta } from \"../types/json\";\n\nexport const x = 1;\n"
         );
     }
@@ -906,7 +1086,7 @@ mod tests {
         let names: BTreeSet<String> = std::iter::once("Alpha".to_string()).collect();
 
         assert_eq!(
-            import_json_types("export const x = 1;\n", &names, "./json"),
+            import_json_types("export const x = 1;\n", &names, "./json").unwrap(),
             "import type { Alpha } from \"./json\";\n\nexport const x = 1;\n"
         );
     }
@@ -915,6 +1095,20 @@ mod tests {
     fn import_json_types_leaves_a_module_alone_when_no_type_is_referenced() {
         let module = "import type { PoolClient } from \"pg\";\n";
 
-        assert_eq!(import_json_types(module, &BTreeSet::new(), "./json"), module);
+        assert_eq!(import_json_types(module, &BTreeSet::new(), "./json").unwrap(), module);
+    }
+
+    #[test]
+    fn import_json_types_rejects_a_name_the_module_declares_or_imports() {
+        let module = "import type { Pool, PoolClient as Client } from \"pg\";\nimport { z } from \"zod\";\n\n\
+                      export enum Status {}\nexport interface UserRow {}\n";
+        for name in ["Status", "UserRow", "Pool", "Client", "z"] {
+            let names: BTreeSet<String> = std::iter::once(name.to_string()).collect();
+
+            let err = import_json_types(module, &names, "./json").unwrap_err();
+
+            assert!(err.contains(&format!("the @json type '{name}'")), "{name}: {err}");
+            assert!(err.contains("rename"), "{name}: {err}");
+        }
     }
 }

@@ -286,8 +286,9 @@ jobs:
       - name: Dump PostgreSQL logs
         if: failure()
         run: |
-          docker logs scythe-pg-plain
-          docker logs scythe-pg-tls
+          for name in scythe-pg-plain scythe-pg-tls; do
+            docker logs "$name" || true
+          done
 
   # Separate job from `live-pg` above: this exercises `scythe-cli`'s own
   # wiring of the `[inspect]` feature (config parsing, `DATABASE_URL`

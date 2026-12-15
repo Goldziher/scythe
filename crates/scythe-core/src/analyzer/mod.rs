@@ -41,7 +41,7 @@ use sqlparser::ast::Statement;
 use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::parser::{Query, QueryCommand};
+use crate::parser::{JSON_TYPED_PREFIX, Query, QueryCommand};
 
 use helpers::{
     detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
@@ -90,11 +90,21 @@ fn validate_type_override(column: &str, neutral_type: &str) -> Result<(), Scythe
         .strip_prefix("array<")
         .and_then(|inner| inner.strip_suffix('>'))
         .is_some_and(|inner| TYPE_OVERRIDE_SCALARS.contains(&inner));
-    let is_nominal = ["enum::", "composite::", "json_typed<", "json_nested<"]
+    let is_nominal = ["enum::", "composite::", "json_nested<"]
         .iter()
         .any(|prefix| neutral_type.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()));
 
     if is_scalar || is_array || is_nominal {
+        return Ok(());
+    }
+
+    // The argument is pasted into generated code as written, so any non-empty spelling is accepted
+    // here; a backend that must parse it (TypeScript `json_types_import`) rejects what it cannot.
+    let has_argument = neutral_type
+        .strip_prefix(JSON_TYPED_PREFIX)
+        .and_then(|argument| argument.strip_suffix('>'))
+        .is_some_and(|argument| !argument.is_empty());
+    if has_argument {
         return Ok(());
     }
 
@@ -133,7 +143,7 @@ fn param_type_overrides(
             let cast_type = datatype_to_neutral(data_type, catalog);
             // A `json`/`jsonb` cast carries no type of its own: `$1::jsonb` with
             // `json_typed<Payload>` is the cast and the type the caller works with.
-            let types_json = cast_type == "json" && neutral_type.starts_with("json_typed<");
+            let types_json = cast_type == "json" && neutral_type.starts_with(JSON_TYPED_PREFIX);
             if cast_type != neutral_type && !types_json {
                 return Err(ScytheError::invalid_annotation(format!(
                     "@type ${position} = {neutral_type} conflicts with the explicit cast to {cast_type} on ${position}"
@@ -3463,6 +3473,62 @@ SELECT id, moods FROM t WHERE id = $1;",
         let query =
             parse_query("-- @name Bad\n-- @returns :many\n-- @type id = nonsense\nSELECT id FROM users;").unwrap();
         let error = analyze(&catalog, &query).expect_err("an invalid neutral type must fail early");
+        assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
+    }
+
+    #[test]
+    fn should_accept_json_typed_type_override_spelled_like_a_json_type() {
+        let catalog = make_catalog();
+        for type_name in [
+            "Payload",
+            "models.Payload",
+            "crate::models::Payload",
+            "Map<Key, Item>",
+            "Item[]",
+            "[]Item",
+            "Foo | null",
+            "A & B",
+            "list[Item]",
+            "dict[str, Any]",
+            "Optional[Foo]",
+            "*Payload",
+            "map[string]Item",
+            "Foo?",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Ok\n-- @returns :many\n-- @type id = json_typed<{type_name}>\nSELECT id FROM users;"
+            ))
+            .unwrap();
+
+            let result = analyze(&catalog, &query).unwrap_or_else(|e| panic!("{type_name}: {e}"));
+
+            assert_eq!(
+                result.columns[0].neutral_type,
+                format!("json_typed<{type_name}>"),
+                "{type_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_reject_json_typed_type_override_without_an_argument() {
+        let catalog = make_catalog();
+        let query =
+            parse_query("-- @name Bad\n-- @returns :many\n-- @type id = json_typed<>\nSELECT id FROM users;").unwrap();
+
+        let error = analyze(&catalog, &query).expect_err("an empty json_typed argument must fail");
+
+        assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
+    }
+
+    #[test]
+    fn should_reject_unclosed_json_typed_type_override() {
+        let catalog = make_catalog();
+        let query = parse_query("-- @name Bad\n-- @returns :many\n-- @type id = json_typed<Foo\nSELECT id FROM users;")
+            .unwrap();
+
+        let error = analyze(&catalog, &query).expect_err("an unclosed json_typed must fail");
+
         assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
     }
 

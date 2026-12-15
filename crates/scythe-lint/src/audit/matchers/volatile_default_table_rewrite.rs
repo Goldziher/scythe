@@ -177,6 +177,12 @@ impl Volatility {
         }
     }
 
+    /// The lists the rules use when `matcher_args` names none, with
+    /// `settings`' `stable_functions`.
+    fn builtin(settings: &MigrationSettings) -> Self {
+        Self::new(&toml::Table::new(), settings)
+    }
+
     fn is_declared_stable(&self, call: &Call) -> bool {
         self.declared_stable.contains(&call.name)
     }
@@ -309,9 +315,43 @@ fn unknown_volatility_call(ctx: &LintContext<'_>, column: &ColumnDef, functions:
     first_call_in(default, |call| !is_known_non_volatile(ctx, functions, call)).map(|call| call.name)
 }
 
+impl Volatility {
+    /// Whether the lists name `call` as `STABLE` or `IMMUTABLE`: a built-in or
+    /// a function `[audit.migration] stable_functions` declares.
+    fn is_listed_non_volatile(&self, call: &Call) -> bool {
+        (names_builtin(call) && self.non_volatile.contains(&call.name)) || self.is_declared_stable(call)
+    }
+}
+
+/// What the functions a column `DEFAULT` calls say about its volatility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultVolatility {
+    /// It calls a function listed as volatile.
+    Volatile,
+    /// It calls a function neither list names, so only the function's
+    /// declaration says.
+    Unknown,
+    /// It calls no function, or only ones listed as `STABLE` or `IMMUTABLE`
+    /// (literal arithmetic and concatenation included).
+    NonVolatile,
+}
+
+/// The volatility of the `DEFAULT` `expr` under the built-in function lists and
+/// `settings`: the one answer SC-MIG25, SC-MIG39 and the lock report share. It
+/// does not see functions the file created.
+pub(crate) fn default_volatility(expr: &Expr, settings: &MigrationSettings) -> DefaultVolatility {
+    let functions = Volatility::builtin(settings);
+    if first_call_in(expr, |call| functions.is_volatile(call)).is_some() {
+        DefaultVolatility::Volatile
+    } else if first_call_in(expr, |call| !functions.is_listed_non_volatile(call)).is_some() {
+        DefaultVolatility::Unknown
+    } else {
+        DefaultVolatility::NonVolatile
+    }
+}
+
 fn is_known_non_volatile(ctx: &LintContext<'_>, functions: &Volatility, call: &Call) -> bool {
-    (names_builtin(call) && functions.non_volatile.contains(&call.name))
-        || functions.is_declared_stable(call)
+    functions.is_listed_non_volatile(call)
         || ctx
             .file
             .non_volatile_function_created_earlier(&call.written, call.args.as_ref())

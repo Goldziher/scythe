@@ -26,7 +26,7 @@ use sqlparser::ast::Statement;
 use super::StatementView;
 use super::names::ObjectKey;
 use crate::audit::lock_table::{self, LockTarget, Shape, StatementLock};
-use crate::audit::migration_settings::PgVersion;
+use crate::audit::migration_settings::MigrationSettings;
 
 /// A statement as the forward pass reads it: the parsed statement, or what the
 /// text of one the parser did not read may do to the state the audit tracks.
@@ -579,10 +579,10 @@ fn split_options<'a, 'b>(words: &'a [&'b str]) -> (&'a [&'b str], &'a [&'b str])
 pub(super) fn statement_locks(
     view: &StatementView<'_>,
     text: Option<&str>,
-    pg_version: PgVersion,
+    settings: &MigrationSettings,
 ) -> Vec<StatementLock> {
     match view {
-        StatementView::Parsed(stmt) if !matches!(stmt, Statement::Vacuum(_)) => lock_table::locks_of(stmt, pg_version),
+        StatementView::Parsed(stmt) if !matches!(stmt, Statement::Vacuum(_)) => lock_table::locks_of(stmt, settings),
         _ => text.map(locks_from_text).unwrap_or_default(),
     }
 }
@@ -633,6 +633,7 @@ fn vacuum_full(target: LockTarget) -> StatementLock {
 }
 
 /// `REINDEX [(options)] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } [CONCURRENTLY] name`.
+/// `REINDEX TABLE` also locks the table itself (`SHARE`), besides the indexes it rebuilds.
 fn reindex_locks(rest: &[&str]) -> Vec<StatementLock> {
     let (options, rest) = split_options(rest);
     let Some((kind, tail)) = rest.split_first() else {
@@ -650,7 +651,13 @@ fn reindex_locks(rest: &[&str]) -> Vec<StatementLock> {
         ("SCHEMA" | "DATABASE" | "SYSTEM", name) => LockTarget::Everything(everything_in(kind, name.as_ref())),
         _ => return Vec::new(),
     };
-    vec![lock_table::reindex_lock(concurrently, target)]
+    let table_lock = match &target {
+        LockTarget::Relation(_) => Some(lock_table::reindex_table_lock(concurrently, target.clone())),
+        _ => None,
+    };
+    std::iter::once(lock_table::reindex_lock(concurrently, target))
+        .chain(table_lock)
+        .collect()
 }
 
 /// What `REINDEX SCHEMA | DATABASE | SYSTEM` rebuilds, as a message names it.
@@ -1343,6 +1350,19 @@ mod tests {
     #[test]
     fn reindex_locks_the_index_or_table_it_names() {
         let reindex = |mode, concurrently, target: &str| vec![(Shape::Reindex, mode, concurrently, target.to_string())];
+        // `REINDEX TABLE` also locks the table itself: `SHARE`, or `SHARE UPDATE
+        // EXCLUSIVE` with `CONCURRENTLY`, besides the indexes it rebuilds.
+        let reindex_table = |concurrently: bool, target: &str| {
+            let (index_mode, table_mode) = if concurrently {
+                (LockMode::ShareUpdateExclusive, LockMode::ShareUpdateExclusive)
+            } else {
+                (LockMode::AccessExclusive, LockMode::Share)
+            };
+            vec![
+                (Shape::Reindex, index_mode, concurrently, target.to_string()),
+                (Shape::Other, table_mode, concurrently, target.to_string()),
+            ]
+        };
         let plain = LockMode::AccessExclusive;
         let concurrent = LockMode::ShareUpdateExclusive;
         let cases = [
@@ -1350,27 +1370,24 @@ mod tests {
                 "REINDEX INDEX orders_status_idx",
                 reindex(plain, false, "orders_status_idx"),
             ),
-            ("REINDEX TABLE orders", reindex(plain, false, "orders")),
+            ("REINDEX TABLE orders", reindex_table(false, "orders")),
             (
                 "REINDEX (VERBOSE) TABLE public.orders",
-                reindex(plain, false, "public.orders"),
+                reindex_table(false, "public.orders"),
             ),
             (
                 "REINDEX INDEX CONCURRENTLY orders_status_idx",
                 reindex(concurrent, true, "orders_status_idx"),
             ),
-            ("REINDEX TABLE CONCURRENTLY orders", reindex(concurrent, true, "orders")),
-            (
-                "REINDEX (CONCURRENTLY) TABLE orders",
-                reindex(concurrent, true, "orders"),
-            ),
+            ("REINDEX TABLE CONCURRENTLY orders", reindex_table(true, "orders")),
+            ("REINDEX (CONCURRENTLY) TABLE orders", reindex_table(true, "orders")),
             (
                 "REINDEX (CONCURRENTLY false) TABLE orders",
-                reindex(plain, false, "orders"),
+                reindex_table(false, "orders"),
             ),
             (
                 "REINDEX (CONCURRENTLY 'false') TABLE orders",
-                reindex(plain, false, "orders"),
+                reindex_table(false, "orders"),
             ),
             ("REINDEX SCHEMA public", reindex(plain, false, "schema public")),
             ("REINDEX DATABASE reports", reindex(plain, false, "database reports")),
@@ -1492,7 +1509,7 @@ mod tests {
             statement_locks(
                 &StatementView::Parsed(&drop),
                 Some("DROP TABLE orders"),
-                PgVersion::DEFAULT
+                &MigrationSettings::new()
             )
             .len(),
             1
@@ -1501,21 +1518,21 @@ mod tests {
             statement_locks(
                 &StatementView::Parsed(&vacuum),
                 Some("VACUUM FULL orders"),
-                PgVersion::DEFAULT
+                &MigrationSettings::new()
             )[0]
             .shape,
             Shape::VacuumFull
         );
-        assert!(statement_locks(&StatementView::Parsed(&vacuum), None, PgVersion::DEFAULT).is_empty());
+        assert!(statement_locks(&StatementView::Parsed(&vacuum), None, &MigrationSettings::new()).is_empty());
         assert_eq!(
             statement_locks(
                 &StatementView::Maintenance(MaintenanceKind::Reindex),
                 Some("REINDEX TABLE orders"),
-                PgVersion::DEFAULT
+                &MigrationSettings::new()
             )[0]
             .shape,
             Shape::Reindex
         );
-        assert!(statement_locks(&StatementView::Unknown, None, PgVersion::DEFAULT).is_empty());
+        assert!(statement_locks(&StatementView::Unknown, None, &MigrationSettings::new()).is_empty());
     }
 }

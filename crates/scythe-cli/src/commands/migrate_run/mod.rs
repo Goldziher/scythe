@@ -39,7 +39,7 @@ use scythe_lint::{Severity, emit_findings};
 use super::audit::audit_explicit_files;
 use super::inspect::{resolve_postgres_url, resolve_url};
 use super::shared::{
-    DOWN_SUFFIX, MigrationFormat, config_dir, resolve_external_globs, resolve_schema_globs, strip_suffix_ignore_case,
+    DOWN_SUFFIX, MigrationFormat, config_dir, reject_external_overlap, resolve_schema_globs, strip_suffix_ignore_case,
 };
 pub use adopt::HistorySource;
 use adopt::match_history;
@@ -203,8 +203,8 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
         &format!("[{}] schema", block.name),
         block.migration_format,
     )?;
-    // Never migrations; read only to reject a file that `schema` matches too.
-    resolve_external_globs(
+    // Never migrations or read: checked only for a file that `schema` matches too.
+    reject_external_overlap(
         "migrate",
         &block.name,
         &block.schema_external,

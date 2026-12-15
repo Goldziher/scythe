@@ -21,11 +21,12 @@ use scythe_lint::{LintEngine, QueryViolation, RuleRegistry, Severity, default_re
 use super::shared::{
     AnalysisSettings, BlockSources, FragmentDefinitionError, LocatedBlock, MigrationFormat, ParseSeverities,
     SchemaBlock, SchemaSource, config_dir, describe_connection, expand_blocks_lenient, expanded_query_blocks,
-    has_unannotated_sql, load_block_sources, query_rule_violations, resolve_and_load_schema, resolve_contained_output,
-    resolve_globs, validate_schema_source,
+    has_unannotated_sql, ignoring_migration_history, load_block_sources, query_rule_violations,
+    resolve_and_load_schema, resolve_contained_output, resolve_globs, validate_schema_source,
 };
 use super::ts_modules::{
     exported_names, import_json_types, import_shared_declarations, json_typed_import_names, prune_unused_imports,
+    reject_unparsable_json_typed,
 };
 
 #[derive(Debug, Deserialize)]
@@ -107,8 +108,8 @@ struct SqlConfig {
 /// `#[serde(deny_unknown_fields)]` is safe here specifically because this
 /// struct's field list is already the complete, documented `[[sql]]` schema
 /// (see the Fields table for `[[sql]]` in `configuration.md`): `name`,
-/// `engine`, `schema_source`, `schema`, `schema_external`, `queries`, `fragments`, `output`, `gen`,
-/// `type_overrides`. It is deliberately *not* applied to `ScytheConfig` (the
+/// `engine`, `schema_source`, `schema`, `schema_external`, `queries`, `fragments`, `output`,
+/// `gen`, `type_overrides`. It is deliberately *not* applied to `ScytheConfig` (the
 /// enclosing top-level struct) or to the separate, narrower `SqlConfig`
 /// copies in `audit.rs`, `lint_cmd.rs`, and `fmt.rs`: those are intentionally
 /// partial projections of the same `scythe.toml` (missing e.g.
@@ -554,13 +555,19 @@ fn json_types_import(target: &ResolvedGenTarget) -> Result<Option<String>, Strin
     Ok(Some(specifier.to_string()))
 }
 
+// Whether `backend` writes TypeScript modules, the only output with an `import type` that can name
+// the `@json` types (`javascript-*` JSDoc output has none).
+fn supports_json_types_import(backend: &dyn CodegenBackend) -> bool {
+    backend.supports_per_file_output()
+}
+
 // Reject a `json_types_import` on a backend that does not write TypeScript modules.
 fn ensure_json_types_import_supported(
     backend: &dyn CodegenBackend,
     target: &ResolvedGenTarget,
     specifier: Option<&str>,
 ) -> Result<(), String> {
-    if specifier.is_some() && !writes_typescript_modules(backend) {
+    if specifier.is_some() && !supports_json_types_import(backend) {
         return Err(format!(
             "backend '{}' does not support {JSON_TYPES_IMPORT_OPTION}: only the TypeScript backends (not \
              javascript-*) emit the `import type` that names the `@json` types",
@@ -568,11 +575,6 @@ fn ensure_json_types_import_supported(
         ));
     }
     Ok(())
-}
-
-// Whether `backend` writes `.ts` modules, the only ones that can carry an `import type`.
-fn writes_typescript_modules(backend: &dyn CodegenBackend) -> bool {
-    backend.manifest().backend.language == "typescript" && backend.output_extension() == "ts"
 }
 
 // Reject a layout `backend` cannot write.
@@ -1630,7 +1632,14 @@ fn resolve_options_fingerprint(target: &ResolvedGenTarget, base_dir: &Path) -> R
     let options: Vec<(&str, &str)> = target
         .options
         .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .map(|(key, value)| {
+            let value = if key == JSON_TYPES_IMPORT_OPTION {
+                value.trim()
+            } else {
+                value.as_str()
+            };
+            (key.as_str(), value)
+        })
         .collect();
     Ok(scythe_codegen::provenance::options_fingerprint(
         options,
@@ -2062,16 +2071,17 @@ fn assemble_output(
     schema: &str,
     queries: &str,
     options: &str,
-) -> String {
+) -> Result<String, String> {
+    let body = assemble_body(backend, results);
     let body = match json_types {
-        Some(import) => import.apply(&assemble_body(backend, results)),
-        None => assemble_body(backend, results),
+        Some(import) => import.apply(&body)?,
+        None => body,
     };
-    scythe_codegen::provenance::assemble_file(
+    Ok(scythe_codegen::provenance::assemble_file(
         &backend.file_preamble(),
         &provenance_header_line(backend, engine, schema, queries, options),
         &body,
-    )
+    ))
 }
 
 // The `import type` of the `@json` types a module's queries reference (see
@@ -2080,13 +2090,35 @@ fn assemble_output(
 struct JsonTypesImport<'a> {
     specifier: &'a str,
     queries: &'a [AnalyzedQuery],
+    manifest: &'a scythe_backend::manifest::BackendManifest,
 }
 
 impl JsonTypesImport<'_> {
     // `body` with the import placed after its leading imports; `body` itself when no query
     // references a type.
-    fn apply(&self, body: &str) -> String {
-        let names: std::collections::BTreeSet<String> = self
+    fn apply(&self, body: &str) -> Result<String, String> {
+        import_json_types(body, &self.names()?, self.specifier)
+    }
+
+    // Like [`Self::apply`] for the shared module of the per-file layout, which holds only the
+    // declarations several query files use. A type the module declares itself needs no import
+    // there and is left out instead of colliding; the other types are imported and pruned when
+    // no shared declaration refers to them.
+    fn apply_to_shared(&self, body: &str) -> Result<String, String> {
+        let names = self
+            .names()?
+            .into_iter()
+            .filter(|name| {
+                let alone = std::collections::BTreeSet::from([name.clone()]);
+                import_json_types(body, &alone, self.specifier).is_ok()
+            })
+            .collect();
+        import_json_types(body, &names, self.specifier)
+    }
+
+    // The type names the queries' `@json` types need imported.
+    fn names(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        let neutral_types: Vec<&str> = self
             .queries
             .iter()
             .flat_map(|query| {
@@ -2094,22 +2126,58 @@ impl JsonTypesImport<'_> {
                 let columns = query.columns.iter().map(|column| column.neutral_type.as_str());
                 params.chain(columns)
             })
-            .flat_map(json_typed_import_names)
             .collect();
-        import_json_types(body, &names, self.specifier)
+        for neutral_type in &neutral_types {
+            reject_unparsable_json_typed(neutral_type)?;
+        }
+        Ok(neutral_types
+            .iter()
+            .flat_map(|neutral_type| json_typed_import_names(neutral_type, self.manifest))
+            .collect())
     }
 }
 
 // The specifier module `module` (relative to the output directory) imports from. A relative
-// `specifier` is written against the output directory, so a module in a subdirectory climbs out
-// of it first.
+// `specifier` (`.`, `..`, `./x` or `../x`) is written against the output directory, so a module
+// in a subdirectory climbs out of it first.
 fn json_types_specifier(specifier: &str, module: &Path) -> String {
     let depth = module.components().count().saturating_sub(1);
-    if depth == 0 || !(specifier.starts_with("./") || specifier.starts_with("../")) {
+    let is_relative = matches!(specifier, "." | "..") || specifier.starts_with("./") || specifier.starts_with("../");
+    if depth == 0 || !is_relative {
         return specifier.to_string();
     }
-    let rest = specifier.strip_prefix("./").unwrap_or(specifier);
-    format!("{}{rest}", "../".repeat(depth))
+    let climb = "../".repeat(depth);
+    match specifier {
+        "." => climb.trim_end_matches('/').to_string(),
+        _ => format!("{climb}{}", specifier.strip_prefix("./").unwrap_or(specifier)),
+    }
+}
+
+// `body` of the module at `module` with the `@json` types of `queries` imported from `specifier`,
+// `body` unchanged without one. `shared` marks the shared module of the per-file layout.
+fn with_json_types(
+    body: String,
+    specifier: Option<&str>,
+    module: &Path,
+    queries: &[AnalyzedQuery],
+    manifest: &scythe_backend::manifest::BackendManifest,
+    shared: bool,
+) -> Result<String, String> {
+    let Some(specifier) = specifier else {
+        return Ok(body);
+    };
+    let specifier = json_types_specifier(specifier, module);
+    let import = JsonTypesImport {
+        specifier: &specifier,
+        queries,
+        manifest,
+    };
+    let applied = if shared {
+        import.apply_to_shared(&body)
+    } else {
+        import.apply(&body)
+    };
+    applied.map_err(|e| format!("module '{}': {e}", module.display()))
 }
 
 /// Assemble the full file body for a backend from its per-query results:
@@ -2368,14 +2436,7 @@ fn assemble_per_file_modules(
     let mut shared_exports: Vec<(String, bool)> = Vec::new();
     if shared.iter().any(has_shared_declarations) {
         let body = assemble_body(backend, &shared);
-        let body = match json_types_import {
-            Some(specifier) => JsonTypesImport {
-                specifier: &json_types_specifier(specifier, &paths.shared),
-                queries: analyzed_queries,
-            }
-            .apply(&body),
-            None => body,
-        };
+        let body = with_json_types(body, json_types_import, &paths.shared, analyzed_queries, manifest, true)?;
         let body = prune_unused_imports(&body);
         shared_exports = exported_names(&body);
         modules.push(OutputModule {
@@ -2402,15 +2463,6 @@ fn assemble_per_file_modules(
         check_file_level_type_name_collisions(&analyzed_queries[start..end], &file_results, backend)?;
 
         let body = assemble_body(backend, &file_results);
-        let body = match json_types_import {
-            Some(specifier) => JsonTypesImport {
-                specifier: &json_types_specifier(specifier, relative),
-                queries: &analyzed_queries[start..end],
-            }
-            .apply(&body),
-            None => body,
-        };
-        let body = prune_unused_imports(&body);
         if let Some((name, _)) = exported_names(&body)
             .iter()
             .find(|(local, _)| shared_exports.iter().any(|(shared_name, _)| shared_name == local))
@@ -2423,7 +2475,17 @@ fn assemble_per_file_modules(
             )
             .into());
         }
+        // The shared imports go in first, so a `@json` type named like one of them is a collision.
         let body = import_shared_declarations(&body, &shared_exports, &shared_module_specifier(relative));
+        let body = with_json_types(
+            body,
+            json_types_import,
+            relative,
+            &analyzed_queries[start..end],
+            manifest,
+            false,
+        )?;
+        let body = prune_unused_imports(&body);
         let module_provenance = ProvenanceFields {
             queries: provenance.fingerprints.for_module(backend, file_index),
             ..provenance
@@ -2667,12 +2729,13 @@ fn generate_for_backend(
                     output.json_types_import.map(|specifier| JsonTypesImport {
                         specifier,
                         queries: analyzed_queries,
+                        manifest: backend.manifest(),
                     }),
                     engine,
                     schema,
                     queries,
                     options,
-                ),
+                )?,
             }]
         }
         OutputLayout::PerFile => assemble_per_file_modules(
@@ -3358,7 +3421,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             if expanded.blocks.is_empty()
                 && expanded.errors.is_empty()
                 && !file.content.trim().is_empty()
-                && !sources.library.is_defined_in(&file.path)
+                && !(sources.library.is_defined_in(&file.path) && is_fragment_library(&file.content))
             {
                 all_violations.push(QueryViolation {
                     query_name: String::new(),
@@ -3683,14 +3746,49 @@ fn partition_verifiable_blocks(blocks: &[VerifiableBlock]) -> (Vec<&VerifiableBl
         .partition(|b| scythe_codegen::backends::normalize_engine(&b.engine) == "postgresql")
 }
 
-/// `ignore` plus scythe's own migration history table, which `scythe migrate`
-/// creates in the database and no DDL file declares. Only the default table
-/// name is known here: `--table` is a flag of `migrate`, not part of the
-/// config, so a differently named history table needs an `ignore_objects` glob.
-fn ignoring_migration_history(ignore: &scythe_inspect::IgnoreObjects) -> scythe_inspect::IgnoreObjects {
-    let history = scythe_inspect::IgnoreObjects::new(&[super::migrate_run::DEFAULT_TABLE])
-        .expect("the default history table name is a valid glob");
-    ignore.clone().merged(history)
+/// Whether `content` is a fragment library: outside its `-- @fragment` ... `-- @end` definitions it holds
+/// only blank lines and plain comments. A query commented out by hand or written with a mistyped
+/// annotation (`--name Foo`) is not a plain comment, so a file carrying one is still reported.
+fn is_fragment_library(content: &str) -> bool {
+    let mut in_fragment = false;
+    for line in content.lines().map(str::trim) {
+        if in_fragment {
+            in_fragment = line != "-- @end";
+            continue;
+        }
+        if line.starts_with("-- @fragment") {
+            in_fragment = true;
+            continue;
+        }
+        let Some(comment) = line.strip_prefix("--").map(str::trim_start) else {
+            if line.is_empty() {
+                continue;
+            }
+            return false;
+        };
+        let names_a_query = comment
+            .strip_prefix("name")
+            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+        if comment.starts_with('@') || names_a_query {
+            return false;
+        }
+    }
+    true
+}
+
+// The line that reports how many database objects the drift check left out: always when
+// `[check] ignore_objects` is set, and otherwise only when scythe's migration history table was
+// found and skipped, so a run with neither stays silent.
+fn ignored_objects_notice(configured: bool, ignored: usize) -> Option<String> {
+    match (configured, ignored) {
+        (true, count) => Some(format!(
+            "Ignored {count} database object(s) matching [check] ignore_objects or scythe's migration history table."
+        )),
+        (false, 0) => None,
+        (false, count) => Some(format!(
+            "Ignored {count} database object(s) matching scythe's migration history table."
+        )),
+    }
 }
 
 /// Prepare every analyzed query against a live database and report where the
@@ -3750,11 +3848,8 @@ fn verify_against_database(
         let schemas: Vec<(&str, &scythe_inspect::SchemaDescription)> =
             pg_blocks.iter().map(|b| (b.name.as_str(), &b.schema)).collect();
         let drift = scythe_inspect::drift_findings_ignoring(&client, &schemas, drift_severities, &drift_ignore).await?;
-        if drift.ignored_objects > 0 {
-            eprintln!(
-                "Ignored {} database object(s) matching [check] ignore_objects or scythe's migration history table.",
-                drift.ignored_objects
-            );
+        if let Some(notice) = ignored_objects_notice(!ignore_objects.is_empty(), drift.ignored_objects) {
+            eprintln!("{notice}");
         }
         findings.extend(drift.findings);
 
@@ -5963,7 +6058,8 @@ backend = \"rust-sqlx\"
             "sch1:ffff",
             "q1:fedcba9876543210",
             "opt1:ffff",
-        );
+        )
+        .unwrap();
 
         let provenance_lines: Vec<&str> = output.lines().filter(|l| l.contains("scythe:provenance")).collect();
         assert_eq!(
@@ -6001,7 +6097,8 @@ backend = \"rust-sqlx\"
             "sch1:ffff",
             "q1:fedcba9876543210",
             "opt1:ffff",
-        );
+        )
+        .unwrap();
         let header = parse_provenance_header(&output).expect("assembled output must carry a parseable header");
 
         let expected = scythe_codegen::provenance::sanitize_field(malicious_engine);
@@ -6039,7 +6136,8 @@ backend = \"rust-sqlx\"
             "sch1:ffff",
             "q1:fedcba9876543210",
             "opt1:ffff",
-        );
+        )
+        .unwrap();
         let header = parse_provenance_header(&output).expect("assembled output must carry a parseable header");
 
         let encoded = scythe_codegen::provenance::sanitize_field(malicious_engine);
@@ -6095,7 +6193,8 @@ backend = \"rust-sqlx\"
             "sch1:fedcba9876543210",
             "q1:0123456789abcdef",
             "opt1:0123456789abcdef",
-        );
+        )
+        .unwrap();
 
         let header = parse_provenance_header(&output).expect("assembled output must carry a parseable header");
         assert_eq!(header.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
@@ -6122,7 +6221,8 @@ backend = \"rust-sqlx\"
                 "sch1:aaaa",
                 "q1:fedcba9876543210",
                 "opt1:aaaa",
-            );
+            )
+            .unwrap();
             assert!(
                 output.starts_with("<?php\n"),
                 "{backend_name}: expected output to start with '<?php\\n', got:\n{}",
@@ -6162,7 +6262,8 @@ backend = \"rust-sqlx\"
                 "sch1:bbbb",
                 "q1:fedcba9876543210",
                 "opt1:bbbb",
-            );
+            )
+            .unwrap();
             let first_line = output.lines().next().unwrap_or_default();
             assert_eq!(
                 first_line,
@@ -6202,7 +6303,8 @@ backend = \"rust-sqlx\"
             "sch1:0123456789abcdef",
             "q1:fedcba9876543210",
             "opt1:0123456789abcdef",
-        );
+        )
+        .unwrap();
 
         let first_line = output.lines().next().expect("output must have a first line");
         assert!(first_line.starts_with("# scythe:provenance "), "got: {first_line:?}");
@@ -6247,7 +6349,8 @@ backend = \"rust-sqlx\"
             "sch1:cccc",
             "q1:fedcba9876543210",
             "opt1:cccc",
-        );
+        )
+        .unwrap();
         assert!(
             output.starts_with("// scythe:provenance "),
             "got:\n{}",
@@ -6288,7 +6391,8 @@ backend = \"rust-sqlx\"
             "sch1:dddd",
             "q1:fedcba9876543210",
             "opt1:dddd",
-        );
+        )
+        .unwrap();
         let mut lines = output.lines();
         let provenance_line = lines.next().expect("output must have a first line");
         assert!(
@@ -6331,7 +6435,8 @@ backend = \"rust-sqlx\"
             "sch1:eeee",
             "q1:fedcba9876543210",
             "opt1:eeee",
-        );
+        )
+        .unwrap();
         let mut lines = output.lines();
         let preamble_line = lines.next().expect("output must have a first line");
         assert_eq!(preamble_line, "<?php");
@@ -7734,14 +7839,15 @@ backend = \"rust-sqlx\"
         )
         .unwrap();
         let report_path = dir.path().join("report.json");
-        let _ = run_check(RunCheckOpts {
+        let outcome = run_check(RunCheckOpts {
             config_path: dir.path().join("scythe.toml").to_string_lossy().into_owned(),
             database_url: None,
             format: "json".to_string(),
             output: Some(report_path.to_string_lossy().into_owned()),
             exit_zero: true,
         });
-        std::fs::read_to_string(&report_path).expect("a report file must have been written")
+        std::fs::read_to_string(&report_path)
+            .unwrap_or_else(|error| panic!("no report written ({error}); run_check returned {outcome:?}"))
     }
 
     /// A shared fragment library with a header comment is a legitimate
@@ -7752,6 +7858,55 @@ backend = \"rust-sqlx\"
         assert!(
             !report.contains("SC-PRV10"),
             "a file holding only `-- @fragment` definitions must not be SC-PRV10:\n{report}"
+        );
+    }
+
+    #[test]
+    fn run_check_still_reports_sc_prv10_for_a_fragment_file_with_a_mistyped_query_annotation() {
+        let report =
+            sc_prv10_report("-- @fragment live\ndeleted_at IS NULL\n-- @end\n--name: Broken :one\n-- SELECT 1;\n");
+        assert!(
+            report.contains("SC-PRV10"),
+            "a fragment file whose query annotation is mistyped must still be SC-PRV10:\n{report}"
+        );
+    }
+
+    #[test]
+    fn run_check_refuses_unannotated_sql_in_a_fragment_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("schema.sql"),
+            "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("queries.sql"),
+            "-- @fragment live\ndeleted_at IS NULL\n-- @end\nSELECT 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("scythe.toml"),
+            concat!(
+                "[scythe]\nversion = \"1\"\n\n",
+                "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\n",
+                "schema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n",
+                "[[sql.gen]]\nbackend = \"rust-sqlx\"\noutput = \"generated\"\n",
+            ),
+        )
+        .unwrap();
+        let error = run_check(RunCheckOpts {
+            config_path: dir.path().join("scythe.toml").to_string_lossy().into_owned(),
+            database_url: None,
+            format: "json".to_string(),
+            output: None,
+            exit_zero: true,
+        })
+        .expect_err("unannotated SQL in a fragment file must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("has SQL content with no `-- name:` / `-- @name` annotation"),
+            "{error}"
         );
     }
 
@@ -8245,9 +8400,93 @@ backend = \"rust-sqlx\"
             ("./json", "billing/invoices.ts", "../json"),
             ("./json", "a/b/c.ts", "../../json"),
             ("@app/types", "billing/invoices.ts", "@app/types"),
+            (".", "billing/invoices.ts", ".."),
+            (".", "a/b/c.ts", "../.."),
+            ("..", "billing/invoices.ts", "../.."),
+            (".", "queries.ts", "."),
+            ("/abs/types", "billing/invoices.ts", "/abs/types"),
         ] {
             assert_eq!(json_types_specifier(specifier, Path::new(module)), expected, "{module}");
         }
+    }
+
+    #[test]
+    fn options_fingerprint_ignores_whitespace_around_the_json_types_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let fingerprint = |value: &str| {
+            let target = ResolvedGenTarget {
+                options: std::collections::HashMap::from([(JSON_TYPES_IMPORT_OPTION.to_string(), value.to_string())]),
+                ..target_with_json_types_import(None)
+            };
+            resolve_options_fingerprint(&target, dir.path()).unwrap()
+        };
+
+        assert_eq!(fingerprint(" ../types/json "), fingerprint("../types/json"));
+        assert_ne!(fingerprint("../types/json"), fingerprint("../types/other"));
+    }
+
+    fn json_typed_query(type_name: &str) -> AnalyzedQuery {
+        AnalyzedQuery::build(|q| {
+            q.name = "GetUser".to_string();
+            q.params = vec![scythe_core::analyzer::AnalyzedParam {
+                name: "payload".to_string(),
+                neutral_type: format!("json_typed<{type_name}>"),
+                position: 1,
+                ..Default::default()
+            }];
+        })
+    }
+
+    #[test]
+    fn with_json_types_reports_the_module_of_a_colliding_type() {
+        let backend = get_backend("typescript-pg", "postgresql").unwrap();
+
+        let err = with_json_types(
+            "export enum Status {}\n".to_string(),
+            Some("./json"),
+            Path::new("billing/invoices.ts"),
+            &[json_typed_query("Status")],
+            backend.manifest(),
+            false,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.starts_with("module 'billing/invoices.ts': the @json type 'Status'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn shared_module_skips_a_json_type_it_declares_itself_instead_of_colliding() {
+        let backend = get_backend("typescript-pg", "postgresql").unwrap();
+        let queries = [json_typed_query("Status"), json_typed_query("Payload")];
+        let body = "export enum Status {}\nexport type Holder = Payload;\n";
+
+        let shared = with_json_types(
+            body.to_string(),
+            Some("./json"),
+            Path::new("_common.ts"),
+            &queries,
+            backend.manifest(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            shared,
+            "import type { Payload } from \"./json\";\n\nexport enum Status {}\nexport type Holder = Payload;\n"
+        );
+
+        let per_file = with_json_types(
+            body.to_string(),
+            Some("./json"),
+            Path::new("users.ts"),
+            &queries,
+            backend.manifest(),
+            false,
+        )
+        .unwrap_err();
+        assert!(per_file.contains("the @json type 'Status'"), "{per_file}");
     }
 
     #[test]
@@ -8564,22 +8803,29 @@ output = "src/generated"
     }
 
     #[test]
-    fn drift_ignores_scythes_migration_history_table_in_any_schema() {
-        let ignore = ignoring_migration_history(&scythe_inspect::IgnoreObjects::default());
-        assert!(ignore.matches("scythe_schema_migrations"));
-        assert!(ignore.matches("public.scythe_schema_migrations"));
-        assert!(ignore.matches("ops.scythe_schema_migrations"));
-        assert!(!ignore.matches("users"));
-        assert!(!ignore.matches("schema_migrations"));
-    }
-
-    #[test]
-    fn drift_keeps_the_configured_ignore_objects_next_to_the_history_table() {
-        let configured = scythe_inspect::IgnoreObjects::new(&["other_tool_*"]).unwrap();
-        let ignore = ignoring_migration_history(&configured);
-        assert!(ignore.matches("other_tool_jobs"));
-        assert!(ignore.matches("scythe_schema_migrations"));
-        assert!(!ignore.matches("users"));
+    fn ignored_objects_notice_names_what_the_drift_check_left_out() {
+        let history_only = "Ignored 1 database object(s) matching scythe's migration history table.";
+        let configured =
+            "Ignored 0 database object(s) matching [check] ignore_objects or scythe's migration history table.";
+        let cases = [
+            (false, 0, None),
+            (false, 1, Some(history_only)),
+            (true, 0, Some(configured)),
+            (
+                true,
+                3,
+                Some(
+                    "Ignored 3 database object(s) matching [check] ignore_objects or scythe's migration history table.",
+                ),
+            ),
+        ];
+        for (is_configured, ignored, expected) in cases {
+            assert_eq!(
+                ignored_objects_notice(is_configured, ignored).as_deref(),
+                expected,
+                "configured={is_configured} ignored={ignored}"
+            );
+        }
     }
 
     #[test]

@@ -47,7 +47,9 @@ enum Commands {
     },
     /// Apply and track database migrations (`apply`, `status`, `baseline`,
     /// `verify`), or convert a sqlc project: `scythe migrate [SQLC_CONFIG]`
-    /// migrates from sqlc to scythe format.
+    /// migrates from sqlc to scythe format. PostgreSQL TLS follows the URL's
+    /// `sslmode` and `sslrootcert`; `status --check` exits 3 when a file is
+    /// pending or changed.
     #[command(args_conflicts_with_subcommands = true)]
     Migrate {
         #[command(subcommand)]
@@ -333,7 +335,8 @@ impl MigrateTarget {
 /// Database migration runner for PostgreSQL, MySQL/MariaDB and SQLite.
 /// Migration files are the `schema` globs of a `[[sql]]` block; each file's
 /// name is its version. Exits 2 when an applied file changed after it was
-/// applied. Connects to PostgreSQL without TLS.
+/// applied; `status --check` exits 3 when a file is pending or changed.
+/// PostgreSQL TLS follows the URL's `sslmode` and `sslrootcert`.
 #[derive(Subcommand)]
 enum MigrateCommand {
     /// Run pending migration files, one transaction per file. A file with a

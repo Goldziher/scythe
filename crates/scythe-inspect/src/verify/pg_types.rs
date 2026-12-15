@@ -218,6 +218,10 @@ mod tests {
             "array<array<nullable<string>>>",
             "array<array<string>>"
         ));
+        assert!(types_are_compatible(
+            "array<array<nullable<int32>>>",
+            "array<array<int32>>"
+        ));
     }
 
     #[test]
@@ -225,6 +229,10 @@ mod tests {
         assert!(!types_are_compatible("array<nullable<int32>>", "array<string>"));
         assert!(!types_are_compatible("array<nullable<int32>>", "int32"));
         assert!(!types_are_compatible("array<array<nullable<int32>>>", "array<int32>"));
+        assert!(!types_are_compatible(
+            "array<nullable<int32>>",
+            "array<nullable<string>>"
+        ));
     }
 
     #[test]
@@ -362,6 +370,31 @@ mod tests {
         assert!(!types_are_compatible("bool", "int32"));
         assert!(!types_are_compatible("date", "datetime"));
         assert!(!types_are_compatible("string", "array<string>"));
+    }
+
+    #[test]
+    fn nullable_array_elements_still_match_a_schema_qualified_enum_element() {
+        assert!(types_are_compatible(
+            "array<nullable<enum::public.mood>>",
+            "array<enum::mood>"
+        ));
+    }
+
+    #[test]
+    fn json_typed_array_elements_are_compared_exactly() {
+        assert!(types_are_compatible(
+            "array<json_typed<EventData>>",
+            "array<json_typed<EventData>>"
+        ));
+        assert!(!types_are_compatible("array<json_typed<EventData>>", "array<json>"));
+    }
+
+    #[test]
+    fn regression_guard_a_nested_json_aggregate_with_nullable_elements_is_still_a_json_column() {
+        assert!(types_are_compatible(
+            "json_nested<array<nullable<__nested__0>>>",
+            "json"
+        ));
     }
 
     #[test]

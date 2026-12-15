@@ -194,6 +194,13 @@ pub(crate) fn strip_down_section(sql: &str, options: LexOptions) -> Cow<'_, str>
     }
 }
 
+/// `sql` as the plain schema reader sees it: a leading byte order mark blanked
+/// and the file cut at its first dbmate or goose down marker line (see
+/// [`Catalog::from_ddl_with_dialect`](crate::catalog::Catalog::from_ddl_with_dialect)).
+pub fn without_down_section<'a>(sql: &'a str, dialect: &SqlDialect) -> Cow<'a, str> {
+    strip_down_section(sql, LexOptions::for_dialect(dialect))
+}
+
 /// The up section of a single-file `format` migration, as the whole file with
 /// everything outside the section (the markers included) blanked: every such
 /// byte becomes a space and every `\n` stays. Byte offsets and line numbers of
@@ -371,6 +378,30 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(strip_down_section(input, POSTGRES), expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn should_cut_the_down_section_for_every_dialect_through_the_public_reader() {
+        let down = "-- migrate:up\nCREATE TABLE t (id int);\n-- migrate:down\nDROP TABLE t;\n";
+        let kept = "-- migrate:up\nCREATE TABLE t (id int);\n";
+        for dialect in [
+            SqlDialect::PostgreSQL,
+            SqlDialect::MySQL,
+            SqlDialect::SQLite,
+            SqlDialect::MsSql,
+        ] {
+            assert_eq!(without_down_section(down, &dialect), kept, "{dialect:?}");
+        }
+        let bom = format!("\u{FEFF}{down}");
+        assert_eq!(
+            without_down_section(&bom, &SqlDialect::PostgreSQL),
+            format!("   {kept}")
+        );
+        let plain = "CREATE TABLE t (id int);\n";
+        assert!(matches!(
+            without_down_section(plain, &SqlDialect::PostgreSQL),
+            Cow::Borrowed(text) if text == plain
+        ));
     }
 
     #[test]

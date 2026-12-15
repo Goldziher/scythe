@@ -5,6 +5,7 @@ use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
 use sqlparser::tokenizer::Span;
 
 use crate::errors::{ErrorCode, ScytheError};
+use crate::parser::JSON_TYPED_PREFIX;
 
 use super::helpers::*;
 use super::literal_input::input_error;
@@ -270,6 +271,18 @@ impl<'a> Analyzer<'a> {
                 | BinaryOperator::HashArrow
                 | BinaryOperator::HashLongArrow => {
                     self.collect_json_accessor_params(left, right, op, scope);
+                }
+                BinaryOperator::Question
+                | BinaryOperator::QuestionPipe
+                | BinaryOperator::QuestionAnd
+                | BinaryOperator::AtArrow
+                | BinaryOperator::ArrowAt
+                | BinaryOperator::AtQuestion
+                | BinaryOperator::AtAt => {
+                    // Inferring the predicate binds its operands (see `infer_expr_type`).
+                    self.infer_expr_type(expr, scope);
+                    self.collect_params_from_where(left, scope);
+                    self.collect_params_from_where(right, scope);
                 }
                 _ => {
                     self.collect_params_from_where(left, scope);
@@ -571,6 +584,43 @@ impl<'a> Analyzer<'a> {
         self.collect_named_param(right, neutral_type, Some(name), false);
         self.collect_params_from_where(left, scope);
         self.collect_params_from_where(right, scope);
+    }
+
+    /// Type the placeholders of a jsonb predicate operator from its signature:
+    /// `?` takes a text key, `?|` and `?&` a text array, `@>` and `<@` a
+    /// jsonb (or array) value of the opposite operand's type, `@?` and `@@` a
+    /// jsonpath, bound as text.
+    ///
+    /// Only an operand that is a placeholder, a cast of one or a parenthesized
+    /// one is bound: a placeholder inside a function call is typed by the call.
+    /// `@>` and `<@` also work on ranges, hstore, ltree and geometric types, so
+    /// a placeholder opposite an operand that is neither json nor an array is
+    /// left for a cast or `@type` to type.
+    pub(super) fn bind_jsonb_predicate_params(
+        &mut self,
+        op: &BinaryOperator,
+        (left, left_ti): (&Expr, &TypeInfo),
+        (right, right_ti): (&Expr, &TypeInfo),
+    ) {
+        let bind = |analyzer: &mut Self, operand: &Expr, neutral_type: &str, name: &str| {
+            if is_placeholder_operand(operand) {
+                analyzer.collect_param_from_expr_with_type(operand, neutral_type, name);
+            }
+        };
+        match op {
+            BinaryOperator::Question => bind(self, right, "string", "key"),
+            BinaryOperator::QuestionPipe | BinaryOperator::QuestionAnd => bind(self, right, "array<string>", "keys"),
+            BinaryOperator::AtArrow | BinaryOperator::ArrowAt => {
+                if let Some(containment) = containment_type(left_ti) {
+                    bind(self, right, &containment, "value");
+                }
+                if let Some(containment) = containment_type(right_ti) {
+                    bind(self, left, &containment, "value");
+                }
+            }
+            BinaryOperator::AtQuestion | BinaryOperator::AtAt => bind(self, right, "string", "path"),
+            _ => {}
+        }
     }
 
     /// Bind the placeholders of an `IN (...)` list to the tested column.
@@ -913,6 +963,29 @@ impl<'a> Analyzer<'a> {
             }
             _ => {}
         }
+    }
+}
+
+/// Whether `expr` is a placeholder, possibly cast or parenthesized.
+fn is_placeholder_operand(expr: &Expr) -> bool {
+    match strip_nesting(expr) {
+        Expr::Cast { expr: inner, .. } => is_placeholder_operand(inner),
+        Expr::Value(vws) => value_is_placeholder(vws).is_some(),
+        _ => false,
+    }
+}
+
+/// The type a placeholder takes opposite `operand` of a containment operator
+/// (`@>`, `<@`): the array itself, or jsonb opposite a json value; `None` for
+/// any other operand, whose containment semantics are its own.
+fn containment_type(operand: &TypeInfo) -> Option<String> {
+    let neutral_type = operand.neutral_type.as_str();
+    if neutral_type.starts_with("array<") {
+        Some(neutral_type.to_string())
+    } else if matches!(neutral_type, "json" | "json_array") || neutral_type.starts_with(JSON_TYPED_PREFIX) {
+        Some("json".to_string())
+    } else {
+        None
     }
 }
 

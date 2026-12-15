@@ -290,7 +290,10 @@ fn drop_index_concurrently_outside_a_transaction_is_an_unanalysed_statement_not_
         assert!(lines_of(&findings, rule).is_empty(), "{rule}: {findings:?}");
     }
     let without_timeout = audit_json("DROP INDEX CONCURRENTLY orders_status_idx;\n", None);
-    assert_eq!(lines_of(&without_timeout, "SC-MIG20"), vec![1], "{without_timeout:?}");
+    assert!(
+        lines_of(&without_timeout, "SC-MIG20").is_empty(),
+        "SHARE UPDATE EXCLUSIVE holds up no read or write: {without_timeout:?}"
+    );
     assert!(lines_of(&without_timeout, "SC-PARSE01").is_empty());
 }
 

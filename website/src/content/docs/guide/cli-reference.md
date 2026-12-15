@@ -148,7 +148,7 @@ file is next regenerated.
 | `SC-PRV07` | Warn | The target could not be verified: its backend/engine pair does not construct, or its artifact could not be read for a reason other than not existing |
 | `SC-PRV08` | Error | The artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | Error | A `[[sql.gen]]` target could not be constructed -- the same checks `scythe generate` performs before writing anything (unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, output path escaping the project root) |
-| `SC-PRV10` | Error | A query file has content but produced zero `-- name:` / `-- @name` query blocks and defines no `-- @fragment` -- nothing in it was checked |
+| `SC-PRV10` | Error | A query file has content but produced zero `-- name:` / `-- @name` query blocks and is not a fragment library (a file of `-- @fragment` definitions, blank lines and plain comments) -- nothing in it was checked |
 | `SC-PRV11` | Error | The artifact was generated with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |
 
 `SC-PRV02` defaults to `Warn`, not `Error`: a scythe release is not a defect in your project, and
@@ -235,8 +235,8 @@ never declares — a migration ledger (`schema_migrations`, `_sqlx_migrations`),
 bookkeeping, a colleague's scratch table. Defaulting it to `Error` would fail the first run against
 a production database and teach users to never pass `--database-url`. Every other rule describes the
 DDL promising something the database does not deliver, which breaks generated code, so it errors.
-scythe's own migration history table (`scythe_schema_migrations`) is never reported; a history table with
-another name (`migrate --table`) needs an `ignore_objects` entry.
+scythe's own migration history table (`scythe_schema_migrations`, in any schema) is never reported; a history table
+with another name (`migrate --table`) needs an `ignore_objects` entry. A table that a `schema_external` file declares counts as declared, so it is reported by `SC-DRF01` as missing when the live database lacks it; list it in `ignore_objects` if the database does not always have it.
 
 Configure drift severities the same way as provenance:
 
@@ -364,7 +364,7 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 | `--allow-out-of-order` | false | `apply` and `verify`: accept a pending file that sorts before the latest applied one; `baseline --from`: accept a gap in the imported history (the gap files stay pending, so `apply` and `verify` need the flag too) |
 | `--format <FORMAT>` | `human` | `status` only: `human` or `json` |
 | `--check` | false | `status` only: after printing, exit 3 when a file is pending or changed or a recorded version has no file |
-| `--from <TOOL[=TABLE]>` | (none) | `baseline` only, PostgreSQL only: import another tool's history (`node-pg-migrate`, or `node-pg-migrate=schema.table` for a table other than `pgmigrations`); a recorded name matches the file whose name minus `.up.sql` (or else `.sql`) equals it; cannot be combined with `VERSION`; `--dry-run` reads without the lock; stop the other tool first, its lock is not honoured; the history relation must be a table |
+| `--from <TOOL[=TABLE]>` | (none) | `baseline` only, PostgreSQL only: import another tool's history (`node-pg-migrate`, or `node-pg-migrate=schema.table` for a table other than `pgmigrations`); a recorded name matches the file whose name minus `.up.sql` (or else `.sql`) equals it; cannot be combined with `VERSION`; `--dry-run` reads without the lock and refuses a gap too; stop the other tool first, its lock is not honoured; the history relation must be a table |
 | `VERSION` | (every pending file) | `baseline` only: last migration file name to record |
 
 - `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
@@ -425,7 +425,7 @@ Exits with code 2 when any error-severity finding is present (unless `--exit-zer
 
 ### snapshot
 
-Write a live PostgreSQL schema as a deterministic DDL file that can be listed in `schema = [...]`. It is for the objects a project's migrations cannot rebuild: extensions, tables another tool creates at run time, objects infrastructure code creates. The catalog is read directly, so `pg_dump` is not needed, and the output is built for scythe's own schema reader: replaying it gives the catalog the database has.
+Write a live PostgreSQL schema as a deterministic DDL file that can be listed in `schema = [...]`, or in `schema_external = [...]` when the project uses `scythe migrate`, so that `migrate` never applies it. It is for the objects a project's migrations cannot rebuild: extensions, tables another tool creates at run time, objects infrastructure code creates. The catalog is read directly, so `pg_dump` is not needed, and the output is built for scythe's own schema reader: replaying it gives the catalog the database has.
 
 ```bash
 scythe snapshot --database-url postgres://user:pass@host/db --schema public -o schema/external.sql
@@ -460,7 +460,7 @@ What is not written: triggers, rules, policies, grants, ownership, exclusion con
 
 Every name is schema qualified and objects are sorted by name, so the file changes only when the schema does and can be committed and diffed. Run it with `--check` in CI to fail when the database and the committed file drift apart; line endings are ignored in the comparison, and the output shows the first differing line, as expected (database) and actual (file).
 
-The glob syntax and the objects it matches are those of [`[check] ignore_objects`](/scythe/guide/configuration/#check). Each object left out of the file because of what is not selected is reported as a warning on stderr:
+The glob syntax and the objects it matches are those of [`[check] ignore_objects`](/scythe/guide/configuration/#check). As for the drift check, scythe's own migration history table (`scythe_schema_migrations`, in any schema) is never written; a history table with another name (`migrate --table`) needs `--exclude`. Each object left out of the file because of what is not selected is reported as a warning on stderr:
 
 - a foreign key to a table that is left out;
 - a view that reads a left-out object, and any view that reads that view;
@@ -488,9 +488,9 @@ Every command that connects to PostgreSQL (`check --database-url`, `inspect`, `s
 | `verify-ca` | TLS only; the certificate chain must lead to a trusted root |
 | `verify-full` | TLS only; the chain must be trusted and the certificate must name the host |
 
-`verify-ca` and `verify-full` trust the root certificates of `sslrootcert=<path>` (a PEM file), else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; when none exists the connection fails and names these options. `sslrootcert=system` trusts the bundled Mozilla web PKI roots instead, not the operating system store. `require` verifies the chain, without the host name, when `sslrootcert`, `$PGSSLROOTCERT` or `~/.postgresql/root.crt` names a file that exists, and checks nothing otherwise, as libpq does; `disable`, `allow` and `prefer` ignore `sslrootcert`. `sslrootcert=system` is an error with any `sslmode` but `verify-full`, as in libpq 16. In a URL, percent-encode the path (`?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem`).
+`verify-ca` and `verify-full` trust the root certificates of `sslrootcert=<path>` (a PEM file), else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; when none exists the connection fails and names these options. `sslrootcert=system` trusts the bundled Mozilla web PKI roots instead, not the operating system store. `require` verifies the chain, without the host name, when `sslrootcert` or `$PGSSLROOTCERT` names a file or `~/.postgresql/root.crt` exists, and checks nothing otherwise, as libpq does; an explicit `sslrootcert` file that is missing or unreadable is an error naming it (see the differences below); `disable`, `allow` and `prefer` ignore `sslrootcert`. With `sslrootcert=system` and no `sslmode` (in the string or `$PGSSLMODE`) the mode is `verify-full`, as in libpq 16; with any other `sslmode` but `verify-full` it is an error. In a URL, percent-encode the path (`?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem`).
 
-A server error on the encrypted connection is retried in plain text under `prefer` only when the TLS handshake had completed, so a server without TLS sees one login attempt, not two.
+A server error on the encrypted connection is retried in plain text under `prefer` only when the TLS handshake had completed, so a server without TLS sees one login attempt, not two. Where a retry does happen (`allow`, `prefer`) the server sees two login attempts, and a lockout or rate limit counts both. When the retry fails too, the error reports both failures, the first attempt first, so a wrong password is not hidden behind a TLS error.
 
 A host list made only of Unix sockets (`host=/var/run/postgresql`) never uses TLS, whatever the `sslmode`. A socket mixed into a TCP list under `require`, `verify-ca` or `verify-full` fails closed and the next host is tried. Under `prefer`, the plain-text retry follows the error of the last host tried. `verify-full` with a `hostaddr` but no `host` fails, as in libpq, because there is no name to verify; an empty host in a list (`host=,db`, `PGHOST=a,,b`) is an error.
 
@@ -499,6 +499,7 @@ The libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `P
 Differences from libpq:
 
 - Certificates are checked by rustls and `webpki`, which are stricter than OpenSSL. A self-signed certificate with `CA:TRUE` is rejected as a server certificate even when it is the trusted root (`CaUsedAsEndEntity`): use a separate CA and server certificate. Under `verify-full` a certificate with no subject alternative name is rejected: the common name is not consulted.
+- Under `require`, an explicit `sslrootcert` (or `$PGSSLROOTCERT`) file that does not exist fails the connection and names the file; libpq connects without verification there. Only the implicit `~/.postgresql/root.crt` is skipped when absent.
 - `~/.postgresql/root.crt` is looked up in `$HOME`, else `$USERPROFILE`, on every platform; libpq on Windows reads `%APPDATA%\postgresql\root.crt`.
 - Without `PGHOST` and a `host`, `PGDATABASE` connects to `localhost` over TCP; libpq uses its default Unix socket. Set `PGHOST=/var/run/postgresql` (or the socket directory) to use a socket.
 - Client certificates (`sslcert`, `sslkey`), `sslcrl` and `sslpassword` are not supported.
@@ -509,7 +510,7 @@ Differences from libpq:
 |------|---------|
 | 0 | Success |
 | 1 | Operational failure (unreadable config, parse error, I/O error), or a `scythe lint` / `scythe fmt --check` failure |
-| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; a stale file under `scythe snapshot --check`; applied-migration drift, an out-of-order file, `--audit` findings or a refused `baseline --from` from `scythe migrate` |
+| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; a stale file under `scythe snapshot --check`; applied-migration drift, an out-of-order file, `--audit` findings or a refused `baseline --from` from `scythe migrate` (a missing file, a gap or a duplicate name; an engine other than PostgreSQL exits 1) |
 | 3 | `scythe migrate status --check` found a pending or changed file or a recorded version without a file |
 
 `--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `scythe snapshot` and `scythe migrate` have no such flag.

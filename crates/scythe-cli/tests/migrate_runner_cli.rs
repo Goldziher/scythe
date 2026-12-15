@@ -45,6 +45,19 @@ fn help_lists_the_runner_subcommands() {
 }
 
 #[test]
+fn help_describes_tls_and_the_status_check_exit_code() {
+    let assert = scythe().args(["migrate", "--help"]).assert().success();
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+    let flattened = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!flattened.contains("without TLS"), "{stdout}");
+    assert!(
+        flattened.contains("PostgreSQL TLS follows the URL's `sslmode` and `sslrootcert`"),
+        "{stdout}"
+    );
+    assert!(flattened.contains("`status --check` exits 3"), "{stdout}");
+}
+
+#[test]
 fn each_subcommand_has_help() {
     for subcommand in ["apply", "status", "baseline", "verify"] {
         scythe().args(["migrate", subcommand, "--help"]).assert().success();

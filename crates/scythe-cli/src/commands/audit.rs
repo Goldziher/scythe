@@ -1726,7 +1726,14 @@ pub(crate) fn run_security_rules_over_sql(
                 }
                 findings.push(
                     idx,
-                    rule_finding(path, *rule, *severity, violation, stmt_line, file.scope(idx).locks()),
+                    rule_finding(
+                        path,
+                        *rule,
+                        *severity,
+                        violation,
+                        stmt_line,
+                        &file.scope(idx).locks_others_wait_for(),
+                    ),
                 );
             }
         }
@@ -1823,7 +1830,7 @@ impl AuditedFile<'_> {
                     *severity,
                     violation,
                     line,
-                    self.file.scope(index).locks(),
+                    &self.file.scope(index).locks_others_wait_for(),
                 ));
             }
         }

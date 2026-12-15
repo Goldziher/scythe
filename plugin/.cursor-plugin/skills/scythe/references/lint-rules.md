@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:ad676a93db8db1854d1f12440d10466bbf4d7a0575440c3070f3df59f3fe7aa0
-Source-Hash: blake3:c4d7668d458879d7bc626e41d7882c4b25f80ba5b792e69742386fd7ad719915
+Content-Hash: blake3:dbd3585a8f36b3d2410bc8649b72b3a728588c6232342a72ba5d5f93ac136b50
+Source-Hash: blake3:424598599cc064d04325fb82ffcf89a4d798a8063fe37fed13a1692a5b03618a
 Schema-Version: v1
 -->
 
@@ -99,7 +99,7 @@ backend and scythe version. Runs on every `scythe check`, no flag required.
 | `SC-PRV07` | warn | Generation target could not be verified: backend construction or artifact read failed |
 | `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | error | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root |
-| `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
+| `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks and is not a fragment library (a file of `-- @fragment` definitions, blank lines and plain comments) -- nothing in it was checked |
 | `SC-PRV11` | error | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |
 
 ### Schema drift (SC-DRF)
@@ -124,7 +124,8 @@ Compares the committed DDL against a live database catalog. Runs only from
 | `SC-DRF13` | error | Composite field's DDL nullability does not match the live database |
 
 `SC-DRF02` and `SC-DRF09` are the warnings: every migrated database carries a `schema_migrations` or extension
-bookkeeping table the committed DDL never declares.
+bookkeeping table the committed DDL never declares. scythe's own `scythe_schema_migrations` table (in any schema) is never reported;
+a history table with another name needs a `[check] ignore_objects` entry.
 
 ## sqruff Rule Categories
 

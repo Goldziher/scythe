@@ -559,6 +559,21 @@ fn json_findings_of_migration_rules_carry_the_lock_as_properties() {
 }
 
 #[test]
+fn findings_on_a_table_the_file_created_carry_no_lock_properties() {
+    let sql = "CREATE TABLE accounts (id bigint);\nINSERT INTO accounts VALUES (1);\n\
+               ALTER TABLE accounts ADD COLUMN age int NOT NULL;\n";
+    let findings = json_report(sql, "");
+    let finding = findings
+        .iter()
+        .find(|f| f["rule_id"] == "SC-MIG18")
+        .unwrap_or_else(|| panic!("{findings:?}"));
+    assert!(
+        finding.get("properties").and_then(|p| p.get("lock_mode")).is_none(),
+        "{finding}"
+    );
+}
+
+#[test]
 fn json_findings_of_other_rules_carry_no_properties() {
     let findings = json_report("GRANT ALL ON accounts TO PUBLIC;\n", "");
     let finding = findings.iter().find(|f| f["rule_id"] == "SC-SEC02").expect("SC-SEC02");

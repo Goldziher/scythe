@@ -15,7 +15,7 @@
 //! | `CREATE INDEX CONCURRENTLY` | `SHARE UPDATE EXCLUSIVE` |
 //! | `DROP INDEX`, `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER` | `ACCESS EXCLUSIVE` |
 //! | `DROP INDEX CONCURRENTLY` | `SHARE UPDATE EXCLUSIVE` |
-//! | `REINDEX` | `ACCESS EXCLUSIVE` (on the index; `SHARE` on its table) |
+//! | `REINDEX` | `ACCESS EXCLUSIVE` (on the index; `SHARE` on its table, listed for `REINDEX TABLE`) |
 //! | `REINDEX CONCURRENTLY` | `SHARE UPDATE EXCLUSIVE` |
 //! | `REFRESH MATERIALIZED VIEW` | `ACCESS EXCLUSIVE` |
 //! | `REFRESH MATERIALIZED VIEW CONCURRENTLY` | `EXCLUSIVE` |
@@ -26,6 +26,8 @@
 //! | `DROP TRIGGER` | `ACCESS EXCLUSIVE` |
 //! | `ALTER TABLE ... VALIDATE CONSTRAINT` | `SHARE UPDATE EXCLUSIVE` |
 //! | `ALTER TABLE ... ATTACH PARTITION` | `SHARE UPDATE EXCLUSIVE` on the parent, `ACCESS EXCLUSIVE` on the partition |
+//! | `CREATE TABLE ... REFERENCES`, `ADD COLUMN ... REFERENCES` | `SHARE ROW EXCLUSIVE` on the referenced table |
+//! | `CREATE TABLE ... PARTITION OF` | `ACCESS EXCLUSIVE` on the parent |
 //! | `ALTER TABLE ... DETACH PARTITION` | `ACCESS EXCLUSIVE` |
 //! | `ALTER TABLE ... DETACH PARTITION CONCURRENTLY` | `SHARE UPDATE EXCLUSIVE` |
 //! | any other `ALTER TABLE` action | `ACCESS EXCLUSIVE` |
@@ -51,15 +53,15 @@
 use std::collections::BTreeMap;
 
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef, DataType, Expr, Lock, LockTableMode, ObjectName,
-    ObjectType, Statement, TableConstraint,
+    AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable, DataType, Lock,
+    LockTableMode, ObjectName, ObjectType, RefreshMaterializedView, Statement, TableConstraint,
 };
 
 use super::file_context::ObjectKey;
 use super::matchers::volatile_default_table_rewrite::{
-    SERIAL_TYPES, default_of, is_identity, is_null, is_stored_generated,
+    DefaultVolatility, SERIAL_TYPES, default_of, default_volatility, is_identity, is_null, is_stored_generated,
 };
-use super::migration_settings::PgVersion;
+use super::migration_settings::{MigrationSettings, PgVersion};
 use super::registry::MatcherHit;
 
 /// A PostgreSQL table-level lock mode, weakest first.
@@ -118,12 +120,14 @@ impl LockMode {
         }
     }
 
-    /// Whether a request for the lock is worth a `lock_timeout`: `SHARE UPDATE
-    /// EXCLUSIVE` and every stronger mode queue behind a long-running
-    /// transaction that holds a conflicting lock (and, while queued, hold up
-    /// every session whose request conflicts with theirs).
+    /// Whether a request for the lock is worth a `lock_timeout`: `SHARE` and
+    /// every stronger mode conflict with `ROW EXCLUSIVE`, so while the request
+    /// queues behind a long-running transaction it holds up every writer
+    /// (`ACCESS EXCLUSIVE` every reader too). `SHARE UPDATE EXCLUSIVE` conflicts
+    /// only with itself and stronger modes (PostgreSQL manual, "Explicit
+    /// Locking"): waiting for it holds up no query, so it needs no timeout.
     pub fn warrants_lock_timeout(self) -> bool {
-        self >= Self::ShareUpdateExclusive
+        self.blocks_writes()
     }
 }
 
@@ -345,10 +349,30 @@ pub(crate) fn reindex_lock(concurrently: bool, target: LockTarget) -> StatementL
     StatementLock::with_concurrent_form(Shape::Reindex, "REINDEX", concurrently, CONCURRENT_FORM_MODES, target)
 }
 
-/// The locks of the statements the parser reads on a server at `pg_version`,
+/// The lock `REINDEX TABLE [CONCURRENTLY]` takes on the table itself, besides
+/// the one [`reindex_lock`] gives the indexes it rebuilds: `SHARE` (the manual,
+/// `REINDEX`: "Reindexing ... a table ... requires a `SHARE` lock on the
+/// table"), or `SHARE UPDATE EXCLUSIVE` with `CONCURRENTLY`.
+pub(crate) fn reindex_table_lock(concurrently: bool, table: LockTarget) -> StatementLock {
+    StatementLock {
+        concurrently,
+        ..StatementLock::other(
+            "REINDEX (table)",
+            if concurrently {
+                LockMode::ShareUpdateExclusive
+            } else {
+                LockMode::Share
+            },
+            table,
+        )
+    }
+}
+
+/// The locks of the statements the parser reads on a server configured by
+/// `settings` (its `pg_version` and `stable_functions`),
 /// `[]` for a statement the table does not know. A statement that takes a lock
 /// on several tables (a `TRUNCATE` of two, a foreign key) has one entry for each.
-pub fn locks_of(stmt: &Statement, pg_version: PgVersion) -> Vec<StatementLock> {
+pub fn locks_of(stmt: &Statement, settings: &MigrationSettings) -> Vec<StatementLock> {
     match stmt {
         Statement::CreateIndex(index) => LockTarget::relation(&index.table_name)
             .map(|table| {
@@ -370,19 +394,9 @@ pub fn locks_of(stmt: &Statement, pg_version: PgVersion) -> Vec<StatementLock> {
             .map(|table| StatementLock::other("TRUNCATE", LockMode::AccessExclusive, table))
             .collect(),
         Statement::Lock(lock) => lock_table_locks(lock),
-        Statement::RefreshMaterializedView(refresh) => LockTarget::relation(&refresh.name)
-            .map(|view| {
-                StatementLock::with_concurrent_form(
-                    Shape::RefreshMaterializedView,
-                    "REFRESH MATERIALIZED VIEW",
-                    refresh.concurrently,
-                    REFRESH_MODES,
-                    view,
-                )
-            })
-            .into_iter()
-            .collect(),
-        Statement::AlterTable(alter) => alter_table_locks(alter, pg_version),
+        Statement::RefreshMaterializedView(refresh) => refresh_locks(refresh),
+        Statement::AlterTable(alter) => alter_table_locks(alter, settings),
+        Statement::CreateTable(create) => create_table_locks(create),
         Statement::CreateTrigger(trigger) => LockTarget::relation(&trigger.table_name)
             .map(|table| StatementLock::other("CREATE TRIGGER", LockMode::ShareRowExclusive, table))
             .into_iter()
@@ -396,6 +410,29 @@ pub fn locks_of(stmt: &Statement, pg_version: PgVersion) -> Vec<StatementLock> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+// `REFRESH ... WITH NO DATA` empties the view and cannot be `CONCURRENTLY`
+// (PostgreSQL rejects the combination), so it has no safer form to ask for and
+// is not the shape SC-MIG30 reports.
+fn refresh_locks(refresh: &RefreshMaterializedView) -> Vec<StatementLock> {
+    let Some(view) = LockTarget::relation(&refresh.name) else {
+        return Vec::new();
+    };
+    if refresh.with_data == Some(false) {
+        return vec![StatementLock::other(
+            "REFRESH MATERIALIZED VIEW ... WITH NO DATA",
+            LockMode::AccessExclusive,
+            view,
+        )];
+    }
+    vec![StatementLock::with_concurrent_form(
+        Shape::RefreshMaterializedView,
+        "REFRESH MATERIALIZED VIEW",
+        refresh.concurrently,
+        REFRESH_MODES,
+        view,
+    )]
 }
 
 fn drop_locks(object_type: &ObjectType, names: &[ObjectName]) -> Vec<StatementLock> {
@@ -434,14 +471,66 @@ fn lock_table_locks(lock: &Lock) -> Vec<StatementLock> {
         .collect()
 }
 
-fn alter_table_locks(alter: &AlterTable, pg_version: PgVersion) -> Vec<StatementLock> {
+/// What `CREATE TABLE` locks besides the table it creates: each table a
+/// foreign key references (`SHARE ROW EXCLUSIVE`, as for `ADD FOREIGN KEY`),
+/// and the parent of `PARTITION OF`. The manual's partition maintenance notes
+/// say `CREATE TABLE ... PARTITION OF` takes `ACCESS EXCLUSIVE` on the parent
+/// (unlike `ATTACH PARTITION`, which takes `SHARE UPDATE EXCLUSIVE`), whatever
+/// the server version.
+fn create_table_locks(create: &CreateTable) -> Vec<StatementLock> {
+    let created = LockTarget::relation(&create.name);
+    let column_keys = create
+        .columns
+        .iter()
+        .flat_map(|column| column.options.iter())
+        .filter_map(|option| match &option.option {
+            ColumnOption::ForeignKey(foreign_key) => Some(foreign_key),
+            _ => None,
+        });
+    let table_keys = create.constraints.iter().filter_map(|constraint| match constraint {
+        TableConstraint::ForeignKey(foreign_key) => Some(foreign_key),
+        _ => None,
+    });
+    let referenced = column_keys
+        .chain(table_keys)
+        .filter_map(|foreign_key| LockTarget::relation(&foreign_key.foreign_table))
+        .filter(|target| Some(target) != created.as_ref())
+        .map(|target| StatementLock::other("CREATE TABLE ... REFERENCES", LockMode::ShareRowExclusive, target));
+    let parent = create
+        .partition_of
+        .as_ref()
+        .and_then(LockTarget::relation)
+        .map(|parent| StatementLock::other("CREATE TABLE ... PARTITION OF", LockMode::AccessExclusive, parent));
+    parent.into_iter().chain(referenced).collect()
+}
+
+/// The `SHARE ROW EXCLUSIVE` locks of the tables the foreign keys written in
+/// the definition of `column` reference.
+fn column_foreign_key_locks(column: &ColumnDef) -> impl Iterator<Item = StatementLock> + '_ {
+    column
+        .options
+        .iter()
+        .filter_map(|option| match &option.option {
+            ColumnOption::ForeignKey(foreign_key) => LockTarget::relation(&foreign_key.foreign_table),
+            _ => None,
+        })
+        .map(|referenced| {
+            StatementLock::other(
+                "ALTER TABLE ... ADD COLUMN ... REFERENCES (referenced table)",
+                LockMode::ShareRowExclusive,
+                referenced,
+            )
+        })
+}
+
+fn alter_table_locks(alter: &AlterTable, settings: &MigrationSettings) -> Vec<StatementLock> {
     let Some(table) = LockTarget::relation(&alter.name) else {
         return Vec::new();
     };
     alter
         .operations
         .iter()
-        .flat_map(|operation| operation_locks(&table, operation, pg_version))
+        .flat_map(|operation| operation_locks(&table, operation, settings))
         .collect()
 }
 
@@ -458,7 +547,11 @@ pub fn add_constraint_mode(constraint: &TableConstraint) -> LockMode {
 /// The locks of one action of an `ALTER TABLE` of `table`: the actions that
 /// lock a second table, have a `CONCURRENTLY` form or rewrite the table are
 /// read here, the others take the lock [`action_lock`] gives.
-fn operation_locks(table: &LockTarget, operation: &AlterTableOperation, pg_version: PgVersion) -> Vec<StatementLock> {
+fn operation_locks(
+    table: &LockTarget,
+    operation: &AlterTableOperation,
+    settings: &MigrationSettings,
+) -> Vec<StatementLock> {
     use AlterTableOperation as Action;
     match operation {
         // The lock of a storage parameter depends on which one.
@@ -467,7 +560,7 @@ fn operation_locks(table: &LockTarget, operation: &AlterTableOperation, pg_versi
             constraint: constraint @ TableConstraint::ForeignKey(foreign_key),
             ..
         } => foreign_key_locks(table, constraint, &foreign_key.foreign_table),
-        Action::AttachPartitionOf { partition, .. } => attach_partition_locks(table, partition, pg_version),
+        Action::AttachPartitionOf { partition, .. } => attach_partition_locks(table, partition, settings.pg_version),
         Action::DetachPartitionOf { mode, .. } => vec![StatementLock::with_concurrent_form(
             Shape::DetachPartition,
             "ALTER TABLE ... DETACH PARTITION",
@@ -479,10 +572,15 @@ fn operation_locks(table: &LockTarget, operation: &AlterTableOperation, pg_versi
         Action::SetUnlogged => vec![set_logged_lock("ALTER TABLE ... SET UNLOGGED", table)],
         _ => {
             let (name, mode) = action_lock(operation);
-            vec![StatementLock {
-                rewrite: action_rewrite(operation, pg_version),
+            let own = StatementLock {
+                rewrite: action_rewrite(operation, settings),
                 ..StatementLock::other(name, mode, table.clone())
-            }]
+            };
+            let referenced = match operation {
+                Action::AddColumn { column_def, .. } => column_foreign_key_locks(column_def).collect(),
+                _ => Vec::new(),
+            };
+            std::iter::once(own).chain(referenced).collect()
         }
     }
 }
@@ -516,12 +614,12 @@ fn action_lock(operation: &AlterTableOperation) -> (&'static str, LockMode) {
 }
 
 /// Whether an `ALTER TABLE` action that locks only its own table copies the
-/// table on a server at `pg_version`. Every other action edits the catalog, or
+/// table on a server configured by `settings`. Every other action edits the catalog, or
 /// scans.
-fn action_rewrite(operation: &AlterTableOperation, pg_version: PgVersion) -> Rewrite {
+fn action_rewrite(operation: &AlterTableOperation, settings: &MigrationSettings) -> Rewrite {
     use AlterTableOperation as Action;
     match operation {
-        Action::AddColumn { column_def, .. } => add_column_rewrite(column_def, pg_version),
+        Action::AddColumn { column_def, .. } => add_column_rewrite(column_def, settings),
         Action::AlterColumn {
             op: AlterColumnOperation::SetDataType { .. },
             ..
@@ -532,9 +630,11 @@ fn action_rewrite(operation: &AlterTableOperation, pg_version: PgVersion) -> Rew
 
 /// Whether adding `column` copies the table. A stored generated, identity or
 /// `serial` column always does; a default does before PostgreSQL 11, and from
-/// 11 on only when it is not a constant, which the volatility of its functions
-/// decides.
-fn add_column_rewrite(column: &ColumnDef, pg_version: PgVersion) -> Rewrite {
+/// 11 on when it calls a volatile function. The volatility is the one SC-MIG25
+/// reports: a call to a function neither listed volatile nor known `STABLE` or
+/// `IMMUTABLE` leaves it `Depends` (SC-MIG39), and a default without a call
+/// (a literal, literal arithmetic or concatenation) is stored in the catalog.
+fn add_column_rewrite(column: &ColumnDef, settings: &MigrationSettings) -> Rewrite {
     let always = column
         .options
         .iter()
@@ -543,22 +643,16 @@ fn add_column_rewrite(column: &ColumnDef, pg_version: PgVersion) -> Rewrite {
     if always {
         return Rewrite::Always;
     }
-    match default_of(column) {
-        None => Rewrite::Never,
-        Some(expr) if is_null(expr) => Rewrite::Never,
-        Some(_) if !pg_version.at_least(PgVersion::FAST_COLUMN_DEFAULT) => Rewrite::Always,
-        Some(expr) if is_constant(expr) => Rewrite::Never,
-        Some(_) => Rewrite::Depends,
+    let Some(expr) = default_of(column).filter(|expr| !is_null(expr)) else {
+        return Rewrite::Never;
+    };
+    if !settings.pg_version.at_least(PgVersion::FAST_COLUMN_DEFAULT) {
+        return Rewrite::Always;
     }
-}
-
-/// Whether `expr` is a literal, possibly signed or cast: a default PostgreSQL
-/// 11 and later stores in the catalog.
-fn is_constant(expr: &Expr) -> bool {
-    match expr {
-        Expr::Value(_) => true,
-        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } | Expr::Nested(expr) => is_constant(expr),
-        _ => false,
+    match default_volatility(expr, settings) {
+        DefaultVolatility::Volatile => Rewrite::Always,
+        DefaultVolatility::Unknown => Rewrite::Depends,
+        DefaultVolatility::NonVolatile => Rewrite::Never,
     }
 }
 
@@ -607,18 +701,21 @@ mod tests {
     use super::*;
 
     fn locks(sql: &str) -> Vec<StatementLock> {
-        locks_for(sql, PgVersion::DEFAULT)
+        locks_for(sql, &MigrationSettings::new())
     }
 
     fn locks_at(sql: &str, major: u32) -> Vec<StatementLock> {
-        locks_for(sql, PgVersion::new(major).unwrap())
+        locks_for(
+            sql,
+            &MigrationSettings::new().with_pg_version(PgVersion::new(major).unwrap()),
+        )
     }
 
-    fn locks_for(sql: &str, pg_version: PgVersion) -> Vec<StatementLock> {
+    fn locks_for(sql: &str, settings: &MigrationSettings) -> Vec<StatementLock> {
         let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
         statements
             .iter()
-            .flat_map(|statement| locks_of(statement, pg_version))
+            .flat_map(|statement| locks_of(statement, settings))
             .collect()
     }
 
@@ -712,9 +809,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_modes_from_share_update_exclusive_warrant_a_lock_timeout() {
+    fn only_the_modes_that_conflict_with_row_exclusive_warrant_a_lock_timeout() {
         assert!(!LockMode::RowExclusive.warrants_lock_timeout());
-        assert!(LockMode::ShareUpdateExclusive.warrants_lock_timeout());
+        assert!(!LockMode::ShareUpdateExclusive.warrants_lock_timeout());
+        assert!(LockMode::Share.warrants_lock_timeout());
         assert!(LockMode::AccessExclusive.warrants_lock_timeout());
     }
 
@@ -880,6 +978,89 @@ mod tests {
                     "accounts".to_string()
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn create_table_locks_the_tables_its_foreign_keys_reference() {
+        let referenced = |name: &str| {
+            (
+                "CREATE TABLE ... REFERENCES",
+                LockMode::ShareRowExclusive,
+                name.to_string(),
+            )
+        };
+        let cases = [
+            (
+                "CREATE TABLE orders (id bigint, account_id bigint REFERENCES accounts (id))",
+                vec![referenced("accounts")],
+            ),
+            (
+                "CREATE TABLE orders (id bigint, account_id bigint, \
+                 CONSTRAINT orders_account_fk FOREIGN KEY (account_id) REFERENCES public.accounts (id))",
+                vec![referenced("public.accounts")],
+            ),
+            (
+                "CREATE TABLE orders (a bigint REFERENCES accounts (id), b bigint REFERENCES regions (id))",
+                vec![referenced("accounts"), referenced("regions")],
+            ),
+            (
+                "CREATE TABLE tree (id bigint PRIMARY KEY, parent_id bigint REFERENCES tree (id))",
+                vec![],
+            ),
+            ("CREATE TABLE orders (id bigint PRIMARY KEY)", vec![]),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(summary(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn add_column_with_an_inline_foreign_key_also_locks_the_referenced_table() {
+        assert_eq!(
+            summary("ALTER TABLE orders ADD COLUMN account_id bigint REFERENCES accounts (id)"),
+            [
+                (
+                    "ALTER TABLE ... ADD COLUMN",
+                    LockMode::AccessExclusive,
+                    "orders".to_string()
+                ),
+                (
+                    "ALTER TABLE ... ADD COLUMN ... REFERENCES (referenced table)",
+                    LockMode::ShareRowExclusive,
+                    "accounts".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn create_partition_of_locks_the_parent_exclusively() {
+        assert_eq!(
+            summary("CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM (1) TO (2)"),
+            [(
+                "CREATE TABLE ... PARTITION OF",
+                LockMode::AccessExclusive,
+                "events".to_string()
+            )]
+        );
+        for major in [11, 12, 15] {
+            let found = locks_at(
+                "CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM (1) TO (2)",
+                major,
+            );
+            assert_eq!(found[0].mode, LockMode::AccessExclusive, "PostgreSQL {major}");
+        }
+    }
+
+    #[test]
+    fn reindex_table_takes_share_on_the_table_besides_its_indexes() {
+        let found = reindex_table_lock(false, relation("orders"));
+        assert_eq!((found.mode, found.shape), (LockMode::Share, Shape::Other));
+        let concurrent = reindex_table_lock(true, relation("orders"));
+        assert_eq!(
+            (concurrent.mode, concurrent.concurrently),
+            (LockMode::ShareUpdateExclusive, true)
         );
     }
 
@@ -1098,6 +1279,30 @@ mod tests {
             ),
             (
                 "ALTER TABLE accounts ADD COLUMN tier text DEFAULT now()::text",
+                Rewrite::Never,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN tier text DEFAULT lower('FREE')",
+                Rewrite::Never,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN n int DEFAULT 1 + 2 * 3",
+                Rewrite::Never,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN tier text DEFAULT 'a' || 'b'",
+                Rewrite::Never,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN token uuid DEFAULT gen_random_uuid()",
+                Rewrite::Always,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN n double precision DEFAULT random() * 2",
+                Rewrite::Always,
+            ),
+            (
+                "ALTER TABLE accounts ADD COLUMN slug text DEFAULT tenant_slug()",
                 Rewrite::Depends,
             ),
             (
@@ -1139,7 +1344,7 @@ mod tests {
             ),
             (
                 "ALTER TABLE accounts ADD COLUMN at timestamptz DEFAULT clock_timestamp()",
-                [(10, Rewrite::Always), (11, Rewrite::Depends), (15, Rewrite::Depends)],
+                [(10, Rewrite::Always), (11, Rewrite::Always), (15, Rewrite::Always)],
             ),
             (
                 "ALTER TABLE accounts ADD COLUMN seq bigserial",
@@ -1155,6 +1360,32 @@ mod tests {
                 assert_eq!(locks_at(sql, major)[0].rewrite, rewrite, "{sql} on PostgreSQL {major}");
             }
         }
+    }
+
+    #[test]
+    fn refresh_with_no_data_is_not_the_shape_that_has_a_concurrent_form() {
+        let found = locks("REFRESH MATERIALIZED VIEW daily_totals WITH NO DATA");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].shape, Shape::Other);
+        assert_eq!(found[0].mode, LockMode::AccessExclusive);
+        assert_eq!(found[0].operation, "REFRESH MATERIALIZED VIEW ... WITH NO DATA");
+        for sql in [
+            "REFRESH MATERIALIZED VIEW daily_totals",
+            "REFRESH MATERIALIZED VIEW daily_totals WITH DATA",
+        ] {
+            assert_eq!(locks(sql)[0].shape, Shape::RefreshMaterializedView, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_declared_stable_function_does_not_rewrite_the_table() {
+        let sql = "ALTER TABLE accounts ADD COLUMN slug text DEFAULT public.tenant_slug()";
+        assert_eq!(locks(sql)[0].rewrite, Rewrite::Depends);
+        let settings = MigrationSettings {
+            stable_functions: vec!["tenant_slug".to_string()],
+            ..MigrationSettings::new()
+        };
+        assert_eq!(locks_for(sql, &settings)[0].rewrite, Rewrite::Never);
     }
 
     #[test]

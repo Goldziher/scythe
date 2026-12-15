@@ -226,7 +226,7 @@ by default, flags statements that cannot be re-run).
 | SC-MIG17 | ban-drop-not-null | error | `ALTER COLUMN … DROP NOT NULL` — relaxes a contract deployed code may rely on |
 | SC-MIG18 | adding-not-nullable-field | warn | `ADD COLUMN … NOT NULL` without a `DEFAULT` — rewrites rows / breaks deployed writers; not reported on a table created earlier in the same file while it holds no rows (not with `IF NOT EXISTS`, `CREATE TABLE … AS`, or after an `INSERT`, `COPY … FROM`, `UPDATE` or `MERGE` into it, also inside a `WITH` clause) |
 | SC-MIG19 | unsupported-reg-types | error | `reg*` OID columns (other than `regclass`) — blocks `pg_upgrade`, doesn't survive dump/restore |
-| SC-MIG20 | require-lock-timeout | warn | a statement that takes `SHARE UPDATE EXCLUSIVE` or a stronger lock on an existing table (an `ALTER TABLE` action, `CREATE INDEX`, `DROP TABLE`/`INDEX`, `TRUNCATE`, `LOCK TABLE` (not with `NOWAIT`), `CREATE`/`DROP TRIGGER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `VACUUM FULL`, `CLUSTER`, …) with no `SET lock_timeout` in effect — see [Lock levels](#lock-levels). Silent when `[audit.migration] lock_timeout_set_externally = true` ([server settings](#server-settings)) |
+| SC-MIG20 | require-lock-timeout | warn | a statement that takes `SHARE` or a stronger lock on an existing table (an `ALTER TABLE` action, `CREATE INDEX`, `DROP TABLE`/`INDEX`, `TRUNCATE`, `LOCK TABLE` (not with `NOWAIT`), `CREATE`/`DROP TRIGGER`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `VACUUM FULL`, `CLUSTER`, …) with no `SET lock_timeout` in effect — see [Lock levels](#lock-levels). The `CONCURRENTLY` forms and `VALIDATE CONSTRAINT` take only `SHARE UPDATE EXCLUSIVE`, which holds up no read or write, and are not reported. Silent when `[audit.migration] lock_timeout_set_externally = true` ([server settings](#server-settings)) |
 | SC-MIG21 | unnamed-constraint | warn | a `UNIQUE`, `FOREIGN KEY`, `CHECK` or `EXCLUDE` constraint without `CONSTRAINT <name>` in `CREATE TABLE`, `ALTER TABLE … ADD` or `ADD COLUMN`: PostgreSQL derives a `table_col_key` / `_pkey` / `_fkey` / `_check` / `_excl` name (truncated when long, numbered on a collision) that can differ between environments. `PRIMARY KEY` is not in the default `kinds` (PostgreSQL always names it `<table>_pkey`, whatever the columns; add `primary_key` to the rule's `kinds` to report it). `NOT NULL`, `DEFAULT`, an unnamed `UNIQUE` or `PRIMARY KEY` added `USING INDEX`, a `CREATE UNIQUE INDEX` and a temporary table are not reported. The message names the columns the constraint covers |
 | SC-MIG22 | concurrent-ddl-in-transaction | error | `CREATE`/`DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `REINDEX DATABASE`/`SYSTEM`/`SCHEMA`, a bare `CLUSTER`, `VACUUM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `CREATE SUBSCRIPTION` (unless it sets `create_slot = false` or `connect = false`) / `DROP SUBSCRIPTION`, `ALTER SYSTEM`, `ALTER DATABASE … SET TABLESPACE` or `DETACH PARTITION … CONCURRENTLY` inside a transaction block — fails at deploy time |
 | SC-MIG23 | data-change-mixed-with-ddl | warn | an `UPDATE`, `DELETE`, `MERGE` or `INSERT … SELECT` in the transaction that still holds the lock of an `ALTER TABLE`, a non-concurrent `CREATE INDEX`, a `TRUNCATE` or a `LOCK TABLE` in a mode that blocks writers (`SHARE` and stronger; no mode means `ACCESS EXCLUSIVE`) on an existing table — the lock lasts until `COMMIT`, so a slow backfill extends the outage and a failed one rolls the DDL back. Only the first data change after the DDL is reported; `ALTER TABLE` forms that take only `SHARE UPDATE EXCLUSIVE` (`VALIDATE CONSTRAINT`, `ATTACH PARTITION` on the parent, `SET` / `RESET (storage parameter)`, `ALTER COLUMN … SET STATISTICS`, `CLUSTER ON`, `SET WITHOUT CLUSTER`), a `DROP TABLE` (the table is gone, nothing waits on it), a `LOCK TABLE` in a weaker mode, a table created in the file, a seed `INSERT … VALUES` or constant `INSERT … SELECT` without a `FROM` clause, and statements in autocommit are exempt. `ATTACH PARTITION` also locks the attached table (and a default partition) `ACCESS EXCLUSIVE`, so a data change on the attached table after it is reported. Not seen: a `DROP INDEX` lock, data changes made through `DO`, `CALL` or `SELECT fn()`, and tables locked only because a foreign key references them or `CASCADE` reaches them |
@@ -236,7 +236,7 @@ by default, flags statements that cannot be re-run).
 | SC-MIG27 | validate-constraint-in-same-transaction | warn | `VALIDATE CONSTRAINT` in the transaction that added the constraint `NOT VALID` — keeps the add's lock for the whole scan |
 | SC-MIG28 | drop-index-not-concurrent | error | `DROP INDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` on the index's table; an index of a table created earlier in the same file is exempt |
 | SC-MIG29 | reindex-not-concurrent | error | `REINDEX` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` on each rebuilt index (reads that use it wait) and `SHARE` on its table (writes wait); silent with `[audit.migration] pg_version` below 12, which has no `REINDEX CONCURRENTLY` |
-| SC-MIG30 | refresh-matview-not-concurrent | warn | `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` — `ACCESS EXCLUSIVE`, every read of the view waits for the refresh |
+| SC-MIG30 | refresh-matview-not-concurrent | warn | `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY` — `ACCESS EXCLUSIVE`, every read of the view waits for the refresh. `WITH NO DATA` (PostgreSQL rejects it with `CONCURRENTLY`) and a view created earlier in the file are not reported |
 | SC-MIG31 | detach-partition-not-concurrent | warn | `ALTER TABLE … DETACH PARTITION` without `CONCURRENTLY` — `ACCESS EXCLUSIVE` on the partitioned table; silent with `[audit.migration] pg_version` below 14, which has no `DETACH PARTITION CONCURRENTLY` |
 | SC-MIG32 | table-rewriting-maintenance | error | `VACUUM FULL`, `CLUSTER`, `ALTER TABLE … SET TABLESPACE` / `SET LOGGED` / `SET UNLOGGED` (each rewrites the table) and `LOCK TABLE` in `ACCESS EXCLUSIVE` mode (the default) |
 | SC-MIG33 | ban-truncate | warn | `TRUNCATE` without `CASCADE` (SC-MIG08 reports the `CASCADE` form) — removes every row under `ACCESS EXCLUSIVE` and is not MVCC-safe; not reported on a table created earlier in the same file while it holds no rows |
@@ -286,25 +286,29 @@ PostgreSQL manual (Explicit Locking, and the notes of each command). Reads (`ACC
 | `CREATE INDEX` | `SHARE` | writes |
 | `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX … CONCURRENTLY`, `DETACH PARTITION … CONCURRENTLY` | `SHARE UPDATE EXCLUSIVE` | other schema changes |
 | `DROP INDEX`, `DROP TABLE`, `TRUNCATE`, `VACUUM FULL`, `CLUSTER`, `REFRESH MATERIALIZED VIEW`, `DETACH PARTITION` | `ACCESS EXCLUSIVE` | reads and writes |
-| `REINDEX` | `ACCESS EXCLUSIVE` on the index, `SHARE` on its table | reads that use the index, writes |
+| `REINDEX` | `ACCESS EXCLUSIVE` on the index, `SHARE` on its table (`REINDEX TABLE` lists both) | reads that use the index, writes |
 | `REFRESH MATERIALIZED VIEW CONCURRENTLY` | `EXCLUSIVE` | writes |
 | `LOCK TABLE` | the mode it names, `ACCESS EXCLUSIVE` without one | as the mode |
 | `ALTER TABLE … ADD FOREIGN KEY`, `ENABLE`/`DISABLE TRIGGER`, `CREATE TRIGGER` | `SHARE ROW EXCLUSIVE` (the foreign key also on the referenced table) | writes |
 | `DROP TRIGGER` | `ACCESS EXCLUSIVE` | reads and writes |
 | `ALTER TABLE … VALIDATE CONSTRAINT` | `SHARE UPDATE EXCLUSIVE` | other schema changes |
 | `ALTER TABLE … ATTACH PARTITION` | `SHARE UPDATE EXCLUSIVE` on the parent, `ACCESS EXCLUSIVE` on the partition | other schema changes, the partition |
+| `CREATE TABLE … REFERENCES`, `ALTER TABLE … ADD COLUMN … REFERENCES` | `SHARE ROW EXCLUSIVE` on the referenced table (`ADD COLUMN` also `ACCESS EXCLUSIVE` on its own) | writes to the referenced table |
+| `CREATE TABLE … PARTITION OF` | `ACCESS EXCLUSIVE` on the parent | reads and writes of the parent |
 | any other `ALTER TABLE` action (`ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN`, `ADD CONSTRAINT`, `RENAME`, `SET LOGGED`, …) | `ACCESS EXCLUSIVE` | reads and writes |
 
 `VACUUM FULL`, `CLUSTER`, `SET TABLESPACE`, `SET LOGGED` and `SET UNLOGGED` rewrite the table
 (SC-MIG32). `LOCK TABLE … NOWAIT` never waits, so SC-MIG20 does not report it, while SC-MIG32 still does:
-it holds the lock until the transaction ends. Storage-parameter changes
+it holds the lock until the transaction ends. `DROP INDEX a, b` is one lock, and one SC-MIG28 finding, per index; an index the file created on a table it also created is exempt, but an index behind a `PRIMARY KEY` or `UNIQUE` constraint of a table the file did not create cannot be told from a plain one, so `DROP INDEX` of it is reported. Storage-parameter changes
 (`SET (…)`), `ANALYZE` and `VACUUM` without `FULL` are not modelled and never reported. The table describes
 PostgreSQL 12 and later; with `[audit.migration] pg_version` below 12, `ATTACH PARTITION` is `ACCESS EXCLUSIVE` on the
 parent.
 
 SC-MIG20 fires on the first statement of a transaction (or, outside one, of a session) that takes
-`SHARE UPDATE EXCLUSIVE` or a stronger lock on a table the file did not create, when no `lock_timeout` is in
-effect there. `SET lock_timeout` and `set_config('lock_timeout', …, false)` last for the session, `SET LOCAL`
+`SHARE` or a stronger lock (every mode that conflicts with `ROW EXCLUSIVE`, so a queued request holds up the
+writers) on a table the file did not create, when no `lock_timeout` is in effect there. `SHARE UPDATE EXCLUSIVE`
+conflicts only with itself and stronger modes, so statements that take only it (`CREATE INDEX CONCURRENTLY`,
+`VALIDATE CONSTRAINT`) are not reported. `SET lock_timeout` and `set_config('lock_timeout', …, false)` last for the session, `SET LOCAL`
 for its transaction, `RESET`/`DEFAULT` take the timeout back, a rollback undoes a timeout set in the rolled
 back span, and `0` (in any unit) means no timeout. Code the audit does not follow (a `DO` block whose code
 names `lock_timeout`, `set_config` or `EXECUTE`, a `CALL`, a `set_config('lock_timeout', …)` call with a
@@ -471,7 +475,7 @@ the transaction state, but it may have changed the `search_path` (see *Unknown `
   a block of another dialect than `--dialect` prints a warning naming both.
   Without a config or a schema the catalog is empty and the table's columns are unknown, so SC-MIG26
   cannot tell whether a literal is bound to the enum and stays silent for a table created in an earlier
-  file. A configured schema glob that matches no file is an error. A table created with `(LIKE source)` has the
+  file. A configured schema glob that matches no file is an error, and so is a `schema_external` glob that matches no file; its files join the catalog before `schema`, as plain SQL, but are not audited as migrations. A table created with `(LIKE source)` has the
   columns `source` had then, also after the table or `source` is renamed or moved, and one created with
   `PARTITION OF parent` has the columns `parent` has, following `parent` through a rename or move the
   file makes (if `parent` is not a table the file created, a rename or move of it leaves the partition's

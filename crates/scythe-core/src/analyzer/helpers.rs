@@ -518,13 +518,14 @@ pub(super) fn comparison_param_name(col_side: &Expr, param_side: &Expr, op: Opti
         let col_name = expr_name(col_side)?;
         return Some(derive_param_name_from_comparison(&col_name, col_side, param_side, op));
     };
-    let func_name = object_name_to_string(&func.name).to_lowercase();
-    if is_aggregate_function_name(&func_name) {
+    let qualified_name = object_name_to_string(&func.name).to_lowercase();
+    let func_name = builtin_function_name(&qualified_name);
+    if is_aggregate_function_name(func_name) {
         let is_bound = matches!(
             op,
             Some(BinaryOperator::Gt | BinaryOperator::GtEq | BinaryOperator::Lt | BinaryOperator::LtEq)
         );
-        return is_bound.then(|| derive_param_name_from_comparison(&func_name, col_side, param_side, op));
+        return is_bound.then(|| derive_param_name_from_comparison(func_name, col_side, param_side, op));
     }
     single_column_argument_name(func)
 }
@@ -956,6 +957,12 @@ pub fn neutral_to_sql_label(neutral: &str) -> &str {
     }
 }
 
+/// The name of a built-in function without its `pg_catalog.` qualifier, which names the same
+/// function (`pg_catalog.count` is `count`). Any other qualifier is kept: it names a user function.
+pub(super) fn builtin_function_name(name: &str) -> &str {
+    name.strip_prefix("pg_catalog.").unwrap_or(name)
+}
+
 /// The aggregate function names `infer_function_type` (in `expressions.rs`)
 /// assigns dedicated nullability rules to. `COUNT` never returns NULL (it
 /// yields `0` over an empty set); every other name here is already given
@@ -964,7 +971,7 @@ pub fn neutral_to_sql_label(neutral: &str) -> &str {
 /// `SUM`/`AVG`/`MIN`/`MAX`/... of zero rows is NULL).
 pub(super) fn is_aggregate_function_name(name: &str) -> bool {
     matches!(
-        name,
+        builtin_function_name(name),
         "count"
             | "sum"
             | "avg"
@@ -979,6 +986,17 @@ pub(super) fn is_aggregate_function_name(name: &str) -> bool {
             | "jsonb_agg"
             | "json_object_agg"
             | "jsonb_object_agg"
+    )
+}
+
+/// Whether `expr` is the literal `false`, possibly parenthesized.
+pub(super) fn is_false_literal(expr: &Expr) -> bool {
+    matches!(
+        unwrap_nested(expr),
+        Expr::Value(ast::ValueWithSpan {
+            value: Value::Boolean(false),
+            ..
+        })
     )
 }
 

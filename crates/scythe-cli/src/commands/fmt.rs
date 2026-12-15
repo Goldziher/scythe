@@ -238,8 +238,6 @@ struct MinSqlConfig {
     queries: Vec<String>,
     #[serde(default)]
     schema: Vec<String>,
-    #[serde(default)]
-    schema_external: Vec<String>,
 }
 
 fn parse_min_config(config_str: &str, config_path: &str) -> Result<MinConfig, String> {
@@ -274,11 +272,6 @@ fn resolve_files_from_config(config_path: &str) -> Result<ResolvedConfig, Box<dy
             &sql_config.schema,
             base_dir,
             &format!("[{label}] schema"),
-        )?);
-        all_files.extend(resolve_globs(
-            &sql_config.schema_external,
-            base_dir,
-            &format!("[{label}] schema_external"),
         )?);
     }
 

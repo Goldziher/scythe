@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:50a971863c1b7380a263b66b015dddef9428ff4dd24bfb11be4207f1a56a5acc
-Source-Hash: blake3:c4d7668d458879d7bc626e41d7882c4b25f80ba5b792e69742386fd7ad719915
+Content-Hash: blake3:dc6ffca5f4250359702126594af3502c4ac3119a931b450354e54c5527b7602e
+Source-Hash: blake3:424598599cc064d04325fb82ffcf89a4d798a8063fe37fed13a1692a5b03618a
 Schema-Version: v1
 -->
 
@@ -89,7 +89,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--allow-output-escape` | generate | Allow a `[[sql.gen]]` `output` outside the project root |
 | `--check` | fmt | Check without modifying (exit 1 if changes needed) |
 | `--check` | snapshot | Compare the `--output` file with the live schema instead of writing it; exit 2 when stale |
-| `--schema`, `--exclude-schema`, `--exclude`, `--comments` | snapshot | Pick the schemas and objects written (objects matching `[check] ignore_objects` are left out too); `--comments` also writes `COMMENT ON` |
+| `--schema`, `--exclude-schema`, `--exclude`, `--comments` | snapshot | Pick the schemas and objects written (objects matching `[check] ignore_objects`, and scythe's `scythe_schema_migrations` table, are left out too); `--comments` also writes `COMMENT ON` |
 | `--diff` | fmt | Show unified diff of changes |
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
@@ -103,11 +103,12 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--format` | check, lint, audit, inspect | `human` (default), `sarif`, `json`, `github`, `junit`, `gitlab`, `gcc` (alias `compact`); see [Output formats](references/cli-reference.md#output-formats) |
 | `-o, --output` | check, lint, audit, inspect, snapshot | Write findings, or the snapshot DDL, to a file instead of stdout |
 | `--severity` | audit, inspect | Drop findings below `off`, `warn`, or `error` |
+| `--explain-locks` | audit | Print the lock each DDL statement of the explicit PostgreSQL files takes, what it blocks and whether it rewrites the table; runs no rule and rejects `--format` other than human, `--severity`, `--exit-zero` and `--ignore-suppressions` |
 | `--exit-zero` | check, lint, audit, inspect | Exit 0 even when error-severity findings are present |
 | `files...` | lint, fmt, audit | Specific SQL files (if empty, uses config) |
 
 **Exit codes:** 0 clean, **2** on error-severity findings from `check`, `lint`,
-`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), or a refused `migrate baseline --from`, **3** when `migrate status --check` finds a pending or changed file or a recorded version without a file, 1 on operational failure (unreadable config or I/O error). Query parse and
+`audit` or `inspect`, or a stale file under `snapshot --check` (which has no `--exit-zero`), or a refused `migrate baseline --from` (a missing file, a gap or a duplicate name; an engine other than PostgreSQL exits 1), **3** when `migrate status --check` finds a pending or changed file or a recorded version without a file, 1 on operational failure (unreadable config or I/O error). Query parse and
 analysis findings from `check`, `lint` and `audit` use exit 2. `--exit-zero` collapses 2 to 0 and leaves 1 alone. Findings failures and
 "scythe could not run" are deliberately distinguishable, so CI never mistakes a
 crashed run for a clean one.
@@ -148,7 +149,7 @@ All annotations use `-- @` prefix in SQL comments.
 
 ### @optional rewriting
 
-`@optional` rewrites `WHERE col = $1` into `WHERE ($1 IS NULL OR col = $1)`. Works with: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`.
+`@optional` rewrites `WHERE col = $1` into `WHERE ($1 IS NULL OR col = $1)`. Works with: `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`. The column side may be a function call, a cast, a parenthesised expression (`(doc ->> 'k')::int = $1`) or a JSON access chain (`doc -> 'a' ->> 'b' = $1`, `doc #>> '{a,b}' = $1`).
 
 ```sql
 -- @name SearchUsers
@@ -264,6 +265,7 @@ naming = "warn"
 - `bigint = "string"` (default), `"number"` or `"bigint"` (`typescript-pg`, `javascript-pg`): for `number` and `bigint` call the exported `registerScytheTypeParsers(types)` once at start-up (import it from `_common` with `output_layout = "per_file"`), or `int8` values stay strings.
 - `zod_parse = "true"` (`typescript-pg` only): returns `Schema.parse(row)`; needs `row_type = "zod"`.
 - `output_layout = "per_file"` (not `javascript-*`): one module per query file plus `_common.ts`. `scythe check` reports SC-PRV08 for a generated module no query file maps to; `scythe generate` deletes stale modules that carry a matching scythe provenance header. Switching back to `single` does not delete per-file modules.
+- `json_types_import = "../types/json"` (not `javascript-*`): imports the types named by `-- @json` annotations with one `import type { ... }` from that module; without it `-- @json payload = SourceThread` leaves `SourceThread` unresolved in the generated file.
 
 ### structs_only option
 

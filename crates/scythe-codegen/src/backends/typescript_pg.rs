@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
-use scythe_core::parser::QueryCommand;
+use scythe_core::parser::{JSON_TYPED_PREFIX, QueryCommand};
 
 use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
@@ -814,7 +814,7 @@ impl CodegenBackend for TypescriptPgBackend {
             // parameter arrives as `{...}` and PostgreSQL rejects it. Stringify
             // JSON values explicitly; a string passes through untouched and
             // the server casts text to jsonb (#301).
-            if matches!(neutral_type, "json" | "json_array") || neutral_type.starts_with("json_typed<") {
+            if matches!(neutral_type, "json" | "json_array") || neutral_type.starts_with(JSON_TYPED_PREFIX) {
                 return if param.nullable {
                     format!("{member} === null ? null : JSON.stringify({member})")
                 } else {
@@ -1848,6 +1848,54 @@ mod tests {
             q.group_by = None;
             q.custom = vec![];
         })
+    }
+
+    /// A jsonb predicate such as `attrs ? 'x'` is a nullable bool column: the TypeScript
+    /// backends type it `boolean | null` and pass the driver's value through, so a NULL stays
+    /// `null` instead of becoming `false`.
+    #[test]
+    fn test_nullable_bool_projection_is_boolean_or_null_and_is_not_decoded() {
+        let query = AnalyzedQuery::build(|aq| {
+            aq.name = "HasKey".to_string();
+            aq.command = QueryCommand::One;
+            aq.sql = "SELECT attrs ? 'x' AS hit FROM users WHERE id = $1".to_string();
+            aq.columns = vec![AnalyzedColumn {
+                name: "hit".to_string(),
+                neutral_type: "bool".to_string(),
+                nullable: true,
+                ..Default::default()
+            }];
+            aq.params = vec![id_param()];
+        });
+        let backends: Vec<(&str, Box<dyn CodegenBackend>)> = vec![
+            (
+                "typescript-pg",
+                Box::new(TypescriptPgBackend::new("postgresql").unwrap()),
+            ),
+            (
+                "typescript-postgres",
+                Box::new(crate::backends::typescript_postgres::TypescriptPostgresBackend::new("postgresql").unwrap()),
+            ),
+            (
+                "typescript-kysely",
+                Box::new(crate::backends::typescript_kysely::TypescriptKyselyBackend::new("postgresql").unwrap()),
+            ),
+        ];
+        for (name, backend) in backends {
+            let result = crate::generate_with_backend(&query, backend.as_ref()).unwrap();
+            let row_struct = result.row_struct.as_deref().unwrap();
+            let query_fn = result.query_fn.as_deref().unwrap();
+            assert!(
+                row_struct.contains("hit: boolean | null"),
+                "{name}: expected `hit: boolean | null`; got:\n{row_struct}"
+            );
+            for text_decode in ["=== \"t\"", "=== 't'"] {
+                assert!(
+                    !query_fn.contains(text_decode),
+                    "{name}: the driver's boolean must not be decoded from text; got:\n{query_fn}"
+                );
+            }
+        }
     }
 
     /// This must fail before the fix: trusting `client.query<StructName>`'s

@@ -10,11 +10,13 @@
 //!   (no `sslmode`) whose host is `localhost`, and `$SCYTHE_TEST_TLS_ROOT_CERT`, the PEM
 //!   file of the private CA that signed the server certificate. The certificate must
 //!   name `localhost` and not `127.0.0.1`: the wrong-host tests connect to `127.0.0.1`.
-//! - Wrong-CA test: `$SCYTHE_TEST_TLS_WRONG_ROOT_CERT`, the PEM file of a CA that did not sign
+//! - Wrong-CA tests: `$SCYTHE_TEST_TLS_WRONG_ROOT_CERT`, the PEM file of a CA that did not sign
 //!   the server certificate.
 //! - `pg_hba.conf` tests: the TLS server rejects TLS for the role `plainonly` and plain text
 //!   for the role `tlsonly` (both trusted otherwise, no password), as they decide
 //!   what `prefer` and `allow` retry.
+//! - Retry error tests: the TLS server asks for the password of the URL's user, which they
+//!   get wrong on purpose (the pg_hba rule `host all all all scram-sha-256`).
 //! - Unix socket tests: `$SCYTHE_TEST_SOCKET_DIR`, the directory of the server's socket;
 //!   `$SCYTHE_TEST_SOCKET_PORT` (default 5432) names the socket file, and the role and
 //!   database are `postgres`.
@@ -67,6 +69,14 @@ fn with_user(base: &str, user: &str) -> String {
     let (scheme, rest) = base.split_once("://").expect("a URL");
     let (_, host) = rest.split_once('@').expect("a URL with a user");
     format!("{scheme}://{user}@{host}")
+}
+
+/// `base` with the password replaced.
+fn with_password(base: &str, password: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("a URL");
+    let (credentials, host) = rest.split_once('@').expect("a URL with a user");
+    let (user, _) = credentials.split_once(':').unwrap_or((credentials, ""));
+    format!("{scheme}://{user}:{password}@{host}")
 }
 
 /// The TLS URL pointed at the loopback address, which the certificate does not name.
@@ -128,7 +138,7 @@ async fn should_connect_in_plain_text_with_sslmode_disable() {
 async fn should_refuse_sslmode_require_when_the_server_has_no_tls() {
     let message = refusal(&with_param(&url(), "sslmode=require")).await;
 
-    assert!(message.contains("TLS"), "{message}");
+    assert_eq!(message, "error performing TLS handshake: server does not support TLS");
 }
 
 #[tokio::test]
@@ -221,6 +231,14 @@ async fn should_use_tls_with_sslmode_prefer_when_the_server_rejects_plain_text()
 }
 
 #[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_ROOT_CERT"]
+async fn should_not_retry_in_plain_text_with_sslmode_verify_full_when_the_server_rejects_tls() {
+    let message = refusal(&verifying(&with_user(&tls_url(), TLS_REJECTED_ROLE), "verify-full")).await;
+
+    assert!(message.contains("pg_hba.conf rejects connection"), "{message}");
+}
+
+#[tokio::test]
 #[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
 async fn should_not_retry_in_plain_text_with_sslmode_require_when_the_server_rejects_tls() {
     let message = refusal(&with_param(
@@ -269,23 +287,64 @@ async fn should_verify_the_chain_with_sslmode_require_when_the_root_certificate_
 
 #[tokio::test]
 #[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_WRONG_ROOT_CERT"]
-async fn should_refuse_a_certificate_from_another_ca_with_sslmode_require_and_a_root_certificate() {
+async fn should_refuse_a_certificate_from_another_ca_with_a_root_certificate_in_every_verifying_mode() {
     let root = percent_encode(&required_env("SCYTHE_TEST_TLS_WRONG_ROOT_CERT"));
-    let message = refusal(&with_param(&tls_url(), &format!("sslmode=require&sslrootcert={root}"))).await;
 
-    assert!(message.contains("UnknownIssuer"), "{message}");
+    for mode in ["require", "verify-ca", "verify-full"] {
+        let message = refusal(&with_param(&tls_url(), &format!("sslmode={mode}&sslrootcert={root}"))).await;
+
+        assert!(message.contains("UnknownIssuer"), "{mode}: {message}");
+    }
 }
 
 #[tokio::test]
 #[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
-async fn should_not_verify_with_sslmode_require_when_the_root_certificate_file_does_not_exist() {
-    let connection = with_param(
+async fn should_refuse_sslmode_require_when_the_root_certificate_file_does_not_exist() {
+    let message = refusal(&with_param(
         &tls_url(),
         "sslmode=require&sslrootcert=%2Fnonexistent%2Fscythe-root.pem",
-    );
+    ))
+    .await;
 
-    assert_eq!(answer(&connection).await, 1);
-    assert!(is_encrypted(&connection).await);
+    assert!(
+        message.starts_with("TLS setup failed: cannot read sslrootcert `/nonexistent/scythe-root.pem`"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_verify_the_host_with_sslrootcert_system_and_no_sslmode() {
+    let message = refusal(&with_param(&tls_url(), "sslrootcert=system")).await;
+
+    assert!(message.contains("UnknownIssuer"), "{message}");
+}
+
+const WRONG_PASSWORD: &str = "not-the-password";
+const PASSWORD_REJECTED: &str = "password authentication failed";
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_report_the_wrong_password_of_both_attempts_with_sslmode_allow() {
+    let message = refusal(&with_param(&with_password(&tls_url(), WRONG_PASSWORD), "sslmode=allow")).await;
+
+    assert!(message.starts_with("plain text connection failed: "), "{message}");
+    assert!(message.contains("the retry over TLS failed too: "), "{message}");
+    assert_eq!(message.matches(PASSWORD_REJECTED).count(), 2, "{message}");
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_report_the_wrong_password_of_both_attempts_with_sslmode_prefer() {
+    let message = refusal(&with_param(
+        &with_password(&tls_url(), WRONG_PASSWORD),
+        "sslmode=prefer",
+    ))
+    .await;
+
+    assert!(message.starts_with("TLS connection failed: "), "{message}");
+    assert!(message.contains("the retry over plain text failed too: "), "{message}");
+    assert_eq!(message.matches(PASSWORD_REJECTED).count(), 2, "{message}");
 }
 
 fn socket_connection(mode: &str) -> String {

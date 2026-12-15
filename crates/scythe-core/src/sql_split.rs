@@ -152,6 +152,9 @@ fn is_literal_prefix(sql: &str, token: &Token, next: Option<&Token>) -> bool {
 struct Nesting {
     parens: usize,
     blocks: usize,
+    // The `CASE` of an `END CASE` just seen: it closes the statement and opens
+    // nothing.
+    closing_case: bool,
 }
 
 impl Nesting {
@@ -169,18 +172,33 @@ impl Nesting {
     }
 
     // `BEGIN ATOMIC`, and the first `BEGIN` of a `CREATE TRIGGER`, open a
-    // block; inside one, `CASE` opens a nested block. Every `END` closes the
-    // innermost one (a plain `END` statement outside a block has nothing to
-    // close).
+    // block; inside a trigger body a nested `BEGIN` opens one too, and inside
+    // any block `CASE` opens a nested block. `END` closes the innermost one (a
+    // plain `END` statement outside a block has nothing to close). `END IF`,
+    // `END LOOP`, `END WHILE` and `END REPEAT` close constructs this scanner
+    // never opened, so they leave the depth alone; `END CASE` closes a `CASE`
+    // statement.
     fn observe_word(&mut self, sql: &str, word: &str, next: Option<&Token>, in_trigger: bool) {
         let next_is_atomic = next.is_some_and(|next| next.is_keyword(sql, "ATOMIC"));
         match word.to_ascii_lowercase().as_str() {
-            "begin" if next_is_atomic || (in_trigger && self.blocks == 0) => self.blocks += 1,
+            "begin" if next_is_atomic || in_trigger => self.blocks += 1,
+            "case" if self.closing_case => self.closing_case = false,
             "case" if self.blocks > 0 => self.blocks += 1,
-            "end" => self.blocks = self.blocks.saturating_sub(1),
+            "end" if !next.is_some_and(|next| ends_untracked_construct(sql, next)) => {
+                self.blocks = self.blocks.saturating_sub(1);
+                self.closing_case = next.is_some_and(|next| next.is_keyword(sql, "CASE"));
+            }
             _ => {}
         }
     }
+}
+
+// Whether `token` is the word after `END` in `END IF`, `END LOOP`, `END WHILE`
+// or `END REPEAT`.
+fn ends_untracked_construct(sql: &str, token: &Token) -> bool {
+    ["IF", "LOOP", "WHILE", "REPEAT"]
+        .iter()
+        .any(|word| token.is_keyword(sql, word))
 }
 
 fn line_starts(sql: &str) -> Vec<usize> {
@@ -231,6 +249,30 @@ mod tests {
                 "COMMIT"
             ]
         );
+    }
+
+    #[test]
+    fn keeps_a_mysql_trigger_with_end_if_loop_while_and_repeat_whole() {
+        for closer in ["IF", "LOOP", "WHILE", "REPEAT"] {
+            let sql = format!(
+                "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN {closer} x; SET y = 1; END {closer}; SET z = 2; END;\nSELECT 1;"
+            );
+            let statements = texts(&sql, SqlDialect::MySQL);
+            assert_eq!(statements.len(), 2, "{closer}: {statements:?}");
+            assert!(statements[0].ends_with("SET z = 2; END"), "{closer}: {statements:?}");
+            assert_eq!(statements[1], "SELECT 1");
+        }
+    }
+
+    #[test]
+    fn keeps_a_mysql_trigger_with_a_case_statement_and_nested_begin_whole() {
+        let sql = "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN \
+                   CASE x WHEN 1 THEN SET y = 1; END CASE; \
+                   BEGIN SET z = CASE WHEN 1 THEN 2 END; END; \
+                   SET w = 3; END;\nSELECT 1;";
+        let statements = texts(sql, SqlDialect::MySQL);
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].ends_with("SET w = 3; END"), "{statements:?}");
     }
 
     fn postgres(sql: &str) -> Vec<String> {

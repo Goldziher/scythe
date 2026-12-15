@@ -206,6 +206,7 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
+    use crate::executors::split::split_statements;
 
     #[test]
     fn is_null_reports_true_for_every_absent_value() {
@@ -229,12 +230,6 @@ mod tests {
         // started reporting `true`.
         assert!(!is_null(&tiberius::ColumnData::String(Some(Cow::Borrowed("")))));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::executors::split::split_statements;
 
     #[test]
     fn splits_under_the_t_sql_dialect_where_brackets_quote_an_identifier() {

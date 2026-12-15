@@ -38,7 +38,7 @@ queries = ["db/queries/*.sql"]
 A file in `schema_external` is never a migration: it declares tables that something else creates (for example
 a library that sets up its own tables at runtime) so `check` and `generate` can type queries over them.
 `apply`, `status`, `verify` and `baseline` skip it, and it is not recorded in the history table. A file
-matched by both `schema` and `schema_external` is an error.
+matched by both `schema` and `schema_external` is an error; a `schema_external` pattern that matches no file is not, since `migrate` never reads these files.
 
 ```toml
 schema = ["db/migrations/*.sql"]
@@ -310,7 +310,7 @@ matched files are recorded exactly as `baseline` records them (checksum from dis
 `baselined` true, execution time 0), in file order, under the migration lock; `--dry-run`
 reads the history without taking the lock.
 
-The command exits 2 and records nothing when:
+The command exits 2 and records nothing, `--dry-run` included, when:
 
 - a recorded name has no matching file (it is named), for example after migrations were
   deleted or squashed. `--from` has no override for this: record the files that exist with

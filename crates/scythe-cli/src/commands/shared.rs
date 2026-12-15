@@ -9,7 +9,7 @@ use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::errors::ScytheError;
 use scythe_core::fragments::{BlockSource, FragmentLibrary, SourceFile};
-use scythe_core::migration::{SectionFormat, up_section, without_byte_order_mark};
+use scythe_core::migration::{SectionFormat, up_section, without_byte_order_mark, without_down_section};
 use scythe_core::parser::{Query, parse_sql_statement};
 use scythe_core::variants::{self, uses_variants};
 use scythe_lint::{LintContext, LintEngine, LintReport, QueryViolation, Severity, Violation};
@@ -230,18 +230,50 @@ pub(crate) fn resolve_external_globs(
     migrations: &[String],
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let external = resolve_globs(patterns, base_dir, &format!("[{config_name}] schema_external"))?;
+    reject_shared_files(command, config_name, &external, migrations)?;
+    Ok(external)
+}
+
+/// Reject a file that both `schema` (`migrations`) and a `schema_external`
+/// pattern match. Unlike [`resolve_external_globs`], a pattern that matches
+/// nothing, or reaches a path that cannot be read, is not an error: a command
+/// that never reads external files has no use for them being present.
+pub(crate) fn reject_external_overlap(
+    command: &str,
+    config_name: &str,
+    patterns: &[String],
+    base_dir: &Path,
+    migrations: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut external = Vec::new();
+    for pattern in patterns {
+        // A path the glob cannot read (a directory without permission) cannot be a migration
+        // either, so it is skipped instead of failing a command that never reads these files.
+        for path in glob::glob(&rebase_pattern(pattern, base_dir))?.flatten() {
+            external.push(path.display().to_string());
+        }
+    }
+    reject_shared_files(command, config_name, &external, migrations)
+}
+
+fn reject_shared_files(
+    command: &str,
+    config_name: &str,
+    external: &[String],
+    migrations: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
     let migration_paths: HashSet<PathBuf> = migrations.iter().map(|file| canonical_or_given(file)).collect();
-    if let Some(shared) = external
+    match external
         .iter()
         .find(|file| migration_paths.contains(&canonical_or_given(file)))
     {
-        return Err(format!(
+        Some(shared) => Err(format!(
             "{command} [{config_name}] file `{shared}` matches both `schema` and `schema_external`; a type-only \
              file must not also be a migration"
         )
-        .into());
+        .into()),
+        None => Ok(()),
     }
-    Ok(external)
 }
 
 fn canonical_or_given(file: &str) -> PathBuf {
@@ -263,7 +295,7 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
     let external_contents = request
         .external_files
         .iter()
-        .map(|path| read_up_content(&request, path, MigrationFormat::Plain))
+        .map(|path| read_external_content(&request, path))
         .collect::<Result<Vec<_>, _>>()?;
     let schema_contents = request
         .schema_files
@@ -319,6 +351,18 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
         catalog,
         schema_contents,
     })
+}
+
+// Read one `schema_external` file as the plain schema reader does, whatever the
+// block's `migration_format`: cut at its first dbmate or goose down marker.
+fn read_external_content(request: &CatalogLoadRequest<'_>, path: &str) -> Result<String, String> {
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "{} [{}] schema_source={} engine `{}` failed to read schema_external file `{}`: {}",
+            request.command, request.config_name, request.source, request.engine, path, error
+        )
+    })?;
+    Ok(without_down_section(&content, &request.dialect).into_owned())
 }
 
 // Read one schema file and reduce it to the up part of its migration.
@@ -1332,6 +1376,16 @@ impl ParseSeverities {
     }
 }
 
+/// `ignore` plus scythe's own migration history table, which `scythe migrate`
+/// creates in the database and no DDL file declares; `check` and `snapshot` both leave it out. Only
+/// the default table name is known here: `--table` is a flag of `migrate`, not part of the config, so
+/// a differently named history table needs an `ignore_objects` glob.
+pub(crate) fn ignoring_migration_history(ignore: &scythe_inspect::IgnoreObjects) -> scythe_inspect::IgnoreObjects {
+    let history = scythe_inspect::IgnoreObjects::new(&[super::migrate_run::DEFAULT_TABLE])
+        .expect("the default history table name is a valid glob");
+    ignore.clone().merged(history)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1979,6 +2033,36 @@ mod tests {
 
         assert!(resolved.loaded.catalog.get_table("job_queue").is_some());
         assert!(resolved.loaded.catalog.get_table("users").is_some());
+    }
+
+    #[test]
+    fn an_external_file_stops_at_its_down_marker_under_a_section_format() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("1_users.sql"),
+            "-- migrate:up\nCREATE TABLE users (id integer NOT NULL);\n-- migrate:down\nDROP TABLE users;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("external.sql"),
+            "CREATE TABLE job_queue (id integer PRIMARY KEY);\n-- migrate:down\nDROP TABLE job_queue;\n",
+        )
+        .unwrap();
+        let patterns = vec!["1_*.sql".to_string()];
+        let external = vec!["external.sql".to_string()];
+
+        let resolved = resolve_and_load_schema(&SchemaBlock {
+            external_patterns: &external,
+            ..block(
+                directory.path(),
+                &patterns,
+                SchemaSource::Parse,
+                MigrationFormat::Dbmate,
+            )
+        })
+        .unwrap();
+
+        assert!(resolved.loaded.catalog.get_table("job_queue").is_some());
     }
 
     #[test]
@@ -2647,5 +2731,24 @@ mod tests {
                 .unwrap(),
             "-- @name B\n-- @returns :one\ndeleted_at IS NULL"
         );
+    }
+
+    #[test]
+    fn drift_ignores_scythes_migration_history_table_in_any_schema() {
+        let ignore = ignoring_migration_history(&scythe_inspect::IgnoreObjects::default());
+        assert!(ignore.matches("scythe_schema_migrations"));
+        assert!(ignore.matches("public.scythe_schema_migrations"));
+        assert!(ignore.matches("ops.scythe_schema_migrations"));
+        assert!(!ignore.matches("users"));
+        assert!(!ignore.matches("schema_migrations"));
+    }
+
+    #[test]
+    fn drift_keeps_the_configured_ignore_objects_next_to_the_history_table() {
+        let configured = scythe_inspect::IgnoreObjects::new(&["other_tool_*"]).unwrap();
+        let ignore = ignoring_migration_history(&configured);
+        assert!(ignore.matches("other_tool_jobs"));
+        assert!(ignore.matches("scythe_schema_migrations"));
+        assert!(!ignore.matches("users"));
     }
 }

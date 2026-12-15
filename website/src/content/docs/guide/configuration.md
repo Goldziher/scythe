@@ -83,7 +83,7 @@ performance = "warn"
 | `schema_source` | string | no | Build the catalog by parsing DDL (`"parse"`, default) or executing trusted DDL in an embedded database (`"execute"`). Execute mode supports `sqlite`, `sqlite3`, and `duckdb`. |
 | `migration_format` | string | no | How the schema files are laid out as migrations: `"plain"` (default), `"dbmate"`, `"goose"`, `"node-pg-migrate"` or `"updown"`. Only the up part of each migration feeds the catalog. See [Migration files](#migration-files). |
 | `schema` | string[] | yes | Glob patterns for schema DDL files, processed in list order; the files one pattern matches are read in natural order. Relative patterns resolve against the config file's directory. See [Migration files](#migration-files). |
-| `schema_external` | string[] | no | Glob patterns for type-only DDL files: tables, types or functions that something else creates, such as a library that sets up its own tables at runtime. They feed the catalog for `generate`, `check`, `lint` and the `check --database-url` drift comparison, loaded before the `schema` files and always read as plain SQL. `scythe migrate` never applies, lists or baselines them, and `scythe audit` and the migration rules do not examine them. A file that `schema` also matches is an error. See [External schema files](#external-schema-files). |
+| `schema_external` | string[] | no | Glob patterns for type-only DDL files: tables, types or functions that something else creates, such as a library that sets up its own tables at runtime. They feed the catalog for `generate`, `check`, `lint` and the `check --database-url` drift comparison, loaded before the `schema` files and always read as plain SQL. `scythe migrate` never applies, lists or baselines them, and `scythe audit`, `scythe fmt` and the migration rules do not examine them. A file that `schema` also matches is an error. See [Snapshot](/scythe/guide/cli-reference/#snapshot) to generate one. See [External schema files](#external-schema-files). |
 | `queries` | string[] | yes | Glob patterns for annotated query files. Relative patterns resolve against the config file's directory. |
 | `fragments` | string[] | no | Glob patterns for files holding `-- @fragment` definitions shared by the queries of this block, in addition to fragments defined in the query files. Each pattern must match at least one file. A file also matched by `queries` is read once; a file only listed here may hold nothing but definitions. See [@fragment and @include](/guide/annotations/#fragment-and-include). |
 | `output` | string | no | **Legacy.** Output directory used only as the default for the legacy `[sql.gen.<lang>]` table form below. Ignored by the `[[sql.gen]]` array form -- each array target needs its own `output` key. Defaults to `"generated"` when `gen` is absent entirely. A relative path resolves against the config file's directory. |
@@ -154,8 +154,15 @@ schema_external = ["db/external.sql"]
 External files are loaded into the catalog before the `schema` files, so migrations can reference their
 objects, and are read as plain SQL whatever `migration_format` says. `scythe migrate` ignores them and
 `scythe audit` and the migration lint rules do not examine them. `scythe check --database-url` counts their
-objects as declared, so a live table they describe is not reported as undeclared. Listing the same file in
-`schema` and `schema_external` is an error, and so is a `schema_external` pattern that matches no file.
+objects as declared, so a live table they describe is not reported as undeclared, and a table they describe
+that the live database lacks is reported as declared but missing: list it in
+[`[check] ignore_objects`](#check) when the database does not always have it. `scythe fmt` does not format
+them, since they mirror DDL a library owns. They load before the `schema` files, so an external file cannot
+reference a table that a migration creates, and a name that an external file and a migration both create
+follows the usual replay rules for a second `CREATE`. Listing the same file in `schema` and
+`schema_external`, also through a symlink or by absolute path, is an error, and so is a `schema_external`
+pattern that matches no file for `generate`, `check`, `lint` and `audit`. `scythe migrate` never reads the
+files, so a pattern that matches nothing is no error there; only a file also matched by `schema` is.
 
 ### Schema source
 
@@ -591,11 +598,20 @@ json_types_import = "../types/json"
 The specifier is written as given, so a relative one is relative to the generated file. With
 `output_layout = "per_file"` it is read as relative to the output directory and rebased for modules in
 subdirectories (`../types/json` becomes `../../types/json` in `billing/invoices.ts`); each module imports only
-the types its own queries reference. The root identifier of every type path is imported (`Item` for
-`Item[]`, `Array<Item>` and `Record<string, Item>`; `models` for `models.Payload`), and the TypeScript
-built-in types (`Array`, `Record`, `Partial`, `Date`, `string`, ...) are left out. The value must be non-empty
-and free of quotes, backslashes, backticks and line breaks; a backend that does not write TypeScript modules
-rejects the option. Types attached through a config type override rather than `@json` are not imported.
+the types its own queries reference; `.` and `..` are rebased the same way. The root identifier of every type
+path is imported (`Item` for `Item[]`, `Array<Item>` and `Record<string, Item>`; `models` for
+`models.Payload`). Names the resolver already maps (`int32`, `uuid`, `enum::status`, the manifest's scalar
+keys) and the TypeScript globals (`Array`, `Record`, `Partial`, `Date`, `Awaited`, `Error`, `Map`, ...) are
+left out, so a user type that shares a global's name is never imported: rename it or alias it in the module the
+specifier names. A `-- @type col = json_typed<Item>` annotation is imported like `@json`, and its argument
+must be a type name (`typeof x` and `Foo | null` are errors while `json_types_import` is set); a type attached
+through a `[[sql.type_overrides]]` entry is not.
+
+The specifier is written as given, so under `moduleResolution = "node16"` or `"nodenext"` include the
+extension yourself (`json_types_import = "../types/json.js"`). A type whose name equals a declaration or
+import of the module it lands in (an enum, a row type, `Pool`, `z`, or a declaration of the shared `_common.ts`)
+is an error naming the type; rename it. The value must be non-empty and free of quotes, backslashes, backticks
+and line breaks; a backend that does not write TypeScript modules rejects the option.
 
 ### `batch_transaction`
 
@@ -782,7 +798,7 @@ like `row_type` and `field_case`, requires the `[[sql.gen]]` array form above.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `ignore_objects` | string[] | no | Globs of live database objects that `scythe check --database-url` leaves out of the schema drift comparison, and that `scythe snapshot` leaves out of a snapshot. |
+| `ignore_objects` | string[] | no | Globs of live database objects that `scythe check --database-url` leaves out of the schema drift comparison, and that `scythe snapshot` leaves out of a snapshot. Both always leave out scythe's own `scythe_schema_migrations` table. |
 
 In a database shared with other tools, objects the project does not own (another library's tables,
 extension-created objects, a job queue's schema) would be reported as drift. A glob matches an object's

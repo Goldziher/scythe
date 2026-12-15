@@ -601,7 +601,7 @@ impl Fixture {
         }
     }
 
-    fn from_default_table(&self) -> String {
+    fn default_history_source(&self) -> String {
         format!("node-pg-migrate={}.pgmigrations", self.schema)
     }
 
@@ -640,7 +640,7 @@ fn baseline_from_node_pg_migrate_records_the_files_it_names_and_apply_runs_the_r
         &["0001_users", "0002_posts", "0003_tags"],
     );
 
-    let result = stdout(&fx.run(&["baseline", "--from", &fx.from_default_table()]).success());
+    let result = stdout(&fx.run(&["baseline", "--from", &fx.default_history_source()]).success());
 
     assert!(result.ends_with("baselined 3 migration(s)\n"), "{result}");
     assert_eq!(
@@ -683,7 +683,7 @@ fn baseline_from_node_pg_migrate_is_idempotent() {
     fx.write("0001_users.sql", "SELECT 1/0;");
     fx.write("0002_posts.sql", "SELECT 1/0;");
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0002_posts"]);
-    let from = fx.from_default_table();
+    let from = fx.default_history_source();
     fx.run(&["baseline", "--from", &from]).success();
     let before = scalar_text(&format!(
         "SELECT string_agg(version || applied_at::text, ',' ORDER BY version) FROM {}.history",
@@ -713,7 +713,7 @@ fn baseline_from_node_pg_migrate_only_records_what_scythe_has_not() {
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0002_posts"]);
     fx.run(&["baseline", "0001_users.sql"]).success();
 
-    let result = stdout(&fx.run(&["baseline", "--from", &fx.from_default_table()]).success());
+    let result = stdout(&fx.run(&["baseline", "--from", &fx.default_history_source()]).success());
 
     assert_eq!(result, "baselining 0002_posts.sql\nbaselined 1 migration(s)\n");
     assert_eq!(fx.history_versions(), "0001_users.sql,0002_posts.sql");
@@ -726,7 +726,7 @@ fn baseline_from_node_pg_migrate_dry_run_prints_the_plan_and_records_nothing() {
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users"]);
 
     let result = stdout(
-        &fx.run(&["baseline", "--from", &fx.from_default_table(), "--dry-run"])
+        &fx.run(&["baseline", "--from", &fx.default_history_source(), "--dry-run"])
             .success(),
     );
 
@@ -741,7 +741,7 @@ fn baseline_from_node_pg_migrate_refuses_a_recorded_name_without_a_file() {
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0002_deleted"]);
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(2);
 
@@ -765,7 +765,7 @@ fn baseline_from_node_pg_migrate_refuses_a_gap_unless_out_of_order_is_allowed() 
     fx.write("0002_posts.sql", "SELECT 1/0;");
     fx.write("0003_tags.sql", "SELECT 1/0;");
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0003_tags"]);
-    let from = fx.from_default_table();
+    let from = fx.default_history_source();
 
     let refused = fx.run(&["baseline", "--from", &from]).failure().code(2);
 
@@ -786,7 +786,7 @@ fn baseline_from_node_pg_migrate_names_a_table_that_does_not_exist() {
     fx.write("0001_users.sql", "SELECT 1/0;");
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(1);
 
@@ -841,7 +841,7 @@ fn baseline_from_node_pg_migrate_with_no_recorded_migrations_says_so_and_records
     fx.write("0001_users.sql", "SELECT 1/0;");
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &[]);
 
-    let result = stdout(&fx.run(&["baseline", "--from", &fx.from_default_table()]).success());
+    let result = stdout(&fx.run(&["baseline", "--from", &fx.default_history_source()]).success());
 
     assert_eq!(
         result,
@@ -861,7 +861,7 @@ fn baseline_from_node_pg_migrate_refuses_two_files_with_one_stem_and_records_not
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users"]);
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(2);
 
@@ -887,7 +887,7 @@ fn baseline_from_node_pg_migrate_refuses_when_an_applied_file_changed() {
     fx.write("0001_users.sql", "SELECT 2/0;");
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(2);
 
@@ -911,7 +911,7 @@ fn baseline_from_node_pg_migrate_reports_unmatched_names_and_a_gap_together() {
     );
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(2);
 
@@ -937,7 +937,7 @@ fn baseline_from_node_pg_migrate_dry_run_still_refuses_a_gap() {
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0003_tags"]);
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table(), "--dry-run"])
+        .run(&["baseline", "--from", &fx.default_history_source(), "--dry-run"])
         .failure()
         .code(2);
 
@@ -958,7 +958,12 @@ fn baseline_from_node_pg_migrate_warns_about_a_gap_it_was_allowed_to_import() {
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0003_tags"]);
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table(), "--allow-out-of-order"])
+        .run(&[
+            "baseline",
+            "--from",
+            &fx.default_history_source(),
+            "--allow-out-of-order",
+        ])
         .success();
 
     assert_eq!(
@@ -978,7 +983,7 @@ fn baseline_from_node_pg_migrate_names_the_table_and_row_of_a_null_name() {
     ));
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(1);
 
@@ -1007,7 +1012,7 @@ fn baseline_from_node_pg_migrate_hints_at_down_files_in_the_run_order_and_record
     write_up_down_pairs(&fx);
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(2);
 
@@ -1032,7 +1037,7 @@ fn baseline_from_node_pg_migrate_with_the_updown_format_baselines_both_up_files(
     updown_config(&fx);
     write_up_down_pairs(&fx);
 
-    fx.run(&["baseline", "--from", &fx.from_default_table()]).success();
+    fx.run(&["baseline", "--from", &fx.default_history_source()]).success();
 
     assert_eq!(fx.baselined_versions(), "0001_a.up.sql,0002_b.up.sql");
 }
@@ -1044,8 +1049,13 @@ fn baseline_from_node_pg_migrate_leaves_an_allowed_gap_pending_until_apply_allow
     fx.write("0002_posts.sql", "CREATE TABLE {s}.posts (id int);");
     fx.write("0003_tags.sql", "SELECT 1/0;");
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0003_tags"]);
-    fx.run(&["baseline", "--from", &fx.from_default_table(), "--allow-out-of-order"])
-        .success();
+    fx.run(&[
+        "baseline",
+        "--from",
+        &fx.default_history_source(),
+        "--allow-out-of-order",
+    ])
+    .success();
 
     let refused = fx.run(&["apply"]).failure().code(2);
 
@@ -1069,7 +1079,7 @@ fn baseline_from_node_pg_migrate_with_scythe_history_a_later_file_and_a_gap_reco
     }
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0003_tags"]);
     fx.run(&["baseline", "0001_users.sql"]).success();
-    let from = fx.from_default_table();
+    let from = fx.default_history_source();
 
     let refused = fx.run(&["baseline", "--from", &from]).failure().code(2);
 
@@ -1090,7 +1100,7 @@ fn status_check_exits_0_after_baseline_from_covers_every_file_and_3_while_one_is
     fx.write("0001_users.sql", "SELECT 1/0;");
     fx.write("0002_posts.sql", "SELECT 1/0;");
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users", "0002_posts"]);
-    fx.run(&["baseline", "--from", &fx.from_default_table()]).success();
+    fx.run(&["baseline", "--from", &fx.default_history_source()]).success();
 
     fx.run(&["status", "--check"]).success();
 
@@ -1109,7 +1119,7 @@ fn baseline_from_node_pg_migrate_refuses_a_view_as_the_history_table() {
     ));
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(1);
 
@@ -1133,7 +1143,7 @@ fn baseline_from_node_pg_migrate_with_an_empty_history_still_refuses_a_changed_a
     fx.write("0001_users.sql", "SELECT 2/0;");
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(2);
 
@@ -1152,7 +1162,7 @@ fn baseline_from_node_pg_migrate_with_an_empty_history_still_refuses_two_files_w
     fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &[]);
 
     let result = fx
-        .run(&["baseline", "--from", &fx.from_default_table()])
+        .run(&["baseline", "--from", &fx.default_history_source()])
         .failure()
         .code(2);
 

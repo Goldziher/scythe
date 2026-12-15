@@ -9,7 +9,7 @@
 //! the parameter otherwise.
 
 use crate::errors::ScytheError;
-use crate::parser::{Annotations, JsonMapping};
+use crate::parser::{Annotations, JSON_TYPED_PREFIX, JsonMapping};
 
 use super::helpers::{disambiguate_duplicate_names, parse_placeholder, strip_nullable};
 use super::options::ArrayElements;
@@ -176,7 +176,7 @@ pub(super) fn apply_json_param_mappings(
         let positions = require_target(params, target, "json", COLUMN_OR_PARAMETER)?;
         for param in params_at(params, &positions) {
             let current = param.neutral_type.as_str();
-            if current != JSON_NEUTRAL_TYPE && !current.starts_with("json_typed<") {
+            if current != JSON_NEUTRAL_TYPE && !current.starts_with(JSON_TYPED_PREFIX) {
                 return Err(ScytheError::invalid_annotation(format!(
                     "@json {target} = {} targets a parameter of type {current}; only a json/jsonb parameter can be typed",
                     mapping.rust_type

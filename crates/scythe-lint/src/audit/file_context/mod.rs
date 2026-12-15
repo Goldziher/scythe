@@ -302,7 +302,7 @@ impl FileContext {
                     .and_then(statement_text::incompatible_in_transaction),
                 lock_timeout: machine.lock_timeout(),
                 locks: if postgres && !inert {
-                    statement_text::statement_locks(view, text, options.migration.pg_version)
+                    statement_text::statement_locks(view, text, &options.migration)
                 } else {
                     Vec::new()
                 },
@@ -687,6 +687,18 @@ impl<'a> StatementScope<'a> {
     /// The locks the statement takes, none when there is no file context.
     pub fn locks(&self) -> &'a [StatementLock] {
         self.state().map(|state| state.locks.as_slice()).unwrap_or_default()
+    }
+
+    /// The locks of the statement on targets the file did not create earlier:
+    /// the ones another session can wait for. A finding's lock properties
+    /// describe these, so a statement on a table of the file does not claim to
+    /// block anything.
+    pub fn locks_others_wait_for(&self) -> Vec<StatementLock> {
+        self.locks()
+            .iter()
+            .filter(|lock| !self.lock_target_created_earlier(&lock.target))
+            .cloned()
+            .collect()
     }
 
     /// Whether the statement waits for a lock for a bounded time: unknown when

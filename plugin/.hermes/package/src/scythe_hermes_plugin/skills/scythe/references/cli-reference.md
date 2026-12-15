@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:49708aafc3ff0e4583692e2abf9052e5a636b06554a4649c145d49bbb165bf96
-Source-Hash: blake3:c4d7668d458879d7bc626e41d7882c4b25f80ba5b792e69742386fd7ad719915
+Content-Hash: blake3:87d0814fbbfae73369730b8177eef09832e8d43af830b5352297c5e7a79b7e15
+Source-Hash: blake3:424598599cc064d04325fb82ffcf89a4d798a8063fe37fed13a1692a5b03618a
 Schema-Version: v1
 -->
 
@@ -120,9 +120,11 @@ the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `P
 unset, including a URL from `--database-url` or `$DATABASE_URL`. PostgreSQL TLS follows the URL's `sslmode` (`disable`, `allow` (plain text first, TLS if the server rejects it),
 `prefer` (default: TLS, plain-text fallback, also after a server error on the encrypted connection),
 `require`, `verify-ca`, `verify-full`); `verify-ca` and `verify-full` trust `sslrootcert=<pem>`, else
-`$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; `require` verifies the chain too when one of those files exists;
-`sslrootcert=system` selects the bundled Mozilla web PKI roots, not the operating system store, and needs
-`verify-full`. rustls is stricter than OpenSSL: a `CA:TRUE` server certificate and a certificate without a
+`$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; `require` verifies the chain too when one of those files exists
+(an explicit `sslrootcert` file that is missing is an error, unlike libpq);
+`sslrootcert=system` selects the bundled Mozilla web PKI roots, not the operating system store, makes
+`sslmode` default to `verify-full` and is an error with any other mode. A failed `allow` or `prefer` retry
+reports both attempts' errors. rustls is stricter than OpenSSL: a `CA:TRUE` server certificate and a certificate without a
 subject alternative name (`verify-full`) are rejected. A host list made only of Unix sockets never uses TLS; a socket mixed into a
 TCP list under `require` or `verify-*` fails closed and the next host is tried. With several hosts the
 `prefer` plain-text retry follows the last host's error.
@@ -150,7 +152,8 @@ scythe snapshot [--database-url <url>] [--schema <name>]... [--exclude-schema <n
 
 The URL resolves from `--database-url`, `$DATABASE_URL`, then
 `$SCYTHE_DATABASE_URL`, then the libpq variables. Objects matching `[check] ignore_objects` or
-`--exclude` are left out, and so are views that read them (with a warning).
+`--exclude` are left out, and so are views that read them (with a warning). scythe's own
+`scythe_schema_migrations` table is always left out.
 Objects are written in dependency order (extensions after the ones they
 require; objects that wait for each other are written together, in name order,
 with a warning, and what waits for them follows).
@@ -223,7 +226,7 @@ scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs fi
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; `baseline --from` also exits 2 for a recorded name without a file, a gap in the history (`--allow-out-of-order` accepts the gap, but the gap files stay pending, so `apply` and `verify` need the flag too), a changed applied file or two files with one name once `.up.sql` / `.sql` is dropped (a recorded name without a file has no override: use `baseline <version>`; stop the other tool while importing; a recorded name matches the file whose name minus `.up.sql`, else `.sql`, equals it; `--from` is refused on MySQL and SQLite); `status --check` exits 3 when a file is pending or changed or a recorded version has no file; exit 1 for a failed migration. PostgreSQL TLS follows `sslmode` and `sslrootcert`. MySQL files always run statement by statement (DDL commits implicitly).
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; `baseline --from` also exits 2 for a recorded name without a file, a gap in the history (`--allow-out-of-order` accepts the gap, but the gap files stay pending, so `apply` and `verify` need the flag too), a changed applied file or two files with one name once `.up.sql` / `.sql` is dropped (a recorded name without a file has no override: use `baseline <version>`; stop the other tool while importing; a recorded name matches the file whose name minus `.up.sql`, else `.sql`, equals it; `--from` is refused on MySQL and SQLite with exit 1; `--dry-run` refuses a gap too); `status --check` exits 3 when a file is pending or changed or a recorded version has no file; exit 1 for a failed migration. PostgreSQL TLS follows `sslmode` and `sslrootcert`. MySQL files always run statement by statement (DDL commits implicitly).
 
 ## Exit Codes
 
@@ -236,7 +239,7 @@ must not be mistaken for a clean run.
 |------|---------|
 | 0 | Success -- no error-severity findings, or `--exit-zero` was passed |
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
-| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); a stale file under `snapshot --check`; applied-migration drift, out-of-order file, `--audit` findings or a refused `baseline --from` (`migrate`) |
+| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); a stale file under `snapshot --check`; applied-migration drift, out-of-order file, `--audit` findings or a refused `baseline --from` (`migrate`: a missing file, a gap or a duplicate name; an engine other than PostgreSQL exits 1) |
 | 3 | `migrate status --check` found a pending or changed file or a recorded version without a file |
 
 `--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `snapshot` and `migrate` have no such flag, so a stale `snapshot --check` always exits 2. It does not affect 1: an operational failure is

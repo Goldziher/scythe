@@ -386,6 +386,16 @@ fn parse_json_mapping(value: &str) -> Result<JsonMapping, ScytheError> {
     })
 }
 
+/// The prefix of a `json_typed<...>` neutral type, whose argument is a user-written type.
+pub const JSON_TYPED_PREFIX: &str = "json_typed<";
+
+/// Whether `type_name` is spelled the way a `@json` type must be (see
+/// [`validate_json_type_name`]). A `@type ... = json_typed<...>` argument is only held to
+/// this grammar by a backend that has to parse it, such as the TypeScript `json_types_import`.
+pub fn is_json_type_name(type_name: &str) -> bool {
+    type_expression_rest(type_name) == Some("")
+}
+
 /// A `@json` type is written the way the target language spells a type, and
 /// pasted into generated code as written, so only that spelling is accepted:
 /// identifiers joined by `.` or `::` (`Payload`, `models.Payload`,
@@ -394,7 +404,7 @@ fn parse_json_mapping(value: &str) -> Result<JsonMapping, ScytheError> {
 /// `[]Item`). Whitespace other than after a generic argument's comma, and
 /// every other punctuation, is rejected.
 fn validate_json_type_name(target: &str, type_name: &str) -> Result<(), ScytheError> {
-    if type_expression_rest(type_name) == Some("") {
+    if is_json_type_name(type_name) {
         return Ok(());
     }
     Err(ScytheError::invalid_annotation(format!(

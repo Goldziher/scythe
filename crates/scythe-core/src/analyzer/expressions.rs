@@ -213,6 +213,7 @@ impl<'a> Analyzer<'a> {
                     | BinaryOperator::PGRegexNotIMatch
                     // jsonb key-existence, containment and jsonpath/text-search
                     // match operators are predicates wherever they appear (#394).
+                    // The parser only produces these for PostgreSQL and Generic.
                     | BinaryOperator::Question
                     | BinaryOperator::QuestionPipe
                     | BinaryOperator::QuestionAnd
@@ -220,6 +221,7 @@ impl<'a> Analyzer<'a> {
                     | BinaryOperator::ArrowAt
                     | BinaryOperator::AtQuestion
                     | BinaryOperator::AtAt => {
+                        self.bind_jsonb_predicate_params(op, (left, &left_ti), (right, &right_ti));
                         // SQL is three-valued: a comparison (or AND/OR) with
                         // a NULL operand yields NULL, not `false` (#119).
                         // `false AND NULL = false` is a stricter true
@@ -552,7 +554,9 @@ impl<'a> Analyzer<'a> {
     }
 
     pub(super) fn infer_function_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {
-        let func_name = object_name_to_string(&func.name).to_lowercase();
+        let qualified_name = object_name_to_string(&func.name).to_lowercase();
+        // The built-in arms below match the unqualified name, so `pg_catalog.lower` types like `lower`.
+        let func_name = builtin_function_name(&qualified_name).to_string();
         let is_window = func.over.is_some();
 
         let first_arg_ti = self.get_first_arg_type(func, scope);
@@ -635,7 +639,9 @@ impl<'a> Analyzer<'a> {
             "json_object_agg" | "jsonb_object_agg" => TypeInfo::new("json", true),
             "row_to_json" => self
                 .infer_nested_aggregate_type(func, scope, WrapArray::No)
-                .unwrap_or_else(|| TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{func_name}"), first_arg_nullable)),
+                .unwrap_or_else(|| {
+                    TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), first_arg_nullable)
+                }),
 
             "coalesce" => {
                 let args = self.get_function_args(func);
@@ -1110,13 +1116,18 @@ impl<'a> Analyzer<'a> {
             }
             "current_setting" => {
                 self.register_function_arg_types(func, &["string", "bool"]);
-                // With `missing_ok` an unknown setting yields NULL instead of an error.
-                TypeInfo::new("string", self.get_function_args(func).len() > 1)
+                // With `missing_ok` an unknown setting yields NULL instead of an error; a literal
+                // `false` is the default and keeps the error.
+                let missing_ok = self
+                    .get_function_args(func)
+                    .get(1)
+                    .is_some_and(|arg| !is_false_literal(arg));
+                TypeInfo::new("string", missing_ok)
             }
 
             _ => self.infer_catalog_function_type(func, scope).unwrap_or_else(|| {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
-                TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{func_name}"), ti.nullable)
+                TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), ti.nullable)
             }),
         }
     }

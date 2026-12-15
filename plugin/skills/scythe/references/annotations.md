@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:3bed89d4c21777777b620425fe5035d384ac81b3f59b9746f137144e9653c726
-Source-Hash: blake3:c4d7668d458879d7bc626e41d7882c4b25f80ba5b792e69742386fd7ad719915
+Content-Hash: blake3:b58165eaa801fe263e0d565be2dee41aa6a36c32fb04d8e4419357d3a8193d08
+Source-Hash: blake3:424598599cc064d04325fb82ffcf89a4d798a8063fe37fed13a1692a5b03618a
 Schema-Version: v1
 -->
 
@@ -61,7 +61,8 @@ SELECT id, name FROM users WHERE status = $1 AND name ILIKE $2;
 Rewritten: `WHERE ($1 IS NULL OR status = $1) AND ($2 IS NULL OR name ILIKE $2)`
 
 Supported placements: `col <op> $N` or `$N <op> col` with `=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`,
-`[NOT] LIKE`, `[NOT] ILIKE`; `col = ANY($N::int[])` (also `ALL`, `SOME`); a row value
+`[NOT] LIKE`, `[NOT] ILIKE`, where `col` may also be a function call (`lower(name) = $N`), a cast, a parenthesised expression (`(doc ->> 'k')::int = $N`) or a JSON
+access chain (`doc -> 'a' ->> 'b' = $N`, `doc #>> '{a,b}' = $N`); `col = ANY($N::int[])` (also `ALL`, `SOME`); a row value
 `(a, b) < ($N, $M)`; and `LIMIT $N` / `OFFSET $N` on PostgreSQL and CockroachDB, where NULL means no
 limit and the SQL is left as written. A cast written on the placeholder (`$N::timestamptz`) stays
 inside the predicate. The right side may be a `||` concatenation containing the placeholder
@@ -179,7 +180,8 @@ SELECT id FROM users WHERE pin = ANY($1::int[]);
 
 `-- @type <column> = <neutral_type>` overrides the type of an output column. The value must be a neutral
 type: a scalar (`string`, `int64`, `float64`, `json`, ...), `array<scalar>`, `enum::<name>`,
-`composite::<name>`, or `json_typed<<type>>`. An unknown column or an invalid neutral type is an error.
+`composite::<name>`, or `json_typed<<type>>` (any non-empty type, written into the generated code as is; with
+a TypeScript `json_types_import` it must be a type name). An unknown column or an invalid neutral type is an error.
 
 `-- @type $N = <neutral_type>` declares the type of parameter `$N` instead. It is the escape hatch for
 a placeholder whose type inference cannot choose, such as the key of a `json ->` accessor, where a cast (`$1::text`) is the alternative. It replaces any inferred type

@@ -300,13 +300,87 @@ fn optional_guards_a_predicate_over_a_json_path_or_function_expression() {
     }
 }
 
-/// #397: a JSON key that is itself the optional parameter is not a predicate
-/// the rewrite can guard, and stays an error.
+/// #397: a JSON key that is the optional parameter, or an unsupported key
+/// form, is rejected rather than left unguarded.
 #[test]
-fn optional_on_a_json_key_placeholder_is_rejected() {
+fn optional_rejects_unsupported_json_keys() {
+    for sql in [
+        "SELECT id FROM events WHERE payload -> $1::text = payload;",
+        "SELECT id FROM events WHERE payload ->> $1::text = id::text;",
+        "SELECT id FROM events WHERE payload ->> E'k' = $1;",
+    ] {
+        assert_invalid_annotation(
+            &format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"),
+            "@optional cannot be applied to parameter",
+        );
+    }
+}
+
+/// #397: the parameter compared with a JSON accessor takes the accessor's
+/// type: `->` yields json, `->>` text.
+#[test]
+fn optional_types_the_parameter_from_a_json_accessor() {
+    for (sql, expected, neutral_type) in [
+        (
+            "SELECT id FROM events WHERE payload -> 'a' = $1;",
+            "SELECT id FROM events WHERE ($1 IS NULL OR payload -> 'a' = $1);",
+            "json",
+        ),
+        (
+            "SELECT id FROM events WHERE payload -> 0 = $1;",
+            "SELECT id FROM events WHERE ($1 IS NULL OR payload -> 0 = $1);",
+            "json",
+        ),
+        (
+            "SELECT id FROM events WHERE (payload ->> 'k') = $1;",
+            "SELECT id FROM events WHERE ($1 IS NULL OR (payload ->> 'k') = $1);",
+            "string",
+        ),
+    ] {
+        let query = analyzed(&format!("-- @name Q\n-- @returns :many\n-- @optional $1\n{sql}"));
+        assert_eq!(
+            rewrite_optional_params(
+                &query.sql,
+                SqlDialect::PostgreSQL,
+                &query.optional_params,
+                &query.params
+            )
+            .unwrap(),
+            expected,
+            "{sql}"
+        );
+        assert_eq!(
+            query
+                .params
+                .iter()
+                .map(|param| (param.neutral_type.as_str(), param.nullable))
+                .collect::<Vec<_>>(),
+            [(neutral_type, true)],
+            "{sql}"
+        );
+    }
+}
+
+/// #397: a single `NOT` around a JSON predicate is not a position where a NULL
+/// argument can only add rows; a double negation is.
+#[test]
+fn optional_json_predicate_under_negation() {
     assert_invalid_annotation(
-        "-- @name Q\n-- @returns :many\n-- @optional $1\nSELECT id FROM events WHERE payload ->> $1::text = 'x';",
+        "-- @name Q\n-- @returns :many\n-- @optional $1\nSELECT id FROM events WHERE NOT payload ->> 'k' = $1;",
         "@optional cannot be applied to parameter",
+    );
+    let query = analyzed(
+        "-- @name Q\n-- @returns :many\n-- @optional $1\nSELECT id FROM events WHERE NOT NOT payload ->> 'k' = $1;",
+    );
+    assert_eq!(
+        rewrite_optional_params(
+            &query.sql,
+            SqlDialect::PostgreSQL,
+            &query.optional_params,
+            &query.params
+        )
+        .unwrap(),
+        "SELECT id FROM events WHERE NOT NOT ($1 IS NULL OR payload ->> 'k' = $1);"
     );
 }
 

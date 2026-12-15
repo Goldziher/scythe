@@ -1306,7 +1306,30 @@ fn json_types_import_reports_options_drift_when_the_option_is_added() {
 
     let output = run("check", &config_path);
 
-    assert!(!output.status.success(), "{}", combined_output(&output));
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("SC-PRV11") && line.contains("queries.ts")),
+        "SC-PRV11 must name queries.ts: {text}"
+    );
+}
+
+#[test]
+fn json_types_import_ignores_whitespace_around_the_specifier_in_the_options_fingerprint() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[("queries/events.sql", JSON_EVENTS_SQL)],
+        "typescript-pg",
+        "json_types_import = \" ../types/json \"\n",
+    );
+    generate_ok(&config_path);
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, config.replace(" ../types/json ", "../types/json")).unwrap();
+
+    check_ok(&config_path);
+    assert!(read(dir.path(), "gen/queries.ts").contains("from \"../types/json\";"));
 }
 
 #[test]
@@ -1380,4 +1403,251 @@ fn json_types_import_rejects_an_empty_value() {
         text.contains("json_types_import must be a non-empty module specifier"),
         "{text}"
     );
+}
+
+const SHARED_JSON_ROW_SQL: &str = "\
+-- @name GetEvent
+-- @returns :one
+-- @row EventRow
+-- @json payload = Payload
+SELECT id, payload FROM events WHERE id = $1;
+
+-- @name FindEvent
+-- @returns :one
+-- @row EventRow
+-- @json payload = Payload
+SELECT id, payload FROM events WHERE id = $1 LIMIT 1;
+";
+
+#[test]
+fn json_types_import_in_the_shared_module_covers_a_named_row_type_holding_a_json_type() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[("queries/events.sql", SHARED_JSON_ROW_SQL)],
+        "typescript-pg",
+        "output_layout = \"per_file\"\njson_types_import = \"../types/json\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    let common = read(dir.path(), "gen/_common.ts");
+    assert_eq!(
+        common
+            .matches("import type { Payload } from \"../types/json\";")
+            .count(),
+        1,
+        "{common}"
+    );
+    assert!(common.contains("export interface EventRow {"), "{common}");
+    let events = read(dir.path(), "gen/events.ts");
+    assert!(!events.contains("../types/json"), "{events}");
+    check_ok(&config_path);
+}
+
+#[test]
+fn json_types_import_works_with_zod_row_types() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[("queries/events.sql", JSON_EVENTS_SQL)],
+        "typescript-pg",
+        "row_type = \"zod\"\njson_types_import = \"../types/json\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    let queries = read(dir.path(), "gen/queries.ts");
+    assert_eq!(
+        queries
+            .matches("import type { Label, SourceThread, models } from \"../types/json\";")
+            .count(),
+        1,
+        "{queries}"
+    );
+    check_ok(&config_path);
+}
+
+#[test]
+fn json_types_import_specifiers_are_rebased_or_kept_by_their_form() {
+    let nested = "-- @name GetOther\n-- @returns :one\n-- @json payload = Other\nSELECT id, payload FROM events WHERE id = $1;\n";
+    let top =
+        "-- @name GetTop\n-- @returns :one\n-- @json payload = Top\nSELECT id, payload FROM events WHERE id = $1;\n";
+    for (specifier, top_specifier, nested_specifier) in [
+        ("./json", "./json", "../json"),
+        (".", ".", ".."),
+        ("..", "..", "../.."),
+        ("../types/json.js", "../types/json.js", "../../types/json.js"),
+        ("/abs/types/json", "/abs/types/json", "/abs/types/json"),
+        ("@app/types", "@app/types", "@app/types"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let config_path = write_json_project(
+            dir.path(),
+            &[("queries/top.sql", top), ("queries/a/deep.sql", nested)],
+            "typescript-pg",
+            &format!("output_layout = \"per_file\"\njson_types_import = \"{specifier}\"\n"),
+        );
+
+        generate_ok(&config_path);
+
+        let top_module = read(dir.path(), "gen/top.ts");
+        assert!(
+            top_module.contains(&format!("import type {{ Top }} from \"{top_specifier}\";")),
+            "{specifier}: {top_module}"
+        );
+        let nested_module = read(dir.path(), "gen/a/deep.ts");
+        assert!(
+            nested_module.contains(&format!("import type {{ Other }} from \"{nested_specifier}\";")),
+            "{specifier}: {nested_module}"
+        );
+        check_ok(&config_path);
+    }
+}
+
+#[test]
+fn json_types_import_covers_a_json_typed_type_annotation() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[(
+            "queries/events.sql",
+            "-- @name GetEvent\n-- @returns :one\n-- @type payload = json_typed<models.Payload>\nSELECT id, payload FROM events WHERE id = $1;\n",
+        )],
+        "typescript-pg",
+        "json_types_import = \"../types/json\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    assert!(read(dir.path(), "gen/queries.ts").contains("import type { models } from \"../types/json\";"));
+}
+
+#[test]
+fn json_types_import_skips_neutral_names_and_typescript_globals() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[(
+            "queries/events.sql",
+            "-- @name GetEvent\n-- @returns :one\n-- @json payload = Awaited<Record<string, Uppercase<string>>>\nSELECT id, payload FROM events WHERE id = $1;\n",
+        )],
+        "typescript-pg",
+        "json_types_import = \"../types/json\"\n",
+    );
+
+    generate_ok(&config_path);
+
+    assert!(!read(dir.path(), "gen/queries.ts").contains("../types/json"));
+}
+
+#[test]
+fn a_json_type_named_like_an_enum_of_the_module_is_rejected_with_a_rename_hint() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_project(
+        dir.path(),
+        &[(
+            "queries/events.sql",
+            "-- @name GetEvent\n-- @returns :one\n-- @json payload = InvoiceStatus\nSELECT id, status, payload FROM events WHERE id = $1;\n",
+        )],
+        "typescript-pg",
+        "json_types_import = \"../types/json\"\n",
+    );
+    std::fs::write(
+        dir.path().join("schema.sql"),
+        "CREATE TYPE invoice_status AS ENUM ('open', 'paid');\n\
+         CREATE TABLE events (id INT PRIMARY KEY, status invoice_status NOT NULL, payload JSONB NOT NULL);",
+    )
+    .unwrap();
+
+    let output = run("generate", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("the @json type 'InvoiceStatus'"), "{text}");
+    assert!(text.contains("rename"), "{text}");
+}
+
+#[test]
+fn a_json_type_named_like_a_driver_import_is_rejected_with_a_rename_hint() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[(
+            "queries/events.sql",
+            "-- @name GetEvent\n-- @returns :one\n-- @json payload = PoolClient\nSELECT id, payload FROM events WHERE id = $1;\n",
+        )],
+        "typescript-pg",
+        "json_types_import = \"../types/json\"\n",
+    );
+
+    let output = run("generate", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("the @json type 'PoolClient'"), "{text}");
+    assert!(text.contains("rename"), "{text}");
+}
+
+#[test]
+fn a_json_type_named_like_a_shared_module_declaration_is_rejected_in_per_file_modules() {
+    let dir = TempDir::new().unwrap();
+    let shared_row = "-- @name GetEvent\n-- @returns :one\n-- @row EventRow\nSELECT id FROM events WHERE id = $1;\n\n\
+                      -- @name FindEvent\n-- @returns :one\n-- @row EventRow\nSELECT id FROM events WHERE id = $1 LIMIT 1;\n";
+    let json_user = "-- @name GetPayload\n-- @returns :one\n-- @json payload = EventRow\nSELECT id, payload FROM events WHERE id = $1;\n\n\
+                     -- @name ListEvents\n-- @returns :many\n-- @row EventRow\nSELECT id FROM events;\n";
+    let config_path = write_json_project(
+        dir.path(),
+        &[("queries/a.sql", shared_row), ("queries/b.sql", json_user)],
+        "typescript-pg",
+        "output_layout = \"per_file\"\njson_types_import = \"../types/json\"\n",
+    );
+
+    let output = run("generate", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("the @json type 'EventRow'"), "{text}");
+    assert!(text.contains("rename"), "{text}");
+}
+
+#[test]
+fn a_json_typed_type_annotation_that_is_not_a_type_name_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[(
+            "queries/events.sql",
+            "-- @name GetEvent\n-- @returns :one\n-- @type payload = json_typed<typeof thing>\nSELECT id, payload FROM events WHERE id = $1;\n",
+        )],
+        "typescript-pg",
+        "json_types_import = \"../types/json\"\n",
+    );
+
+    let output = run("generate", &config_path);
+
+    let text = combined_output(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("the json_typed<...> argument must be a type name"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_json_typed_type_annotation_in_any_spelling_is_accepted_without_json_types_import() {
+    let dir = TempDir::new().unwrap();
+    let config_path = write_json_project(
+        dir.path(),
+        &[(
+            "queries/events.sql",
+            "-- @name GetEvent\n-- @returns :one\n-- @type payload = json_typed<Payload | null>\nSELECT id, payload FROM events WHERE id = $1;\n",
+        )],
+        "typescript-pg",
+        "",
+    );
+
+    generate_ok(&config_path);
+
+    assert!(read(dir.path(), "gen/queries.ts").contains("Payload | null"));
 }
