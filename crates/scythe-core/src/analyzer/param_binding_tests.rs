@@ -2127,3 +2127,86 @@ fn a_second_literal_does_not_replace_the_type_of_the_first() {
     let literals: Vec<&str> = analyzed.weak_params.iter().map(|w| w.literal.as_str()).collect();
     assert_eq!(literals, ["0"]);
 }
+
+/// The `(neutral type, nullable)` of each projected column of `sql`.
+fn projected_columns(sql: &str) -> Vec<(String, bool)> {
+    let query = parse_query(&query_source(sql)).unwrap();
+    let analyzed = analyze(&catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    analyzed
+        .columns
+        .into_iter()
+        .map(|column| (column.neutral_type, column.nullable))
+        .collect()
+}
+
+/// Key-existence, containment and jsonpath match operators are predicates in a
+/// projection, not only in `WHERE` (#394). A NULL operand makes the result NULL.
+#[test]
+fn jsonb_predicate_operators_in_a_projection_infer_bool() {
+    for (operator, operand) in [
+        ("?", "'flag'"),
+        ("?|", "ARRAY['a', 'b']"),
+        ("?&", "ARRAY['a', 'b']"),
+        ("@>", "'{\"a\": 1}'::jsonb"),
+        ("<@", "'{\"a\": 1}'::jsonb"),
+        ("@?", "'$.a'"),
+        ("@@", "'$.a == 1'"),
+    ] {
+        let sql = format!("SELECT (attrs -> 'meta') {operator} {operand} AS hit FROM users;");
+        assert_eq!(projected_columns(&sql), vec![("bool".to_string(), true)], "{sql}");
+    }
+}
+
+#[test]
+fn jsonb_predicate_operator_on_non_null_operands_is_not_nullable() {
+    for operator in ["?", "@>", "<@"] {
+        let operand = if operator == "?" {
+            "'flag'"
+        } else {
+            "'{\"a\": 1}'::jsonb"
+        };
+        let sql = format!("SELECT '{{\"a\": 1}}'::jsonb {operator} {operand} AS hit FROM users;");
+        let expected = vec![("bool".to_string(), false)];
+        assert_eq!(projected_columns(&sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn jsonb_predicate_operators_inside_case_branches_infer_bool() {
+    for operator in ["?", "@>", "<@"] {
+        let operand = if operator == "?" {
+            "'flag'"
+        } else {
+            "'{\"a\": 1}'::jsonb"
+        };
+        let sql = format!(
+            "SELECT CASE WHEN id > 0 THEN (attrs -> 'meta') {operator} {operand} ELSE false END AS hit FROM users;"
+        );
+        assert_eq!(projected_columns(&sql), vec![("bool".to_string(), true)], "{sql}");
+    }
+}
+
+#[test]
+fn set_config_types_its_arguments_and_returns_text() {
+    let sql = "SELECT set_config('lock_timeout', $1, true) AS applied;";
+    assert_eq!(bound_params(sql), expected(&[("p1", "string", false)]));
+    assert_eq!(projected_columns(sql), vec![("string".to_string(), false)]);
+}
+
+#[test]
+fn current_setting_is_nullable_only_with_missing_ok() {
+    assert_eq!(
+        projected_columns("SELECT current_setting('lock_timeout') AS v;"),
+        vec![("string".to_string(), false)]
+    );
+    assert_eq!(
+        projected_columns("SELECT current_setting('app.tenant', true) AS v;"),
+        vec![("string".to_string(), true)]
+    );
+}
+
+#[test]
+fn current_setting_types_a_placeholder_name_as_text() {
+    let sql = "SELECT current_setting($1, true) AS v;";
+    assert_eq!(bound_params(sql), expected(&[("p1", "string", false)]));
+}
