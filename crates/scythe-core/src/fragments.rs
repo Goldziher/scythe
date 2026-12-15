@@ -74,6 +74,8 @@ struct ResolvedFragment {
     params: Vec<String>,
     /// Levels of includes below this fragment: 0 when it includes nothing.
     depth: usize,
+    /// The file that defines the fragment.
+    path: String,
 }
 
 #[derive(Debug)]
@@ -107,6 +109,11 @@ impl FragmentLibrary {
         }
         let fragments = resolve_all(&definitions)?;
         Ok((Self { fragments }, stripped))
+    }
+
+    /// Whether the file at `path` defines at least one fragment.
+    pub fn is_defined_in(&self, path: &str) -> bool {
+        self.fragments.values().any(|fragment| fragment.path == path)
     }
 
     /// Expand every `-- @include` line of `block`. A block without one is
@@ -557,6 +564,7 @@ fn resolve(
             text: lines.join("\n"),
             params,
             depth,
+            path: definition.path.clone(),
         },
     );
     Ok(())
@@ -759,6 +767,22 @@ mod tests {
 
     fn collect_error(files: &[SourceFile<'_>]) -> String {
         FragmentLibrary::collect(files, PG).unwrap_err().message
+    }
+
+    #[test]
+    fn is_defined_in_names_only_the_files_that_define_a_fragment() {
+        let library = FragmentLibrary::collect(
+            &[
+                file("defs.sql", "-- shared\n-- @fragment live\ndeleted_at IS NULL\n-- @end"),
+                file("queries.sql", "-- @name A\nSELECT 1;"),
+            ],
+            PG,
+        )
+        .unwrap()
+        .0;
+        assert!(library.is_defined_in("defs.sql"));
+        assert!(!library.is_defined_in("queries.sql"));
+        assert!(!library.is_defined_in("other.sql"));
     }
 
     #[test]

@@ -138,7 +138,7 @@ part of the 25 scythe rules or the 82 built-in total quoted above.
 | `SC-PRV07` | `unverifiable-provenance` | Generation target could not be verified: backend construction or artifact read failed | Warn |
 | `SC-PRV08` | `query-drift` | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to | Error |
 | `SC-PRV09` | `gen-target-invalid` | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root | Error |
-| `SC-PRV10` | `empty-query-file` | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked | Error |
+| `SC-PRV10` | `empty-query-file` | A query file has content but produced zero `-- name:` / `-- @name` query blocks and defines no `-- @fragment` -- nothing in it was checked | Error |
 | `SC-PRV11` | `options-drift` | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures | Error |
 
 All eleven `SC-PRV*` rules are ordinary registry rules: `scythe check` applies the same `[lint]` table

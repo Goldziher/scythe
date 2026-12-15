@@ -117,7 +117,12 @@ pub fn types_are_compatible(inferred: &str, reported: &str) -> bool {
     // every schema-qualified enum column in an otherwise exact match.
     let inferred = crate::neutral::normalize_neutral_type(inferred);
     let reported = crate::neutral::normalize_neutral_type(reported);
-    let (inferred, reported) = (inferred.as_ref(), reported.as_ref());
+    // The server never reports whether an array's elements may be NULL, so a
+    // `-- @nullable_elements` parameter (`array<nullable<int32>>`) is held to
+    // its element type alone.
+    let inferred = strip_element_nullability(&inferred);
+    let reported = strip_element_nullability(&reported);
+    let (inferred, reported) = (inferred.as_str(), reported.as_str());
 
     if inferred == reported {
         return true;
@@ -164,6 +169,18 @@ pub fn types_are_compatible(inferred: &str, reported: &str) -> bool {
     false
 }
 
+// `array<nullable<T>>` -> `array<T>`, at every array depth; any other type is returned unchanged.
+fn strip_element_nullability(neutral: &str) -> String {
+    let Some(element) = neutral.strip_prefix("array<").and_then(|rest| rest.strip_suffix('>')) else {
+        return neutral.to_string();
+    };
+    let element = element
+        .strip_prefix("nullable<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(element);
+    format!("array<{}>", strip_element_nullability(element))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +208,23 @@ mod tests {
     fn returns_none_for_types_outside_the_neutral_vocabulary() {
         assert_eq!(neutral_type_for(&Type::POINT), None);
         assert_eq!(neutral_type_for(&Type::XML), None);
+    }
+
+    #[test]
+    fn array_element_nullability_is_ignored() {
+        assert!(types_are_compatible("array<nullable<int32>>", "array<int32>"));
+        assert!(types_are_compatible("array<int32>", "array<nullable<int32>>"));
+        assert!(types_are_compatible(
+            "array<array<nullable<string>>>",
+            "array<array<string>>"
+        ));
+    }
+
+    #[test]
+    fn a_different_array_element_type_is_still_a_mismatch() {
+        assert!(!types_are_compatible("array<nullable<int32>>", "array<string>"));
+        assert!(!types_are_compatible("array<nullable<int32>>", "int32"));
+        assert!(!types_are_compatible("array<array<nullable<int32>>>", "array<int32>"));
     }
 
     #[test]

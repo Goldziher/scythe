@@ -92,7 +92,7 @@ backend and scythe version. Runs on every `scythe check`, no flag required.
 | `SC-PRV07` | warn | Generation target could not be verified: backend construction or artifact read failed |
 | `SC-PRV08` | error | Generated artifact's embedded query fingerprint differs from the current query set, or a generated per-file module that no query file maps to |
 | `SC-PRV09` | error | A `[[sql.gen]]` target could not be constructed -- unresolvable target, backend/engine that will not build, manifest override or options that fail to apply, or an output path escaping the project root |
-| `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks -- nothing in it was checked |
+| `SC-PRV10` | error | A query file has content but produced zero `-- name:` / `-- @name` query blocks and defines no `-- @fragment` -- nothing in it was checked |
 | `SC-PRV11` | error | Generated artifact was produced with different `[[sql.gen]]` options (derive list, serde flag, `row_type`, naming case, ...) or manifest overlay contents than this target now configures |
 
 ### Schema drift (SC-DRF)
@@ -117,7 +117,8 @@ Compares the committed DDL against a live database catalog. Runs only from
 | `SC-DRF13` | error | Composite field's DDL nullability does not match the live database |
 
 `SC-DRF02` and `SC-DRF09` are the warnings: every migrated database carries a `schema_migrations` or extension
-bookkeeping table the committed DDL never declares.
+bookkeeping table the committed DDL never declares. scythe's own `scythe_schema_migrations` table is never reported;
+a history table with another name needs a `[check] ignore_objects` entry.
 
 ## sqruff Rule Categories
 

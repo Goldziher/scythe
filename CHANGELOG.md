@@ -1013,6 +1013,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run plain DDL and DML only.
 - The PostgreSQL operators `?`, `?|`, `?&`, `@>`, `<@`, `@?` and `@@` infer `bool` in a projection and
   inside `CASE` branches, not `json` (issue #394).
+- `scythe check --database-url` no longer reports SC-VER05 for a parameter with `-- @nullable_elements`
+  (`array<nullable<int32>>`): the server never reports whether array elements may be NULL, so array
+  parameters and result columns are compared by element type only (issue #395).
+- SC-PRV10 no longer fires on a query file that defines `-- @fragment`s but no queries, such as a shared
+  fragment library with a header comment (issue #396).
+- The schema drift check leaves out scythe's own migration history table (`scythe_schema_migrations`), so
+  SC-DRF02 no longer reports it without an `ignore_objects` entry. A history table created with
+  `migrate --table <name>`, or adopted with `migrate baseline --from`, is not known to `check`: list it
+  under `[check] ignore_objects` (issue #401).
 - A correlated column inside `x = ANY (SELECT ...)` or `x <> ALL (SELECT ...)` resolves against the enclosing
   query, and an unknown column in such a subquery is reported as `UNKNOWN_COLUMN` instead of being dropped
   without an error.

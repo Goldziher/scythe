@@ -3192,8 +3192,14 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
             // `check` exists to catch. Reported instead of falling through
             // to the unconditional "All queries valid." below (#186). A
             // genuinely empty (or whitespace-only) file is left alone: there
-            // is nothing there that could have been misrecognised.
-            if expanded.blocks.is_empty() && expanded.errors.is_empty() && !file.content.trim().is_empty() {
+            // is nothing there that could have been misrecognised. A file
+            // that defines `-- @fragment`s is a fragment library, which
+            // legitimately holds no query blocks.
+            if expanded.blocks.is_empty()
+                && expanded.errors.is_empty()
+                && !file.content.trim().is_empty()
+                && !sources.library.is_defined_in(&file.path)
+            {
                 all_violations.push(QueryViolation {
                     query_name: String::new(),
                     rule_id: Cow::Borrowed("SC-PRV10"),
@@ -3517,6 +3523,16 @@ fn partition_verifiable_blocks(blocks: &[VerifiableBlock]) -> (Vec<&VerifiableBl
         .partition(|b| scythe_codegen::backends::normalize_engine(&b.engine) == "postgresql")
 }
 
+/// `ignore` plus scythe's own migration history table, which `scythe migrate`
+/// creates in the database and no DDL file declares. Only the default table
+/// name is known here: `--table` is a flag of `migrate`, not part of the
+/// config, so a differently named history table needs an `ignore_objects` glob.
+fn ignoring_migration_history(ignore: &scythe_inspect::IgnoreObjects) -> scythe_inspect::IgnoreObjects {
+    let history = scythe_inspect::IgnoreObjects::new(&[super::migrate_run::DEFAULT_TABLE])
+        .expect("the default history table name is a valid glob");
+    ignore.clone().merged(history)
+}
+
 /// Prepare every analyzed query against a live database and report where the
 /// server disagrees with static inference.
 ///
@@ -3545,6 +3561,7 @@ fn verify_against_database(
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let drift_ignore = ignoring_migration_history(ignore_objects);
 
     runtime.block_on(async {
         // `PgConnectError` renders the server's `FATAL: ...` text, which a bare
@@ -3572,11 +3589,10 @@ fn verify_against_database(
         eprintln!("Checking the schema for drift against the database...");
         let schemas: Vec<(&str, &scythe_inspect::SchemaDescription)> =
             pg_blocks.iter().map(|b| (b.name.as_str(), &b.schema)).collect();
-        let drift =
-            scythe_inspect::drift_findings_ignoring(&client, &schemas, drift_severities, ignore_objects).await?;
-        if !ignore_objects.is_empty() {
+        let drift = scythe_inspect::drift_findings_ignoring(&client, &schemas, drift_severities, &drift_ignore).await?;
+        if drift.ignored_objects > 0 {
             eprintln!(
-                "Ignored {} database object(s) matching [check] ignore_objects.",
+                "Ignored {} database object(s) matching [check] ignore_objects or scythe's migration history table.",
                 drift.ignored_objects
             );
         }
@@ -7508,6 +7524,55 @@ backend = \"rust-sqlx\"
         );
     }
 
+    fn sc_prv10_report(queries: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("schema.sql"),
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("queries.sql"), queries).unwrap();
+        std::fs::write(
+            dir.path().join("scythe.toml"),
+            concat!(
+                "[scythe]\nversion = \"1\"\n\n",
+                "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\n",
+                "schema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n",
+                "[[sql.gen]]\nbackend = \"rust-sqlx\"\noutput = \"generated\"\n",
+            ),
+        )
+        .unwrap();
+        let report_path = dir.path().join("report.json");
+        let _ = run_check(RunCheckOpts {
+            config_path: dir.path().join("scythe.toml").to_string_lossy().into_owned(),
+            database_url: None,
+            format: "json".to_string(),
+            output: Some(report_path.to_string_lossy().into_owned()),
+            exit_zero: true,
+        });
+        std::fs::read_to_string(&report_path).expect("a report file must have been written")
+    }
+
+    /// A shared fragment library with a header comment is a legitimate
+    /// layout (#396): its fragments count as content.
+    #[test]
+    fn run_check_does_not_report_sc_prv10_for_a_fragment_only_file() {
+        let report = sc_prv10_report("-- shared fragments\n-- @fragment live\ndeleted_at IS NULL\n-- @end\n");
+        assert!(
+            !report.contains("SC-PRV10"),
+            "a file holding only `-- @fragment` definitions must not be SC-PRV10:\n{report}"
+        );
+    }
+
+    #[test]
+    fn run_check_still_reports_sc_prv10_for_a_comment_only_file() {
+        let report = sc_prv10_report("-- every query in here got commented out\n-- not a fragment\n");
+        assert!(
+            report.contains("SC-PRV10"),
+            "a file with no fragments and no query blocks must still be SC-PRV10:\n{report}"
+        );
+    }
+
     /// Same regression as `run_check_sc_prv09_severity_follows_lint_config`,
     /// for `SC-PRV10`: before it joined `provenance_registry`, the
     /// empty-query-file check hardcoded `Severity::Error` inline, so
@@ -8231,6 +8296,25 @@ output = "src/generated"
             error.contains("invalid [scythe] unknown array_elements 'sometimes' (expected nullable | non_null)"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn drift_ignores_scythes_migration_history_table_in_any_schema() {
+        let ignore = ignoring_migration_history(&scythe_inspect::IgnoreObjects::default());
+        assert!(ignore.matches("scythe_schema_migrations"));
+        assert!(ignore.matches("public.scythe_schema_migrations"));
+        assert!(ignore.matches("ops.scythe_schema_migrations"));
+        assert!(!ignore.matches("users"));
+        assert!(!ignore.matches("schema_migrations"));
+    }
+
+    #[test]
+    fn drift_keeps_the_configured_ignore_objects_next_to_the_history_table() {
+        let configured = scythe_inspect::IgnoreObjects::new(&["other_tool_*"]).unwrap();
+        let ignore = ignoring_migration_history(&configured);
+        assert!(ignore.matches("other_tool_jobs"));
+        assert!(ignore.matches("scythe_schema_migrations"));
+        assert!(!ignore.matches("users"));
     }
 
     #[test]
