@@ -5,6 +5,11 @@
 //! dyn-compatible, so callers select a concrete type per engine rather than
 //! holding these behind a trait object.
 
+#[cfg(any(test, feature = "mysql", feature = "mariadb", feature = "mssql", feature = "oracle"))]
+use scythe_core::SqlDialect;
+#[cfg(any(test, feature = "mysql", feature = "mariadb", feature = "mssql", feature = "oracle"))]
+use scythe_core::sql_split::{UnterminatedRegion, split_sql_statements};
+
 #[cfg(feature = "pg")]
 pub mod postgres;
 
@@ -57,12 +62,12 @@ pub(crate) fn unique_namespace() -> String {
     format!("scythe_conformance_{}_{}", std::process::id(), n)
 }
 
-/// Splits `sql` on top-level `;` terminators.
+/// Splits `sql` into statements under the lexical rules of `dialect`, each
+/// without its terminating `;`.
 ///
-/// This is a naive split -- it has no notion of string literals or
-/// comments -- which is safe only because this crate's schema files are
-/// plain DDL with no embedded semicolons. It is not a general SQL statement
-/// splitter and must not be reused for arbitrary SQL.
+/// A `;` inside a string literal, quoted identifier, comment, dollar-quoted
+/// body or trigger body does not end a statement; see
+/// [`scythe_core::sql_split::split_sql_statements`].
 ///
 /// Shared by the three drivers whose clients refuse a multi-statement
 /// batch: `mysql_async` (MySQL/MariaDB) does not enable multi-statement
@@ -70,11 +75,88 @@ pub(crate) fn unique_namespace() -> String {
 /// not first in their batch, and OCI accepts exactly one statement per
 /// prepare. PostgreSQL (`batch_execute`) and SQLite (`execute_batch`) send
 /// the file verbatim and never call this.
-#[cfg(any(feature = "mysql", feature = "mariadb", feature = "mssql", feature = "oracle"))]
-pub(crate) fn split_statements(sql: &str) -> Vec<String> {
-    sql.split(';')
-        .map(str::trim)
-        .filter(|statement| !statement.is_empty())
-        .map(str::to_string)
-        .collect()
+///
+/// # Errors
+///
+/// [`UnterminatedRegion`] when a string, quoted identifier, comment or
+/// dollar-quoted body in `sql` is never closed.
+#[cfg(any(test, feature = "mysql", feature = "mariadb", feature = "mssql", feature = "oracle"))]
+pub(crate) fn split_statements(sql: &str, dialect: &SqlDialect) -> Result<Vec<String>, UnterminatedRegion> {
+    Ok(split_sql_statements(sql, dialect)?
+        .into_iter()
+        .map(|span| span.text)
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_plain_statements_and_drops_terminators() {
+        let statements = split_statements(
+            "CREATE TABLE a (id INT);\nCREATE TABLE b (id INT);\n",
+            &SqlDialect::MySQL,
+        )
+        .expect("script splits");
+        assert_eq!(statements, vec!["CREATE TABLE a (id INT)", "CREATE TABLE b (id INT)"]);
+    }
+
+    #[test]
+    fn keeps_a_semicolon_inside_a_string_literal() {
+        let statements = split_statements(
+            "INSERT INTO t (v) VALUES ('a;b'); INSERT INTO t (v) VALUES ('c');",
+            &SqlDialect::MySQL,
+        )
+        .expect("script splits");
+        assert_eq!(
+            statements,
+            vec!["INSERT INTO t (v) VALUES ('a;b')", "INSERT INTO t (v) VALUES ('c')"]
+        );
+    }
+
+    #[test]
+    fn keeps_a_semicolon_inside_a_comment() {
+        let statements = split_statements(
+            "-- first; second\nCREATE TABLE a (id INT); /* x; y */ CREATE TABLE b (id INT);",
+            &SqlDialect::MsSql,
+        )
+        .expect("script splits");
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[1], "CREATE TABLE b (id INT)");
+    }
+
+    #[test]
+    fn keeps_a_semicolon_inside_a_dollar_quoted_body() {
+        let script =
+            "CREATE FUNCTION f() RETURNS int AS $$ BEGIN PERFORM 1; RETURN 2; END; $$ LANGUAGE plpgsql;\nSELECT 1;";
+        let statements = split_statements(script, &SqlDialect::PostgreSQL).expect("script splits");
+        assert_eq!(
+            statements,
+            vec![
+                "CREATE FUNCTION f() RETURNS int AS $$ BEGIN PERFORM 1; RETURN 2; END; $$ LANGUAGE plpgsql",
+                "SELECT 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_a_semicolon_inside_a_trigger_body() {
+        let script = "CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW BEGIN UPDATE u SET n = n + 1; END;\nSELECT 1;";
+        let statements = split_statements(script, &SqlDialect::MySQL).expect("script splits");
+        assert_eq!(
+            statements,
+            vec![
+                "CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW BEGIN UPDATE u SET n = n + 1; END",
+                "SELECT 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_an_unterminated_string_literal() {
+        let error =
+            split_statements("SELECT 1;\nSELECT 'open;", &SqlDialect::MySQL).expect_err("string is never closed");
+        assert_eq!(error.line, 2);
+    }
 }

@@ -9,11 +9,16 @@
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, Row as MySqlRow, Value};
 
+use scythe_core::SqlDialect;
+use scythe_core::sql_split::UnterminatedRegion;
+
 use crate::executor::{Executor, ObservedRow};
 use crate::fixture::Engine;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MySqlError {
+    #[error("splitting the schema into statements: {0}")]
+    Split(#[source] UnterminatedRegion),
     #[error("connecting: {0}")]
     Connect(#[source] mysql_async::Error),
     #[error("preparing an isolated database: {0}")]
@@ -90,7 +95,7 @@ impl<E: EngineMarker + Send> Executor for MySqlExecutor<E> {
         // `execute_batch`, `mysql_async` does not execute multiple
         // statements in one round trip by default, so each `CREATE TABLE`
         // must be sent individually.
-        for statement in super::split_statements(schema_sql) {
+        for statement in super::split_statements(schema_sql, &SqlDialect::MySQL).map_err(MySqlError::Split)? {
             self.conn.query_drop(statement).await.map_err(MySqlError::Query)?;
         }
         Ok(())
