@@ -343,7 +343,7 @@ Apply and track database migrations, or convert a sqlc project.
 ```bash
 scythe migrate apply [OPTIONS]
 scythe migrate status [OPTIONS]
-scythe migrate baseline [OPTIONS] [VERSION]
+scythe migrate baseline [OPTIONS] [VERSION | --from <TOOL[=TABLE]>]
 scythe migrate verify [OPTIONS]
 scythe migrate [sqlc_config]
 ```
@@ -359,12 +359,14 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 | `--lock-timeout <SECS>` | `30` | How long to wait for the lock held by another runner |
 | `--dry-run` | false | `apply` and `baseline` only: print the plan, change nothing |
 | `--audit` | false | `apply` only: run `scythe audit` over the pending files first and exit 2 on error-severity findings |
-| `--allow-out-of-order` | false | `apply` and `verify` only: accept a pending file that sorts before the latest applied one |
+| `--allow-out-of-order` | false | `apply` and `verify`: accept a pending file that sorts before the latest applied one; `baseline --from`: accept a gap in the imported history |
 | `--format <FORMAT>` | `human` | `status` only: `human` or `json` |
+| `--check` | false | `status` only: after printing, exit 3 when a file is pending or changed or a recorded version has no file |
+| `--from <TOOL[=TABLE]>` | (none) | `baseline` only, PostgreSQL only: import another tool's history (`node-pg-migrate`, or `node-pg-migrate=schema.table` for a table other than `pgmigrations`); cannot be combined with `VERSION` |
 | `VERSION` | (every pending file) | `baseline` only: last migration file name to record |
 
 - `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
-- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors. A failed migration exits 1.
+- Exit 2 when an applied file changed (`apply`, `baseline`, `verify`), has no file any more (`verify`), a pending file sorts before the latest applied one (`apply`, `verify`) or `apply --audit` finds errors; `baseline --from` also exits 2 for a recorded name without a file or a gap in the imported history. `status --check` exits 3 when the files and the history differ. A failed migration exits 1.
 - PostgreSQL connections do not use TLS; a URL with `sslmode=require`, `verify-ca` or `verify-full` is rejected before connecting.
 
 `scythe migrate [sqlc_config]` (default `sqlc.yaml`, v1 or v2) converts query annotations from sqlc format to scythe format and generates a `scythe.toml`.
@@ -476,7 +478,8 @@ A default `scythe.toml` that cannot be parsed is set aside with a warning when `
 |------|---------|
 | 0 | Success |
 | 1 | Operational failure (unreadable config, parse error, I/O error), or a `scythe lint` / `scythe fmt --check` failure |
-| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; a stale file under `scythe snapshot --check`; applied-migration drift, an out-of-order file or `--audit` findings from `scythe migrate` |
+| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; a stale file under `scythe snapshot --check`; applied-migration drift, an out-of-order file, `--audit` findings or a refused `baseline --from` from `scythe migrate` |
+| 3 | `scythe migrate status --check` found a pending or changed file or a recorded version without a file |
 
 `--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `scythe snapshot` and `scythe migrate` have no such flag.
 

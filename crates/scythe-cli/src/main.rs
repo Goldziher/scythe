@@ -345,14 +345,36 @@ enum MigrateCommand {
         /// Output format: human (default), json
         #[arg(long, default_value = "human")]
         format: String,
+        /// Exit 3 after printing when a file is pending or changed or a
+        /// recorded version has no file
+        #[arg(long)]
+        check: bool,
     },
     /// Record existing migration files as applied without running them, for a
-    /// database already migrated by another tool
+    /// database already migrated by another tool. With --from, record the
+    /// files that tool's history names instead (PostgreSQL only); exits 2
+    /// without recording when a recorded name has no file or the history
+    /// has a gap.
     Baseline {
         #[command(flatten)]
         target: MigrateTarget,
         /// Last migration file name to record (default: every pending file)
         version: Option<String>,
+        /// Import the history of another tool: `node-pg-migrate`, or
+        /// `node-pg-migrate=schema.table` for a table other than
+        /// `pgmigrations` in the current schema. Cannot be combined with a
+        /// file name
+        #[arg(
+            long,
+            value_name = "TOOL[=TABLE]",
+            value_parser = commands::migrate_run::HistorySource::parse,
+            conflicts_with = "version"
+        )]
+        from: Option<commands::migrate_run::HistorySource>,
+        /// With --from, import the history even when a file is not recorded
+        /// but a later one is
+        #[arg(long, requires = "from")]
+        allow_out_of_order: bool,
         /// Print what would be recorded without recording it
         #[arg(long)]
         dry_run: bool,
@@ -383,15 +405,20 @@ fn run_migrate_command(command: MigrateCommand) -> Result<(), Box<dyn std::error
             allow_out_of_order,
             audit,
         }),
-        MigrateCommand::Status { target, format } => target.into_opts(MigrateAction::Status {
+        MigrateCommand::Status { target, format, check } => target.into_opts(MigrateAction::Status {
             format: StatusFormat::parse(&format)?,
+            check,
         }),
         MigrateCommand::Baseline {
             target,
             version,
+            from,
+            allow_out_of_order,
             dry_run,
         } => target.into_opts(MigrateAction::Baseline {
             through: version,
+            from,
+            allow_out_of_order,
             dry_run,
         }),
         MigrateCommand::Verify {

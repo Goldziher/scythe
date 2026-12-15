@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use scythe_core::dialect::SqlDialect;
 
+use super::adopt::HistorySource;
 use super::plan::{AppliedMigration, MigrationFile, Prepared};
 use super::split::{SqlStatement, TransactionMode};
 
@@ -80,6 +81,16 @@ pub trait Engine {
 
     /// Record files as applied without running them, atomically.
     async fn baseline(&self, files: &[&MigrationFile]) -> Result<(), String>;
+
+    /// Names another tool recorded in its history table, oldest first.
+    /// Reading a foreign history is PostgreSQL only; other engines refuse. A
+    /// table that does not exist is an error.
+    async fn foreign_history(&self, source: &HistorySource) -> Result<Vec<String>, String> {
+        Err(format!(
+            "--from {} reads a PostgreSQL history table and cannot be used with this engine",
+            source.tool()
+        ))
+    }
 
     /// Whether this engine cannot run `statement` inside the transaction a file
     /// would otherwise run in, beyond the statements every engine shares.

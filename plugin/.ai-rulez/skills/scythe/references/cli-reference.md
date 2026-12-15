@@ -197,13 +197,14 @@ Apply and track database migrations (PostgreSQL, MySQL/MariaDB, SQLite), or conv
 
 ```bash
 scythe migrate apply [--dry-run] [--audit] [--allow-out-of-order]  # Run pending files
-scythe migrate status [--format json]   # applied / baselined / pending / changed / missing
+scythe migrate status [--format json] [--check]  # applied / baselined / pending / changed / missing; --check exits 3 on drift
 scythe migrate baseline [VERSION]       # Record files as applied without running them
+scythe migrate baseline --from node-pg-migrate[=schema.table]  # Import node-pg-migrate's history (PostgreSQL)
 scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs files on disk
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```
 
-Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; exit 1 for a failed migration. PostgreSQL connections use no TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected. MySQL files always run statement by statement (DDL commits implicitly).
+Runner flags: `-c, --config`, `--name` (`[[sql]]` block), `--database-url`, `--table` (default `scythe_schema_migrations`), `--lock-timeout` (seconds, default 30). Migrations are the block's `schema` files; the file name is the version. `--audit` runs `scythe audit` over the pending files first and refuses on error-severity findings. A pending file that sorts before the latest applied one is refused unless `--allow-out-of-order`. Exit 2 when an applied file changed or went missing, a file is out of order or the audit refuses; `baseline --from` also exits 2 for a recorded name without a file or a gap in the history (`--allow-out-of-order` accepts the gap); `status --check` exits 3 when a file is pending or changed or a recorded version has no file; exit 1 for a failed migration. PostgreSQL connections use no TLS: `sslmode=require|verify-ca|verify-full` URLs are rejected. MySQL files always run statement by statement (DDL commits implicitly).
 
 ## Exit Codes
 
@@ -216,7 +217,8 @@ must not be mistaken for a clean run.
 |------|---------|
 | 0 | Success -- no error-severity findings, or `--exit-zero` was passed |
 | 1 | Operational failure: unreadable config, unreadable inputs or I/O error |
-| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); a stale file under `snapshot --check`; applied-migration drift, out-of-order file or `--audit` findings (`migrate`) |
+| 2 | Error-severity findings, including query parse/analysis and unconstructible check targets (`check`, `lint`, `audit`, `inspect`); a stale file under `snapshot --check`; applied-migration drift, out-of-order file, `--audit` findings or a refused `baseline --from` (`migrate`) |
+| 3 | `migrate status --check` found a pending or changed file or a recorded version without a file |
 
 `--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `snapshot` and `migrate` have no such flag, so a stale `snapshot --check` always exits 2. It does not affect 1: an operational failure is
 still a failure.
