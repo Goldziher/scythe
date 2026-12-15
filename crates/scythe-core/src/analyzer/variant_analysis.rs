@@ -11,19 +11,20 @@ use crate::errors::ScytheError;
 use crate::parser::{Query, VariantTemplate, parse_sql_statement};
 use crate::variants;
 
-use super::{AnalyzedQuery, analyze_single};
+use super::{AnalyzeOptions, AnalyzedQuery, analyze_single};
 
 /// Analyze every combination of `template` and require identical shapes.
 pub(super) fn analyze_variants(
     catalog: &Catalog,
     query: &Query,
     template: &VariantTemplate,
+    options: &AnalyzeOptions,
 ) -> Result<AnalyzedQuery, ScytheError> {
     let mut choices = variants::combinations(&template.specs).into_iter();
     let first_choice = choices.next().unwrap_or_default();
-    let mut first = analyze_combination(catalog, query, template, &first_choice)?;
+    let mut first = analyze_combination(catalog, query, template, &first_choice, options)?;
     for choice in choices {
-        let other = analyze_combination(catalog, query, template, &choice)?;
+        let other = analyze_combination(catalog, query, template, &choice, options)?;
         if let Some(difference) = shape_difference(&first, &other) {
             return Err(ScytheError::type_mismatch(format!(
                 "@variants: every combination must return the same columns and take the same parameters, but \
@@ -45,6 +46,7 @@ fn analyze_combination(
     query: &Query,
     template: &VariantTemplate,
     choice: &[usize],
+    options: &AnalyzeOptions,
 ) -> Result<AnalyzedQuery, ScytheError> {
     let with_combination =
         |error: ScytheError| in_combination(error, &query.name, &variants::describe(&template.specs, choice));
@@ -58,7 +60,7 @@ fn analyze_combination(
         annotations: query.annotations.clone(),
         variants: None,
     };
-    analyze_single(catalog, &combination).map_err(with_combination)
+    analyze_single(catalog, &combination, options).map_err(with_combination)
 }
 
 // Folds what `other` says beyond the shape into `first`, the analysis that is
@@ -90,7 +92,7 @@ fn in_combination(error: ScytheError, query_name: &str, choice: &str) -> ScytheE
 }
 
 // The first way `other` differs from `first` in what generated code exposes,
-// or `None` when the two have the same columns and parameters.
+// or `None` when the two have the same columns, parameters, enums and nested structs.
 fn shape_difference(first: &AnalyzedQuery, other: &AnalyzedQuery) -> Option<String> {
     let columns = |query: &AnalyzedQuery| -> Vec<(String, String, bool)> {
         query
@@ -113,7 +115,62 @@ fn shape_difference(first: &AnalyzedQuery, other: &AnalyzedQuery) -> Option<Stri
             render_columns(other)
         ));
     }
-    (params(first) != params(other)).then(|| format!("parameters {} vs {}", render_params(first), render_params(other)))
+    if params(first) != params(other) {
+        return Some(format!(
+            "parameters {} vs {}",
+            render_params(first),
+            render_params(other)
+        ));
+    }
+    if enums(first) != enums(other) {
+        return Some(format!("enums {} vs {}", render_enums(first), render_enums(other)));
+    }
+    (first.nested_structs != other.nested_structs).then(|| {
+        format!(
+            "nested structs {} vs {}",
+            render_nested_structs(first),
+            render_nested_structs(other)
+        )
+    })
+}
+
+// The enum types a query needs, in a form two analyses compare equal by: the
+// order the analyzer met them in is not part of the shape.
+fn enums(query: &AnalyzedQuery) -> Vec<(&str, &[String])> {
+    let mut enums: Vec<(&str, &[String])> = query
+        .enums
+        .iter()
+        .map(|info| (info.sql_name.as_str(), info.values.as_slice()))
+        .collect();
+    enums.sort_unstable();
+    enums
+}
+
+fn render_enums(query: &AnalyzedQuery) -> String {
+    let enums: Vec<String> = enums(query)
+        .into_iter()
+        .map(|(name, values)| format!("{name}({})", values.join(", ")))
+        .collect();
+    format!("[{}]", enums.join(", "))
+}
+
+fn render_nested_structs(query: &AnalyzedQuery) -> String {
+    let structs: Vec<String> = query
+        .nested_structs
+        .iter()
+        .map(|info| {
+            let fields: Vec<String> = info
+                .fields
+                .iter()
+                .map(|field| {
+                    let nullable = if field.nullable { "?" } else { "" };
+                    format!("{}: {}{nullable}", field.name, field.neutral_type)
+                })
+                .collect();
+            format!("{}{{{}}}", info.name, fields.join(", "))
+        })
+        .collect();
+    format!("[{}]", structs.join(", "))
 }
 
 fn render_columns(query: &AnalyzedQuery) -> String {
@@ -299,6 +356,64 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    fn enum_catalog() -> Catalog {
+        Catalog::from_ddl(&[
+            "CREATE TYPE mood AS ENUM ('happy', 'sad');",
+            "CREATE TABLE people (id SERIAL PRIMARY KEY, label TEXT NOT NULL, nick TEXT, mood mood NOT NULL);",
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn rejects_combinations_with_different_enums() {
+        let query = parse_query(
+            "-- @name Moods\n-- @returns :one\n-- @variants col = label | mood\n\
+             SELECT json_agg(json_build_object('v', {{col}})) AS items FROM people;",
+        )
+        .unwrap();
+        let error = analyze(&enum_catalog(), &query).unwrap_err();
+        assert_eq!(error.code, ErrorCode::TypeMismatch);
+        assert!(
+            error
+                .message
+                .contains("(col = mood) differs from (col = label): enums [] vs [mood(happy, sad)]"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn rejects_combinations_with_different_nested_structs() {
+        let query = parse_query(
+            "-- @name Nicks\n-- @returns :one\n-- @variants col = label | nick\n\
+             SELECT json_agg(json_build_object('v', {{col}})) AS items FROM people;",
+        )
+        .unwrap();
+        let error = analyze(&enum_catalog(), &query).unwrap_err();
+        assert_eq!(error.code, ErrorCode::TypeMismatch);
+        assert!(
+            error
+                .message
+                .contains("nested structs [nicks_row_items{v: string}] vs [nicks_row_items{v: string?}]"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn combinations_with_equal_enums_and_nested_structs_are_accepted() {
+        let query = parse_query(
+            "-- @name Moods\n-- @returns :one\n-- @variants col = label | mood\n\
+             SELECT mood, json_agg(json_build_object('v', label)) AS items FROM people \
+             WHERE {{col}} IS NOT NULL GROUP BY mood;",
+        )
+        .unwrap();
+        let analyzed = analyze(&enum_catalog(), &query).unwrap();
+        assert_eq!(analyzed.enums.len(), 1);
+        assert_eq!(analyzed.enums[0].sql_name, "mood");
+        assert_eq!(analyzed.nested_structs.len(), 1);
     }
 
     #[test]

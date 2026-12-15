@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use scythe_core::analyzer::AnalyzedQuery;
+use scythe_core::analyzer::{AnalyzeOptions, AnalyzedQuery, ArrayElements};
 use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::errors::ScytheError;
@@ -16,6 +16,34 @@ use scythe_lint::{LintContext, LintEngine, LintReport, QueryViolation, Severity,
 use serde::Deserialize;
 
 const EXECUTABLE_SCHEMA_ENGINES: &[&str] = &["sqlite", "sqlite3", "duckdb"];
+
+/// The `[scythe]` keys that change how every query is analyzed.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct AnalysisSettings {
+    /// `array_elements = "nullable" | "non_null"`: whether array parameters
+    /// take NULL elements unless `-- @nullable_elements` says otherwise.
+    #[serde(default, deserialize_with = "deserialize_array_elements")]
+    pub array_elements: ArrayElements,
+}
+
+impl AnalysisSettings {
+    /// The options the analyzer runs under.
+    pub fn options(self) -> AnalyzeOptions {
+        AnalyzeOptions {
+            array_elements: self.array_elements,
+        }
+    }
+}
+
+fn deserialize_array_elements<'de, D>(deserializer: D) -> Result<ArrayElements, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    value
+        .parse()
+        .map_err(|message| serde::de::Error::custom(format!("invalid [scythe] {message}")))
+}
 
 /// How a configured schema becomes the catalog used by CLI commands.
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]

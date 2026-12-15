@@ -259,6 +259,33 @@ fn lines_of(findings: &[serde_json::Value], rule_id: &str) -> Vec<u64> {
         .collect()
 }
 
+/// A tokenizer failure at the very start of a file (an unterminated string
+/// before any statement) is one `SC-PARSE01`, not a panic and not a cascade.
+#[test]
+fn audit_reports_a_tokenizer_failure_at_file_start_as_exactly_one_parse_failure() {
+    for sql in [
+        "'unterminated\nGRANT ALL ON users TO bob;\n",
+        "/* never closed\nGRANT ALL ON users TO bob;\n",
+    ] {
+        let (code, findings) = audit_json(sql, "postgres");
+
+        assert_eq!(rule_ids(&findings), ["SC-PARSE01"], "{sql}: {findings:?}");
+        assert_eq!(lines_of(&findings, "SC-PARSE01"), vec![1], "{sql}: {findings:?}");
+        assert_eq!(code, Some(1), "{sql}: {findings:?}");
+    }
+}
+
+/// Multibyte text in a comment ahead of a statement on the same line does not
+/// shift the line the finding is reported on.
+#[test]
+fn audit_keeps_line_positions_after_a_multibyte_comment_on_the_statement_line() {
+    let sql = "SELECT 1;\n/* caf\u{e9} \u{1f600} */ GRANT ALL ON users TO bob;\nGRANT ALL ON posts TO bob;\n";
+    let (_, findings) = audit_json(sql, "postgres");
+
+    assert_eq!(lines_of(&findings, "SC-SEC02"), vec![2, 3], "{findings:?}");
+    assert!(lines_of(&findings, "SC-PARSE01").is_empty(), "{findings:?}");
+}
+
 /// A suppression after a maintenance statement applies to the statement it
 /// annotates, and the statement after that is still reported.
 #[test]

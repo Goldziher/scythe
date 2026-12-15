@@ -113,6 +113,28 @@ fn a_placeholder_repeated_around_a_quantified_subquery_is_one_parameter() {
     }
 }
 
+/// A name inside a quantified subquery that only the enclosing query defines resolves against it.
+#[test]
+fn a_correlated_name_in_a_quantified_subquery_resolves_against_the_outer_query() {
+    assert_eq!(
+        bound_params("SELECT a.id FROM users a WHERE a.id = ANY (SELECT 1 WHERE a.email = $1);"),
+        expected(&[("email", "string", false)])
+    );
+}
+
+#[test]
+fn an_unknown_column_in_a_quantified_subquery_is_an_error() {
+    for sql in [
+        "SELECT a.id FROM users a WHERE a.id = ANY (SELECT 1 WHERE a.nope = $1);",
+        "SELECT id FROM users WHERE id = ANY (SELECT u.id FROM users u WHERE u.nope = $1);",
+        "SELECT id FROM users WHERE id <> ALL (SELECT u.id FROM users u WHERE nope = $1);",
+    ] {
+        let query = parse_query(&query_source(sql)).unwrap();
+        let err = analyze(&catalog(), &query).expect_err(sql);
+        assert_eq!(err.code, ErrorCode::UnknownColumn, "{sql}: {err}");
+    }
+}
+
 #[test]
 fn placeholders_in_previously_dropped_positions_are_bound() {
     let cases: &[ParamCase] = &[

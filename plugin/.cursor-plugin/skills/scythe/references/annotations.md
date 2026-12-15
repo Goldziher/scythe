@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:0149393c3989dd8185c442588c8bf1f0c5fd263bbcc3e5038dbd3c4dbdd4f3db
-Source-Hash: blake3:ddaeee2924a45ae70cbfb1506223c02b27cdef5131009028a96e11c1ffecfc45
+Content-Hash: blake3:3bed89d4c21777777b620425fe5035d384ac81b3f59b9746f137144e9653c726
+Source-Hash: blake3:9731fd5690ad288b1b6ddd0f156cbc89e2dee82be67dc99a9327797d42efea8d
 Schema-Version: v1
 -->
 
@@ -165,6 +165,7 @@ array markers (`Item[]`, `[]Item`). `Foo Bar`, `Foo<`, `Foo<>`, `Foo-Bar`, an em
 `array<int32>` becomes `array<nullable<int32>>` (`Array<number | null>` in TypeScript,
 `Vec<Option<i32>>` in Rust, `list[int | None]` in Python). The array itself stays non-null. A
 parameter that is not an array is an `INVALID_ANNOTATION` error.
+`array_elements = "nullable"` under `[scythe]` applies it to every array parameter.
 
 ```sql
 -- @name ByPins

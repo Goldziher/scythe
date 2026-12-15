@@ -4,7 +4,9 @@
 //! second time because it lacks `IF NOT EXISTS` or `IF EXISTS`:
 //!
 //! - `CREATE TABLE`, `CREATE INDEX`, `CREATE EXTENSION`, `CREATE SCHEMA` and
-//!   `CREATE SEQUENCE` without `IF NOT EXISTS`;
+//!   `CREATE SEQUENCE` without `IF NOT EXISTS`. A temporary table or sequence
+//!   (`CREATE TEMP TABLE`, `CREATE TEMPORARY SEQUENCE`) is exempt: it lives only
+//!   as long as its session, so a retry cannot find it;
 //! - `DROP <object>` without `IF EXISTS`, for every object the parser reads
 //!   as `DROP` (tables, views, indexes, schemas, sequences, types, ...) and
 //!   for `DROP FUNCTION`, `PROCEDURE`, `TRIGGER`, `POLICY`, `RULE`,
@@ -98,7 +100,7 @@ impl Fragile {
 /// The statement, or each action of an `ALTER TABLE`, that has no guard.
 fn fragile_parts(stmt: &Statement, file: StatementScope<'_>) -> Vec<Fragile> {
     match stmt {
-        Statement::CreateTable(create) if !create.if_not_exists => {
+        Statement::CreateTable(create) if !create.if_not_exists && !create.temporary => {
             vec![Fragile::guardable(
                 format!("CREATE TABLE {}", create.name),
                 IF_NOT_EXISTS,
@@ -122,6 +124,7 @@ fn fragile_parts(stmt: &Statement, file: StatementScope<'_>) -> Vec<Fragile> {
         Statement::CreateSequence {
             name,
             if_not_exists: false,
+            temporary: false,
             ..
         } => vec![Fragile::guardable(format!("CREATE SEQUENCE {name}"), IF_NOT_EXISTS)],
         Statement::Drop {
@@ -552,6 +555,49 @@ mod tests {
         for sql in cases {
             assert!(outside(sql).is_empty(), "{sql}");
         }
+    }
+
+    #[test]
+    fn silent_on_a_temporary_table() {
+        let cases = [
+            "CREATE TEMP TABLE scratch (id bigint);",
+            "CREATE TEMPORARY TABLE scratch (id bigint);",
+            "CREATE GLOBAL TEMPORARY TABLE scratch (id bigint);",
+        ];
+        for sql in cases {
+            assert!(outside(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn silent_on_a_temporary_sequence() {
+        let cases = [
+            "CREATE TEMP SEQUENCE scratch_seq;",
+            "CREATE TEMPORARY SEQUENCE scratch_seq;",
+            "CREATE TEMPORARY SEQUENCE scratch_seq START 10;",
+        ];
+        for sql in cases {
+            assert!(outside(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn silent_on_a_temporary_view() {
+        let cases = [
+            "CREATE TEMP VIEW scratch AS SELECT 1;",
+            "CREATE TEMPORARY VIEW scratch AS SELECT 1;",
+        ];
+        for sql in cases {
+            assert!(outside(sql).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn still_flags_a_permanent_sequence_next_to_a_temporary_one() {
+        assert_eq!(
+            outside("CREATE TEMP SEQUENCE scratch_seq;\nCREATE SEQUENCE audit_seq;"),
+            [("CREATE SEQUENCE audit_seq".to_string(), IF_NOT_EXISTS.to_string())]
+        );
     }
 
     #[test]

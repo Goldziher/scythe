@@ -287,3 +287,101 @@ fn output_flag_writes_the_report_to_the_file_instead_of_stdout() {
     assert_eq!(output.status.code(), Some(EXIT_FINDINGS));
     assert_eq!(fs::read_to_string(dir.path().join("report.txt")).unwrap(), LINT_GCC);
 }
+
+const CHECK_DELETE_MESSAGE: &str = "DELETE statement has no WHERE clause — all rows will be affected";
+
+#[test]
+fn check_prints_each_machine_format_with_its_error_and_warning_findings() {
+    let dir = project();
+
+    let github = stdout(&run(&dir, "check", "github"));
+    assert!(
+        github.contains(&format!(
+            "::error file=queries.sql,line=1,title=SC-S02::{CHECK_DELETE_MESSAGE}\n"
+        )),
+        "{github}"
+    );
+    assert!(
+        github.contains("::warning file=queries.sql,line=1,title=SC-S03::avoid SELECT * — list columns explicitly\n"),
+        "{github}"
+    );
+
+    let gcc = stdout(&run(&dir, "check", "gcc"));
+    assert!(
+        gcc.contains(&format!("queries.sql:1:1: error: {CHECK_DELETE_MESSAGE} [SC-S02]\n")),
+        "{gcc}"
+    );
+    assert!(
+        gcc.contains("queries.sql:1:1: warning: avoid SELECT * — list columns explicitly [SC-S03]\n"),
+        "{gcc}"
+    );
+
+    let junit = stdout(&run(&dir, "check", "junit"));
+    assert!(
+        junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"scythe\""),
+        "{junit}"
+    );
+    assert!(
+        junit.contains(&format!(
+            "<failure message=\"{CHECK_DELETE_MESSAGE}\" type=\"SC-S02\">{CHECK_DELETE_MESSAGE}</failure>"
+        )),
+        "{junit}"
+    );
+    assert!(
+        junit.contains("<skipped message=\"warning: avoid SELECT * — list columns explicitly\"/>"),
+        "{junit}"
+    );
+
+    let gitlab: Vec<Value> = serde_json::from_str(&stdout(&run(&dir, "check", "gitlab"))).expect("gitlab json");
+    let severity_of = |rule: &str| {
+        gitlab
+            .iter()
+            .find(|issue| issue["check_name"] == rule)
+            .unwrap_or_else(|| panic!("{rule} missing: {gitlab:?}"))["severity"]
+            .clone()
+    };
+    assert_eq!(severity_of("SC-S02"), "major");
+    assert_eq!(severity_of("SC-S03"), "minor");
+}
+
+#[test]
+fn check_exits_with_findings_status_for_every_machine_format() {
+    for format in ["github", "junit", "gitlab", "gcc"] {
+        let dir = project();
+        let output = run(&dir, "check", format);
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_FINDINGS),
+            "check --format {format}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn check_output_flag_writes_the_report_to_the_file_instead_of_stdout() {
+    let dir = project();
+    let output = Command::cargo_bin("scythe")
+        .expect("scythe binary must exist")
+        .current_dir(dir.path())
+        .env_remove("DATABASE_URL")
+        .env_remove("SCYTHE_DATABASE_URL")
+        .args([
+            "check",
+            "--config",
+            "lint.toml",
+            "--format",
+            "gcc",
+            "--output",
+            "report.txt",
+        ])
+        .output()
+        .expect("run scythe");
+    assert_eq!(stdout(&output), "");
+    assert_eq!(output.status.code(), Some(EXIT_FINDINGS), "{}", stderr(&output));
+    let report = fs::read_to_string(dir.path().join("report.txt")).unwrap();
+    assert!(
+        report.contains(&format!("queries.sql:1:1: error: {CHECK_DELETE_MESSAGE} [SC-S02]\n")),
+        "{report}"
+    );
+}

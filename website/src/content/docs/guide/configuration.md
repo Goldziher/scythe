@@ -71,6 +71,7 @@ performance = "warn"
 |-------|------|----------|-------------|
 | `version` | string | yes | Config version. Currently `"1"`. |
 | `strict` | bool | no | Run the `check` query rules before `scythe generate` writes anything, and fail on an error-severity finding. Default `false`. Equivalent to `scythe generate --strict`; see the [CLI reference](/guide/cli-reference/). |
+| `array_elements` | string | no | `"non_null"` (default) or `"nullable"`: whether array parameters take NULL elements. `"nullable"` types every array parameter as `array<nullable<T>>` (`Array<number | null>` in TypeScript); `-- @nullable_elements` still applies to a single parameter under `"non_null"`. Any other value is a config error. Read by `generate`, `check` and `lint`. |
 
 ### `[[sql]]`
 
