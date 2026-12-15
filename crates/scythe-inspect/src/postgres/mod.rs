@@ -33,7 +33,8 @@ pub mod settings;
 pub mod sources;
 
 pub use connection::{
-    ConnectionTarget, PgConnectError, SslMode, connect, libpq_env_connection_string, parse_connection,
+    ConnectionTarget, PgConnectError, RootCert, SslMode, connect, libpq_env_connection_string, parse_connection,
+    parse_connection_with_env,
 };
 pub use settings::InspectSettings;
 

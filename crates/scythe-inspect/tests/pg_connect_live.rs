@@ -1,14 +1,29 @@
 //! Live-PG tests for the shared connect helper -- only run when the `live-tests`
 //! feature is enabled AND `$SCYTHE_TEST_DATABASE_URL` is set.
 //!
-//! The TLS tests also need `$SCYTHE_TEST_TLS_DATABASE_URL`, a URL of a server that
-//! offers TLS (without an `sslmode`), and optionally `$SCYTHE_TEST_TLS_ROOT_CERT`,
-//! the PEM file of the CA that signed the server certificate. Without the root
-//! certificate the `verify-full` test is skipped.
+//! `$SCYTHE_TEST_DATABASE_URL` is the URL of a server that does not offer TLS (no
+//! `sslmode`). The tests that need more are `#[ignore]`d, so a plain run never
+//! reports them green without running them; run them with `-- --include-ignored`
+//! and the variables below, or they fail naming the missing variable.
+//!
+//! - TLS tests: `$SCYTHE_TEST_TLS_DATABASE_URL`, a URL of a server that offers TLS
+//!   (no `sslmode`) whose host is `localhost`, and `$SCYTHE_TEST_TLS_ROOT_CERT`, the PEM
+//!   file of the private CA that signed the server certificate. The certificate must
+//!   name `localhost` and not `127.0.0.1`: the wrong-host tests connect to `127.0.0.1`.
+//! - Unix socket tests: `$SCYTHE_TEST_SOCKET_DIR`, the directory of the server's socket;
+//!   `$SCYTHE_TEST_SOCKET_PORT` (default 5432) names the socket file, and the role and
+//!   database are `postgres`.
 
 #![cfg(feature = "live-tests")]
 
 use scythe_inspect::postgres::connect;
+
+const LOCALHOST: &str = "localhost";
+const LOOPBACK: &str = "127.0.0.1";
+
+fn required_env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set for this test"))
+}
 
 fn url() -> String {
     std::env::var("SCYTHE_TEST_DATABASE_URL").expect(
@@ -17,10 +32,39 @@ fn url() -> String {
     )
 }
 
+fn tls_url() -> String {
+    required_env("SCYTHE_TEST_TLS_DATABASE_URL")
+}
+
 /// `base` with one more query parameter, whether or not it has a query already.
 fn with_param(base: &str, param: &str) -> String {
     let separator = if base.contains('?') { '&' } else { '?' };
     format!("{base}{separator}{param}")
+}
+
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
+/// `base` with `sslmode` and the private CA as `sslrootcert`.
+fn verifying(base: &str, mode: &str) -> String {
+    let root = percent_encode(&required_env("SCYTHE_TEST_TLS_ROOT_CERT"));
+    with_param(base, &format!("sslmode={mode}&sslrootcert={root}"))
+}
+
+/// The TLS URL pointed at the loopback address, which the certificate does not name.
+fn tls_url_by_address() -> String {
+    let base = tls_url();
+    assert!(
+        base.contains(LOCALHOST),
+        "SCYTHE_TEST_TLS_DATABASE_URL must use the host `{LOCALHOST}`: {base}"
+    );
+    base.replacen(LOCALHOST, LOOPBACK, 1)
 }
 
 async fn answer(connection: &str) -> i32 {
@@ -39,14 +83,25 @@ async fn is_encrypted(connection: &str) -> bool {
         .get(0)
 }
 
-#[tokio::test]
-async fn should_connect_with_sslmode_prefer() {
-    assert_eq!(answer(&with_param(&url(), "sslmode=prefer")).await, 1);
+async fn refusal(connection: &str) -> String {
+    match connect(connection, |_| {}).await {
+        Ok(_) => panic!("the connection must be refused: {connection}"),
+        Err(error) => error.to_string(),
+    }
 }
 
 #[tokio::test]
-async fn should_connect_without_an_sslmode() {
+async fn should_connect_in_plain_text_with_sslmode_prefer_to_a_server_without_tls() {
+    let connection = with_param(&url(), "sslmode=prefer");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(!is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+async fn should_connect_in_plain_text_without_an_sslmode_to_a_server_without_tls() {
     assert_eq!(answer(&url()).await, 1);
+    assert!(!is_encrypted(&url()).await);
 }
 
 #[tokio::test]
@@ -57,53 +112,94 @@ async fn should_connect_in_plain_text_with_sslmode_disable() {
     assert!(!is_encrypted(&connection).await);
 }
 
-fn tls_url() -> Option<String> {
-    std::env::var("SCYTHE_TEST_TLS_DATABASE_URL").ok()
+#[tokio::test]
+async fn should_refuse_sslmode_require_when_the_server_has_no_tls() {
+    let message = refusal(&with_param(&url(), "sslmode=require")).await;
+
+    assert!(message.contains("TLS"), "{message}");
 }
 
 #[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_encrypt_the_connection_with_sslmode_prefer() {
+    let connection = with_param(&tls_url(), "sslmode=prefer");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_encrypt_the_connection_without_an_sslmode() {
+    assert_eq!(answer(&tls_url()).await, 1);
+    assert!(is_encrypted(&tls_url()).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
 async fn should_encrypt_the_connection_with_sslmode_require() {
-    let Some(base) = tls_url() else {
-        eprintln!("skipping: SCYTHE_TEST_TLS_DATABASE_URL is not set");
-        return;
-    };
-    let connection = with_param(&base, "sslmode=require");
+    let connection = with_param(&tls_url(), "sslmode=require");
 
     assert_eq!(answer(&connection).await, 1);
     assert!(is_encrypted(&connection).await);
 }
 
 #[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_ROOT_CERT"]
 async fn should_verify_the_certificate_and_host_with_sslmode_verify_full() {
-    let (Some(base), Ok(root)) = (tls_url(), std::env::var("SCYTHE_TEST_TLS_ROOT_CERT")) else {
-        eprintln!("skipping: SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_ROOT_CERT are not both set");
-        return;
-    };
-    let encoded_root: String = root
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),
-            other => format!("%{other:02X}"),
-        })
-        .collect();
-    let connection = with_param(&base, &format!("sslmode=verify-full&sslrootcert={encoded_root}"));
+    let connection = verifying(&tls_url(), "verify-full");
 
     assert_eq!(answer(&connection).await, 1);
     assert!(is_encrypted(&connection).await);
 }
 
 #[tokio::test]
-async fn should_refuse_a_certificate_the_default_roots_do_not_trust_with_sslmode_verify_ca() {
-    let Some(base) = tls_url() else {
-        eprintln!("skipping: SCYTHE_TEST_TLS_DATABASE_URL is not set");
-        return;
-    };
-    if std::env::var("SCYTHE_TEST_TLS_ROOT_CERT").is_err() {
-        eprintln!("skipping: the server certificate may chain to a public root");
-        return;
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_ROOT_CERT"]
+async fn should_verify_the_certificate_with_sslmode_verify_ca() {
+    let connection = verifying(&tls_url(), "verify-ca");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(is_encrypted(&connection).await);
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL"]
+async fn should_refuse_a_private_ca_with_sslmode_verify_ca_and_the_bundled_roots() {
+    let message = refusal(&with_param(&tls_url(), "sslmode=verify-ca&sslrootcert=system")).await;
+
+    assert!(message.contains("UnknownIssuer"), "{message}");
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_ROOT_CERT"]
+async fn should_refuse_the_wrong_host_with_sslmode_verify_full() {
+    let message = refusal(&verifying(&tls_url_by_address(), "verify-full")).await;
+
+    assert!(message.contains("NotValidForName"), "{message}");
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_TLS_DATABASE_URL and SCYTHE_TEST_TLS_ROOT_CERT"]
+async fn should_accept_the_wrong_host_with_sslmode_verify_ca() {
+    let connection = verifying(&tls_url_by_address(), "verify-ca");
+
+    assert_eq!(answer(&connection).await, 1);
+    assert!(is_encrypted(&connection).await);
+}
+
+fn socket_connection(mode: &str) -> String {
+    let dir = required_env("SCYTHE_TEST_SOCKET_DIR");
+    let port = std::env::var("SCYTHE_TEST_SOCKET_PORT").unwrap_or_else(|_| "5432".to_string());
+    format!("host='{dir}' port={port} user=postgres dbname=postgres sslmode={mode}")
+}
+
+#[tokio::test]
+#[ignore = "needs SCYTHE_TEST_SOCKET_DIR"]
+async fn should_connect_over_a_unix_socket_in_plain_text_with_every_sslmode() {
+    for mode in ["disable", "prefer", "require"] {
+        let connection = socket_connection(mode);
+
+        assert_eq!(answer(&connection).await, 1, "{mode}");
+        assert!(!is_encrypted(&connection).await, "{mode}");
     }
-
-    let result = connect(&with_param(&base, "sslmode=verify-ca"), |_| {}).await;
-
-    assert!(result.is_err(), "a private CA must not be trusted without sslrootcert");
 }

@@ -108,8 +108,11 @@ scythe inspect [database_url] [--format <fmt>] [--severity <level>] [--exit-zero
 The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 `$SCYTHE_DATABASE_URL`, then `[inspect].database_url` in `scythe.toml`, then (PostgreSQL)
 the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and
-`PGSSLROOTCERT` when `PGHOST` or `PGDATABASE` is set. PostgreSQL TLS follows the URL's `sslmode`
-(`disable`, `prefer` (default), `require`, `verify-ca`, `verify-full`) and `sslrootcert=<pem>`.
+`PGSSLROOTCERT` when `PGHOST` or `PGDATABASE` is set; those variables also fill any keyword a URL leaves
+unset. PostgreSQL TLS follows the URL's `sslmode` (`disable`, `prefer` (default: TLS, plain-text fallback),
+`require`, `verify-ca`, `verify-full`); `verify-ca` and `verify-full` trust `sslrootcert=<pem>`, else
+`$PGSSLROOTCERT`, else `~/.postgresql/root.crt`, and `sslrootcert=system` selects the bundled web PKI roots.
+Unix sockets never use TLS.
 
 | Flag | Default | Description |
 |------|---------|-------------|

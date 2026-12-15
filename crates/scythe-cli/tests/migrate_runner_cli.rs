@@ -1,8 +1,10 @@
 //! DB-free CLI tests for `scythe migrate apply|status|baseline|verify`.
-//! Everything here fails or returns before a database connection is opened;
+//! Everything here fails or returns before a database connection is opened (one test
+//! talks to a stub that only answers the TLS request);
 //! the live-database scenarios are in `migrate_runner_live.rs`.
 
 use std::fs;
+use std::io::{Read, Write};
 
 use assert_cmd::Command;
 use assert_cmd::assert::Assert;
@@ -178,7 +180,19 @@ fn an_unknown_sslmode_is_reported_without_echoing_the_url() {
 }
 
 #[test]
-fn a_url_requesting_tls_is_no_longer_rejected_before_connecting() {
+fn a_url_requiring_tls_negotiates_it_with_the_server() {
+    // The PostgreSQL SSLRequest packet: length 8, then the code 80877103.
+    const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 8];
+        stream.read_exact(&mut request).unwrap();
+        stream.write_all(b"N").unwrap();
+        request
+    });
+
     let (_dir, config) = project("postgresql");
     let assert = scythe()
         .args([
@@ -187,14 +201,19 @@ fn a_url_requesting_tls_is_no_longer_rejected_before_connecting() {
             "--config",
             &config,
             "--database-url",
-            "postgres://u@127.0.0.1:1/db?sslmode=verify-full",
+            &format!("postgres://u@127.0.0.1:{port}/db?sslmode=require"),
         ])
         .assert()
         .failure()
         .code(1);
+
     let stderr = stderr_of(&assert);
-    assert!(stderr.contains("failed to connect to postgres"), "{stderr}");
+    assert!(
+        stderr.contains("failed to connect to postgres: error performing TLS handshake: server does not support TLS"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("connects without TLS"), "{stderr}");
+    assert_eq!(server.join().unwrap(), SSL_REQUEST);
 }
 
 #[test]

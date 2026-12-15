@@ -282,9 +282,12 @@ Use `apply --audit` to review the pending migrations in the same step, or run
 ## Limits
 
 - PostgreSQL connections use TLS as `sslmode` asks: `prefer` (the default) tries TLS and falls
-  back to plain text, `require` encrypts without checking the certificate, `verify-ca` checks
-  the certificate chain and `verify-full` also checks the host name. `sslrootcert=<PEM file>`
-  names the trusted roots; without it the bundled web PKI roots are used.
+  back to plain text (also when the TLS handshake fails), `require` encrypts without checking the
+  certificate, `verify-ca` checks the certificate chain and `verify-full` also checks the host name.
+  Those two trust `sslrootcert=<PEM file>`, else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`;
+  `sslrootcert=system` selects the bundled web PKI roots. Unix sockets never use TLS. The libpq
+  variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`)
+  fill any keyword the URL leaves unset.
 - Statements are split with the engine's lexer, so MySQL `#` comments and
   backslash escapes and `CREATE TRIGGER ... BEGIN ... END` bodies stay whole. The
   MySQL client's `DELIMITER` command is not SQL and is not supported, and a

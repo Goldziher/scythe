@@ -468,7 +468,7 @@ A table, type, function, index or check constraint that needs a type, sequence, 
 
 The snapshot reads in one `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction with `SET LOCAL search_path = pg_catalog`, so the file is one consistent view of the catalog and does not depend on the role that runs it; the session's own settings are untouched. The connection uses TLS as the URL's `sslmode` asks, as `scythe inspect` does (see [TLS](#postgresql-tls)).
 
-A default `scythe.toml` that cannot be parsed is set aside with a warning when `--config` is not given; an explicit `--config` that cannot be read is an error. A failed connection prints the host, port, database and user, never the connection string.
+A default `scythe.toml` that cannot be parsed is set aside with a warning when `--config` is not given; an explicit `--config` that cannot be read is an error. A failed connection prints the host, port, database and user; the connection string, which may hold a password, is not printed.
 
 ### PostgreSQL TLS
 
@@ -477,14 +477,16 @@ Every command that connects to PostgreSQL (`check --database-url`, `inspect`, `s
 | `sslmode` | Behavior |
 |-----------|----------|
 | `disable` | Plain text only |
-| `prefer` (default) | Try TLS, fall back to plain text if the server refuses; the certificate is not checked |
+| `prefer` (default) | Try TLS; fall back to plain text if the server refuses it or the TLS handshake fails (a rejected login is not retried); the certificate is not checked |
 | `require` | TLS only; the certificate is not checked |
 | `verify-ca` | TLS only; the certificate chain must lead to a trusted root |
 | `verify-full` | TLS only; the chain must be trusted and the certificate must name the host |
 
-`sslrootcert=<path>` (a PEM file) sets the trusted roots for `verify-ca` and `verify-full`; without it the bundled web PKI roots are used. In a URL, percent-encode the path (`?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem`).
+`verify-ca` and `verify-full` trust the root certificates of `sslrootcert=<path>` (a PEM file), else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`; when none exists the connection fails and names these options. `sslrootcert=system` trusts the bundled web PKI roots instead. `disable`, `prefer` and `require` ignore `sslrootcert`. In a URL, percent-encode the path (`?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem`).
 
-When `inspect`, `snapshot` or `migrate` (PostgreSQL) finds no URL in the flag, `$DATABASE_URL`, `$SCYTHE_DATABASE_URL` or `[inspect].database_url`, and `PGHOST` or `PGDATABASE` is set, the connection is built from `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` (`localhost` when `PGHOST` is unset). Error messages name the host, port, database and user, never the password.
+A Unix socket host (`host=/var/run/postgresql`) never uses TLS, whatever the `sslmode`.
+
+The libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` are defaults for every keyword the connection string leaves unset; the string wins over them. When `inspect`, `snapshot` or `migrate` (PostgreSQL) finds no URL in the flag, `$DATABASE_URL`, `$SCYTHE_DATABASE_URL` or `[inspect].database_url`, and `PGHOST` or `PGDATABASE` is set, the connection is built from them alone. `PGDATABASE` without `PGHOST` connects to `localhost` over TCP; libpq would use its default Unix socket. Error messages name the host, port, database and user and do not print the connection string.
 
 ## Exit Codes
 
