@@ -291,7 +291,7 @@ pub(crate) fn resolve_url(
 
 /// [`resolve_url`] for PostgreSQL, with the libpq environment variables
 /// (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`,
-/// `PGSSLROOTCERT`) as the last fallback: they apply only when `PGHOST` or
+/// `PGSSLROOTCERT`, `PGCONNECT_TIMEOUT`) as the last fallback: they apply only when `PGHOST` or
 /// `PGDATABASE` is set and no other source gave a URL.
 pub(crate) fn resolve_postgres_url(
     positional: Option<&str>,

@@ -365,6 +365,7 @@ The runner subcommands work on the `schema` files of one `[[sql]]` block, in the
 | `--format <FORMAT>` | `human` | `status` only: `human` or `json` |
 | `--check` | false | `status` only: after printing, exit 3 when a file is pending or changed or a recorded version has no file |
 | `--from <TOOL[=TABLE]>` | (none) | `baseline` only, PostgreSQL only: import another tool's history (`node-pg-migrate`, or `node-pg-migrate=schema.table` for a table other than `pgmigrations`); a recorded name matches the file whose name minus `.up.sql` (or else `.sql`) equals it; cannot be combined with `VERSION`; `--dry-run` reads without the lock and refuses a gap too; stop the other tool first, its lock is not honoured; the history relation must be a table |
+| `--if-exists` | false | `baseline --from` only: when the other tool's history table does not exist (it never ran against this database), print a notice and exit 0 without recording anything or creating the history table; without it a missing table exits 1 |
 | `VERSION` | (every pending file) | `baseline` only: last migration file name to record |
 
 - `apply` runs pending files; `status` lists each file as applied, baselined, pending, changed or missing; `baseline` records files as applied without running them; `verify` compares recorded checksums with the files.
@@ -498,7 +499,7 @@ A server error on the encrypted connection is retried in plain text under `prefe
 
 A host list made only of Unix sockets (`host=/var/run/postgresql`) never uses TLS, whatever the `sslmode`. A socket mixed into a TCP list under `require`, `verify-ca` or `verify-full` fails closed and the next host is tried. Under `prefer`, the plain-text retry follows the error of the last host tried. `verify-full` with a `hostaddr` but no `host` fails, as in libpq, because there is no name to verify; an empty host in a list (`host=,db`, `PGHOST=a,,b`) is an error.
 
-The libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and `PGSSLROOTCERT` are defaults for every keyword the connection string leaves unset; the string wins over them, also for a URL from `--database-url` or `$DATABASE_URL`. When `inspect`, `snapshot` or `migrate` (PostgreSQL) finds no URL in the flag, `$DATABASE_URL`, `$SCYTHE_DATABASE_URL` or `[inspect].database_url`, and `PGHOST` or `PGDATABASE` is set, the connection is built from them alone. `PGDATABASE` without `PGHOST` connects to `localhost` over TCP; libpq would use its default Unix socket. Error messages name the host, port, database and user and do not print the connection string.
+The libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT` and `PGCONNECT_TIMEOUT` are defaults for every keyword the connection string leaves unset; the string wins over them, also for a URL from `--database-url` or `$DATABASE_URL`. When `inspect`, `snapshot` or `migrate` (PostgreSQL) finds no URL in the flag, `$DATABASE_URL`, `$SCYTHE_DATABASE_URL` or `[inspect].database_url`, and `PGHOST` or `PGDATABASE` is set, the connection is built from them alone. `PGDATABASE` without `PGHOST` connects to `localhost` over TCP; libpq would use its default Unix socket. Error messages name the host, port, database and user and do not print the connection string.
 
 Differences from libpq:
 

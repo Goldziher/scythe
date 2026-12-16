@@ -61,7 +61,7 @@
 //!   string nor `$PGSSLMODE` sets a mode, as in libpq.
 //!
 //! The libpq environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
-//! `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`) fill every keyword the connection
+//! `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGCONNECT_TIMEOUT`) fill every keyword the connection
 //! string leaves unset. [`libpq_env_connection_string`] builds a whole connection
 //! string from them.
 
@@ -105,7 +105,7 @@ const TLS_TRANSPORT: &str = "TLS";
 
 /// The libpq environment variables [`libpq_env_connection_string`] reads, with
 /// the connection-string keyword each one sets.
-const LIBPQ_ENV: [(&str, &str); 7] = [
+const LIBPQ_ENV: [(&str, &str); 8] = [
     ("PGHOST", "host"),
     ("PGPORT", "port"),
     ("PGUSER", "user"),
@@ -113,6 +113,7 @@ const LIBPQ_ENV: [(&str, &str); 7] = [
     ("PGDATABASE", "dbname"),
     ("PGSSLMODE", SSL_MODE_KEY),
     ("PGSSLROOTCERT", SSL_ROOT_CERT_KEY),
+    ("PGCONNECT_TIMEOUT", "connect_timeout"),
 ];
 
 /// How a connection uses TLS; the `sslmode` of a connection string.
@@ -485,8 +486,8 @@ pub fn parse_connection(connection: &str) -> Result<ConnectionTarget, PgConnectE
 
 /// [`parse_connection`] reading the libpq variables through `get`.
 ///
-/// `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and
-/// `PGSSLROOTCERT` fill the keywords the string leaves unset; an empty variable
+/// `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`,
+/// `PGSSLROOTCERT` and `PGCONNECT_TIMEOUT` fill the keywords the string leaves unset; an empty variable
 /// counts as unset. `PGHOST` and `PGPORT` may list several comma-separated values.
 ///
 /// # Errors
@@ -602,6 +603,17 @@ fn fill_from_env(config: &mut Config, read: impl Fn(&str) -> Option<String>) -> 
         && let Some(dbname) = read("PGDATABASE")
     {
         config.dbname(dbname);
+    }
+    if config.get_connect_timeout().is_none()
+        && let Some(timeout) = read("PGCONNECT_TIMEOUT")
+    {
+        let seconds: u64 = timeout.trim().parse().map_err(|_| {
+            PgConnectError::Invalid(format!("PGCONNECT_TIMEOUT `{timeout}` is not a number of seconds"))
+        })?;
+        // As in libpq, zero means wait indefinitely.
+        if seconds > 0 {
+            config.connect_timeout(std::time::Duration::from_secs(seconds));
+        }
     }
     Ok(())
 }
@@ -1299,13 +1311,14 @@ mod tests {
             ("PGDATABASE", "shop"),
             ("PGSSLMODE", "verify-full"),
             ("PGSSLROOTCERT", "/etc/ca.pem"),
+            ("PGCONNECT_TIMEOUT", "7"),
         ]))
         .unwrap();
 
         assert_eq!(
             connection,
             "host='db.example.com' port='6432' user='scythe' password='p@ss:w/rd\\'\\\\' dbname='shop' \
-             sslmode='verify-full' sslrootcert='/etc/ca.pem'"
+             sslmode='verify-full' sslrootcert='/etc/ca.pem' connect_timeout='7'"
         );
         let parsed = target(&connection);
         assert_eq!(parsed.config.get_password(), Some(br"p@ss:w/rd'\".as_slice()));
@@ -1313,6 +1326,40 @@ mod tests {
         assert_eq!(parsed.config.get_user(), Some("scythe"));
         assert_eq!(parsed.ssl_mode, SslMode::VerifyFull);
         assert_eq!(parsed.root_cert, Some(RootCert::File(PathBuf::from("/etc/ca.pem"))));
+        assert_eq!(
+            parsed.config.get_connect_timeout(),
+            Some(&std::time::Duration::from_secs(7))
+        );
+    }
+
+    #[test]
+    fn should_take_the_connect_timeout_from_pgconnect_timeout_unless_the_string_sets_one() {
+        let from_env = target_with("host=db", &[("PGCONNECT_TIMEOUT", "30")]);
+        assert_eq!(
+            from_env.config.get_connect_timeout(),
+            Some(&std::time::Duration::from_secs(30))
+        );
+
+        let from_string = target_with("host=db connect_timeout=5", &[("PGCONNECT_TIMEOUT", "30")]);
+        assert_eq!(
+            from_string.config.get_connect_timeout(),
+            Some(&std::time::Duration::from_secs(5))
+        );
+
+        let indefinite = target_with("host=db", &[("PGCONNECT_TIMEOUT", "0")]);
+        assert_eq!(indefinite.config.get_connect_timeout(), None);
+    }
+
+    #[test]
+    fn should_reject_a_pgconnect_timeout_that_is_not_a_number() {
+        let error = parse_connection_with_env("host=db", env(&[("PGCONNECT_TIMEOUT", "soon")]))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("PGCONNECT_TIMEOUT `soon` is not a number of seconds"),
+            "{error}"
+        );
     }
 
     #[test]

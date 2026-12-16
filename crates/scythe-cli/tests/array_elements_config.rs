@@ -56,16 +56,16 @@ fn generated_code(dir: &Path) -> String {
 #[test]
 fn array_parameters_are_non_null_by_default_and_nullable_under_the_config() {
     let cases = [
-        ("", "Array<number>", "Array<number | null>"),
+        ("", "ReadonlyArray<number>", "ReadonlyArray<number | null>"),
         (
             "array_elements = \"nullable\"\n",
-            "Array<number | null>",
-            "Array<number | null>",
+            "ReadonlyArray<number | null>",
+            "ReadonlyArray<number | null>",
         ),
         (
             "array_elements = \"non_null\"\n",
-            "Array<number>",
-            "Array<number | null>",
+            "ReadonlyArray<number>",
+            "ReadonlyArray<number | null>",
         ),
     ];
     for (extra, find_users_type, pinned_type) in cases {

@@ -1,7 +1,7 @@
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:2369663d8ebc228075b124029dfa0f837f858d00f692921a063390648f7de8e4
-Source-Hash: blake3:3cd6aed06935320c6320737123cfd768c9588885b5abdd52291029c2a99d78c4
+Content-Hash: blake3:d7ded8368d0b5484836114178c738cc59b67b6a13547b1792c9703efe24fa9ea
+Source-Hash: blake3:d73d395324095e6ecfab1ff1321533d863f9b32c43310c6ef776d9423bb7233d
 Schema-Version: v1
 -->
 
@@ -115,8 +115,8 @@ scythe inspect [database_url] [--format <fmt>] [--severity <level>] [--exit-zero
 
 The connection URL resolves in order: positional argument, `$DATABASE_URL`,
 `$SCYTHE_DATABASE_URL`, then `[inspect].database_url` in `scythe.toml`, then (PostgreSQL)
-the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE` and
-`PGSSLROOTCERT` when `PGHOST` or `PGDATABASE` is set; those variables also fill any keyword a URL leaves
+the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`,
+`PGSSLROOTCERT` and `PGCONNECT_TIMEOUT` when `PGHOST` or `PGDATABASE` is set; those variables also fill any keyword a URL leaves
 unset, including a URL from `--database-url` or `$DATABASE_URL`. PostgreSQL TLS follows the URL's `sslmode` (`disable`, `allow` (plain text first, TLS if the server rejects it),
 `prefer` (default: TLS, plain-text fallback, also after a server error on the encrypted connection),
 `require`, `verify-ca`, `verify-full`); `verify-ca` and `verify-full` trust `sslrootcert=<pem>`, else
@@ -221,7 +221,7 @@ Apply and track database migrations (PostgreSQL, MySQL/MariaDB, SQLite), or conv
 scythe migrate apply [--dry-run] [--audit] [--allow-out-of-order]  # Run pending files
 scythe migrate status [--format json] [--check]  # applied / baselined / pending / changed / missing; --check exits 3 on drift
 scythe migrate baseline [VERSION]       # Record files as applied without running them
-scythe migrate baseline --from node-pg-migrate[=schema.table]  # Import node-pg-migrate's history (PostgreSQL)
+scythe migrate baseline --from node-pg-migrate[=schema.table] [--if-exists]  # Import node-pg-migrate's history (PostgreSQL); --if-exists exits 0 when its table is missing
 scythe migrate verify [--allow-out-of-order]  # Checksums of applied files vs files on disk
 scythe migrate [sqlc_config]            # Convert a sqlc project (v1 or v2)
 ```

@@ -854,6 +854,70 @@ fn baseline_from_node_pg_migrate_with_no_recorded_migrations_says_so_and_records
 }
 
 #[test]
+fn baseline_from_node_pg_migrate_if_exists_with_no_history_table_exits_zero_and_records_nothing() {
+    for dry_run in [false, true] {
+        let fx = Fixture::new(if dry_run { "adopt_none_dry" } else { "adopt_none" });
+        fx.write("0001_users.sql", "SELECT 1/0;");
+        let from = fx.default_history_source();
+        let mut args = vec!["baseline", "--from", from.as_str(), "--if-exists"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+
+        let result = stdout(&fx.run(&args).success());
+
+        assert_eq!(
+            result,
+            format!(
+                "node-pg-migrate history table {}.pgmigrations does not exist; nothing to adopt \
+                 (node-pg-migrate never ran against this database)\n",
+                fx.schema
+            )
+        );
+        assert!(!fx.table_exists("history"));
+        assert!(!fx.table_exists("pgmigrations"));
+    }
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_without_if_exists_still_fails_on_a_missing_history_table() {
+    let fx = Fixture::new("adopt_none_strict");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+
+    let result = fx
+        .run(&["baseline", "--from", &fx.default_history_source()])
+        .failure()
+        .code(1);
+
+    assert!(
+        stderr(&result).contains(&format!(
+            "node-pg-migrate history table \"{}\".\"pgmigrations\" does not exist; name the right table \
+             with --from node-pg-migrate=schema.table",
+            fx.schema
+        )),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!fx.table_exists("history"));
+}
+
+#[test]
+fn baseline_from_node_pg_migrate_if_exists_adopts_a_table_that_is_present() {
+    let fx = Fixture::new("adopt_if_exists_present");
+    fx.write("0001_users.sql", "SELECT 1/0;");
+    fx.write("0002_posts.sql", "SELECT 1/0;");
+    fx.node_pg_migrate_history(&format!("{}.pgmigrations", fx.schema), &["0001_users"]);
+
+    let result = stdout(
+        &fx.run(&["baseline", "--from", &fx.default_history_source(), "--if-exists"])
+            .success(),
+    );
+
+    assert!(result.ends_with("baselined 1 migration(s)\n"), "{result}");
+    assert_eq!(fx.baselined_versions(), "0001_users.sql");
+}
+
+#[test]
 fn baseline_from_node_pg_migrate_refuses_two_files_with_one_stem_and_records_nothing() {
     let fx = Fixture::new("adopt_dup");
     fx.write("0001_users.up.sql", "SELECT 1/0;");

@@ -29,6 +29,8 @@ geometry = "string"
 
 [types.containers]
 array = "{T}[]"
+# Parameters are only read, so they accept a readonly array.
+array_param = "ReadonlyArray<{T}>"
 nullable = "{T} | null"
 json_typed = "{T}"
 

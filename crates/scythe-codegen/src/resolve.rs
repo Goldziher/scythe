@@ -1,6 +1,6 @@
 use scythe_backend::manifest::BackendManifest;
 use scythe_backend::naming::{NamingConfig, field_name, param_name};
-use scythe_backend::types::resolve_type_pair;
+use scythe_backend::types::{resolve_param_type_pair, resolve_type_pair};
 
 use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam};
 use scythe_core::errors::{ErrorCode, ScytheError};
@@ -126,7 +126,7 @@ pub fn resolve_params(
             let effective_neutral_type =
                 find_override(overrides, &column_match, &param.neutral_type).unwrap_or(&param.neutral_type);
 
-            let (full_type, lang_type) = resolve_type_pair(effective_neutral_type, manifest, param.nullable)
+            let (full_type, lang_type) = resolve_param_type_pair(effective_neutral_type, manifest, param.nullable)
                 .map(|(f, l)| (f.into_owned(), l.into_owned()))
                 .map_err(|e| {
                     ScytheError::new(

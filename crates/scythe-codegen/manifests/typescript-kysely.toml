@@ -28,6 +28,8 @@ inet = "string"
 
 [types.containers]
 array = "Array<{T}>"
+# Parameters are only read, so they accept a readonly array.
+array_param = "ReadonlyArray<{T}>"
 nullable = "{T} | null"
 range = "string"
 json_typed = "{T}"

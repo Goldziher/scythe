@@ -78,7 +78,7 @@ export interface IdsNotInRow {
 /** Fetch all IdsNotInRow rows. */
 export async function idsNotIn(
 	client: Pick<PoolClient, "query">,
-	ids: Array<string>,
+	ids: ReadonlyArray<string>,
 ): Promise<IdsNotInRow[]> {
 	const { rows } = await client.query<IdsNotInRow>(
 		`SELECT id FROM probe_items WHERE id <> ALL($1::text[])`,
@@ -189,7 +189,7 @@ export interface UnnestTagsRow {
 /** Fetch all UnnestTagsRow rows. */
 export async function unnestTags(
 	client: Pick<PoolClient, "query">,
-	p1: Array<string>,
+	p1: ReadonlyArray<string>,
 ): Promise<UnnestTagsRow[]> {
 	const { rows } = await client.query<UnnestTagsRow>(
 		`SELECT t.x FROM unnest($1::text[]) AS t(x)`,

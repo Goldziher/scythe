@@ -6,8 +6,8 @@ license: MIT
 
 <!--
 AI-RULEZ :: GENERATED FILE — DO NOT EDIT
-Content-Hash: blake3:55dbbae4662db64409f66e908299e80f222cc2dc79e72c225096250ecbf730cb
-Source-Hash: blake3:3cd6aed06935320c6320737123cfd768c9588885b5abdd52291029c2a99d78c4
+Content-Hash: blake3:90db7ed395cb1a5fc87f506a78af0923396e3a5a2b3a7d6b64b315200c7ef9f8
+Source-Hash: blake3:d73d395324095e6ecfab1ff1321533d863f9b32c43310c6ef776d9423bb7233d
 Schema-Version: v1
 -->
 
@@ -94,6 +94,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
 | `--from node-pg-migrate[=schema.table]` | migrate baseline | Import node-pg-migrate's history table (PostgreSQL, up files only) |
+| `--if-exists` | migrate baseline (with `--from`) | Exit 0 and record nothing when the other tool's history table does not exist |
 | `--allow-out-of-order` | migrate baseline (with `--from`) | Import a history with gaps; the gap files stay pending |
 | `--check` | migrate status | Exit 3 when a file is pending or changed or a recorded version has no file |
 | `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL, MySQL, or a SQLite file; PostgreSQL TLS follows `sslmode`) |

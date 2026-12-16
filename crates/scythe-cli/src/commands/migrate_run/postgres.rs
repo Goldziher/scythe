@@ -191,7 +191,8 @@ impl Engine for Session {
 
     /// Names recorded in another tool's history table, in its own order. The
     /// table is quoted exactly as given, in the current schema when none is.
-    async fn foreign_history(&self, source: &HistorySource) -> Result<Vec<String>, String> {
+    /// `None` when the table does not exist and `missing_ok` is set.
+    async fn foreign_history(&self, source: &HistorySource, missing_ok: bool) -> Result<Option<Vec<String>>, String> {
         let table = source.table();
         let schema = match &table.schema {
             Some(schema) => schema.clone(),
@@ -218,6 +219,9 @@ impl Engine for Session {
             .map_err(|error| format!("failed to look up {} history table {qualified}: {error}", source.tool()))?
             .get::<_, Option<String>>(0);
         let Some(relkind) = relkind else {
+            if missing_ok {
+                return Ok(None);
+            }
             return Err(format!(
                 "{} history table {qualified} does not exist; name the right table with --from {}=schema.table",
                 source.tool(),
@@ -237,7 +241,8 @@ impl Engine for Session {
             .query(&source.names_query(&table), &[])
             .await
             .map_err(|error| format!("failed to read {} history table {qualified}: {error}", source.tool()))?;
-        rows.iter()
+        let names: Result<Vec<String>, String> = rows
+            .iter()
             .map(|row| {
                 let id = row.try_get::<_, Option<String>>(1);
                 row.try_get::<_, Option<String>>(0)
@@ -250,7 +255,8 @@ impl Engine for Session {
                         )
                     })
             })
-            .collect()
+            .collect();
+        names.map(Some)
     }
 }
 

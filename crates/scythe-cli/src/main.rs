@@ -214,7 +214,7 @@ enum Commands {
     /// Connection URL is resolved in order: positional argument, then
     /// $DATABASE_URL, then $SCYTHE_DATABASE_URL, then [inspect].database_url
     /// in scythe.toml, then (PostgreSQL) the libpq variables PGHOST, PGPORT,
-    /// PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE and PGSSLROOTCERT when PGHOST
+    /// PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE, PGSSLROOTCERT and PGCONNECT_TIMEOUT when PGHOST
     /// or PGDATABASE is set. PostgreSQL TLS follows the URL's sslmode
     /// (disable, prefer, require, verify-ca, verify-full) and sslrootcert.
     Inspect {
@@ -254,8 +254,8 @@ enum Commands {
     ///
     /// Connection URL is resolved in order: --database-url, then
     /// $DATABASE_URL, then $SCYTHE_DATABASE_URL, then the libpq variables
-    /// PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE and
-    /// PGSSLROOTCERT when PGHOST or PGDATABASE is set.
+    /// PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE,
+    /// PGSSLROOTCERT and PGCONNECT_TIMEOUT when PGHOST or PGDATABASE is set.
     ///
     /// Objects matching `[check] ignore_objects` in scythe.toml (read when the
     /// file exists) or --exclude are left out. A view that reads a left-out
@@ -307,8 +307,8 @@ struct MigrateTarget {
     name: Option<String>,
     /// Database URL. Falls back to $DATABASE_URL, then $SCYTHE_DATABASE_URL,
     /// then [inspect].database_url in scythe.toml, then (PostgreSQL) the libpq
-    /// variables PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE and
-    /// PGSSLROOTCERT. PostgreSQL TLS follows the URL's sslmode and sslrootcert
+    /// variables PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE, PGSSLMODE,
+    /// PGSSLROOTCERT and PGCONNECT_TIMEOUT. PostgreSQL TLS follows the URL's sslmode and sslrootcert
     #[arg(long)]
     database_url: Option<String>,
     /// History table, optionally schema-qualified
@@ -392,6 +392,11 @@ enum MigrateCommand {
             conflicts_with = "version"
         )]
         from: Option<commands::migrate_run::HistorySource>,
+        /// With --from, exit 0 without recording anything when the other
+        /// tool's history table does not exist (it never ran against this
+        /// database), instead of failing
+        #[arg(long, requires = "from")]
+        if_exists: bool,
         /// With --from, import the history even when a file is not recorded
         /// but a later one is. The skipped files stay pending, so `apply` and
         /// `verify` need --allow-out-of-order too (or record them with
@@ -436,11 +441,13 @@ fn run_migrate_command(command: MigrateCommand) -> Result<(), Box<dyn std::error
             target,
             version,
             from,
+            if_exists,
             allow_out_of_order,
             dry_run,
         } => target.into_opts(MigrateAction::Baseline {
             through: version,
             from,
+            if_exists,
             allow_out_of_order,
             dry_run,
         }),

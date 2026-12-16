@@ -656,6 +656,23 @@ fn baseline_allow_out_of_order_needs_from() {
 }
 
 #[test]
+fn baseline_if_exists_needs_from() {
+    let fx = Fixture::new();
+    fx.write("001_a.sql", "SELECT 1;");
+
+    let result = fx.run(&["baseline", "--if-exists"]).failure().code(2);
+
+    let message = stderr(&result);
+    for expected in [
+        "the following required arguments were not provided",
+        "--from <TOOL[=TABLE]>",
+        "--if-exists",
+    ] {
+        assert!(message.contains(expected), "missing `{expected}` in {message}");
+    }
+}
+
+#[test]
 fn baseline_from_an_unknown_tool_is_a_usage_error() {
     let fx = Fixture::new();
     fx.write("001_a.sql", "SELECT 1;");

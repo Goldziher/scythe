@@ -93,8 +93,8 @@ pub trait Engine {
 
     /// Names another tool recorded in its history table, oldest first.
     /// Reading a foreign history is PostgreSQL only; other engines refuse. A
-    /// table that does not exist is an error.
-    async fn foreign_history(&self, source: &HistorySource) -> Result<Vec<String>, String> {
+    /// table that does not exist is an error, or `None` when `missing_ok`.
+    async fn foreign_history(&self, source: &HistorySource, _missing_ok: bool) -> Result<Option<Vec<String>>, String> {
         Err(foreign_history_unsupported(source, "this engine"))
     }
 

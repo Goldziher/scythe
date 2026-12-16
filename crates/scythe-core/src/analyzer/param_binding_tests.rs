@@ -2354,3 +2354,133 @@ fn schema_qualified_set_config_and_current_setting_type_like_the_unqualified_cal
         vec![("string".to_string(), false)]
     );
 }
+
+fn cte_dml_catalog() -> Catalog {
+    Catalog::from_ddl(&[
+        "CREATE TABLE s (id TEXT PRIMARY KEY, rev INT NOT NULL);",
+        "CREATE TABLE g (
+            id BIGSERIAL PRIMARY KEY,
+            server_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            issuer TEXT,
+            UNIQUE (server_id, user_id)
+        );",
+    ])
+    .unwrap()
+}
+
+/// `(name, neutral type, nullable)` per parameter in position order, plus the number of
+/// `RETURNING` columns, for a statement against [`cte_dml_catalog`].
+fn analyzed_cte_dml(sql: &str) -> (Vec<(String, String, bool)>, usize) {
+    let source = format!("-- @name Q\n-- @returns :opt\n{sql}");
+    let query = parse_query(&source).unwrap();
+    let analyzed = analyze(&cte_dml_catalog(), &query).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    let positions: Vec<i64> = analyzed.params.iter().map(|param| param.position).collect();
+    let expected_positions: Vec<i64> = (1..=i64::try_from(positions.len()).unwrap()).collect();
+    assert_eq!(positions, expected_positions, "{sql}: positions must be 1..=N");
+    let params = analyzed
+        .params
+        .into_iter()
+        .map(|param| (param.name, param.neutral_type, param.nullable))
+        .collect();
+    (params, analyzed.columns.len())
+}
+
+fn neutral_types(params: &[(String, String, bool)]) -> Vec<&str> {
+    params
+        .iter()
+        .map(|(_, neutral_type, _)| neutral_type.as_str())
+        .collect()
+}
+
+/// A `WITH ... INSERT ... SELECT` binds the source SELECT's placeholders exactly as the
+/// same INSERT without the CTE does, and still binds the CTE's own.
+#[test]
+fn an_insert_select_after_a_cte_binds_its_source_placeholders_like_without_the_cte() {
+    let (control, control_columns) = analyzed_cte_dml(
+        "INSERT INTO g (server_id, user_id, status, issuer)
+         SELECT s.id, $2::text, 'connected', $3::text FROM s WHERE s.id = $1
+         RETURNING *;",
+    );
+    assert_eq!(neutral_types(&control), vec!["string"; 3]);
+    assert_eq!(control_columns, 5);
+
+    for sql in [
+        "WITH live AS (SELECT id FROM s WHERE id = $1)
+         INSERT INTO g (server_id, user_id, status, issuer)
+         SELECT live.id, $2::text, 'connected', $3::text FROM live
+         RETURNING *;",
+        "WITH live AS (SELECT id FROM s WHERE id = $1)
+         INSERT INTO g (server_id, user_id, status, issuer)
+         SELECT live.id, $2::text, 'connected', $3::text FROM live
+         ON CONFLICT (server_id, user_id) DO UPDATE SET status = excluded.status
+         RETURNING *;",
+        "WITH live AS (SELECT id FROM s WHERE id = $1)
+         INSERT INTO g (server_id, user_id, status, issuer)
+         SELECT live.id, $2::text, 'connected', $3::text FROM live
+         ON CONFLICT (server_id, user_id) DO NOTHING
+         RETURNING *;",
+    ] {
+        let (params, columns) = analyzed_cte_dml(sql);
+        assert_eq!(params, control, "{sql}");
+        assert_eq!(columns, control_columns, "{sql}: RETURNING columns");
+    }
+}
+
+/// An uncast placeholder in the source SELECT takes the target column's type, with a CTE
+/// in front as without one.
+#[test]
+fn an_uncast_insert_select_placeholder_after_a_cte_takes_the_target_column_type() {
+    let (control, _) =
+        analyzed_cte_dml("INSERT INTO g (server_id, user_id, status) SELECT s.id, $2, $3 FROM s WHERE s.rev = $1;");
+    assert_eq!(neutral_types(&control), vec!["int32", "string", "string"]);
+
+    let (with_cte, _) = analyzed_cte_dml(
+        "WITH live AS (SELECT id FROM s WHERE rev = $1)
+         INSERT INTO g (server_id, user_id, status) SELECT live.id, $2, $3 FROM live;",
+    );
+    assert_eq!(with_cte, control);
+}
+
+/// The CTE's placeholder keeps its own type when it carries a cast.
+#[test]
+fn a_cast_placeholder_in_the_cte_of_an_insert_select_is_bound() {
+    let (params, _) = analyzed_cte_dml(
+        "WITH live AS (SELECT id FROM s WHERE rev = $1::int)
+         INSERT INTO g (server_id, user_id, status) SELECT live.id, $2::text, 'x' FROM live;",
+    );
+    assert_eq!(neutral_types(&params), vec!["int32", "string"]);
+}
+
+/// A `WITH ... UPDATE ... FROM` binds SET and WHERE placeholders as without the CTE.
+#[test]
+fn an_update_from_after_a_cte_binds_like_without_the_cte() {
+    let (control, control_columns) = analyzed_cte_dml(
+        "UPDATE g SET status = $2 FROM s WHERE s.id = $1 AND g.server_id = s.id AND g.user_id = $3 RETURNING g.*;",
+    );
+    assert_eq!(neutral_types(&control), vec!["string"; 3]);
+
+    let (with_cte, columns) = analyzed_cte_dml(
+        "WITH live AS (SELECT id FROM s WHERE id = $1)
+         UPDATE g SET status = $2 FROM live WHERE g.server_id = live.id AND g.user_id = $3 RETURNING g.*;",
+    );
+    assert_eq!(neutral_types(&with_cte), vec!["string"; 3]);
+    assert_eq!(columns, control_columns);
+}
+
+/// A `WITH ... DELETE ... USING` binds its WHERE placeholders as without the CTE.
+#[test]
+fn a_delete_using_after_a_cte_binds_like_without_the_cte() {
+    let (control, control_columns) = analyzed_cte_dml(
+        "DELETE FROM g USING s WHERE s.id = $1 AND g.server_id = s.id AND g.user_id = $2 RETURNING g.*;",
+    );
+    assert_eq!(neutral_types(&control), vec!["string"; 2]);
+
+    let (with_cte, columns) = analyzed_cte_dml(
+        "WITH live AS (SELECT id FROM s WHERE id = $1)
+         DELETE FROM g USING live WHERE g.server_id = live.id AND g.user_id = $2 RETURNING g.*;",
+    );
+    assert_eq!(neutral_types(&with_cte), vec!["string"; 2]);
+    assert_eq!(columns, control_columns);
+}

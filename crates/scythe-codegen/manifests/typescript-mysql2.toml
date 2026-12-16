@@ -27,6 +27,7 @@ inet = "string"
 
 [types.containers]
 array = "{T}[]"
+array_param = "ReadonlyArray<{T}>"
 nullable = "{T} | null"
 json_typed = "{T}"
 

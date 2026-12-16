@@ -381,6 +381,21 @@ impl<'a> Analyzer<'a> {
                     .collect();
                 Ok(cols)
             }
+            // `WITH ... INSERT/UPDATE/DELETE` parses as a query whose body is the
+            // data-modifying statement, so it takes the same analysis as the
+            // statement without the CTE (its source `SELECT`, `SET` and `WHERE`
+            // placeholders included) and yields its `RETURNING` columns.
+            SetExpr::Insert(Statement::Insert(insert)) => Ok(self.analyze_insert(insert)?.0),
+            SetExpr::Update(Statement::Update(update)) => Ok(self
+                .analyze_update(
+                    &update.table,
+                    &update.assignments,
+                    &update.from,
+                    &update.selection,
+                    &update.returning,
+                )?
+                .0),
+            SetExpr::Delete(Statement::Delete(delete)) => Ok(self.analyze_delete(delete)?.0),
             _ => Ok(Vec::new()),
         }
     }

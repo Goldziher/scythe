@@ -93,6 +93,7 @@ scythe migrate [sqlc_config]                   # Convert sqlc project
 | `--dialect` | lint, fmt, audit, inspect | SQL dialect: `postgres`, `mysql`, `sqlite`, `mssql`, `oracle`, `snowflake` |
 | `--database-url` | snapshot | Live PostgreSQL database to read (else `$DATABASE_URL`, then `$SCYTHE_DATABASE_URL`) |
 | `--from node-pg-migrate[=schema.table]` | migrate baseline | Import node-pg-migrate's history table (PostgreSQL, up files only) |
+| `--if-exists` | migrate baseline (with `--from`) | Exit 0 and record nothing when the other tool's history table does not exist |
 | `--allow-out-of-order` | migrate baseline (with `--from`) | Import a history with gaps; the gap files stay pending |
 | `--check` | migrate status | Exit 3 when a file is pending or changed or a recorded version has no file |
 | `--database-url` | migrate apply/status/baseline/verify | Database to migrate (PostgreSQL, MySQL, or a SQLite file; PostgreSQL TLS follows `sslmode`) |

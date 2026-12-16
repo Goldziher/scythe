@@ -57,7 +57,7 @@ Nine backends decode it -- `rust-sqlx` (`sqlx::types::Json<T>`),
 `python-psycopg3` (`T`), plus `php-pdo` and `php-amphp` (`T` through a `fromJson`
 factory), `typescript-pg`, `typescript-postgres`, and PostgreSQL `typescript-kysely`.
 The TypeScript backends emit `Array<T>` for array-shaped results so nullable elements remain
-`Array<T | null>`. Their JSON DTOs use raw SQL keys and JSON runtime scalar representations;
+`Array<T | null>`; array parameters are `ReadonlyArray<T>`, since the generated functions only read them. Their JSON DTOs use raw SQL keys and JSON runtime scalar representations;
 Zod uses `z.custom<T>()` rather than recursively validating them. Every other backend degrades the column to plain `json`,
 so its output is byte-identical to what it produced before this existed. Redshift
 is excluded even on those nine: it maps to the PostgreSQL dialect but has no

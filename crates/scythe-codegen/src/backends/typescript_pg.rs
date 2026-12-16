@@ -2883,6 +2883,66 @@ mod tests {
         assert!(row.contains("value: Array<string>;"), "got:\n{row}");
     }
 
+    /// A function only reads its arguments, so an array parameter is a
+    /// `ReadonlyArray` (a `readonly string[]` is not assignable to `Array`).
+    /// The value reaches the driver unchanged, and a row field stays `Array`.
+    #[test]
+    fn test_array_parameters_are_readonly_arrays_and_row_fields_are_not() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let mut query = probe_query("array<string>");
+        query.sql = "SELECT value FROM t WHERE tag = ANY($1::text[]) AND other = ANY($2::text[])".to_string();
+        query.params = vec![
+            AnalyzedParam {
+                name: "tags".to_string(),
+                neutral_type: "array<string>".to_string(),
+                nullable: false,
+                position: 1,
+                source_relation: None,
+            },
+            AnalyzedParam {
+                name: "others".to_string(),
+                neutral_type: "array<nullable<string>>".to_string(),
+                nullable: true,
+                position: 2,
+                source_relation: None,
+            },
+        ];
+
+        let result = crate::generate_with_backend(&query, &backend).unwrap();
+
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(query_fn.contains("tags: ReadonlyArray<string>"), "got:\n{query_fn}");
+        assert!(
+            query_fn.contains("others: ReadonlyArray<string | null> | null"),
+            "got:\n{query_fn}"
+        );
+        assert!(query_fn.contains("[tags, others]"), "got:\n{query_fn}");
+        assert!(!query_fn.contains(" Array<"), "got:\n{query_fn}");
+        let row = result.row_struct.as_deref().unwrap();
+        assert!(row.contains("value: Array<string>;"), "got:\n{row}");
+    }
+
+    /// A `@json` parameter is serialised, not passed as an array, so the
+    /// user-written type inside it is left as written.
+    #[test]
+    fn test_json_parameter_type_is_not_made_readonly() {
+        let backend = TypescriptPgBackend::new("postgresql").unwrap();
+        let mut query = probe_query("int32");
+        query.sql = "SELECT value FROM t WHERE payload = $1".to_string();
+        query.params = vec![AnalyzedParam {
+            name: "payload".to_string(),
+            neutral_type: "json_typed<Array<Item>>".to_string(),
+            nullable: false,
+            position: 1,
+            source_relation: None,
+        }];
+
+        let result = crate::generate_with_backend(&query, &backend).unwrap();
+
+        let query_fn = result.query_fn.as_deref().unwrap();
+        assert!(query_fn.contains("payload: Array<Item>"), "got:\n{query_fn}");
+    }
+
     #[test]
     fn test_bigint_option_number_restores_number_mapping() {
         let backend = backend_with(&[("bigint", "number")]);

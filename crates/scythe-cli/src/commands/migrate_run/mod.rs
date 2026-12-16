@@ -108,6 +108,9 @@ pub enum MigrateAction {
         through: Option<String>,
         /// Import the history of another tool instead of recording by position.
         from: Option<HistorySource>,
+        /// With `from`, succeed without recording anything when the other
+        /// tool's history table does not exist.
+        if_exists: bool,
         /// With `from`, accept a gap in the imported history.
         allow_out_of_order: bool,
         /// Print the targets without recording them.
@@ -330,6 +333,7 @@ async fn run_action(session: &impl Engine, opts: &RunMigrateOpts, project: &Proj
         MigrateAction::Baseline {
             through,
             from,
+            if_exists,
             allow_out_of_order,
             dry_run,
         } => {
@@ -338,6 +342,7 @@ async fn run_action(session: &impl Engine, opts: &RunMigrateOpts, project: &Proj
                 files,
                 through.as_deref(),
                 from.as_ref(),
+                *if_exists,
                 *allow_out_of_order,
                 *dry_run,
             );
@@ -481,11 +486,12 @@ async fn baseline(
     files: &[MigrationFile],
     through: Option<&str>,
     from: Option<&HistorySource>,
+    if_exists: bool,
     allow_out_of_order: bool,
     dry_run: bool,
 ) -> Result<Outcome, BoxError> {
     if let Some(source) = from {
-        return adopt_history(session, files, source, allow_out_of_order, dry_run).await;
+        return adopt_history(session, files, source, if_exists, allow_out_of_order, dry_run).await;
     }
     if !dry_run {
         session.ensure_table().await?;
@@ -506,10 +512,19 @@ async fn adopt_history(
     session: &impl Engine,
     files: &[MigrationFile],
     source: &HistorySource,
+    if_exists: bool,
     allow_out_of_order: bool,
     dry_run: bool,
 ) -> Result<Outcome, BoxError> {
-    let recorded = session.foreign_history(source).await?;
+    let Some(recorded) = session.foreign_history(source, if_exists).await? else {
+        println!(
+            "{} history table {} does not exist; nothing to adopt ({} never ran against this database)",
+            source.tool(),
+            source.table(),
+            source.tool()
+        );
+        return Ok(Outcome::Clean);
+    };
     let applied = session.applied().await?;
     let plan = build_plan(files, &applied);
     if refuse_changed(&plan) {

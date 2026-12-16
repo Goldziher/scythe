@@ -80,6 +80,7 @@ scythe migrate baseline --from node-pg-migrate   # import another tool's history
 | `--check` | false | `status`: after printing, exit 3 when a file is pending or changed or a recorded version has no file |
 | `--audit` | false | `apply`: run `scythe audit` over the pending files first; error-severity findings refuse the run (exit 2) |
 | `--allow-out-of-order` | false | `apply`, `verify`: accept a pending file that sorts before the latest applied one; `baseline --from`: accept a gap in the imported history |
+| `--if-exists` | false | `baseline --from`: exit 0 and record nothing when the other tool's history table does not exist |
 | `--format` | `human` | `status`: `human` or `json` |
 
 ## History table
@@ -313,6 +314,15 @@ scythe migrate baseline --from node-pg-migrate             # table `pgmigrations
 scythe migrate baseline --from node-pg-migrate=ops.migrations_log
 ```
 
+A deploy step that runs on every database, including a brand-new one the other tool never
+touched, adds `--if-exists`: when the history table does not exist, scythe prints that there
+is nothing to adopt and exits 0 without recording anything or creating its own history
+table. Without the flag a missing table exits 1.
+
+```bash
+scythe migrate baseline --from node-pg-migrate --if-exists && scythe migrate apply
+```
+
 When the other tool kept paired up and down files, the run order must contain only the up
 files: set `migration_format = "updown"` or glob only `*.up.sql`. A `*.down.sql` file left in
 the run order is reported as a gap, with a hint to that effect.
@@ -373,7 +383,7 @@ Use `apply --audit` to review the pending migrations in the same step, or run
   These trust `sslrootcert=<PEM file>`, else `$PGSSLROOTCERT`, else `~/.postgresql/root.crt`;
   `sslrootcert=system` (with `verify-full` only) selects the bundled Mozilla web PKI roots, not the operating system store. A host
   list made only of Unix sockets never uses TLS; a socket mixed into a TCP list under `require` or a
-  `verify-*` mode fails closed and the next host is tried. The libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`)
+  `verify-*` mode fails closed and the next host is tried. The libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGCONNECT_TIMEOUT`)
   fill any keyword the URL leaves unset, also a URL from `--database-url` or `$DATABASE_URL`.
 - Statements are split with the engine's lexer, so MySQL `#` comments and
   backslash escapes, Oracle `q'[...]'` literals, and the `BEGIN ... END` bodies

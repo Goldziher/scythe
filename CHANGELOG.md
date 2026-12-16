@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scythe migrate baseline --from <tool> --if-exists` exits 0 with a notice and records nothing when the
+  other tool's history table does not exist, so a "baseline, then apply" deploy step also runs on a new
+  database and on re-runs. It is valid only with `--from`; without it a missing table still exits 1.
+- PostgreSQL connections read `$PGCONNECT_TIMEOUT` (seconds; `0` waits indefinitely, as in libpq) when the
+  connection string sets no `connect_timeout`; a value that is not a number is an error naming the variable.
+
+### Changed
+
+- The TypeScript backends emit array parameters as `ReadonlyArray<T>` instead of `Array<T>`, so a caller
+  holding a `readonly T[]` can pass it. Row and result field types are unchanged.
+
+### Fixed
+
+- A PostgreSQL `WITH ... INSERT ... SELECT`, `WITH ... UPDATE ... FROM` or `WITH ... DELETE ... USING`
+  is analyzed like the same statement without the CTE: the placeholders of the INSERT's source `SELECT`,
+  of `SET` and of `WHERE` are bound instead of failing with `UNBOUND_PLACEHOLDER`, and its `RETURNING`
+  columns are reported.
+
 ## [0.22.0] - 2026-12-16
 
 ### Added
