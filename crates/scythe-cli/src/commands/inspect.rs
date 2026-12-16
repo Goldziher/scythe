@@ -246,7 +246,9 @@ pub(crate) fn resolve_engine(dialect: Option<&str>, url: Option<&str>) -> Result
 /// The engine a database URL names. Only the scheme is ever read or reported: the
 /// rest of the string holds the password.
 ///
-/// A libpq key/value string (`host=db dbname=shop`) has no scheme and is PostgreSQL.
+/// A libpq key/value string (`host=db dbname=shop`) has no scheme and is PostgreSQL,
+/// the only engine here whose driver reads one; it must name only libpq keywords, so
+/// another driver's string (`server=db;database=shop`) is not mistaken for one.
 /// Anything else without a `scheme://` prefix cannot be told apart, so it is refused
 /// without echoing it.
 fn engine_from_url(url: &str) -> Result<String, String> {
@@ -262,22 +264,14 @@ fn engine_from_url(url: &str) -> Result<String, String> {
             other => other.to_string(),
         });
     }
-    if is_key_value_connection_string(url) {
+    if scythe_inspect::postgres::is_libpq_key_value_string(url) {
         return Ok("postgres".to_string());
     }
     Err(
         "cannot determine the database engine from the database URL: it has no `scheme://` prefix \
-         and is not a `key=value` connection string; use a `postgres://` or `mysql://` URL or pass --dialect"
+         and is not a libpq `key=value` connection string; use a `postgres://` or `mysql://` URL or pass --dialect"
             .to_string(),
     )
-}
-
-fn is_key_value_connection_string(text: &str) -> bool {
-    text.split_whitespace().next().is_some_and(|first| {
-        first
-            .split_once('=')
-            .is_some_and(|(key, _)| !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
-    })
 }
 
 /// Resolve the database URL with the full precedence chain:
@@ -498,11 +492,31 @@ mod tests {
     }
 
     #[test]
-    fn resolve_engine_treats_a_key_value_string_as_postgres() {
-        assert_eq!(
-            resolve_engine(None, Some("host=db.example.com dbname=shop user=app password=s3cret")).unwrap(),
-            "postgres"
-        );
+    fn resolve_engine_treats_a_libpq_key_value_string_as_postgres() {
+        for url in [
+            "host=db.example.com dbname=shop user=app password=s3cret",
+            "host = db.example.com  dbname = shop",
+            "dbname=shop password='s3c;ret'",
+            "service=shop",
+        ] {
+            assert_eq!(resolve_engine(None, Some(url)).unwrap(), "postgres", "{url}");
+        }
+    }
+
+    #[test]
+    fn resolve_engine_refuses_a_key_value_string_that_libpq_would_not_read() {
+        for url in [
+            "server=db;database=s3cret;uid=app",
+            "host=db;dbname=s3cret",
+            "Host=db Database=shop Password=s3cret",
+            "hots=db dbname=shop password=s3cret",
+            "data_source=db password=s3cret",
+            "host=db password='s3cret",
+        ] {
+            let err = resolve_engine(None, Some(url)).unwrap_err();
+            assert!(err.contains("cannot determine the database engine"), "{url}: {err}");
+            assert!(!err.contains("s3cret"), "{url}: {err}");
+        }
     }
 
     #[test]

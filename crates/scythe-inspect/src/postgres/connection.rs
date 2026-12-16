@@ -73,7 +73,7 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, InvalidDnsNameError, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
 };
@@ -452,12 +452,8 @@ struct LibpqTls {
 }
 
 #[derive(Debug, Error)]
-enum TlsNameError {
-    #[error("host name must be specified for a verified SSL connection")]
-    MissingHost,
-    #[error(transparent)]
-    Invalid(#[from] InvalidDnsNameError),
-}
+#[error("host name must be specified for a verified SSL connection")]
+struct MissingTlsHost;
 
 impl<S> MakeTlsConnect<S> for LibpqTls
 where
@@ -465,14 +461,14 @@ where
 {
     type Stream = <MakeRustlsConnect as MakeTlsConnect<S>>::Stream;
     type TlsConnect = <MakeRustlsConnect as MakeTlsConnect<S>>::TlsConnect;
-    type Error = TlsNameError;
+    type Error = MissingTlsHost;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
         if domain.is_empty() && self.ssl_mode == SslMode::VerifyFull {
-            return Err(TlsNameError::MissingHost);
+            return Err(MissingTlsHost);
         }
         let domain = if domain.is_empty() { HOSTLESS_TLS_NAME } else { domain };
-        Ok(MakeTlsConnect::<S>::make_tls_connect(&mut self.make, domain)?)
+        Ok(MakeTlsConnect::<S>::make_tls_connect(&mut self.make, domain).unwrap_or_else(|never| match never {}))
     }
 }
 
@@ -709,7 +705,7 @@ fn percent_decode(text: &str) -> Result<String, PgConnectError> {
 fn split_key_values(text: &str) -> Result<(String, TlsSettings), PgConnectError> {
     let mut kept = Vec::new();
     let mut settings = Vec::new();
-    for (key, value) in parse_key_values(text)? {
+    for KeyValue { key, value, .. } in parse_key_values(text)? {
         match tls_key(&key) {
             Some(known) => settings.push((known, value)),
             None => kept.push(format!("{key}={}", quote_value(&value))),
@@ -718,9 +714,84 @@ fn split_key_values(text: &str) -> Result<(String, TlsSettings), PgConnectError>
     Ok((kept.join(" "), settings))
 }
 
+/// Connection keywords libpq accepts in a `key=value` string.
+const LIBPQ_KEYWORDS: &[&str] = &[
+    "application_name",
+    "channel_binding",
+    "client_encoding",
+    "connect_timeout",
+    "dbname",
+    "fallback_application_name",
+    "gssdelegation",
+    "gssencmode",
+    "gsslib",
+    "host",
+    "hostaddr",
+    "keepalives",
+    "keepalives_count",
+    "keepalives_idle",
+    "keepalives_interval",
+    "krbsrvname",
+    "load_balance_hosts",
+    "max_protocol_version",
+    "min_protocol_version",
+    "oauth_client_id",
+    "oauth_client_secret",
+    "oauth_issuer",
+    "oauth_scope",
+    "options",
+    "passfile",
+    "password",
+    "port",
+    "replication",
+    "require_auth",
+    "requirepeer",
+    "service",
+    "ssl_max_protocol_version",
+    "ssl_min_protocol_version",
+    "sslcert",
+    "sslcertmode",
+    "sslcompression",
+    "sslcrl",
+    "sslcrldir",
+    "sslkey",
+    "sslkeylogfile",
+    "sslmode",
+    "sslnegotiation",
+    "sslpassword",
+    "sslrootcert",
+    "sslsni",
+    "target_session_attrs",
+    "tcp_user_timeout",
+    "user",
+];
+
+/// Whether `text` is a libpq `key=value` connection string: it parses with
+/// libpq's grammar, holds at least one pair, names only libpq keywords and has
+/// no unescaped `;` in an unquoted value. A `;` is the pair separator of other
+/// drivers' connection strings (`host=db;database=shop`), which libpq would read
+/// as part of the value; quote or escape a value that really holds one.
+///
+/// Says only yes or no, so a caller never echoes the string, which may hold a password.
+pub fn is_libpq_key_value_string(text: &str) -> bool {
+    parse_key_values(text).is_ok_and(|pairs| {
+        !pairs.is_empty()
+            && pairs
+                .iter()
+                .all(|pair| LIBPQ_KEYWORDS.contains(&pair.key.as_str()) && !pair.bare_semicolon)
+    })
+}
+
+// One `key = value` pair; `bare_semicolon` when an unquoted value holds an unescaped `;`.
+struct KeyValue {
+    key: String,
+    value: String,
+    bare_semicolon: bool,
+}
+
 // libpq's keyword/value grammar: `key = value` pairs separated by white space,
 // a value either bare or single-quoted, `\` escaping the next character.
-fn parse_key_values(text: &str) -> Result<Vec<(String, String)>, PgConnectError> {
+fn parse_key_values(text: &str) -> Result<Vec<KeyValue>, PgConnectError> {
     let invalid = |detail: &str| PgConnectError::Invalid(detail.to_string());
     let mut chars = text.chars().peekable();
     let mut pairs = Vec::new();
@@ -740,17 +811,25 @@ fn parse_key_values(text: &str) -> Result<Vec<(String, String)>, PgConnectError>
         while chars.next_if(|c| c.is_whitespace()).is_some() {}
         let quoted = chars.next_if_eq(&'\'').is_some();
         let mut value = String::new();
+        let mut bare_semicolon = false;
         loop {
             match chars.next() {
                 Some('\\') => value.push(chars.next().ok_or_else(|| invalid("a value ends in a backslash"))?),
                 Some('\'') if quoted => break,
                 Some(c) if !quoted && c.is_whitespace() => break,
-                Some(c) => value.push(c),
+                Some(c) => {
+                    bare_semicolon |= !quoted && c == ';';
+                    value.push(c);
+                }
                 None if quoted => return Err(invalid("a quoted value is not closed")),
                 None => break,
             }
         }
-        pairs.push((key, value));
+        pairs.push(KeyValue {
+            key,
+            value,
+            bare_semicolon,
+        });
     }
 }
 
@@ -997,6 +1076,38 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn should_recognise_a_libpq_key_value_string() {
+        for text in [
+            "host=db dbname=shop",
+            "  host = db\tport = 5433  ",
+            "user=app password='a b;c' sslmode=verify-full",
+            "password=s3\\;cret dbname=shop",
+            "service=shop",
+        ] {
+            assert!(is_libpq_key_value_string(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn should_not_recognise_a_string_libpq_would_not_read() {
+        for text in [
+            "",
+            "   ",
+            "host",
+            "=db",
+            "host=db;dbname=shop",
+            "server=db;database=shop;uid=app",
+            "Host=db Database=shop",
+            "host=db hots=db2",
+            "host=db password='unclosed",
+            "host=db password=trailing\\",
+            "db.example.com:5432/shop",
+        ] {
+            assert!(!is_libpq_key_value_string(text), "{text}");
+        }
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + Clone + use<> {
         let map: Arc<HashMap<String, String>> =
@@ -1632,7 +1743,17 @@ mod tests {
 
         assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "").is_ok());
         assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "db.example.com").is_ok());
-        assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "not a host").is_err());
+    }
+
+    #[tokio::test]
+    async fn should_refuse_an_invalid_host_name_when_the_connection_is_made() {
+        let mut tls = libpq_tls(SslMode::Prefer);
+        let connect = MakeTlsConnect::<tokio::io::DuplexStream>::make_tls_connect(&mut tls, "not a host").unwrap();
+        let (stream, _server) = tokio::io::duplex(64);
+
+        let error = TlsConnect::connect(connect, stream).await.map(|_| ()).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
     }
 
     fn libpq_tls(ssl_mode: SslMode) -> LibpqTls {
@@ -1721,16 +1842,17 @@ mod tests {
         assert!(!is_name_mismatch(&TlsError::General("x".to_string())));
     }
 
-    use rcgen::{BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+    use rcgen::{BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair};
     use rustls::server::{ClientHello, ResolvesServerCert};
     use rustls::sign::CertifiedKey;
     use rustls::{ClientConnection, ServerConfig, ServerConnection};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio_postgres::tls::TlsConnect;
 
     struct Authority {
         certificate: Certificate,
-        key: KeyPair,
+        issuer: Issuer<'static, KeyPair>,
     }
 
     struct Leaf {
@@ -1750,7 +1872,10 @@ mod tests {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.distinguished_name = named(common_name);
         let certificate = params.self_signed(&key).unwrap();
-        Authority { certificate, key }
+        Authority {
+            certificate,
+            issuer: Issuer::new(params, key),
+        }
     }
 
     fn leaf(issuer: &Authority, host: &str, expired: bool) -> Leaf {
@@ -1761,7 +1886,7 @@ mod tests {
             params.not_before = rcgen::date_time_ymd(2000, 1, 1);
             params.not_after = rcgen::date_time_ymd(2001, 1, 1);
         }
-        let certificate = params.signed_by(&key, &issuer.certificate, &issuer.key).unwrap();
+        let certificate = params.signed_by(&key, &issuer.issuer).unwrap();
         Leaf {
             der: certificate.der().clone(),
             key,
@@ -2001,7 +2126,7 @@ mod tests {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.distinguished_name = named("db.example.com");
-        let certificate = params.signed_by(&key, &ca.certificate, &ca.key).unwrap();
+        let certificate = params.signed_by(&key, &ca.issuer).unwrap();
         let common_name_only = Leaf {
             der: certificate.der().clone(),
             key,

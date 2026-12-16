@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.22.0] - 2026-12-15
+## [0.22.0] - 2026-12-16
 
 ### Added
 
@@ -1511,7 +1511,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameters. A schema name with a backslash or quote in the committed DDL no longer alters the query.
 - `scythe inspect` no longer prints a database URL or key/value connection string in its engine error: it
   names the engine only from a `scheme://` prefix, reads a libpq `key=value` string as PostgreSQL and says the
-  engine cannot be determined for anything else. The engine now follows the URL from `$DATABASE_URL`,
+  engine cannot be determined for anything else. A string counts as libpq's only when it parses with libpq's
+  grammar, names only libpq keywords and has no unescaped `;` in an unquoted value, so another driver's string
+  (`server=db;database=shop`, `Host=db Database=shop`) asks for `--dialect` instead of failing inside the
+  PostgreSQL driver; `key = value` with spaces around `=` is read too. The engine now follows the URL from `$DATABASE_URL`,
   `$SCYTHE_DATABASE_URL` and `[inspect].database_url` too, so `DATABASE_URL=mysql://...` selects MySQL.
 - PostgreSQL connections fail with an error naming `$PGSSLCERT`, `$PGSSLKEY`, `$PGSSLCRL` or `$PGSSLCRLDIR` when
   one is set (unless `sslmode=disable`) instead of ignoring it, and `$PGREQUIRESSL=1` means `sslmode=require`

@@ -41,12 +41,12 @@ tokio = { version = "1", features = ["rt"] }
 # `tokio_postgres::Error` (the driver exposes no error kind); its tests pin those
 # strings, so check them when this version range moves.
 tokio-postgres = "0.7"
-tokio-postgres-rustls = "0.13"
+tokio-postgres-rustls = "0.14"
 toml = "1.2"
 tracing = "0.1"
 webpki-roots = "1"
 
 [dev-dependencies]
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }

@@ -9,7 +9,7 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 ## [Unreleased]
 
-## [0.22.0] - 2026-12-15
+## [0.22.0] - 2026-12-16
 
 ### Added
 

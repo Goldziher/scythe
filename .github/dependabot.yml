@@ -134,6 +134,11 @@ updates:
     groups:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      # The platform packages are this project's own release artifacts. Their
+      # pins are 0.0.0 placeholders that the publish workflow stamps, and it
+      # refuses to publish when a pin disagrees with the package version.
+      - dependency-name: "scythe-cli-*"
 
   - package-ecosystem: uv
     directory: "/release/pypi"
