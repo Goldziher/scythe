@@ -2222,6 +2222,73 @@ fn test_cartesian_join_left_join_lateral_on_true_fires() {
 }
 
 #[test]
+fn test_cartesian_join_multi_row_cte_fires() {
+    // From: testing_data/lint/security/107_cartesian_join_multi_row_cte_fires.json
+    // "CROSS JOIN against a CTE with GROUP BY can yield many rows and should trigger SC-SEC08"
+    let schema_sql = &["CREATE TABLE items (id INT PRIMARY KEY, status TEXT NOT NULL);"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ListItemsWithCounts\n-- @returns :many\nWITH counts AS (SELECT status, count(*) AS n FROM items GROUP BY status) SELECT items.id, counts.n FROM items CROSS JOIN counts;";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        !_violations.is_empty(),
+        "expected lint violations for cartesian_join_multi_row_cte_fires"
+    );
+    assert!(
+        _violations.iter().any(|v| v.0.rule_id.contains("SC-SEC08")),
+        "expected violation SC-SEC08"
+    );
+}
+
+#[test]
+fn test_cartesian_join_single_row_cte_clean() {
+    // From: testing_data/lint/security/106_cartesian_join_single_row_cte_clean.json
+    // "CROSS JOIN against a CTE that is a SELECT with no FROM yields at most one row and should not trigger SC-SEC08"
+    let schema_sql = &["CREATE TABLE items (id INT PRIMARY KEY, status TEXT NOT NULL);"];
+
+    let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
+    let registry = scythe_lint::default_registry();
+    let engine = scythe_lint::LintEngine::new(registry);
+    let mut _violations: Vec<(scythe_lint::Violation, scythe_lint::Severity)> = Vec::new();
+
+    _violations.extend(engine.check_catalog(&catalog));
+
+    let query_sql = "-- @name ListItemsByStatus\n-- @returns :many\nWITH request(item_status, max_rows) AS (SELECT $1::TEXT, $2::BIGINT) SELECT items.id FROM items CROSS JOIN request WHERE items.status = request.item_status LIMIT 10;";
+    let query = scythe_core::parser::parse_query(query_sql).expect("fixture SQL must parse");
+    let analyzed = scythe_core::analyzer::analyze(&catalog, &query).expect("fixture SQL must analyze");
+    let ctx = scythe_lint::LintContext::new(
+        &query.sql,
+        &query.stmt,
+        &analyzed,
+        &catalog,
+        &query.annotations,
+        scythe_core::dialect::SqlDialect::PostgreSQL,
+    );
+    _violations.extend(engine.check_query(&ctx));
+    assert!(
+        _violations.is_empty(),
+        "expected no lint violations but got {}",
+        _violations.len()
+    );
+}
+
+#[test]
 fn test_cartesian_join_uncorrelated_lateral_fires() {
     // From: testing_data/lint/security/72_cartesian_join_uncorrelated_lateral_fires.json
     // "CROSS JOIN LATERAL over a subquery that does not reference the outer row should still trigger SC-SEC08"

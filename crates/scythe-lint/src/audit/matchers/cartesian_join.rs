@@ -36,8 +36,8 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, Join, JoinConstraint, JoinOperator, Select, TableFactor, TableWithJoins, Value,
-    ValueWithSpan, Visit, Visitor,
+    BinaryOperator, Expr, GroupByExpr, Join, JoinConstraint, JoinOperator, LimitClause, Query, Select, SelectItem,
+    SetExpr, TableFactor, TableWithJoins, Value, ValueWithSpan, Visit, Visitor,
 };
 
 use crate::audit::registry::MatcherHit;
@@ -47,21 +47,215 @@ const MSG_COMMA_FROM: &str = "comma-separated FROM with no WHERE — this is a c
 const MSG_UNCONSTRAINED_JOIN: &str =
     "unconstrained join (no join condition, a constant-true ON, CROSS JOIN or APPLY) — produces a cartesian product";
 
+// Aggregate functions that make a `GROUP BY`-less `SELECT` yield one row.
+const AGGREGATE_FUNCTIONS: &[&str] = &[
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "array_agg",
+    "string_agg",
+    "bool_and",
+    "bool_or",
+    "every",
+    "bit_and",
+    "bit_or",
+    "json_agg",
+    "jsonb_agg",
+    "json_object_agg",
+    "jsonb_object_agg",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "variance",
+    "var_pop",
+    "var_samp",
+];
+
+// Scalar functions that return exactly one value per row. Any other function
+// in the select list of a single-row candidate might return a set, so the
+// query is not provably single-row.
+const SCALAR_FUNCTIONS: &[&str] = &[
+    "coalesce",
+    "nullif",
+    "greatest",
+    "least",
+    "lower",
+    "upper",
+    "concat",
+    "length",
+    "trim",
+    "abs",
+    "now",
+    "date_trunc",
+    "to_char",
+    "to_timestamp",
+    "current_timestamp",
+    "current_date",
+];
+
+// A name bound by a `WITH` clause, and whether its query is provably single-row.
+type CteScope = Vec<(String, bool)>;
+
 pub fn match_cartesian_join(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
-    let mut collector = SelectHits { hits: Vec::new() };
+    let mut collector = SelectHits {
+        hits: Vec::new(),
+        ctes: Vec::new(),
+        frames: Vec::new(),
+    };
     let _ = ctx.stmt.visit(&mut collector);
     collector.hits
 }
 
 struct SelectHits {
     hits: Vec<MatcherHit>,
+    // CTE names visible to the current `SELECT`; later entries shadow earlier ones.
+    ctes: CteScope,
+    // How many names each enclosing query added to `ctes`, innermost last.
+    frames: Vec<usize>,
 }
 
 impl Visitor for SelectHits {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        let added: CteScope = query
+            .with
+            .iter()
+            .flat_map(|with| &with.cte_tables)
+            .map(|cte| (cte.alias.name.value.to_lowercase(), query_is_single_row(&cte.query)))
+            .collect();
+        self.frames.push(added.len());
+        self.ctes.extend(added);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        let added = self.frames.pop().unwrap_or(0);
+        self.ctes.truncate(self.ctes.len() - added);
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
-        self.hits.extend(select_hits(select));
+        self.hits.extend(select_hits(select, &self.ctes));
+        ControlFlow::Continue(())
+    }
+}
+
+// Whether `factor` provably yields at most one row: a CTE resolved by name, or
+// a derived table whose query is single-row.
+fn is_single_row(factor: &TableFactor, ctes: &[(String, bool)]) -> bool {
+    match factor {
+        TableFactor::Table { name, args: None, .. } => match name.0.as_slice() {
+            [part] => part.as_ident().is_some_and(|ident| {
+                let wanted = ident.value.to_lowercase();
+                ctes.iter()
+                    .rev()
+                    .find(|(cte, _)| *cte == wanted)
+                    .is_some_and(|(_, single)| *single)
+            }),
+            _ => false,
+        },
+        TableFactor::Derived {
+            lateral: false,
+            subquery,
+            ..
+        } => query_is_single_row(subquery),
+        _ => false,
+    }
+}
+
+fn query_is_single_row(query: &Query) -> bool {
+    limit_is_one(query)
+        || match query.body.as_ref() {
+            SetExpr::Select(select) => select_is_single_row(select),
+            SetExpr::Values(values) => values.rows.len() == 1,
+            SetExpr::Query(inner) => query_is_single_row(inner),
+            _ => false,
+        }
+}
+
+fn limit_is_one(query: &Query) -> bool {
+    match &query.limit_clause {
+        Some(LimitClause::LimitOffset {
+            limit: Some(limit),
+            limit_by,
+            ..
+        }) => limit_by.is_empty() && numeric_literal(limit) == Some("1"),
+        Some(LimitClause::OffsetCommaLimit { limit, .. }) => numeric_literal(limit) == Some("1"),
+        _ => false,
+    }
+}
+
+// A `SELECT` with no `FROM`, or an aggregate `SELECT` with no `GROUP BY`,
+// whose select list calls only known scalar and aggregate functions.
+fn select_is_single_row(select: &Select) -> bool {
+    let mut scan = ProjectionScan::default();
+    for item in &select.projection {
+        if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
+            let _ = expr.visit(&mut scan);
+        } else {
+            scan.unproven = true;
+        }
+    }
+    if scan.unproven {
+        return false;
+    }
+    let ungrouped = matches!(&select.group_by, GroupByExpr::Expressions(exprs, modifiers)
+        if exprs.is_empty() && modifiers.is_empty());
+    ungrouped && (select.from.is_empty() || scan.aggregate_found)
+}
+
+// Walks a select list outside nested queries, noting aggregate calls and
+// anything that is not known to return one value per row.
+#[derive(Default)]
+struct ProjectionScan {
+    query_depth: usize,
+    aggregate_depth: usize,
+    aggregate_found: bool,
+    unproven: bool,
+}
+
+impl ProjectionScan {
+    fn aggregate_call(expr: &Expr) -> bool {
+        matches!(expr, Expr::Function(func) if func.over.is_none()
+            && AGGREGATE_FUNCTIONS.contains(&func.name.to_string().to_lowercase().as_str()))
+    }
+}
+
+impl Visitor for ProjectionScan {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.query_depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.query_depth > 0 || (self.aggregate_depth > 0 && !Self::aggregate_call(expr)) {
+            return ControlFlow::Continue(());
+        }
+        if Self::aggregate_call(expr) {
+            self.aggregate_found = true;
+            self.aggregate_depth += 1;
+        } else if let Expr::Function(func) = expr {
+            let scalar =
+                func.over.is_none() && SCALAR_FUNCTIONS.contains(&func.name.to_string().to_lowercase().as_str());
+            self.unproven |= !scalar;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.query_depth == 0 && Self::aggregate_call(expr) {
+            self.aggregate_depth -= 1;
+        }
         ControlFlow::Continue(())
     }
 }
@@ -70,15 +264,20 @@ impl Visitor for SelectHits {
 // unconstrained join.  A `LATERAL` item that references a preceding FROM
 // item is evaluated per outer row, so it never counts as a cartesian
 // product.
-fn select_hits(select: &Select) -> Vec<MatcherHit> {
+fn select_hits(select: &Select, ctes: &[(String, bool)]) -> Vec<MatcherHit> {
     let mut preceding: Vec<String> = Vec::new();
     let mut comma_cartesian = false;
     let mut join_hits = Vec::new();
+    let mut left_single = true;
     for (index, twj) in select.from.iter().enumerate() {
-        if index > 0 && !references_preceding(&twj.relation, &preceding) {
+        if index > 0
+            && !left_single
+            && !is_single_row(&twj.relation, ctes)
+            && !references_preceding(&twj.relation, &preceding)
+        {
             comma_cartesian = true;
         }
-        scan_joins(twj, &mut preceding, &mut join_hits);
+        left_single = scan_joins(twj, &mut preceding, &mut join_hits, ctes, left_single);
     }
     let mut hits = Vec::new();
     if comma_cartesian && select.selection.is_none() {
@@ -88,23 +287,39 @@ fn select_hits(select: &Select) -> Vec<MatcherHit> {
     hits
 }
 
-fn scan_joins(twj: &TableWithJoins, preceding: &mut Vec<String>, hits: &mut Vec<MatcherHit>) {
-    scan_nested_group(&twj.relation, preceding, hits);
+// Returns whether everything joined so far, `left_single` included, provably
+// yields at most one row.
+fn scan_joins(
+    twj: &TableWithJoins,
+    preceding: &mut Vec<String>,
+    hits: &mut Vec<MatcherHit>,
+    ctes: &[(String, bool)],
+    left_single: bool,
+) -> bool {
+    scan_nested_group(&twj.relation, preceding, hits, ctes);
     collect_names(&twj.relation, preceding);
+    let mut left_single = left_single && is_single_row(&twj.relation, ctes);
     for join in &twj.joins {
-        if join_is_unconstrained(&join.join_operator) && !is_correlated_join(join, preceding) {
+        let right_single = is_single_row(&join.relation, ctes);
+        if join_is_unconstrained(&join.join_operator)
+            && !is_correlated_join(join, preceding)
+            && !left_single
+            && !right_single
+        {
             hits.push(MatcherHit::with_binding("msg", MSG_UNCONSTRAINED_JOIN));
         }
-        scan_nested_group(&join.relation, preceding, hits);
+        scan_nested_group(&join.relation, preceding, hits, ctes);
         collect_names(&join.relation, preceding);
+        left_single = left_single && right_single;
     }
+    left_single
 }
 
 // The group sees the names declared before it; its own names stay local to the scan.
-fn scan_nested_group(factor: &TableFactor, preceding: &[String], hits: &mut Vec<MatcherHit>) {
+fn scan_nested_group(factor: &TableFactor, preceding: &[String], hits: &mut Vec<MatcherHit>, ctes: &[(String, bool)]) {
     if let TableFactor::NestedJoin { table_with_joins, .. } = factor {
         let mut inner = preceding.to_vec();
-        scan_joins(table_with_joins, &mut inner, hits);
+        scan_joins(table_with_joins, &mut inner, hits, ctes, true);
     }
 }
 
@@ -738,6 +953,56 @@ mod tests {
             assert_eq!(got.len(), want, "{sql}");
             assert!(got.iter().all(|m| m == MSG_UNCONSTRAINED_JOIN), "{sql}");
         }
+    }
+
+    #[test]
+    fn single_row_side_of_an_unconstrained_join_is_not_reported() {
+        for sql in [
+            "WITH request(item_status, max_rows) AS (SELECT $1::TEXT, $2::BIGINT) SELECT items.id FROM items CROSS JOIN request WHERE items.status = request.item_status LIMIT 10",
+            "WITH request AS (VALUES ('open')) SELECT items.id FROM items CROSS JOIN request",
+            "WITH totals AS (SELECT count(*) AS n FROM orders) SELECT items.id, totals.n FROM items CROSS JOIN totals",
+            "WITH totals AS (SELECT max(id) AS n FROM orders) SELECT items.id FROM items CROSS JOIN totals",
+            "WITH latest AS (SELECT id FROM orders ORDER BY id DESC LIMIT 1) SELECT items.id FROM items CROSS JOIN latest",
+            "WITH request AS (SELECT $1::TEXT AS s) SELECT items.id FROM items LEFT JOIN request ON TRUE",
+            "WITH request AS (SELECT $1::TEXT AS s) SELECT items.id FROM request CROSS JOIN items",
+            "WITH request AS (SELECT $1::TEXT AS s) SELECT items.id FROM items, request",
+            "SELECT items.id FROM items CROSS JOIN (SELECT $1::TEXT AS s) AS request",
+            "SELECT items.id FROM items CROSS JOIN (SELECT count(*) AS n FROM orders) AS c",
+            "SELECT items.id FROM items CROSS JOIN (SELECT coalesce(max(id), 0) AS n FROM orders) AS c",
+            "SELECT items.id FROM items CROSS JOIN (SELECT id FROM orders LIMIT 1) AS o",
+            "SELECT items.id FROM items CROSS JOIN (VALUES (1)) AS v(x)",
+        ] {
+            assert_eq!(msgs_with(&PostgreSqlDialect {}, sql), Vec::<String>::new(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn side_not_provably_single_row_is_still_reported() {
+        for sql in [
+            "SELECT a.id FROM users a CROSS JOIN orders b",
+            "SELECT a.id FROM users a LEFT JOIN orders b ON TRUE",
+            "SELECT a.id FROM users a, orders b",
+            "WITH g AS (SELECT status, count(*) AS n FROM orders GROUP BY status) SELECT items.id FROM items CROSS JOIN g",
+            "WITH u AS (SELECT 1 AS x UNION ALL SELECT 2) SELECT items.id FROM items CROSS JOIN u",
+            "WITH l AS (SELECT id FROM orders LIMIT 5) SELECT items.id FROM items CROSS JOIN l",
+            "WITH l AS (SELECT id FROM orders) SELECT items.id FROM items CROSS JOIN l",
+            "WITH v AS (VALUES (1), (2)) SELECT items.id FROM items CROSS JOIN v",
+            "WITH w AS (SELECT count(*) OVER () AS n FROM orders) SELECT items.id FROM items CROSS JOIN w",
+            "WITH s AS (SELECT generate_series(1, 5) AS n) SELECT items.id FROM items CROSS JOIN s",
+            "WITH s AS (SELECT (SELECT max(id) FROM orders) AS n FROM orders) SELECT items.id FROM items CROSS JOIN s",
+            "WITH r AS (SELECT 1 AS x) SELECT items.id FROM items CROSS JOIN other",
+            "WITH r AS (SELECT 1 AS x) SELECT items.id FROM items CROSS JOIN public.r",
+            "SELECT items.id FROM items CROSS JOIN (SELECT id FROM orders LIMIT 5) AS o",
+            "SELECT items.id FROM items CROSS JOIN (SELECT max(id) AS n FROM orders GROUP BY status) AS o",
+        ] {
+            assert_eq!(msgs_with(&PostgreSqlDialect {}, sql).len(), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn cte_scope_ends_with_its_query() {
+        let sql = "SELECT 1 FROM (WITH r AS (SELECT 1 AS x) SELECT x FROM r) AS d CROSS JOIN r";
+        assert_eq!(msgs_with(&PostgreSqlDialect {}, sql), [MSG_UNCONSTRAINED_JOIN]);
     }
 
     #[test]

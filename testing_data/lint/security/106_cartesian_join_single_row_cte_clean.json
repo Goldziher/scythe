@@ -1,0 +1,15 @@
+{
+  "name": "cartesian_join_single_row_cte_clean",
+  "description": "CROSS JOIN against a CTE that is a SELECT with no FROM yields at most one row and should not trigger SC-SEC08",
+  "category": "lint/security",
+  "tags": ["lint", "security", "cartesian", "cte"],
+  "schema_sql": ["CREATE TABLE items (id INT PRIMARY KEY, status TEXT NOT NULL);"],
+  "query_sql": "-- @name ListItemsByStatus\n-- @returns :many\nWITH request(item_status, max_rows) AS (SELECT $1::TEXT, $2::BIGINT) SELECT items.id FROM items CROSS JOIN request WHERE items.status = request.item_status LIMIT 10;",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": []
+    }
+  },
+  "source": "original"
+}

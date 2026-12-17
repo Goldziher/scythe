@@ -1,0 +1,20 @@
+{
+  "name": "cartesian_join_multi_row_cte_fires",
+  "description": "CROSS JOIN against a CTE with GROUP BY can yield many rows and should trigger SC-SEC08",
+  "category": "lint/security",
+  "tags": ["lint", "security", "cartesian", "cte"],
+  "schema_sql": ["CREATE TABLE items (id INT PRIMARY KEY, status TEXT NOT NULL);"],
+  "query_sql": "-- @name ListItemsWithCounts\n-- @returns :many\nWITH counts AS (SELECT status, count(*) AS n FROM items GROUP BY status) SELECT items.id, counts.n FROM items CROSS JOIN counts;",
+  "expected": {
+    "success": true,
+    "lint": {
+      "violations": [
+        {
+          "rule_code": "SC-SEC08",
+          "message_contains": "cartesian"
+        }
+      ]
+    }
+  },
+  "source": "original"
+}

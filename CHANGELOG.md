@@ -22,10 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PostgreSQL's advisory lock functions (`pg_advisory_lock`, `pg_advisory_xact_lock`, `pg_try_advisory_lock`,
+  `pg_advisory_unlock` and their `_shared`/`_xact` forms) are typed instead of failing with
+  `UNKNOWN_FUNCTION`, and a `void` result (an advisory lock or a function declared `RETURNS void`) no longer
+  fails with `INTERNAL_ERROR: unknown neutral type: void`: `:exec`, `:exec_rows`, `:exec_result` and `:batch`
+  ignore it, and `:one`, `:opt`, `:many` and `:grouped` report an error naming the column and suggesting `:exec`.
 - A PostgreSQL `WITH ... INSERT ... SELECT`, `WITH ... UPDATE ... FROM` or `WITH ... DELETE ... USING`
   is analyzed like the same statement without the CTE: the placeholders of the INSERT's source `SELECT`,
   of `SET` and of `WHERE` are bound instead of failing with `UNBOUND_PLACEHOLDER`, and its `RETURNING`
   columns are reported.
+- The SC-SEC08 cartesian-join audit rule no longer reports a join whose one side provably yields at most one
+  row: a CTE or derived table that is a `SELECT` with no `FROM`, a one-row `VALUES`, an aggregate with no
+  `GROUP BY`, or a query with `LIMIT 1`.
 
 ## [0.22.0] - 2026-12-16
 
