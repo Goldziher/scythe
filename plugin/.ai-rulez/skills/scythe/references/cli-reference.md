@@ -262,7 +262,7 @@ scythe migrate sqlc.yaml                 # Migrate from sqlc
 ```yaml
 repos:
   - repo: https://github.com/Goldziher/scythe
-    rev: v0.22.0
+    rev: v0.22.1
     hooks:
       - id: scythe-fmt
       - id: scythe-lint
