@@ -19,6 +19,12 @@ both noted where they apply.
 - **Domains** -- `CREATE DOMAIN` resolved to base type with NOT NULL propagation
 - **Range types** -- `int4range`, `tstzrange`, etc. mapped to `range<T>`
 - **Network types** -- `INET`, `CIDR`, `MACADDR` mapped to `inet`
+- **Advisory locks** -- `pg_advisory_lock`, `pg_advisory_xact_lock` and their `_shared` forms, and
+  `pg_advisory_unlock_all`, return `void`; the `pg_try_advisory_*` functions and `pg_advisory_unlock[_shared]`
+  return a non-null `bool`. A placeholder key is `int64` (one key) or `int32` (two keys)
+- **`void` results** -- a column of type `void` (an advisory lock, or a function declared `RETURNS void`) is
+  ignored by `:exec`, `:exec_rows`, `:exec_result` and `:batch`; under `:one`, `:opt`, `:many` and `:grouped`
+  it is an error that suggests `:exec`
 
 ## Type mapping table
 

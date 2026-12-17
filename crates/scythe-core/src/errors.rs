@@ -207,6 +207,18 @@ impl ScytheError {
         )
     }
 
+    /// A result column of PostgreSQL's `void` type under a command that returns
+    /// rows: `void` carries no value, so a row type has nothing to hold.
+    pub fn void_result_column(query: &str, column: &str, command: &str) -> Self {
+        Self::new(
+            ErrorCode::UnresolvedType,
+            format!(
+                "query \"{query}\": column \"{column}\" has type `void`, which carries no value a :{command} row can \
+                 hold -- use `-- @returns :exec` for a query that only calls the function, or select a value instead"
+            ),
+        )
+    }
+
     /// A multi-element `ROW(...)`/tuple constructor -- `(a, b)` (parses as
     /// `Expr::Tuple`) or the explicit `ROW(a, b)` call (parses as a function
     /// named `row`) -- neither of which has a single neutral type (#117, #223).

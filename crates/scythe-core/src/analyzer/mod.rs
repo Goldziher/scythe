@@ -45,7 +45,7 @@ use crate::parser::{JSON_TYPED_PREFIX, Query, QueryCommand};
 
 use helpers::{
     detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
-    reject_unresolved_params, reject_untyped_params,
+    reject_unresolved_params, reject_untyped_params, settle_void_columns,
 };
 use optional_placement::check_optional_placement;
 use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
@@ -275,6 +275,10 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
             )));
         }
     }
+
+    // ~keep After the `@type`/`@json` overrides (which can give a void column a real
+    // type) and the `@type` column check (which must still see every output column).
+    settle_void_columns(&query.name, &query.command, &mut columns)?;
 
     // ~keep Runs after the annotation loop (a `@json` mapping is a legitimate way to
     // give such a column a type), after every UNION arm has already been widened, and
@@ -2927,6 +2931,74 @@ SELECT x FROM a UNION SELECT NULL AS x FROM b;",
             parse_query("-- @name Widened\n-- @returns :many\nSELECT NULL AS x FROM a UNION SELECT x FROM b;").unwrap();
         let result = analyze(&catalog, &query).expect("the first NULL arm must be widened by the second arm's int32");
         assert_eq!(result.columns[0].neutral_type, "int32");
+    }
+
+    fn void_catalog() -> Catalog {
+        Catalog::from_ddl(&[
+            "CREATE TABLE t (id int);",
+            "CREATE FUNCTION touch_it(k bigint) RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;",
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn test_advisory_lock_placeholder_keys_are_typed_by_arity() {
+        let cases: &[(&str, &[&str])] = &[
+            ("SELECT pg_advisory_xact_lock($1);", &["int64"]),
+            ("SELECT pg_try_advisory_lock($1);", &["int64"]),
+            ("SELECT pg_advisory_unlock_shared($1);", &["int64"]),
+            ("SELECT pg_advisory_lock($1, $2);", &["int32", "int32"]),
+            ("SELECT pg_try_advisory_xact_lock_shared($1, $2);", &["int32", "int32"]),
+        ];
+        for (select, expected) in cases {
+            let query = parse_query(&format!("-- @name Lock\n-- @returns :exec\n{select}")).unwrap();
+            let analyzed = analyze(&void_catalog(), &query).unwrap_or_else(|error| panic!("{select}: {error}"));
+            let types: Vec<&str> = analyzed
+                .params
+                .iter()
+                .map(|param| param.neutral_type.as_str())
+                .collect();
+            assert_eq!(&types, expected, "{select}");
+        }
+    }
+
+    #[test]
+    fn test_void_column_is_dropped_under_commands_that_return_no_rows() {
+        for command in [":exec", ":exec_rows", ":exec_result", ":batch"] {
+            for call in ["pg_advisory_xact_lock(1)", "touch_it(5)"] {
+                let query = parse_query(&format!("-- @name Call\n-- @returns {command}\nSELECT {call};")).unwrap();
+                let analyzed =
+                    analyze(&void_catalog(), &query).unwrap_or_else(|error| panic!("{command} {call}: {error}"));
+                assert!(analyzed.columns.is_empty(), "{command} {call}: {:?}", analyzed.columns);
+            }
+        }
+    }
+
+    #[test]
+    fn test_void_column_is_rejected_under_row_returning_commands() {
+        for command in [":one", ":opt", ":many"] {
+            for call in ["pg_advisory_xact_lock(1)", "touch_it(5)"] {
+                let query = parse_query(&format!("-- @name Call\n-- @returns {command}\nSELECT {call};")).unwrap();
+                let error = analyze(&void_catalog(), &query).expect_err("a void row column must be rejected");
+                assert_eq!(
+                    error.code,
+                    crate::errors::ErrorCode::UnresolvedType,
+                    "{command} {call}: {error}"
+                );
+                assert!(
+                    error.message.contains("`void`") && error.message.contains(":exec"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_non_void_columns_survive_beside_a_void_column_under_exec() {
+        let query = parse_query("-- @name Call\n-- @returns :exec\nSELECT touch_it(5), 1::int AS one;").unwrap();
+        let analyzed = analyze(&void_catalog(), &query).unwrap();
+        let names: Vec<&str> = analyzed.columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(names, ["one"]);
     }
 
     /// #223 rejected markers on the *column* path only, and that left the defect it

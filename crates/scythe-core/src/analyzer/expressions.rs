@@ -1124,6 +1124,26 @@ impl<'a> Analyzer<'a> {
                     .is_some_and(|arg| !is_false_literal(arg));
                 TypeInfo::new("string", missing_ok)
             }
+            // ~keep The advisory-lock family takes one bigint key or two int keys. The
+            // `void` ones (acquire, `unlock_all`) are settled per command by
+            // `settle_void_columns`; the `try`/`unlock` ones return a plain boolean.
+            "pg_advisory_lock"
+            | "pg_advisory_lock_shared"
+            | "pg_advisory_xact_lock"
+            | "pg_advisory_xact_lock_shared" => {
+                self.register_advisory_lock_key_types(func);
+                TypeInfo::new(VOID_NEUTRAL_TYPE, false)
+            }
+            "pg_advisory_unlock_all" => TypeInfo::new(VOID_NEUTRAL_TYPE, false),
+            "pg_try_advisory_lock"
+            | "pg_try_advisory_lock_shared"
+            | "pg_try_advisory_xact_lock"
+            | "pg_try_advisory_xact_lock_shared"
+            | "pg_advisory_unlock"
+            | "pg_advisory_unlock_shared" => {
+                self.register_advisory_lock_key_types(func);
+                TypeInfo::new("bool", false)
+            }
 
             _ => self.infer_catalog_function_type(func, scope).unwrap_or_else(|| {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
@@ -1211,6 +1231,17 @@ impl<'a> Analyzer<'a> {
             ast::FunctionArguments::List(arg_list) => function_arg_exprs(&arg_list.args),
             _ => Vec::new(),
         }
+    }
+
+    /// Type the placeholder keys of an advisory-lock call: a single key is a
+    /// `bigint`, a pair of keys are two `integer`s.
+    fn register_advisory_lock_key_types(&mut self, func: &ast::Function) {
+        let key_types: &[&str] = if self.get_function_args(func).len() == 2 {
+            &["int32", "int32"]
+        } else {
+            &["int64"]
+        };
+        self.register_function_arg_types(func, key_types);
     }
 
     /// Give a bare placeholder argument the type the function signature
@@ -2541,6 +2572,47 @@ mod tests {
         let ti = analyzer.infer_function_type(&func, &scope);
         assert_eq!(ti.neutral_type, "string");
         assert!(ti.nullable);
+    }
+
+    #[test]
+    fn test_advisory_lock_functions_return_the_documented_type() {
+        const VOID: &[&str] = &[
+            "pg_advisory_lock",
+            "pg_advisory_lock_shared",
+            "pg_advisory_xact_lock",
+            "pg_advisory_xact_lock_shared",
+        ];
+        const BOOLEAN: &[&str] = &[
+            "pg_try_advisory_lock",
+            "pg_try_advisory_lock_shared",
+            "pg_try_advisory_xact_lock",
+            "pg_try_advisory_xact_lock_shared",
+            "pg_advisory_unlock",
+            "pg_advisory_unlock_shared",
+        ];
+        let catalog = empty_catalog();
+        let scope = empty_scope();
+        let expected = VOID
+            .iter()
+            .map(|name| (*name, "void"))
+            .chain(BOOLEAN.iter().map(|name| (*name, "bool")));
+        for (name, neutral_type) in expected {
+            for args in [vec![int_literal()], vec![int_literal(), int_literal()]] {
+                let mut analyzer = make_analyzer(&catalog);
+                let ti = analyzer.infer_function_type(&make_func(name, args), &scope);
+                assert_eq!(ti.neutral_type, neutral_type, "{name}");
+                assert!(!ti.nullable, "{name} never returns NULL");
+            }
+        }
+    }
+
+    #[test]
+    fn test_advisory_unlock_all_returns_non_nullable_void() {
+        let catalog = empty_catalog();
+        let mut analyzer = make_analyzer(&catalog);
+        let ti = analyzer.infer_function_type(&make_no_arg_func("pg_advisory_unlock_all"), &empty_scope());
+        assert_eq!(ti.neutral_type, "void");
+        assert!(!ti.nullable);
     }
 
     #[test]

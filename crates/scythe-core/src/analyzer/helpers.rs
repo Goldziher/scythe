@@ -9,6 +9,7 @@ use sqlparser::ast::{
 use crate::catalog::Catalog;
 use crate::dialect::{SqlDialect, is_postgresql_engine};
 use crate::errors::{ErrorCode, ScytheError};
+use crate::parser::QueryCommand;
 
 use super::types::{AnalyzedColumn, AnalyzedParam, Scope, TypeInfo};
 
@@ -152,6 +153,41 @@ pub(super) fn unresolved_type_error(neutral_type: &str, subject: &str, column_na
         return Some(ScytheError::unresolved_expression_type(subject, column_name));
     }
     None
+}
+
+/// The neutral type of a PostgreSQL `void` result (`pg_advisory_lock`, a user
+/// function declared `RETURNS void`). No backend manifest maps it: it never
+/// reaches codegen, because [`settle_void_columns`] removes or rejects it.
+pub(super) const VOID_NEUTRAL_TYPE: &str = "void";
+
+/// Settle result columns of type `void` against the query's command.
+///
+/// A `void` column has no value, so no row type can carry it. A command that
+/// returns no rows (`:exec`, `:exec_result`, `:exec_rows`, `:batch`) never reads
+/// its columns, so the void ones are dropped and the query generates normally.
+/// A row-returning command (`:one`, `:opt`, `:many`, `:grouped`) fails with an
+/// error that names the column and suggests `:exec`.
+pub(super) fn settle_void_columns(
+    query_name: &str,
+    command: &QueryCommand,
+    columns: &mut Vec<AnalyzedColumn>,
+) -> Result<(), ScytheError> {
+    let returns_rows = matches!(
+        command,
+        QueryCommand::One | QueryCommand::Opt | QueryCommand::Many | QueryCommand::Grouped
+    );
+    if returns_rows {
+        return match columns.iter().find(|col| col.neutral_type == VOID_NEUTRAL_TYPE) {
+            Some(col) => Err(ScytheError::void_result_column(
+                query_name,
+                &col.name,
+                &command.to_string(),
+            )),
+            None => Ok(()),
+        };
+    }
+    columns.retain(|col| col.neutral_type != VOID_NEUTRAL_TYPE);
+    Ok(())
 }
 
 /// Reject a projected column list that still carries an internal resolution
