@@ -137,7 +137,7 @@ yourself to run it.
 ```yaml
 repos:
   - repo: https://github.com/Goldziher/scythe
-    rev: v0.22.0
+    rev: v0.22.1
     hooks:
       - id: scythe-fmt        # format SQL
       - id: scythe-lint       # lint with auto-fix

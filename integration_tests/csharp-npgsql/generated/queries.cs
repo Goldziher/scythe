@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.0 backend=csharp-npgsql engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.1 backend=csharp-npgsql engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
 #nullable enable
 
 using Npgsql;

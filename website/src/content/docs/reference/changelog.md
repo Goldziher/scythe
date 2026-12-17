@@ -9,6 +9,23 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-17
+
+### Added
+
+- `scythe migrate baseline --from <tool> --if-exists` exits 0 and records nothing when the other tool's history table does not exist.
+- PostgreSQL connections read `$PGCONNECT_TIMEOUT` when the connection string sets no `connect_timeout`.
+
+### Changed
+
+- The TypeScript backends emit array parameters as `ReadonlyArray<T>`.
+
+### Fixed
+
+- PostgreSQL advisory lock functions are typed, and a `void` result no longer fails with `INTERNAL_ERROR`.
+- A PostgreSQL `WITH ... INSERT/UPDATE/DELETE` is analyzed like the statement without the CTE, so its placeholders are bound and its `RETURNING` columns are reported.
+- The SC-SEC08 cartesian-join audit rule no longer reports a join whose one side provably yields at most one row.
+
 ## [0.22.0] - 2026-12-16
 
 ### Added

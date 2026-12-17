@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-17
+
 ### Added
 
 - `scythe migrate baseline --from <tool> --if-exists` exits 0 with a notice and records nothing when the

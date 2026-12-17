@@ -1,6 +1,6 @@
 [package]
 name = "scythe-cli"
-version = "0.22.0"
+version = "0.22.1"
 edition = "2024"
 license = "MIT"
 description = "CLI for scythe -- SQL-to-code generator with linting and formatting"
@@ -51,11 +51,11 @@ glob = "0.3"
 mysql_async = { version = "0.37", features = ["default-rustls"] }
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
-scythe-backend = { path = "../scythe-backend", version = "0.22.0" }
-scythe-codegen = { path = "../scythe-codegen", version = "0.22.0" }
-scythe-core = { path = "../scythe-core", version = "0.22.0" }
-scythe-inspect = { path = "../scythe-inspect", version = "0.22.0" }
-scythe-lint = { path = "../scythe-lint", version = "0.22.0" }
+scythe-backend = { path = "../scythe-backend", version = "0.22.1" }
+scythe-codegen = { path = "../scythe-codegen", version = "0.22.1" }
+scythe-core = { path = "../scythe-core", version = "0.22.1" }
+scythe-inspect = { path = "../scythe-inspect", version = "0.22.1" }
+scythe-lint = { path = "../scythe-lint", version = "0.22.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
