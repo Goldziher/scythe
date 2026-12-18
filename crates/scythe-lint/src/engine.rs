@@ -56,6 +56,11 @@ impl LintEngine {
         results
     }
 
+    /// Whether `id` names a rule registered with this engine, whatever its effective severity.
+    pub fn knows_rule(&self, id: &str) -> bool {
+        self.registry.contains(id)
+    }
+
     /// Lint the catalog (table naming, etc.), returning violations.
     pub fn check_catalog(&self, catalog: &Catalog) -> Vec<(Violation, Severity)> {
         let mut results = Vec::new();

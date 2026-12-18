@@ -94,6 +94,11 @@ impl RuleRegistry {
             .collect()
     }
 
+    /// Whether a rule with `id` is registered, whatever its effective severity.
+    pub fn contains(&self, id: &str) -> bool {
+        self.rules.iter().any(|rule| rule.id() == id)
+    }
+
     /// Return every registered rule together with its effective severity,
     /// **including** rules whose effective severity is `Off`.
     ///

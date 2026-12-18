@@ -1,3 +1,4 @@
+pub mod allow;
 pub mod audit;
 pub mod engine;
 pub mod registry;
@@ -7,6 +8,7 @@ pub mod rules;
 pub mod sqruff_adapter;
 pub mod types;
 
+pub use allow::apply_allow_annotations;
 pub use audit::{
     AuditConfigError, FileContext, FileOptions, MatcherArgsError, MatcherFn, MatcherHit, MatcherRegistry, MatcherRule,
     MigrationSettings, MigrationTransaction, PgVersion, RuleSpec, StatementScope, StatementView, SuppressionSet,

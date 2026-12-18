@@ -126,6 +126,21 @@ pub struct CustomAnnotation {
     pub suggested_keyword: Option<String>,
 }
 
+/// A `-- @allow RULE_ID[,RULE_ID...] reason` suppression read from a query's annotation block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowAnnotation {
+    /// The rule ids the annotation names, uppercased, in source order. Empty when the
+    /// annotation names none.
+    pub rule_ids: Vec<String>,
+    /// Why the findings are accepted. Empty when the annotation gives no reason.
+    pub reason: String,
+    /// 1-based line number within the query SQL, for diagnostics.
+    pub line: usize,
+}
+
+/// Name of the custom annotation that suppresses rule findings on one query (`-- @allow`).
+const ALLOW_ANNOTATION: &str = "allow";
+
 /// The annotation keywords [`parse_query_with_dialect`] recognises natively. Anything else
 /// becomes a [`CustomAnnotation`]; [`suggest_known_keyword`] checks a rejected name against
 /// this list to flag likely typos.
@@ -249,6 +264,34 @@ pub struct Annotations {
 }
 
 impl Annotations {
+    /// The query's `-- @allow RULE_ID[,RULE_ID...] reason` annotations, in source order.
+    ///
+    /// The first word is the comma-separated rule id list and the rest of the line is the
+    /// reason. Neither is validated here: the lint layer reports an empty id list or reason
+    /// and ids that name no rule.
+    #[must_use]
+    pub fn allows(&self) -> Vec<AllowAnnotation> {
+        self.custom
+            .iter()
+            .filter(|annotation| annotation.name == ALLOW_ANNOTATION)
+            .map(|annotation| {
+                let (ids, reason) = annotation
+                    .value
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((annotation.value.as_str(), ""));
+                AllowAnnotation {
+                    rule_ids: ids
+                        .split(',')
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_ascii_uppercase)
+                        .collect(),
+                    reason: reason.trim().to_string(),
+                    line: annotation.line,
+                }
+            })
+            .collect()
+    }
+
     /// The `-- @row <TypeName>` value naming the row type this query returns, if any.
     ///
     /// Queries that declare the same name share one generated row type. The value is
@@ -1295,6 +1338,53 @@ mod tests {
         assert_eq!(q.annotations.json_mappings.len(), 1);
         assert_eq!(q.annotations.json_mappings[0].column, "data");
         assert_eq!(q.annotations.json_mappings[0].rust_type, "EventData");
+    }
+
+    #[test]
+    fn allows_reads_rule_ids_and_reason() {
+        let input = "-- @name Foo\n-- @returns :one\n-- @allow sc-mig01 reviewed by the team\n\
+                     -- @allow SC-S02 second reason\nSELECT 1";
+        let query = parse_query(input).unwrap();
+
+        let allows = query.annotations.allows();
+
+        assert_eq!(allows.len(), 2);
+        assert_eq!(allows[0].rule_ids, ["SC-MIG01"]);
+        assert_eq!(allows[0].reason, "reviewed by the team");
+        assert_eq!(allows[1].rule_ids, ["SC-S02"]);
+        assert_eq!(allows[1].reason, "second reason");
+    }
+
+    #[test]
+    fn allows_splits_a_comma_separated_id_list() {
+        let input = "-- @name Foo\n-- @returns :one\n-- @allow SC-MIG01,sc-s01,,SC-S02 some reason\nSELECT 1";
+        let query = parse_query(input).unwrap();
+
+        let allows = query.annotations.allows();
+
+        assert_eq!(allows[0].rule_ids, ["SC-MIG01", "SC-S01", "SC-S02"]);
+        assert_eq!(allows[0].reason, "some reason");
+        assert_eq!(allows[0].line, 3);
+    }
+
+    #[test]
+    fn allows_leaves_a_missing_reason_or_id_empty() {
+        let input = "-- @name Foo\n-- @returns :one\n-- @allow SC-S01\n-- @allow\nSELECT 1";
+        let query = parse_query(input).unwrap();
+
+        let allows = query.annotations.allows();
+
+        assert_eq!(allows[0].rule_ids, ["SC-S01"]);
+        assert_eq!(allows[0].reason, "");
+        assert!(allows[1].rule_ids.is_empty());
+        assert_eq!(allows[1].reason, "");
+    }
+
+    #[test]
+    fn allows_is_empty_without_an_allow_annotation() {
+        let query = parse_query("-- @name Foo\n-- @returns :one\n-- @http GET /foo\nSELECT 1").unwrap();
+
+        assert!(query.annotations.allows().is_empty());
     }
 
     #[test]

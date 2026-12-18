@@ -14,7 +14,7 @@ use scythe_core::migration::{
 };
 use scythe_core::parser::{Query, parse_sql_statement};
 use scythe_core::variants::{self, uses_variants};
-use scythe_lint::{LintContext, LintEngine, LintReport, QueryViolation, Severity, Violation};
+use scythe_lint::{LintContext, LintEngine, LintReport, QueryViolation, Severity, Violation, apply_allow_annotations};
 use serde::Deserialize;
 
 const EXECUTABLE_SCHEMA_ENGINES: &[&str] = &["sqlite", "sqlite3", "duckdb"];
@@ -713,7 +713,22 @@ pub fn expanded_query_blocks(
 ///
 /// The combination count is already bounded by
 /// [`scythe_core::variants::MAX_VARIANT_COMBINATIONS`] when the query is parsed.
+///
+/// Findings the query's `-- @allow` annotations name are dropped, and a malformed or unused
+/// `@allow` is reported (see [`scythe_lint::apply_allow_annotations`]). This is the one place
+/// per-query findings are collected, so `check`, `lint` and `generate --strict` agree.
 pub fn query_rule_violations(
+    engine: &LintEngine,
+    parsed: &Query,
+    analyzed: &AnalyzedQuery,
+    catalog: &Catalog,
+    dialect: SqlDialect,
+) -> Result<Vec<(Violation, Severity)>, ScytheError> {
+    let found = unsuppressed_query_rule_violations(engine, parsed, analyzed, catalog, dialect)?;
+    Ok(apply_allow_annotations(engine, &parsed.annotations, found))
+}
+
+fn unsuppressed_query_rule_violations(
     engine: &LintEngine,
     parsed: &Query,
     analyzed: &AnalyzedQuery,

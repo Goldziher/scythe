@@ -467,6 +467,29 @@ SELECT id, name FROM users WHERE id = $1;
 
 In Rust, this generates `#[deprecated(note = "Use GetUserV2 instead")]` on the function.
 
+## @allow
+
+Suppresses findings of named rules on one query, with a reason. List one or more rule ids,
+separated by commas and no spaces, then the reason.
+
+```sql
+-- @name ResetNames
+-- @returns :exec
+-- @allow SC-S01 resets every row on purpose
+UPDATE users SET name = $1;
+```
+
+The suppression applies to that query only: the same rule still fires on every other query in the
+file. It covers `scythe check`, `scythe lint` and `scythe generate --strict`.
+
+| Mistake | Result |
+| ------- | ------ |
+| No reason, or no rule id | `SC-ALLOW01` error, and nothing is suppressed |
+| A rule id scythe does not know | `SC-ALLOW01` error |
+| The rule produces no finding on the query | `SC-ALLOW02` warning (an unused suppression) |
+
+Rule ids are case-insensitive. To silence a rule for every query, set it in `[lint.rules]` instead.
+
 ## @fragment and @include
 
 A fragment is a named piece of SQL that several queries share, such as a tenant filter or a soft-delete
