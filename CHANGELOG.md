@@ -7,15 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2] - 2026-12-18
+
 ### Added
 
 - `-- @allow RULE_ID[,RULE_ID...] reason` suppresses the named rules' findings on one query in
   `scythe check`, `scythe lint` and `scythe generate --strict`. A missing reason or rule id and an
   unknown rule id are errors (`SC-ALLOW01`); an `@allow` that suppresses nothing is a warning
   (`SC-ALLOW02`).
-
-### Added
-
 - `scythe generate --check` runs the full generation but writes nothing: it compares each output file
   with what generation would write, prints every stale or missing path to stderr, one per line, and
   exits 2 if any differs and 0 if all match. It combines with `--strict`.

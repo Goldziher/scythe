@@ -9,6 +9,13 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 ## [Unreleased]
 
+## [0.22.2] - 2026-12-18
+
+### Added
+
+- `-- @allow RULE_ID reason` suppresses a rule's findings on one query; a missing reason or unknown rule id is an error, an unused `@allow` a warning.
+- `scythe generate --check` writes nothing and exits 2 when any generated file differs from what generation would write.
+
 ## [0.22.1] - 2026-12-17
 
 ### Added
