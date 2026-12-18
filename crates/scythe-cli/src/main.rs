@@ -44,6 +44,14 @@ enum Commands {
         /// without this flag; `--strict` adds the rest of the query rules.
         #[arg(long)]
         strict: bool,
+        /// Generate exactly as `generate` does, but write nothing: compare
+        /// each output file with what generation would write and print every
+        /// stale or missing path to stderr, one per line, exiting 2 if any
+        /// differs (including a generated file that a `per_file` layout would
+        /// now remove) and 0 if all match. Combines with `--strict`, which
+        /// still runs first.
+        #[arg(long, conflicts_with = "validate_output")]
+        check: bool,
     },
     /// Apply and track database migrations (`apply`, `status`, `baseline`,
     /// `verify`), or convert a sqlc project: `scythe migrate [SQLC_CONFIG]`
@@ -472,7 +480,8 @@ fn main() {
             allow_output_escape,
             validate_output,
             strict,
-        } => commands::generate::run_generate(&config, allow_output_escape, validate_output, strict),
+            check,
+        } => commands::generate::run_generate(&config, allow_output_escape, validate_output, strict, check),
         Commands::Migrate {
             command: Some(command), ..
         } => run_migrate_command(command),

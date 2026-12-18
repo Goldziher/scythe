@@ -14,7 +14,7 @@ scythe <command> [options]
 Generate code from SQL schema and queries.
 
 ```bash
-scythe generate [--config <path>] [--allow-output-escape] [--validate-output] [--strict]
+scythe generate [--config <path>] [--allow-output-escape] [--validate-output] [--strict] [--check]
 ```
 
 | Flag | Default | Description |
@@ -23,6 +23,7 @@ scythe generate [--config <path>] [--allow-output-escape] [--validate-output] [-
 | `--allow-output-escape` | false | Allow a `[[sql.gen]]` `output` directory to resolve outside the project root (via `../` traversal or an absolute path). Without it, such a path is rejected before anything is written |
 | `--validate-output` | false | Validate each target's generated output with the real compiler/linter for its language (`poly`, `tsc`, `javac`, `kotlinc`, `gofmt`, `ruby`, ...), reporting per target whether it was validated, skipped (no validator for that language, or the tool it needs is not installed), or failed. Exits 2, not 1, if any target fails. Off by default because it shells out to external toolchains that may not be installed |
 | `--strict` | false | Run the `check` query rules over every analyzed query of every `[[sql]]` block before anything is written, and exit 2 if any reports an error-severity finding. Nothing is written when it does. Rule severities follow `[lint]` in `scythe.toml`, exactly as in `scythe check`. Also settable as `strict = true` under `[scythe]` |
+| `--check` | false | Generate exactly as `generate` does but write nothing: compare every output file with what generation would write, print each stale or missing path to stderr, one per line, and exit 2 if any differs (0 if all match). Cannot be combined with `--validate-output` |
 
 Reads the config, parses schema and queries, runs type inference, and writes generated code to the configured output directory. If `scythe.toml` is not found, the command exits with an error.
 
@@ -37,6 +38,22 @@ a position scythe can bind.
 A placeholder whose type nothing in the query determines (for example `WHERE $1 = $2`) fails with
 `UNRESOLVED_TYPE`, naming the query and the parameter and suggesting the cast to add. `scythe check`
 reports the same errors as analysis failures (`SC-PARSE02`).
+
+#### `--check`
+
+`--check` lets CI fail when committed generated code is out of date, without regenerating it in the
+working tree:
+
+```bash
+scythe generate --check
+```
+
+It runs the full generation with the same config, `[[sql]]` blocks, `[[sql.gen]]` targets and file
+headers as `generate`, then compares each file's content with the file on disk instead of writing it.
+A file that is missing or differs is printed to stderr, one path per line, and the exit code is 2
+(exit 1 stays reserved for an operational failure). A generated file that `per_file` layout would
+remove is reported the same way. With `--strict`, the query rules run first and their findings fail
+the run as usual.
 
 #### `--strict`
 

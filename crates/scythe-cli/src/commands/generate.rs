@@ -864,20 +864,28 @@ pub fn run_generate(
     allow_output_escape: bool,
     validate_output: bool,
     strict: bool,
+    check: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut written: Vec<String> = Vec::new();
+    let mut stale: Vec<String> = Vec::new();
     let mut validation_failed = false;
+    let mode = if check {
+        EmitMode::Check
+    } else {
+        EmitMode::Write { validate_output }
+    };
 
     let result = run_generate_inner(
         config_path,
         allow_output_escape,
-        validate_output,
         strict,
+        mode,
         &mut written,
+        &mut stale,
         &mut validation_failed,
     );
 
-    if result.is_err() && !written.is_empty() {
+    if result.is_err() && !check && !written.is_empty() {
         // Generation is not transactional -- a failure on a later `[[sql]]`
         // block (or a later target within one) leaves every output already
         // written by this run on disk, some of it now stale relative to the
@@ -892,6 +900,15 @@ pub fn run_generate(
         for path in &written {
             eprintln!("  {path}");
         }
+    }
+
+    // `--check` findings are findings, not an operational failure: exit 2 like `check` and
+    // `fmt --check`, one stale or missing path per line.
+    if result.is_ok() && !stale.is_empty() {
+        for path in &stale {
+            eprintln!("{path}");
+        }
+        std::process::exit(2);
     }
 
     if result.is_ok() {
@@ -927,9 +944,10 @@ pub fn run_generate(
 fn run_generate_inner(
     config_path: &str,
     allow_output_escape: bool,
-    validate_output: bool,
     strict: bool,
+    mode: EmitMode,
     written: &mut Vec<String>,
+    stale: &mut Vec<String>,
     validation_failed: &mut bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config_str =
@@ -1048,12 +1066,13 @@ fn run_generate_inner(
                     options: &options_fingerprint,
                     fingerprints: &queries_fingerprints,
                 },
-                validate_output,
+                mode,
             )?;
             if outcome.validation_failed {
                 *validation_failed = true;
             }
             written.extend(outcome.written);
+            stale.extend(outcome.stale);
             if *layout == OutputLayout::PerFile {
                 per_file_outputs.push(PerFileOutput {
                     dir: std::path::PathBuf::from(output_dir),
@@ -1071,7 +1090,17 @@ fn run_generate_inner(
         .iter()
         .map(|path| destination_identity(Path::new(path)))
         .collect();
-    remove_stale_modules(&per_file_outputs, &written_paths, *validation_failed)?;
+    if mode == EmitMode::Check {
+        for output in &per_file_outputs {
+            stale.extend(
+                find_orphaned_modules(output, &written_paths)?
+                    .iter()
+                    .map(|orphan| orphan.display().to_string()),
+            );
+        }
+    } else {
+        remove_stale_modules(&per_file_outputs, &written_paths, *validation_failed)?;
+    }
 
     Ok(())
 }
@@ -2690,7 +2719,17 @@ struct OutputModule {
 // file written.
 struct TargetOutcome {
     validation_failed: bool,
+    // The module files this target generates; under [`EmitMode::Check`] none of them is written.
     written: Vec<String>,
+    // Under [`EmitMode::Check`], the files that are missing or differ from what generation produces.
+    stale: Vec<String>,
+}
+
+// Whether generation writes its output or only compares it with the files on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmitMode {
+    Write { validate_output: bool },
+    Check,
 }
 
 /// Generate output for a single backend target.
@@ -2707,7 +2746,7 @@ fn generate_for_backend(
     output: &OutputTarget<'_>,
     overrides: &[TypeOverride],
     provenance: ProvenanceFields<'_>,
-    validate_output: bool,
+    mode: EmitMode,
 ) -> Result<TargetOutcome, Box<dyn std::error::Error>> {
     reject_conflicting_nested_structs(analyzed_queries)?;
     reject_clashing_variant_selectors(backend, analyzed_queries, output)?;
@@ -2754,14 +2793,36 @@ fn generate_for_backend(
     let mut outcome = TargetOutcome {
         validation_failed: false,
         written: Vec::new(),
+        stale: Vec::new(),
     };
     for module in &modules {
-        let (written, failed) = write_module(config_name, backend, out_path, module, validate_output)?;
-        outcome.validation_failed |= failed;
-        outcome.written.push(written);
+        match mode {
+            EmitMode::Write { validate_output } => {
+                let (written, failed) = write_module(config_name, backend, out_path, module, validate_output)?;
+                outcome.validation_failed |= failed;
+                outcome.written.push(written);
+            }
+            EmitMode::Check => {
+                let output_file = out_path.join(&module.relative);
+                let (content, _) = final_module_content(config_name, backend, &output_file, module, false);
+                if !matches_on_disk(&output_file, &content) {
+                    outcome.stale.push(output_file.display().to_string());
+                }
+                outcome.written.push(output_file.display().to_string());
+            }
+        }
     }
 
-    generate_rbs_if_supported(config_name, backend, analyzed_queries, overrides, out_path, provenance)?;
+    let check = mode == EmitMode::Check;
+    outcome.stale.extend(generate_rbs_if_supported(
+        config_name,
+        backend,
+        analyzed_queries,
+        overrides,
+        out_path,
+        provenance,
+        check,
+    )?);
 
     Ok(outcome)
 }
@@ -2936,13 +2997,8 @@ fn write_module(
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("failed to create output dir '{}': {}", output_dir.display(), e))?;
 
-    let mut output_content = module.content.clone();
-    let mut format_validation_failed = false;
-    if backend.manifest().backend.file_extension == "rs" {
-        let (formatted, failed) = apply_rust_formatting(config_name, &output_file, &output_content, validate_output);
-        output_content = formatted;
-        format_validation_failed = failed;
-    }
+    let (output_content, format_validation_failed) =
+        final_module_content(config_name, backend, &output_file, module, validate_output);
 
     std::fs::write(&output_file, &output_content)
         .map_err(|e| format!("failed to write output file '{}': {}", output_file.display(), e))?;
@@ -2964,6 +3020,27 @@ fn write_module(
         output_file.display().to_string(),
         output_validation_failed || format_validation_failed,
     ))
+}
+
+// The bytes `generate` writes for `module`: its assembled content, `rustfmt`-formatted for Rust
+// backends. The flag is whether formatting failed `--validate-output`.
+fn final_module_content(
+    config_name: &str,
+    backend: &dyn CodegenBackend,
+    output_file: &Path,
+    module: &OutputModule,
+    validate_output: bool,
+) -> (String, bool) {
+    if backend.manifest().backend.file_extension == "rs" {
+        apply_rust_formatting(config_name, output_file, &module.content, validate_output)
+    } else {
+        (module.content.clone(), false)
+    }
+}
+
+// Whether `path` holds exactly `content`. A file that is missing or is not text does not.
+fn matches_on_disk(path: &Path, content: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|on_disk| on_disk == content)
 }
 
 /// Report the outcome of validating one target's generated output against
@@ -3075,6 +3152,9 @@ fn determine_struct_name(analyzed: &AnalyzedQuery, naming: &scythe_backend::nami
 /// check` could never report as drifted, which is worse than not verifying
 /// it at all: RBS is what `steep` type-checks the caller's code against, so
 /// a stale `.rbs` reports type errors against a schema that no longer exists.
+///
+/// With `check`, nothing is written: the result is the RBS path when the file on disk is missing
+/// or differs, and `None` otherwise.
 fn generate_rbs_if_supported(
     config_name: &str,
     backend: &dyn CodegenBackend,
@@ -3082,9 +3162,10 @@ fn generate_rbs_if_supported(
     overrides: &[TypeOverride],
     out_path: &Path,
     provenance: ProvenanceFields<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    check: bool,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
     if !backend_emits_rbs(backend) {
-        return Ok(());
+        return Ok(None);
     }
     let ProvenanceFields {
         engine,
@@ -3229,6 +3310,9 @@ fn generate_rbs_if_supported(
         );
 
         let rbs_file = out_path.join(RBS_FILENAME);
+        if check {
+            return Ok((!matches_on_disk(&rbs_file, &rbs_content)).then(|| rbs_file.display().to_string()));
+        }
         std::fs::write(&rbs_file, &rbs_content)
             .map_err(|e| format!("failed to write RBS file '{}': {}", rbs_file.display(), e))?;
         eprintln!(
@@ -3239,7 +3323,7 @@ fn generate_rbs_if_supported(
         );
     }
 
-    Ok(())
+    Ok(None)
 }
 
 /// Inputs to [`run_check`]. Mirrors the clap `Commands::Check` shape.
@@ -4913,6 +4997,27 @@ mod tests {
             failed,
             "rustfmt rejecting the input under --validate-output must be a validation failure"
         );
+    }
+
+    #[test]
+    fn matches_on_disk_is_true_only_for_identical_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("queries.ts");
+        std::fs::write(&file, "export const a = 1;\n").unwrap();
+
+        assert!(matches_on_disk(&file, "export const a = 1;\n"));
+        assert!(!matches_on_disk(&file, "export const a = 2;\n"));
+        assert!(!matches_on_disk(&file, "export const a = 1;"));
+    }
+
+    #[test]
+    fn matches_on_disk_is_false_for_a_missing_or_non_text_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("binary.ts");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+
+        assert!(!matches_on_disk(&dir.path().join("missing.ts"), ""));
+        assert!(!matches_on_disk(&binary, ""));
     }
 
     #[test]
