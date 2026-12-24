@@ -492,7 +492,7 @@ Rule ids are case-insensitive. To silence a rule for every query, set it in `[li
 In migration files, which have no query blocks, put `-- scythe-audit: ignore[RULE]` above the statement instead.
 
 `SC-ALLOW01` and `SC-ALLOW02` have fixed severities (error and warning) and are not listed by `scythe audit --list-rules`,
-so `[lint.rules]` does not change them: an entry for either id is silently ignored, as is any id scythe does not know. An `@allow` naming a real rule that does not run for the project's
+so a `[lint.rules]` entry for either id does not change them. An `@allow` naming a real rule that does not run for the project's
 engine (a dialect-gated rule) or that is set to `off` suppresses nothing and is reported as `SC-ALLOW02`.
 On a query with `@variants`, the `@allow` applies to every expanded variant.
 

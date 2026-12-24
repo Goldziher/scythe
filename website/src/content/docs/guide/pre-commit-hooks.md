@@ -104,7 +104,7 @@ Connects to a live Postgres database and runs the `SC-INS*` operational health c
 
 ### scythe-generate
 
-Regenerates code when `.sql` files or `scythe.toml` change. Requires a `scythe.toml` in the repository root. Generated files must be staged and re-committed if they change. To fail instead of rewriting files (for example in CI or a verify-only hook), run `scythe generate --check`: it writes nothing, lists each stale or missing file on stderr and exits 2 if any differs.
+Regenerates code when `.sql` files or `scythe.toml` change. Requires a `scythe.toml` in the repository root. Generated files must be staged and re-committed if they change. To fail instead of rewriting files (for example in CI or a verify-only hook), run `scythe generate --check`: it writes nothing. When generation otherwise succeeds, it lists each stale or missing file on stderr and exits 2 if any differs; a `--strict` error stops before the comparison, and operational errors exit 1.
 
 ### scythe-check
 
