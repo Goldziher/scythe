@@ -5,6 +5,7 @@ mod implicit_columns;
 mod literal_coercion_tests;
 mod literal_input;
 mod naming;
+mod non_columns;
 mod optional_placement;
 mod optional_rewrite;
 mod options;
@@ -59,6 +60,7 @@ use helpers::{
     column_resolution_error, detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id,
     parse_placeholder, reject_unresolved_params, reject_untyped_params, settle_void_columns,
 };
+use non_columns::non_column_identifiers;
 use optional_placement::check_optional_placement;
 use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
 use param_annotations::resolve_optional_positions;
@@ -251,6 +253,7 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
     let positional_ranks = placeholders.positional_ranks()?;
 
     let mut analyzer = Analyzer::new(catalog, Rc::new(positional_ranks));
+    analyzer.non_columns = Rc::new(non_column_identifiers(&query.stmt, catalog));
     analyzer.type_overrides = type_mappings.iter().cloned().collect();
     analyzer.param_type_overrides = param_type_overrides.clone();
 

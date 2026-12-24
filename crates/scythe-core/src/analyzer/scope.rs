@@ -71,6 +71,28 @@ fn record_join_on<'q>(joins: &mut Vec<JoinOn<'q>>, operator: &'q JoinOperator, s
     }
 }
 
+/// Record on the sources at `joined_from` and later the columns the join's
+/// `USING` or `NATURAL` merges with those of the sources before them.
+fn mark_merged_columns(sources: &mut [ScopeSource], joined_from: usize, operator: &JoinOperator) {
+    let (before, joined) = sources.split_at_mut(joined_from);
+    for source in joined {
+        match join_constraint(operator) {
+            Some(JoinConstraint::Using(names)) => source
+                .merged
+                .extend(names.iter().map(|name| object_name_to_string(name).to_lowercase())),
+            Some(JoinConstraint::Natural) => {
+                let common = source.columns.iter().filter(|column| {
+                    before
+                        .iter()
+                        .any(|other| other.columns.iter().any(|c| c.name == column.name))
+                });
+                source.merged = common.map(|column| column.name.clone()).collect();
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Apply the nullability effect of a join and return whether the relation it
 /// adds is nullable.
 ///
@@ -175,7 +197,13 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(), ScytheError> {
         for join in joins {
             let nullable_from_join = join_nullability(&mut scope.sources, &join.join_operator, false);
+            let joined_from = scope.sources.len();
             self.add_table_factor_to_scope(&join.relation, scope, recorded, nullable_from_join)?;
+            mark_merged_columns(
+                &mut scope.sources[group_start..],
+                joined_from - group_start,
+                &join.join_operator,
+            );
             record_join_on(recorded, &join.join_operator, group_start..scope.sources.len());
         }
         Ok(())
@@ -332,10 +360,13 @@ impl<'a> Analyzer<'a> {
                     }
                 };
 
-                scope.sources.push(
-                    ScopeSource::new(alias_name, table_name, scope_cols, nullable_from_join)
-                        .with_implicit_columns(implicit_columns),
-                );
+                let source = ScopeSource::new(alias_name, table_name, scope_cols, nullable_from_join)
+                    .with_implicit_columns(implicit_columns);
+                scope.sources.push(if args.is_some() {
+                    source.built_by_function()
+                } else {
+                    source
+                });
             }
             TableFactor::Derived {
                 lateral,
@@ -351,6 +382,7 @@ impl<'a> Analyzer<'a> {
                 // A derived table sees the queries enclosing the one it is in,
                 // and its FROM siblings only when it is LATERAL.
                 sub_analyzer.outer_scopes = self.outer_scopes.clone();
+                sub_analyzer.non_columns = Rc::clone(&self.non_columns);
                 if *lateral {
                     sub_analyzer.outer_scopes.push(scope.clone());
                 }
@@ -390,7 +422,13 @@ impl<'a> Analyzer<'a> {
                 self.add_table_factor_to_scope(&table_with_joins.relation, scope, joins, nullable_from_join)?;
                 for join in &table_with_joins.joins {
                     let join_nullable = join_nullability(&mut scope.sources, &join.join_operator, nullable_from_join);
+                    let joined_from = scope.sources.len();
                     self.add_table_factor_to_scope(&join.relation, scope, joins, join_nullable)?;
+                    mark_merged_columns(
+                        &mut scope.sources[group_start..],
+                        joined_from - group_start,
+                        &join.join_operator,
+                    );
                     record_join_on(joins, &join.join_operator, group_start..scope.sources.len());
                 }
             }
@@ -399,12 +437,10 @@ impl<'a> Analyzer<'a> {
                     .as_ref()
                     .map(|a| a.name.value.to_lowercase())
                     .unwrap_or_else(|| "func".to_string());
-                scope.sources.push(ScopeSource::new(
-                    alias_name.clone(),
-                    alias_name,
-                    Vec::new(),
-                    nullable_from_join,
-                ));
+                scope.sources.push(
+                    ScopeSource::new(alias_name.clone(), alias_name, Vec::new(), nullable_from_join)
+                        .built_by_function(),
+                );
             }
             TableFactor::UNNEST {
                 alias,
@@ -468,12 +504,9 @@ impl<'a> Analyzer<'a> {
                     }
                 }
 
-                scope.sources.push(ScopeSource::new(
-                    alias_name.clone(),
-                    alias_name,
-                    columns,
-                    nullable_from_join,
-                ));
+                scope.sources.push(
+                    ScopeSource::new(alias_name.clone(), alias_name, columns, nullable_from_join).built_by_function(),
+                );
             }
             TableFactor::Function { alias, name, args, .. } => {
                 let alias_name = alias
@@ -544,12 +577,9 @@ impl<'a> Analyzer<'a> {
                     cols
                 };
 
-                scope.sources.push(ScopeSource::new(
-                    alias_name.clone(),
-                    alias_name,
-                    cols,
-                    nullable_from_join,
-                ));
+                scope.sources.push(
+                    ScopeSource::new(alias_name.clone(), alias_name, cols, nullable_from_join).built_by_function(),
+                );
             }
             _ => {}
         }

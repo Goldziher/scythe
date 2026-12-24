@@ -2,11 +2,15 @@
 //! them, for code generators whose driver reads type information from the
 //! column name (sqlx's `AS "name!: Type"` overrides).
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
-use sqlparser::ast::{self, Distinct, Expr, SelectItem, SetExpr, Spanned, Statement};
+use ahash::AHashSet;
+use sqlparser::ast::{self, Distinct, Expr, SelectItem, SetExpr, Statement, Visit, Visitor};
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Word};
+use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer, Word};
+
+use super::helpers::{join_constraint, names_match, quoted_sql_name};
+use super::non_columns::date_part_keywords;
 
 use crate::dialect::SqlDialect;
 
@@ -56,27 +60,44 @@ const LIST_TERMINATORS: &[&str] = &[
     "INTO",
 ];
 
-/// Give the result columns of `sql` the aliases in `columns`, and point the
-/// `ORDER BY`, `DISTINCT ON` and `GROUP BY` references to a renamed column at
-/// its position instead. A wildcard that covers a renamed column is expanded.
+/// Give the result columns of `sql` the aliases in `columns`, and keep the
+/// statement's own references to a renamed column valid: a bare one in `ORDER
+/// BY`, `DISTINCT ON` or `GROUP BY` becomes its position, and one the dialect
+/// allows anywhere else (MySQL and SQLite expressions, `HAVING`, SQLite
+/// `WHERE`, a later item with `lateral_aliases`) repeats its expression. A
+/// wildcard that covers a renamed column is expanded.
 ///
-/// Returns `None` when no column is renamed, or when the statement's result
+/// Returns `Ok(None)` when no column is renamed, or when the statement's result
 /// list cannot be matched to `columns`; the caller then keeps `sql` as is.
-pub fn alias_result_columns(sql: &str, dialect: SqlDialect, columns: &[ResultColumn<'_>]) -> Option<String> {
+///
+/// # Errors
+///
+/// Returns the name of a renamed column that is referenced where neither a
+/// position nor its expression can stand in for it.
+pub fn alias_result_columns(
+    sql: &str,
+    dialect: SqlDialect,
+    lateral_aliases: bool,
+    columns: &[ResultColumn<'_>],
+) -> Result<Option<String>, String> {
     if columns.iter().all(|column| column.alias.is_none()) {
-        return None;
+        return Ok(None);
     }
     let parser_dialect = dialect.to_sqlparser_dialect();
-    let tokens = Tokenizer::new(parser_dialect.as_ref(), sql)
-        .tokenize_with_location()
-        .ok()?;
-    let statement = Parser::new(parser_dialect.as_ref())
+    let Ok(tokens) = Tokenizer::new(parser_dialect.as_ref(), sql).tokenize_with_location() else {
+        return Ok(None);
+    };
+    let Ok(statement) = Parser::new(parser_dialect.as_ref())
         .with_tokens_with_locations(tokens.clone())
         .parse_statement()
-        .ok()?;
+    else {
+        return Ok(None);
+    };
     let rewrite = Rewrite {
         sql,
         dialect,
+        lateral_aliases,
+        date_parts: date_part_keywords(&statement, dialect, if lateral_aliases { "redshift" } else { "" }),
         tokens: tokens
             .into_iter()
             .filter(|t| !matches!(t.token, Token::Whitespace(_)))
@@ -86,12 +107,18 @@ pub fn alias_result_columns(sql: &str, dialect: SqlDialect, columns: &[ResultCol
             .collect(),
         columns,
     };
-    rewrite.apply(&statement)
+    match rewrite.apply(&statement) {
+        Ok(out) => Ok(Some(out)),
+        Err(Stop::Unmatched) => Ok(None),
+        Err(Stop::Reference(name)) => Err(name),
+    }
 }
 
 struct Rewrite<'a> {
     sql: &'a str,
     dialect: SqlDialect,
+    lateral_aliases: bool,
+    date_parts: AHashSet<Span>,
     /// The statement's tokens without whitespace and comments.
     tokens: Vec<TokenWithSpan>,
     line_starts: Vec<usize>,
@@ -101,52 +128,61 @@ struct Rewrite<'a> {
 /// A replacement of a byte range of the statement.
 type Edit = (Range<usize>, String);
 
+/// Why the statement is left as written.
+enum Stop {
+    /// Its result list does not line up with the analyzed columns.
+    Unmatched,
+    /// A renamed column is referenced where it cannot be rewritten.
+    Reference(String),
+}
+
+/// The byte range of each result column's expression; `None` for one a
+/// wildcard covers.
+type Expressions = Vec<Option<Range<usize>>>;
+
 impl Rewrite<'_> {
-    fn apply(&self, statement: &Statement) -> Option<String> {
+    fn apply(&self, statement: &Statement) -> Result<String, Stop> {
         let mut edits = Vec::new();
         match statement {
-            Statement::Query(query) => self.query(query, &mut edits)?,
-            Statement::Insert(insert) => self.returning(insert.returning.as_deref()?, &mut edits)?,
-            Statement::Update(update) => self.returning(update.returning.as_deref()?, &mut edits)?,
-            Statement::Delete(delete) => self.returning(delete.returning.as_deref()?, &mut edits)?,
-            _ => return None,
+            Statement::Query(query) => {
+                self.query(query, &mut edits)?;
+            }
+            Statement::Insert(insert) => {
+                self.returning(insert.returning.as_deref(), &mut edits)?;
+            }
+            Statement::Update(update) => {
+                self.returning(update.returning.as_deref(), &mut edits)?;
+            }
+            Statement::Delete(delete) => {
+                self.returning(delete.returning.as_deref(), &mut edits)?;
+            }
+            _ => return Err(Stop::Unmatched),
         }
-        edits.sort_by_key(|(range, _)| range.start);
-        let mut out = self.sql.to_string();
-        for (range, text) in edits.into_iter().rev() {
-            out.replace_range(range, &text);
-        }
-        Some(out)
+        Ok(splice(self.sql, 0..self.sql.len(), &edits))
     }
 
-    fn offset(&self, location: Location) -> Option<usize> {
-        let line = usize::try_from(location.line).ok()?.checked_sub(1)?;
-        let column = usize::try_from(location.column).ok()?.checked_sub(1)?;
-        let start = *self.line_starts.get(line)?;
+    fn offset(&self, location: Location) -> Result<usize, Stop> {
+        let line = usize::try_from(location.line).ok().and_then(|line| line.checked_sub(1));
+        let column = usize::try_from(location.column)
+            .ok()
+            .and_then(|column| column.checked_sub(1));
+        let (Some(line), Some(column)) = (line, column) else {
+            return Err(Stop::Unmatched);
+        };
+        let start = *self.line_starts.get(line).ok_or(Stop::Unmatched)?;
         let rest = &self.sql[start..];
-        Some(start + rest.char_indices().nth(column).map_or(rest.len(), |(i, _)| i))
+        Ok(start + rest.char_indices().nth(column).map_or(rest.len(), |(i, _)| i))
     }
 
-    fn range(&self, token: &TokenWithSpan) -> Option<Range<usize>> {
-        Some(self.offset(token.span.start)?..self.offset(token.span.end)?)
+    fn range(&self, token: &TokenWithSpan) -> Result<Range<usize>, Stop> {
+        Ok(self.offset(token.span.start)?..self.offset(token.span.end)?)
     }
 
     /// Name the result of a query: the first `SELECT` of a set operation names
     /// its columns, and its `ORDER BY` refers to those names.
-    fn query(&self, query: &ast::Query, edits: &mut Vec<Edit>) -> Option<()> {
-        let mut distinct_on: &[Expr] = &[];
-        let mut group_by: &[Expr] = &[];
-        match query.body.as_ref() {
-            SetExpr::Select(select) => {
-                let after = self.token_after(select.select_token.0.span.start)?;
-                self.result_list(self.skip_modifiers(after), &select.projection, edits)?;
-                if let Some(Distinct::On(exprs)) = &select.distinct {
-                    distinct_on = exprs;
-                }
-                if let ast::GroupByExpr::Expressions(exprs, _) = &select.group_by {
-                    group_by = exprs;
-                }
-            }
+    fn query(&self, query: &ast::Query, edits: &mut Vec<Edit>) -> Result<Expressions, Stop> {
+        let expressions = match query.body.as_ref() {
+            SetExpr::Select(select) => self.select(select, edits)?,
             SetExpr::Query(inner) => self.query(inner, edits)?,
             SetExpr::SetOperation { left, .. } => {
                 let mut left = left.as_ref();
@@ -159,61 +195,138 @@ impl Rewrite<'_> {
                     ..query.clone()
                 };
                 self.query(&first, edits)?;
+                // No one arm's expression stands for a column of the whole.
+                vec![None; self.columns.len()]
             }
             SetExpr::Insert(statement) | SetExpr::Update(statement) | SetExpr::Delete(statement) => {
                 let returning = match statement {
-                    Statement::Insert(insert) => insert.returning.as_deref()?,
-                    Statement::Update(update) => update.returning.as_deref()?,
-                    Statement::Delete(delete) => delete.returning.as_deref()?,
-                    _ => return None,
+                    Statement::Insert(insert) => insert.returning.as_deref(),
+                    Statement::Update(update) => update.returning.as_deref(),
+                    Statement::Delete(delete) => delete.returning.as_deref(),
+                    _ => None,
                 };
-                self.returning(returning, edits)?;
+                self.returning(returning, edits)?
             }
-            _ => return None,
-        }
+            _ => return Err(Stop::Unmatched),
+        };
 
-        for expr in distinct_on {
-            self.reference(expr, false, edits)?;
-        }
-        for expr in group_by {
-            self.reference(expr, true, edits)?;
-        }
         if let Some(order_by) = &query.order_by
             && let ast::OrderByKind::Expressions(orderings) = &order_by.kind
         {
             for ordering in orderings {
-                self.reference(&ordering.expr, false, edits)?;
+                self.position_reference(&ordering.expr, false, &expressions, edits)?;
             }
         }
-        Some(())
+        Ok(expressions)
     }
 
-    /// Replace a bare reference to a renamed output column with its position.
-    fn reference(&self, expr: &Expr, input_wins: bool, edits: &mut Vec<Edit>) -> Option<()> {
-        let Expr::Identifier(ident) = expr else {
-            return Some(());
+    fn select(&self, select: &ast::Select, edits: &mut Vec<Edit>) -> Result<Expressions, Stop> {
+        let after = self.token_after(select.select_token.0.span.start)?;
+        let expressions = self.result_list(self.skip_modifiers(after), &select.projection, edits)?;
+        if let Some(Distinct::On(exprs)) = &select.distinct {
+            for expr in exprs {
+                self.position_reference(expr, false, &expressions, edits)?;
+            }
+        }
+        if let ast::GroupByExpr::Expressions(exprs, _) = &select.group_by {
+            for expr in exprs {
+                self.position_reference(expr, true, &expressions, edits)?;
+            }
+        }
+        if matches!(self.dialect, SqlDialect::MySQL | SqlDialect::SQLite) {
+            let joins = select.from.iter().flat_map(|from| &from.joins);
+            let on = joins.filter_map(|join| match join_constraint(&join.join_operator) {
+                Some(ast::JoinConstraint::On(predicate)) => Some(predicate),
+                _ => None,
+            });
+            for expr in on.chain(&select.selection).chain(&select.having) {
+                self.repeat_references(expr, self.columns.len(), &expressions, edits)?;
+            }
+        }
+        Ok(expressions)
+    }
+
+    /// The renamed column among the first `limit` that `ident` names.
+    fn renamed(&self, ident: &ast::Ident, limit: usize) -> Option<usize> {
+        let reference = quoted_sql_name(ident);
+        self.columns
+            .iter()
+            .take(limit)
+            .position(|column| names_match(self.dialect, column.name, &reference))
+            .filter(|&index| self.columns[index].alias.is_some())
+    }
+
+    /// Handle a term of `ORDER BY`, `DISTINCT ON` or `GROUP BY`, which names an
+    /// output column by itself or by position.
+    fn position_reference(
+        &self,
+        expr: &Expr,
+        input_wins: bool,
+        expressions: &Expressions,
+        edits: &mut Vec<Edit>,
+    ) -> Result<(), Stop> {
+        if let Expr::Identifier(ident) = expr {
+            if let Some(index) = self.renamed(ident, self.columns.len())
+                && !(input_wins && self.columns[index].shadows_input)
+            {
+                let range = self.offset(ident.span.start)?..self.offset(ident.span.end)?;
+                edits.push((range, (index + 1).to_string()));
+            }
+            return Ok(());
+        }
+        // Inside an expression PostgreSQL reads input columns only.
+        if matches!(self.dialect, SqlDialect::MySQL | SqlDialect::SQLite) {
+            return self.repeat_references(expr, self.columns.len(), expressions, edits);
+        }
+        let members: Vec<&Expr> = match expr {
+            Expr::Nested(inner) => vec![inner.as_ref()],
+            Expr::Tuple(items) => items.iter().collect(),
+            Expr::Rollup(sets) | Expr::Cube(sets) | Expr::GroupingSets(sets) => sets.iter().flatten().collect(),
+            _ => Vec::new(),
         };
-        let found = self.columns.iter().position(|column| {
-            if ident.quote_style.is_some() {
-                column.name == ident.value
-            } else {
-                column.name.eq_ignore_ascii_case(&ident.value)
-            }
-        });
-        if let Some(index) = found
-            && self.columns[index].alias.is_some()
-            && !(input_wins && self.columns[index].shadows_input)
-        {
-            let span = expr.span();
-            edits.push((
-                self.offset(span.start)?..self.offset(span.end)?,
-                (index + 1).to_string(),
-            ));
+        for member in members {
+            self.position_reference(member, input_wins, expressions, edits)?;
         }
-        Some(())
+        Ok(())
     }
 
-    fn returning(&self, items: &[SelectItem], edits: &mut Vec<Edit>) -> Option<()> {
+    /// Replace each reference in `expr` to one of the first `limit` columns,
+    /// where no input column has the name, with the column's expression.
+    fn repeat_references(
+        &self,
+        expr: &Expr,
+        limit: usize,
+        expressions: &Expressions,
+        edits: &mut Vec<Edit>,
+    ) -> Result<(), Stop> {
+        let mut references = References {
+            rewrite: self,
+            limit,
+            subqueries: 0,
+            found: Vec::new(),
+        };
+        let _ = expr.visit(&mut references);
+        for (ident, index, in_subquery) in references.found {
+            let name = || Stop::Reference(self.columns[index].name.to_string());
+            let range = expressions[index].clone().ok_or_else(name)?;
+            // An earlier lateral item may itself repeat one before it.
+            let text = splice(self.sql, range, edits);
+            // A second `?` would take another argument.
+            let positional = self.dialect != SqlDialect::PostgreSQL
+                && Tokenizer::new(self.dialect.to_sqlparser_dialect().as_ref(), &text)
+                    .tokenize()
+                    .is_ok_and(|tokens| tokens.iter().any(|t| matches!(t, Token::Placeholder(_))));
+            if in_subquery || positional {
+                return Err(name());
+            }
+            let range = self.offset(ident.start)?..self.offset(ident.end)?;
+            edits.push((range, format!("({text})")));
+        }
+        Ok(())
+    }
+
+    fn returning(&self, items: Option<&[SelectItem]>, edits: &mut Vec<Edit>) -> Result<Expressions, Stop> {
+        let items = items.ok_or(Stop::Unmatched)?;
         let mut depth = 0i32;
         let mut start = None;
         for (index, token) in self.tokens.iter().enumerate() {
@@ -224,14 +337,15 @@ impl Rewrite<'_> {
                 _ => {}
             }
         }
-        self.result_list(start?, items, edits)
+        self.result_list(start.ok_or(Stop::Unmatched)?, items, edits)
     }
 
-    fn token_after(&self, location: Location) -> Option<usize> {
+    fn token_after(&self, location: Location) -> Result<usize, Stop> {
         self.tokens
             .iter()
             .position(|t| t.span.start == location)
             .map(|index| index + 1)
+            .ok_or(Stop::Unmatched)
     }
 
     /// The index of the first token of the first result expression.
@@ -313,24 +427,33 @@ impl Rewrite<'_> {
         }
     }
 
-    fn result_list(&self, start: usize, projection: &[SelectItem], edits: &mut Vec<Edit>) -> Option<()> {
+    fn result_list(&self, start: usize, projection: &[SelectItem], edits: &mut Vec<Edit>) -> Result<Expressions, Stop> {
         let items = self.items(start);
         if items.len() != projection.len() || items.iter().any(Range::is_empty) {
-            return None;
+            return Err(Stop::Unmatched);
         }
         let wildcards = projection.iter().filter(|item| is_wildcard(item)).count();
-        let covered = self.columns.len().checked_sub(projection.len() - wildcards)?;
-        let mut column = 0;
+        let covered = self
+            .columns
+            .len()
+            .checked_sub(projection.len() - wildcards)
+            .ok_or(Stop::Unmatched)?;
+        let mut expressions = Expressions::new();
         for (item, tokens) in projection.iter().zip(items) {
             let first = self.range(&self.tokens[tokens.start])?;
             let last = self.range(&self.tokens[tokens.end - 1])?;
+            let column = expressions.len();
             if is_wildcard(item) {
                 // With several wildcards, which columns each covers is unknown here.
                 if wildcards != 1 {
-                    return None;
+                    return Err(Stop::Unmatched);
                 }
-                let expanded = self.columns.get(column..column + covered)?;
+                let expanded = self.columns.get(column..column + covered).ok_or(Stop::Unmatched)?;
                 if expanded.iter().any(|c| c.alias.is_some()) {
+                    // A de-duplicated name (`id_1`) is no input column's.
+                    if expanded.iter().any(|c| !c.shadows_input) {
+                        return Err(Stop::Unmatched);
+                    }
                     let qualifier = match tokens.len() {
                         1 => String::new(),
                         _ => self.sql[first.start..last.start].to_string(),
@@ -338,20 +461,39 @@ impl Rewrite<'_> {
                     let list: Vec<String> = expanded.iter().map(|c| self.expanded(&qualifier, c)).collect();
                     edits.push((first.start..last.end, list.join(", ")));
                 }
-                column += covered;
+                expressions.resize(column + covered, None);
                 continue;
             }
-            if let Some(alias) = &self.columns.get(column)?.alias {
+            if self.lateral_aliases
+                && let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item
+            {
+                self.repeat_references(expr, column, &expressions, edits)?;
+            }
+            let expression_end = match item {
+                SelectItem::ExprWithAlias { .. } => {
+                    let mut end = tokens.end - 1;
+                    if matches!(self.token(end - 1), Some(Token::Word(word)) if is_keyword(word, "AS")) {
+                        end -= 1;
+                    }
+                    self.range(&self.tokens[end - 1])?.end
+                }
+                _ => last.end,
+            };
+            expressions.push(Some(first.start..expression_end));
+            if let Some(alias) = &self.columns.get(column).ok_or(Stop::Unmatched)?.alias {
                 let quoted = format!("\"{alias}\"");
                 match item {
                     SelectItem::ExprWithAlias { .. } => edits.push((last, quoted)),
                     SelectItem::UnnamedExpr(_) => edits.push((last.end..last.end, format!(" AS {quoted}"))),
-                    _ => return None,
+                    _ => return Err(Stop::Unmatched),
                 }
             }
-            column += 1;
         }
-        (column == self.columns.len()).then_some(())
+        if expressions.len() == self.columns.len() {
+            Ok(expressions)
+        } else {
+            Err(Stop::Unmatched)
+        }
     }
 
     fn expanded(&self, qualifier: &str, column: &ResultColumn<'_>) -> String {
@@ -361,6 +503,56 @@ impl Rewrite<'_> {
             Some(alias) => format!("{qualifier}{quote}{name}{quote} AS \"{alias}\""),
             None => format!("{qualifier}{quote}{name}{quote}"),
         }
+    }
+}
+
+/// The text of `range` with the edits that fall inside it applied.
+fn splice(sql: &str, range: Range<usize>, edits: &[Edit]) -> String {
+    let mut inside: Vec<&Edit> = edits
+        .iter()
+        .filter(|(edit, _)| edit.start >= range.start && edit.end <= range.end)
+        .collect();
+    // An insertion at a replacement's start goes before it.
+    inside.sort_by_key(|(edit, _)| (edit.start, edit.end));
+    let mut out = sql[range.clone()].to_string();
+    for (edit, text) in inside.into_iter().rev() {
+        out.replace_range(edit.start - range.start..edit.end - range.start, text);
+    }
+    out
+}
+
+/// The references of one expression to renamed columns that no input column
+/// shares a name with.
+struct References<'r, 'a> {
+    rewrite: &'r Rewrite<'a>,
+    limit: usize,
+    subqueries: usize,
+    /// The reference's span, its column, and whether a subquery holds it.
+    found: Vec<(Span, usize, bool)>,
+}
+
+impl Visitor for References<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.subqueries += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &ast::Query) -> ControlFlow<()> {
+        self.subqueries -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if let Expr::Identifier(ident) = expr
+            && !self.rewrite.date_parts.contains(&ident.span)
+            && let Some(index) = self.rewrite.renamed(ident, self.limit)
+            && !self.rewrite.columns[index].shadows_input
+        {
+            self.found.push((ident.span, index, self.subqueries > 0));
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -382,10 +574,10 @@ mod tests {
             .map(|(name, alias)| ResultColumn {
                 name,
                 alias: alias.map(str::to_string),
-                shadows_input: *name == "id",
+                shadows_input: matches!(*name, "id" | "x" | "y"),
             })
             .collect();
-        alias_result_columns(sql, SqlDialect::PostgreSQL, &columns)
+        alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns).unwrap()
     }
 
     #[test]

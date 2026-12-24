@@ -93,6 +93,24 @@ SELECT name FROM sqlx_guard_items UNION SELECT name FROM sqlx_guard_items ORDER 
 -- @name AddItem
 -- @returns :one
 INSERT INTO sqlx_guard_items (id, name, mood) VALUES ($1, $2, 'happy') RETURNING id, id::text AS key;
+
+-- @name Rollup
+-- @returns :many
+SELECT upper(name) AS shout, count(*) AS total FROM sqlx_guard_items GROUP BY ROLLUP (shout) ORDER BY (total);
+
+-- @name GroupingSets
+-- @returns :many
+SELECT upper(name) AS shout, count(*) AS total FROM sqlx_guard_items
+GROUP BY GROUPING SETS ((shout), ()) ORDER BY (total);
+
+-- @name GroupByInputColumn
+-- @returns :many
+SELECT upper(name) AS "Name" FROM sqlx_guard_items GROUP BY name ORDER BY name;
+
+-- @name Merged
+-- @returns :many
+SELECT upper(id::text) AS a, coalesce(id, 0) AS b
+FROM sqlx_guard_items LEFT JOIN sqlx_guard_view USING (id);
 "#;
 
 const SCRATCH_MANIFEST: &str = r#"[package]

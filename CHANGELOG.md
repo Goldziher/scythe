@@ -27,11 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A column that does not exist is reported wherever it is written, not only as a bare column: `SELECT nope::bigint`,
   `upper(nope)`, `count(nope)` or `WHERE nope = 1` generated code before (#441). An ambiguous column inside such an
-  expression is reported too.
+  expression is reported too. Names that are not columns are still accepted: date-part keywords, niladic keywords and
+  pseudo-columns, variables, lambda parameters, columns of a `FROM` function, and output aliases where the dialect
+  allows them.
+- A column merged by `JOIN ... USING` or `NATURAL` is no longer ambiguous.
 - `rust-sqlx` output compiles for a non-null column the database describes as nullable: a cast or other expression,
   `count(*)`, a view column, a `UNION` column or a `@nonnull` column (#437). The column is selected `AS "name!"`, which
   expands a `*` that covers one, and an `ORDER BY`, `DISTINCT ON` or `GROUP BY` that named it now gives its position.
-  Regenerated SQL changes for these queries.
+  A MySQL or SQLite reference inside an expression, `HAVING` or SQLite `WHERE`, and a Redshift lateral reference,
+  repeats the aliased expression; where that is not possible generation fails and names the column. Regenerated SQL
+  changes for these queries.
 - `AnalyzedColumn` has new `inferred_not_null` and `shadows_input` fields. Code that builds the struct field by field
   has to set them (`false`).
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.

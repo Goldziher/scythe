@@ -373,6 +373,13 @@ pub(super) struct ScopeSource {
     /// after every declared column of the scope has been tried. Empty for
     /// everything but a catalog base table.
     pub(super) implicit_columns: Vec<ScopeColumn>,
+    /// The columns `USING` or `NATURAL` merged with a relation joined before,
+    /// so that a bare reference to one is not ambiguous.
+    pub(super) merged: Vec<String>,
+    /// Built by a function in `FROM`, whose column list scythe may not know in full.
+    pub(super) from_function: bool,
+    /// Reachable only through its name, as `excluded` is.
+    pub(super) qualified_only: bool,
 }
 
 impl ScopeSource {
@@ -390,7 +397,15 @@ impl ScopeSource {
             columns,
             nullable_from_join,
             implicit_columns: Vec::new(),
+            merged: Vec::new(),
+            from_function: false,
+            qualified_only: false,
         }
+    }
+
+    pub(super) fn built_by_function(mut self) -> Self {
+        self.from_function = true;
+        self
     }
 
     pub(super) fn with_implicit_columns(mut self, implicit_columns: Vec<ScopeColumn>) -> Self {
@@ -722,6 +737,11 @@ pub(super) struct Analyzer<'a> {
     /// its own, so the marker does not survive to the output column; `analyze()`
     /// reads this list instead.
     pub(super) column_errors: RefCell<Vec<String>>,
+    /// See [`super::non_columns::non_column_identifiers`].
+    pub(super) non_columns: Rc<AHashSet<Span>>,
+    /// The output columns the clause being analyzed may name, where the
+    /// dialect allows it (`HAVING n > 1`).
+    pub(super) visible_aliases: Vec<(String, TypeInfo)>,
     /// Whether comparing two columns of incomparable types is a
     /// `type_errors` entry. Off while the `ON` predicates of a `FROM` list are
     /// walked for their placeholders (they were never type-checked, and legal
@@ -790,6 +810,8 @@ impl<'a> Analyzer<'a> {
             internal_errors: Vec::new(),
             nested_errors: Vec::new(),
             column_errors: RefCell::default(),
+            non_columns: Rc::default(),
+            visible_aliases: Vec::new(),
             report_operator_mismatch: true,
             pending_nested: Vec::new(),
             next_nested_id: 0,

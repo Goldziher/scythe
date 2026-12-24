@@ -4,6 +4,7 @@ use crate::catalog::{Function, FunctionArgumentMode, FunctionReturn};
 use crate::dialect::SqlDialect;
 
 use super::helpers::*;
+use super::non_columns::is_pseudo_column;
 use super::system_functions::system_function;
 use super::type_conversion::{datatype_to_neutral, is_object_identifier_type, sql_type_to_neutral};
 use super::types::*;
@@ -34,7 +35,10 @@ fn find_column_in_sources(
     let mut matches = scope
         .sources
         .iter()
-        .filter(|source| qualifier.is_none_or(|qual| source.alias == qual || source.table_name == qual))
+        .filter(|source| match qualifier {
+            Some(qual) => source.alias == qual || source.table_name == qual,
+            None => !source.qualified_only,
+        })
         .filter_map(|source| {
             let col = source_column(source, col_name, fold_implicit_case)?;
             let type_info = TypeInfo::from_scope_column(
@@ -47,17 +51,27 @@ fn find_column_in_sources(
                 col.untyped_literal,
             )
             .with_database_not_null(col.database_not_null);
-            Some(if col.declared {
+            let type_info = if col.declared {
                 type_info.with_declared_type(col.sql_type.clone())
             } else {
                 type_info
-            })
+            };
+            Some((source, type_info))
         });
-    let first = matches.next()?;
-    match (qualifier, matches.next()) {
-        (None, Some(_)) => Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false)),
-        _ => Some(first),
+    let (_, mut found) = matches.next()?;
+    if qualifier.is_some() {
+        return Some(found);
     }
+    for (source, other) in matches {
+        if !source.merged.iter().any(|merged| merged == col_name) {
+            return Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false));
+        }
+        // A merged column takes the side that cannot be null-extended.
+        if found.join_group.is_some() && other.join_group.is_none() {
+            found = other;
+        }
+    }
+    Some(found)
 }
 
 /// The column `name` of `source`. A declared column wins over an implicit one
@@ -104,7 +118,12 @@ impl<'a> Analyzer<'a> {
                 } else {
                     ident.value.to_lowercase()
                 };
-                self.resolve_column_in_scope(&col_name, None, scope)
+                let errors = self.column_errors.borrow().len();
+                let ti = self.resolve_column_in_scope(&col_name, None, scope);
+                if self.non_columns.contains(&ident.span) {
+                    self.column_errors.borrow_mut().truncate(errors);
+                }
+                ti
             }
 
             Expr::CompoundIdentifier(parts) => {
@@ -571,6 +590,14 @@ impl<'a> Analyzer<'a> {
         // cannot type). It is a user error either way, reported as PostgreSQL
         // does (`column "x" does not exist`), not as the generic #223 marker
         // "scythe could not determine a type for this expression".
+        if qualifier.is_none()
+            && let Some((_, alias_type)) = self
+                .visible_aliases
+                .iter()
+                .find(|(alias, _)| names_match(self.catalog.dialect(), alias, col_name))
+        {
+            return alias_type.clone();
+        }
         let marker = format!("{UNKNOWN_COLUMN_MARKER}{col_name}");
         // PostgreSQL reads a bare relation name that is no column as that
         // relation's whole-row value (`to_jsonb(users)`).
@@ -580,10 +607,24 @@ impl<'a> Analyzer<'a> {
                 .chain(&self.outer_scopes)
                 .flat_map(|candidate| &candidate.sources)
                 .any(|source| source.alias == col_name);
-        if !whole_row {
+        if !whole_row && !self.may_not_be_a_column(col_name, qualifier, scope) {
             self.column_errors.borrow_mut().push(marker.clone());
         }
         TypeInfo::new(marker, true)
+    }
+
+    /// Whether an unresolved name may still be valid: a pseudo-column, a
+    /// column of a `FROM` function, or a field of a struct column.
+    fn may_not_be_a_column(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> bool {
+        let struct_access = self.catalog.engine() == Some("duckdb") || self.catalog.dialect() == SqlDialect::Snowflake;
+        is_pseudo_column(self.catalog, qualifier, col_name)
+            || std::iter::once(scope)
+                .chain(&self.outer_scopes)
+                .flat_map(|candidate| &candidate.sources)
+                .any(|source| {
+                    (source.from_function && qualifier.is_none_or(|qual| source.alias == qual))
+                        || (struct_access && source.columns.iter().any(|c| Some(c.name.as_str()) == qualifier))
+                })
     }
 
     pub(super) fn infer_function_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {

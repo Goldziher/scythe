@@ -5,9 +5,7 @@ use scythe_backend::naming::{
 use std::fmt::Write;
 
 use scythe_core::SqlDialect;
-use scythe_core::analyzer::{
-    AnalyzedColumn, AnalyzedQuery, CompositeInfo, EnumInfo, ResultColumn, alias_result_columns,
-};
+use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo, ResultColumn, alias_result_columns};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
@@ -150,6 +148,60 @@ impl SqlxBackend {
     }
 }
 
+impl SqlxBackend {
+    /// Name every row column the way the `sqlx::query!`/`query_as!` macros have to
+    /// read it, rewriting only the spans of the statement that name it.
+    ///
+    /// `output::quote_query_as` (sqlx-macros-core 0.9.0, `query/output.rs:202`)
+    /// builds the record with `#out_ty { #ident: #var_name }`, where `#ident`
+    /// comes straight from `output::parse_ident` on the driver-reported column
+    /// name -- it never consults `#[sqlx(rename = "...")]` or `FromRow`. So a
+    /// column is renamed when:
+    ///
+    /// - its name is not the struct's field name (`"my col"`, `"widgetId"`);
+    /// - it is an enum, which sqlx decodes only with a `: Type` override;
+    /// - it is non-null only by scythe's inference (a cast or other expression, a
+    ///   view column, a set operation, `@nonnull`). The database describes it as
+    ///   nullable, so sqlx would read an `Option`; `!` asserts otherwise.
+    ///
+    /// sqlx accepts one alias clause per column, so these combine into
+    /// `AS "field_name!: Type"`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the statement refers to a renamed column where the rename cannot
+    /// be carried through.
+    fn rewrite_sql_for_row_columns<'a>(
+        &self,
+        sql: &str,
+        analyzed: &AnalyzedQuery,
+        columns: impl IntoIterator<Item = &'a ResolvedColumn>,
+    ) -> Result<String, ScytheError> {
+        let resolved: Vec<&ResolvedColumn> = columns.into_iter().collect();
+        let outputs: Vec<ResultColumn<'_>> = analyzed
+            .columns
+            .iter()
+            .map(|column| ResultColumn {
+                name: &column.name,
+                alias: resolved
+                    .iter()
+                    .find(|resolved| resolved.name == column.name)
+                    .and_then(|resolved| column_alias(resolved, column.inferred_not_null, &self.manifest)),
+                shadows_input: column.shadows_input,
+            })
+            .collect();
+        let lateral_aliases = self.engine == "redshift";
+        match alias_result_columns(sql, self.sql_dialect(), lateral_aliases, &outputs) {
+            Ok(rewritten) => Ok(rewritten.unwrap_or_else(|| sql.to_string())),
+            Err(name) => Err(ScytheError::type_mismatch(format!(
+                "query \"{}\": rust-sqlx has to select column \"{name}\" under another name, and the statement \
+             refers to it where the reference cannot be rewritten; repeat the expression there instead",
+                analyzed.name
+            ))),
+        }
+    }
+}
+
 impl CodegenBackend for SqlxBackend {
     fn name(&self) -> &str {
         "rust-sqlx"
@@ -241,13 +293,8 @@ impl CodegenBackend for SqlxBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql = crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(
-            &sql_raw,
-            self.sql_dialect(),
-            &analyzed.columns,
-            columns,
-            &self.manifest,
-        ));
+        let sql =
+            crate::sql_literal::escape_rust_string(&self.rewrite_sql_for_row_columns(&sql_raw, analyzed, columns)?);
 
         let bind_params: String = analyzed
             .params
@@ -535,13 +582,11 @@ impl CodegenBackend for SqlxBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql = crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(
+        let sql = crate::sql_literal::escape_rust_string(&self.rewrite_sql_for_row_columns(
             &sql_raw,
-            self.sql_dialect(),
-            &analyzed.columns,
+            analyzed,
             parent_columns.iter().chain(child_columns.iter()),
-            &self.manifest,
-        ));
+        )?);
 
         let bind_params: String = analyzed
             .params
@@ -788,45 +833,6 @@ fn write_sqlx_rename_attr(out: &mut String, col: &ResolvedColumn) {
     }
 }
 
-/// Name every row column the way the `sqlx::query!`/`query_as!` macros have to
-/// read it, rewriting only the spans of the statement that name it.
-///
-/// `output::quote_query_as` (sqlx-macros-core 0.9.0, `query/output.rs:202`)
-/// builds the record with `#out_ty { #ident: #var_name }`, where `#ident`
-/// comes straight from `output::parse_ident` on the driver-reported column
-/// name -- it never consults `#[sqlx(rename = "...")]` or `FromRow`. So a
-/// column is renamed when:
-///
-/// - its name is not the struct's field name (`"my col"`, `"widgetId"`);
-/// - it is an enum, which sqlx decodes only with a `: Type` override;
-/// - it is non-null only by scythe's inference (a cast or other expression, a
-///   view column, a set operation, `@nonnull`). The database describes it as
-///   nullable, so sqlx would read an `Option`; `!` asserts otherwise.
-///
-/// sqlx accepts one alias clause per column, so these combine into
-/// `AS "field_name!: Type"`.
-fn rewrite_sql_for_row_columns<'a>(
-    sql: &str,
-    dialect: SqlDialect,
-    analyzed: &[AnalyzedColumn],
-    columns: impl IntoIterator<Item = &'a ResolvedColumn>,
-    manifest: &BackendManifest,
-) -> String {
-    let resolved: Vec<&ResolvedColumn> = columns.into_iter().collect();
-    let outputs: Vec<ResultColumn<'_>> = analyzed
-        .iter()
-        .map(|column| ResultColumn {
-            name: &column.name,
-            alias: resolved
-                .iter()
-                .find(|resolved| resolved.name == column.name)
-                .and_then(|resolved| column_alias(resolved, column.inferred_not_null, manifest)),
-            shadows_input: column.shadows_input,
-        })
-        .collect();
-    alias_result_columns(sql, dialect, &outputs).unwrap_or_else(|| sql.to_string())
-}
-
 /// The alias `column` needs, or `None` to leave it as written.
 fn column_alias(column: &ResolvedColumn, inferred_not_null: bool, manifest: &BackendManifest) -> Option<String> {
     let enum_type = column
@@ -853,6 +859,8 @@ fn column_alias(column: &ResolvedColumn, inferred_not_null: bool, manifest: &Bac
 
 #[cfg(test)]
 mod option_tests {
+    use scythe_core::analyzer::AnalyzedColumn;
+
     use super::*;
 
     #[test]

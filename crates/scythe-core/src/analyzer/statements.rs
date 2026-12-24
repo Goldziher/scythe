@@ -1,5 +1,6 @@
 use sqlparser::ast::{self, Expr, ObjectName, SelectItem, SetExpr, Statement};
 
+use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
@@ -41,6 +42,7 @@ fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn) -> Analyze
         .with_database_not_null(col.database_not_null),
     );
     column.quoted = col.quoted;
+    column.shadows_input = true;
     column
 }
 
@@ -66,6 +68,31 @@ fn apply_cte_alias_columns(
         col.name = alias.name.value.to_lowercase();
     }
     Ok(cols)
+}
+
+/// The clauses in which a dialect lets a query name its own output columns.
+struct AliasVisibility {
+    in_select_list: bool,
+    in_where: bool,
+    in_having: bool,
+    in_order_expressions: bool,
+}
+
+impl AliasVisibility {
+    fn of(catalog: &Catalog) -> Self {
+        let dialect = catalog.dialect();
+        let engine = catalog.engine().unwrap_or_default();
+        let snowflake = dialect == SqlDialect::Snowflake;
+        let duckdb = engine == "duckdb";
+        let sqlite = dialect == SqlDialect::SQLite;
+        let mysql = dialect == SqlDialect::MySQL;
+        Self {
+            in_select_list: snowflake || duckdb || engine == "redshift",
+            in_where: snowflake || duckdb || sqlite,
+            in_having: snowflake || duckdb || sqlite || mysql,
+            in_order_expressions: snowflake || duckdb || sqlite || mysql,
+        }
+    }
 }
 
 /// The expression a select item projects, when it projects one.
@@ -167,6 +194,13 @@ impl<'a> Analyzer<'a> {
         reject_unresolved_columns(columns)
     }
 
+    fn show_aliases(&mut self, columns: &[AnalyzedColumn]) {
+        self.visible_aliases.extend(columns.iter().map(|column| {
+            let ti = TypeInfo::new(column.neutral_type.clone(), column.nullable);
+            (column.name.clone(), ti)
+        }));
+    }
+
     pub(super) fn analyze_query(&mut self, query: &ast::Query) -> Result<Vec<AnalyzedColumn>, ScytheError> {
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
@@ -233,9 +267,14 @@ impl<'a> Analyzer<'a> {
         if let Some(order_by) = &query.order_by
             && let ast::OrderByKind::Expressions(orderings) = &order_by.kind
         {
+            let outer_aliases = self.visible_aliases.len();
+            if AliasVisibility::of(self.catalog).in_order_expressions {
+                self.show_aliases(&result);
+            }
             for ordering in orderings.iter().filter(|o| expr_has_placeholder(&o.expr)) {
                 self.collect_params_from_where(&ordering.expr, &order_scope);
             }
+            self.visible_aliases.truncate(outer_aliases);
         }
 
         self.collect_row_count_params(query);
@@ -324,6 +363,7 @@ impl<'a> Analyzer<'a> {
                                 nullable: lc.nullable || right_cols[i].nullable,
                                 // No set operation column has a constraint of its own.
                                 inferred_not_null: !(lc.nullable || right_cols[i].nullable),
+                                shadows_input: lc.shadows_input,
                                 // ~keep Both arms untyped means nothing resolved this column --
                                 // survive the taint so `analyze()` still rejects it. Either
                                 // arm supplying a real type must clear it, or a NULL arm a
@@ -516,8 +556,14 @@ impl<'a> Analyzer<'a> {
         // order they are written in, so a `$N` used in several places takes its name
         // and type from its first use. A bare `?` is numbered by source position and
         // does not depend on this order.
+        let visibility = AliasVisibility::of(self.catalog);
+        let outer_aliases = self.visible_aliases.len();
         let mut columns = Vec::new();
         for item in &select.projection {
+            // A later item may name an earlier one where aliases are lateral.
+            if visibility.in_select_list {
+                self.show_aliases(&columns);
+            }
             match item {
                 SelectItem::UnnamedExpr(expr) => {
                     let ti = self.analyze_projected_expr(expr, &scope);
@@ -593,24 +639,31 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        // SQLite treats an `ON` predicate like the `WHERE` clause.
+        self.visible_aliases.truncate(outer_aliases);
+        if self.catalog.dialect() == SqlDialect::SQLite {
+            self.show_aliases(&columns);
+        }
         self.collect_join_condition_params(&joins, &scope, 0);
 
         if let Some(ref selection) = select.selection {
+            self.visible_aliases.truncate(outer_aliases);
+            if visibility.in_where {
+                self.show_aliases(&columns);
+            }
             self.collect_params_from_where(selection, &scope);
         }
 
         if let Some(ref having) = select.having {
+            self.visible_aliases.truncate(outer_aliases);
+            if visibility.in_having {
+                self.show_aliases(&columns);
+            }
             self.collect_params_from_where(having, &scope);
         }
 
         self.apply_type_overrides(&mut columns);
         self.reject_unresolved_output(&columns)?;
-        for column in &mut columns {
-            column.shadows_input = scope
-                .sources
-                .iter()
-                .any(|source| source.columns.iter().any(|input| input.name == column.name));
-        }
 
         // `SELECT u.id, p.id FROM users u JOIN posts p ...` is an ordinary
         // join projection, not a user error: both columns are renamed
@@ -624,6 +677,15 @@ impl<'a> Analyzer<'a> {
                 .filter(|col| col.name != UNNAMED_COLUMN)
                 .map(|col| &mut col.name),
         );
+        for column in &mut columns {
+            column.shadows_input = scope.sources.iter().any(|source| {
+                source
+                    .columns
+                    .iter()
+                    .any(|input| names_match(self.catalog.dialect(), &input.name, &column.name))
+            });
+        }
+        self.visible_aliases.truncate(outer_aliases);
 
         Ok((columns, scope))
     }
@@ -683,7 +745,14 @@ impl<'a> Analyzer<'a> {
             let excluded = self.scope_with_alias(&table_name, Some(&ast::Ident::new(EXCLUDED_ALIAS)))?;
             self.reject_unknown_assignment_columns(&do_update.assignments, scope, Some(&excluded))?;
             if let Some(ref selection) = do_update.selection {
-                self.collect_params_from_where(selection, scope);
+                // `excluded` is visible here by its name only.
+                let mut both = scope.clone();
+                both.sources.extend(excluded.sources.into_iter().map(|mut source| {
+                    source.table_name = EXCLUDED_ALIAS.to_string();
+                    source.qualified_only = true;
+                    source
+                }));
+                self.collect_params_from_where(selection, &both);
             }
         }
 
