@@ -242,9 +242,15 @@ impl Reader<'_> {
         let sql = format!(
             "SELECT n.nspname::text AS schema, c.relname::text AS name, \
              pg_get_userbyid(c.relowner)::text AS owner, c.relkind = 'm' AS materialized, \
-             {OPTIONS} AS options, pg_get_viewdef(c.oid, false) AS query \
+             {OPTIONS} AS options, pg_get_viewdef(c.oid, false) AS query, \
+             ARRAY(SELECT quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod) \
+                          || coalesce(' COLLATE ' || {}, '') \
+                   FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+                   ORDER BY a.attnum) AS columns \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE c.relkind IN ('v', 'm') AND {}",
+            // Every collation differs from none.
+            collation_name("a.attcollation", "0"),
             owned_in_scope("pg_class", "c.oid")
         );
         let rows = self.rows("views", &sql).await?;
@@ -257,6 +263,7 @@ impl Reader<'_> {
                     materialized: row.get("materialized"),
                     options: row.get("options"),
                     query: view_query(&deparsed(row, "views", "query")?),
+                    columns: row.get("columns"),
                 })
             })
             .collect()

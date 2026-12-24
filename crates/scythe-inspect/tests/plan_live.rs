@@ -17,6 +17,9 @@ use scythe_inspect::plan::{ChangeDetail, Diff, Operation};
 use scythe_inspect::{CompareOptions, Comparison, InspectError, ShadowServer, compare_with_schema_files};
 use tokio_postgres::{Client, NoTls};
 
+#[path = "plan_live/apply.rs"]
+mod apply;
+
 const SUITE_LOCK: i64 = 0x5C17_4E03;
 
 // Every kind of object the model holds, as a schema file would write it.

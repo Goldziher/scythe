@@ -31,7 +31,7 @@ pub(super) fn comments(live: &ObjectCatalog, desired: &ObjectCatalog, out: &mut 
     COMMENTS.compare(&kept, &desired.comments, key, out);
 }
 
-fn exists(catalog: &ObjectCatalog, object: &ObjectRef) -> bool {
+pub(crate) fn exists(catalog: &ObjectCatalog, object: &ObjectRef) -> bool {
     let ObjectRef {
         kind,
         schema,

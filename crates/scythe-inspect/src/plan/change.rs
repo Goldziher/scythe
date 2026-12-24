@@ -1,6 +1,6 @@
 //! The difference between two catalogs.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::objects::{
     ColumnObject, CommentObject, ConstraintObject, ExtensionObject, FunctionObject, GrantObject, IndexObject,
@@ -28,7 +28,7 @@ impl Diff {
 }
 
 /// How the live database has to change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Create,

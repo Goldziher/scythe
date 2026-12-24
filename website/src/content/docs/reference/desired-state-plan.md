@@ -4,7 +4,7 @@ description: The scope of the planned plan/apply mode that diffs the schema file
 ---
 
 Design for [#414](https://github.com/Goldziher/scythe/issues/414). Nothing below is a command yet; this page fixes
-what the first release of the feature will and will not do. Only the introspection and comparison libraries exist so far.
+what the first release of the feature will and will not do. Only the introspection, comparison and plan libraries exist so far.
 
 ## v1 scope
 
@@ -44,7 +44,7 @@ needs no superuser.
 | `table_security` | schema, table               | `ENABLE` and `FORCE ROW LEVEL SECURITY`                             |
 | `constraints`    | schema, table, name         | primary key, unique, check, foreign key, exclusion; validity        |
 | `indexes`        | schema, name                | `CREATE INDEX` text, validity; not those a constraint owns          |
-| `views`          | schema, name                | owner, materialized, `security_invoker` and other options, query    |
+| `views`          | schema, name                | owner, materialized, options, query, output columns                 |
 | `functions`      | schema, name, input types   | arguments, result, owner, `SECURITY DEFINER`, settings, definition  |
 | `triggers`       | schema, table, name         | enabled state, `CREATE TRIGGER` text                                |
 | `policies`       | schema, table, name         | permissive, command, roles, `USING`, `WITH CHECK`                   |
@@ -158,28 +158,53 @@ restores the live object's owner, grants and `owner_revocations` in the same tra
 new object got by default. Managed ownership or grants then take the desired values instead.
 
 A new object has no live state to restore: it belongs to the applying role, and a function is executable by `PUBLIC`.
-A new or newly `SECURITY DEFINER` function therefore runs with the applier's rights. Such a step is a security change,
-and the plan refuses it unless the desired state names the function's owner (ownership managed) or
-`--allow-security` is given. Its default `EXECUTE` is revoked in the transaction that creates it unless the
+A new or newly `SECURITY DEFINER` function therefore runs with the applier's rights. Such a step is a security step,
+which `apply` runs only with `--allow-security`, also when the owner is managed. Its default `EXECUTE` is revoked in the transaction that creates it unless the
 desired state grants it to `PUBLIC`.
 
 ## Plan format (stage 3)
 
-A plan records `format_version`, the server major version, the options it was made with, the fingerprint and the
-steps. A step names its object with the `ObjectRef` that `dependencies` uses, and carries its phase, operation
-(create, alter, replace, drop), SQL statements, classification and whether it can run in a transaction.
+`scythe_inspect::plan::Plan::new` turns a comparison into a plan, `Plan::to_json` and `Plan::from_json` write and read
+it, and its `Display` form is the SQL with a comment line per step. A plan records `format_version` (1), the server
+major version, the options it was made with (schemas, grants, ownership), the fingerprint, the session settings the
+steps run under (`search_path = pg_catalog` and `check_function_bodies = off` among them), the steps and what cannot
+be planned.
+
+A step is one statement with its number, phase, object (the `ObjectRef` that `dependencies` uses), operation and
+classification. The operation is `create`, `alter`, `recreate`, `replace` or `drop`; comments, owners, privileges,
+row-level-security flags and trigger states are `alter`. `transactional` is false only for `ALTER TYPE ... ADD VALUE`:
+those steps come first and are committed one by one.
 
 - The fingerprint is a SHA-256 of the serialised live `ObjectCatalog`. Any change to anything read invalidates the
-  plan.
-- Destructive: dropping a table, column, type, schema, sequence or materialized view, and a column type change that
-  is not binary coercible.
-- Security: every step that can widen access. Creating or altering a policy, dropping one (a restrictive one
-  included), disabling or un-forcing row-level security, adding a grant, a new or changed `SECURITY DEFINER`
-  function, changing or resetting a function's `search_path`, resetting a view's `security_invoker` or
-  `security_barrier`, disabling a trigger and changing an owner. The planner does not try to prove a change only
-  narrows. `--allow-security` gates these steps.
-- Locking: a step that holds a lock blocking writes for longer than a catalog update, such as a table rewrite, a
-  non-concurrent index build or validating a constraint.
+  plan. `scythe_inspect::plan::live_fingerprint` reads it again.
+- Destructive: dropping a table, column, type, schema, sequence, extension, identity, composite attribute or
+  materialized view (also to create it again), and a column type change that is not binary coercible.
+- Security: every step that can widen access. Creating, altering or dropping a policy; disabling or un-forcing
+  row-level security; adding a grant; a new `SECURITY DEFINER` function and every change to an existing function,
+  since policies and views rest on what it answers; a changed query of an existing view, computing a materialized
+  view again, or a view losing `security_invoker` or `security_barrier`; dropping, replacing or disabling a trigger;
+  and changing an owner. The planner does not try to prove a change only narrows.
+- Locking: a column type change that is not binary coercible or changes the collation, `SET NOT NULL`, a new column
+  whose value is computed for each row, a new validated constraint, a validation or an index on an existing table,
+  `SET LOGGED` or `UNLOGGED`, and attaching or detaching a partition.
+
+A changed view is replaced in place when `CREATE OR REPLACE VIEW` can apply it, that is when its columns stay and new
+ones only follow. Otherwise it is dropped and created, with everything that depends on it, in the same transaction.
+A column type change also rebuilds the views, policies, triggers and SQL-body functions that depend on the table,
+since which columns they use is not read.
+
+A dropped table takes its columns, constraints, indexes, triggers, policies, privileges and comments with it, so no
+steps drop them. Its foreign keys are the exception: they are dropped first, as two dropped tables can refer to each
+other.
+
+The plan has no steps, and lists the reason under `unsupported`, for: a change of a partition key or of a partition's
+parent; a generated column that starts to be one, a changed generation expression before PostgreSQL 17 and dropping
+one before 13; a column type change that a generated column of the table may use; between a serial and an identity
+column, which would start the numbers over; a renamed identity sequence; replacing a type that a table uses; and a
+dependency cycle.
+
+Values are not migrated. A step that the data does not allow, such as `SET NOT NULL` on a column holding nulls, fails
+when it is applied.
 
 ## Ordering and apply (stage 4)
 

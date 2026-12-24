@@ -9,7 +9,7 @@ use crate::objects::{
 };
 
 use super::super::change::{Change, ChangeDetail, Diff, Operation, Sides};
-use super::{DiffOptions, Kind, matched, object_ref};
+use super::{DiffOptions, Kind, deparse, matched, object_ref};
 
 // Owners are compared apart, in `access`.
 const SCHEMAS: Kind<SchemaObject> = Kind {
@@ -55,7 +55,7 @@ const CONSTRAINTS: Kind<ConstraintObject> = Kind {
 const INDEXES: Kind<IndexObject> = Kind {
     reference: |index| object_ref(ObjectKind::Index, &index.schema, &index.name, ""),
     change: |live, desired| {
-        let same = live.table == desired.table && live.definition == desired.definition;
+        let same = live.table == desired.table && deparse::same(&live.definition, &desired.definition);
         (!same || (!live.valid && desired.valid)).then_some(Operation::Replace)
     },
     detail: ChangeDetail::Index,
@@ -64,7 +64,7 @@ const INDEXES: Kind<IndexObject> = Kind {
 const VIEWS: Kind<ViewObject> = Kind {
     reference: |view| object_ref(ObjectKind::View, &view.schema, &view.name, ""),
     change: |live, desired| {
-        if live.materialized != desired.materialized || live.query != desired.query {
+        if live.materialized != desired.materialized || !deparse::same(&live.query, &desired.query) {
             Some(Operation::Replace)
         } else {
             (live.options != desired.options).then_some(Operation::Alter)
@@ -133,7 +133,9 @@ fn type_change(live: &TypeDefinition, desired: &TypeDefinition) -> Option<Operat
             if old_base != base_type || old_collation != collation {
                 return Some(Operation::Replace);
             }
-            let same = old_default == default && old_not_null == not_null && same_checks(old_checks, constraints);
+            let same = deparse::same_optional(old_default.as_ref(), default.as_ref())
+                && old_not_null == not_null
+                && same_checks(old_checks, constraints);
             (!same).then_some(Operation::Alter)
         }
         (Composite { fields: old }, Composite { fields }) => (old != fields).then_some(Operation::Alter),
@@ -146,12 +148,12 @@ fn type_change(live: &TypeDefinition, desired: &TypeDefinition) -> Option<Operat
 fn same_checks(live: &[DomainCheck], desired: &[DomainCheck]) -> bool {
     live.len() == desired.len()
         && live.iter().zip(desired).all(|(old, new)| {
-            old.name == new.name && old.definition == new.definition && (old.validated || !new.validated)
+            old.name == new.name && deparse::same(&old.definition, &new.definition) && (old.validated || !new.validated)
         })
 }
 
 fn constraint_change(live: &ConstraintObject, desired: &ConstraintObject) -> Option<Operation> {
-    if live.definition != desired.definition || live.constraint_type != desired.constraint_type {
+    if !deparse::same(&live.definition, &desired.definition) || live.constraint_type != desired.constraint_type {
         return Some(Operation::Replace);
     }
     (!live.validated && desired.validated).then_some(Operation::Alter)
@@ -224,7 +226,16 @@ fn column(
 // A column cannot become or stop being generated, or change how it is stored,
 // in place.
 fn column_change(live: &ColumnObject, desired: &ColumnObject) -> Option<Operation> {
-    if live == desired {
+    // Alike but for how the server printed the expressions.
+    let printed = |column: &ColumnObject| {
+        let mut column = column.clone();
+        column.default = column.default.map(|text| deparse::canonical(&text).into_owned());
+        if let Some(generated) = &mut column.generated {
+            generated.expression = deparse::canonical(&generated.expression).into_owned();
+        }
+        column
+    };
+    if printed(live) == printed(desired) {
         return None;
     }
     let stored = |column: &ColumnObject| column.generated.as_ref().map(|generated| generated.stored);

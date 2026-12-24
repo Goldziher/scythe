@@ -1,8 +1,9 @@
 //! The pure comparison of two catalogs.
 
-mod access;
-mod annotations;
+pub(crate) mod access;
+pub(crate) mod annotations;
 mod behaviour;
+pub(crate) mod deparse;
 mod relations;
 #[cfg(test)]
 mod tests;
@@ -108,7 +109,7 @@ impl<T: Clone> Kind<T> {
     }
 }
 
-fn object_ref(kind: ObjectKind, schema: &str, name: &str, member: &str) -> ObjectRef {
+pub(crate) fn object_ref(kind: ObjectKind, schema: &str, name: &str, member: &str) -> ObjectRef {
     ObjectRef {
         kind,
         schema: schema.to_string(),

@@ -291,6 +291,7 @@ fn should_replace_an_invalid_index_and_alter_view_options() {
             materialized: false,
             options: options.iter().map(ToString::to_string).collect(),
             query: "SELECT 1".into(),
+            columns: Vec::new(),
         });
         side
     };

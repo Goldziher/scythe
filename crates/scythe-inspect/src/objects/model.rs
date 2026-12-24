@@ -9,7 +9,7 @@
 //! names, expressions and definitions are the server's own text, which is
 //! already quoted and schema qualified.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// What [`super::introspect_objects`] reads from one database.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -310,10 +310,13 @@ pub struct ViewObject {
     pub options: Vec<String>,
     /// The `SELECT`, as the server deparses it.
     pub query: String,
+    /// The output columns in order, each as name, type and collation.
+    /// `CREATE OR REPLACE VIEW` can only append to them.
+    pub columns: Vec<String>,
 }
 
 /// The kind of object at one end of a [`DependencyEdge`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectKind {
     /// Never an end of a [`DependencyEdge`]: a schema comes before everything
@@ -334,7 +337,7 @@ pub enum ObjectKind {
 }
 
 /// One object, named the way the lists of [`ObjectCatalog`] name it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ObjectRef {
     pub kind: ObjectKind,
     /// Empty for a schema and an extension.
@@ -354,7 +357,7 @@ pub struct DependencyEdge {
 }
 
 /// An object the model does not describe.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UnsupportedObject {
     /// For example `aggregate`, `rule` or `event trigger`.
     pub kind: String,

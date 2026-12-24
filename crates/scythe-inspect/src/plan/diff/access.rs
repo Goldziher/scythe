@@ -104,7 +104,7 @@ fn owners(live: &BTreeMap<Key, Holder>, desired: &BTreeMap<Key, Holder>, out: &m
 }
 
 // The object a privilege is on.
-fn grant_holder(grant: &GrantObject) -> Key {
+pub(crate) fn grant_holder(grant: &GrantObject) -> Key {
     let kind = match grant.target {
         GrantTarget::Schema => ObjectKind::Schema,
         GrantTarget::Table | GrantTarget::ForeignTable => ObjectKind::Table,

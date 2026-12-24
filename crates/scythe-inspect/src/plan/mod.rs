@@ -6,6 +6,9 @@
 
 mod change;
 mod diff;
+mod emit;
+mod format;
+mod order;
 mod shadow;
 
 use std::path::PathBuf;
@@ -15,6 +18,7 @@ use crate::objects::{IntrospectOptions, ObjectCatalog, introspect_side};
 
 pub use change::{Change, ChangeDetail, Diff, Operation, Sides};
 pub use diff::{DiffOptions, diff};
+pub use format::{FORMAT_VERSION, Phase, Plan, PlanOptions, Step, fingerprint, live_fingerprint};
 
 /// What to compare.
 #[derive(Debug, Clone, Default)]

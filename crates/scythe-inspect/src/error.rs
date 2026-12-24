@@ -233,6 +233,11 @@ pub enum InspectError {
     #[error("owners cannot be compared with a shadow database on the target server: use a separate server")]
     ShadowOwnershipUnsupported,
 
+    /// A plan could not be written as JSON, or what was read is not a plan of
+    /// the format this release reads.
+    #[error("not a usable plan: {reason}")]
+    PlanFormat { reason: String },
+
     /// The schema files hold no statement. Comparing against them would plan
     /// the drop of everything.
     #[error("the schema files hold no SQL statement, so there is no desired state to compare with")]

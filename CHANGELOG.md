@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
   unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
   renamed. No command uses it yet.
+- `scythe_inspect::plan::Plan` turns that comparison into a versioned JSON plan: ordered SQL statements, each
+  classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
+  Changes it cannot make are reported as unsupported and leave the plan without steps. No command applies it yet.
 
 ## [0.22.2] - 2026-12-18
 

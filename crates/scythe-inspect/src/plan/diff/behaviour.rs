@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::objects::{FunctionObject, ObjectCatalog, ObjectKind, PolicyObject, TableSecurity, TriggerObject};
 
 use super::super::change::{Change, ChangeDetail, Diff, Operation, Sides};
-use super::{Kind, object_ref};
+use super::{Kind, deparse, object_ref};
 
 const FUNCTIONS: Kind<FunctionObject> = Kind {
     reference: |function| {
@@ -23,7 +23,7 @@ const FUNCTIONS: Kind<FunctionObject> = Kind {
 const TRIGGERS: Kind<TriggerObject> = Kind {
     reference: |item| object_ref(ObjectKind::Trigger, &item.schema, &item.table, &item.name),
     change: |live, desired| {
-        if live.definition != desired.definition {
+        if !deparse::same(&live.definition, &desired.definition) {
             Some(Operation::Replace)
         } else {
             (live.state != desired.state).then_some(Operation::Alter)
@@ -103,7 +103,12 @@ fn arguments(list: &str) -> Vec<(&str, Option<&str>)> {
 // `ALTER POLICY` changes the roles and expressions but cannot remove an
 // expression or change the command or permissiveness.
 fn policy_change(live: &PolicyObject, desired: &PolicyObject) -> Option<Operation> {
-    if live == desired {
+    let same = live.permissive == desired.permissive
+        && live.command == desired.command
+        && live.roles == desired.roles
+        && deparse::same_optional(live.using.as_ref(), desired.using.as_ref())
+        && deparse::same_optional(live.with_check.as_ref(), desired.with_check.as_ref());
+    if same {
         return None;
     }
     let removed = |old: &Option<String>, new: &Option<String>| old.is_some() && new.is_none();
