@@ -1,7 +1,8 @@
 use crate::objects::{
-    ColumnObject, CommentObject, ConstraintObject, ConstraintType, DependencyEdge, FunctionObject, GrantObject,
-    GrantTarget, Grantee, IdentityColumn, IndexObject, ObjectCatalog, ObjectKind, ObjectRef, PolicyCommand,
-    PolicyObject, QualifiedName, RoutineKind, TableObject, TableSecurity, UnsupportedObject, ViewObject,
+    ColumnObject, CommentObject, ConstraintObject, ConstraintType, DependencyEdge, FunctionObject, GeneratedColumn,
+    GrantObject, GrantTarget, Grantee, IdentityColumn, IndexObject, ObjectCatalog, ObjectKind, ObjectRef, PartitionOf,
+    PolicyCommand, PolicyObject, QualifiedName, RoutineKind, SchemaObject, TableObject, TableSecurity, TriggerObject,
+    TriggerState, TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
 };
 
 use super::super::{
@@ -465,4 +466,173 @@ fn should_refuse_to_turn_a_serial_column_into_an_identity_column() {
         plan.unsupported[0].kind,
         "change between a serial and an identity column"
     );
+}
+
+fn view_with(options: &[&str]) -> ObjectCatalog {
+    let mut side = catalog();
+    side.views.push(ViewObject {
+        schema: "public".into(),
+        name: "v".into(),
+        owner: "owner".into(),
+        materialized: false,
+        options: options.iter().map(ToString::to_string).collect(),
+        query: "SELECT 1".into(),
+        columns: vec!["a integer".into()],
+    });
+    side
+}
+
+#[test]
+fn should_flag_every_loss_of_a_view_protection_however_it_is_spelled() {
+    for (old, new) in [
+        ("security_invoker=t", None),
+        ("security_barrier=y", Some("security_barrier=false")),
+        ("security_barrier=TR", None),
+        ("security_invoker=ON", Some("security_invoker=of")),
+        ("check_option=local", None),
+        ("check_option=cascaded", Some("check_option=local")),
+    ] {
+        let plan = plan(view_with(&[old]), view_with(new.as_slice()));
+        assert!(plan.steps.iter().all(|s| s.security), "{old} -> {new:?}: {plan}");
+        assert!(!plan.steps.is_empty());
+    }
+    for off in [
+        "security_barrier=false",
+        "security_barrier=n",
+        "security_barrier=of",
+        "security_barrier=0",
+    ] {
+        let plan = plan(view_with(&[off]), view_with(&[]));
+        assert!(plan.steps.iter().all(|s| !s.security), "{off}: {plan}");
+    }
+}
+
+#[test]
+fn should_flag_a_trigger_that_stops_firing_for_replicated_changes() {
+    let side = |state| {
+        let mut side = catalog();
+        add_table(&mut side, "t", Vec::new(), false);
+        side.triggers.push(TriggerObject {
+            schema: "public".into(),
+            table: "t".into(),
+            name: "g".into(),
+            state,
+            definition: "CREATE TRIGGER g".into(),
+        });
+        side
+    };
+    for (old, new, flagged) in [
+        (TriggerState::Always, TriggerState::Origin, true),
+        (TriggerState::Replica, TriggerState::Origin, true),
+        (TriggerState::Origin, TriggerState::Always, false),
+        (TriggerState::Disabled, TriggerState::Origin, false),
+    ] {
+        let plan = plan(side(old), side(new));
+        assert_eq!(plan.steps[0].security, flagged, "{old:?} -> {new:?}");
+    }
+}
+
+#[test]
+fn should_flag_a_new_column_of_a_domain_that_makes_the_table_be_rewritten() {
+    let domain = |name: &str, base: &str, default: Option<&str>, not_null: bool| TypeObject {
+        schema: "public".into(),
+        name: name.into(),
+        owner: "owner".into(),
+        definition: TypeDefinition::Domain {
+            base_type: base.into(),
+            collation: None,
+            default: default.map(Into::into),
+            not_null,
+            constraints: Vec::new(),
+        },
+    };
+    let mut live = catalog();
+    live.schemas.push(SchemaObject {
+        name: "public".into(),
+        owner: "owner".into(),
+    });
+    add_table(&mut live, "t", Vec::new(), false);
+    live.types = vec![
+        domain("Strict", "integer", None, true),
+        domain("volatile", "integer", Some("random()"), false),
+        domain("nested", "public.\"Strict\"", None, false),
+        domain("plain", "integer", Some("1"), false),
+    ];
+    for (sql_type, locking) in [
+        ("public.\"Strict\"", true),
+        ("public.volatile", true),
+        ("public.nested", true),
+        ("public.plain", false),
+        ("integer", false),
+        ("elsewhere.unread", true),
+    ] {
+        let mut desired = live.clone();
+        desired.tables[0].columns.push(column("c", sql_type));
+        let plan = plan(live.clone(), desired);
+        assert_eq!(plan.steps[0].locking, locking, "{sql_type}: {plan}");
+    }
+}
+
+#[test]
+fn should_flag_a_new_partition_of_an_existing_table_as_locking() {
+    let mut live = catalog();
+    add_table(&mut live, "p", vec![column("at", "integer")], false);
+    live.tables[0].partition_key = Some("RANGE (at)".into());
+    let mut desired = live.clone();
+    add_table(&mut desired, "p_1", vec![column("at", "integer")], false);
+    desired.tables[1].partition_of = Some(PartitionOf {
+        parent: QualifiedName {
+            schema: "public".into(),
+            name: "p".into(),
+        },
+        bound: "DEFAULT".into(),
+    });
+
+    let added = plan(live, desired.clone());
+    let fresh = plan(catalog(), desired);
+
+    assert!(added.steps[0].locking, "{added}");
+    assert!(fresh.steps.iter().all(|s| !s.locking), "{fresh}");
+}
+
+#[test]
+fn should_refuse_a_retype_only_for_a_generated_column_that_names_the_column() {
+    let side = |sql_type: &str, expression: &str| {
+        let mut side = catalog();
+        let mut computed = column("c", "integer");
+        computed.generated = Some(GeneratedColumn {
+            expression: expression.into(),
+            stored: true,
+        });
+        let columns = vec![column("a", sql_type), column("ab", "integer"), computed];
+        add_table(&mut side, "t", columns, false);
+        side
+    };
+    for (expression, refused) in [
+        ("(ab + 1)", false),
+        ("length('a'::text)", false),
+        ("(a + 1)", true),
+        ("(\"a\" + 1)", true),
+    ] {
+        let plan = plan(side("integer", expression), side("bigint", expression));
+        assert_eq!(!plan.unsupported.is_empty(), refused, "{expression}: {plan}");
+    }
+}
+
+#[test]
+fn should_keep_a_line_break_of_a_string_and_say_when_it_cannot_show_the_sql() {
+    let mut desired = catalog();
+    add_table(&mut desired, "t", Vec::new(), false);
+    desired.comments.push(CommentObject {
+        object: object(ObjectKind::Table, "t", ""),
+        text: "a\r\nb".into(),
+    });
+    let crlf = plan(catalog(), desired.clone()).to_string();
+    desired.comments[0].text = "a\rb".into();
+    let lone = plan(catalog(), desired).to_string();
+
+    assert!(crlf.contains("IS 'a\r\nb';"), "{crlf:?}");
+    assert!(!crlf.contains("not executable"), "{crlf:?}");
+    assert!(lone.contains("IS 'a\\rb';"), "{lone:?}");
+    assert!(lone.contains("-- not executable as shown"), "{lone:?}");
 }

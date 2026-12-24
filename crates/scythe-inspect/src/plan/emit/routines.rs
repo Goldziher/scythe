@@ -68,24 +68,34 @@ pub(super) fn routine_name(function: &FunctionObject) -> String {
     )
 }
 
-fn enabled(options: &[String], name: &str) -> bool {
-    options.iter().any(|option| {
-        option.split_once('=').is_some_and(|(key, value)| {
-            key == name && ["true", "on", "yes", "1"].contains(&value.to_ascii_lowercase().as_str())
+// Any spelling PostgreSQL reads as false: a prefix of `false` or `no`, `off`,
+// `of` or `0`.
+fn is_off(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    !value.is_empty()
+        && ("false".starts_with(&value) || "no".starts_with(&value) || ["off", "of", "0"].contains(&value.as_str()))
+}
+
+// Whether a protection of the live view is not there as it was. Booleans have
+// many spellings, so anything but the same entry counts.
+fn loses_protection(live: &ViewObject, desired: &ViewObject) -> bool {
+    live.options.iter().any(|option| {
+        option.split_once('=').is_some_and(|(name, value)| {
+            ["security_invoker", "security_barrier", "check_option"].contains(&name)
+                && !is_off(value)
+                && !desired.options.contains(option)
         })
     })
 }
 
-// Whether an existing view can show more afterwards: its query changes, it
-// loses a protection, or its stored rows are computed again, by the applying
-// role.
+// Whether an existing view can show, or let be written, more afterwards: its
+// query changes, it loses a protection, or its stored rows are computed again,
+// by the applying role.
 fn exposes(live: &ViewObject, desired: &ViewObject) -> bool {
     live.materialized
         || desired.materialized
         || !deparse::same(&live.query, &desired.query)
-        || ["security_invoker", "security_barrier"]
-            .iter()
-            .any(|name| enabled(&live.options, name) && !enabled(&desired.options, name))
+        || loses_protection(live, desired)
 }
 
 fn create_view_sql(view: &ViewObject, replace: bool) -> String {
@@ -132,6 +142,11 @@ fn trigger_state_sql(trigger: &TriggerObject) -> String {
 // Off in ordinary sessions.
 fn silenced(state: TriggerState) -> bool {
     matches!(state, TriggerState::Disabled | TriggerState::Replica)
+}
+
+// On in sessions that apply replicated changes.
+fn fires_for_replicas(state: TriggerState) -> bool {
+    matches!(state, TriggerState::Replica | TriggerState::Always)
 }
 
 impl Emitter<'_> {
@@ -325,8 +340,12 @@ impl Emitter<'_> {
     pub(super) fn alter_trigger(&mut self, object: &ObjectRef, sides: &Sides<TriggerObject>) {
         let Some(desired) = &sides.desired else { return };
         let sql = trigger_state_sql(desired);
+        let stops_replicas = sides
+            .live
+            .as_ref()
+            .is_some_and(|live| fires_for_replicas(live.state) && !fires_for_replicas(desired.state));
         self.push(Role::Follow, Phase::Triggers, object, Operation::Alter, sql)
-            .security(silenced(desired.state));
+            .security(silenced(desired.state) || stops_replicas);
     }
 
     pub(super) fn create_policy(&mut self, object: &ObjectRef, operation: Operation) {

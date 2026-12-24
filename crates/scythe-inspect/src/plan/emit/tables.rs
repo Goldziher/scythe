@@ -1,6 +1,8 @@
 //! Tables and their columns.
 
-use crate::objects::{ColumnObject, ObjectCatalog, ObjectKind, ObjectRef, SequenceSettings, TableObject};
+use crate::objects::{
+    ColumnObject, ObjectCatalog, ObjectKind, ObjectRef, SequenceSettings, TableObject, TypeDefinition,
+};
 
 use super::super::change::{Change, Operation, Sides};
 use super::super::diff::object_ref;
@@ -133,6 +135,81 @@ fn may_rewrite(default: Option<&String>) -> bool {
     default.is_some_and(|d| d.contains('('))
 }
 
+// The first identifier of `text`, unquoted, and what follows it.
+fn identifier(text: &str) -> Option<(String, &str)> {
+    let Some(quoted) = text.strip_prefix('"') else {
+        let end = text.find(['.', '(', '[', ' ']).unwrap_or(text.len());
+        return Some((text[..end].to_string(), &text[end..]));
+    };
+    let mut name = String::new();
+    let mut rest = quoted;
+    loop {
+        let (part, after) = rest.split_once('"')?;
+        name.push_str(part);
+        match after.strip_prefix('"') {
+            Some(more) => {
+                name.push('"');
+                rest = more;
+            }
+            None => return Some((name, after)),
+        }
+    }
+}
+
+// Whether adding a column of `sql_type` rewrites the table because of a domain:
+// its constraints are checked, and a volatile default computed, for each row. A
+// type of a schema that was not read may be such a domain.
+fn domain_rewrites(catalog: &ObjectCatalog, sql_type: &str) -> bool {
+    let Some((schema, rest)) = identifier(sql_type) else {
+        return true;
+    };
+    // Unqualified names are the built-in types; arrays are not checked.
+    let Some(rest) = rest.strip_prefix('.') else {
+        return false;
+    };
+    let Some((name, rest)) = identifier(rest) else {
+        return true;
+    };
+    if rest.ends_with("[]") {
+        return false;
+    }
+    if !catalog.schemas.iter().any(|s| s.name == schema) {
+        return true;
+    }
+    let found = catalog.types.iter().find(|t| t.schema == schema && t.name == name);
+    match found.map(|t| &t.definition) {
+        Some(TypeDefinition::Domain {
+            base_type,
+            default,
+            not_null,
+            constraints,
+            ..
+        }) => {
+            *not_null || !constraints.is_empty() || may_rewrite(default.as_ref()) || domain_rewrites(catalog, base_type)
+        }
+        _ => false,
+    }
+}
+
+// The tables `table` is a partition of, the nearest first.
+fn ancestors<'a>(catalog: &'a ObjectCatalog, table: &'a TableObject) -> impl Iterator<Item = &'a TableObject> {
+    std::iter::successors(Some(table), |current| {
+        let of = current.partition_of.as_ref()?;
+        find_table(catalog, &of.parent.schema, &of.parent.name)
+    })
+    .skip(1)
+}
+
+// What the changes of the tables above do to a partition's column too.
+#[derive(Default)]
+struct Inherited {
+    partition: bool,
+    default: bool,
+    not_null: bool,
+    statistics: Option<Option<i32>>,
+    storage: Option<Option<String>>,
+}
+
 // One `ALTER COLUMN` of a column that stays.
 struct Target<'a> {
     object: &'a ObjectRef,
@@ -153,8 +230,14 @@ impl Emitter<'_> {
             .partition_of
             .as_ref()
             .map(|of| object_ref(ObjectKind::Table, &of.parent.schema, &of.parent.name, ""));
+        // Attaching locks the parent against everything, and reads its default
+        // partition.
+        let locks_parent = table
+            .partition_of
+            .as_ref()
+            .is_some_and(|of| !self.new_table(&of.parent.schema, &of.parent.name));
         let draft = self.push(Role::Define, Phase::Tables, object, operation, sql);
-        draft.rank(rank);
+        draft.rank(rank).locking(locks_parent);
         if let Some(parent) = parent {
             draft.after(parent);
         } else {
@@ -261,9 +344,35 @@ impl Emitter<'_> {
             }
             (None, Some(new)) if change.operation == Operation::Create => self.add_column(&at, table, new),
             (None, Some(new)) => self.partition_settings(&at, table, new),
-            (Some(old), Some(new)) => self.alter_column(&at, old, new),
+            (Some(old), Some(new)) => {
+                let inherited = self.inherited(table, &new.name);
+                self.alter_column(&at, old, new, &inherited);
+            }
             (None, None) => {}
         }
+    }
+
+    fn inherited(&self, table: &TableObject, column: &str) -> Inherited {
+        let mut out = Inherited {
+            partition: table.partition_of.is_some(),
+            ..Inherited::default()
+        };
+        for above in ancestors(self.desired, table) {
+            let live = find_table(self.live, &above.schema, &above.name);
+            let (Some(old), Some(new)) = (find_column(live, column), find_column(Some(above), column)) else {
+                continue;
+            };
+            out.default |= old.default != new.default;
+            out.not_null |= old.not_null != new.not_null;
+            // The nearest change is the one that stays.
+            if old.statistics != new.statistics {
+                out.statistics.get_or_insert(new.statistics);
+            }
+            if old.storage != new.storage {
+                out.storage.get_or_insert_with(|| new.storage.clone());
+            }
+        }
+        out
     }
 
     fn alter_step(&mut self, at: &Target<'_>, action: &str, operation: Operation) -> &mut super::Draft {
@@ -283,7 +392,10 @@ impl Emitter<'_> {
             at.table,
             column_definition(&table.schema, column, column.default.as_ref())
         );
-        let rewrites = column.generated.is_some() || column.identity.is_some() || may_rewrite(column.default.as_ref());
+        let rewrites = column.generated.is_some()
+            || column.identity.is_some()
+            || may_rewrite(column.default.as_ref())
+            || domain_rewrites(self.desired, &column.sql_type);
         self.push(Role::Define, Phase::Columns, at.object, Operation::Create, sql)
             .rank(at.rank)
             .locking(rewrites);
@@ -310,8 +422,9 @@ impl Emitter<'_> {
         self.column_settings(at, inherited, column);
     }
 
-    fn alter_column(&mut self, at: &Target<'_>, old: &ColumnObject, new: &ColumnObject) {
-        let retyped = old.sql_type != new.sql_type || old.collation != new.collation;
+    fn alter_column(&mut self, at: &Target<'_>, old: &ColumnObject, new: &ColumnObject, inherited: &Inherited) {
+        // A partition's column is retyped with its parent's.
+        let retyped = !inherited.partition && (old.sql_type != new.sql_type || old.collation != new.collation);
         if retyped {
             let collate = new
                 .collation
@@ -337,18 +450,19 @@ impl Emitter<'_> {
             self.cannot("change between a serial and an identity column", at.object);
         }
         let cleared = self.rebuild.defaults.contains(at.object);
-        if new.generated.is_none() && (old.default != new.default || cleared) {
+        if new.generated.is_none() && (old.default != new.default || cleared || inherited.default) {
             match &new.default {
                 Some(default) => {
                     self.alter_step(at, &format!("SET DEFAULT {default}"), Operation::Alter);
                 }
-                None if !cleared => {
+                // A parent's default reaches a partition after it was cleared.
+                None if !cleared || inherited.partition => {
                     self.alter_step(at, "DROP DEFAULT", Operation::Alter);
                 }
                 None => {}
             }
         }
-        if new.not_null && !old.not_null {
+        if new.not_null && (!old.not_null || inherited.not_null) {
             self.alter_step(at, "SET NOT NULL", Operation::Alter).locking(true);
         }
         if new.identity.is_some() {
@@ -357,7 +471,14 @@ impl Emitter<'_> {
         if old.not_null && !new.not_null {
             self.alter_step(at, "DROP NOT NULL", Operation::Alter);
         }
-        self.column_settings(at, Some(old), new);
+        let mut before = old.clone();
+        if let Some(statistics) = inherited.statistics {
+            before.statistics = statistics;
+        }
+        if let Some(storage) = &inherited.storage {
+            before.storage.clone_from(storage);
+        }
+        self.column_settings(at, Some(&before), new);
     }
 
     fn generation(&mut self, at: &Target<'_>, old: &ColumnObject, new: &ColumnObject) {
@@ -473,9 +594,15 @@ impl Emitter<'_> {
                 .any(|c| c.object == column && matches!(c.detail, super::super::change::ChangeDetail::Column(_)));
             let desired = find_table(self.desired, &column.schema, &column.name);
             let default = find_column(desired, &column.member).and_then(|c| c.default.as_ref());
-            if let Some(default) = default.filter(|_| !changed) {
+            let partition = desired.is_some_and(|table| table.partition_of.is_some());
+            // A partition without a default loses the one its parent gets back.
+            let action = match default {
+                Some(default) => Some(format!("SET DEFAULT {default}")),
+                None => partition.then(|| "DROP DEFAULT".to_string()),
+            };
+            if let Some(action) = action.filter(|_| !changed) {
                 let rank = desired.map_or(0, |table| depth(self.desired, table) << 16);
-                let sql = format!("{head} SET DEFAULT {default}");
+                let sql = format!("{head} {action}");
                 self.push(Role::Define, Phase::Columns, &column, Operation::Alter, sql)
                     .rank(rank);
             }
