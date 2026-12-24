@@ -669,7 +669,8 @@ impl<'a> Analyzer<'a> {
         if !builtin {
             return None;
         }
-        if !is_definition_list(alias) {
+        // Each takes exactly one argument; anything else is not this function.
+        if !is_definition_list(alias) || args.len() != 1 {
             return None;
         }
         for expr in function_arg_exprs(args) {
@@ -680,6 +681,7 @@ impl<'a> Analyzer<'a> {
                 inferred
             };
             self.register_unnest_array_placeholder(&expr, &neutral);
+            self.collect_params_from_where(&expr, scope);
         }
         definition_list_columns(alias, self.catalog)
     }

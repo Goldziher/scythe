@@ -340,3 +340,17 @@ fn a_declared_function_shadowing_a_built_in_keeps_its_declared_type() {
         .collect();
     assert_eq!(columns, [("q", "string")]);
 }
+
+#[test]
+fn a_built_in_record_function_takes_exactly_one_argument() {
+    for call in ["jsonb_to_recordset()", "jsonb_to_recordset($1::jsonb, $2::jsonb)"] {
+        let body = format!("SELECT r.id FROM {call} AS r(id BIGINT)");
+        error(&catalog(), &body);
+    }
+}
+
+#[test]
+fn every_placeholder_inside_the_argument_expression_is_bound() {
+    let body = "SELECT r.id FROM jsonb_to_recordset(jsonb_build_array($1::jsonb, $2::jsonb)) AS r(id BIGINT)";
+    assert_eq!(analyzed(body, ":many").params.len(), 2);
+}
