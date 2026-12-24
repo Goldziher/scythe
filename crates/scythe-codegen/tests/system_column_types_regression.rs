@@ -181,11 +181,62 @@ fn an_internal_type_parameter_asks_for_a_cast() {
     }
 }
 
+const OBJECT_IDENTIFIERS: [&str; 10] = [
+    "oid",
+    "regclass",
+    "regproc",
+    "regprocedure",
+    "regoper",
+    "regoperator",
+    "regtype",
+    "regnamespace",
+    "regrole",
+    "regcollation",
+];
+
+/// Whether the generated code of `backend` binds a parameter of `element`, as measured by
+/// running it against a PostgreSQL server.
+fn binds(backend: &str, element: &str) -> bool {
+    match backend {
+        "rust-sqlx" | "rust-tokio-postgres" => false,
+        "python-asyncpg" => element == "oid",
+        "elixir-ecto" | "elixir-postgrex" => !["regnamespace", "regrole", "regcollation"].contains(&element),
+        _ => true,
+    }
+}
+
 #[test]
-fn a_backend_that_decodes_oid_accepts_an_oid_parameter() {
-    for backend in DECODING_BACKENDS {
-        generated(backend, "SELECT relname FROM pg_class WHERE oid = $1;")
-            .unwrap_or_else(|err| panic!("{backend}: {err}"));
+fn a_parameter_is_rejected_exactly_where_the_driver_cannot_bind_it() {
+    let mut queries: Vec<(String, &str)> = OBJECT_IDENTIFIERS
+        .iter()
+        .flat_map(|element| {
+            [
+                (format!("SELECT v FROM docs WHERE tableoid = $1::{element};"), *element),
+                (
+                    format!("SELECT v FROM docs WHERE tableoid = ANY($1::{element}[]);"),
+                    *element,
+                ),
+            ]
+        })
+        .collect();
+    for select in [
+        "SELECT relname FROM pg_class WHERE relkind = $1;",
+        "SELECT relname FROM pg_class WHERE relkind = ANY($1);",
+    ] {
+        queries.push((select.to_string(), "\"char\""));
+    }
+
+    let mut backends = postgresql_backends();
+    backends.extend(["javascript-pg", "javascript-postgres"].map(String::from));
+    for backend in &backends {
+        for (select, element) in &queries {
+            let result = generated(backend, select);
+            assert_eq!(
+                result.is_ok(),
+                binds(&backend.replace("javascript-", "typescript-"), element),
+                "{backend}: {select}: {result:?}"
+            );
+        }
     }
 }
 

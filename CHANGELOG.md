@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`oid`, `reg*`, `"char"`, `pg_node_tree`, `aclitem[]`, `oid[]`, `oidvector`, `int2vector`) is an error that names
   the cast to add, unless the backend decodes it.
 - A `$n` parameter that PostgreSQL types as `oid`, `reg*`, `"char"` or an array of one is likewise an error naming the
-  cast (`$1::bigint::oid`, `$1::text::regclass`), including for your own `oid` columns and system columns.
+  cast (`$1::bigint::oid`, `$1::text::regclass`), including for your own `oid` columns and system columns, but only
+  where the generated code cannot bind it: every such type for `rust-sqlx` and `rust-tokio-postgres`, `reg*` and
+  `"char"` for `python-asyncpg`, and `regnamespace`, `regrole` and `regcollation` for the Elixir backends.
 - `AnalyzedParam` has a new `sql_type` field carrying that type. Code that builds the struct field by field has to set
   it (`sql_type: None`).
 

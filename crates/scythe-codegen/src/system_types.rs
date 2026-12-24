@@ -8,6 +8,8 @@
 //! protocol. A backend decodes a type only when it is listed in
 //! [`DECODED_BY`]; reading any other as a column would generate a signature
 //! that fails when the row is read, so it is an error that asks for a cast.
+//! A parameter is refused the same way when the driver cannot bind it, which
+//! is a different and much shorter list.
 
 use scythe_backend::manifest::BackendManifest;
 use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam};
@@ -91,13 +93,13 @@ pub(crate) fn reject_undecodable(column: &AnalyzedColumn, manifest: &BackendMani
 }
 
 /// An error when the server types `param` as an internal type that the backend of `manifest`
-/// does not bind as its neutral type.
+/// cannot bind.
 pub(crate) fn reject_unbindable(param: &AnalyzedParam, manifest: &BackendManifest) -> Result<(), ScytheError> {
     let Some(sql_type) = param.sql_type.as_deref() else {
         return Ok(());
     };
     let backend = manifest.backend.name.as_str();
-    if is_decoded(backend, sql_type) {
+    if binds(backend, sql_type) {
         return Ok(());
     }
     Err(ScytheError::new(
@@ -120,6 +122,43 @@ fn parameter_cast(position: i64, sql_type: &str) -> String {
         "\"char\"" => format!("${position}::text{array}"),
         "oid" => format!("${position}::bigint{array}::oid{array}"),
         _ => format!("${position}::text{array}::{sql_type}"),
+    }
+}
+
+/// Whether the generated code of `backend` binds a parameter of the object identifier type or
+/// `"char"` that `sql_type` is, or is an array of. A backend not named here binds none.
+///
+/// Each arm was measured by running generated code against PostgreSQL 19, scalars and arrays.
+/// Binding is not decoding: most of these drivers bind an `oid` they cannot return as an `int64`.
+///
+/// - `rust-sqlx` does not compile (`expected Oid, found i64`) and `rust-tokio-postgres` fails with
+///   `WrongType`: both check the Rust type against the server's parameter type.
+/// - `python-asyncpg` binds an `int` to `oid`, but wants a `str` for `reg*` and `bytes` for
+///   `"char"`.
+/// - Postgrex has no extension for `regnamespace`, `regrole` or `regcollation`.
+///
+/// `java-jdbc`, `java-r2dbc`, the Kotlin backends, `ruby-pg` and `php-pdo` cannot bind a list of
+/// any type, `bigint[]` included, so an array is not refused here as an internal type.
+fn binds(backend: &str, sql_type: &str) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    match backend {
+        "python-asyncpg" => element == "oid",
+        "elixir-ecto" | "elixir-postgrex" => !matches!(element, "regnamespace" | "regrole" | "regcollation"),
+        "csharp-npgsql"
+        | "go-pgx"
+        | "java-jdbc"
+        | "java-r2dbc"
+        | "kotlin-exposed"
+        | "kotlin-jdbc"
+        | "kotlin-r2dbc"
+        | "php-amphp"
+        | "php-pdo"
+        | "python-psycopg3"
+        | "ruby-pg"
+        | "typescript-kysely"
+        | "typescript-pg"
+        | "typescript-postgres" => true,
+        _ => false,
     }
 }
 
