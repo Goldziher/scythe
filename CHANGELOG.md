@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `scythe_inspect::introspect_objects` reads a live PostgreSQL (12 and later) into a sorted `ObjectCatalog`: tables,
   constraints, indexes, types, sequences, views, functions, triggers, policies, row-level-security flags, extensions,
-  owners, opt-in privileges, the dependencies between them and the objects it cannot describe. It is the groundwork
+  owners, comments, column settings, opt-in privileges, the dependencies between them and the objects it cannot
+  describe. It is the groundwork
   for the desired-state plan of #414; no command uses it yet.
 
 ## [0.22.2] - 2026-12-18

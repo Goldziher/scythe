@@ -11,7 +11,7 @@ use super::super::{
     ColumnObject, ColumnReference, ConstraintObject, ConstraintType, GeneratedColumn, IdentityColumn, IndexObject,
     PartitionOf, QualifiedName, SequenceObject, SequenceSettings, TableObject, TableSecurity, ViewObject,
 };
-use super::{Reader, deparsed, owned_in_scope};
+use super::{COLUMN_OPTIONS, Reader, deparsed, expression, owned_in_scope};
 
 // `reloptions` in a fixed order: the server keeps the order they were set in.
 // Those of a table's TOAST relation are the table's `toast.` parameters.
@@ -43,10 +43,10 @@ fn qualified_name(row: &Row, schema: &str, name: &str) -> Option<QualifiedName> 
     })
 }
 
-fn column(row: &Row) -> ColumnObject {
+fn column(row: &Row) -> Result<ColumnObject, InspectError> {
     let identity: String = row.get("identity");
     let generated: String = row.get("generated");
-    let mut default: Option<String> = row.get("default_expr");
+    let mut default = expression(row, "columns", "has_default", "default_expr")?;
     let generated = match generated.as_str() {
         "" => None,
         kind => default.take().map(|expression| GeneratedColumn {
@@ -64,7 +64,7 @@ fn column(row: &Row) -> ColumnObject {
                 .map(|_| sequence_settings(row)),
         }),
     };
-    ColumnObject {
+    Ok(ColumnObject {
         name: row.get("column_name"),
         sql_type: row.get("column_type"),
         collation: row.get("collation"),
@@ -72,7 +72,11 @@ fn column(row: &Row) -> ColumnObject {
         default,
         generated,
         identity,
-    }
+        statistics: row.get("statistics"),
+        storage: row.get("storage"),
+        compression: row.get("compression"),
+        options: row.get("column_options"),
+    })
 }
 
 impl Reader<'_> {
@@ -81,7 +85,9 @@ impl Reader<'_> {
             "SELECT n.nspname::text AS schema, c.relname::text AS name, \
              pg_get_userbyid(c.relowner)::text AS owner, c.relpersistence = 'u' AS unlogged, \
              {OPTIONS} AS options, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS rls_forced, \
+             c.relkind = 'p' AS has_key, \
              CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END AS partition_key, \
+             c.relispartition AS has_bound, \
              CASE WHEN c.relispartition THEN pg_get_expr(c.relpartbound, c.oid) END AS partition_bound, \
              pn.nspname::text AS parent_schema, pc.relname::text AS parent_name \
              FROM pg_class c \
@@ -99,7 +105,7 @@ impl Reader<'_> {
         for row in &rows {
             let schema: String = row.get("schema");
             let name: String = row.get("name");
-            let bound: Option<String> = row.get("partition_bound");
+            let bound = expression(row, "tables", "has_bound", "partition_bound")?;
             security.push(TableSecurity {
                 schema: schema.clone(),
                 table: name.clone(),
@@ -110,7 +116,7 @@ impl Reader<'_> {
                 owner: row.get("owner"),
                 unlogged: row.get("unlogged"),
                 options: row.get("options"),
-                partition_key: row.get("partition_key"),
+                partition_key: expression(row, "tables", "has_key", "partition_key")?,
                 partition_of: qualified_name(row, "parent_schema", "parent_name")
                     .zip(bound)
                     .map(|(parent, bound)| PartitionOf { parent, bound }),
@@ -127,7 +133,12 @@ impl Reader<'_> {
             "SELECT n.nspname::text AS schema, c.relname::text AS name, a.attname::text AS column_name, \
              format_type(a.atttypid, a.atttypmod) AS column_type, {} AS collation, \
              a.attnotnull AS not_null, a.attgenerated::text AS generated, a.attidentity::text AS identity, \
-             pg_get_expr(d.adbin, d.adrelid) AS default_expr, sc.relname::text AS seq_name, {SEQUENCE_COLUMNS} \
+             d.adbin IS NOT NULL AS has_default, pg_get_expr(d.adbin, d.adrelid) AS default_expr, sc.relname::text AS seq_name, {SEQUENCE_COLUMNS}, \
+             nullif(a.attstattarget, -1)::int4 AS statistics, \
+             CASE WHEN a.attstorage <> ty.typstorage THEN CASE a.attstorage WHEN 'p' THEN 'PLAIN' \
+                  WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' ELSE 'EXTENDED' END END AS storage, \
+             CASE to_jsonb(a) ->> 'attcompression' WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END AS compression, \
+             {COLUMN_OPTIONS} AS column_options \
              FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -148,7 +159,7 @@ impl Reader<'_> {
             columns
                 .entry((row.get("schema"), row.get("name")))
                 .or_default()
-                .push(column(row));
+                .push(column(row)?);
         }
         Ok(columns)
     }

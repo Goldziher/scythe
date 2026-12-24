@@ -6,7 +6,7 @@ use crate::error::InspectError;
 use crate::snapshot::fetch::not_extension_member;
 
 use super::super::{DependencyEdge, ObjectKind, ObjectRef, UnsupportedObject};
-use super::{Reader, deparsed, in_scope, owned_in_scope};
+use super::{COLUMN_OPTIONS, Reader, deparsed, in_scope, owned_in_scope};
 
 // Every object `pg_depend` can name that the model describes, by its catalog
 // address. `member_class` and `member_id` are the object whose extension
@@ -51,7 +51,7 @@ raw(classid, objid, member_class, member_id, kind, schema, name, member) AS ( \
     SELECT 'pg_proc'::regclass::oid, p.oid, 'pg_proc'::regclass::oid, p.oid, \
            CASE WHEN t.oid IS NULL THEN 'function' ELSE 'type' END, \
            n.nspname::text, coalesce(t.typname, p.proname)::text, \
-           CASE WHEN t.oid IS NULL THEN pg_get_function_identity_arguments(p.oid) ELSE '' END \
+           CASE WHEN t.oid IS NULL THEN oidvectortypes(p.proargtypes) ELSE '' END \
     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
     LEFT JOIN pg_depend own ON own.classid = 'pg_proc'::regclass AND own.objid = p.oid \
       AND own.refclassid = 'pg_type'::regclass AND own.deptype = 'i' \
@@ -123,10 +123,10 @@ object AS ( \
        OR (owner.name IS NULL AND left(raw.schema, 3) <> 'pg_' AND raw.schema <> 'information_schema' AND raw.name <> 'plpgsql') \
 )";
 
-// `prefix` selects one end of an edge.
-fn object_ref(row: &Row, prefix: &str) -> Result<ObjectRef, InspectError> {
-    let text = |column: &str| deparsed(row, "dependencies", &format!("{prefix}_{column}"));
-    let kind = match text("kind")?.as_str() {
+// The kind a query names.
+pub(super) fn object_kind(kind: &str) -> ObjectKind {
+    match kind {
+        "schema" => ObjectKind::Schema,
         "extension" => ObjectKind::Extension,
         "type" => ObjectKind::Type,
         "sequence" => ObjectKind::Sequence,
@@ -138,7 +138,13 @@ fn object_ref(row: &Row, prefix: &str) -> Result<ObjectRef, InspectError> {
         "function" => ObjectKind::Function,
         "policy" => ObjectKind::Policy,
         _ => ObjectKind::Trigger,
-    };
+    }
+}
+
+// `prefix` selects one end of an edge.
+fn object_ref(row: &Row, prefix: &str) -> Result<ObjectRef, InspectError> {
+    let text = |column: &str| deparsed(row, "dependencies", &format!("{prefix}_{column}"));
+    let kind = object_kind(&text("kind")?);
     Ok(ObjectRef {
         kind,
         schema: text("schema")?,
@@ -238,7 +244,16 @@ fn schema_objects() -> Vec<String> {
             "table access method",
             "o.relkind IN ('r', 'm') AND o.relam <> (SELECT oid FROM pg_am WHERE amname = 'heap')",
         ),
-        relation("unlogged sequence", "o.relkind = 'S' AND o.relpersistence = 'u'"),
+        // From PostgreSQL 15 a sequence may be unlogged, and one a column owns
+        // then follows its table. Only a sequence that does not is unexpected.
+        relation(
+            "unlogged sequence",
+            "o.relkind = 'S' AND current_setting('server_version_num')::int4 >= 150000 \
+             AND o.relpersistence <> coalesce((SELECT t.relpersistence FROM pg_depend d \
+                 JOIN pg_class t ON t.oid = d.refobjid WHERE d.classid = 'pg_class'::regclass \
+                 AND d.objid = o.oid AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') \
+                 AND d.refobjsubid > 0 LIMIT 1), 'p')",
+        ),
         relation(
             "view column default",
             "o.relkind = 'v' AND EXISTS (SELECT 1 FROM pg_attrdef d WHERE d.adrelid = o.oid)",
@@ -301,6 +316,36 @@ fn table_state() -> Vec<String> {
             "JOIN pg_constraint con ON con.conrelid = c.oid JOIN pg_class ic ON ic.oid = con.conindid",
             "con.contype IN ('p', 'u', 'x') AND ic.reloptions IS NOT NULL",
         ),
+        table(
+            "partition detach pending",
+            "c.relname::text",
+            "JOIN pg_inherits ih ON ih.inhrelid = c.oid",
+            "to_jsonb(ih) ->> 'inhdetachpending' = 'true'",
+        ),
+        // Creating an index on a partitioned table gives every partition the
+        // parent's parameters, so others were set afterwards.
+        table(
+            "partition index parameters",
+            "c.relname::text",
+            "JOIN pg_inherits ih ON ih.inhrelid = c.oid JOIN pg_class parent ON parent.oid = ih.inhparent",
+            "c.relkind IN ('i', 'I') AND c.reloptions IS DISTINCT FROM parent.reloptions",
+        ),
+        // Expression columns of an index; `pg_get_indexdef` omits their targets.
+        table(
+            "index column statistics",
+            "c.relname::text",
+            "JOIN pg_attribute a ON a.attrelid = c.oid",
+            "c.relkind IN ('i', 'I') AND coalesce(a.attstattarget, -1) <> -1",
+        ),
+        table(
+            "materialized view column settings",
+            "c.relname::text",
+            "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 JOIN pg_type ty ON ty.oid = a.atttypid",
+            &format!(
+                "c.relkind = 'm' AND (coalesce(a.attstattarget, -1) <> -1 OR a.attstorage <> ty.typstorage \
+             OR coalesce(to_jsonb(a) ->> 'attcompression', '') <> '' OR cardinality({COLUMN_OPTIONS}) > 0)"
+            ),
+        ),
         // Policies and triggers a user put on a table an extension owns.
         table(
             "row-level security on an extension table",
@@ -324,6 +369,88 @@ fn table_state() -> Vec<String> {
             ),
         ),
     ]
+}
+
+// `DEPENDS ON EXTENSION`, which makes dropping the extension drop the object.
+fn extension_dependencies() -> String {
+    "SELECT 'extension dependency' AS kind, coalesce(o.schema, '') AS schema, o.identity AS name \
+     FROM pg_depend d CROSS JOIN LATERAL pg_identify_object(d.classid, d.objid, d.objsubid) o \
+     WHERE d.deptype = 'x' AND (cardinality($1::text[]) = 0 OR o.schema IS NULL OR o.schema = ANY($1::text[]))"
+        .to_string()
+}
+
+// Comments on what the lists fold into another object, so that no `CommentObject`
+// can name them: a constraint's index, an identity sequence, the copies a
+// partition holds, a `NOT NULL` constraint and a range's multirange type and
+// constructors.
+fn folded_comments() -> String {
+    "SELECT 'comment' AS kind, coalesce(o.schema, '') AS schema, o.identity AS name \
+     FROM pg_description d CROSS JOIN LATERAL pg_identify_object(d.classoid, d.objoid, d.objsubid) o \
+     WHERE (cardinality($1::text[]) = 0 OR o.schema = ANY($1::text[])) \
+       AND o.schema <> 'pg_catalog' AND o.schema <> 'information_schema' AND o.schema !~ '^pg_' \
+       AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = d.classoid AND e.objid = d.objoid \
+                       AND e.deptype = 'e') \
+       AND (d.classoid = 'pg_class'::regclass AND d.objsubid = 0 AND EXISTS ( \
+                SELECT 1 FROM pg_class c WHERE c.oid = d.objoid AND c.relkind IN ('i', 'I', 'S') AND ( \
+                    EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid) \
+                    OR EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = c.oid AND k.contype IN ('p', 'u', 'x')) \
+                    OR EXISTS (SELECT 1 FROM pg_depend own WHERE own.classid = 'pg_class'::regclass \
+                               AND own.objid = c.oid AND own.deptype = 'i'))) \
+            OR d.classoid = 'pg_constraint'::regclass AND EXISTS ( \
+                SELECT 1 FROM pg_constraint k WHERE k.oid = d.objoid AND k.conrelid <> 0 AND NOT ( \
+                    k.contype IN ('p', 'u', 'c', 'f', 'x') \
+                    AND CASE WHEN k.contype = 'c' THEN k.conislocal ELSE k.conparentid = 0 END)) \
+            OR d.classoid = 'pg_trigger'::regclass AND EXISTS ( \
+                SELECT 1 FROM pg_trigger t WHERE t.oid = d.objoid \
+                  AND (t.tgisinternal OR coalesce(to_jsonb(t) ->> 'tgparentid', '0') <> '0')) \
+            OR d.classoid = 'pg_type'::regclass AND EXISTS ( \
+                SELECT 1 FROM pg_type t LEFT JOIN pg_class rc ON rc.oid = t.typrelid \
+                WHERE t.oid = d.objoid AND (t.typtype IN ('m', 'p') OR (t.typtype = 'c' AND rc.relkind <> 'c') \
+                                            OR (t.typtype = 'b' AND t.typelem <> 0))) \
+            OR d.classoid = 'pg_constraint'::regclass AND EXISTS ( \
+                SELECT 1 FROM pg_constraint k WHERE k.oid = d.objoid AND k.contypid <> 0 AND k.contype <> 'c') \
+            OR d.classoid = 'pg_proc'::regclass AND EXISTS ( \
+                SELECT 1 FROM pg_depend own WHERE own.classid = 'pg_proc'::regclass AND own.objid = d.objoid \
+                  AND own.deptype = 'i'))"
+        .to_string()
+}
+
+// No security label is modelled.
+fn security_labels() -> String {
+    "SELECT 'security label' AS kind, '' AS schema, provider || ' on ' || objname AS name FROM pg_seclabels \
+     WHERE cardinality($1::text[]) >= 0"
+        .to_string()
+}
+
+// Privileges on an extension's objects that differ from those its installation
+// gave them, which `pg_init_privs` records.
+fn extension_privileges() -> String {
+    let sorted = |acl: &str| format!("ARRAY(SELECT x::text FROM unnest({acl}) x ORDER BY 1)");
+    format!(
+        "SELECT 'extension privileges' AS kind, coalesce(o.schema, '') AS schema, o.identity AS name \
+         FROM (SELECT 'pg_class'::regclass AS classid, c.oid AS objid, 0 AS objsubid, c.relacl AS acl, \
+                      acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::\"char\", c.relowner) AS def \
+               FROM pg_class c \
+               UNION ALL \
+               SELECT 'pg_class'::regclass, a.attrelid, a.attnum::int4, a.attacl, '{{}}'::aclitem[] \
+               FROM pg_attribute a \
+               UNION ALL \
+               SELECT 'pg_proc'::regclass, p.oid, 0, p.proacl, acldefault('f', p.proowner) FROM pg_proc p \
+               UNION ALL \
+               SELECT 'pg_type'::regclass, t.oid, 0, t.typacl, acldefault('T', t.typowner) FROM pg_type t \
+               UNION ALL \
+               SELECT 'pg_namespace'::regclass, s.oid, 0, s.nspacl, acldefault('n', s.nspowner) \
+               FROM pg_namespace s) a \
+         JOIN pg_depend m ON m.classid = a.classid AND m.objid = a.objid AND m.deptype = 'e' \
+           AND m.refclassid = 'pg_extension'::regclass \
+         LEFT JOIN pg_init_privs i ON i.classoid = a.classid AND i.objoid = a.objid AND i.objsubid = a.objsubid \
+         CROSS JOIN LATERAL pg_identify_object(a.classid, a.objid, a.objsubid) o \
+         WHERE a.acl IS NOT NULL AND {held} IS DISTINCT FROM {given} \
+           AND o.schema <> 'pg_catalog' AND o.schema <> 'information_schema' \
+           AND (cardinality($1::text[]) = 0 OR o.schema = ANY($1::text[]))",
+        held = sorted("a.acl"),
+        given = sorted("coalesce(i.initprivs, a.def)"),
+    )
 }
 
 // The unsupported objects that belong to the database.
@@ -389,7 +516,11 @@ impl Reader<'_> {
         let mut parts = schema_objects();
         parts.extend(table_state());
         parts.extend(database_objects());
+        parts.push(extension_dependencies());
+        parts.push(folded_comments());
+        parts.push(security_labels());
         if grants {
+            parts.push(extension_privileges());
             parts.push(global(
                 "default privileges",
                 "pg_default_acl",

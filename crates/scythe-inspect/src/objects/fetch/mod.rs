@@ -3,6 +3,7 @@
 //! Each query takes the requested schemas as `$1`; an empty array selects every
 //! user schema.
 
+mod annotations;
 mod behaviour;
 mod dependencies;
 mod relations;
@@ -58,6 +59,28 @@ fn owned_in_scope(class: &str, oid: &str) -> String {
 fn deparsed(row: &Row, step: &'static str, column: &str) -> Result<String, InspectError> {
     row.try_get(column).map_err(|error| query_error(step, error))
 }
+
+// The text of a deparsed expression that the catalog holds when `present`.
+// `pg_get_expr` returns NULL, not an error, for a relation dropped meanwhile.
+fn present_text(present: bool, text: Option<String>) -> Result<Option<String>, &'static str> {
+    match text {
+        None if present => Err("the catalog changed during the read"),
+        text => Ok(text),
+    }
+}
+
+fn expression(row: &Row, step: &'static str, present: &str, column: &str) -> Result<Option<String>, InspectError> {
+    present_text(row.get(present), row.get(column)).map_err(|reason| InspectError::Query {
+        engine: "postgres",
+        check_id: format!("introspect/{step}"),
+        source: reason.into(),
+    })
+}
+
+// The attribute options of `a` a user set. Some PostgreSQL releases also keep a
+// `pg_attver` entry of their own there, which differs between servers.
+const COLUMN_OPTIONS: &str =
+    "ARRAY(SELECT o FROM unnest(a.attoptions) o WHERE o !~ '^pg_attver=' ORDER BY o COLLATE \"C\")";
 
 impl Reader<'_> {
     async fn rows(&self, step: &'static str, sql: &str) -> Result<Vec<Row>, InspectError> {
@@ -117,6 +140,11 @@ impl Reader<'_> {
     async fn catalog(&self, grants: bool) -> Result<ObjectCatalog, InspectError> {
         self.check_schemas_exist().await?;
         let (tables, table_security) = self.tables().await?;
+        let (grants_list, owner_revocations) = if grants {
+            self.grants().await?
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Ok(ObjectCatalog {
             server_major: self.version / 10_000,
             schemas: self.schemas().await?,
@@ -131,7 +159,10 @@ impl Reader<'_> {
             functions: self.functions().await?,
             triggers: self.triggers().await?,
             policies: self.policies().await?,
-            grants: if grants { self.grants().await? } else { Vec::new() },
+            grants: grants_list,
+            owner_revocations,
+            extension_state: self.extension_state().await?,
+            comments: self.comments().await?,
             dependencies: self.dependencies().await?,
             unsupported: self.unsupported(grants).await?,
         })
@@ -167,4 +198,16 @@ pub(super) async fn fetch(client: &Client, options: &IntrospectOptions) -> Resul
     end?;
     catalog.sort();
     Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::present_text;
+
+    #[test]
+    fn should_refuse_a_null_deparse_of_an_expression_the_catalog_holds() {
+        assert_eq!(present_text(true, None), Err("the catalog changed during the read"));
+        assert_eq!(present_text(false, None), Ok(None));
+        assert_eq!(present_text(true, Some("true".into())), Ok(Some("true".into())));
+    }
 }

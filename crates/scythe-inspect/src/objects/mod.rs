@@ -22,11 +22,11 @@ use tokio_postgres::Client;
 use crate::error::InspectError;
 
 pub use model::{
-    ColumnObject, ColumnReference, CompositeAttribute, ConstraintObject, ConstraintType, DependencyEdge, DomainCheck,
-    ExtensionObject, FunctionObject, GeneratedColumn, GrantObject, GrantTarget, IdentityColumn, IndexObject,
-    ObjectCatalog, ObjectKind, ObjectRef, PartitionOf, PolicyCommand, PolicyObject, QualifiedName, RoutineKind,
-    SchemaObject, SequenceObject, SequenceSettings, TableObject, TableSecurity, TriggerObject, TriggerState,
-    TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
+    ColumnObject, ColumnReference, CommentObject, CompositeAttribute, ConstraintObject, ConstraintType, DependencyEdge,
+    DomainCheck, ExtensionObject, ExtensionState, FunctionObject, GeneratedColumn, GrantObject, GrantTarget, Grantee,
+    IdentityColumn, IndexObject, ObjectCatalog, ObjectKind, ObjectRef, PartitionOf, PolicyCommand, PolicyObject,
+    QualifiedName, RoutineKind, SchemaObject, SequenceObject, SequenceSettings, TableObject, TableSecurity,
+    TriggerObject, TriggerState, TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
 };
 
 /// What to read.

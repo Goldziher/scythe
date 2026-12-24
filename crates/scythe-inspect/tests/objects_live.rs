@@ -9,7 +9,7 @@
 #![cfg(feature = "live-tests")]
 
 use scythe_inspect::objects::{
-    ColumnObject, ColumnReference, ConstraintType, DependencyEdge, ExtensionObject, GrantObject, GrantTarget,
+    ColumnObject, ColumnReference, ConstraintType, DependencyEdge, ExtensionObject, GrantObject, GrantTarget, Grantee,
     IntrospectOptions, ObjectKind, ObjectRef, PolicyCommand, RoutineKind, TableSecurity, TriggerState, TypeDefinition,
 };
 use scythe_inspect::{InspectError, ObjectCatalog, introspect_objects};
@@ -64,6 +64,10 @@ async fn drop_schemas(schemas: &[&str]) {
             .await
             .expect("test cleanup: drop schema");
     }
+}
+
+fn role(name: &str) -> Grantee {
+    Grantee::Role(name.into())
 }
 
 async fn current_user(client: &Client) -> String {
@@ -132,10 +136,7 @@ async fn should_read_policies_and_force_row_level_security() {
     assert_eq!(read_policy.table, "tenants");
     assert!(read_policy.permissive);
     assert_eq!(read_policy.command, PolicyCommand::Select);
-    assert_eq!(
-        read_policy.roles,
-        vec!["obj_rls_admin".to_string(), "obj_rls_reader".to_string()]
-    );
+    assert_eq!(read_policy.roles, vec![role("obj_rls_admin"), role("obj_rls_reader")]);
     assert_eq!(read_policy.using.as_deref(), Some("(owner_name = CURRENT_USER)"));
     assert_eq!(read_policy.with_check, None);
 
@@ -143,7 +144,7 @@ async fn should_read_policies_and_force_row_level_security() {
     assert_eq!(write_policy.name, "tenant_write");
     assert!(!write_policy.permissive);
     assert_eq!(write_policy.command, PolicyCommand::Insert);
-    assert_eq!(write_policy.roles, vec!["PUBLIC".to_string()]);
+    assert_eq!(write_policy.roles, vec![Grantee::Public]);
     assert_eq!(write_policy.using, None);
     assert_eq!(write_policy.with_check.as_deref(), Some("(id > 0)"));
 }
@@ -169,7 +170,7 @@ async fn should_read_function_security_settings_owner_and_overloads() {
         .map(|f| {
             (
                 f.name.as_str(),
-                f.arguments.as_str(),
+                f.signature.as_str(),
                 f.kind,
                 f.security_definer,
                 f.config.clone(),
@@ -181,12 +182,12 @@ async fn should_read_function_security_settings_owner_and_overloads() {
         vec![
             (
                 "definer_fn",
-                "a integer",
+                "integer",
                 RoutineKind::Function,
                 true,
                 vec!["search_path=pg_catalog, pg_temp".to_string()]
             ),
-            ("definer_fn", "a text", RoutineKind::Function, false, vec![]),
+            ("definer_fn", "text", RoutineKind::Function, false, vec![]),
             ("noop", "", RoutineKind::Procedure, false, vec![]),
         ]
     );
@@ -294,9 +295,13 @@ async fn should_read_grants_only_when_asked_and_skip_owner_privileges() {
         target,
         schema: "obj_acl".into(),
         name: name.into(),
-        arguments: arguments.into(),
+        signature: arguments.into(),
         column: String::new(),
-        grantee: grantee.into(),
+        grantee: if grantee == "PUBLIC" {
+            Grantee::Public
+        } else {
+            role(grantee)
+        },
         privilege: privilege.into(),
         grantable,
     };
@@ -310,7 +315,7 @@ async fn should_read_grants_only_when_asked_and_skip_owner_privileges() {
         grant(
             GrantTarget::Function,
             "lookup",
-            "a integer",
+            "integer",
             "obj_acl_app",
             "EXECUTE",
             false,
@@ -318,7 +323,7 @@ async fn should_read_grants_only_when_asked_and_skip_owner_privileges() {
     ];
     expected.sort();
     assert_eq!(with.grants, expected);
-    assert!(with.grants.iter().all(|g| g.grantee != owner));
+    assert!(with.grants.iter().all(|g| g.grantee != role(&owner)));
 }
 
 #[tokio::test]
@@ -740,7 +745,7 @@ async fn should_read_built_in_and_column_privileges() {
                 g.target,
                 g.name.as_str(),
                 g.column.as_str(),
-                g.grantee.as_str(),
+                g.grantee.clone(),
                 g.privilege.as_str(),
             )
         })
@@ -748,9 +753,9 @@ async fn should_read_built_in_and_column_privileges() {
     assert_eq!(
         found,
         vec![
-            (GrantTarget::Table, "t", "id", "obj_def_app", "SELECT"),
-            (GrantTarget::Function, "open_fn", "", "PUBLIC", "EXECUTE"),
-            (GrantTarget::Type, "flag", "", "PUBLIC", "USAGE"),
+            (GrantTarget::Table, "t", "id", role("obj_def_app"), "SELECT"),
+            (GrantTarget::Function, "open_fn", "", Grantee::Public, "EXECUTE"),
+            (GrantTarget::Type, "flag", "", Grantee::Public, "USAGE"),
         ]
     );
 }
@@ -815,6 +820,7 @@ async fn should_read_an_identity_column_of_a_partitioned_table() {
 fn listed(catalog: &ObjectCatalog, node: &ObjectRef) -> bool {
     let (schema, name, member) = (&node.schema, &node.name, &node.member);
     match node.kind {
+        ObjectKind::Schema => catalog.schemas.iter().any(|s| &s.name == name),
         ObjectKind::Extension => catalog.extensions.iter().any(|e| &e.name == name),
         ObjectKind::Type => catalog.types.iter().any(|t| &t.schema == schema && &t.name == name),
         ObjectKind::Sequence => catalog.sequences.iter().any(|s| &s.schema == schema && &s.name == name),
@@ -832,7 +838,7 @@ fn listed(catalog: &ObjectCatalog, node: &ObjectRef) -> bool {
         ObjectKind::Function => catalog
             .functions
             .iter()
-            .any(|f| &f.schema == schema && &f.name == name && &f.arguments == member),
+            .any(|f| &f.schema == schema && &f.name == name && &f.signature == member),
         ObjectKind::Policy => catalog
             .policies
             .iter()
@@ -1061,4 +1067,414 @@ async fn should_order_objects_after_the_extension_they_use() {
     assert!(catalog.dependencies.contains(&edge), "{:#?}", catalog.dependencies);
     // `plpgsql` is not listed, so nothing may point at it.
     assert!(catalog.dependencies.iter().all(|e| e.referenced.name != "plpgsql"));
+}
+
+async fn server_version() -> i32 {
+    connect()
+        .await
+        .query_one("SELECT current_setting('server_version_num')::int4", &[])
+        .await
+        .expect("server version")
+        .get(0)
+}
+
+fn unsupported_in<'a>(catalog: &'a ObjectCatalog, schema: &str) -> Vec<(&'a str, &'a str)> {
+    catalog
+        .unsupported
+        .iter()
+        .filter(|u| u.schema == schema)
+        .map(|u| (u.kind.as_str(), u.name.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn should_not_report_the_sequences_of_an_unlogged_table() {
+    let _lock = suite_lock().await;
+    let client = fixture(
+        "obj_unl",
+        "CREATE UNLOGGED TABLE t (id serial, other int GENERATED ALWAYS AS IDENTITY);",
+    )
+    .await;
+    let version = server_version().await;
+    // Unlogged sequences exist from PostgreSQL 15.
+    if version >= 150_000 {
+        client
+            .batch_execute("CREATE UNLOGGED SEQUENCE alone")
+            .await
+            .expect("test setup: sequence");
+    }
+    let catalog = read(&["obj_unl"], false).await;
+    drop_schemas(&["obj_unl"]).await;
+
+    let expected: Vec<(&str, &str)> = if version >= 150_000 {
+        vec![("unlogged sequence", "alone")]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(unsupported_in(&catalog, "obj_unl"), expected);
+}
+
+#[tokio::test]
+async fn should_report_partition_index_parameters_and_extension_changes() {
+    let _lock = suite_lock().await;
+    let client = fixture(
+        "obj_misc",
+        "DROP EXTENSION IF EXISTS citext CASCADE;
+         CREATE EXTENSION citext SCHEMA obj_misc;
+         CREATE TABLE log (at date) PARTITION BY RANGE (at);
+         CREATE TABLE log_old PARTITION OF log FOR VALUES FROM ('2000-01-01') TO ('2001-01-01');
+         CREATE INDEX log_at_idx ON log (at);
+         ALTER INDEX log_old_at_idx SET (fillfactor = 60);
+         CREATE FUNCTION tied() RETURNS int LANGUAGE sql AS 'SELECT 1';
+         ALTER FUNCTION tied() DEPENDS ON EXTENSION citext;
+         REVOKE EXECUTE ON FUNCTION citext_cmp(citext, citext) FROM PUBLIC;",
+    )
+    .await;
+    let catalog = read(&["obj_misc"], true).await;
+    let without_grants = read(&["obj_misc"], false).await;
+    client
+        .batch_execute("DROP EXTENSION citext CASCADE")
+        .await
+        .expect("cleanup extension");
+    drop_schemas(&["obj_misc"]).await;
+
+    assert_eq!(
+        unsupported_in(&catalog, "obj_misc"),
+        vec![
+            ("extension dependency", "obj_misc.tied()"),
+            (
+                "extension privileges",
+                "obj_misc.citext_cmp(obj_misc.citext,obj_misc.citext)"
+            ),
+            ("partition index parameters", "log_old_at_idx"),
+        ]
+    );
+    assert!(
+        unsupported_in(&without_grants, "obj_misc")
+            .iter()
+            .all(|(kind, _)| *kind != "extension privileges")
+    );
+}
+
+#[tokio::test]
+async fn should_report_a_pending_partition_detach() {
+    let _lock = suite_lock().await;
+    // `DETACH ... CONCURRENTLY` exists from PostgreSQL 14.
+    if server_version().await < 140_000 {
+        return;
+    }
+    let client = fixture(
+        "obj_det",
+        "CREATE TABLE log (at date) PARTITION BY RANGE (at);
+         CREATE TABLE log_old PARTITION OF log FOR VALUES FROM ('2000-01-01') TO ('2001-01-01');",
+    )
+    .await;
+    // A transaction that has read the table makes the detach wait, and the
+    // timeout then leaves it half done.
+    let holder = connect().await;
+    holder
+        .batch_execute("BEGIN; SELECT count(*) FROM obj_det.log")
+        .await
+        .expect("hold the table");
+    client
+        .batch_execute("SET statement_timeout = '1s'")
+        .await
+        .expect("set timeout");
+    client
+        .batch_execute("ALTER TABLE obj_det.log DETACH PARTITION obj_det.log_old CONCURRENTLY")
+        .await
+        .expect_err("the detach cannot finish while the table is held");
+    holder.batch_execute("COMMIT").await.expect("release the table");
+    let catalog = read(&["obj_det"], false).await;
+    client
+        .batch_execute("SET statement_timeout = 0; ALTER TABLE obj_det.log DETACH PARTITION obj_det.log_old FINALIZE")
+        .await
+        .expect("finish the detach");
+    drop_schemas(&["obj_det"]).await;
+
+    assert_eq!(
+        unsupported_in(&catalog, "obj_det"),
+        vec![("partition detach pending", "log_old")]
+    );
+}
+
+#[tokio::test]
+async fn should_tell_a_function_identity_from_its_arguments_and_result() {
+    let _lock = suite_lock().await;
+    fixture(
+        "obj_sig",
+        "CREATE FUNCTION pick(IN wanted int DEFAULT 1, OUT found text, OUT total int)
+             LANGUAGE sql SET work_mem = '4MB' SET search_path = pg_catalog AS 'SELECT ''a'', 1';
+         CREATE FUNCTION other(wanted int DEFAULT 1) RETURNS SETOF text
+             LANGUAGE sql SET search_path = pg_catalog SET work_mem = '4MB' AS $$SELECT 'a'$$;
+         CREATE PROCEDURE noop() LANGUAGE sql AS '';",
+    )
+    .await;
+    let catalog = read(&["obj_sig"], false).await;
+    drop_schemas(&["obj_sig"]).await;
+
+    let found: Vec<_> = catalog
+        .functions
+        .iter()
+        .map(|f| {
+            (
+                f.name.as_str(),
+                f.signature.as_str(),
+                f.arguments.as_str(),
+                f.returns.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("noop", "", "", None),
+            ("other", "integer", "wanted integer DEFAULT 1", Some("SETOF text")),
+            (
+                "pick",
+                "integer",
+                "wanted integer DEFAULT 1, OUT found text, OUT total integer",
+                Some("record")
+            ),
+        ]
+    );
+    // Set in opposite orders, printed in one.
+    for function in catalog.functions.iter().filter(|f| f.name != "noop") {
+        let path = function.definition.find("SET search_path").expect("search_path");
+        let mem = function.definition.find("SET work_mem").expect("work_mem");
+        assert!(path < mem, "{}", function.definition);
+    }
+}
+
+#[tokio::test]
+async fn should_tell_public_from_a_role_of_that_name_and_list_what_owners_gave_up() {
+    let _lock = suite_lock().await;
+    let client = fixture(
+        "obj_own",
+        "DROP ROLE IF EXISTS \"PUBLIC\";
+         CREATE ROLE \"PUBLIC\" NOLOGIN;
+         CREATE TABLE t (id int);
+         CREATE POLICY p ON t TO \"PUBLIC\" USING (true);
+         GRANT SELECT ON t TO \"PUBLIC\";
+         GRANT SELECT ON t TO PUBLIC;
+         CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+         REVOKE EXECUTE ON FUNCTION f() FROM CURRENT_USER;",
+    )
+    .await;
+    client
+        .batch_execute("REVOKE INSERT ON t FROM CURRENT_USER")
+        .await
+        .expect("test setup: revoke");
+    let owner = current_user(&client).await;
+    let catalog = read(&["obj_own"], true).await;
+    drop_schemas(&["obj_own"]).await;
+    client
+        .batch_execute("DROP ROLE \"PUBLIC\"")
+        .await
+        .expect("cleanup role");
+
+    assert_eq!(catalog.policies[0].roles, vec![role("PUBLIC")]);
+    let selecting: Vec<_> = catalog
+        .grants
+        .iter()
+        .filter(|g| g.name == "t")
+        .map(|g| g.grantee.clone())
+        .collect();
+    assert_eq!(selecting, vec![Grantee::Public, role("PUBLIC")]);
+    let revoked: Vec<_> = catalog
+        .owner_revocations
+        .iter()
+        .map(|g| (g.target, g.name.as_str(), g.grantee.clone(), g.privilege.as_str()))
+        .collect();
+    assert_eq!(
+        revoked,
+        vec![
+            (GrantTarget::Table, "t", role(&owner), "INSERT"),
+            (GrantTarget::Function, "f", role(&owner), "EXECUTE"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn should_read_what_a_user_can_change_on_an_extension_object() {
+    let _lock = suite_lock().await;
+    let client = fixture(
+        "obj_xst",
+        "DROP EXTENSION IF EXISTS citext CASCADE;
+         CREATE EXTENSION citext SCHEMA obj_xst;
+         CREATE TABLE owned (id int);
+         ALTER EXTENSION citext ADD TABLE owned;",
+    )
+    .await;
+    let before = read(&["obj_xst"], false).await;
+    client
+        .batch_execute(
+            "ALTER TABLE owned ADD COLUMN extra int DEFAULT 1;
+             ALTER TABLE owned ADD CONSTRAINT owned_check CHECK (id > 0);
+             ALTER FUNCTION citext_cmp(citext, citext) SECURITY DEFINER;
+             COMMENT ON CONSTRAINT owned_check ON owned IS 'mine';
+             COMMENT ON TYPE citext IS 'changed'",
+        )
+        .await
+        .expect("test setup: change the extension's objects");
+    let after = read(&["obj_xst"], false).await;
+    client
+        .batch_execute("DROP EXTENSION citext CASCADE")
+        .await
+        .expect("cleanup extension");
+    drop_schemas(&["obj_xst"]).await;
+
+    let added: Vec<_> = after
+        .extension_state
+        .iter()
+        .filter(|state| !before.extension_state.contains(state))
+        .map(|state| (state.kind.as_str(), state.member.as_str(), state.definition.as_str()))
+        .collect();
+    assert_eq!(
+        added,
+        vec![
+            ("comment", "", "changed"),
+            ("function", "obj_xst.citext, obj_xst.citext", "SECURITY DEFINER"),
+            ("column", "extra", "integer 1"),
+            ("comment", "owned_check", "mine"),
+            ("constraint", "owned_check", "CHECK ((id > 0))"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn should_read_comments_on_every_kind_of_object() {
+    let _lock = suite_lock().await;
+    fixture(
+        "obj_com",
+        "COMMENT ON SCHEMA obj_com IS 'schema';
+         CREATE TYPE mood AS ENUM ('ok');
+         COMMENT ON TYPE mood IS 'enum';
+         CREATE TYPE pair AS (a int);
+         COMMENT ON TYPE pair IS 'composite';
+         COMMENT ON COLUMN pair.a IS 'attribute';
+         CREATE DOMAIN positive AS int CONSTRAINT positive_check CHECK (VALUE > 0);
+         COMMENT ON DOMAIN positive IS 'domain';
+         COMMENT ON CONSTRAINT positive_check ON DOMAIN positive IS 'domain check';
+         CREATE SEQUENCE seq;
+         COMMENT ON SEQUENCE seq IS 'sequence';
+         CREATE TABLE t (a int PRIMARY KEY);
+         COMMENT ON TABLE t IS 'table';
+         COMMENT ON COLUMN t.a IS 'column';
+         COMMENT ON CONSTRAINT t_pkey ON t IS 'key';
+         CREATE INDEX t_idx ON t (a);
+         COMMENT ON INDEX t_idx IS 'index';
+         CREATE VIEW v AS SELECT a FROM t;
+         COMMENT ON VIEW v IS 'view';
+         COMMENT ON COLUMN v.a IS 'view column';
+         CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+         COMMENT ON FUNCTION f(int) IS 'function';
+         CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+         CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION g();
+         COMMENT ON TRIGGER trg ON t IS 'trigger';
+         CREATE POLICY pol ON t USING (true);
+         COMMENT ON POLICY pol ON t IS 'policy';
+         COMMENT ON INDEX t_pkey IS 'key index';
+         COMMENT ON TYPE t IS 'row type';",
+    )
+    .await;
+    let catalog = read(&["obj_com"], false).await;
+    drop_schemas(&["obj_com"]).await;
+
+    let found: Vec<_> = catalog
+        .comments
+        .iter()
+        .map(|c| {
+            (
+                c.object.kind,
+                c.object.name.as_str(),
+                c.object.member.as_str(),
+                c.text.as_str(),
+            )
+        })
+        .collect();
+    use ObjectKind::{Column, Constraint, Function, Index, Policy, Schema, Sequence, Table, Trigger, Type, View};
+    assert_eq!(
+        found,
+        vec![
+            (Schema, "obj_com", "", "schema"),
+            (Type, "mood", "", "enum"),
+            (Type, "pair", "", "composite"),
+            (Type, "pair", "a", "attribute"),
+            (Type, "positive", "", "domain"),
+            (Type, "positive", "positive_check", "domain check"),
+            (Sequence, "seq", "", "sequence"),
+            (Table, "t", "", "table"),
+            (Column, "t", "a", "column"),
+            (Column, "v", "a", "view column"),
+            (View, "v", "", "view"),
+            (Index, "t_idx", "", "index"),
+            (Constraint, "t", "t_pkey", "key"),
+            (Function, "f", "integer", "function"),
+            (Policy, "t", "pol", "policy"),
+            (Trigger, "t", "trg", "trigger"),
+        ]
+    );
+    // A comment on a constraint's index has no object of its own in the model.
+    assert_eq!(
+        unsupported_in(&catalog, "obj_com"),
+        vec![("comment", "obj_com.t"), ("comment", "obj_com.t_pkey")]
+    );
+}
+
+#[tokio::test]
+async fn should_read_column_statistics_storage_and_compression() {
+    let _lock = suite_lock().await;
+    let client = fixture(
+        "obj_col",
+        "CREATE TABLE t (a int, b text, c text);
+         ALTER TABLE t ALTER a SET STATISTICS 5;
+         ALTER TABLE t ALTER b SET STORAGE EXTERNAL;
+         ALTER TABLE t ALTER c SET (n_distinct = 3);
+         CREATE MATERIALIZED VIEW m AS SELECT a FROM t;
+         ALTER MATERIALIZED VIEW m ALTER a SET STATISTICS 7;
+         CREATE INDEX t_expr_idx ON t ((a + 1));
+         ALTER INDEX t_expr_idx ALTER COLUMN 1 SET STATISTICS 9;",
+    )
+    .await;
+    // Column compression exists from PostgreSQL 14.
+    let version = server_version().await;
+    if version >= 140_000 {
+        client
+            .batch_execute("ALTER TABLE t ALTER b SET COMPRESSION pglz")
+            .await
+            .expect("test setup: compression");
+    }
+    let catalog = read(&["obj_col"], false).await;
+    drop_schemas(&["obj_col"]).await;
+
+    let columns: Vec<_> = catalog.tables[0]
+        .columns
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.statistics,
+                c.storage.as_deref(),
+                c.compression.as_deref(),
+                c.options.clone(),
+            )
+        })
+        .collect();
+    let compression = (version >= 140_000).then_some("pglz");
+    assert_eq!(
+        columns,
+        vec![
+            ("a", Some(5), None, None, vec![]),
+            ("b", None, Some("EXTERNAL"), compression, vec![]),
+            ("c", None, None, None, vec!["n_distinct=3".to_string()]),
+        ]
+    );
+    assert_eq!(
+        unsupported_in(&catalog, "obj_col"),
+        vec![
+            ("index column statistics", "t_expr_idx"),
+            ("materialized view column settings", "m"),
+        ]
+    );
 }

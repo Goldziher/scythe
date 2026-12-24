@@ -5,14 +5,53 @@ use tokio_postgres::Row;
 use crate::error::InspectError;
 use crate::snapshot::fetch::not_extension_member;
 
-use super::super::{FunctionObject, GrantObject, GrantTarget, PolicyCommand, PolicyObject};
+use super::super::{FunctionObject, GrantObject, GrantTarget, Grantee, PolicyCommand, PolicyObject};
 use super::super::{RoutineKind, TriggerObject, TriggerState};
-use super::{Reader, TRIGGER_PARENT_VERSION, deparsed, in_scope, owned_in_scope};
+use super::{Reader, TRIGGER_PARENT_VERSION, deparsed, expression, in_scope, owned_in_scope};
 
 // Range and multirange types bring constructor functions of their own, which
 // depend on the type internally.
 pub(super) const NOT_INTERNAL_FUNCTION: &str = "NOT EXISTS (SELECT 1 FROM pg_depend own \
      WHERE own.classid = 'pg_proc'::regclass AND own.objid = p.oid AND own.deptype = 'i')";
+
+// The catalog's role 0 is `PUBLIC`, which the queries return as NULL.
+fn grantee(role: Option<String>) -> Grantee {
+    role.map_or(Grantee::Public, Grantee::Role)
+}
+
+// `pg_get_functiondef` prints the `SET` clauses in the order they were set, so
+// two equal functions could differ. A value may span lines: a clause ends where
+// its quotes are balanced.
+fn sort_settings(definition: &str) -> String {
+    let unbalanced = |text: &str| text.matches('\'').count() % 2 == 1;
+    let lines: Vec<&str> = definition.split('\n').collect();
+    let mut quoted = false;
+    let start = lines.iter().position(|line| {
+        let found = !quoted && line.starts_with(" SET ");
+        quoted ^= unbalanced(line);
+        found
+    });
+    let Some(start) = start else {
+        return definition.to_string();
+    };
+    let mut clauses: Vec<String> = Vec::new();
+    let mut end = start;
+    while end < lines.len() && lines[end].starts_with(" SET ") {
+        let mut clause = lines[end].to_string();
+        end += 1;
+        while unbalanced(&clause) && end < lines.len() {
+            clause.push('\n');
+            clause.push_str(lines[end]);
+            end += 1;
+        }
+        clauses.push(clause);
+    }
+    clauses.sort();
+    let mut sorted: Vec<&str> = lines[..start].to_vec();
+    sorted.extend(clauses.iter().map(String::as_str));
+    sorted.extend(&lines[end..]);
+    sorted.join("\n")
+}
 
 fn grant(row: &Row) -> Result<GrantObject, InspectError> {
     let target = match row.get::<_, String>("target").as_str() {
@@ -30,9 +69,9 @@ fn grant(row: &Row) -> Result<GrantObject, InspectError> {
         target,
         schema: row.get("schema"),
         name: row.get("name"),
-        arguments: deparsed(row, "grants", "arguments")?,
+        signature: deparsed(row, "grants", "signature")?,
         column: row.get("column_name"),
-        grantee: row.get("grantee"),
+        grantee: grantee(row.get("grantee")),
         privilege: row.get("privilege"),
         grantable: row.get("grantable"),
     })
@@ -42,7 +81,8 @@ impl Reader<'_> {
     pub(super) async fn functions(&self) -> Result<Vec<FunctionObject>, InspectError> {
         let sql = format!(
             "SELECT n.nspname::text AS schema, p.proname::text AS name, \
-             pg_get_function_identity_arguments(p.oid) AS arguments, p.prokind = 'p' AS is_procedure, \
+             oidvectortypes(p.proargtypes) AS signature, pg_get_function_arguments(p.oid) AS arguments, \
+             p.prokind = 'f' AS has_result, pg_get_function_result(p.oid) AS returns, p.prokind = 'p' AS is_procedure, \
              pg_get_userbyid(p.proowner)::text AS owner, l.lanname::text AS language, \
              p.prosecdef AS security_definer, coalesce(p.proconfig, ARRAY[]::text[]) AS config, \
              pg_get_functiondef(p.oid) AS definition \
@@ -60,7 +100,9 @@ impl Reader<'_> {
                 Ok(FunctionObject {
                     schema: row.get("schema"),
                     name: row.get("name"),
+                    signature: deparsed(row, "functions", "signature")?,
                     arguments: deparsed(row, "functions", "arguments")?,
+                    returns: expression(row, "functions", "has_result", "returns")?,
                     kind: if row.get("is_procedure") {
                         RoutineKind::Procedure
                     } else {
@@ -70,7 +112,7 @@ impl Reader<'_> {
                     language: row.get("language"),
                     security_definer: row.get("security_definer"),
                     config,
-                    definition: deparsed(row, "functions", "definition")?.trim().to_string(),
+                    definition: sort_settings(deparsed(row, "functions", "definition")?.trim()),
                 })
             })
             .collect()
@@ -114,8 +156,9 @@ impl Reader<'_> {
     pub(super) async fn policies(&self) -> Result<Vec<PolicyObject>, InspectError> {
         let sql = format!(
             "SELECT n.nspname::text AS schema, c.relname::text AS table_name, p.polname::text AS name, \
+             p.polqual IS NOT NULL AS has_using, p.polwithcheck IS NOT NULL AS has_check, \
              p.polpermissive AS permissive, p.polcmd::text AS command, \
-             ARRAY(SELECT CASE WHEN r = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(r)::text END \
+             ARRAY(SELECT CASE WHEN r <> 0 THEN pg_get_userbyid(r)::text END \
                    FROM unnest(p.polroles) r) AS roles, \
              pg_get_expr(p.polqual, p.polrelid) AS using_expr, \
              pg_get_expr(p.polwithcheck, p.polrelid) AS check_expr \
@@ -126,12 +169,12 @@ impl Reader<'_> {
             owned_in_scope("pg_class", "c.oid")
         );
         let rows = self.rows("policies", &sql).await?;
-        Ok(rows
-            .iter()
+        rows.iter()
             .map(|row| {
-                let mut roles: Vec<String> = row.get("roles");
+                let roles: Vec<Option<String>> = row.get("roles");
+                let mut roles: Vec<Grantee> = roles.into_iter().map(grantee).collect();
                 roles.sort();
-                PolicyObject {
+                Ok(PolicyObject {
                     schema: row.get("schema"),
                     table: row.get("table_name"),
                     name: row.get("name"),
@@ -144,30 +187,31 @@ impl Reader<'_> {
                         _ => PolicyCommand::All,
                     },
                     roles,
-                    using: row.get("using_expr"),
-                    with_check: row.get("check_expr"),
-                }
+                    using: expression(row, "policies", "has_using", "using_expr")?,
+                    with_check: expression(row, "policies", "has_check", "check_expr")?,
+                })
             })
-            .collect())
+            .collect()
     }
 
-    pub(super) async fn grants(&self) -> Result<Vec<GrantObject>, InspectError> {
+    pub(super) async fn grants(&self) -> Result<(Vec<GrantObject>, Vec<GrantObject>), InspectError> {
         // An object with a NULL ACL has the built-in privileges `acldefault`
         // names; columns have none. Grants by several grantors are one.
         let relation_scope = owned_in_scope("pg_class", "c.oid");
         let sql = format!(
-            "WITH object(target, schema, name, arguments, column_name, owner, acl) AS ( \
-                 SELECT 'schema', n.nspname::text, n.nspname::text, '', '', n.nspowner, \
+            "WITH object(target, schema, name, signature, column_name, owner, letter, acl) AS ( \
+                 SELECT 'schema', n.nspname::text, n.nspname::text, '', '', n.nspowner, 'n'::\"char\", \
                         coalesce(n.nspacl, acldefault('n', n.nspowner)) \
                  FROM pg_namespace n WHERE {schema_scope} \
                  UNION ALL \
                  SELECT c.relkind::text, n.nspname::text, c.relname::text, '', '', c.relowner, \
+                        (CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::\"char\", \
                         coalesce(c.relacl, acldefault( \
                             (CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::\"char\", c.relowner)) \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND {relation_scope} \
                  UNION ALL \
-                 SELECT c.relkind::text, n.nspname::text, c.relname::text, '', a.attname::text, c.relowner, a.attacl \
+                 SELECT c.relkind::text, n.nspname::text, c.relname::text, '', a.attname::text, c.relowner, NULL, a.attacl \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -175,28 +219,61 @@ impl Reader<'_> {
                    AND a.attacl IS NOT NULL AND {relation_scope} \
                  UNION ALL \
                  SELECT CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END, n.nspname::text, \
-                        p.proname::text, pg_get_function_identity_arguments(p.oid), '', p.proowner, \
+                        p.proname::text, oidvectortypes(p.proargtypes), '', p.proowner, 'f'::\"char\", \
                         coalesce(p.proacl, acldefault('f', p.proowner)) \
                  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
                  WHERE p.prokind IN ('f', 'p') AND {NOT_INTERNAL_FUNCTION} AND {routine_scope} \
                  UNION ALL \
-                 SELECT 'type', n.nspname::text, t.typname::text, '', '', t.typowner, \
+                 SELECT 'type', n.nspname::text, t.typname::text, '', '', t.typowner, 'T'::\"char\", \
                         coalesce(t.typacl, acldefault('T', t.typowner)) \
                  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
                  LEFT JOIN pg_class rc ON rc.oid = t.typrelid \
                  WHERE (t.typtype IN ('e', 'd', 'r') OR (t.typtype = 'c' AND rc.relkind = 'c')) AND {type_scope} \
              ) \
-             SELECT o.target, o.schema, o.name, o.arguments, o.column_name, \
-                    CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee)::text END AS grantee, \
-                    x.privilege_type AS privilege, bool_or(x.is_grantable) AS grantable \
+             SELECT o.target, o.schema, o.name, o.signature, o.column_name, \
+                    CASE WHEN x.grantee <> 0 THEN pg_get_userbyid(x.grantee)::text END AS grantee, \
+                    x.privilege_type AS privilege, bool_or(x.is_grantable) AS grantable, false AS revoked \
              FROM object o CROSS JOIN LATERAL aclexplode(o.acl) x \
              WHERE x.grantee <> o.owner \
-             GROUP BY 1, 2, 3, 4, 5, 6, 7",
+             GROUP BY 1, 2, 3, 4, 5, 6, 7 \
+             UNION ALL \
+             SELECT o.target, o.schema, o.name, o.signature, o.column_name, \
+                    pg_get_userbyid(o.owner)::text, x.privilege_type, false, true \
+             FROM object o CROSS JOIN LATERAL aclexplode(acldefault(o.letter, o.owner)) x \
+             WHERE o.letter IS NOT NULL AND x.grantee = o.owner \
+               AND NOT EXISTS (SELECT 1 FROM aclexplode(o.acl) held \
+                               WHERE held.grantee = o.owner AND held.privilege_type = x.privilege_type)",
             schema_scope = format_args!("{} AND {}", in_scope(), not_extension_member("pg_namespace", "n.oid")),
             routine_scope = owned_in_scope("pg_proc", "p.oid"),
             type_scope = owned_in_scope("pg_type", "t.oid"),
         );
         let rows = self.rows("grants", &sql).await?;
-        rows.iter().map(grant).collect()
+        let mut grants = Vec::new();
+        let mut revocations = Vec::new();
+        for row in &rows {
+            let list = if row.get("revoked") {
+                &mut revocations
+            } else {
+                &mut grants
+            };
+            list.push(grant(row)?);
+        }
+        Ok((grants, revocations))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sort_settings;
+
+    #[test]
+    fn should_order_set_clauses_and_leave_the_body_alone() {
+        let definition = "CREATE FUNCTION f()\n SET work_mem TO '4MB'\n SET app.note TO 'two\n SET lines'\n\
+                          AS $$\n SET b TO 1\n SET a TO 2\n$$";
+        assert_eq!(
+            sort_settings(definition),
+            "CREATE FUNCTION f()\n SET app.note TO 'two\n SET lines'\n SET work_mem TO '4MB'\n\
+             AS $$\n SET b TO 1\n SET a TO 2\n$$"
+        );
     }
 }
