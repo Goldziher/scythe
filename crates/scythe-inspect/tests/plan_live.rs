@@ -1,0 +1,507 @@
+//! Live-PG tests for `compare_with_schema_files` -- only run when the
+//! `live-tests` feature is enabled AND `$SCYTHE_TEST_DATABASE_URL` is set, with
+//! a role that may create databases and roles.
+//!
+//! Each test builds its own target database from `template0` on the server of
+//! `$SCYTHE_TEST_DATABASE_URL` and runs the schema files on the separate server
+//! `$SCYTHE_TEST_SHADOW_DATABASE_URL` names. The tests hold one lock, so that
+//! the shadow databases left on a server can be counted.
+
+#![cfg(feature = "live-tests")]
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use scythe_inspect::objects::ObjectKind;
+use scythe_inspect::plan::{ChangeDetail, Diff, Operation};
+use scythe_inspect::{CompareOptions, Comparison, InspectError, ShadowServer, compare_with_schema_files};
+use tokio_postgres::{Client, NoTls};
+
+const SUITE_LOCK: i64 = 0x5C17_4E03;
+
+// Every kind of object the model holds, as a schema file would write it.
+const SCHEMA: &str = r#"
+CREATE SCHEMA app;
+CREATE EXTENSION citext WITH SCHEMA app;
+CREATE TYPE app.mood AS ENUM ('sad', 'ok');
+ALTER TYPE app.mood ADD VALUE 'happy';
+CREATE DOMAIN app.positive AS integer DEFAULT 1 CHECK (VALUE > 0);
+CREATE TYPE app.pair AS (a integer, b text);
+CREATE TYPE app.span AS RANGE (subtype = integer);
+CREATE SEQUENCE app.ticket START 10 CACHE 5;
+CREATE TABLE app.tenants (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name app.citext NOT NULL UNIQUE,
+    kind character varying(8) NOT NULL DEFAULT 'free' CHECK (kind IN ('free', 'paid')),
+    mood app.mood DEFAULT 'ok',
+    weight app.positive,
+    number serial,
+    doubled integer GENERATED ALWAYS AS (weight * 2) STORED,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE app.notes (
+    id bigint PRIMARY KEY DEFAULT nextval('app.ticket'),
+    tenant_id integer NOT NULL REFERENCES app.tenants (id) ON DELETE CASCADE,
+    body text COLLATE "C"
+);
+CREATE INDEX CONCURRENTLY notes_body ON app.notes (lower(body)) WHERE body IS NOT NULL;
+CREATE TABLE app.events (at date NOT NULL, kind text DEFAULT 'x') PARTITION BY RANGE (at);
+CREATE TABLE app.events_2026 PARTITION OF app.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE INDEX events_kind ON app.events (kind);
+CREATE VIEW app.paid WITH (security_barrier = true) AS SELECT * FROM app.tenants WHERE kind = 'paid';
+CREATE MATERIALIZED VIEW app.totals AS SELECT tenant_id, count(*) AS n FROM app.notes GROUP BY tenant_id;
+CREATE UNIQUE INDEX totals_tenant ON app.totals (tenant_id);
+CREATE FUNCTION app.secret(t integer) RETURNS text LANGUAGE sql SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp AS $$ SELECT name::text FROM app.tenants WHERE id = t; $$;
+CREATE FUNCTION app.touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER touch BEFORE UPDATE ON app.notes FOR EACH ROW EXECUTE PROCEDURE app.touch();
+ALTER TABLE app.notes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE app.notes FORCE ROW LEVEL SECURITY;
+CREATE POLICY own_notes ON app.notes USING (tenant_id = 1);
+GRANT USAGE ON SCHEMA app TO plan_reader;
+GRANT SELECT ON app.tenants TO plan_reader;
+GRANT SELECT (body) ON app.notes TO plan_reader;
+REVOKE EXECUTE ON FUNCTION app.secret(integer) FROM PUBLIC;
+"#;
+
+fn url() -> String {
+    std::env::var("SCYTHE_TEST_DATABASE_URL").expect("SCYTHE_TEST_DATABASE_URL must be set for live-tests")
+}
+
+fn shadow_url() -> String {
+    std::env::var("SCYTHE_TEST_SHADOW_DATABASE_URL")
+        .expect("SCYTHE_TEST_SHADOW_DATABASE_URL must name a second server for live-tests")
+}
+
+// `url` naming `database` in place of its own.
+fn with_database(url: &str, database: &str) -> String {
+    let (server, _) = url.rsplit_once('/').expect("URL with a database");
+    format!("{server}/{database}")
+}
+
+async fn connect(url: &str) -> Client {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await.expect("test setup: connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+async fn execute(client: &Client, sql: &str) {
+    client
+        .batch_execute(sql)
+        .await
+        .unwrap_or_else(|error| panic!("test setup: {sql}: {}", scythe_inspect::error::error_chain(&error)));
+}
+
+// Held for the life of a test: the connection owns the advisory lock.
+struct Suite {
+    admin: Client,
+    shadow: Client,
+}
+
+async fn suite() -> Suite {
+    let admin = connect(&url()).await;
+    execute(&admin, &format!("SELECT pg_advisory_lock({SUITE_LOCK})")).await;
+    let shadow = connect(&shadow_url()).await;
+    // The schema files name these roles, so both servers need them.
+    for server in [&admin, &shadow] {
+        execute(
+            server,
+            "DO $$ BEGIN \
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'plan_reader') THEN \
+                 CREATE ROLE plan_reader; END IF; \
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'plan_owner') THEN \
+                 CREATE ROLE plan_owner; END IF; \
+             END $$",
+        )
+        .await;
+    }
+    Suite { admin, shadow }
+}
+
+impl Suite {
+    // A fresh target database holding `ddl`, one statement at a time.
+    async fn target(&self, name: &str, ddl: &str) -> (String, Client) {
+        execute(&self.admin, &format!("DROP DATABASE IF EXISTS {name}")).await;
+        execute(&self.admin, &format!("CREATE DATABASE {name} TEMPLATE template0")).await;
+        let target = with_database(&url(), name);
+        let client = connect(&target).await;
+        let statements = scythe_core::sql_split::split_sql_statements(ddl, &scythe_core::SqlDialect::PostgreSQL)
+            .expect("split the fixture");
+        for statement in statements {
+            execute(&client, &statement.text).await;
+        }
+        (target, client)
+    }
+
+    async fn drop(&self, name: &str, client: Client) {
+        drop(client);
+        // The backends of closed connections may still be exiting.
+        execute(
+            &self.admin,
+            &format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}'"),
+        )
+        .await;
+        execute(&self.admin, &format!("DROP DATABASE {name}")).await;
+    }
+
+    async fn shadows(&self) -> i64 {
+        shadows(&self.shadow).await
+    }
+}
+
+async fn shadows(server: &Client) -> i64 {
+    server
+        .query_one(
+            "SELECT count(*) FROM pg_database WHERE datname LIKE 'scythe\\_shadow\\_%'",
+            &[],
+        )
+        .await
+        .expect("count shadow databases")
+        .get(0)
+}
+
+fn files(contents: &[&str]) -> (tempfile::TempDir, Vec<PathBuf>) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let paths = contents
+        .iter()
+        .enumerate()
+        .map(|(index, sql)| {
+            let path = directory.path().join(format!("{index}.sql"));
+            std::fs::write(&path, sql).expect("write schema file");
+            path
+        })
+        .collect();
+    (directory, paths)
+}
+
+fn defaults() -> CompareOptions {
+    CompareOptions {
+        shadow: Some(ShadowServer::Separate(shadow_url())),
+        ..CompareOptions::default()
+    }
+}
+
+fn everything() -> CompareOptions {
+    CompareOptions {
+        grants: true,
+        ownership: true,
+        ..defaults()
+    }
+}
+
+async fn compare(url: &str, sql: &str, options: &CompareOptions) -> Result<Comparison, InspectError> {
+    let (_directory, paths) = files(&[sql]);
+    compare_with_schema_files(url, &paths, options).await
+}
+
+fn summary(diff: &Diff) -> Vec<String> {
+    diff.changes
+        .iter()
+        .map(|change| {
+            let facet = match &change.detail {
+                ChangeDetail::RowSecurity(_) => "rls ",
+                ChangeDetail::Owner(_) => "owner ",
+                ChangeDetail::Grant(sides) => {
+                    let grant = sides.desired.as_ref().or(sides.live.as_ref()).expect("a side");
+                    return format!(
+                        "{:?} grant {} {} {}",
+                        change.operation, grant.privilege, grant.name, grant.grantee
+                    );
+                }
+                _ => "",
+            };
+            let object = &change.object;
+            let kind: ObjectKind = object.kind;
+            let member = if object.member.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", object.member)
+            };
+            format!("{:?} {facet}{kind:?} {}{member}", change.operation, object.name)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn should_find_no_difference_from_a_database_built_from_the_same_files() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_same", SCHEMA).await;
+
+    let comparison = compare(&target, SCHEMA, &everything()).await.expect("compare");
+
+    let shadows = suite.shadows().await;
+    suite.drop("plan_same", client).await;
+    assert_eq!(comparison.diff, Diff::default());
+    assert_eq!(comparison.live, comparison.desired);
+    assert_eq!(comparison.desired.tables.len(), 4);
+    assert_eq!(comparison.desired.functions.len(), 2);
+    assert_eq!(comparison.desired.policies.len(), 1);
+    assert_eq!(comparison.desired.extensions.len(), 1);
+    assert_eq!(shadows, 0, "the shadow database was left behind");
+}
+
+#[tokio::test]
+async fn should_report_each_difference_of_a_drifted_database() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_drift", SCHEMA).await;
+    execute(
+        &client,
+        "ALTER TABLE app.tenants DROP COLUMN mood CASCADE;
+         ALTER TABLE app.notes ADD COLUMN extra integer;
+         ALTER TABLE app.notes NO FORCE ROW LEVEL SECURITY;
+         ALTER POLICY own_notes ON app.notes USING (true);
+         DROP INDEX app.notes_body;
+         ALTER TABLE app.notes DISABLE TRIGGER touch;
+         GRANT EXECUTE ON FUNCTION app.secret(integer) TO PUBLIC;
+         REVOKE SELECT ON app.tenants FROM plan_reader;
+         ALTER TABLE app.events OWNER TO plan_owner;
+         CREATE TABLE app.stray (id integer);",
+    )
+    .await;
+    // `DROP COLUMN ... CASCADE` took the view that selected it.
+
+    let comparison = compare(&target, SCHEMA, &everything()).await.expect("compare");
+
+    suite.drop("plan_drift", client).await;
+    assert_eq!(comparison.diff.unsupported, []);
+    let mut found = summary(&comparison.diff);
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "Alter Policy notes own_notes",
+            "Alter Trigger notes touch",
+            "Alter owner Table events",
+            "Alter owner View paid",
+            "Alter rls Table notes",
+            "Create Column tenants mood",
+            "Create Index notes_body",
+            "Create View paid",
+            "Create grant SELECT tenants plan_reader",
+            "Drop Column notes extra",
+            "Drop Table stray",
+            "Drop grant EXECUTE secret PUBLIC",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn should_plan_a_new_schema_selected_before_it_exists_and_skip_owners_and_grantees_of_owners() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_new", "").await;
+    let options = CompareOptions {
+        schemas: vec!["fresh".to_string()],
+        grants: true,
+        ..defaults()
+    };
+    let sql = "CREATE SCHEMA fresh; CREATE TABLE fresh.t (id integer); \
+               CREATE SCHEMA ignored; CREATE TABLE ignored.u (id integer);";
+
+    let comparison = compare(&target, sql, &options).await.expect("compare");
+    execute(
+        &client,
+        "CREATE SCHEMA fresh AUTHORIZATION plan_owner; CREATE TABLE fresh.t (id integer); \
+         ALTER TABLE fresh.t OWNER TO plan_owner; GRANT SELECT ON fresh.t TO plan_owner;",
+    )
+    .await;
+    let owned_elsewhere = compare(&target, sql, &options).await.expect("compare again");
+    let missing = compare(
+        &target,
+        sql,
+        &CompareOptions {
+            schemas: vec!["typo".to_string()],
+            ..defaults()
+        },
+    )
+    .await;
+
+    suite.drop("plan_new", client).await;
+    assert_eq!(summary(&comparison.diff), ["Create Schema fresh", "Create Table t"]);
+    assert_eq!(comparison.diff.changes[0].operation, Operation::Create);
+    assert_eq!(owned_elsewhere.diff, Diff::default());
+    assert!(
+        matches!(&missing, Err(InspectError::IntrospectSchemaNotFound { schema }) if schema == "typo"),
+        "{missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn should_stop_on_an_unsupported_object() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_unsupported", "CREATE PUBLICATION everything;").await;
+
+    let comparison = compare(&target, "CREATE TABLE t (id integer);", &defaults())
+        .await
+        .expect("compare");
+
+    execute(&client, "DROP PUBLICATION everything").await;
+    suite.drop("plan_unsupported", client).await;
+    assert_eq!(comparison.diff.unsupported.len(), 1, "{:?}", comparison.diff);
+    assert_eq!(comparison.diff.unsupported[0].kind, "publication");
+    assert!(!comparison.diff.is_empty());
+}
+
+#[tokio::test]
+async fn should_drop_the_shadow_database_when_a_schema_file_fails() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_failure", "").await;
+    let (_directory, paths) = files(&["CREATE TABLE a (id integer);", "\n\nCREATE TABLE b (id nope);"]);
+
+    let failed = compare_with_schema_files(&target, &paths, &defaults()).await;
+    let open = compare(&target, "BEGIN; CREATE TABLE t ();", &defaults()).await;
+    let closed = compare(&target, "BEGIN; CREATE TABLE t (); COMMIT;", &defaults()).await;
+    let cluster = compare(&target, "CREATE ROLE plan_never;", &defaults()).await;
+
+    let shadows = suite.shadows().await;
+    let roles = suite
+        .admin
+        .query("SELECT 1 FROM pg_roles WHERE rolname = 'plan_never'", &[])
+        .await
+        .expect("roles");
+    suite.drop("plan_failure", client).await;
+    let Err(InspectError::ShadowStatement { path, line, reason }) = failed else {
+        panic!("expected a statement error: {failed:?}");
+    };
+    assert_eq!((path, line), (paths[1].clone(), 3));
+    assert!(reason.contains("type \"nope\" does not exist"), "{reason}");
+    assert!(matches!(open, Err(InspectError::ShadowTransactionOpen)), "{open:?}");
+    assert_eq!(summary(&closed.expect("compare").diff), ["Create Table t"]);
+    assert!(
+        matches!(cluster, Err(InspectError::ShadowStatement { .. })),
+        "{cluster:?}"
+    );
+    assert!(roles.is_empty());
+    assert_eq!(shadows, 0, "a shadow database was left behind");
+}
+
+#[tokio::test]
+async fn should_drop_the_shadow_database_when_the_comparison_is_abandoned() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_abandoned", "").await;
+    let (_directory, paths) = files(&["SELECT pg_sleep(3);"]);
+    let options = defaults();
+
+    {
+        let comparison = compare_with_schema_files(&target, &paths, &options);
+        tokio::pin!(comparison);
+        // Abandon it once the shadow database is there.
+        loop {
+            tokio::select! {
+                result = &mut comparison => panic!("finished before it was abandoned: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if suite.shadows().await == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut left = suite.shadows().await;
+    for _ in 0..100 {
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        left = suite.shadows().await;
+    }
+
+    suite.drop("plan_abandoned", client).await;
+    assert_eq!(left, 0, "the abandoned shadow database was left behind");
+}
+
+#[tokio::test]
+async fn should_compare_the_settings_a_partition_has_of_its_own() {
+    const PARENT: &str = "CREATE TABLE t (id integer, at integer, note text DEFAULT 'a') PARTITION BY RANGE (at); \
+                          CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10);";
+    const OWN: &str = "ALTER TABLE ONLY t_1 ALTER COLUMN note SET DEFAULT 'b'; \
+                       ALTER TABLE t_1 ALTER COLUMN id SET NOT NULL;";
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_partition", PARENT).await;
+    let desired = format!("{PARENT} {OWN}");
+
+    let comparison = compare(&target, &desired, &defaults()).await.expect("compare");
+    execute(&client, OWN).await;
+    let applied = compare(&target, &desired, &defaults()).await.expect("compare again");
+
+    suite.drop("plan_partition", client).await;
+    assert_eq!(comparison.diff.unsupported, []);
+    assert_eq!(
+        summary(&comparison.diff),
+        ["Alter Column t_1 id", "Alter Column t_1 note"]
+    );
+    assert_eq!(applied.diff, Diff::default());
+}
+
+#[tokio::test]
+async fn should_read_live_privileges_without_comparing_them() {
+    let suite = suite().await;
+    let (target, client) = suite
+        .target(
+            "plan_acl",
+            "CREATE TABLE t (id integer); GRANT SELECT ON t TO plan_reader; \
+             ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO plan_reader;",
+        )
+        .await;
+
+    let comparison = compare(&target, "CREATE TABLE t (id integer);", &defaults())
+        .await
+        .expect("compare");
+
+    suite.drop("plan_acl", client).await;
+    assert_eq!(comparison.diff, Diff::default());
+    assert!(comparison.live.grants.iter().any(|g| g.grantee == "plan_reader"));
+    assert!(comparison.desired.grants.is_empty());
+}
+
+#[tokio::test]
+async fn should_run_on_the_target_server_only_when_opted_in_with_an_unprivileged_role() {
+    const SQL: &str = "CREATE TABLE t (id integer);";
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_server", "").await;
+    execute(
+        &suite.admin,
+        "DROP ROLE IF EXISTS plan_shadow, plan_shadow_member; \
+         CREATE ROLE plan_shadow LOGIN CREATEDB PASSWORD 'plan'; \
+         CREATE ROLE plan_shadow_member LOGIN CREATEDB PASSWORD 'plan'; \
+         GRANT plan_owner TO plan_shadow_member; ALTER ROLE plan_owner CREATEROLE",
+    )
+    .await;
+    let as_role = |role: &str| {
+        let (scheme, rest) = target.split_once("://").expect("URL");
+        let (_, server) = rest.rsplit_once('@').expect("URL with a user");
+        ShadowServer::SameServer(format!("{scheme}://{role}:plan@{server}"))
+    };
+    let with = |shadow| CompareOptions {
+        shadow,
+        ..CompareOptions::default()
+    };
+
+    let unnamed = compare(&target, SQL, &with(None)).await;
+    let not_separate = compare(&target, SQL, &with(Some(ShadowServer::Separate(target.clone())))).await;
+    let superuser = compare(&target, SQL, &with(Some(ShadowServer::SameServer(target.clone())))).await;
+    let member = compare(&target, SQL, &with(Some(as_role("plan_shadow_member")))).await;
+    let unprivileged = compare(&target, SQL, &with(Some(as_role("plan_shadow")))).await;
+    let left = shadows(&suite.admin).await;
+
+    execute(&suite.admin, "ALTER ROLE plan_owner NOCREATEROLE").await;
+    suite.drop("plan_server", client).await;
+    execute(&suite.admin, "DROP ROLE plan_shadow, plan_shadow_member").await;
+    assert!(
+        matches!(unnamed, Err(InspectError::ShadowServerRequired)),
+        "{unnamed:?}"
+    );
+    assert!(
+        matches!(not_separate, Err(InspectError::ShadowOnTargetServer)),
+        "{not_separate:?}"
+    );
+    for refused in [superuser, member] {
+        assert!(
+            matches!(refused, Err(InspectError::ShadowRolePrivileged { .. })),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(summary(&unprivileged.expect("compare").diff), ["Create Table t"]);
+    assert_eq!(left, 0);
+}

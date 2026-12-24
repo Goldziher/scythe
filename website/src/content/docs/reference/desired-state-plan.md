@@ -4,7 +4,8 @@ description: The scope of the planned plan/apply mode that diffs the schema file
 ---
 
 Design for [#414](https://github.com/Goldziher/scythe/issues/414). Nothing below is a command yet; this page fixes
-what the first release of the feature will and will not do. Only the introspection library exists so far.
+what the first release of the feature will and will not do. Only the introspection and comparison libraries exist so
+far.
 
 ## v1 scope
 
@@ -79,17 +80,48 @@ can make it fail; it does not return a partial definition.
 
 ## Comparison (stage 2)
 
-- The shadow database is created from `template0` on the same server as the target, or one of the same major
-  version, and dropped afterwards. A plan refuses two catalogs whose `server_major` differs.
-- Both sides are read with the same `IntrospectOptions`.
-- Objects are matched by the identity column above. A match with different content is an alter or a replace, an
-  object only in the desired catalog a create, one only in the live catalog a drop.
-- Columns are matched by name within a table. Columns of a partition are not compared; its parent's are.
+`scythe_inspect::compare_with_schema_files` reads the live database, builds the desired state and returns both
+catalogs with their difference. `scythe_inspect::plan::diff` compares two catalogs without a database.
+
+### Shadow database
+
+- It runs on a separate, disposable server of the target's major version; there is no implicit default. A server
+  with the target's system identifier is refused.
+- The target's own server is an explicit opt-in, and then the role that runs the files, and every role it can
+  become, has to lack `SUPERUSER` and `CREATEROLE`.
+- It is created from `template0`, needs `CREATEDB`, and is dropped afterwards, also after a failure; a killed
+  process leaves a `scythe_shadow_*` database behind.
+- The schema files run in the order given, on one session, one statement at a time, as `psql` would run them. psql
+  meta-commands are not understood.
+- The shadow database is not a sandbox. The files are trusted input. Statements that change the whole cluster
+  (roles, role memberships, databases, tablespaces, `ALTER SYSTEM`) are refused, so roles are created outside the
+  schema files, but code inside a `DO` block or a function is not inspected.
+- Files that hold no statement, or leave a transaction open, are an error rather than an empty desired state.
+- A plan refuses two catalogs whose `server_major` differs.
+
+### Matching
+
+- Both sides are read with the same `IntrospectOptions`, except that extensions are read whichever schema they are
+  in. An extension the files do not name is dropped only from a selected schema.
+- A selected schema may exist on one side only. One that exists on neither is an error.
+- Objects are matched by the identity column above, functions by name and input argument types. A match with
+  different content is an alter or a replace, an object only in the desired catalog a create, one only in the live
+  catalog a drop. A replace is issued as `CREATE OR REPLACE` where the server allows it, otherwise as a drop and a
+  create, which loses the object's privileges and owner unless the plan sets them again.
+- Columns are matched by name within a table. Columns of a partition follow its parent's; a default, `NOT NULL` or
+  generation expression that differs from the parent's on either side is compared, and planned on the partition
+  after the parent's changes.
+- The live side's owners and privileges are always read, also when they are not compared, so that an object dropped
+  and created again gets them back.
+- A validated constraint satisfies a desired `NOT VALID` one, and a valid index a desired invalid one.
+- Row-level-security flags, owners and privileges are changes of the object that carries them.
 - Owners are compared only with ownership enabled. The shadow database's objects belong to the role that ran the
   schema files unless the files set an owner.
 - Privileges of an object's owner are not listed. With ownership off, the live and shadow owners may differ, so a
-  desired grant to the live owner is ignored.
+  privilege of either of them on that object is ignored.
 - A dependency may point outside the selected schemas. Such an object is taken to exist and is not planned.
+- The `public` schema of the desired state is that of `template0` as the schema files leave it. Files that harden
+  it have to say so, or the plan restores the server's defaults.
 - Any `unsupported` entry, on either side, stops the plan with exit code 2.
 
 ## Plan format (stage 3)

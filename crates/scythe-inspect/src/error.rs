@@ -190,6 +190,94 @@ pub enum InspectError {
         schema: String,
     },
 
+    /// The two sides of a comparison come from different PostgreSQL majors,
+    /// whose deparsed text is not comparable.
+    #[error(
+        "cannot compare a PostgreSQL {live} database with a PostgreSQL {desired} shadow database: \
+         run the shadow database on the same major version as the target"
+    )]
+    ServerMajorMismatch {
+        /// Major version of the target server.
+        live: i32,
+        /// Major version of the shadow server.
+        desired: i32,
+    },
+
+    /// No server was named for the schema files to run on.
+    #[error(
+        "no shadow server: name a separate disposable server of the target's major version, or opt in to the \
+         target's own server with a role that has neither SUPERUSER nor CREATEROLE"
+    )]
+    ShadowServerRequired,
+
+    /// The server named as a separate shadow server is the target's.
+    #[error(
+        "the shadow server is the target server: schema files can change the whole cluster, so name a separate \
+         server, or opt in to the target's server with a role that has neither SUPERUSER nor CREATEROLE"
+    )]
+    ShadowOnTargetServer,
+
+    /// The role for a shadow database on the target's server can change the
+    /// cluster.
+    #[error(
+        "role `{role}` is or can become a SUPERUSER or CREATEROLE role, so schema files run on the target server \
+         could change it: use a role that has only CREATEDB"
+    )]
+    ShadowRolePrivileged {
+        /// The connecting role.
+        role: String,
+    },
+
+    /// The schema files hold no statement. Comparing against them would plan
+    /// the drop of everything.
+    #[error("the schema files hold no SQL statement, so there is no desired state to compare with")]
+    EmptyDesiredSchema,
+
+    /// A schema file cannot be read or split into statements.
+    #[error("cannot read schema file `{path}`: {reason}", path = path.display())]
+    SchemaFile {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Why.
+        reason: String,
+    },
+
+    /// A statement of a schema file was refused, by the server or before it
+    /// reached the server.
+    #[error("schema file `{path}`, line {line}: {reason}", path = path.display())]
+    ShadowStatement {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Line of the statement's first token.
+        line: usize,
+        /// The server's message, or why the statement is not allowed.
+        reason: String,
+    },
+
+    /// The schema files open a transaction and never end it, so what follows it
+    /// would be rolled back unseen.
+    #[error("the schema files leave a transaction open: add the missing COMMIT")]
+    ShadowTransactionOpen,
+
+    /// Creating or dropping the shadow database failed.
+    #[error("cannot {operation} shadow database `{database}`: {}", error_chain(&**source))]
+    ShadowDatabase {
+        /// `create` or `drop`.
+        operation: &'static str,
+        /// Name of the shadow database.
+        database: String,
+        /// Underlying driver error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// The task that builds the shadow database did not finish.
+    #[error("building the shadow database failed: {reason}")]
+    ShadowTask {
+        /// What the runtime reported.
+        reason: String,
+    },
+
     /// A schema named for a snapshot is not in the database. Reported rather
     /// than skipped: a typo would otherwise write an empty snapshot that CI
     /// records as a successful run.

@@ -1,0 +1,126 @@
+//! Compare a live PostgreSQL database with the state its schema files declare.
+//!
+//! The desired state is materialised by running the files in a throwaway
+//! shadow database, which is read with the same catalog reader as the live one.
+//! [`diff`] then compares the two [`ObjectCatalog`]s and needs no database.
+
+mod change;
+mod diff;
+mod shadow;
+
+use std::path::PathBuf;
+
+use crate::error::InspectError;
+use crate::objects::{IntrospectOptions, ObjectCatalog, introspect_side};
+
+pub use change::{Change, ChangeDetail, Diff, Operation, Sides};
+pub use diff::{DiffOptions, diff};
+
+/// What to compare.
+#[derive(Debug, Clone, Default)]
+pub struct CompareOptions {
+    /// Schemas to compare; empty means every user schema. Each has to exist in
+    /// the live database or be created by the schema files.
+    pub schemas: Vec<String>,
+    /// Also compare privileges. The live catalog holds them either way, so that
+    /// an object dropped and created again can be given them back.
+    pub grants: bool,
+    /// Also compare owners.
+    pub ownership: bool,
+    /// Where to create the shadow database. There is no default: a comparison
+    /// without one is refused.
+    pub shadow: Option<ShadowServer>,
+}
+
+/// The server the schema files run on, which has to have the target's major
+/// version and every role the files name. The connecting role needs
+/// `CREATEDB`.
+///
+/// A shadow database does not contain what the files do to the server: a `DO`
+/// block or a function can change roles of the whole cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShadowServer {
+    /// A disposable server of its own. Refused when it is the target's.
+    Separate(String),
+    /// The target's own server. Refused unless the role connecting, and every
+    /// role it can become, lacks `SUPERUSER` and `CREATEROLE`.
+    SameServer(String),
+}
+
+/// Both sides of a comparison and the difference between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    /// The target database as it is.
+    pub live: ObjectCatalog,
+    /// The state the schema files declare.
+    pub desired: ObjectCatalog,
+    /// What turns `live` into `desired`.
+    pub diff: Diff,
+}
+
+/// Run `schema_files`, in order and on one session, in a shadow database and
+/// compare it with the database at `live_url`.
+///
+/// The live database is only read. The files run in a shadow database on
+/// `options.shadow`, created from `template0` and dropped before this returns, and also when the returned
+/// future is dropped, as long as the tokio runtime keeps running; a killed
+/// process leaves a `scythe_shadow_*` database behind.
+///
+/// A shadow database is not a sandbox: the files are trusted input that runs
+/// with the rights of the connecting role. Statements that change the whole
+/// cluster (roles, databases, tablespaces) are refused, but code inside a `DO`
+/// block or a function is not inspected.
+///
+/// # Errors
+///
+/// - [`InspectError::SchemaFile`], [`InspectError::EmptyDesiredSchema`],
+///   [`InspectError::ShadowStatement`] and
+///   [`InspectError::ShadowTransactionOpen`] for the schema files.
+/// - [`InspectError::ShadowServerRequired`],
+///   [`InspectError::ShadowOnTargetServer`] and
+///   [`InspectError::ShadowRolePrivileged`] for the choice of shadow server.
+/// - [`InspectError::ShadowDatabase`] when the shadow database cannot be created
+///   or dropped.
+/// - [`InspectError::ServerMajorMismatch`] when the two servers differ.
+/// - [`InspectError::IntrospectSchemaNotFound`] when a selected schema exists on
+///   neither side.
+/// - [`InspectError::Connect`] and [`InspectError::Query`].
+pub async fn compare_with_schema_files(
+    live_url: &str,
+    schema_files: &[PathBuf],
+    options: &CompareOptions,
+) -> Result<Comparison, InspectError> {
+    let shadow_server = options.shadow.clone().ok_or(InspectError::ShadowServerRequired)?;
+    let scripts = shadow::read_scripts(schema_files)?;
+    let read = IntrospectOptions {
+        schemas: options.schemas.clone(),
+        grants: options.grants,
+    };
+    let client = shadow::connect(live_url).await?;
+    let live = introspect_side(&client, &read, true).await?;
+    let target = shadow::system_identifier(&client).await?;
+    let desired = shadow::materialise(shadow_server, target, scripts, read).await?;
+    check_schemas(&options.schemas, &live, &desired)?;
+    let diff_options = DiffOptions {
+        ownership: options.ownership,
+        grants: options.grants,
+        schemas: options.schemas.clone(),
+    };
+    let diff = diff(&live, &desired, &diff_options)?;
+    Ok(Comparison { live, desired, diff })
+}
+
+// A selected schema that neither side has is a typo, which would otherwise read
+// as "no changes".
+fn check_schemas(selected: &[String], live: &ObjectCatalog, desired: &ObjectCatalog) -> Result<(), InspectError> {
+    let known = |name: &String| {
+        live.schemas
+            .iter()
+            .chain(&desired.schemas)
+            .any(|schema| schema.name == *name)
+    };
+    match selected.iter().find(|name| !known(name)) {
+        Some(schema) => Err(InspectError::IntrospectSchemaNotFound { schema: schema.clone() }),
+        None => Ok(()),
+    }
+}

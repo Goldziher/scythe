@@ -1,0 +1,117 @@
+//! The pure comparison of two catalogs.
+
+mod access;
+mod behaviour;
+mod relations;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use crate::error::InspectError;
+use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef};
+
+use super::change::{Change, ChangeDetail, Diff, Operation, Sides};
+
+/// How [`diff`] compares.
+#[derive(Debug, Clone, Default)]
+pub struct DiffOptions {
+    /// Compare owners. When false, a privilege of either side's owner of an
+    /// object is ignored too.
+    pub ownership: bool,
+    /// Compare privileges.
+    pub grants: bool,
+    /// The schemas the catalogs were read with; empty means all. An extension
+    /// installed outside them is never dropped.
+    pub schemas: Vec<String>,
+}
+
+/// Compare `live` with `desired`.
+///
+/// Both catalogs have to be read with the same
+/// [`IntrospectOptions`](crate::IntrospectOptions), except that extensions have
+/// to be read whichever schema they are in and that a catalog may hold the
+/// privileges `options` leaves uncompared. Objects are matched by name,
+/// functions by name and input argument types; nothing is detected as renamed.
+///
+/// # Errors
+///
+/// [`InspectError::ServerMajorMismatch`] when the catalogs come from different
+/// PostgreSQL majors.
+pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions) -> Result<Diff, InspectError> {
+    if live.server_major != desired.server_major {
+        return Err(InspectError::ServerMajorMismatch {
+            live: live.server_major,
+            desired: desired.server_major,
+        });
+    }
+    let mut out = Diff::default();
+    out.unsupported.extend(live.unsupported.iter().cloned());
+    out.unsupported.extend(desired.unsupported.iter().cloned());
+    relations::compare(live, desired, options, &mut out);
+    behaviour::compare(live, desired, &mut out);
+    access::compare(live, desired, options, &mut out);
+    out.changes.sort();
+    out.unsupported.sort();
+    out.unsupported.dedup();
+    Ok(out)
+}
+
+// The two sides of every key either list has.
+fn matched<'a, T, K: Ord>(live: &'a [T], desired: &'a [T], key: impl Fn(&T) -> K) -> BTreeMap<K, Pair<'a, T>> {
+    let mut pairs: BTreeMap<K, Pair<'a, T>> = BTreeMap::new();
+    for item in live {
+        pairs.entry(key(item)).or_insert((None, None)).0 = Some(item);
+    }
+    for item in desired {
+        pairs.entry(key(item)).or_insert((None, None)).1 = Some(item);
+    }
+    pairs
+}
+
+type Pair<'a, T> = (Option<&'a T>, Option<&'a T>);
+
+// What a kind of object is to the comparison.
+struct Kind<T> {
+    reference: fn(&T) -> ObjectRef,
+    // The operation that turns the first into the second; `None` when they do
+    // not differ in anything this kind compares.
+    change: fn(&T, &T) -> Option<Operation>,
+    detail: fn(Sides<T>) -> ChangeDetail,
+}
+
+impl<T: Clone> Kind<T> {
+    fn compare<K: Ord>(&self, live: &[T], desired: &[T], key: impl Fn(&T) -> K, out: &mut Diff) {
+        for (_, pair) in matched(live, desired, key) {
+            self.push(pair, out);
+        }
+    }
+
+    fn push(&self, (live, desired): Pair<'_, T>, out: &mut Diff) {
+        let operation = match (live, desired) {
+            (Some(live), Some(desired)) => (self.change)(live, desired),
+            (None, Some(_)) => Some(Operation::Create),
+            _ => Some(Operation::Drop),
+        };
+        let (Some(operation), Some(named)) = (operation, desired.or(live)) else {
+            return;
+        };
+        out.changes.push(Change {
+            object: (self.reference)(named),
+            operation,
+            detail: (self.detail)(Sides {
+                live: live.cloned(),
+                desired: desired.cloned(),
+            }),
+        });
+    }
+}
+
+fn object_ref(kind: ObjectKind, schema: &str, name: &str, member: &str) -> ObjectRef {
+    ObjectRef {
+        kind,
+        schema: schema.to_string(),
+        name: name.to_string(),
+        member: member.to_string(),
+    }
+}

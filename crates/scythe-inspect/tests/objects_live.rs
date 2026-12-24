@@ -815,6 +815,7 @@ async fn should_read_an_identity_column_of_a_partitioned_table() {
 fn listed(catalog: &ObjectCatalog, node: &ObjectRef) -> bool {
     let (schema, name, member) = (&node.schema, &node.name, &node.member);
     match node.kind {
+        ObjectKind::Schema => false,
         ObjectKind::Extension => catalog.extensions.iter().any(|e| &e.name == name),
         ObjectKind::Type => catalog.types.iter().any(|t| &t.schema == schema && &t.name == name),
         ObjectKind::Sequence => catalog.sequences.iter().any(|s| &s.schema == schema && &s.name == name),

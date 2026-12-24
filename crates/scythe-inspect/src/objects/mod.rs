@@ -51,5 +51,30 @@ pub struct IntrospectOptions {
 ///   schema the database does not have.
 /// - [`InspectError::Query`] when a catalog query fails, naming the step.
 pub async fn introspect_objects(client: &Client, options: &IntrospectOptions) -> Result<ObjectCatalog, InspectError> {
-    fetch::fetch(client, options).await
+    fetch::fetch(client, options, Scope::default()).await
+}
+
+/// Read one side of a comparison: a selected schema may exist on the other side
+/// only, and extensions are read whichever schema they are installed in.
+/// `privileges` reads the privileges even when `options.grants` is off, which
+/// leaves default privileges out of the unsupported objects.
+pub(crate) async fn introspect_side(
+    client: &Client,
+    options: &IntrospectOptions,
+    privileges: bool,
+) -> Result<ObjectCatalog, InspectError> {
+    let scope = Scope {
+        missing_schemas: true,
+        all_extensions: true,
+        privileges,
+    };
+    fetch::fetch(client, options, scope).await
+}
+
+/// How a read departs from [`introspect_objects`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Scope {
+    missing_schemas: bool,
+    all_extensions: bool,
+    privileges: bool,
 }

@@ -267,6 +267,9 @@ pub struct ViewObject {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectKind {
+    /// Never an end of a [`DependencyEdge`]: a schema comes before everything
+    /// in it.
+    Schema,
     Extension,
     Type,
     Sequence,
@@ -285,7 +288,7 @@ pub enum ObjectKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct ObjectRef {
     pub kind: ObjectKind,
-    /// Empty for an extension.
+    /// Empty for a schema and an extension.
     pub schema: String,
     /// The object, or the table a column, constraint, policy or trigger is on.
     pub name: String,
@@ -373,6 +376,10 @@ pub struct FunctionObject {
     pub name: String,
     /// `pg_get_function_identity_arguments`: what tells overloads apart.
     pub arguments: String,
+    /// The input argument types alone, which is how the server tells overloads
+    /// apart: two functions that differ only in parameter names have one
+    /// signature.
+    pub signature: String,
     pub kind: RoutineKind,
     pub owner: String,
     pub language: String,

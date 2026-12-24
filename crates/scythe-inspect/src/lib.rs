@@ -44,6 +44,7 @@ pub mod error;
 pub mod mysql;
 pub mod neutral;
 pub mod objects;
+pub mod plan;
 pub mod postgres;
 pub mod registry;
 pub mod schema_diff;
@@ -61,6 +62,7 @@ pub use error::{InspectError, SchemaExecutionErrorCategory};
 pub use mysql::{MySqlCatalogSource, MySqlDriver};
 pub use neutral::normalize_neutral_type;
 pub use objects::{IntrospectOptions, ObjectCatalog, introspect_objects};
+pub use plan::{CompareOptions, Comparison, ShadowServer, compare_with_schema_files};
 pub use postgres::{InspectSettings, PostgresDriver};
 pub use registry::CheckRegistry;
 pub use schema_diff::{

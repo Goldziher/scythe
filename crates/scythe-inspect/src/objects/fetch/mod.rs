@@ -13,7 +13,7 @@ use tokio_postgres::{Client, Row};
 use crate::error::InspectError;
 use crate::snapshot::fetch::{BEGIN, USER_SCHEMA, not_extension_member};
 
-use super::{ExtensionObject, IntrospectOptions, ObjectCatalog, SchemaObject};
+use super::{ExtensionObject, IntrospectOptions, ObjectCatalog, SchemaObject, Scope};
 
 // Deparsed constants are written with these settings, which a role or database
 // may override; `pg_dump` pins them for the same reason.
@@ -33,6 +33,7 @@ struct Reader<'a> {
     client: &'a Client,
     schemas: &'a [String],
     version: i32,
+    scope: Scope,
 }
 
 fn query_error(step: &'static str, error: tokio_postgres::Error) -> InspectError {
@@ -103,7 +104,12 @@ impl Reader<'_> {
                    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace \
                    WHERE e.extname <> 'plpgsql' \
                      AND (cardinality($1::text[]) = 0 OR n.nspname::text = ANY($1::text[]))";
-        let rows = self.rows("extensions", sql).await?;
+        let selected: &[String] = if self.scope.all_extensions { &[] } else { self.schemas };
+        let rows = self
+            .client
+            .query(sql, &[&selected])
+            .await
+            .map_err(|error| query_error("extensions", error))?;
         Ok(rows
             .iter()
             .map(|row| ExtensionObject {
@@ -115,7 +121,9 @@ impl Reader<'_> {
     }
 
     async fn catalog(&self, grants: bool) -> Result<ObjectCatalog, InspectError> {
-        self.check_schemas_exist().await?;
+        if !self.scope.missing_schemas {
+            self.check_schemas_exist().await?;
+        }
         let (tables, table_security) = self.tables().await?;
         Ok(ObjectCatalog {
             server_major: self.version / 10_000,
@@ -131,14 +139,18 @@ impl Reader<'_> {
             functions: self.functions().await?,
             triggers: self.triggers().await?,
             policies: self.policies().await?,
-            grants: if grants { self.grants().await? } else { Vec::new() },
+            grants: if grants || self.scope.privileges {
+                self.grants().await?
+            } else {
+                Vec::new()
+            },
             dependencies: self.dependencies().await?,
             unsupported: self.unsupported(grants).await?,
         })
     }
 }
 
-async fn read(client: &Client, options: &IntrospectOptions) -> Result<ObjectCatalog, InspectError> {
+async fn read(client: &Client, options: &IntrospectOptions, scope: Scope) -> Result<ObjectCatalog, InspectError> {
     client
         .batch_execute(&format!("{BEGIN}; {FORMATTING}"))
         .await
@@ -152,12 +164,17 @@ async fn read(client: &Client, options: &IntrospectOptions) -> Result<ObjectCata
         client,
         schemas: &options.schemas,
         version,
+        scope,
     };
     reader.catalog(options.grants).await
 }
 
-pub(super) async fn fetch(client: &Client, options: &IntrospectOptions) -> Result<ObjectCatalog, InspectError> {
-    let read = read(client, options).await;
+pub(super) async fn fetch(
+    client: &Client,
+    options: &IntrospectOptions,
+    scope: Scope,
+) -> Result<ObjectCatalog, InspectError> {
+    let read = read(client, options, scope).await;
     // A failed read is the error to report; the transaction only has to end.
     let end = client
         .batch_execute(if read.is_ok() { "COMMIT" } else { "ROLLBACK" })

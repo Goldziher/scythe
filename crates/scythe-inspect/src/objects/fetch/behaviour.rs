@@ -42,7 +42,8 @@ impl Reader<'_> {
     pub(super) async fn functions(&self) -> Result<Vec<FunctionObject>, InspectError> {
         let sql = format!(
             "SELECT n.nspname::text AS schema, p.proname::text AS name, \
-             pg_get_function_identity_arguments(p.oid) AS arguments, p.prokind = 'p' AS is_procedure, \
+             pg_get_function_identity_arguments(p.oid) AS arguments, \
+             oidvectortypes(p.proargtypes) AS signature, p.prokind = 'p' AS is_procedure, \
              pg_get_userbyid(p.proowner)::text AS owner, l.lanname::text AS language, \
              p.prosecdef AS security_definer, coalesce(p.proconfig, ARRAY[]::text[]) AS config, \
              pg_get_functiondef(p.oid) AS definition \
@@ -61,6 +62,7 @@ impl Reader<'_> {
                     schema: row.get("schema"),
                     name: row.get("name"),
                     arguments: deparsed(row, "functions", "arguments")?,
+                    signature: deparsed(row, "functions", "signature")?,
                     kind: if row.get("is_procedure") {
                         RoutineKind::Procedure
                     } else {
