@@ -137,11 +137,71 @@ fn a_config_syntax_error_does_not_print_the_line_it_is_on() {
 }
 
 #[test]
+fn a_config_type_error_does_not_print_the_value_it_is_about() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("scythe.toml"),
+        "inspect = \"postgres://u:s3cret-not-printed@h/db\"\n\n[[sql]]\nname = \"main\"\nengine = \"postgresql\"\n\
+         schema = [\"schema.sql\"]\n",
+    )
+    .unwrap();
+
+    for args in [&["plan"][..], &["plan", "schema.sql"][..]] {
+        let assert = scythe(&dir, args).code(1);
+
+        let message = stderr(&assert);
+        assert!(message.contains("scythe.toml"), "{message}");
+        assert!(!message.contains("s3cret-not-printed"), "{message}");
+    }
+}
+
+#[test]
+fn a_config_type_error_in_a_block_does_not_print_the_value_it_is_about() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("scythe.toml"),
+        "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = \"postgres://u:s3cret-not-printed@h/db\"\n",
+    )
+    .unwrap();
+
+    let assert = scythe(&dir, &["plan"]).code(1);
+
+    let message = stderr(&assert);
+    assert!(message.contains("scythe.toml"), "{message}");
+    assert!(!message.contains("s3cret-not-printed"), "{message}");
+}
+
+#[test]
+fn apply_refuses_with_exit_2_a_plan_with_other_session_settings() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("plan.json"),
+        "{\"format_version\":1,\"server_major\":17,\"options\":{\"schemas\":[],\"grants\":false,\"ownership\":false},\
+         \"fingerprint\":\"\",\"session\":[\"DROP TABLE t\"],\"steps\":[],\"unsupported\":[]}",
+    )
+    .unwrap();
+
+    let assert = scythe(
+        &dir,
+        &["apply", "plan.json", "--database-url", "postgres://localhost:1/db"],
+    )
+    .code(2);
+
+    let message = stderr(&assert);
+    assert!(message.contains("session settings"), "{message}");
+}
+
+#[test]
 fn a_bad_plan_section_is_an_error_that_does_not_print_the_config() {
     for (section, expected) in [
-        ("schema = [\"app\"]", "unknown field `schema`"),
-        ("grants = \"yes\"", "invalid type"),
-        ("allow_destructive = true", "unknown field `allow_destructive`"),
+        ("schema = [\"app\"]", "unknown key `schema`"),
+        ("grants = \"s3cret-not-printed\"", "`grants` has to be true or false"),
+        ("schemas = \"s3cret-not-printed\"", "`schemas` has to be a list"),
+        (
+            "history_tables = [\"s3cret-not-printed\"]",
+            "`history_tables` takes `name` or `schema.name`",
+        ),
+        ("allow_destructive = true", "unknown key `allow_destructive`"),
     ] {
         let dir = project("engine = \"postgresql\"\nschema = [\"schema.sql\"]\n");
         let config = std::fs::read_to_string(dir.path().join("scythe.toml")).unwrap();

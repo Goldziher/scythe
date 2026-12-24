@@ -9,7 +9,7 @@ use tokio_postgres::error::SqlState;
 
 use crate::error::{InspectError, error_chain};
 
-use super::format::{Plan, Step, describe, live_fingerprint, printable};
+use super::format::{Plan, SESSION, Step, describe, live_fingerprint, printable};
 use super::shadow;
 
 /// How long a statement waits for a lock unless [`ApplyOptions`] says otherwise.
@@ -98,6 +98,12 @@ pub enum ApplyError {
     /// The plan lists objects it cannot plan.
     #[error("the plan cannot be applied: it lists {0} object(s) that cannot be planned")]
     Unsupported(usize),
+    /// The session settings are not the ones a plan is made with: they would
+    /// run without a flag to allow them.
+    #[error(
+        "the plan's session settings are not the ones this release plans with; nothing was applied, make a new plan"
+    )]
+    Session,
     /// Steps need an allowance.
     #[error("the plan was not applied: {0}")]
     NotAllowed(Blocked),
@@ -156,7 +162,11 @@ impl ApplyError {
     pub fn is_refusal(&self) -> bool {
         matches!(
             self,
-            Self::Unsupported(_) | Self::NotAllowed(_) | Self::ServerMajor { .. } | Self::FingerprintMismatch
+            Self::Unsupported(_)
+                | Self::Session
+                | Self::NotAllowed(_)
+                | Self::ServerMajor { .. }
+                | Self::FingerprintMismatch
         )
     }
 }
@@ -191,8 +201,9 @@ fn commit_outcome(error: &tokio_postgres::Error, committed: usize) -> String {
 /// Run `plan` against the database at `database_url` and return the number of
 /// steps run.
 ///
-/// The plan is trusted input: its session settings and steps run as written,
-/// with the rights of the connecting role. Apply only a plan whose origin and
+/// The plan is trusted input: its steps run as written, with the rights of the
+/// connecting role. Its session settings have to be the ones
+/// [`Plan::new`] records. Apply only a plan whose origin and
 /// content you trust.
 ///
 /// Under an advisory lock, the server's major version and the fingerprint of the
@@ -209,6 +220,9 @@ pub async fn apply(database_url: &str, plan: &Plan, options: &ApplyOptions) -> R
     if !plan.unsupported.is_empty() {
         return Err(ApplyError::Unsupported(plan.unsupported.len()));
     }
+    if plan.session != SESSION {
+        return Err(ApplyError::Session);
+    }
     let blocked = Blocked::of(plan, options);
     if blocked != Blocked::default() {
         return Err(ApplyError::NotAllowed(blocked));
@@ -221,11 +235,9 @@ pub async fn apply(database_url: &str, plan: &Plan, options: &ApplyOptions) -> R
     if live_fingerprint(&client, &plan.options).await? != plan.fingerprint {
         return Err(ApplyError::FingerprintMismatch);
     }
-    for setting in &plan.session {
+    for setting in SESSION {
         run(&client, setting).await.map_err(ApplyError::Setup)?;
     }
-    // Again: the session settings of the plan must not lift it.
-    set_lock_timeout(&client, options.lock_timeout).await?;
     run_steps(&client, plan).await?;
     Ok(plan.steps.len())
 }

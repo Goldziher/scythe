@@ -881,6 +881,7 @@ What [`scythe plan`](/scythe/guide/plan-apply/#configuration) compares. Its flag
 schemas = ["public", "app"]  # default: every user schema
 grants = true                # also plan privileges
 ownership = false            # also plan owners
+history_tables = []          # migration history tables to leave alone
 ```
 
 ### `[audit]`

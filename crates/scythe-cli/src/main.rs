@@ -266,8 +266,9 @@ enum Commands {
     /// Without SCHEMA_FILE arguments the files are the `schema` globs of a
     /// PostgreSQL [[sql]] block of the config.
     ///
-    /// `schemas`, `grants` and `ownership` can also be set under [plan] in the
-    /// config; --schema replaces its list.
+    /// `schemas`, `grants`, `ownership` and `history_tables` can also be set
+    /// under [plan] in the config; --schema replaces its list, --history-table
+    /// adds to it.
     ///
     /// The target URL is resolved in order: --database-url, $DATABASE_URL,
     /// $SCYTHE_DATABASE_URL, [inspect].database_url, then the libpq variables.
@@ -304,6 +305,10 @@ enum Commands {
         /// Also plan owners
         #[arg(long)]
         ownership: bool,
+        /// History table of a migration tool to leave alone, as `name` or
+        /// `schema.name`; repeat for several. `scythe_schema_migrations` always is
+        #[arg(long = "history-table", value_name = "TABLE")]
+        history_tables: Vec<String>,
         /// What to print: the statements, the JSON plan, or the statements with
         /// GitHub Actions annotations
         #[arg(long, value_enum, default_value_t)]
@@ -712,6 +717,7 @@ fn main() {
             schemas,
             grants,
             ownership,
+            history_tables,
             format,
             output,
         } => exit_with(commands::plan::run_plan(commands::plan::RunPlanOpts {
@@ -724,6 +730,7 @@ fn main() {
             schemas,
             grants,
             ownership,
+            history_tables,
             format,
             output,
         })),

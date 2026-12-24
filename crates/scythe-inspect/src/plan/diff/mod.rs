@@ -26,6 +26,11 @@ pub struct DiffOptions {
     /// The schemas the catalogs were read with; empty means all. An extension
     /// installed outside them is never dropped.
     pub schemas: Vec<String>,
+    /// History tables of migration tools, as `name` (in any schema) or
+    /// `schema.name`, spelled as the catalog has them. One the desired state
+    /// does not declare is left alone. `scythe_schema_migrations`, the default
+    /// of `scythe migrate`, is always one.
+    pub history_tables: Vec<String>,
 }
 
 /// Compare `live` with `desired`.
@@ -53,24 +58,31 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
     behaviour::compare(live, desired, &mut out);
     access::compare(live, desired, options, &mut out);
     annotations::comments(live, desired, &mut out);
-    keep_migration_history(live, desired, &mut out);
+    keep_migration_history(live, desired, &options.history_tables, &mut out);
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();
     Ok(out)
 }
 
-// The history table of `scythe migrate` (its default name), which the command
-// creates and no schema file declares.
+// The history table of `scythe migrate` unless `--table` names another; the
+// command creates it and no schema file declares it.
 const MIGRATION_HISTORY: &str = "scythe_schema_migrations";
 
-// Dropping it would make every applied migration pending again.
-fn keep_migration_history(live: &ObjectCatalog, desired: &ObjectCatalog, out: &mut Diff) {
-    let declares = |catalog: &ObjectCatalog, schema: &str| {
+// Dropping one would make every applied migration pending again.
+fn keep_migration_history(live: &ObjectCatalog, desired: &ObjectCatalog, named: &[String], out: &mut Diff) {
+    let is_history = |schema: &str, name: &str| {
+        name == MIGRATION_HISTORY
+            || named.iter().any(|table| match table.split_once('.') {
+                Some((of, table)) => of == schema && table == name,
+                None => table == name,
+            })
+    };
+    let declares = |catalog: &ObjectCatalog, schema: &str, name: &str| {
         catalog
             .tables
             .iter()
-            .any(|table| table.schema == schema && table.name == MIGRATION_HISTORY)
+            .any(|table| table.schema == schema && table.name == name)
     };
     out.changes.retain(|change| {
         let object = &change.object;
@@ -79,9 +91,9 @@ fn keep_migration_history(live: &ObjectCatalog, desired: &ObjectCatalog, out: &m
             ObjectKind::Table | ObjectKind::Column | ObjectKind::Constraint | ObjectKind::Policy | ObjectKind::Trigger
         );
         !(part_of_a_table
-            && object.name == MIGRATION_HISTORY
-            && declares(live, &object.schema)
-            && !declares(desired, &object.schema))
+            && is_history(&object.schema, &object.name)
+            && declares(live, &object.schema, &object.name)
+            && !declares(desired, &object.schema, &object.name))
     });
 }
 

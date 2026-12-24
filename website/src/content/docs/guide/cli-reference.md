@@ -511,6 +511,7 @@ scythe plan [SCHEMA_FILE]... --shadow-url postgres://user@localhost:5433/postgre
 | `--schema <SCHEMA>` | every user schema | Schema to compare; repeat for several |
 | `--grants` | false | Also plan privileges |
 | `--ownership` | false | Also plan owners |
+| `--history-table <TABLE>` | -- | Migration history table to leave alone, `name` or `schema.name`; repeatable. `scythe_schema_migrations` always is |
 | `--format <FORMAT>` | `human` | Print the statements (`human`), the JSON plan (`json`) or the statements with GitHub Actions annotations (`github`) |
 | `-o, --output <PATH>` | -- | Also write the JSON plan to a file, for `apply` |
 

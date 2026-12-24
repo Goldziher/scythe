@@ -257,6 +257,25 @@ fn a_failed_login_exits_1_without_printing_the_password() {
 }
 
 #[test]
+fn plan_keeps_the_migration_history_table_it_is_told_about() {
+    let fixture = Fixture::new(
+        "history",
+        "CREATE SCHEMA ops; CREATE TABLE ops.versions (version text PRIMARY KEY); \
+         CREATE TABLE \"Applied\" (version text PRIMARY KEY)",
+    );
+    fixture.declare("CREATE SCHEMA ops;\n");
+
+    let clean = fixture
+        .scythe(&["plan", "--history-table", "ops.versions", "--history-table", "Applied"])
+        .code(0);
+    let dropped = fixture.scythe(&["plan"]).code(2);
+
+    fixture.drop_database();
+    assert_eq!(stdout(&clean), "No changes.\n");
+    assert!(stdout(&dropped).contains("DROP TABLE"), "{}", stdout(&dropped));
+}
+
+#[test]
 fn the_plan_section_of_the_config_sets_what_is_compared() {
     let fixture = Fixture::new("config", "CREATE SCHEMA other; CREATE TABLE t (id integer)");
     fixture.declare("CREATE SCHEMA other;\nCREATE TABLE t (id integer);\nCREATE TABLE other.added (id integer);\nGRANT SELECT ON t TO PUBLIC;\n");
@@ -272,6 +291,22 @@ fn the_plan_section_of_the_config_sets_what_is_compared() {
     let flagged = stdout(&flagged);
     assert!(flagged.contains("added"), "{flagged}");
     assert!(!flagged.contains("GRANT SELECT"), "{flagged}");
+}
+
+#[test]
+fn history_tables_of_the_config_are_kept_along_with_those_of_the_flag() {
+    let fixture = Fixture::new(
+        "history_config",
+        "CREATE TABLE configured (version text); CREATE TABLE flagged (version text)",
+    );
+    fixture.declare("CREATE TABLE t (id integer);\n");
+    fixture.configure("history_tables = [\"configured\"]");
+
+    let planned = fixture.scythe(&["plan", "--history-table", "flagged"]).code(2);
+
+    fixture.drop_database();
+    let output = stdout(&planned);
+    assert!(!output.contains("DROP TABLE"), "{output}");
 }
 
 #[test]

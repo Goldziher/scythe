@@ -9,14 +9,13 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use scythe_inspect::config::parse_inspect_section;
 use scythe_inspect::plan::{ApplyOptions, Plan, Step, apply};
 use scythe_inspect::{CompareOptions, ShadowServer, compare_with_schema_files};
-use serde::Deserialize;
+use scythe_inspect::{ConfigError, parse_inspect_section};
 use sha2::{Digest, Sha256};
 
 use super::inspect::resolve_postgres_url;
-use super::migrate_run::{EngineKind, read_config, select_block};
+use super::migrate_run::{EngineKind, read_config, select_block, validate_table_name};
 use super::shared::{config_dir, resolve_schema_globs};
 
 // The config file read when `--config` is not given.
@@ -41,12 +40,12 @@ pub enum PlanFormat {
 
 // The `[plan]` table of `scythe.toml`. The `--allow-*` options of `apply` are
 // not in it on purpose: a committed file must not grant them for every run.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Default)]
 struct PlanSettings {
     schemas: Vec<String>,
     grants: bool,
     ownership: bool,
+    history_tables: Vec<String>,
 }
 
 /// What a finished `plan` or `apply` tells the caller to exit with.
@@ -81,6 +80,7 @@ pub struct RunPlanOpts {
     pub schemas: Vec<String>,
     pub grants: bool,
     pub ownership: bool,
+    pub history_tables: Vec<String>,
     pub format: PlanFormat,
     pub output: Option<PathBuf>,
 }
@@ -95,6 +95,10 @@ pub struct RunApplyOpts {
 
 /// Plan the database towards the schema files, then print and save the plan.
 pub fn run_plan(opts: RunPlanOpts) -> Result<Outcome, BoxError> {
+    for table in &opts.history_tables {
+        // The same names as `migrate --table` takes.
+        validate_table_name(table).map_err(|error| error.replace("--table", "--history-table"))?;
+    }
     let schema_files = if opts.schema_files.is_empty() {
         configured_schema_files(
             opts.config_path.as_deref().unwrap_or(DEFAULT_CONFIG),
@@ -117,6 +121,7 @@ pub fn run_plan(opts: RunPlanOpts) -> Result<Outcome, BoxError> {
         },
         grants: opts.grants || settings.grants,
         ownership: opts.ownership || settings.ownership,
+        history_tables: settings.history_tables.into_iter().chain(opts.history_tables).collect(),
         shadow: Some(if opts.shadow_same_server {
             ShadowServer::SameServer(shadow_url)
         } else {
@@ -219,21 +224,51 @@ fn annotation(level: &str, title: &str, message: &str) -> String {
     format!("::{level} title={title}::{data}\n")
 }
 
+// Read by hand: a deserializer's message quotes the value it rejects, which may
+// be a URL with a password. The caller has checked the file's syntax.
 fn plan_settings(config_path: &str) -> Result<PlanSettings, BoxError> {
-    #[derive(Deserialize)]
-    struct ConfigFile {
-        #[serde(default)]
-        plan: PlanSettings,
-    }
+    let mut settings = PlanSettings::default();
     if !Path::new(config_path).exists() {
-        return Ok(PlanSettings::default());
+        return Ok(settings);
     }
     let text =
         std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{config_path}': {e}"))?;
-    // The message only, as in `check_syntax`: the quoted line may hold a password.
-    toml::from_str::<ConfigFile>(&text)
-        .map(|file| file.plan)
-        .map_err(|error| format!("invalid [plan] in config '{config_path}': {}", error.message()).into())
+    let mut config: toml::Table =
+        toml::from_str(&text).map_err(|_| format!("failed to parse config '{config_path}'"))?;
+    let invalid = |reason: String| format!("invalid [plan] in config '{config_path}': {reason}");
+    let table = match config.remove("plan") {
+        None => return Ok(settings),
+        Some(toml::Value::Table(table)) => table,
+        Some(_) => return Err(invalid("it has to be a table".into()).into()),
+    };
+    for (key, value) in table {
+        let flag = || {
+            value
+                .as_bool()
+                .ok_or_else(|| invalid(format!("`{key}` has to be true or false")))
+        };
+        let names = || {
+            value
+                .as_array()
+                .and_then(|items| items.iter().map(|item| item.as_str().map(String::from)).collect())
+                .ok_or_else(|| invalid(format!("`{key}` has to be a list of names")))
+        };
+        match key.as_str() {
+            "grants" => settings.grants = flag()?,
+            "ownership" => settings.ownership = flag()?,
+            "schemas" => settings.schemas = names()?,
+            "history_tables" => settings.history_tables = names()?,
+            _ => return Err(invalid(format!("unknown key `{key}`")).into()),
+        }
+    }
+    if settings
+        .history_tables
+        .iter()
+        .any(|table| validate_table_name(table).is_err())
+    {
+        return Err(invalid("`history_tables` takes `name` or `schema.name`".into()).into());
+    }
+    Ok(settings)
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -246,7 +281,11 @@ fn target_url(database_url: Option<&str>, config_path: Option<&str>) -> Result<S
     let config_url = if Path::new(path).exists() {
         check_syntax(path)?;
         parse_inspect_section(Path::new(path))
-            .map_err(|error| format!("could not parse [inspect] config of '{path}': {error}"))?
+            .map_err(|error| match error {
+                // The message quotes the value it rejects, which may be a URL.
+                ConfigError::Toml { path, .. } => format!("invalid [inspect] or check settings in '{path}'"),
+                other => format!("could not parse [inspect] config of '{path}': {other}"),
+            })?
             .and_then(|inspect| inspect.database_url)
     } else if config_path.is_some() {
         // Another source would name a different database than the one meant.
@@ -276,7 +315,10 @@ fn check_syntax(path: &str) -> Result<(), BoxError> {
 // declare the whole database: the plan would drop what they leave out.
 fn configured_schema_files(config_path: &str, block: Option<&str>) -> Result<Vec<PathBuf>, BoxError> {
     check_syntax(config_path)?;
-    let config = read_config(config_path)?;
+    // The parser's message quotes the value it rejects, which may be a URL.
+    let config = read_config(config_path).map_err(|_| {
+        format!("invalid [[sql]] block in '{config_path}': each needs `name`, `engine` and `schema` of the right types")
+    })?;
     let block = select_block(&config, block)?;
     let name = &block.name;
     if EngineKind::from_name(&block.engine) != Some(EngineKind::Postgres) {

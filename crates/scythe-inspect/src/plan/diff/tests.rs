@@ -107,7 +107,7 @@ fn owned(live: &ObjectCatalog, desired: &ObjectCatalog) -> Diff {
     let options = DiffOptions {
         ownership: true,
         grants: true,
-        schemas: Vec::new(),
+        ..DiffOptions::default()
     };
     diff(live, desired, &options).expect("comparable")
 }
@@ -563,6 +563,7 @@ fn should_drop_an_extension_only_from_a_selected_schema() {
         ownership: false,
         grants: false,
         schemas: vec!["app".into()],
+        ..DiffOptions::default()
     };
 
     let scoped = diff(&live, &catalog(), &options).expect("comparable");

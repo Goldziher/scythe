@@ -285,7 +285,7 @@ fn require_history_engine(engine: EngineKind, source: &HistorySource) -> Result<
 
 // Accept `name` or `schema.name` made of plain identifier characters, since
 // the value is spliced into SQL.
-fn validate_table_name(table: &str) -> Result<(), String> {
+pub(crate) fn validate_table_name(table: &str) -> Result<(), String> {
     let is_identifier = |part: &str| {
         let mut chars = part.chars();
         chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
