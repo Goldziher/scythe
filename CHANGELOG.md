@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scythe plan` rebuilds the policies, views, constraints and defaults that call a function which another of the same
   name replaces, such as one with a further defaulted argument; `scythe apply` failed on such a plan.
 - `scythe plan` no longer alters the columns of a partition it is about to drop.
+- `scythe plan` sets a partition's own default after its parent's, which overwrote it when the parent's default waited
+  for a new function.
 
 ## [0.22.2] - 2026-12-18
 

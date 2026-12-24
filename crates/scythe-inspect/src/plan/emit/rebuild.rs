@@ -3,9 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::objects::{
-    CompositeAttribute, ObjectCatalog, ObjectKind, ObjectRef, TableObject, TypeDefinition, ViewObject,
-};
+use crate::objects::{CompositeAttribute, ObjectKind, ObjectRef, TypeDefinition, ViewObject};
 
 use super::super::change::{ChangeDetail, Operation, Sides};
 use super::super::diff::annotations::exists;
@@ -88,16 +86,6 @@ pub(super) fn names(expression: &str, column: &str) -> bool {
     false
 }
 
-// Whether the partition's column has a default other than its parent's.
-fn own_default(catalog: &ObjectCatalog, partition: &TableObject, column: &str) -> bool {
-    let default = |table: &TableObject| table.columns.iter().find(|c| c.name == column)?.default.clone();
-    let parent = partition
-        .partition_of
-        .as_ref()
-        .and_then(|of| find_table(catalog, &of.parent.schema, &of.parent.name));
-    default(partition).is_some_and(|own| parent.and_then(default) != Some(own))
-}
-
 // The names relations and row types share within a schema.
 fn relation_name(object: &ObjectRef) -> Option<(&str, &str)> {
     let name = match object.kind {
@@ -137,7 +125,6 @@ impl Emitter<'_> {
     // so what they have of their own has to be put back.
     fn partition_defaults(&mut self) {
         let mut pending: Vec<ObjectRef> = self.rebuild.defaults.iter().cloned().collect();
-        let mut lost = Vec::new();
         while let Some(column) = pending.pop() {
             let children = self.live.tables.iter().filter(|table| {
                 table
@@ -146,22 +133,15 @@ impl Emitter<'_> {
                     .is_some_and(|of| of.parent.schema == column.schema && of.parent.name == column.name)
             });
             for child in children {
-                let object = column_ref(&child.schema, &child.name, &column.member);
-                // A partition that goes takes its default with it. One that is
-                // ignored would lose a default of its own for good.
+                // A partition that goes takes its default with it.
                 if find_table(self.desired, &child.schema, &child.name).is_none() {
-                    if self.ignored(&object) && own_default(self.live, child, &column.member) {
-                        lost.push(object);
-                    }
                     continue;
                 }
+                let object = column_ref(&child.schema, &child.name, &column.member);
                 if self.rebuild.defaults.insert(object.clone()) {
                     pending.push(object);
                 }
             }
-        }
-        for object in &lost {
-            self.would_drop_ignored(object);
         }
     }
 
@@ -230,7 +210,7 @@ impl Emitter<'_> {
                         .functions
                         .iter()
                         .any(|f| f.schema == object.schema && f.name == object.name);
-                    if name_stays {
+                    if name_stays && !self.held_by_a_column(object) {
                         self.rebuild.early.insert(object.clone());
                         walk.queue.push(object.clone());
                     }
@@ -343,6 +323,25 @@ impl Emitter<'_> {
                 }
             }
         }
+    }
+
+    // Whether a type that needs `function` is that of a column, so that neither
+    // can go before the column has another type.
+    fn held_by_a_column(&self, function: &ObjectRef) -> bool {
+        let mut reached = BTreeSet::from([function.clone()]);
+        let mut pending = vec![function.clone()];
+        while let Some(object) = pending.pop() {
+            for edge in self.live.dependencies.iter().filter(|e| e.referenced == object) {
+                if edge.dependent.kind == ObjectKind::Table {
+                    if object.kind == ObjectKind::Type {
+                        return true;
+                    }
+                } else if reached.insert(edge.dependent.clone()) {
+                    pending.push(edge.dependent.clone());
+                }
+            }
+        }
+        false
     }
 
     // Everything that depends on what goes away has to go first.

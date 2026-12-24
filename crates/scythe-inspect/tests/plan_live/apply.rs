@@ -1,9 +1,9 @@
 //! Plans run against the live database: afterwards nothing is left to do.
 
+use scythe_inspect::CompareOptions;
 use scythe_inspect::plan::{
     ApplyError, ApplyOptions, Blocked, DEFAULT_LOCK_TIMEOUT, Diff, Phase, Plan, apply, live_fingerprint,
 };
-use scythe_inspect::{CompareOptions, IgnoreObjects};
 use tokio_postgres::Client;
 
 use super::{SCHEMA, compare, connect, defaults, everything, execute, suite, summary, url};
@@ -17,7 +17,7 @@ const ALLOW_ALL: ApplyOptions = ApplyOptions {
 
 // Plan the database behind `url` towards `sql`, run the plan and check that
 // nothing is left to do.
-async fn converge(url: &str, client: &Client, sql: &str, options: &CompareOptions) -> Plan {
+pub(super) async fn converge(url: &str, client: &Client, sql: &str, options: &CompareOptions) -> Plan {
     let comparison = compare(url, sql, options).await.expect("compare");
     let plan = Plan::new(&comparison, options);
     assert_eq!(plan.unsupported, [], "{plan}");
@@ -788,105 +788,6 @@ async fn should_drop_a_partition_without_altering_its_columns_first() {
 }
 
 #[tokio::test]
-async fn should_leave_ignored_objects_that_only_the_database_has() {
-    const DECLARED: &str =
-        "CREATE TABLE events (at date NOT NULL, id integer, kind varchar(8)) PARTITION BY RANGE (at);";
-    // Created at run time, as a partition job or a queue library would.
-    const RUNTIME: &str = "
-CREATE TABLE events_2020 PARTITION OF events FOR VALUES FROM ('2020-01-01') TO ('2021-01-01');
-ALTER TABLE events_2020 ENABLE ROW LEVEL SECURITY;
-CREATE POLICY own ON events_2020 USING (id = 1);
-CREATE TABLE queue_jobs (id serial PRIMARY KEY, state text CHECK (state <> ''));
-CREATE INDEX queue_state ON queue_jobs (state);
-CREATE FUNCTION queue_size() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM queue_jobs';
-CREATE VIEW queue_open AS SELECT id FROM queue_jobs;
-";
-    let ignoring = CompareOptions {
-        ignore_objects: IgnoreObjects::new(&["public.events_20*", "queue_*"]).expect("globs"),
-        ..everything()
-    };
-    let suite = suite().await;
-    let (target, client) = suite.target("plan_apply_ignore", &format!("{DECLARED}{RUNTIME}")).await;
-
-    let same = compare(&target, DECLARED, &ignoring).await.expect("compare");
-    let added = format!("{DECLARED} ALTER TABLE events ADD COLUMN note text;");
-    converge(&target, &client, &added, &ignoring).await;
-    // The policy of the partition uses the column, and would not come back.
-    let retyped = added.replace("id integer", "id bigint");
-    let comparison = compare(&target, &retyped, &ignoring).await.expect("compare");
-    let refused = Plan::new(&comparison, &ignoring);
-    let kept: i64 = client
-        .query_one("SELECT count(*) FROM pg_policy WHERE polname = 'own'", &[])
-        .await
-        .expect("count policies")
-        .get(0);
-
-    suite.drop("plan_apply_ignore", client).await;
-    assert_eq!(summary(&same.diff), Vec::<String>::new());
-    assert_eq!(refused.steps, [], "{refused}");
-    assert_eq!(refused.unsupported[0].name, "events_2020.own", "{refused}");
-    assert_eq!(kept, 1);
-}
-
-fn ignoring(globs: &[&str]) -> CompareOptions {
-    CompareOptions {
-        ignore_objects: IgnoreObjects::new(globs).expect("globs"),
-        ..defaults()
-    }
-}
-
-#[tokio::test]
-async fn should_not_plan_a_drop_that_takes_an_ignored_object_with_it() {
-    let cases = [
-        // A partition goes with its parent, rows and all.
-        (
-            "CREATE TABLE p (k int) PARTITION BY LIST (k); CREATE TABLE p_rt PARTITION OF p FOR VALUES IN (1);",
-            "SELECT 1;",
-            "p_rt",
-        ),
-        // An index goes with its column.
-        (
-            "CREATE TABLE t (a int, b int); CREATE INDEX tmp_i ON t (b);",
-            "CREATE TABLE t (a int);",
-            "tmp_i",
-        ),
-        (
-            "CREATE TABLE t (a int); CREATE VIEW tmp_v AS SELECT a FROM t;",
-            "SELECT 1;",
-            "tmp_v",
-        ),
-    ];
-    let suite = suite().await;
-    let mut plans = Vec::new();
-    for (live, desired, _) in cases {
-        let (target, client) = suite.target("plan_apply_ignored_drop", live).await;
-        let options = ignoring(&["p_rt", "tmp_*"]);
-        let comparison = compare(&target, desired, &options).await.expect("compare");
-        plans.push(Plan::new(&comparison, &options));
-        suite.drop("plan_apply_ignored_drop", client).await;
-    }
-
-    for (plan, (_, _, ignored)) in plans.iter().zip(cases) {
-        assert_eq!(plan.steps, [], "{plan}");
-        assert_eq!(plan.unsupported[0].name, ignored, "{plan}");
-    }
-}
-
-#[tokio::test]
-async fn should_compare_a_declared_index_of_a_view_whose_name_is_ignored() {
-    const VIEW: &str = "CREATE MATERIALIZED VIEW mv_a AS SELECT 1 AS x, 2 AS y;";
-    let live = format!("{VIEW} CREATE INDEX i ON mv_a (x);");
-    let desired = format!("{VIEW} CREATE UNIQUE INDEX i ON mv_a (y);");
-    let suite = suite().await;
-    let (target, client) = suite.target("plan_apply_ignored_index", &live).await;
-
-    let comparison = compare(&target, &desired, &ignoring(&["mv_*"])).await.expect("compare");
-
-    suite.drop("plan_apply_ignored_index", client).await;
-    assert_eq!(summary(&comparison.diff), ["Replace Index i"]);
-}
-
-#[tokio::test]
 async fn should_order_the_drop_of_a_replaced_function_after_what_goes_with_it() {
     const NEW: &str = "CREATE FUNCTION f(a int, b int DEFAULT 0) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a';";
     let cases = [
@@ -921,4 +822,25 @@ async fn should_order_the_drop_of_a_replaced_function_after_what_goes_with_it() 
         converge(&target, &client, new, &defaults()).await;
         suite.drop("plan_apply_drop_order", client).await;
     }
+}
+
+#[tokio::test]
+async fn should_drop_a_function_after_the_domain_that_calls_it_is_no_longer_used() {
+    const TEXT: &str = "CREATE FUNCTION f(a text) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1';";
+    let old = format!(
+        "{TEXT} CREATE FUNCTION f(a int) RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT a';
+         CREATE DOMAIN d AS int CHECK (f(VALUE) > 0); CREATE TABLE t (a d);"
+    );
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_apply_domain_function", &old).await;
+
+    converge(
+        &target,
+        &client,
+        &format!("{TEXT} CREATE TABLE t (a int);"),
+        &defaults(),
+    )
+    .await;
+
+    suite.drop("plan_apply_domain_function", client).await;
 }

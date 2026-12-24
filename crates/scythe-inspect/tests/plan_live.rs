@@ -19,6 +19,8 @@ use tokio_postgres::{Client, NoTls};
 
 #[path = "plan_live/apply.rs"]
 mod apply;
+#[path = "plan_live/ignored.rs"]
+mod ignored;
 
 const SUITE_LOCK: i64 = 0x5C17_4E03;
 

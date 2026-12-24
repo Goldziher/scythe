@@ -68,9 +68,11 @@ scythe plan --ignore-object 'public.events_20*' --ignore-object 'queue.*'
 
 A glob matches `schema.name` or the bare name, ignoring case, as `[check] ignore_objects` does. It applies only to an
 object the files do not declare. An ignored table keeps its columns, constraints, indexes, triggers, policies and owned
-sequences. A change that would need an ignored object out of the way, such as retyping a column a policy of an ignored
-partition uses, cannot be planned. The fingerprint still covers ignored objects, so creating one between `plan` and
-`apply` makes `apply` refuse.
+sequences, and an undeclared schema that holds an ignored object is kept. An ignored partition keeps its own column
+defaults, statistics and storage when its parent's change. A change that would drop an ignored object, or a type,
+function, sequence, extension or column it needs, cannot be planned, and neither can retyping a column a policy of an
+ignored partition uses. The fingerprint still covers ignored objects, so creating one between `plan` and `apply` makes
+`apply` refuse.
 
 ## Configuration
 

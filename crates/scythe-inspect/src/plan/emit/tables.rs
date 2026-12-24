@@ -192,7 +192,10 @@ fn domain_rewrites(catalog: &ObjectCatalog, sql_type: &str) -> bool {
 }
 
 // The tables `table` is a partition of, the nearest first.
-fn ancestors<'a>(catalog: &'a ObjectCatalog, table: &'a TableObject) -> impl Iterator<Item = &'a TableObject> {
+pub(super) fn ancestors<'a>(
+    catalog: &'a ObjectCatalog,
+    table: &'a TableObject,
+) -> impl Iterator<Item = &'a TableObject> {
     std::iter::successors(Some(table), |current| {
         let of = current.partition_of.as_ref()?;
         find_table(catalog, &of.parent.schema, &of.parent.name)
@@ -211,11 +214,11 @@ struct Inherited {
 }
 
 // One `ALTER COLUMN` of a column that stays.
-struct Target<'a> {
-    object: &'a ObjectRef,
-    table: String,
-    rank: u32,
-    new_table: bool,
+pub(super) struct Target<'a> {
+    pub(super) object: &'a ObjectRef,
+    pub(super) table: String,
+    pub(super) rank: u32,
+    pub(super) new_table: bool,
 }
 
 impl Emitter<'_> {
@@ -375,7 +378,7 @@ impl Emitter<'_> {
         out
     }
 
-    fn alter_step(&mut self, at: &Target<'_>, action: &str, operation: Operation) -> &mut super::Draft {
+    pub(super) fn alter_step(&mut self, at: &Target<'_>, action: &str, operation: Operation) -> &mut super::Draft {
         let sql = format!(
             "ALTER TABLE {} ALTER COLUMN {} {action}",
             at.table,
@@ -536,7 +539,7 @@ impl Emitter<'_> {
     }
 
     // `SET STATISTICS`, storage, compression and attribute options.
-    fn column_settings(&mut self, at: &Target<'_>, old: Option<&ColumnObject>, new: &ColumnObject) {
+    pub(super) fn column_settings(&mut self, at: &Target<'_>, old: Option<&ColumnObject>, new: &ColumnObject) {
         if old.and_then(|c| c.statistics) != new.statistics {
             let action = format!("SET STATISTICS {}", new.statistics.unwrap_or(-1));
             self.alter_step(at, &action, Operation::Alter);

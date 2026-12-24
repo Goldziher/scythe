@@ -151,10 +151,30 @@ pub(in crate::plan) fn ignored(
                 && (owner.is_some_and(|by| left_alone(ObjectKind::Table, &by.schema, &by.table, ""))
                     || left_alone(*kind, schema, name, ""))
         }
-        ObjectKind::Schema | ObjectKind::Extension | ObjectKind::Type | ObjectKind::View | ObjectKind::Function => {
+        // Dropping a schema would take what is ignored in it.
+        ObjectKind::Schema => {
+            !annotations::exists(desired, object) && (ignore.matches(name) || holds_ignored(live, ignore, name))
+        }
+        ObjectKind::Extension | ObjectKind::Type | ObjectKind::View | ObjectKind::Function => {
             left_alone(*kind, schema, name, member)
         }
     }
+}
+
+fn holds_ignored(live: &ObjectCatalog, ignore: &IgnoreObjects, schema: &str) -> bool {
+    let tables = live.tables.iter().map(|o| (&o.schema, &o.name));
+    let views = live.views.iter().map(|o| (&o.schema, &o.name));
+    let indexes = live.indexes.iter().map(|o| (&o.schema, &o.name));
+    let sequences = live.sequences.iter().map(|o| (&o.schema, &o.name));
+    let types = live.types.iter().map(|o| (&o.schema, &o.name));
+    let functions = live.functions.iter().map(|o| (&o.schema, &o.name));
+    tables
+        .chain(views)
+        .chain(indexes)
+        .chain(sequences)
+        .chain(types)
+        .chain(functions)
+        .any(|(within, name)| within == schema && ignore.matches(&format!("{within}.{name}")))
 }
 
 // The two sides of every key either list has.

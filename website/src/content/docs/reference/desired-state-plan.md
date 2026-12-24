@@ -122,7 +122,8 @@ The shadow database is created from `template0` and dropped afterwards. A plan r
 A file is cut at its first dbmate or goose `down` marker, and refused when its down section cannot be told apart
 from the schema. A migration history table the files do not declare is not dropped: `scythe_schema_migrations`, and
 those named with `--history-table`. Objects only the live database has that an `--ignore-object` glob
-matches are not planned either. The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
+matches are not planned either, nor is an undeclared schema
+that holds one. The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
 meta-commands are not understood. Files that hold no statement, or leave a transaction open, are an error rather than
 an empty desired state. The shadow database is dropped also after a failure; a killed process leaves a
 `scythe_shadow_*` database behind.

@@ -28,6 +28,23 @@ fn index_table(catalog: &ObjectCatalog, object: &ObjectRef) -> Option<ObjectRef>
     Some(object_ref(ObjectKind::Table, &index.schema, &index.table, ""))
 }
 
+// The same column of the tables `column`'s is a partition of, nearest first. A
+// partition that is only live is one the plan leaves in place.
+fn columns_above(live: &ObjectCatalog, desired: &ObjectCatalog, column: &ObjectRef) -> Vec<ObjectRef> {
+    let parent = |object: &ObjectRef| {
+        let table = [desired, live]
+            .into_iter()
+            .flat_map(|catalog| &catalog.tables)
+            .find(|t| t.schema == object.schema && t.name == object.name)?;
+        let of = &table.partition_of.as_ref()?.parent;
+        Some(object_ref(ObjectKind::Column, &of.schema, &of.name, &object.member))
+    };
+    if column.kind != ObjectKind::Column {
+        return Vec::new();
+    }
+    std::iter::successors(parent(column), parent).collect()
+}
+
 #[derive(Default)]
 struct Nodes(BTreeMap<ObjectRef, Vec<usize>>);
 
@@ -94,6 +111,11 @@ fn edges(drafts: &[Draft], live: &ObjectCatalog, desired: &ObjectCatalog) -> BTr
             Role::Define => {
                 link(defines.resolve(&schema), &[at]);
                 link(drops.0.get(object).map_or(&[], Vec::as_slice), &[at]);
+                // A parent's column step reaches its partitions, over what they
+                // set before it.
+                for above in columns_above(live, desired, object) {
+                    link(defines.0.get(&above).map_or(&[], Vec::as_slice), &[at]);
+                }
             }
             Role::Drop => link(&[at], drops.resolve(&schema)),
             Role::Follow => link(defines.resolve(object), &[at]),

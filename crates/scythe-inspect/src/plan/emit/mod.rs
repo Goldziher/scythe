@@ -1,6 +1,7 @@
 //! Turn a comparison into the statements of a plan.
 
 mod access;
+mod ignored;
 mod rebuild;
 mod routines;
 mod sql;
@@ -15,7 +16,7 @@ use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef, UnsupportedObject};
 use crate::schema_diff::IgnoreObjects;
 
 use super::change::{Change, ChangeDetail, Operation};
-use super::diff::{self, object_ref};
+use super::diff::object_ref;
 use super::format::{Phase, PlanOptions, Step};
 use super::{Comparison, order};
 
@@ -219,91 +220,6 @@ impl Emitter<'_> {
                 | ChangeDetail::Comment(_)
                 | ChangeDetail::RowSecurity(_)
         )
-    }
-
-    pub(super) fn ignored(&self, object: &ObjectRef) -> bool {
-        diff::ignored(self.live, self.desired, self.ignore, object)
-    }
-
-    pub(super) fn would_drop_ignored(&mut self, object: &ObjectRef) {
-        self.cannot("change that would drop an ignored object", object);
-    }
-
-    // A change that needs an ignored object out of its way, or takes one with
-    // it, cannot be planned: nothing would put the object back.
-    fn keep_ignored(&mut self) {
-        if self.ignore.is_empty() {
-            return;
-        }
-        let mut lost: BTreeSet<ObjectRef> = self
-            .rebuild
-            .early
-            .iter()
-            .chain(&self.rebuild.objects)
-            .cloned()
-            .collect();
-        let dropped = self.drafts.iter().filter(|draft| draft.role == Role::Drop);
-        for object in dropped.map(|draft| &draft.step.object) {
-            match object.kind {
-                ObjectKind::Table => lost.extend(self.needing(object)),
-                ObjectKind::Column => lost.extend(self.indexes_and_sequences_of(object)),
-                _ => {}
-            }
-        }
-        for object in lost
-            .iter()
-            .filter(|object| self.ignored(object))
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            self.would_drop_ignored(&object);
-        }
-    }
-
-    // What is apart from `table` and goes with it or keeps it from going: its
-    // partitions, the views over it, the foreign keys into it.
-    fn needing(&self, table: &ObjectRef) -> Vec<ObjectRef> {
-        let own = |object: &ObjectRef| {
-            if object.schema != table.schema {
-                return false;
-            }
-            match object.kind {
-                ObjectKind::Column | ObjectKind::Constraint | ObjectKind::Policy | ObjectKind::Trigger => {
-                    object.name == table.name
-                }
-                ObjectKind::Index => self
-                    .live
-                    .indexes
-                    .iter()
-                    .any(|i| i.schema == object.schema && i.name == object.name && i.table == table.name),
-                _ => false,
-            }
-        };
-        self.live
-            .dependencies
-            .iter()
-            .filter(|edge| edge.referenced == *table && !own(&edge.dependent))
-            .map(|edge| edge.dependent.clone())
-            .collect()
-    }
-
-    // What the server drops with `column` without being asked to.
-    fn indexes_and_sequences_of(&self, column: &ObjectRef) -> Vec<ObjectRef> {
-        let indexes = self.live.indexes.iter().filter(|index| {
-            index.schema == column.schema
-                && index.table == column.name
-                && rebuild::names(&index.definition, &column.member)
-        });
-        let sequences = self.live.sequences.iter().filter(|sequence| {
-            sequence
-                .owned_by
-                .as_ref()
-                .is_some_and(|by| by.schema == column.schema && by.table == column.name && by.column == column.member)
-        });
-        indexes
-            .map(|index| object_ref(ObjectKind::Index, &index.schema, &index.name, ""))
-            .chain(sequences.map(|s| object_ref(ObjectKind::Sequence, &s.schema, &s.name, "")))
-            .collect()
     }
 
     fn run(&mut self) {
