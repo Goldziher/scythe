@@ -1,2 +1,7 @@
 allowBuilds:
   esbuild: true
+# ~keep svgo 4.1.0 (latest, via astro) still asks for css-select 6 and css-what 7; every domutils and
+# ~keep css-what release they allow has open advisories. Drop once svgo moves to css-select 7.
+overrides:
+  svgo>css-select: ^7.0.0
+  svgo>css-what: ^8.1.0
