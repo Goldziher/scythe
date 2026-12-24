@@ -247,6 +247,7 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
     .loaded
     .catalog;
 
+    super::shared::report_unknown_lint_rule_ids("lint", config.lint.as_ref(), &[], false)?;
     let mut registry = default_registry();
     if let Some(ref lint_config) = config.lint {
         registry.apply_config(lint_config);
@@ -642,6 +643,7 @@ fn lint_from_config(
     }
     let parse_severities = ParseSeverities::from_registry(&parse_rules);
 
+    super::shared::report_unknown_lint_rule_ids("lint", config.lint.as_ref(), &[], false)?;
     let mut registry = default_registry();
     if let Some(ref lint_config) = config.lint {
         registry.apply_config(lint_config);

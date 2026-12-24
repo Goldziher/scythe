@@ -35,8 +35,8 @@ use scythe_lint::{
 use self::query_text::{AuditText, expand_for_audit};
 use super::shared::{
     BlockSources, LoadedCatalog, MigrationFormat, ParseSeverities, QueryFileText, ResolvedSchema, SchemaBlock,
-    SchemaSource, collect_explicit_fragments, config_dir, load_block_sources, read_up_sql, resolve_and_load_schema,
-    resolve_schema_globs, validate_schema_source,
+    SchemaSource, collect_explicit_fragments, config_dir, load_block_sources, read_up_sql,
+    report_unknown_lint_rule_ids, resolve_and_load_schema, resolve_schema_globs, validate_schema_source,
 };
 
 const TOOL_NAME: &str = "scythe-audit";
@@ -438,10 +438,9 @@ fn load_registry(config: Option<&toml::Value>, config_path: &str) -> Result<Rule
     let Some(parsed) = config else {
         return Ok(registry);
     };
+    let mut user_specs: Vec<(RuleSpec, String)> = Vec::new();
     if let Some(audit_section) = parsed.get("audit") {
         let base_dir = config_dir(config_path);
-        let matcher_registry = MatcherRegistry::canonical();
-        let mut user_specs: Vec<(RuleSpec, String)> = Vec::new();
         if let Some(rules) = audit_section.get("rule").and_then(|v| v.as_array()) {
             for (index, rule) in rules.iter().enumerate() {
                 let spec = rule
@@ -468,10 +467,17 @@ fn load_registry(config: Option<&toml::Value>, config_path: &str) -> Result<Rule
                 }
             }
         }
-        if !user_specs.is_empty() {
-            register_user_rules(&mut registry, &matcher_registry, &user_specs)
-                .map_err(|e: AuditConfigError| e.to_string())?;
-        }
+    }
+    let user_ids: Vec<String> = user_specs.iter().map(|(spec, _)| spec.id.clone()).collect();
+    let lint_config = parsed
+        .get("lint")
+        .map(|lint| lint.clone().try_into::<scythe_lint::types::LintConfig>())
+        .transpose()
+        .map_err(|e| format!("invalid [lint] in '{config_path}': {e}"))?;
+    report_unknown_lint_rule_ids("audit", lint_config.as_ref(), &user_ids, false)?;
+    if !user_specs.is_empty() {
+        register_user_rules(&mut registry, &MatcherRegistry::canonical(), &user_specs)
+            .map_err(|e: AuditConfigError| e.to_string())?;
     }
     Ok(registry)
 }
@@ -820,6 +826,9 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             user_specs.push((spec, path_str.clone()));
         }
     }
+
+    let user_ids: Vec<String> = user_specs.iter().map(|(spec, _)| spec.id.clone()).collect();
+    report_unknown_lint_rule_ids("audit", config.lint.as_ref(), &user_ids, false)?;
 
     if !user_specs.is_empty() {
         register_user_rules(&mut registry, &matcher_registry, &user_specs)

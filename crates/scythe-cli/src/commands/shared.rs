@@ -1470,6 +1470,37 @@ impl ParseSeverities {
     }
 }
 
+/// Report the `[lint.rules]` ids of `lint` that name no rule on stderr, one line each, prefixed
+/// `scythe <command>: warning:`. With `strict` they are an error instead, so a mistyped id cannot
+/// leave a rule on without anyone noticing. `extra_known` are user-defined rule ids
+/// (`[[audit.rule]]`, `extra_rules`).
+pub(crate) fn report_unknown_lint_rule_ids(
+    command: &str,
+    lint: Option<&scythe_lint::types::LintConfig>,
+    extra_known: &[String],
+    strict: bool,
+) -> Result<(), String> {
+    let Some(lint) = lint else {
+        return Ok(());
+    };
+    let unknown = scythe_lint::unknown_rule_ids(lint, extra_known);
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    if strict {
+        let lines: Vec<String> = unknown.iter().map(|u| format!("  {u}")).collect();
+        return Err(format!(
+            "--strict: {} unknown id(s) in [lint.rules]:\n{}",
+            unknown.len(),
+            lines.join("\n")
+        ));
+    }
+    for entry in &unknown {
+        eprintln!("scythe {command}: warning: {entry}");
+    }
+    Ok(())
+}
+
 /// `ignore` plus scythe's own migration history table, which `scythe migrate`
 /// creates in the database and no DDL file declares; `check` and `snapshot` both leave it out. Only
 /// the default table name is known here: `--table` is a flag of `migrate`, not part of the config, so

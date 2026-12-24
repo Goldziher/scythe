@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A `[lint.rules]` entry that names no rule (a mistyped id, or `SC-ALLOW01` / `SC-ALLOW02`, whose severity
+  is fixed) was silently ignored. `scythe check`, `scythe lint` and `scythe audit` now warn on stderr,
+  naming the id and the closest known id; `scythe generate --strict` treats it as an error. Exit codes of
+  configs without such an entry are unchanged.
+
 ## [0.22.2] - 2026-12-18
 
 ### Added

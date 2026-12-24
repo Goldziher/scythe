@@ -119,6 +119,105 @@ impl RuleRegistry {
     }
 }
 
+/// A `[lint.rules]` key that names no rule scythe can configure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownRuleId {
+    pub id: String,
+    pub problem: UnknownRuleProblem,
+}
+
+/// Why a `[lint.rules]` key is not honoured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnknownRuleProblem {
+    /// `SC-ALLOW01` / `SC-ALLOW02`: real findings, but their severity is fixed.
+    FixedSeverity(&'static str),
+    /// No such rule; `suggestion` is the closest known id, when one is near.
+    Unknown { suggestion: Option<String> },
+}
+
+impl std::fmt::Display for UnknownRuleId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.problem {
+            UnknownRuleProblem::FixedSeverity(severity) => write!(
+                f,
+                "[lint.rules] \"{}\" has no effect: its severity is fixed ({severity}) and cannot be configured; \
+                 suppress a single finding with `-- @allow` instead",
+                self.id
+            ),
+            UnknownRuleProblem::Unknown { suggestion: Some(s) } => {
+                write!(f, "[lint.rules] unknown rule id \"{}\", did you mean \"{s}\"?", self.id)
+            }
+            UnknownRuleProblem::Unknown { suggestion: None } => {
+                write!(f, "[lint.rules] unknown rule id \"{}\"; the entry is ignored", self.id)
+            }
+        }
+    }
+}
+
+/// The ids of `config`'s `[lint.rules]` that name no rule in any scythe registry
+/// ([`default_registry`], [`provenance_registry`], [`parse_registry`], [`drift_registry`]) and are
+/// not in `extra_known` (user-defined `[[audit.rule]]` ids), sorted by id.
+pub fn unknown_rule_ids(config: &LintConfig, extra_known: &[String]) -> Vec<UnknownRuleId> {
+    let registries = [
+        default_registry(),
+        provenance_registry(),
+        parse_registry(),
+        drift_registry(),
+    ];
+    let mut known: Vec<&str> = registries
+        .iter()
+        .flat_map(|registry| registry.rules.iter().map(|rule| rule.id()))
+        .collect();
+    known.extend(extra_known.iter().map(String::as_str));
+
+    let mut unknown: Vec<UnknownRuleId> = config
+        .rules
+        .keys()
+        .filter(|id| !known.contains(&id.as_str()))
+        .map(|id| {
+            let problem = match id.as_str() {
+                crate::allow::INVALID_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity("error"),
+                crate::allow::UNUSED_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity("warn"),
+                _ => UnknownRuleProblem::Unknown {
+                    suggestion: closest(id, &known),
+                },
+            };
+            UnknownRuleId {
+                id: id.clone(),
+                problem,
+            }
+        })
+        .collect();
+    unknown.sort_by(|a, b| a.id.cmp(&b.id));
+    unknown
+}
+
+/// The candidate nearest to `id` by edit distance, when it is within a third of the id's length
+/// (at least two edits).
+fn closest(id: &str, candidates: &[&str]) -> Option<String> {
+    let limit = (id.chars().count() / 3).max(2);
+    candidates
+        .iter()
+        .map(|candidate| (edit_distance(id, candidate), *candidate))
+        .filter(|(distance, _)| *distance <= limit)
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+        .map(|(_, candidate)| candidate.to_string())
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != *cb);
+            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    previous[b.len()]
+}
+
 pub fn default_registry() -> RuleRegistry {
     let mut reg = RuleRegistry::new();
 
@@ -652,6 +751,32 @@ mod tests {
         reg.apply_config(&config);
 
         assert!(reg.active_rules().is_empty());
+    }
+
+    #[test]
+    fn unknown_rule_ids_classifies_each_entry_and_sorts_by_id() {
+        let mut config = LintConfig::default();
+        for id in ["SC-S01", "SC-ALLOW02", "SC-S1", "SC-ALLOW01", "ZZZ-NOPE-NOPE", "USER-1"] {
+            config.rules.insert(id.to_string(), Severity::Off);
+        }
+
+        let unknown = unknown_rule_ids(&config, &["USER-1".to_string()]);
+
+        let summary: Vec<(&str, &UnknownRuleProblem)> = unknown.iter().map(|u| (u.id.as_str(), &u.problem)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("SC-ALLOW01", &UnknownRuleProblem::FixedSeverity("error")),
+                ("SC-ALLOW02", &UnknownRuleProblem::FixedSeverity("warn")),
+                (
+                    "SC-S1",
+                    &UnknownRuleProblem::Unknown {
+                        suggestion: Some("SC-S01".to_string())
+                    }
+                ),
+                ("ZZZ-NOPE-NOPE", &UnknownRuleProblem::Unknown { suggestion: None }),
+            ]
+        );
     }
 
     #[test]

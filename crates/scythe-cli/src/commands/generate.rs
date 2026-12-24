@@ -22,7 +22,8 @@ use super::shared::{
     AnalysisSettings, BlockSources, FragmentDefinitionError, LocatedBlock, MigrationFormat, ParseSeverities,
     SchemaBlock, SchemaSource, config_dir, describe_connection, ensure_contained_path, expand_blocks_lenient,
     expanded_query_blocks, has_unannotated_sql, ignoring_migration_history, load_block_sources, query_rule_violations,
-    resolve_and_load_schema, resolve_contained_output, resolve_globs, validate_schema_source,
+    report_unknown_lint_rule_ids, resolve_and_load_schema, resolve_contained_output, resolve_globs,
+    validate_schema_source,
 };
 use super::ts_modules::{
     exported_names, import_json_types, import_shared_declarations, json_typed_import_names, prune_unused_imports,
@@ -975,7 +976,12 @@ fn run_generate_inner(
     // Built from the same `[lint]` table `scythe check` reads, so a rule has one
     // severity whichever command evaluates it.
     let analyze_options = config.scythe.analysis.options();
-    let strict_engine = (strict || config.scythe.strict).then(|| build_lint_engine(config.lint.as_ref()));
+    let strict_engine = if strict || config.scythe.strict {
+        report_unknown_lint_rule_ids("generate", config.lint.as_ref(), &[], true)?;
+        Some(build_lint_engine(config.lint.as_ref()))
+    } else {
+        None
+    };
 
     // Every block is read, analyzed and (under `--strict`) linted before any
     // output is written, so a failure while reading, analysing or linting a
@@ -3362,6 +3368,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
     }
     let ignore_objects = config.check.ignore_objects()?;
 
+    report_unknown_lint_rule_ids("check", config.lint.as_ref(), &[], false)?;
     let engine = build_lint_engine(config.lint.as_ref());
 
     // The `SC-PRV*` rules are kept out of `default_registry` (they implement
