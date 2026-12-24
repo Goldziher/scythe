@@ -4,7 +4,8 @@ use crate::catalog::{Function, FunctionArgumentMode, FunctionReturn};
 use crate::dialect::SqlDialect;
 
 use super::helpers::*;
-use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
+use super::system_functions::system_function;
+use super::type_conversion::{datatype_to_neutral, is_object_identifier_type, sql_type_to_neutral};
 use super::types::*;
 
 /// `make_interval(years, months, weeks, days, hours, mins, secs)`: every field
@@ -179,7 +180,13 @@ impl<'a> Analyzer<'a> {
                     ast::CastKind::TryCast | ast::CastKind::SafeCast => true,
                     ast::CastKind::Cast | ast::CastKind::DoubleColon => inner_ti.nullable,
                 };
-                TypeInfo::new(neutral, nullable).with_declared_type(data_type.to_string())
+                let mut cast = TypeInfo::new(neutral, nullable).with_declared_type(data_type.to_string());
+                // Keeps the identifier type visible to codegen, which rejects what its driver cannot read.
+                let target = data_type.to_string().to_lowercase();
+                if self.catalog.dialect() == SqlDialect::PostgreSQL && is_object_identifier_type(&target) {
+                    cast.sql_type = Some(target);
+                }
+                cast
             }
 
             Expr::Function(func) => self.infer_function_type(func, scope),
@@ -353,6 +360,7 @@ impl<'a> Analyzer<'a> {
                     {
                         match &operand_ti {
                             Some(op_ti) => {
+                                self.note_param_sql_type(&case_when.condition, op_ti.sql_type.as_deref());
                                 let name = operand.as_ref().and_then(|op| expr_name(op));
                                 self.register_param(pos, name, Some(op_ti.neutral_type.clone()), false, None);
                             }
@@ -669,6 +677,11 @@ impl<'a> Analyzer<'a> {
                     arg_types.push(ti);
                 }
                 self.report_invalid_coalesce_literals(&args, &arg_types);
+                if let Some(sql_type) = arg_types.iter().find_map(|ti| ti.sql_type.clone()) {
+                    for arg in &args {
+                        self.note_param_sql_type(arg, Some(&sql_type));
+                    }
+                }
 
                 for arg in &args {
                     if let Expr::Value(vws) = arg
@@ -1145,11 +1158,66 @@ impl<'a> Analyzer<'a> {
                 TypeInfo::new("bool", false)
             }
 
-            _ => self.infer_catalog_function_type(func, scope).unwrap_or_else(|| {
-                let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
-                TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), ti.nullable)
-            }),
+            // A function the schema declares wins over a built-in of the same name.
+            _ => self
+                .infer_catalog_function_type(func, scope)
+                .or_else(|| self.infer_system_function_type(func, scope, &func_name, first_arg_ti.as_ref()))
+                .unwrap_or_else(|| {
+                    let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                    TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), ti.nullable)
+                }),
         }
+    }
+
+    /// The type of a PostgreSQL system function, typing its bare placeholder arguments. Every
+    /// argument is analyzed, so an unresolved one fails the call.
+    fn infer_system_function_type(
+        &mut self,
+        func: &ast::Function,
+        scope: &Scope,
+        name: &str,
+        first_arg: Option<&TypeInfo>,
+    ) -> Option<TypeInfo> {
+        let function = self
+            .catalog
+            .has_postgresql_system_catalog()
+            .then(|| system_function(name))
+            .flatten()?;
+        let args = self.get_function_args(func);
+        let neutral_args: Vec<String> = function
+            .args
+            .iter()
+            .map(|sql_type| match *sql_type {
+                "unknown" => "unknown".to_string(),
+                sql_type => sql_type_to_neutral(sql_type, self.catalog).into_owned(),
+            })
+            .collect();
+        let neutral_args: Vec<&str> = neutral_args.iter().map(String::as_str).collect();
+        self.register_function_arg_types(func, &neutral_args);
+        for (arg, sql_type) in args.iter().zip(function.args) {
+            self.note_param_sql_type(arg, Some(sql_type));
+        }
+
+        // The caller inferred the first argument already.
+        let mut any_nullable = first_arg.map_or(!args.is_empty(), |ti| ti.nullable);
+        let mut unresolved = first_arg.and_then(|ti| column_resolution_error(&ti.neutral_type).map(|_| ti.clone()));
+        for arg in args.iter().skip(1) {
+            let ti = self.infer_expr_type(arg, scope);
+            any_nullable |= ti.nullable;
+            if unresolved.is_none() && column_resolution_error(&ti.neutral_type).is_some() {
+                unresolved = Some(ti);
+            }
+        }
+        if let Some(unresolved) = unresolved {
+            return Some(TypeInfo::new(unresolved.neutral_type, true));
+        }
+
+        let neutral = sql_type_to_neutral(function.returns, self.catalog).into_owned();
+        let mut ti = TypeInfo::new(neutral, function.nullability.is_nullable(any_nullable));
+        if is_object_identifier_type(function.returns) {
+            ti.sql_type = Some(function.returns.to_string());
+        }
+        Some(ti)
     }
 
     fn infer_catalog_function_type(&mut self, func: &ast::Function, scope: &Scope) -> Option<TypeInfo> {
@@ -1208,6 +1276,9 @@ impl<'a> Analyzer<'a> {
                 }
                 let nullable = !self.filtering_params.contains(&position);
                 self.register_param(position, declaration.name.clone(), Some(neutral_type), nullable, None);
+                if declaration.mode != FunctionArgumentMode::Variadic {
+                    self.note_param_sql_type(expression, Some(&declaration.sql_type));
+                }
             }
         }
     }

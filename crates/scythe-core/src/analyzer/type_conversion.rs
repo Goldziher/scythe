@@ -136,6 +136,9 @@ pub fn sql_type_to_neutral(sql_type: &str, catalog: &Catalog) -> Cow<'static, st
         "boolean" | "bool" => Cow::Borrowed("bool"),
 
         "bytea" => Cow::Borrowed("bytes"),
+        // ~keep Object identifiers are unsigned 32-bit; int64 holds every value.
+        "oid" | "regclass" | "regproc" | "regprocedure" | "regoper" | "regoperator" | "regtype" | "regnamespace"
+        | "regrole" | "regcollation" | "xid" | "cid" => Cow::Borrowed("int64"),
         "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary" | "bfile" => Cow::Borrowed("bytes"),
 
         "uuid" | "uniqueidentifier" => Cow::Borrowed("uuid"),
@@ -195,9 +198,53 @@ pub fn sql_type_to_neutral(sql_type: &str, catalog: &Catalog) -> Cow<'static, st
             if catalog.get_composite(&normalized).is_some() {
                 return Cow::Owned(format!("composite::{}", normalized));
             }
+            if catalog.dialect() == SqlDialect::PostgreSQL
+                && let Some(neutral) = postgres_catalog_type_to_neutral(&normalized)
+            {
+                return Cow::Borrowed(neutral);
+            }
             Cow::Owned(normalized.to_string())
         }
     }
+}
+
+/// The types only PostgreSQL's system catalogs and `information_schema` use. Looked up after the
+/// schema's own domains, enums and composites.
+fn postgres_catalog_type_to_neutral(sql_type: &str) -> Option<&'static str> {
+    Some(match sql_type {
+        "name" | "\"char\"" | "pg_node_tree" | "aclitem" | "anyarray" | "sql_identifier" | "character_data"
+        | "yes_or_no" => "string",
+        "cardinal_number" => "int32",
+        "time_stamp" => "datetime_tz",
+        "oidvector" => "array<int64>",
+        "int2vector" => "array<int16>",
+        _ => return None,
+    })
+}
+
+/// The object identifier types a query can name in a cast, whose values no driver reads as `int64`
+/// without being asked to.
+pub(super) fn is_object_identifier_type(sql_type: &str) -> bool {
+    matches!(
+        sql_type,
+        "oid"
+            | "regclass"
+            | "regproc"
+            | "regprocedure"
+            | "regoper"
+            | "regoperator"
+            | "regtype"
+            | "regnamespace"
+            | "regrole"
+            | "regcollation"
+    )
+}
+
+/// Whether PostgreSQL types a parameter of `sql_type` as something no driver binds as its neutral
+/// type: an object identifier, `"char"`, or an array of either.
+pub(super) fn is_internal_param_type(sql_type: &str) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    element == "\"char\"" || is_object_identifier_type(element)
 }
 
 /// Resolve a width-bearing `BIT(n)` string (as produced by `normalize_data_type`,

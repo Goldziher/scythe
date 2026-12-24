@@ -7,8 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- PostgreSQL system relations and functions resolve without schema stubs: the common `pg_catalog` tables and views,
+  the common `information_schema` views (qualified only), and system functions such as `sha256`, `convert_to`,
+  `to_regclass`, `pg_get_*` and `has_*_privilege`, whose bare `$n` arguments are typed. Relations and functions the
+  schema declares still win. DuckDB and Redshift are unaffected (#418).
+- `oid` and `reg*` types map to `int64`. As with system columns, selecting a value of an internal catalog type
+  (`oid`, `reg*`, `"char"`, `pg_node_tree`, `aclitem[]`, `oid[]`, `oidvector`, `int2vector`) is an error that names
+  the cast to add, unless the backend decodes it.
+- A `$n` parameter that PostgreSQL types as `oid`, `reg*`, `"char"` or an array of one is likewise an error naming the
+  cast (`$1::bigint::oid`, `$1::text::regclass`), including for your own `oid` columns and system columns, but only
+  where the generated code cannot bind it: every such type for `rust-sqlx` and `rust-tokio-postgres`, `reg*` and
+  `"char"` for `python-asyncpg`, and `regnamespace`, `regrole` and `regcollation` for the Elixir backends.
+- `AnalyzedParam` has a new `sql_type` field carrying that type. Code that builds the struct field by field has to set
+  it (`sql_type: None`).
+
 ### Fixed
 
+- A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
+- The CLI now tells the analyzer which `engine` a schema is for; before, every engine of the PostgreSQL dialect was
+  analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve PostgreSQL's system catalog,
+  functions, system columns or nested `json_agg` structs, CockroachDB no longer gets the system columns, and
+  `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
 - A parameter that `INSERT ... VALUES` or an `UPDATE`/`DO UPDATE` assignment writes unchanged is named after that column, not after the column of an earlier expression that reads it (#436). Generated parameter names change for such queries.
 - A parameter passed to a schema function is no longer `Option` when an `AND`ed condition of the statement's own `WHERE` compares it, since a NULL would match no row (#435). Otherwise a function argument still accepts NULL. Affects PostgreSQL `$n` placeholders.
 - `scythe audit` no longer reports `SC-PARSE01` for a PostgreSQL trigger whose function takes arguments (`EXECUTE FUNCTION f('a', 1)`) (#434), and a schema with such a `CREATE CONSTRAINT TRIGGER` now loads. sqlparser reads the arguments as data types (apache/datafusion-sqlparser-rs#2446).

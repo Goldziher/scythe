@@ -14,6 +14,8 @@ mod param_binding_tests;
 #[cfg(test)]
 mod param_nullability_tests;
 mod params;
+#[cfg(test)]
+mod pg_catalog_builtin_tests;
 mod placeholders;
 mod query_fingerprint;
 mod scope;
@@ -22,6 +24,7 @@ mod set_returning_column_def_tests;
 #[cfg(test)]
 mod srf_catalog_regression_tests;
 mod statements;
+mod system_functions;
 mod type_conversion;
 mod types;
 mod variant_analysis;
@@ -30,6 +33,7 @@ pub use helpers::{neutral_to_sql_label, strip_nullable};
 pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
 pub use options::{AnalyzeOptions, ArrayElements};
 pub use placeholders::numbered_placeholders;
+pub use system_functions::{SystemFunction, SystemFunctionNullability, system_functions};
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,
@@ -57,7 +61,7 @@ use param_annotations::resolve_optional_positions;
 use placeholders::{
     cast_placeholders, reject_numbered_placeholders_as_identifiers, reject_unbound_placeholders, statement_placeholders,
 };
-use type_conversion::datatype_to_neutral;
+use type_conversion::{datatype_to_neutral, is_internal_param_type};
 use types::Analyzer;
 
 /// The scalar neutral types a `-- @type` override may name. Container forms
@@ -159,6 +163,22 @@ fn param_type_overrides(
     Ok(overrides)
 }
 
+/// A cast on a placeholder is what the server types it by, whatever it is compared with: it
+/// records an internal target type and withdraws one recorded for an ordinary target.
+fn apply_placeholder_casts(analyzer: &mut Analyzer<'_>, stmt: &Statement) {
+    if !analyzer.catalog.has_postgresql_system_catalog() {
+        return;
+    }
+    for (position, data_type) in cast_placeholders(stmt) {
+        let target = data_type.to_string().to_lowercase();
+        if is_internal_param_type(&target) {
+            analyzer.param_sql_types.insert(position, target);
+        } else {
+            analyzer.param_sql_types.remove(&position);
+        }
+    }
+}
+
 /// Analyze a parsed query against the catalog: infer its output columns and
 /// parameters, apply the `@type`, `@param`, `@optional`, `@nullable`,
 /// `@nullable_elements` and `@json` annotations, and collect the enums, composites and nested structs
@@ -232,11 +252,11 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
 
     let (columns, _) = analyzer.analyze_statement(&query.stmt)?;
 
-    if let Some(internal) = analyzer.internal_errors.into_iter().next() {
+    if let Some(internal) = std::mem::take(&mut analyzer.internal_errors).into_iter().next() {
         return Err(internal);
     }
 
-    if let Some(nested) = analyzer.nested_errors.into_iter().next() {
+    if let Some(nested) = std::mem::take(&mut analyzer.nested_errors).into_iter().next() {
         return Err(nested);
     }
 
@@ -318,6 +338,8 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
 
     analyzer.params.sort_by_key(|p| p.position);
     analyzer.params.dedup_by_key(|p| p.position);
+    apply_placeholder_casts(&mut analyzer, &query.stmt);
+    apply_placeholder_casts(&mut analyzer, &query.stmt);
 
     let mut params: Vec<AnalyzedParam> = analyzer
         .params
@@ -342,6 +364,7 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
                 nullable: p.nullable,
                 position: p.position,
                 source_relation: p.source_relation.clone(),
+                sql_type: analyzer.param_sql_types.get(&p.position).cloned(),
             }
         })
         .collect();

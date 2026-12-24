@@ -1,5 +1,6 @@
-//! PostgreSQL's internal types (`oid`, `xid`, `xid8`, `cid`, `tid`), which the
-//! system columns `tableoid`, `xmin`, `xmax`, `cmin`, `cmax` and `ctid` have.
+//! PostgreSQL's internal types: `oid`, `xid`, `xid8`, `cid` and `tid`, which the
+//! system columns `tableoid`, `xmin`, `xmax`, `cmin`, `cmax` and `ctid` have, and
+//! the object identifier and catalog types of the system catalog columns.
 //!
 //! The analyzer types them `int64` (`tid`: `string`), but whether a driver
 //! returns that is a property of the driver: most reject an unsigned 32-bit
@@ -7,18 +8,37 @@
 //! protocol. A backend decodes a type only when it is listed in
 //! [`DECODED_BY`]; reading any other as a column would generate a signature
 //! that fails when the row is read, so it is an error that asks for a cast.
+//! A parameter is refused the same way when the driver cannot bind it, which
+//! is a different and much shorter list.
 
 use scythe_backend::manifest::BackendManifest;
-use scythe_core::analyzer::AnalyzedColumn;
+use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam};
 use scythe_core::errors::{ErrorCode, ScytheError};
 
 /// The internal types and the cast that gives each a type every driver reads.
-const SYSTEM_TYPES: [(&str, &str); 5] = [
+const SYSTEM_TYPES: [(&str, &str); 22] = [
     ("oid", "::bigint"),
     ("xid", "::text::bigint"),
     ("xid8", "::text::bigint"),
     ("cid", "::text::bigint"),
     ("tid", "::text"),
+    ("regclass", "::bigint"),
+    ("regproc", "::bigint"),
+    ("regprocedure", "::bigint"),
+    ("regoper", "::bigint"),
+    ("regoperator", "::bigint"),
+    ("regtype", "::bigint"),
+    ("regnamespace", "::bigint"),
+    ("regrole", "::bigint"),
+    ("regcollation", "::bigint"),
+    ("\"char\"", "::text"),
+    ("\"char\"[]", "::text[]"),
+    ("pg_node_tree", "::text"),
+    ("aclitem[]", "::text[]"),
+    ("anyarray", "::text"),
+    ("oid[]", "::bigint[]"),
+    ("oidvector", "::oid[]::bigint[]"),
+    ("int2vector", "::int2[]"),
 ];
 
 /// The backends known to return the neutral type of an internal type (an
@@ -59,10 +79,7 @@ pub(crate) fn reject_undecodable(column: &AnalyzedColumn, manifest: &BackendMani
         return Ok(());
     };
     let backend = manifest.backend.name.as_str();
-    let decoded = DECODED_BY
-        .iter()
-        .any(|(name, types)| *name == backend && types.contains(&sql_type));
-    if decoded {
+    if is_decoded(backend, sql_type) {
         return Ok(());
     }
     Err(ScytheError::new(
@@ -73,6 +90,83 @@ pub(crate) fn reject_undecodable(column: &AnalyzedColumn, manifest: &BackendMani
             name = column.name,
         ),
     ))
+}
+
+/// An error when the server types `param` as an internal type that the backend of `manifest`
+/// cannot bind.
+pub(crate) fn reject_unbindable(param: &AnalyzedParam, manifest: &BackendManifest) -> Result<(), ScytheError> {
+    let Some(sql_type) = param.sql_type.as_deref() else {
+        return Ok(());
+    };
+    let backend = manifest.backend.name.as_str();
+    if binds(backend, sql_type) {
+        return Ok(());
+    }
+    Err(ScytheError::new(
+        ErrorCode::UnresolvedType,
+        format!(
+            "parameter \"{name}\" has the PostgreSQL internal type {sql_type}, which the {backend} backend cannot \
+             bind: cast it in the query, e.g. {hint}",
+            name = param.name,
+            hint = parameter_cast(param.position, sql_type),
+        ),
+    ))
+}
+
+/// The cast that makes the server read parameter `position` as a type every driver binds.
+fn parameter_cast(position: i64, sql_type: &str) -> String {
+    let (element, array) = sql_type
+        .strip_suffix("[]")
+        .map_or((sql_type, ""), |element| (element, "[]"));
+    match element {
+        "\"char\"" => format!("${position}::text{array}"),
+        "oid" => format!("${position}::bigint{array}::oid{array}"),
+        _ => format!("${position}::text{array}::{sql_type}"),
+    }
+}
+
+/// Whether the generated code of `backend` binds a parameter of the object identifier type or
+/// `"char"` that `sql_type` is, or is an array of. A backend not named here binds none.
+///
+/// Each arm was measured by running generated code against PostgreSQL 19: every scalar, and the
+/// `oid`, `regclass` and `"char"` arrays.
+/// Binding is not decoding: most of these drivers bind an `oid` they cannot return as an `int64`.
+///
+/// - `rust-sqlx` does not compile (`expected Oid, found i64`) and `rust-tokio-postgres` fails with
+///   `WrongType`: both check the Rust type against the server's parameter type.
+/// - `python-asyncpg` binds an `int` to `oid`, but wants a `str` for `reg*` and `bytes` for
+///   `"char"`.
+/// - Postgrex has no extension for `regnamespace`, `regrole` or `regcollation`.
+///
+/// `java-jdbc`, `java-r2dbc`, the Kotlin backends, `ruby-pg` and `php-pdo` cannot bind a list of
+/// any type, `bigint[]` included, so an array is not refused here as an internal type.
+fn binds(backend: &str, sql_type: &str) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    match backend {
+        "python-asyncpg" => element == "oid",
+        "elixir-ecto" | "elixir-postgrex" => !matches!(element, "regnamespace" | "regrole" | "regcollation"),
+        "csharp-npgsql"
+        | "go-pgx"
+        | "java-jdbc"
+        | "java-r2dbc"
+        | "kotlin-exposed"
+        | "kotlin-jdbc"
+        | "kotlin-r2dbc"
+        | "php-amphp"
+        | "php-pdo"
+        | "python-psycopg3"
+        | "ruby-pg"
+        | "typescript-kysely"
+        | "typescript-pg"
+        | "typescript-postgres" => true,
+        _ => false,
+    }
+}
+
+fn is_decoded(backend: &str, sql_type: &str) -> bool {
+    DECODED_BY
+        .iter()
+        .any(|(name, types)| *name == backend && types.contains(&sql_type))
 }
 
 #[cfg(test)]

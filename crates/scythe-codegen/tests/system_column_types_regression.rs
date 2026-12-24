@@ -132,3 +132,116 @@ fn a_backend_rejects_the_system_types_it_does_not_decode() {
         );
     }
 }
+
+#[test]
+fn an_internal_catalog_column_asks_for_a_cast() {
+    let cases = [
+        ("SELECT relkind FROM pg_class;", "relkind::text"),
+        ("SELECT oid FROM pg_class;", "oid::bigint"),
+        ("SELECT proargtypes FROM pg_proc;", "proargtypes::oid[]::bigint[]"),
+        ("SELECT tgqual FROM pg_trigger;", "tgqual::text"),
+        ("SELECT to_regclass('docs') AS rel;", "rel::bigint"),
+        ("SELECT 'docs'::regclass AS rel;", "rel::bigint"),
+    ];
+    for (select, cast) in cases {
+        let err = generated("rust-sqlx", select).expect_err(select);
+        assert_eq!(err.code, ErrorCode::UnresolvedType, "{select}: {err}");
+        assert!(err.message.ends_with(&format!("e.g. {cast}")), "{select}: {err}");
+    }
+}
+
+#[test]
+fn readable_catalog_columns_generate_for_every_backend() {
+    let select = "SELECT c.relname, c.relnatts, c.relkind::text AS relkind, c.oid::bigint AS id, t.table_name \
+                  FROM pg_class c JOIN information_schema.tables t ON t.table_name = c.relname;";
+    for backend in postgresql_backends() {
+        generated(&backend, select).unwrap_or_else(|err| panic!("{backend}: {err}"));
+    }
+}
+
+#[test]
+fn an_internal_type_parameter_asks_for_a_cast() {
+    let cases = [
+        ("SELECT relname FROM pg_class WHERE oid = $1;", "$1::bigint::oid"),
+        ("SELECT pg_relation_size($1) AS size;", "$1::text::regclass"),
+        (
+            "SELECT proname FROM pg_proc WHERE oid = ANY($1);",
+            "$1::bigint[]::oid[]",
+        ),
+        ("SELECT relname FROM pg_class WHERE relkind = $1;", "$1::text"),
+    ];
+    for (select, cast) in cases {
+        let err = generated("rust-sqlx", select).expect_err(select);
+        assert_eq!(err.code, ErrorCode::UnresolvedType, "{select}: {err}");
+        assert!(err.message.ends_with(&format!("e.g. {cast}")), "{select}: {err}");
+        for backend in postgresql_backends() {
+            let fixed = select.replace("$1", cast);
+            generated(&backend, &fixed).unwrap_or_else(|err| panic!("{backend}: {fixed}: {err}"));
+        }
+    }
+}
+
+const OBJECT_IDENTIFIERS: [&str; 10] = [
+    "oid",
+    "regclass",
+    "regproc",
+    "regprocedure",
+    "regoper",
+    "regoperator",
+    "regtype",
+    "regnamespace",
+    "regrole",
+    "regcollation",
+];
+
+/// Whether the generated code of `backend` binds a parameter of `element`, as measured by
+/// running it against a PostgreSQL server.
+fn binds(backend: &str, element: &str) -> bool {
+    match backend {
+        "rust-sqlx" | "rust-tokio-postgres" => false,
+        "python-asyncpg" => element == "oid",
+        "elixir-ecto" | "elixir-postgrex" => !["regnamespace", "regrole", "regcollation"].contains(&element),
+        _ => true,
+    }
+}
+
+#[test]
+fn a_parameter_is_rejected_exactly_where_the_driver_cannot_bind_it() {
+    let mut queries: Vec<(String, &str)> = OBJECT_IDENTIFIERS
+        .iter()
+        .flat_map(|element| {
+            [
+                (format!("SELECT v FROM docs WHERE tableoid = $1::{element};"), *element),
+                (
+                    format!("SELECT v FROM docs WHERE tableoid = ANY($1::{element}[]);"),
+                    *element,
+                ),
+            ]
+        })
+        .collect();
+    for select in [
+        "SELECT relname FROM pg_class WHERE relkind = $1;",
+        "SELECT relname FROM pg_class WHERE relkind = ANY($1);",
+    ] {
+        queries.push((select.to_string(), "\"char\""));
+    }
+
+    let mut backends = postgresql_backends();
+    backends.extend(["javascript-pg", "javascript-postgres"].map(String::from));
+    for backend in &backends {
+        for (select, element) in &queries {
+            let result = generated(backend, select);
+            assert_eq!(
+                result.is_ok(),
+                binds(&backend.replace("javascript-", "typescript-"), element),
+                "{backend}: {select}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_char_array_column_asks_for_a_cast() {
+    let err = generated("rust-sqlx", "SELECT proargmodes FROM pg_proc;").expect_err("proargmodes");
+    assert!(err.message.ends_with("e.g. proargmodes::text[]"), "{err}");
+}

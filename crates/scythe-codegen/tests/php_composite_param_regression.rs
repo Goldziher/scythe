@@ -31,6 +31,7 @@ fn query(command: QueryCommand) -> AnalyzedQuery {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     })

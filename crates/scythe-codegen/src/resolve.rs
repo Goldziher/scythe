@@ -7,7 +7,7 @@ use scythe_core::errors::{ErrorCode, ScytheError};
 
 use crate::backend_trait::{ResolvedColumn, ResolvedParam};
 use crate::overrides::{TypeOverride, find_override};
-use crate::system_types::reject_undecodable;
+use crate::system_types::{reject_unbindable, reject_undecodable};
 
 /// Resolve analyzed columns into resolved columns using a backend manifest.
 ///
@@ -125,6 +125,9 @@ pub fn resolve_params(
             };
             let effective_neutral_type =
                 find_override(overrides, &column_match, &param.neutral_type).unwrap_or(&param.neutral_type);
+            if *effective_neutral_type == param.neutral_type {
+                reject_unbindable(param, manifest)?;
+            }
 
             let (full_type, lang_type) = resolve_param_type_pair(effective_neutral_type, manifest, param.nullable)
                 .map(|(f, l)| (f.into_owned(), l.into_owned()))
@@ -425,6 +428,7 @@ mod tests {
             nullable: false,
             position,
             source_relation: None,
+            sql_type: None,
         }
     }
 
@@ -439,6 +443,7 @@ mod tests {
             nullable: false,
             position,
             source_relation: Some(relation.to_string()),
+            sql_type: None,
         }
     }
 

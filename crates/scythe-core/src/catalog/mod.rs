@@ -3,6 +3,7 @@ mod dependencies;
 mod fingerprint;
 mod functions;
 mod identity;
+mod pg_catalog;
 mod schemas;
 mod search_path;
 pub(crate) mod type_normalizer;
@@ -42,6 +43,7 @@ pub use builder::{
     DomainDefinition, EnumDefinition, FunctionArgumentDefinition, FunctionDefinition, FunctionResultColumnDefinition,
     FunctionReturnDefinition, GeneratedColumnKind, RelationDefinition, RelationKind,
 };
+pub use pg_catalog::system_relation_names;
 
 #[derive(Debug)]
 pub struct Catalog {
@@ -534,7 +536,17 @@ impl Catalog {
     }
 
     pub fn get_table(&self, name: &str) -> Option<&Table> {
-        lookup_qualified(&self.tables, name, self.scope())
+        lookup_qualified(&self.tables, name, self.scope()).or_else(|| {
+            self.has_postgresql_system_catalog()
+                .then(|| pg_catalog::builtin_relation(name))
+                .flatten()
+        })
+    }
+
+    /// Whether the engine has PostgreSQL's system catalog and functions. DuckDB and Redshift parse as
+    /// PostgreSQL but have their own.
+    pub(crate) fn has_postgresql_system_catalog(&self) -> bool {
+        self.dialect == SqlDialect::PostgreSQL && self.engine().is_none_or(crate::dialect::is_postgresql_engine)
     }
 
     /// The columns that together identify at most one row of the base table

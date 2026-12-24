@@ -354,8 +354,9 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
         }
     };
 
+    // Without it the analyzer takes every engine of the PostgreSQL dialect for PostgreSQL itself.
     Ok(LoadedCatalog {
-        catalog,
+        catalog: catalog.with_engine(request.engine),
         schema_contents,
     })
 }
