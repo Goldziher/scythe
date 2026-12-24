@@ -33,7 +33,7 @@ use super::model::{
 const SNAPSHOT_CHECK_ID: &str = "snapshot";
 
 // Restricts a query that joins `pg_namespace n` to schemas a user can own.
-const USER_SCHEMA: &str = "left(n.nspname::text, 3) <> 'pg_' AND n.nspname <> 'information_schema'";
+pub(crate) const USER_SCHEMA: &str = "left(n.nspname::text, 3) <> 'pg_' AND n.nspname <> 'information_schema'";
 
 // `schema`, `name` and `sql_name` of the relation `c` in schema `n`.
 const RELATION_NAME: &str = "n.nspname::text AS schema, c.relname::text AS name, \
@@ -48,14 +48,14 @@ const TABLE_KINDS: &str = "'r', 'p', 'f'";
 const MULTIRANGE_VERSION: i32 = 140_000;
 
 // Starts the transaction every query of a snapshot runs in.
-const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog";
+pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog";
 
 // The suffix `pg_get_constraintdef` gives a constraint that is not valid.
-const NOT_VALID: &str = " NOT VALID";
+pub(crate) const NOT_VALID: &str = " NOT VALID";
 
 // A clause that is true unless the object `oid` of system catalog `class` is a
 // member of an extension.
-fn not_extension_member(class: &str, oid: &str) -> String {
+pub(crate) fn not_extension_member(class: &str, oid: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM pg_depend ext WHERE ext.classid = '{class}'::regclass \
          AND ext.objid = {oid} AND ext.deptype = 'e')"
@@ -63,13 +63,13 @@ fn not_extension_member(class: &str, oid: &str) -> String {
 }
 
 // `quote_ident(schema) || '.' || quote_ident(name)`.
-fn qualified_sql(schema: &str, name: &str) -> String {
+pub(crate) fn qualified_sql(schema: &str, name: &str) -> String {
     format!("quote_ident({schema}) || '.' || quote_ident({name})")
 }
 
 // A scalar subquery for the collation `collation` as `schema.name`, or NULL
 // when it is `default_collation`, the one the type brings with it.
-fn collation_name(collation: &str, default_collation: &str) -> String {
+pub(crate) fn collation_name(collation: &str, default_collation: &str) -> String {
     format!(
         "(SELECT {} FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace \
          WHERE co.oid = {collation} AND {collation} <> {default_collation})",
@@ -79,7 +79,7 @@ fn collation_name(collation: &str, default_collation: &str) -> String {
 
 // A scalar subquery for the function `function` as `schema.name`, or NULL
 // when there is none.
-fn function_name(function: &str) -> String {
+pub(crate) fn function_name(function: &str) -> String {
     format!(
         "(SELECT {} FROM pg_proc fp JOIN pg_namespace fns ON fns.oid = fp.pronamespace \
          WHERE fp.oid = {function}::oid)",
@@ -714,7 +714,7 @@ fn table_members(rows: &[Row]) -> Vec<TableMember> {
 }
 
 // `definition` without the `ONLY` of `CREATE INDEX name ON ONLY table`.
-fn index_definition(definition: String, index_sql: &str, unique: bool) -> String {
+pub(crate) fn index_definition(definition: String, index_sql: &str, unique: bool) -> String {
     let unique = if unique { "UNIQUE " } else { "" };
     let with_only = format!("CREATE {unique}INDEX {index_sql} ON ONLY ");
     match definition.strip_prefix(&with_only) {
@@ -747,7 +747,7 @@ async fn fetch_views(client: &Client) -> Result<Vec<View>, InspectError> {
 }
 
 // `pg_get_viewdef` ends its query with `;`, which the renderer adds back.
-fn view_query(definition: &str) -> String {
+pub(crate) fn view_query(definition: &str) -> String {
     definition.trim().trim_end_matches(';').trim_end().to_string()
 }
 

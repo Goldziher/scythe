@@ -1,17 +1,18 @@
-//! Read the catalog objects `schema_diff` leaves out from a live PostgreSQL.
+//! Read the schema objects of a live PostgreSQL database into one model.
 //!
-//! [`schema_diff`](crate::schema_diff) describes tables, columns and types, which
-//! is what code generation needs. A desired-state plan also has to see what
-//! security and behaviour hang off them: policies and `FORCE ROW LEVEL
-//! SECURITY`, functions with their `SECURITY DEFINER`, `search_path` and owner,
-//! triggers, extensions and, when asked for, grants. [`introspect_objects`]
-//! reads those into an [`ObjectCatalog`].
+//! [`schema_diff`](crate::schema_diff) describes tables, columns and types as
+//! far as code generation needs them. A desired-state plan has to reproduce a
+//! schema, so [`introspect_objects`] reads everything it manages into an
+//! [`ObjectCatalog`]: the relational objects, the security and behaviour that
+//! hang off them (row-level security, policies, functions, triggers,
+//! ownership and, when asked for, privileges), the dependencies between them
+//! and what it found but cannot describe.
 //!
 //! The read shares `snapshot`'s conventions: one `REPEATABLE READ`, read-only
-//! transaction with `search_path = pg_catalog`, so names are schema qualified and
-//! deparsed expressions do not depend on the role, and objects an extension
-//! owns are left out. Output is sorted, so an unchanged database always reads
-//! the same.
+//! transaction with `search_path = pg_catalog`, so names are schema qualified,
+//! and fixed formatting settings, so deparsed expressions do not depend on the
+//! role. Objects an extension owns are left out. Output is sorted, so an
+//! unchanged database always reads the same.
 
 mod fetch;
 mod model;
@@ -21,18 +22,22 @@ use tokio_postgres::Client;
 use crate::error::InspectError;
 
 pub use model::{
-    ExtensionObject, FunctionObject, GrantObject, GrantTarget, ObjectCatalog, PolicyCommand, PolicyObject, RoutineKind,
-    TableSecurity, TriggerObject, TriggerState,
+    ColumnObject, ColumnReference, CompositeAttribute, ConstraintObject, ConstraintType, DependencyEdge, DomainCheck,
+    ExtensionObject, FunctionObject, GeneratedColumn, GrantObject, GrantTarget, IdentityColumn, IndexObject,
+    ObjectCatalog, ObjectKind, ObjectRef, PartitionOf, PolicyCommand, PolicyObject, QualifiedName, RoutineKind,
+    SchemaObject, SequenceObject, SequenceSettings, TableObject, TableSecurity, TriggerObject, TriggerState,
+    TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
 };
 
 /// What to read.
 #[derive(Debug, Clone, Default)]
 pub struct IntrospectOptions {
     /// Schemas to read; empty means every user schema. An extension belongs to
-    /// the schema it is installed in.
+    /// the schema it is installed in. Unsupported objects that belong to the
+    /// database rather than a schema are reported either way.
     pub schemas: Vec<String>,
-    /// Also read explicit grants. Off by default: privileges are managed
-    /// outside the schema files in many deployments.
+    /// Also read privileges. Off by default: they are managed outside the
+    /// schema files in many deployments. Owners are always read.
     pub grants: bool,
 }
 
