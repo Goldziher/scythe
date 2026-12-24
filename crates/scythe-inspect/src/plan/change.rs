@@ -3,8 +3,9 @@
 use serde::Serialize;
 
 use crate::objects::{
-    ColumnObject, ConstraintObject, ExtensionObject, FunctionObject, GrantObject, IndexObject, ObjectRef, PolicyObject,
-    SchemaObject, SequenceObject, TableObject, TableSecurity, TriggerObject, TypeObject, UnsupportedObject, ViewObject,
+    ColumnObject, CommentObject, ConstraintObject, ExtensionObject, FunctionObject, GrantObject, IndexObject,
+    ObjectRef, PolicyObject, SchemaObject, SequenceObject, TableObject, TableSecurity, TriggerObject, TypeObject,
+    UnsupportedObject, ViewObject,
 };
 
 /// What [`super::diff`] found.
@@ -33,6 +34,9 @@ pub enum Operation {
     Create,
     /// Changed in place.
     Alter,
+    /// Dropped and then created again, in that order, because the server cannot
+    /// replace it in place.
+    Recreate,
     /// The definition has to be issued again: `CREATE OR REPLACE` where the
     /// server allows it for this difference, otherwise a drop and a create.
     Replace,
@@ -63,6 +67,10 @@ pub struct Sides<T> {
 /// Which part of an object a [`Change`] is about.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "facet", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a diff holds few changes, and boxing would burden every match on them"
+)]
 pub enum ChangeDetail {
     Schema(Sides<SchemaObject>),
     Extension(Sides<ExtensionObject>),
@@ -89,4 +97,9 @@ pub enum ChangeDetail {
     /// One privilege of one grantee: a create is a `GRANT`, a drop a `REVOKE`
     /// and an alter a change of the grant option.
     Grant(Sides<GrantObject>),
+    /// A default privilege the object's owner does not have: a create is a
+    /// `REVOKE` from the owner and a drop grants it back.
+    OwnerRevocation(Sides<GrantObject>),
+    /// The `COMMENT ON` text.
+    Comment(Sides<CommentObject>),
 }

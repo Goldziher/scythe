@@ -44,11 +44,52 @@ pub struct ObjectCatalog {
     /// Privileges held by anyone but the owner. Empty unless grants were asked
     /// for.
     pub grants: Vec<GrantObject>,
+    /// Default privileges the owner of an object no longer holds. Empty unless
+    /// grants were asked for.
+    pub owner_revocations: Vec<GrantObject>,
+    /// What can be changed on the objects an extension owns. Both sides of a
+    /// comparison have the extension's own, so only a difference matters.
+    pub extension_state: Vec<ExtensionState>,
+    /// `COMMENT ON` texts, by object.
+    pub comments: Vec<CommentObject>,
     /// Which objects need which others to exist first.
     pub dependencies: Vec<DependencyEdge>,
     /// Objects found that the model cannot describe, by kind, schema and name.
     /// A planner reports these rather than ignoring them.
     pub unsupported: Vec<UnsupportedObject>,
+}
+
+/// Who a policy or a privilege applies to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grantee {
+    /// The `PUBLIC` keyword, every role. A role may itself be named `PUBLIC`.
+    Public,
+    Role(String),
+}
+
+/// A comment. A column comment has kind [`ObjectKind::Column`], on a table or a
+/// view; comments on a composite type's attribute or a domain's constraint have
+/// kind [`ObjectKind::Type`] with the attribute or constraint as the member.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct CommentObject {
+    pub object: ObjectRef,
+    pub text: String,
+}
+
+/// Something of an object an extension owns that a user can change.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ExtensionState {
+    /// The extension that owns the object.
+    pub extension: String,
+    pub schema: String,
+    /// The table, view or function.
+    pub name: String,
+    /// `column`, `constraint`, `index`, `function`, `owner` or `comment`.
+    pub kind: String,
+    /// The column, constraint or index name, or a function's signature.
+    pub member: String,
+    pub definition: String,
 }
 
 /// A schema.
@@ -209,6 +250,14 @@ pub struct ColumnObject {
     pub default: Option<String>,
     pub generated: Option<GeneratedColumn>,
     pub identity: Option<IdentityColumn>,
+    /// `SET STATISTICS`, when set.
+    pub statistics: Option<i32>,
+    /// `SET STORAGE`, when it is not the type's own.
+    pub storage: Option<String>,
+    /// `SET COMPRESSION`, when set. PostgreSQL 14 and later.
+    pub compression: Option<String>,
+    /// Attribute options such as `n_distinct`, sorted.
+    pub options: Vec<String>,
 }
 
 /// The kind of a table constraint.
@@ -292,8 +341,8 @@ pub struct ObjectRef {
     pub schema: String,
     /// The object, or the table a column, constraint, policy or trigger is on.
     pub name: String,
-    /// The column, constraint, policy or trigger name, or a function's argument
-    /// signature; empty otherwise.
+    /// The column, constraint, policy or trigger name, or a function's
+    /// [`FunctionObject::signature`]; empty otherwise.
     pub member: String,
 }
 
@@ -353,8 +402,8 @@ pub struct PolicyObject {
     /// `PERMISSIVE` (the default) or, when false, `RESTRICTIVE`.
     pub permissive: bool,
     pub command: PolicyCommand,
-    /// Roles the policy applies to, sorted; `PUBLIC` stands for every role.
-    pub roles: Vec<String>,
+    /// Who the policy applies to, sorted.
+    pub roles: Vec<Grantee>,
     /// The `USING` expression as the server deparses it.
     pub using: Option<String>,
     /// The `WITH CHECK` expression as the server deparses it.
@@ -374,12 +423,16 @@ pub enum RoutineKind {
 pub struct FunctionObject {
     pub schema: String,
     pub name: String,
-    /// `pg_get_function_identity_arguments`: what tells overloads apart.
-    pub arguments: String,
-    /// The input argument types alone, which is how the server tells overloads
-    /// apart: two functions that differ only in parameter names have one
-    /// signature.
+    /// The input argument types, which alone identify a function: `integer,
+    /// text`.
     pub signature: String,
+    /// The whole argument list, with names, modes (`OUT`, `VARIADIC`) and
+    /// defaults. A change to a name or an `OUT` argument, or a removed default,
+    /// needs a drop and a create.
+    pub arguments: String,
+    /// The return type, `None` for a procedure. Changing it needs a drop and a
+    /// create.
+    pub returns: Option<String>,
     pub kind: RoutineKind,
     pub owner: String,
     pub language: String,
@@ -387,7 +440,8 @@ pub struct FunctionObject {
     pub security_definer: bool,
     /// Per-function settings (`proconfig`), sorted, e.g. `search_path=pg_catalog, public`.
     pub config: Vec<String>,
-    /// `pg_get_functiondef`, trimmed: the full `CREATE OR REPLACE` statement.
+    /// `pg_get_functiondef`, trimmed, with its `SET` clauses in a fixed order:
+    /// the full `CREATE OR REPLACE` statement.
     pub definition: String,
 }
 
@@ -430,19 +484,20 @@ pub enum GrantTarget {
 
 /// One privilege of one grantee on one object, the built-in default ones
 /// included (`EXECUTE` on a function for `PUBLIC`), so that revoking one shows
-/// as a difference. Privileges of the owner are left out.
+/// as a difference. Privileges of the owner are left out; those it has given up
+/// are in [`ObjectCatalog::owner_revocations`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct GrantObject {
     pub target: GrantTarget,
     pub schema: String,
     /// The object; for a schema, its name again.
     pub name: String,
-    /// The argument signature of a routine, empty for everything else.
-    pub arguments: String,
+    /// The [`FunctionObject::signature`] of a routine, empty for everything
+    /// else.
+    pub signature: String,
     /// The column of a column privilege, empty for everything else.
     pub column: String,
-    /// A role name, or `PUBLIC`.
-    pub grantee: String,
+    pub grantee: Grantee,
     pub privilege: String,
     pub grantable: bool,
 }
@@ -463,6 +518,9 @@ impl ObjectCatalog {
         self.triggers.sort();
         self.policies.sort();
         self.grants.sort();
+        self.owner_revocations.sort();
+        self.extension_state.sort();
+        self.comments.sort();
         self.dependencies.sort();
         self.dependencies.dedup();
         self.unsupported.sort();

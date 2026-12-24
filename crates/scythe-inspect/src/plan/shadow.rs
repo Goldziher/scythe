@@ -1,15 +1,17 @@
 //! The shadow database: create it, run the schema files in it, read it, drop it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use scythe_core::SqlDialect;
 use scythe_core::sql_split::{SqlStatementSpan, split_sql_statements};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::error::InspectError;
-use crate::objects::{IntrospectOptions, ObjectCatalog, introspect_side};
+use crate::objects::{Grantee, IntrospectOptions, ObjectCatalog, introspect_side};
 use crate::postgres::PgConnectError;
 use crate::postgres::connection::connect_database;
 
@@ -119,13 +121,47 @@ fn shadow_name() -> String {
     )
 }
 
-/// What tells one server from another: a replica shares its primary's.
-pub(super) async fn system_identifier(client: &Client) -> Result<String, InspectError> {
-    let row = client
+/// The server a connection reaches, to tell the target from another.
+#[derive(Debug)]
+pub(super) struct ServerIdentity {
+    // `None` when the role may not read it. A replica shares its primary's.
+    system_identifier: Option<String>,
+    // Empty over a Unix socket.
+    address: String,
+}
+
+impl ServerIdentity {
+    // Unknown identifiers leave the address, and two sockets count as one.
+    fn may_be(&self, other: &Self) -> bool {
+        match (&self.system_identifier, &other.system_identifier) {
+            (Some(one), Some(another)) => one == another,
+            _ => self.address == other.address,
+        }
+    }
+}
+
+pub(super) async fn identity(client: &Client) -> Result<ServerIdentity, InspectError> {
+    let failed = |error| query_error("shadow/server", error);
+    let system_identifier = match client
         .query_one("SELECT system_identifier::text FROM pg_control_system()", &[])
         .await
-        .map_err(|error| query_error("shadow/server", error))?;
-    Ok(row.get(0))
+    {
+        Ok(row) => Some(row.get(0)),
+        Err(error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => None,
+        Err(error) => return Err(failed(error)),
+    };
+    let address = client
+        .query_one(
+            "SELECT concat(host(inet_server_addr()), ':', inet_server_port()::text)",
+            &[],
+        )
+        .await
+        .map_err(failed)?
+        .get(0);
+    Ok(ServerIdentity {
+        system_identifier,
+        address,
+    })
 }
 
 fn query_error(step: &str, error: tokio_postgres::Error) -> InspectError {
@@ -136,30 +172,132 @@ fn query_error(step: &str, error: tokio_postgres::Error) -> InspectError {
     }
 }
 
-// The role the files would run as must not be able to change the cluster, by
-// itself or by `SET ROLE` to a role it is a member of.
-async fn check_unprivileged(client: &Client) -> Result<(), InspectError> {
-    let sql = "SELECT current_user::text, EXISTS (SELECT 1 FROM pg_roles r \
-               WHERE (r.rolsuper OR r.rolcreaterole) AND pg_has_role(session_user, r.oid, 'MEMBER'))";
+// The role the files run as on the target server must not be able to change the
+// cluster: it has to be the session's own, without a privileged attribute, and a
+// member of no role, which `SET ROLE` and `ADMIN OPTION` both need.
+async fn dedicated_role(client: &Client) -> Result<String, InspectError> {
+    let sql = "SELECT current_user::text, current_user <> session_user OR r.rolsuper OR r.rolcreaterole \
+               OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls \
+               OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid) \
+               FROM pg_roles r WHERE r.rolname = current_user";
     let row = client
         .query_one(sql, &[])
         .await
         .map_err(|error| query_error("shadow/role", error))?;
+    let role: String = row.get(0);
     if row.get(1) {
-        return Err(InspectError::ShadowRolePrivileged { role: row.get(0) });
+        return Err(InspectError::ShadowRolePrivileged { role });
+    }
+    Ok(role)
+}
+
+fn quoted(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+/// The roles that own, are granted or are named by a policy in `catalog`, other
+/// than the server's own `pg_` roles.
+pub(super) fn named_roles(catalog: &ObjectCatalog) -> BTreeSet<String> {
+    let owners = catalog
+        .schemas
+        .iter()
+        .map(|o| &o.owner)
+        .chain(catalog.types.iter().map(|o| &o.owner))
+        .chain(catalog.sequences.iter().map(|o| &o.owner))
+        .chain(catalog.tables.iter().map(|o| &o.owner))
+        .chain(catalog.views.iter().map(|o| &o.owner))
+        .chain(catalog.functions.iter().map(|o| &o.owner));
+    let grantees = catalog
+        .grants
+        .iter()
+        .chain(&catalog.owner_revocations)
+        .map(|g| &g.grantee)
+        .chain(catalog.policies.iter().flat_map(|p| &p.roles))
+        .filter_map(|grantee| match grantee {
+            Grantee::Role(role) => Some(role),
+            Grantee::Public => None,
+        });
+    owners
+        .chain(grantees)
+        .filter(|role| !role.starts_with("pg_"))
+        .cloned()
+        .collect()
+}
+
+// The schema files name the roles the live database uses, which a server of its
+// own does not have. They cannot log in.
+async fn create_roles(admin: &Client, roles: &BTreeSet<String>) -> Result<(), InspectError> {
+    for role in roles {
+        let found = admin
+            .query_opt("SELECT 1 FROM pg_roles WHERE rolname::text = $1", &[role])
+            .await
+            .map_err(|error| query_error("shadow/roles", error))?;
+        if found.is_some() {
+            continue;
+        }
+        let created = admin
+            .batch_execute(&format!("CREATE ROLE {} NOLOGIN", quoted(role)))
+            .await;
+        // Another comparison may have created it in between.
+        if let Err(error) = created
+            && !matches!(
+                error.code(),
+                Some(&SqlState::DUPLICATE_OBJECT | &SqlState::UNIQUE_VIOLATION)
+            )
+        {
+            return Err(query_error("shadow/roles", error));
+        }
     }
     Ok(())
 }
 
+/// What of the target a shadow database is prepared with.
+pub(super) struct Target {
+    pub(super) url: String,
+    pub(super) identity: ServerIdentity,
+    pub(super) roles: BTreeSet<String>,
+}
+
+// Where to create the database and as whom to run the files.
+struct Plan {
+    admin: Client,
+    run_url: String,
+    owner: Option<String>,
+}
+
+async fn prepare(shadow: ShadowServer, target: &Target) -> Result<Plan, InspectError> {
+    match shadow {
+        ShadowServer::Separate(url) => {
+            let admin = connect(&url).await?;
+            if identity(&admin).await?.may_be(&target.identity) {
+                return Err(InspectError::ShadowOnTargetServer);
+            }
+            create_roles(&admin, &target.roles).await?;
+            Ok(Plan {
+                admin,
+                run_url: url,
+                owner: None,
+            })
+        }
+        ShadowServer::SameServer(run_url) => {
+            let owner = dedicated_role(&connect(&run_url).await?).await?;
+            Ok(Plan {
+                admin: connect(&target.url).await?,
+                run_url,
+                owner: Some(owner),
+            })
+        }
+    }
+}
+
 /// Run `scripts` in a new database on the server `shadow` names and read it,
-/// after checking that the files may run there. `target` is the system
-/// identifier of the target server.
+/// after checking that the files may run there.
 ///
 /// The work runs on its own tasks, so that neither a dropped caller nor a panic
 /// while the database exists skips the drop.
 pub(super) async fn materialise(
     shadow: ShadowServer,
-    target: String,
+    target: Target,
     scripts: Vec<Script>,
     options: IntrospectOptions,
 ) -> Result<ObjectCatalog, InspectError> {
@@ -176,20 +314,11 @@ fn joined<T>(result: Result<Result<T, InspectError>, tokio::task::JoinError>) ->
 
 async fn lifecycle(
     shadow: ShadowServer,
-    target: String,
+    target: Target,
     scripts: Vec<Script>,
     options: IntrospectOptions,
 ) -> Result<ObjectCatalog, InspectError> {
-    let (ShadowServer::Separate(url) | ShadowServer::SameServer(url)) = &shadow;
-    let url = url.clone();
-    let admin = connect(&url).await?;
-    match shadow {
-        ShadowServer::Separate(_) if system_identifier(&admin).await? == target => {
-            return Err(InspectError::ShadowOnTargetServer);
-        }
-        ShadowServer::Separate(_) => {}
-        ShadowServer::SameServer(_) => check_unprivileged(&admin).await?,
-    }
+    let Plan { admin, run_url, owner } = prepare(shadow, &target).await?;
     let database = shadow_name();
     let failed = |operation, source: tokio_postgres::Error| InspectError::ShadowDatabase {
         operation,
@@ -197,10 +326,13 @@ async fn lifecycle(
         source: Box::new(source),
     };
     admin
-        .batch_execute(&format!("CREATE DATABASE {database} TEMPLATE template0"))
+        .batch_execute(&format!(
+            "CREATE DATABASE {database} TEMPLATE template0{}",
+            owner.map_or_else(String::new, |role| format!(" OWNER {}", quoted(&role)))
+        ))
         .await
         .map_err(|error| failed("create", error))?;
-    let built = joined(tokio::spawn(build(url, database.clone(), scripts, options)).await);
+    let built = joined(tokio::spawn(build(run_url, database.clone(), scripts, options)).await);
     let dropped = drop_database(&admin, &database).await;
     match (built, dropped) {
         (built, Ok(())) => built,
@@ -246,7 +378,7 @@ async fn build(
     }
     // A second session, so that no setting the files made affects the read.
     let reader = connect_shadow(&url, &database).await?;
-    introspect_side(&reader, &options, false).await
+    introspect_side(&reader, &options).await
 }
 
 async fn connect_shadow(url: &str, database: &str) -> Result<Client, InspectError> {

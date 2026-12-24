@@ -238,8 +238,27 @@ fn column_change(live: &ColumnObject, desired: &ColumnObject) -> Option<Operatio
 type Tables<'a> = BTreeMap<(String, String), &'a TableObject>;
 
 // What a partition can set on a column apart from its parent.
-fn settings(column: &ColumnObject) -> (bool, Option<&str>, Option<&GeneratedColumn>) {
-    (column.not_null, column.default.as_deref(), column.generated.as_ref())
+#[derive(PartialEq)]
+struct Settings<'a> {
+    not_null: bool,
+    default: Option<&'a str>,
+    generated: Option<&'a GeneratedColumn>,
+    statistics: Option<i32>,
+    storage: Option<&'a str>,
+    compression: Option<&'a str>,
+    options: &'a [String],
+}
+
+fn settings(column: &ColumnObject) -> Settings<'_> {
+    Settings {
+        not_null: column.not_null,
+        default: column.default.as_deref(),
+        generated: column.generated.as_ref(),
+        statistics: column.statistics,
+        storage: column.storage.as_deref(),
+        compression: column.compression.as_deref(),
+        options: &column.options,
+    }
 }
 
 fn find<'a>(table: Option<&'a TableObject>, name: &str) -> Option<&'a ColumnObject> {
@@ -254,9 +273,11 @@ fn parent<'a>(table: &TableObject, tables: &Tables<'a>) -> Option<&'a TableObjec
 // Whether the partition's column differs from its parent's. Without the parent,
 // any setting counts.
 fn overridden(column: &ColumnObject, parent: Option<&TableObject>) -> bool {
-    find(parent, &column.name).map_or(settings(column) != (false, None, None), |inherited| {
-        settings(inherited) != settings(column)
-    })
+    let own = settings(column);
+    find(parent, &column.name).map_or_else(
+        || own.not_null || own.default.is_some() || own.generated.is_some(),
+        |inherited| settings(inherited) != own,
+    )
 }
 
 // A partition gets its columns, and every change the parent's undergo, from its

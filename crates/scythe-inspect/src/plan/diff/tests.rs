@@ -3,9 +3,10 @@
 use super::*;
 use crate::objects::UnsupportedObject;
 use crate::objects::{
-    ColumnObject, ConstraintObject, ConstraintType, ExtensionObject, FunctionObject, GeneratedColumn, GrantObject,
-    GrantTarget, IdentityColumn, IndexObject, PartitionOf, PolicyCommand, PolicyObject, QualifiedName, RoutineKind,
-    SequenceObject, SequenceSettings, TableObject, TableSecurity, TypeDefinition, TypeObject, ViewObject,
+    ColumnObject, CommentObject, ConstraintObject, ConstraintType, ExtensionObject, ExtensionState, FunctionObject,
+    GeneratedColumn, GrantObject, GrantTarget, Grantee, IdentityColumn, IndexObject, PartitionOf, PolicyCommand,
+    PolicyObject, QualifiedName, RoutineKind, SequenceObject, SequenceSettings, TableObject, TableSecurity,
+    TypeDefinition, TypeObject, ViewObject,
 };
 
 fn unsupported(kind: &str, schema: &str, name: String) -> UnsupportedObject {
@@ -32,6 +33,10 @@ fn column(name: &str) -> ColumnObject {
         default: None,
         generated: None,
         identity: None,
+        statistics: None,
+        storage: None,
+        compression: None,
+        options: Vec::new(),
     }
 }
 
@@ -67,6 +72,7 @@ fn function(arguments: &str, body: &str) -> FunctionObject {
         name: "f".into(),
         arguments: arguments.into(),
         signature: "integer".into(),
+        returns: Some("text".into()),
         kind: RoutineKind::Function,
         owner: "owner".into(),
         language: "sql".into(),
@@ -81,9 +87,9 @@ fn grant(target: GrantTarget, name: &str, grantee: &str) -> GrantObject {
         target,
         schema: "app".into(),
         name: name.into(),
-        arguments: String::new(),
+        signature: String::new(),
         column: String::new(),
-        grantee: grantee.into(),
+        grantee: Grantee::Role(grantee.into()),
         privilege: "SELECT".into(),
         grantable: false,
     }
@@ -123,6 +129,8 @@ fn facet(detail: &ChangeDetail) -> &'static str {
         ChangeDetail::Policy(_) => "policy",
         ChangeDetail::Owner(_) => "owner",
         ChangeDetail::Grant(_) => "grant",
+        ChangeDetail::OwnerRevocation(_) => "owner_revocation",
+        ChangeDetail::Comment(_) => "comment",
     }
 }
 
@@ -243,7 +251,7 @@ fn should_alter_an_enum_only_when_labels_are_added() {
 }
 
 #[test]
-fn should_validate_a_constraint_but_never_unvalidate_it() {
+fn should_validate_a_constraint_but_not_the_reverse() {
     let constraint = |validated| {
         let mut side = catalog();
         side.constraints.push(ConstraintObject {
@@ -293,13 +301,139 @@ fn should_replace_an_invalid_index_and_alter_view_options() {
 }
 
 #[test]
-fn should_replace_a_function_whose_parameter_was_renamed() {
-    let mut live = catalog();
-    live.functions.push(function("a integer", "one"));
-    let mut desired = catalog();
-    desired.functions.push(function("b integer", "two"));
+fn should_recreate_a_function_that_cannot_be_replaced_in_place() {
+    let side = |arguments: &str, returns: &str, body: &str| {
+        let mut side = catalog();
+        side.functions.push(FunctionObject {
+            returns: Some(returns.into()),
+            ..function(arguments, body)
+        });
+        side
+    };
+    let live = side("a integer DEFAULT 1", "text", "one");
+    let operation = |desired: &ObjectCatalog| run(&live, desired).changes[0].operation;
 
-    assert_eq!(summary(&run(&live, &desired)), ["Replace function app.f.b integer"]);
+    let body = side("a integer DEFAULT 2", "text", "two");
+    let renamed = side("b integer DEFAULT 1", "text", "two");
+    let out = side("a integer DEFAULT 1, OUT b text", "text", "two");
+    let undefaulted = side("a integer", "text", "two");
+    let returns = side("a integer DEFAULT 1", "integer", "two");
+
+    assert_eq!(operation(&body), Operation::Replace);
+    for desired in [renamed, out, undefaulted, returns] {
+        assert_eq!(operation(&desired), Operation::Recreate);
+        assert_eq!(summary(&run(&live, &desired)), ["Recreate function app.f.integer"]);
+    }
+    let added = run(&side("a integer", "text", "one"), &live);
+    assert!(added.is_empty(), "the definition is the same: {added:?}");
+}
+
+#[test]
+fn should_keep_commas_and_keywords_of_a_default_inside_it() {
+    let list = "a text DEFAULT 'x, DEFAULT y'::text, b integer[] DEFAULT ARRAY[1, 2]";
+    let side = |body: &str| {
+        let mut side = catalog();
+        side.functions.push(function(list, body));
+        side
+    };
+
+    assert_eq!(run(&side("one"), &side("two")).changes[0].operation, Operation::Replace);
+}
+
+#[test]
+fn should_compare_comments_but_not_drop_those_of_dropped_objects() {
+    let comment = |table: &str, text: &str| CommentObject {
+        object: object_ref(ObjectKind::Table, "app", table, ""),
+        text: text.into(),
+    };
+    let mut live = catalog();
+    live.tables = vec![table("kept", vec![]), table("gone", vec![])];
+    live.comments = vec![comment("kept", "old"), comment("gone", "old")];
+    let mut desired = catalog();
+    desired.tables = vec![table("kept", vec![]), table("new", vec![])];
+    desired.comments = vec![comment("new", "text")];
+
+    let diff = run(&live, &desired);
+
+    assert_eq!(
+        summary(&diff),
+        [
+            "Drop table app.gone.",
+            "Drop comment app.kept.",
+            "Create table app.new.",
+            "Create comment app.new.",
+        ]
+    );
+}
+
+#[test]
+fn should_revoke_and_restore_default_privileges_of_an_owner_whoever_it_is() {
+    let side = |owner: &str, revoked: bool| {
+        let mut side = catalog();
+        side.tables.push(TableObject {
+            owner: owner.into(),
+            ..table("t", vec![])
+        });
+        if revoked {
+            side.owner_revocations.push(grant(GrantTarget::Table, "t", owner));
+        }
+        side
+    };
+
+    assert_eq!(
+        summary(&run(&side("live", false), &side("shadow", true))),
+        ["Create owner_revocation app.t."]
+    );
+    assert_eq!(
+        summary(&run(&side("live", true), &side("shadow", false))),
+        ["Drop owner_revocation app.t."]
+    );
+    assert!(run(&side("live", true), &side("shadow", true)).is_empty());
+}
+
+#[test]
+fn should_report_the_state_of_shared_extensions_that_differs() {
+    let side = |extension: Option<&str>, definition: &str| {
+        let mut side = catalog();
+        if let Some(name) = extension {
+            side.extensions.push(ExtensionObject {
+                name: name.into(),
+                schema: "app".into(),
+                version: "1".into(),
+            });
+            side.extension_state.push(ExtensionState {
+                extension: name.into(),
+                schema: "app".into(),
+                name: "t".into(),
+                kind: "column".into(),
+                member: "c".into(),
+                definition: definition.into(),
+            });
+        }
+        side
+    };
+    let live = side(Some("e"), "integer");
+
+    let changed = run(&live, &side(Some("e"), "text"));
+    let created = run(&side(None, ""), &live);
+
+    assert_eq!(
+        changed.unsupported,
+        [unsupported("extension column", "app", "t.c".into())]
+    );
+    assert!(run(&live, &live).is_empty());
+    assert!(created.unsupported.is_empty(), "{created:?}");
+}
+
+#[test]
+fn should_stop_for_privilege_findings_only_when_privileges_are_compared() {
+    let mut live = catalog();
+    live.unsupported.push(unsupported("default privileges", "", "x".into()));
+
+    let without = diff(&live, &catalog(), &DiffOptions::default()).expect("comparable");
+
+    assert!(without.is_empty(), "{without:?}");
+    assert_eq!(run(&live, &catalog()).unsupported.len(), 1);
 }
 
 #[test]
@@ -312,7 +446,7 @@ fn should_replace_a_policy_only_when_alter_policy_cannot_express_the_change() {
             name: "p".into(),
             permissive: true,
             command,
-            roles: vec!["PUBLIC".into()],
+            roles: vec![Grantee::Public],
             using: using.map(Into::into),
             with_check: None,
         });
@@ -321,11 +455,11 @@ fn should_replace_a_policy_only_when_alter_policy_cannot_express_the_change() {
     let live = policy(PolicyCommand::All, Some("true"));
 
     let altered = run(&live, &policy(PolicyCommand::All, Some("false")));
-    let recommanded = run(&live, &policy(PolicyCommand::Select, Some("true")));
+    let recommended_command = run(&live, &policy(PolicyCommand::Select, Some("true")));
     let removed = run(&live, &policy(PolicyCommand::All, None));
 
     assert_eq!(summary(&altered), ["Alter policy app.t.p"]);
-    assert_eq!(summary(&recommanded), ["Replace policy app.t.p"]);
+    assert_eq!(summary(&recommended_command), ["Replace policy app.t.p"]);
     assert_eq!(summary(&removed), ["Replace policy app.t.p"]);
 }
 
@@ -537,7 +671,7 @@ fn should_match_function_grants_by_signature_and_column_grants_by_column() {
         let mut side = catalog();
         side.functions.push(function(arguments, "same"));
         side.grants.push(GrantObject {
-            arguments: arguments.into(),
+            signature: "integer".into(),
             privilege: "EXECUTE".into(),
             ..grant(GrantTarget::Function, "f", "reader")
         });
@@ -553,7 +687,7 @@ fn should_match_function_grants_by_signature_and_column_grants_by_column() {
 
     assert_eq!(
         summary(&run(&side("a integer"), &side("b integer"))),
-        ["Replace function app.f.b integer"]
+        ["Recreate function app.f.integer"]
     );
     assert_eq!(summary(&run(&column_grant, &granted)), ["Create grant app.t.a"]);
 }

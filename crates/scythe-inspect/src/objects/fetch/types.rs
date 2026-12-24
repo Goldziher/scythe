@@ -8,7 +8,7 @@ use crate::error::InspectError;
 use crate::snapshot::fetch::{NOT_VALID, collation_name, function_name, qualified_sql};
 
 use super::super::{CompositeAttribute, DomainCheck, TypeDefinition, TypeObject};
-use super::{MULTIRANGE_VERSION, Reader, owned_in_scope};
+use super::{MULTIRANGE_VERSION, Reader, expression, owned_in_scope};
 
 const TYPE_HEAD: &str = "n.nspname::text AS schema, t.typname::text AS name, \
      pg_get_userbyid(t.typowner)::text AS owner";
@@ -57,7 +57,7 @@ impl Reader<'_> {
     async fn domains(&self) -> Result<Vec<TypeObject>, InspectError> {
         let sql = format!(
             "SELECT {TYPE_HEAD}, format_type(t.typbasetype, t.typtypmod) AS base_type, \
-             {} AS collation, pg_get_expr(t.typdefaultbin, 0) AS default_expr, t.typnotnull AS not_null \
+             {} AS collation, t.typdefaultbin IS NOT NULL AS has_default, pg_get_expr(t.typdefaultbin, 0) AS default_expr, t.typnotnull AS not_null \
              FROM pg_type t \
              JOIN pg_namespace n ON n.oid = t.typnamespace \
              JOIN pg_type bt ON bt.oid = t.typbasetype \
@@ -67,19 +67,18 @@ impl Reader<'_> {
         );
         let rows = self.rows("domains", &sql).await?;
         let mut checks = self.domain_checks().await?;
-        Ok(rows
-            .iter()
+        rows.iter()
             .map(|row| {
                 let definition = TypeDefinition::Domain {
                     base_type: row.get("base_type"),
                     collation: row.get("collation"),
-                    default: row.get("default_expr"),
+                    default: expression(row, "domains", "has_default", "default_expr")?,
                     not_null: row.get("not_null"),
                     constraints: checks.remove(&(row.get("schema"), row.get("name"))).unwrap_or_default(),
                 };
-                type_object(row, definition)
+                Ok(type_object(row, definition))
             })
-            .collect())
+            .collect()
     }
 
     async fn domain_checks(&self) -> Result<BTreeMap<(String, String), Vec<DomainCheck>>, InspectError> {

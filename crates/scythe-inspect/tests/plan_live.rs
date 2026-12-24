@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use scythe_inspect::objects::ObjectKind;
+use scythe_inspect::objects::{Grantee, ObjectKind};
 use scythe_inspect::plan::{ChangeDetail, Diff, Operation};
 use scythe_inspect::{CompareOptions, Comparison, InspectError, ShadowServer, compare_with_schema_files};
 use tokio_postgres::{Client, NoTls};
@@ -61,6 +61,10 @@ CREATE POLICY own_notes ON app.notes USING (tenant_id = 1);
 GRANT USAGE ON SCHEMA app TO plan_reader;
 GRANT SELECT ON app.tenants TO plan_reader;
 GRANT SELECT (body) ON app.notes TO plan_reader;
+REVOKE TRUNCATE ON app.notes FROM CURRENT_USER;
+COMMENT ON TABLE app.tenants IS 'who';
+COMMENT ON COLUMN app.tenants.kind IS 'plan';
+COMMENT ON FUNCTION app.secret(integer) IS 'hidden';
 REVOKE EXECUTE ON FUNCTION app.secret(integer) FROM PUBLIC;
 "#;
 
@@ -202,12 +206,18 @@ fn summary(diff: &Diff) -> Vec<String> {
         .map(|change| {
             let facet = match &change.detail {
                 ChangeDetail::RowSecurity(_) => "rls ",
+                ChangeDetail::Comment(_) => "comment ",
+                ChangeDetail::OwnerRevocation(_) => "revocation ",
                 ChangeDetail::Owner(_) => "owner ",
                 ChangeDetail::Grant(sides) => {
                     let grant = sides.desired.as_ref().or(sides.live.as_ref()).expect("a side");
+                    let grantee = match &grant.grantee {
+                        Grantee::Public => "PUBLIC",
+                        Grantee::Role(role) => role,
+                    };
                     return format!(
-                        "{:?} grant {} {} {}",
-                        change.operation, grant.privilege, grant.name, grant.grantee
+                        "{:?} grant {} {} {grantee}",
+                        change.operation, grant.privilege, grant.name
                     );
                 }
                 _ => "",
@@ -451,8 +461,20 @@ async fn should_read_live_privileges_without_comparing_them() {
 
     suite.drop("plan_acl", client).await;
     assert_eq!(comparison.diff, Diff::default());
-    assert!(comparison.live.grants.iter().any(|g| g.grantee == "plan_reader"));
-    assert!(comparison.desired.grants.is_empty());
+    assert!(
+        comparison
+            .live
+            .grants
+            .iter()
+            .any(|g| g.grantee == Grantee::Role("plan_reader".into()))
+    );
+    assert!(
+        !comparison
+            .desired
+            .grants
+            .iter()
+            .any(|g| g.grantee == Grantee::Role("plan_reader".into()))
+    );
 }
 
 #[tokio::test]
@@ -462,10 +484,11 @@ async fn should_run_on_the_target_server_only_when_opted_in_with_an_unprivileged
     let (target, client) = suite.target("plan_server", "").await;
     execute(
         &suite.admin,
-        "DROP ROLE IF EXISTS plan_shadow, plan_shadow_member; \
-         CREATE ROLE plan_shadow LOGIN CREATEDB PASSWORD 'plan'; \
-         CREATE ROLE plan_shadow_member LOGIN CREATEDB PASSWORD 'plan'; \
-         GRANT plan_owner TO plan_shadow_member; ALTER ROLE plan_owner CREATEROLE",
+        "DROP ROLE IF EXISTS plan_shadow, plan_shadow_member, plan_shadow_creator; \
+         CREATE ROLE plan_shadow LOGIN PASSWORD 'plan'; \
+         CREATE ROLE plan_shadow_member LOGIN PASSWORD 'plan'; \
+         CREATE ROLE plan_shadow_creator LOGIN CREATEDB PASSWORD 'plan'; \
+         GRANT plan_owner TO plan_shadow_member",
     )
     .await;
     let as_role = |role: &str| {
@@ -482,12 +505,32 @@ async fn should_run_on_the_target_server_only_when_opted_in_with_an_unprivileged
     let not_separate = compare(&target, SQL, &with(Some(ShadowServer::Separate(target.clone())))).await;
     let superuser = compare(&target, SQL, &with(Some(ShadowServer::SameServer(target.clone())))).await;
     let member = compare(&target, SQL, &with(Some(as_role("plan_shadow_member")))).await;
+    let creator = compare(&target, SQL, &with(Some(as_role("plan_shadow_creator")))).await;
     let unprivileged = compare(&target, SQL, &with(Some(as_role("plan_shadow")))).await;
+    // The files run as the role, which may not do what the server's roles may.
+    let beyond = compare(
+        &target,
+        "CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION f();",
+        &with(Some(as_role("plan_shadow"))),
+    )
+    .await;
+    let owners = compare(
+        &target,
+        SQL,
+        &CompareOptions {
+            ownership: true,
+            ..with(Some(as_role("plan_shadow")))
+        },
+    )
+    .await;
     let left = shadows(&suite.admin).await;
 
-    execute(&suite.admin, "ALTER ROLE plan_owner NOCREATEROLE").await;
     suite.drop("plan_server", client).await;
-    execute(&suite.admin, "DROP ROLE plan_shadow, plan_shadow_member").await;
+    execute(
+        &suite.admin,
+        "DROP ROLE plan_shadow, plan_shadow_member, plan_shadow_creator",
+    )
+    .await;
     assert!(
         matches!(unnamed, Err(InspectError::ShadowServerRequired)),
         "{unnamed:?}"
@@ -496,12 +539,88 @@ async fn should_run_on_the_target_server_only_when_opted_in_with_an_unprivileged
         matches!(not_separate, Err(InspectError::ShadowOnTargetServer)),
         "{not_separate:?}"
     );
-    for refused in [superuser, member] {
+    for refused in [superuser, member, creator] {
         assert!(
             matches!(refused, Err(InspectError::ShadowRolePrivileged { .. })),
             "{refused:?}"
         );
     }
     assert_eq!(summary(&unprivileged.expect("compare").diff), ["Create Table t"]);
+    assert!(
+        matches!(beyond, Err(InspectError::ShadowStatement { .. })),
+        "{beyond:?}"
+    );
+    assert!(
+        matches!(owners, Err(InspectError::ShadowOwnershipUnsupported)),
+        "{owners:?}"
+    );
     assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn should_create_the_roles_of_the_live_database_on_the_separate_server() {
+    let suite = suite().await;
+    execute(
+        &suite.admin,
+        "DROP ROLE IF EXISTS plan_only_live; CREATE ROLE plan_only_live",
+    )
+    .await;
+    execute(&suite.shadow, "DROP ROLE IF EXISTS plan_only_live").await;
+    let sql = "CREATE TABLE t (id integer); GRANT SELECT ON t TO plan_only_live;";
+    let (target, client) = suite.target("plan_roles", sql).await;
+
+    let comparison = compare(&target, sql, &everything()).await;
+
+    let created = suite
+        .shadow
+        .query_one("SELECT rolcanlogin FROM pg_roles WHERE rolname = 'plan_only_live'", &[])
+        .await;
+    suite.drop("plan_roles", client).await;
+    execute(&suite.admin, "DROP ROLE plan_only_live").await;
+    execute(&suite.shadow, "DROP ROLE IF EXISTS plan_only_live").await;
+    assert_eq!(comparison.expect("compare").diff, Diff::default());
+    assert!(!created.expect("the role").get::<_, bool>(0));
+}
+
+#[tokio::test]
+async fn should_report_comments_and_recreate_a_function_that_cannot_be_replaced() {
+    let suite = suite().await;
+    let (target, client) = suite
+        .target(
+            "plan_recreate",
+            "CREATE FUNCTION f(a integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+             CREATE TABLE t (id integer); COMMENT ON TABLE t IS 'old';",
+        )
+        .await;
+    let desired = "CREATE FUNCTION f(b integer) RETURNS integer LANGUAGE sql AS 'SELECT 1'; \
+                   CREATE TABLE t (id integer); COMMENT ON TABLE t IS 'new';";
+
+    let comparison = compare(&target, desired, &defaults()).await.expect("compare");
+
+    suite.drop("plan_recreate", client).await;
+    assert_eq!(comparison.diff.unsupported, []);
+    assert_eq!(
+        summary(&comparison.diff),
+        ["Alter comment Table t", "Recreate Function f integer"]
+    );
+}
+
+#[tokio::test]
+async fn should_read_the_comment_of_an_extension_outside_the_selected_schemas() {
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_outside", "CREATE SCHEMA app;").await;
+    let options = CompareOptions {
+        schemas: vec!["app".to_string()],
+        ..defaults()
+    };
+
+    let comparison = compare(&target, "CREATE SCHEMA app; CREATE EXTENSION citext;", &options)
+        .await
+        .expect("compare");
+
+    suite.drop("plan_outside", client).await;
+    assert_eq!(
+        summary(&comparison.diff),
+        ["Create Extension citext", "Create comment Extension citext"]
+    );
 }

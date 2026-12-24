@@ -11,13 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `scythe_inspect::introspect_objects` reads a live PostgreSQL (12 and later) into a sorted `ObjectCatalog`: tables,
   constraints, indexes, types, sequences, views, functions, triggers, policies, row-level-security flags, extensions,
-  owners, opt-in privileges, the dependencies between them and the objects it cannot describe. It is the groundwork
-  for the desired-state plan of #414; no command uses it yet.
+  owners, comments, column settings, opt-in privileges, the dependencies between them and the objects it cannot
+  describe. It is the groundwork for the desired-state plan of #414; no command uses it yet.
 - `scythe_inspect::compare_with_schema_files` runs the schema files in a throwaway shadow database and returns how the
   live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
-  database. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as renamed. No
-  command uses it yet.
-- `ObjectCatalog` functions carry their input argument types (`signature`), and `ObjectKind` has a `Schema` variant.
+  database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
+  unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
+  renamed. No command uses it yet.
 
 ## [0.22.2] - 2026-12-18
 

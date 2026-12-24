@@ -13,7 +13,7 @@ const FUNCTIONS: Kind<FunctionObject> = Kind {
             ObjectKind::Function,
             &function.schema,
             &function.name,
-            &function.arguments,
+            &function.signature,
         )
     },
     change: function_change,
@@ -48,11 +48,56 @@ pub(super) fn compare(live: &ObjectCatalog, desired: &ObjectCatalog, out: &mut D
     POLICIES.compare(&live.policies, &desired.policies, policies, out);
 }
 
+// `CREATE OR REPLACE` cannot turn a function into a procedure, change its result
+// type or its arguments' names and modes, or remove a default.
 fn function_change(live: &FunctionObject, desired: &FunctionObject) -> Option<Operation> {
+    if live.kind != desired.kind || live.returns != desired.returns || !replaceable(&live.arguments, &desired.arguments)
+    {
+        return Some(Operation::Recreate);
+    }
     // The definition states the language, `SECURITY DEFINER` and the settings.
-    let same =
-        live.kind == desired.kind && live.arguments == desired.arguments && live.definition == desired.definition;
-    (!same).then_some(Operation::Replace)
+    (live.definition != desired.definition).then_some(Operation::Replace)
+}
+
+fn replaceable(live: &str, desired: &str) -> bool {
+    let (old, new) = (arguments(live), arguments(desired));
+    old.len() == new.len()
+        && old.iter().zip(&new).all(|((declared, default), (other, new_default))| {
+            declared == other && (default.is_none() || new_default.is_some())
+        })
+}
+
+// The arguments of `pg_get_function_arguments`, each as its declaration and its
+// default. Commas and ` DEFAULT ` inside quotes and brackets belong to a value.
+fn arguments(list: &str) -> Vec<(&str, Option<&str>)> {
+    let mut found = Vec::new();
+    let (mut start, mut default, mut depth, mut quote) = (0, None, 0_u32, None);
+    let split = |start: usize, default: Option<usize>, end: usize| match default {
+        Some(at) => (&list[start..at], Some(&list[at..end])),
+        None => (&list[start..end], None),
+    };
+    for (at, byte) in list.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (None, b'(' | b'[') => depth += 1,
+            (None, b')' | b']') => depth = depth.saturating_sub(1),
+            (None, b',') if depth == 0 => {
+                found.push(split(start, default, at));
+                // The server separates arguments with `, `.
+                (start, default) = (at + 2, None);
+            }
+            (None, b' ') if depth == 0 && default.is_none() && list[at..].starts_with(" DEFAULT ") => {
+                default = Some(at);
+            }
+            _ => {}
+        }
+    }
+    if !list.is_empty() {
+        found.push(split(start, default, list.len()));
+    }
+    found
 }
 
 // `ALTER POLICY` changes the roles and expressions but cannot remove an

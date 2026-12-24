@@ -22,8 +22,8 @@ pub struct CompareOptions {
     /// Schemas to compare; empty means every user schema. Each has to exist in
     /// the live database or be created by the schema files.
     pub schemas: Vec<String>,
-    /// Also compare privileges. The live catalog holds them either way, so that
-    /// an object dropped and created again can be given them back.
+    /// Also compare privileges. Both catalogs hold them either way, so that an
+    /// object dropped and created again can be given them back.
     pub grants: bool,
     /// Also compare owners.
     pub ownership: bool,
@@ -33,17 +33,22 @@ pub struct CompareOptions {
 }
 
 /// The server the schema files run on, which has to have the target's major
-/// version and every role the files name. The connecting role needs
-/// `CREATEDB`.
+/// version.
 ///
 /// A shadow database does not contain what the files do to the server: a `DO`
 /// block or a function can change roles of the whole cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShadowServer {
-    /// A disposable server of its own. Refused when it is the target's.
+    /// A disposable server of its own, refused when it may be the target's. The
+    /// URL's role needs `CREATEDB`, and `CREATEROLE` when the live database
+    /// names roles the server lacks, which are then created `NOLOGIN`.
     Separate(String),
-    /// The target's own server. Refused unless the role connecting, and every
-    /// role it can become, lacks `SUPERUSER` and `CREATEROLE`.
+    /// The target's own server: the URL logs in as a dedicated role, which the
+    /// files run as and which owns the shadow database. Refused when that role
+    /// is a superuser, has `CREATEROLE`, `CREATEDB`, `REPLICATION` or
+    /// `BYPASSRLS`, or is a member of any role. The live URL's role creates the
+    /// database, so it needs `CREATEDB` and membership in the dedicated role.
+    /// Owners cannot be compared this way.
     SameServer(String),
 }
 
@@ -77,8 +82,10 @@ pub struct Comparison {
 ///   [`InspectError::ShadowStatement`] and
 ///   [`InspectError::ShadowTransactionOpen`] for the schema files.
 /// - [`InspectError::ShadowServerRequired`],
-///   [`InspectError::ShadowOnTargetServer`] and
-///   [`InspectError::ShadowRolePrivileged`] for the choice of shadow server.
+///   [`InspectError::ShadowOnTargetServer`],
+///   [`InspectError::ShadowRolePrivileged`] and
+///   [`InspectError::ShadowOwnershipUnsupported`] for the choice of shadow
+///   server.
 /// - [`InspectError::ShadowDatabase`] when the shadow database cannot be created
 ///   or dropped.
 /// - [`InspectError::ServerMajorMismatch`] when the two servers differ.
@@ -94,11 +101,18 @@ pub async fn compare_with_schema_files(
     let scripts = shadow::read_scripts(schema_files)?;
     let read = IntrospectOptions {
         schemas: options.schemas.clone(),
-        grants: options.grants,
+        grants: true,
     };
+    if options.ownership && matches!(shadow_server, ShadowServer::SameServer(_)) {
+        return Err(InspectError::ShadowOwnershipUnsupported);
+    }
     let client = shadow::connect(live_url).await?;
-    let live = introspect_side(&client, &read, true).await?;
-    let target = shadow::system_identifier(&client).await?;
+    let live = introspect_side(&client, &read).await?;
+    let target = shadow::Target {
+        url: live_url.to_string(),
+        identity: shadow::identity(&client).await?,
+        roles: shadow::named_roles(&live),
+    };
     let desired = shadow::materialise(shadow_server, target, scripts, read).await?;
     check_schemas(&options.schemas, &live, &desired)?;
     let diff_options = DiffOptions {

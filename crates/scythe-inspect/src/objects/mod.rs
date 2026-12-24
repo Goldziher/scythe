@@ -22,11 +22,11 @@ use tokio_postgres::Client;
 use crate::error::InspectError;
 
 pub use model::{
-    ColumnObject, ColumnReference, CompositeAttribute, ConstraintObject, ConstraintType, DependencyEdge, DomainCheck,
-    ExtensionObject, FunctionObject, GeneratedColumn, GrantObject, GrantTarget, IdentityColumn, IndexObject,
-    ObjectCatalog, ObjectKind, ObjectRef, PartitionOf, PolicyCommand, PolicyObject, QualifiedName, RoutineKind,
-    SchemaObject, SequenceObject, SequenceSettings, TableObject, TableSecurity, TriggerObject, TriggerState,
-    TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
+    ColumnObject, ColumnReference, CommentObject, CompositeAttribute, ConstraintObject, ConstraintType, DependencyEdge,
+    DomainCheck, ExtensionObject, ExtensionState, FunctionObject, GeneratedColumn, GrantObject, GrantTarget, Grantee,
+    IdentityColumn, IndexObject, ObjectCatalog, ObjectKind, ObjectRef, PartitionOf, PolicyCommand, PolicyObject,
+    QualifiedName, RoutineKind, SchemaObject, SequenceObject, SequenceSettings, TableObject, TableSecurity,
+    TriggerObject, TriggerState, TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
 };
 
 /// What to read.
@@ -56,17 +56,13 @@ pub async fn introspect_objects(client: &Client, options: &IntrospectOptions) ->
 
 /// Read one side of a comparison: a selected schema may exist on the other side
 /// only, and extensions are read whichever schema they are installed in.
-/// `privileges` reads the privileges even when `options.grants` is off, which
-/// leaves default privileges out of the unsupported objects.
 pub(crate) async fn introspect_side(
     client: &Client,
     options: &IntrospectOptions,
-    privileges: bool,
 ) -> Result<ObjectCatalog, InspectError> {
     let scope = Scope {
         missing_schemas: true,
         all_extensions: true,
-        privileges,
     };
     fetch::fetch(client, options, scope).await
 }
@@ -76,5 +72,4 @@ pub(crate) async fn introspect_side(
 struct Scope {
     missing_schemas: bool,
     all_extensions: bool,
-    privileges: bool,
 }

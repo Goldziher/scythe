@@ -206,27 +206,32 @@ pub enum InspectError {
     /// No server was named for the schema files to run on.
     #[error(
         "no shadow server: name a separate disposable server of the target's major version, or opt in to the \
-         target's own server with a role that has neither SUPERUSER nor CREATEROLE"
+         target's own server with a dedicated unprivileged role"
     )]
     ShadowServerRequired,
 
     /// The server named as a separate shadow server is the target's.
     #[error(
         "the shadow server is the target server: schema files can change the whole cluster, so name a separate \
-         server, or opt in to the target's server with a role that has neither SUPERUSER nor CREATEROLE"
+         server, or opt in to the target's server with a dedicated unprivileged role"
     )]
     ShadowOnTargetServer,
 
     /// The role for a shadow database on the target's server can change the
     /// cluster.
     #[error(
-        "role `{role}` is or can become a SUPERUSER or CREATEROLE role, so schema files run on the target server \
-         could change it: use a role that has only CREATEDB"
+        "role `{role}` cannot run schema files on the target server: it has to log in itself, without SUPERUSER, \
+         CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS, and be a member of no role"
     )]
     ShadowRolePrivileged {
         /// The connecting role.
         role: String,
     },
+
+    /// Ownership was asked for with a shadow database on the target's server,
+    /// whose role cannot give objects away.
+    #[error("owners cannot be compared with a shadow database on the target server: use a separate server")]
+    ShadowOwnershipUnsupported,
 
     /// The schema files hold no statement. Comparing against them would plan
     /// the drop of everything.

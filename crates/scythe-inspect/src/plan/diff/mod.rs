@@ -1,6 +1,7 @@
 //! The pure comparison of two catalogs.
 
 mod access;
+mod annotations;
 mod behaviour;
 mod relations;
 #[cfg(test)]
@@ -46,11 +47,11 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
         });
     }
     let mut out = Diff::default();
-    out.unsupported.extend(live.unsupported.iter().cloned());
-    out.unsupported.extend(desired.unsupported.iter().cloned());
+    annotations::unsupported(live, desired, options, &mut out);
     relations::compare(live, desired, options, &mut out);
     behaviour::compare(live, desired, &mut out);
     access::compare(live, desired, options, &mut out);
+    annotations::comments(live, desired, &mut out);
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();
