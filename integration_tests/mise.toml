@@ -23,8 +23,8 @@ REDSHIFT_URL = "postgres://scythe:scythe@localhost:5434/scythe_redshift_test"
 SNOWFLAKE_URL = "snowflake://fake:snow@127.0.0.1:64616/testdb/public?account=fakesnow&protocol=http"
 
 [vars]
-# gosnowflake takes a DSN, not a URL, and needs insecureMode for plain HTTP.
-snowflake_go_dsn = "fake:snow@127.0.0.1:64616/testdb/public?account=fakesnow&protocol=http&insecureMode=true"
+# gosnowflake takes a DSN, not a URL, and needs disableOCSPChecks for plain HTTP.
+snowflake_go_dsn = "fake:snow@127.0.0.1:64616/testdb/public?account=fakesnow&protocol=http&disableOCSPChecks=true"
 
 [tasks."db:up"]
 description = "Start database containers"
