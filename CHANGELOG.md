@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   analyzed, so an unknown column in it is an error, as is `@optional` on a parameter used there.
 - SC-SEC11 now reports `RESET SESSION AUTHORIZATION`. A custom rule using the `session_mutation` matcher
   opts in with the `reset_session_authorization` kind.
+- SC-SEC11 now reports the assignment spellings `SET role = ...` and `SET session_authorization = ...`.
+- An `ON CONFLICT ... WHERE` predicate must now be parseable: `ISNULL` there is a syntax error, so write
+  `IS NULL`.
 
 ## [0.22.2] - 2026-12-18
 

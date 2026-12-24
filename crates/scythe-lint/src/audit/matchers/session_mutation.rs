@@ -52,6 +52,25 @@ fn match_set(set: &Set, kinds: &[String]) -> Vec<MatcherHit> {
             };
             vec![make_hit("SET SESSION AUTHORIZATION", target)]
         }
+        Set::SingleAssignment { variable, values, .. } => {
+            let parameter = variable
+                .0
+                .last()
+                .and_then(|p| p.as_ident().map(|i| i.value.as_str()))
+                .unwrap_or_default();
+            let (kind, op) = if parameter.eq_ignore_ascii_case("role") {
+                ("set_role", "SET ROLE")
+            } else if parameter.eq_ignore_ascii_case("session_authorization") {
+                ("set_session_authorization", "SET SESSION AUTHORIZATION")
+            } else {
+                return Vec::new();
+            };
+            if !kinds.iter().any(|k| k == kind) {
+                return Vec::new();
+            }
+            let target = values.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            vec![make_hit(op, target)]
+        }
         _ => Vec::new(),
     }
 }
@@ -183,6 +202,24 @@ mod tests {
             Some("SET SESSION AUTHORIZATION")
         );
         assert_eq!(hits[0].bindings.get("target").map(|s| s.as_str()), Some("alice"));
+    }
+
+    #[test]
+    fn fires_on_assignment_spellings() {
+        for (sql, op) in [
+            ("SET role = admin", "SET ROLE"),
+            ("SET LOCAL role = 'admin'", "SET ROLE"),
+            ("SET ROLE = DEFAULT", "SET ROLE"),
+            ("SET session_authorization = 'bob'", "SET SESSION AUTHORIZATION"),
+            ("SET SESSION session_authorization TO bob", "SET SESSION AUTHORIZATION"),
+        ] {
+            let (stmt, analyzed, catalog, annotations) = make_parts(sql);
+            let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+            let args = make_args(&["set_role", "set_session_authorization"]);
+            let hits = match_session_mutation(&ctx, &args);
+            assert_eq!(hits.len(), 1, "{sql}");
+            assert_eq!(hits[0].bindings.get("op").map(String::as_str), Some(op), "{sql}");
+        }
     }
 
     #[test]
