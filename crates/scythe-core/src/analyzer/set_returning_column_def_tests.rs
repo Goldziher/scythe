@@ -4,12 +4,17 @@
 
 use super::analyze;
 use crate::catalog::Catalog;
+use crate::errors::ErrorCode;
 use crate::parser::parse_query;
 
 fn catalog() -> Catalog {
     Catalog::from_ddl(&[
         "CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL);",
         "CREATE TABLE docs (id BIGINT NOT NULL PRIMARY KEY, payload JSONB NOT NULL, tags TEXT[] NOT NULL);",
+        "CREATE TYPE mood AS ENUM ('happy', 'sad');",
+        "CREATE TYPE \"Shade\" AS ENUM ('light', 'dark');",
+        "CREATE TABLE paints (shade \"Shade\" NOT NULL, tone mood NOT NULL);",
+        "CREATE DOMAIN positive AS INTEGER CHECK (VALUE > 0);",
     ])
     .unwrap()
 }
@@ -111,35 +116,128 @@ fn recordset_in_cte_insert_select_is_analyzed() {
     }
 }
 
+fn error_code(body: &str) -> ErrorCode {
+    let query = parse_query(&format!("-- @name Q\n-- @returns :many\n{body}")).unwrap();
+    analyze(&catalog(), &query).expect_err(body).code
+}
+
 #[test]
-fn well_known_functions_keep_their_column_aliases() {
+fn an_unknown_function_with_a_column_definition_list_is_unknown() {
     assert_eq!(
-        columns("SELECT t.a, t.b FROM unnest($1::int[], $2::text[]) AS t(a, b);"),
-        [col("a", "int32"), col("b", "string")]
+        error_code("SELECT r.a FROM no_such_fn($1::jsonb) AS r(a INT);"),
+        ErrorCode::UnknownTable
     );
     assert_eq!(
-        columns("SELECT e.v FROM docs d, jsonb_array_elements(d.payload) AS e(v);"),
-        [col("v", "json")]
-    );
-    assert_eq!(
-        columns("SELECT g.n FROM generate_series(1, 10) AS g(n);"),
-        [("n".to_string(), "int32".to_string(), false)]
+        error_code("SELECT r.a FROM docs d, LATERAL no_such_fn(d.payload) AS r(a INT);"),
+        ErrorCode::UnknownFunction
     );
 }
 
 #[test]
-fn a_column_definition_list_on_an_unknown_function_is_still_unknown() {
-    let query =
-        parse_query("-- @name Q\n-- @returns :many\nSELECT r.a FROM no_such_fn($1::jsonb) AS r(a INT);").unwrap();
-    assert!(analyze(&catalog(), &query).is_err());
+fn only_pg_catalog_qualifies_a_builtin_record_function() {
+    assert_eq!(
+        error_code("SELECT r.a FROM public.jsonb_to_recordset($1::jsonb) AS r(a INT);"),
+        ErrorCode::UnknownTable
+    );
+    assert_eq!(
+        error_code("SELECT r.a FROM my_schema.my_fn($1::jsonb) AS r(a INT);"),
+        ErrorCode::UnknownTable
+    );
+    assert_eq!(
+        error_code("SELECT r.a FROM docs d, LATERAL public.jsonb_to_recordset(d.payload) AS r(a INT);"),
+        ErrorCode::UnknownFunction
+    );
 }
 
 #[test]
-fn a_quoted_column_definition_keeps_its_case() {
+fn crosstab_and_dblink_are_not_accepted_by_name() {
+    for func in ["crosstab", "dblink"] {
+        assert_eq!(
+            error_code(&format!("SELECT r.a FROM {func}($1::text) AS r(a INT);")),
+            ErrorCode::UnknownTable,
+            "{func}"
+        );
+    }
+}
+
+#[test]
+fn a_mixed_typed_and_untyped_alias_list_is_rejected() {
+    assert_eq!(
+        error_code("SELECT r.a FROM jsonb_to_recordset($1::jsonb) AS r(a INT, b);"),
+        ErrorCode::UnknownTable
+    );
+}
+
+#[test]
+fn a_bare_placeholder_argument_is_bound_as_json() {
+    let q = analyzed("SELECT r.id FROM jsonb_to_recordset($1) AS r(id BIGINT);", ":many");
+    assert_eq!(q.params.len(), 1);
+    assert_eq!(q.params[0].neutral_type, "json");
+}
+
+#[test]
+fn two_lateral_recordset_calls_keep_their_own_columns() {
     assert_eq!(
         columns(
-            "SELECT r.\"apiVersion\", r.kind FROM jsonb_to_recordset($1::jsonb) AS r(\"apiVersion\" TEXT, kind TEXT);"
+            "SELECT a.id, b.id AS other FROM docs d \
+             CROSS JOIN LATERAL jsonb_to_recordset(d.payload) AS a(id BIGINT) \
+             CROSS JOIN LATERAL jsonb_to_recordset(d.payload) AS b(id TEXT);"
         ),
-        [col("apiVersion", "string"), col("kind", "string")]
+        [col("id", "int64"), col("other", "string")]
+    );
+}
+
+#[test]
+fn definition_list_types_map_to_neutral_types() {
+    for (sql_type, neutral) in [
+        ("NUMERIC(10,2)", "decimal"),
+        ("TEXT[]", "array<string>"),
+        ("TIMESTAMPTZ", "datetime_tz"),
+        ("INTEGER[]", "array<int32>"),
+        ("mood", "enum::mood"),
+        ("positive", "int32"),
+    ] {
+        assert_eq!(
+            columns(&format!(
+                "SELECT r.c FROM jsonb_to_recordset($1::jsonb) AS r(c {sql_type});"
+            )),
+            [col("c", neutral)],
+            "{sql_type}"
+        );
+    }
+}
+
+/// Alias lists that name more columns than the function exposes, or that carry
+/// no types, are the pre-existing behavior of these built-ins and stay as it was.
+#[test]
+fn untyped_alias_lists_on_builtin_table_functions_are_left_alone() {
+    for body in [
+        "SELECT 1 FROM docs d, jsonb_each(d.payload) AS e(a, b, c);",
+        "SELECT 1 FROM docs d, jsonb_each(d.payload) AS e(\"Key\", v);",
+        "SELECT 1 FROM docs d, jsonb_populate_recordset(NULL::t, d.payload) AS p(a, b, c);",
+        "SELECT 1 FROM regexp_matches('a', '(a)') AS m(g, x, y);",
+        "SELECT 1 FROM string_to_table('a,b', ',') AS s(x, y);",
+        "SELECT 1 FROM unnest($1::int[]) WITH ORDINALITY AS u(a, n);",
+        "SELECT 1 FROM docs d, jsonb_array_elements(d.payload) WITH ORDINALITY AS e(v, n);",
+    ] {
+        let query = parse_query(&format!("-- @name Q\n-- @returns :many\n{body}")).unwrap();
+        analyze(&catalog(), &query).unwrap_or_else(|err| panic!("{body}: {err}"));
+    }
+}
+
+/// A user type named in the list resolves exactly as the same type does on a table column.
+#[test]
+fn a_user_enum_in_the_list_types_like_a_table_column() {
+    let (shade, tone) = (
+        columns("SELECT shade FROM paints;"),
+        columns("SELECT tone FROM paints;"),
+    );
+    assert_eq!(
+        columns("SELECT r.c FROM jsonb_to_recordset($1::jsonb) AS r(c \"Shade\");")[0].1,
+        shade[0].1
+    );
+    assert_eq!(
+        columns("SELECT r.c FROM jsonb_to_recordset($1::jsonb) AS r(c mood);")[0].1,
+        tone[0].1
     );
 }

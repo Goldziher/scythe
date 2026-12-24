@@ -17,16 +17,20 @@ use super::implicit_columns::implicit_columns_of;
 use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
 use super::types::*;
 
-/// Built-ins and extension functions that return an anonymous `record`, whose
-/// columns the caller names in a column definition list.
+/// Built-in functions that return an anonymous `record`, whose columns the
+/// caller names in a column definition list. Each takes a JSON first argument.
 const RECORD_RETURNING_FUNCTIONS: &[&str] = &[
     "json_to_record",
     "jsonb_to_record",
     "json_to_recordset",
     "jsonb_to_recordset",
-    "crosstab",
-    "dblink",
 ];
+
+/// The built-in name of `function_name` when it is an unqualified or
+/// `pg_catalog`-qualified call; any other schema names a user function.
+fn builtin_name(function_name: &str) -> &str {
+    function_name.strip_prefix("pg_catalog.").unwrap_or(function_name)
+}
 
 /// Remember a join's `ON` predicate with the sources it can see. `USING`,
 /// `NATURAL` and constraint-less joins carry no expression.
@@ -282,22 +286,6 @@ impl<'a> Analyzer<'a> {
                         ));
                     }
                 };
-
-                let mut scope_cols = scope_cols;
-                if args.is_some()
-                    && let Some(alias) = alias
-                    && alias.columns.iter().all(|column| column.data_type.is_none())
-                {
-                    if alias.columns.len() > scope_cols.len() {
-                        return Err(ScytheError::column_count_mismatch(
-                            alias.columns.len(),
-                            scope_cols.len(),
-                        ));
-                    }
-                    for (column, alias_column) in scope_cols.iter_mut().zip(&alias.columns) {
-                        column.name = alias_column.name.value.to_lowercase();
-                    }
-                }
 
                 scope.sources.push(
                     ScopeSource::new(alias_name, table_name, scope_cols, nullable_from_join)
@@ -627,8 +615,8 @@ impl<'a> Analyzer<'a> {
         scope: &Scope,
     ) -> Option<Vec<ScopeColumn>> {
         let alias = alias?;
-        let bare_name = function_name.rsplit('.').next().unwrap_or(function_name);
-        if !RECORD_RETURNING_FUNCTIONS.contains(&bare_name) && self.catalog.get_functions(function_name).is_none() {
+        let builtin = RECORD_RETURNING_FUNCTIONS.contains(&builtin_name(function_name));
+        if !builtin && self.catalog.get_functions(function_name).is_none() {
             return None;
         }
         if alias.columns.is_empty() || alias.columns.iter().any(|column| column.data_type.is_none()) {
@@ -636,7 +624,7 @@ impl<'a> Analyzer<'a> {
         }
         for expr in function_arg_exprs(args) {
             let inferred = self.infer_expr_type(&expr, scope).neutral_type;
-            let neutral = if function_name.contains("json") && inferred == "unknown" {
+            let neutral = if builtin && inferred == "unknown" {
                 "json".to_string()
             } else {
                 inferred
