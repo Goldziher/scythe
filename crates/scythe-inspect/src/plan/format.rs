@@ -193,15 +193,18 @@ pub async fn live_fingerprint(client: &Client, options: &PlanOptions) -> Result<
 // Names, comments and bodies come from the database, and a terminal obeys the
 // escape sequences in them.
 pub(super) fn printable(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
-                c.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        // The `\r` of a line break is part of the string it is in.
+        let kept = matches!(c, '\n' | '\t') || c == '\r' && chars.peek() == Some(&'\n');
+        if c.is_control() && !kept {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 impl fmt::Display for Plan {
@@ -237,7 +240,11 @@ impl fmt::Display for Plan {
                 format!(" [{}]", flags.join(", "))
             };
             writeln!(f, "-- {}. {}{flags}", step.id, printable(&describe(step)))?;
-            writeln!(f, "{};", printable(&step.sql))?;
+            let sql = printable(&step.sql);
+            if sql != step.sql {
+                writeln!(f, "-- not executable as shown: control characters are escaped")?;
+            }
+            writeln!(f, "{sql};")?;
         }
         let count = |flag: fn(&Step) -> bool| self.steps.iter().filter(|step| flag(step)).count();
         writeln!(

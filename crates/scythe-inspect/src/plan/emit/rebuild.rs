@@ -48,6 +48,44 @@ fn alterable_composite(live: &[CompositeAttribute], desired: &[CompositeAttribut
     order.take(kept.clone().count()).eq(kept)
 }
 
+// Whether the deparsed `expression` has `column` as an identifier, not inside a
+// string or a longer name.
+fn names(expression: &str, column: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut rest = expression;
+    while let Some(first) = rest.chars().next() {
+        let (found, end) = match first {
+            '\'' | '"' => {
+                // A doubled quote stands for one.
+                let mut text = String::new();
+                let mut tail = &rest[1..];
+                while let Some((part, after)) = tail.split_once(first) {
+                    text.push_str(part);
+                    tail = after;
+                    match after.strip_prefix(first) {
+                        Some(more) => {
+                            text.push(first);
+                            tail = more;
+                        }
+                        None => break,
+                    }
+                }
+                (first == '"' && text == column, rest.len() - tail.len())
+            }
+            c if word(c) => {
+                let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+                (&rest[..end] == column, end)
+            }
+            c => (false, c.len_utf8()),
+        };
+        if found {
+            return true;
+        }
+        rest = &rest[end..];
+    }
+    false
+}
+
 // The names relations and row types share within a schema.
 fn relation_name(object: &ObjectRef) -> Option<(&str, &str)> {
     let name = match object.kind {
@@ -84,7 +122,7 @@ impl Emitter<'_> {
     }
 
     // Dropping or setting a parent's default does the same to its partitions,
-    // so their own have to be set again.
+    // so what they have of their own has to be put back.
     fn partition_defaults(&mut self) {
         let mut pending: Vec<ObjectRef> = self.rebuild.defaults.iter().cloned().collect();
         while let Some(column) = pending.pop() {
@@ -95,12 +133,8 @@ impl Emitter<'_> {
                     .is_some_and(|of| of.parent.schema == column.schema && of.parent.name == column.name)
             });
             for child in children {
-                let own = child
-                    .columns
-                    .iter()
-                    .any(|c| c.name == column.member && c.default.is_some());
                 let object = column_ref(&child.schema, &child.name, &column.member);
-                if own && self.rebuild.defaults.insert(object.clone()) {
+                if self.rebuild.defaults.insert(object.clone()) {
                     pending.push(object);
                 }
             }
@@ -193,7 +227,7 @@ impl Emitter<'_> {
                 c.name != column.member
                     && c.generated
                         .as_ref()
-                        .is_some_and(|g| g.expression.contains(&column.member))
+                        .is_some_and(|g| names(&g.expression, &column.member))
             })
         });
         if used {

@@ -305,12 +305,18 @@ fn partition_columns(
     for new in &desired.columns {
         let old = find(live, &new.name);
         let overrides = overridden(new, new_parent);
-        if !overrides && !old.is_some_and(|old| overridden(old, old_parent)) {
+        // A change above reaches the partition and overwrites what differs from
+        // it there, however far above it is.
+        let clobbered = old.is_some()
+            && std::iter::successors(new_parent, |table| parent(table, desired_tables)).any(|above| {
+                let before = live_tables.get(&(above.schema.clone(), above.name.clone())).copied();
+                let now = find(Some(above), &new.name).map(settings);
+                find(before, &new.name).map(settings) != now && now != Some(settings(new))
+            });
+        if !overrides && !clobbered && !old.is_some_and(|old| overridden(old, old_parent)) {
             continue;
         }
-        let inherited = |parent| find(parent, &new.name).map(settings);
-        let overwritten = overrides && old.is_some() && inherited(old_parent) != inherited(new_parent);
-        if old.map(settings) != Some(settings(new)) || overwritten {
+        if old.map(settings) != Some(settings(new)) || clobbered {
             let operation = old.and_then(|old| column_change(old, new)).unwrap_or(Operation::Alter);
             column(desired, &new.name, operation, (old, Some(new)), out);
         }

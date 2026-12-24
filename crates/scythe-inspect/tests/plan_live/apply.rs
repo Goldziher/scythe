@@ -442,6 +442,79 @@ CREATE POLICY p ON t USING (id IN (SELECT id FROM members));
     round_trip("plan_edge_policies", OLD, NEW, &defaults()).await;
 }
 
+// One apply has to leave nothing to do.
+async fn apply_once(name: &str, old: &str, new: &str) -> Plan {
+    let suite = suite().await;
+    let (target, client) = suite.target(name, old).await;
+
+    let plan = converge(&target, &client, new, &defaults()).await;
+
+    suite.drop(name, client).await;
+    plan
+}
+
+#[tokio::test]
+async fn should_restore_what_a_partition_has_of_its_own_in_the_same_apply() {
+    const OLD: &str = r#"
+CREATE TABLE p (at integer, a integer, b integer NOT NULL, c integer DEFAULT 1, d integer) PARTITION BY RANGE (at);
+CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (at);
+CREATE TABLE p_1_1 PARTITION OF p_1 FOR VALUES FROM (0) TO (10);
+CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM (100) TO (200);
+ALTER TABLE ONLY p_1 ALTER COLUMN a SET DEFAULT 7;
+ALTER TABLE p_1_1 ALTER COLUMN a SET DEFAULT 7;
+ALTER TABLE p_2 ALTER COLUMN c DROP DEFAULT;
+ALTER TABLE p_2 ALTER COLUMN d SET NOT NULL;
+ALTER TABLE p_2 ALTER COLUMN d SET STATISTICS 10;
+"#;
+    // The parent's default of `a` is set, `b` loses `NOT NULL`, `c` is retyped
+    // under an unchanged default and `d` gains and then loses its settings.
+    let new = r#"
+CREATE TABLE p (at integer, a integer DEFAULT 3, b integer, c bigint DEFAULT 1, d integer DEFAULT 4)
+    PARTITION BY RANGE (at);
+CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (at);
+CREATE TABLE p_1_1 PARTITION OF p_1 FOR VALUES FROM (0) TO (10);
+CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM (100) TO (200);
+ALTER TABLE ONLY p_1 ALTER COLUMN a SET DEFAULT 7;
+ALTER TABLE p_1_1 ALTER COLUMN a SET DEFAULT 7;
+ALTER TABLE p_2 ALTER COLUMN c DROP DEFAULT;
+ALTER TABLE p_2 ALTER COLUMN d SET NOT NULL;
+ALTER TABLE p_2 ALTER COLUMN d SET STATISTICS 10;
+ALTER TABLE p_2 ALTER COLUMN b SET NOT NULL;
+ALTER TABLE p_2 ALTER COLUMN c SET STATISTICS 5;
+"#;
+    apply_once("plan_partition_own", OLD, new).await;
+}
+
+#[tokio::test]
+async fn should_drop_types_and_extensions_after_the_columns_that_use_them() {
+    const OLD: &str = r#"
+CREATE SCHEMA s;
+CREATE SCHEMA x;
+CREATE EXTENSION citext WITH SCHEMA x;
+CREATE TYPE s.e AS ENUM ('a');
+CREATE DOMAIN s.d AS integer;
+CREATE TYPE c AS (n integer);
+CREATE SEQUENCE s.q;
+CREATE TABLE t (id integer, e s.e, d s.d, c c, ci x.citext, n bigint DEFAULT nextval('s.q'));
+"#;
+    apply_once("plan_drop_used", OLD, "CREATE TABLE t (id integer);").await;
+}
+
+#[tokio::test]
+async fn should_reapply_what_is_two_levels_below_a_change() {
+    const TREE: &str = "CREATE TABLE p (at integer, a integer, b integer) PARTITION BY RANGE (at); \
+        CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (at); \
+        CREATE TABLE p_1_1 PARTITION OF p_1 FOR VALUES FROM (0) TO (10); \
+        ALTER TABLE p_1_1 ALTER COLUMN a SET DEFAULT 9; \
+        ALTER TABLE p_1_1 ALTER COLUMN b SET NOT NULL;";
+    let new = format!(
+        "{TREE} ALTER TABLE p ALTER COLUMN a SET DEFAULT 3; ALTER TABLE p_1_1 ALTER COLUMN a SET DEFAULT 9; \
+         ALTER TABLE p ALTER COLUMN b SET NOT NULL; ALTER TABLE p ALTER COLUMN b DROP NOT NULL; \
+         ALTER TABLE p_1_1 ALTER COLUMN b SET NOT NULL;"
+    );
+    apply_once("plan_partition_deep", TREE, &new).await;
+}
+
 // The plan from `old` to `new`, in a fresh database holding `old`.
 async fn planned(suite: &super::Suite, name: &str, old: &str, new: &str) -> (String, Client, Plan) {
     let (target, client) = suite.target(name, old).await;

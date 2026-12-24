@@ -57,6 +57,18 @@ fn edges(drafts: &[Draft], live: &ObjectCatalog, desired: &ObjectCatalog) -> BTr
     }
     for edge in &live.dependencies {
         link(drops.resolve(&edge.dependent), drops.resolve(&edge.referenced));
+        // Which column of a table uses a type or an extension is not read, so
+        // every dropped column of it goes first.
+        if edge.dependent.kind == ObjectKind::Table {
+            let columns: Vec<usize> = drafts
+                .iter()
+                .enumerate()
+                .filter(|(_, draft)| draft.role == Role::Drop && draft.step.object.kind == ObjectKind::Column)
+                .filter(|(_, draft)| table_of(&draft.step.object).as_ref() == Some(&edge.dependent))
+                .map(|(at, _)| at)
+                .collect();
+            link(&columns, drops.resolve(&edge.referenced));
+        }
     }
     for (at, draft) in drafts.iter().enumerate() {
         let object = &draft.step.object;

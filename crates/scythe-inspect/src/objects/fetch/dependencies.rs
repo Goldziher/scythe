@@ -47,6 +47,8 @@ raw(classid, objid, member_class, member_id, kind, schema, name, member) AS ( \
     JOIN pg_namespace n ON n.oid = e.typnamespace \
     LEFT JOIN pg_class rc ON rc.oid = e.typrelid \
     WHERE e.typtype IN ('c', 'd', 'e', 'r') \
+       OR (e.typtype = 'b' AND EXISTS (SELECT 1 FROM pg_depend bm WHERE bm.classid = 'pg_type'::regclass \
+                                       AND bm.objid = e.oid AND bm.deptype = 'e')) \
     UNION ALL \
     SELECT 'pg_proc'::regclass::oid, p.oid, 'pg_proc'::regclass::oid, p.oid, \
            CASE WHEN t.oid IS NULL THEN 'function' ELSE 'type' END, \

@@ -183,11 +183,13 @@ those steps come first and are committed one by one.
 - Security: every step that can widen access. Creating, altering or dropping a policy; disabling or un-forcing
   row-level security; adding a grant; a new `SECURITY DEFINER` function and every change to an existing function,
   since policies and views rest on what it answers; a changed query of an existing view, computing a materialized
-  view again, or a view losing `security_invoker` or `security_barrier`; dropping, replacing or disabling a trigger;
-  and changing an owner. The planner does not try to prove a change only narrows.
+  view again, or a view losing or changing a `security_invoker`, `security_barrier` or `check_option` entry that is
+  not off; dropping, replacing or disabling a trigger, or changing one so that it no longer fires for replicated
+  changes; and changing an owner. The planner does not try to prove a change only narrows.
 - Locking: a column type change that is not binary coercible or changes the collation, `SET NOT NULL`, a new column
-  whose value is computed for each row, a new validated constraint, a validation or an index on an existing table,
-  `SET LOGGED` or `UNLOGGED`, and attaching or detaching a partition.
+  whose value is computed or checked for each row (of a domain with constraints, `NOT NULL` or a volatile default, or
+  of a type whose schema was not read), a new partition of an existing table, a new validated constraint, a
+  validation or an index on an existing table, `SET LOGGED` or `UNLOGGED`, and attaching or detaching a partition.
 
 A changed view is replaced in place when `CREATE OR REPLACE VIEW` can apply it, that is when its columns stay and new
 ones only follow. Otherwise it is dropped and created, with everything that depends on it, in the same transaction.
