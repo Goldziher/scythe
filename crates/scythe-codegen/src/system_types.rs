@@ -128,7 +128,8 @@ fn parameter_cast(position: i64, sql_type: &str) -> String {
 /// Whether the generated code of `backend` binds a parameter of the object identifier type or
 /// `"char"` that `sql_type` is, or is an array of. A backend not named here binds none.
 ///
-/// Each arm was measured by running generated code against PostgreSQL 19, scalars and arrays.
+/// Each arm was measured by running generated code against PostgreSQL 19: every scalar, and the
+/// `oid`, `regclass` and `"char"` arrays.
 /// Binding is not decoding: most of these drivers bind an `oid` they cannot return as an `int64`.
 ///
 /// - `rust-sqlx` does not compile (`expected Oid, found i64`) and `rust-tokio-postgres` fails with
