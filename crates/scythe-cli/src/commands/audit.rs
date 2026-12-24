@@ -924,6 +924,9 @@ pub(crate) fn audit_explicit_files(
     let blocks = read_sql_blocks(config.as_ref(), config_path)?;
     let selector = SchemaSelector::new(&blocks, base_dir);
     let selected = selector.select_all(files, sql_dialect);
+    // `--dialect` says which engine runs the queries, whatever engine the
+    // block that supplies the schema names.
+    let unenforced_keys = engine == "redshift" || sql_dialect == SqlDialect::Snowflake;
     let mut catalogs = BTreeMap::new();
     for (path, index) in files.iter().zip(&selected) {
         let Some(index) = *index else {
@@ -934,7 +937,11 @@ pub(crate) fn audit_explicit_files(
             eprintln!("{}", dialect_mismatch_warning(path, &schema, engine));
         }
         if let Entry::Vacant(slot) = catalogs.entry(index) {
-            slot.insert(schema.load(base_dir)?.loaded.catalog);
+            let mut catalog = schema.load(base_dir)?.loaded.catalog;
+            if unenforced_keys {
+                catalog = catalog.with_unenforced_primary_keys();
+            }
+            slot.insert(catalog);
         }
     }
 

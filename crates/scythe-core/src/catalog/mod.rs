@@ -1772,6 +1772,9 @@ impl Catalog {
                 AlterTableOperation::DropConstraint { .. } | AlterTableOperation::DropPrimaryKey { .. } => {
                     self.mark_primary_key_unproven(&table_key);
                 }
+                AlterTableOperation::Inherit { parent } => {
+                    self.mark_primary_key_unproven(&object_name_to_key(&parent));
+                }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
                     let Some(table) = get_ddl_mut(
                         &mut self.tables,

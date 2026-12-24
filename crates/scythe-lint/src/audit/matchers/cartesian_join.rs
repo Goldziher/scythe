@@ -41,8 +41,9 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName,
-    Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value, ValueWithSpan, Visit, Visitor,
+    BinaryOperator, DataType, Distinct, Expr, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, LimitClause,
+    ObjectName, OrderBy, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value,
+    ValueWithSpan, Visit, Visitor,
 };
 
 use scythe_core::catalog::{Catalog, Column, FunctionReturn};
@@ -213,6 +214,9 @@ impl Proof<'_> {
         if limit_is_one(query) {
             return true;
         }
+        if self.may_expand_rows_outside_projection(query) {
+            return false;
+        }
         let mut ctes = ctes.to_vec();
         self.bind_ctes(query, &mut ctes);
         match query.body.as_ref() {
@@ -221,6 +225,29 @@ impl Proof<'_> {
             SetExpr::Query(inner) => self.query_is_single_row(inner, &ctes),
             _ => false,
         }
+    }
+
+    // Whether an `ORDER BY` or `DISTINCT ON` expression calls something that
+    // may return a set, which adds rows like one in the select list.
+    fn may_expand_rows_outside_projection(&self, query: &Query) -> bool {
+        let mut scan = self.scan();
+        if let Some(OrderBy {
+            kind: OrderByKind::Expressions(ordering),
+            ..
+        }) = &query.order_by
+        {
+            for ordering in ordering {
+                let _ = ordering.expr.visit(&mut scan);
+            }
+        }
+        if let SetExpr::Select(select) = query.body.as_ref()
+            && let Some(Distinct::On(exprs)) = &select.distinct
+        {
+            for expr in exprs {
+                let _ = expr.visit(&mut scan);
+            }
+        }
+        scan.unproven
     }
 
     // A `SELECT` from one table whose `WHERE` requires every primary key
@@ -414,14 +441,18 @@ impl Proof<'_> {
         !scan.unproven && is_ungrouped(select) && (select.from.is_empty() || scan.aggregate_found)
     }
 
-    fn scan_projection(&self, select: &Select) -> ProjectionScan<'_> {
-        let mut scan = ProjectionScan {
+    fn scan(&self) -> ProjectionScan<'_> {
+        ProjectionScan {
             catalog: self.catalog,
             query_depth: 0,
             aggregate_depth: 0,
             aggregate_found: false,
             unproven: false,
-        };
+        }
+    }
+
+    fn scan_projection(&self, select: &Select) -> ProjectionScan<'_> {
+        let mut scan = self.scan();
         for item in &select.projection {
             if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
                 let _ = expr.visit(&mut scan);
@@ -1262,6 +1293,13 @@ mod tests {
         "CREATE TABLE base (id integer PRIMARY KEY);",
         "CREATE TABLE derived_rows (extra integer) INHERITS (base);",
         "CREATE VIEW gadget_view AS SELECT id FROM gadgets;",
+        "CREATE TABLE shrunk (a integer, b integer, PRIMARY KEY (a, b));",
+        "ALTER TABLE shrunk DROP COLUMN b;",
+        "CREATE TABLE cascaded (a integer, b integer, PRIMARY KEY (a, b));",
+        "ALTER TABLE cascaded DROP COLUMN b CASCADE;",
+        "CREATE TABLE adopter (id integer PRIMARY KEY);",
+        "CREATE TABLE adopted (id integer NOT NULL);",
+        "ALTER TABLE adopted INHERIT adopter;",
         "CREATE FUNCTION lock_gadget(p_id uuid) RETURNS void LANGUAGE sql AS 'select';",
         "CREATE FUNCTION all_ids() RETURNS SETOF uuid LANGUAGE sql AS 'select id from gadgets';",
         "CREATE FUNCTION rows_of() RETURNS TABLE (id uuid) LANGUAGE sql AS 'select id from gadgets';",
@@ -1295,6 +1333,7 @@ mod tests {
             joined_to_widgets("SELECT id FROM public.gadgets WHERE (id = '00000000-0000-0000-0000-000000000000') FOR UPDATE"),
             joined_to_widgets("SELECT a FROM pairs WHERE a = $1 AND (b = 2 AND a > 0)"),
             joined_to_widgets("SELECT code FROM codes WHERE code = 'x'::text"),
+            joined_to_widgets("SELECT id FROM gadgets WHERE id = $1 ORDER BY lower(label), id"),
             "SELECT w.id FROM widgets w CROSS JOIN (SELECT id FROM gadgets WHERE id = $1) AS one".to_string(),
         ] {
             assert_eq!(keyed_messages(&sql, &[]), Vec::<String>::new(), "{sql}");
@@ -1333,6 +1372,13 @@ mod tests {
             "SELECT mixed($1)",
             "SELECT generate_series($1)",
             "SELECT undeclared($1)",
+            "SELECT a FROM shrunk WHERE a = 1",
+            "SELECT a FROM cascaded WHERE a = 1",
+            "SELECT id FROM adopter WHERE id = 1",
+            "SELECT id FROM gadgets WHERE id = $1 ORDER BY unnest(ARRAY[1, 2])",
+            "SELECT id FROM gadgets WHERE id = $1 ORDER BY id, all_ids()",
+            "SELECT DISTINCT ON (unnest(ARRAY[1, 2])) id FROM gadgets WHERE id = $1",
+            "SELECT 1 AS x ORDER BY unnest(ARRAY[1, 2])",
         ] {
             assert_eq!(keyed_messages(&joined_to_widgets(cte), &[]).len(), 1, "{cte}");
         }

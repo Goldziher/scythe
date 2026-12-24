@@ -51,6 +51,33 @@ fn sec08_lines(queries: &str) -> Vec<String> {
         .collect()
 }
 
+// `--dialect` names an engine that does not enforce keys, over a configured
+// schema and without one.
+#[test]
+fn an_engine_without_enforced_keys_is_reported_in_file_mode() {
+    for dialect in ["redshift", "snowflake"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("schema.sql"), SCHEMA).expect("write schema");
+        std::fs::write(dir.path().join("q.sql"), KEYED).expect("write queries");
+        let report = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
+                .args(["audit", "--format", "gcc", "--dialect", dialect])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("run scythe audit");
+            String::from_utf8(output.stdout).expect("utf-8 report")
+        };
+
+        let without_config = report(&["schema.sql", "q.sql"]);
+        assert!(without_config.contains("q.sql:3:1"), "{dialect}: {without_config}");
+        std::fs::write(dir.path().join("scythe.toml"), CONFIG).expect("write config");
+        let configured = report(&["q.sql"]);
+        assert!(configured.contains("q.sql:3:1"), "{dialect}: {configured}");
+        assert!(configured.contains("[SC-SEC08]"), "{dialect}: {configured}");
+    }
+}
+
 #[test]
 fn a_primary_key_lookup_is_not_reported() {
     assert_eq!(sec08_lines(KEYED), Vec::<String>::new());
