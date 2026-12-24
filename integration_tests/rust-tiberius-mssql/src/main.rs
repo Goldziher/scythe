@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Test: CreateUser
-let mut stream = client
+let stream = client
         .query(
             "INSERT INTO users (id, name, email, active) OUTPUT INSERTED.id, INSERTED.name, INSERTED.email, INSERTED.active, INSERTED.created_at VALUES (@p1, @p2, @p3, @p4)",
             &[&1i32, &"Alice", &"alice@example.com", &true],
@@ -90,7 +90,7 @@ let mut stream = client
     pass!("CreateUser");
 
     // Test: GetUserById
-let mut stream = client
+let stream = client
         .query(
             "SELECT id, name, email, active, created_at FROM users WHERE id = @p1",
             &[&user_id],
@@ -126,7 +126,7 @@ let rows = client
 
     // Test: CreateOrder
 let total = Decimal::from_str("99.95").unwrap();
-let mut stream = client
+let stream = client
         .query(
             "INSERT INTO orders (id, user_id, total, notes) OUTPUT INSERTED.id, INSERTED.user_id, INSERTED.total, INSERTED.notes, INSERTED.created_at VALUES (@p1, @p2, @p3, @p4)",
             &[&1i32, &user_id, &total, &"first order"],
@@ -167,7 +167,7 @@ client
         .execute("DELETE FROM users WHERE id = @p1", &[&user_id])
         .await?;
     // Verify user is gone
-    let mut stream = client
+    let stream = client
         .query(
             "SELECT id, name, email, active, created_at FROM users WHERE id = @p1",
             &[&user_id],

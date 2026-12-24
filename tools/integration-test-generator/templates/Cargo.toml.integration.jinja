@@ -15,7 +15,7 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "chrono", "rust
 {%- elif driver == "tokio-postgres" -%}
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 {%- elif driver == "tiberius" -%}
-tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "rust_decimal", "chrono"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls", "rust_decimal", "chrono"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 chrono = { version = "0.4", features = ["serde"] }
 url = "2"
