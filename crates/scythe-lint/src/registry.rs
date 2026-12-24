@@ -131,6 +131,10 @@ pub struct UnknownRuleId {
 pub enum UnknownRuleProblem {
     /// `SC-ALLOW01` / `SC-ALLOW02`: real findings, but their severity is fixed.
     FixedSeverity(&'static str),
+    /// An `SC-INS*` check: its severity is set under `[inspect.severity_overrides]`.
+    InspectRule,
+    /// An `SC-VER*`, `SC-CLUSTER*` or `SC-AUDIT00` finding, whose severity nothing configures.
+    NotConfigurable,
     /// No such rule; `suggestion` is the closest known id, when one is near.
     Unknown { suggestion: Option<String> },
 }
@@ -142,6 +146,16 @@ impl std::fmt::Display for UnknownRuleId {
                 f,
                 "\"{}\" has no effect: its severity is fixed ({severity}) and cannot be configured; \
                  suppress a single finding with `-- @allow` instead",
+                self.id
+            ),
+            UnknownRuleProblem::InspectRule => write!(
+                f,
+                "\"{}\" has no effect here: set an inspect check's severity under `[inspect.severity_overrides]`",
+                self.id
+            ),
+            UnknownRuleProblem::NotConfigurable => write!(
+                f,
+                "\"{}\" has no effect: its severity is fixed and cannot be configured",
                 self.id
             ),
             UnknownRuleProblem::Unknown { suggestion: Some(s) } => {
@@ -178,8 +192,12 @@ pub fn unknown_rule_ids(config: &LintConfig, extra_known: &[String]) -> Vec<Unkn
             let problem = match id.as_str() {
                 crate::allow::INVALID_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity("error"),
                 crate::allow::UNUSED_ALLOW_RULE_ID => UnknownRuleProblem::FixedSeverity("warn"),
+                _ if is_numbered(id, "SC-INS", 0..=27) || id == "SC-INS99" => UnknownRuleProblem::InspectRule,
+                _ if is_numbered(id, "SC-VER", 1..=5) || is_numbered(id, "SC-CLUSTER", 1..=4) || id == "SC-AUDIT00" => {
+                    UnknownRuleProblem::NotConfigurable
+                }
                 _ => UnknownRuleProblem::Unknown {
-                    suggestion: closest(id, &known),
+                    suggestion: suggest(id, &known),
                 },
             };
             UnknownRuleId {
@@ -190,6 +208,30 @@ pub fn unknown_rule_ids(config: &LintConfig, extra_known: &[String]) -> Vec<Unkn
         .collect();
     unknown.sort_by(|a, b| a.id.cmp(&b.id));
     unknown
+}
+
+/// Whether `id` is `prefix` followed by a two-digit number in `range`.
+fn is_numbered(id: &str, prefix: &str, range: std::ops::RangeInclusive<u8>) -> bool {
+    id.strip_prefix(prefix)
+        .filter(|digits| digits.len() == 2 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse().ok())
+        .is_some_and(|number| range.contains(&number))
+}
+
+/// An id's family: `SC-SEC` for `sc-sec03`.
+fn family(id: &str) -> String {
+    id.trim_end_matches(|c: char| c.is_ascii_digit()).to_uppercase()
+}
+
+/// The closest known id. An id of a known family is only matched within it, so a hint never
+/// points at an unrelated rule.
+fn suggest(id: &str, known: &[&str]) -> Option<String> {
+    let same_family: Vec<&str> = known
+        .iter()
+        .copied()
+        .filter(|other| family(other) == family(id))
+        .collect();
+    closest(id, if same_family.is_empty() { known } else { &same_family })
 }
 
 /// The candidate nearest to `id` by edit distance, when it is within a third of the id's length
@@ -392,6 +434,30 @@ pub fn drift_registry() -> RuleRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_real_id_outside_the_registries_is_explained_and_never_redirected() {
+        let ids = [
+            "SC-INS00",
+            "SC-INS27",
+            "SC-INS99",
+            "SC-VER01",
+            "SC-VER05",
+            "SC-CLUSTER04",
+            "SC-AUDIT00",
+        ];
+        for id in ids {
+            let mut config = crate::types::LintConfig::default();
+            config.rules.insert(id.to_string(), crate::types::Severity::Off);
+            let found = super::unknown_rule_ids(&config, &[]);
+            let problem = &found[0].problem;
+            assert!(
+                !matches!(problem, super::UnknownRuleProblem::Unknown { .. }),
+                "{id}: {problem:?}"
+            );
+            assert!(!found[0].to_string().contains("did you mean"), "{id}: {}", found[0]);
+        }
+    }
+
     use super::*;
     use crate::types::LintConfig;
 
