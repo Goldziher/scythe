@@ -22,6 +22,7 @@ mod scope;
 #[cfg(test)]
 mod srf_catalog_regression_tests;
 mod statements;
+mod system_functions;
 mod type_conversion;
 mod types;
 mod variant_analysis;
@@ -30,6 +31,7 @@ pub use helpers::{neutral_to_sql_label, strip_nullable};
 pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
 pub use options::{AnalyzeOptions, ArrayElements};
 pub use placeholders::numbered_placeholders;
+pub use system_functions::{SystemFunction, SystemFunctionNullability, system_functions};
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
     AnalyzedColumn, AnalyzedParam, AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo, GroupByConfig,

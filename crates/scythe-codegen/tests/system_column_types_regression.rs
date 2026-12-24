@@ -132,3 +132,29 @@ fn a_backend_rejects_the_system_types_it_does_not_decode() {
         );
     }
 }
+
+#[test]
+fn an_internal_catalog_column_asks_for_a_cast() {
+    let cases = [
+        ("SELECT relkind FROM pg_class;", "relkind::text"),
+        ("SELECT oid FROM pg_class;", "oid::bigint"),
+        ("SELECT proargtypes FROM pg_proc;", "proargtypes::oid[]::bigint[]"),
+        ("SELECT tgqual FROM pg_trigger;", "tgqual::text"),
+        ("SELECT to_regclass('docs') AS rel;", "rel::bigint"),
+        ("SELECT 'docs'::regclass AS rel;", "rel::bigint"),
+    ];
+    for (select, cast) in cases {
+        let err = generated("rust-sqlx", select).expect_err(select);
+        assert_eq!(err.code, ErrorCode::UnresolvedType, "{select}: {err}");
+        assert!(err.message.ends_with(&format!("e.g. {cast}")), "{select}: {err}");
+    }
+}
+
+#[test]
+fn readable_catalog_columns_generate_for_every_backend() {
+    let select = "SELECT c.relname, c.relnatts, c.relkind::text AS relkind, c.oid::bigint AS id, t.table_name \
+                  FROM pg_class c JOIN information_schema.tables t ON t.table_name = c.relname;";
+    for backend in postgresql_backends() {
+        generated(&backend, select).unwrap_or_else(|err| panic!("{backend}: {err}"));
+    }
+}

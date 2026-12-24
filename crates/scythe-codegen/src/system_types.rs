@@ -1,5 +1,6 @@
-//! PostgreSQL's internal types (`oid`, `xid`, `xid8`, `cid`, `tid`), which the
-//! system columns `tableoid`, `xmin`, `xmax`, `cmin`, `cmax` and `ctid` have.
+//! PostgreSQL's internal types: `oid`, `xid`, `xid8`, `cid` and `tid`, which the
+//! system columns `tableoid`, `xmin`, `xmax`, `cmin`, `cmax` and `ctid` have, and
+//! the object identifier and catalog types of the system catalog columns.
 //!
 //! The analyzer types them `int64` (`tid`: `string`), but whether a driver
 //! returns that is a property of the driver: most reject an unsigned 32-bit
@@ -13,12 +14,28 @@ use scythe_core::analyzer::AnalyzedColumn;
 use scythe_core::errors::{ErrorCode, ScytheError};
 
 /// The internal types and the cast that gives each a type every driver reads.
-const SYSTEM_TYPES: [(&str, &str); 5] = [
+const SYSTEM_TYPES: [(&str, &str); 21] = [
     ("oid", "::bigint"),
     ("xid", "::text::bigint"),
     ("xid8", "::text::bigint"),
     ("cid", "::text::bigint"),
     ("tid", "::text"),
+    ("regclass", "::bigint"),
+    ("regproc", "::bigint"),
+    ("regprocedure", "::bigint"),
+    ("regoper", "::bigint"),
+    ("regoperator", "::bigint"),
+    ("regtype", "::bigint"),
+    ("regnamespace", "::bigint"),
+    ("regrole", "::bigint"),
+    ("regcollation", "::bigint"),
+    ("\"char\"", "::text"),
+    ("pg_node_tree", "::text"),
+    ("aclitem[]", "::text[]"),
+    ("anyarray", "::text"),
+    ("oid[]", "::bigint[]"),
+    ("oidvector", "::oid[]::bigint[]"),
+    ("int2vector", "::int2[]"),
 ];
 
 /// The backends known to return the neutral type of an internal type (an

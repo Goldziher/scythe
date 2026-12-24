@@ -1305,55 +1305,6 @@ pub(super) fn function_arg_exprs(args: &[ast::FunctionArg]) -> Vec<Expr> {
         .collect()
 }
 
-/// The result type of a PostgreSQL system function that a schema does not declare: the hash,
-/// encoding-conversion, `to_reg*`, `pg_get_*` and privilege-check families. `first_arg_nullable`
-/// carries NULL through the strict ones.
-pub(super) fn pg_system_function_type(name: &str, first_arg_nullable: bool) -> Option<TypeInfo> {
-    let (neutral, nullable) = match name {
-        "sha224" | "sha256" | "sha384" | "sha512" | "convert_to" => ("bytes", first_arg_nullable),
-        "convert_from"
-        | "pg_get_functiondef"
-        | "pg_get_triggerdef"
-        | "pg_get_indexdef"
-        | "pg_get_constraintdef"
-        | "pg_get_viewdef"
-        | "pg_get_expr"
-        | "pg_get_userbyid"
-        | "pg_size_pretty"
-        | "quote_nullable" => ("string", first_arg_nullable),
-        "format_type"
-        | "pg_get_serial_sequence"
-        | "obj_description"
-        | "col_description"
-        | "shobj_description"
-        | "pg_relation_filepath" => ("string", true),
-        "current_database" | "current_schema" | "current_user" | "session_user" | "version" => ("string", false),
-        "to_regclass" | "to_regproc" | "to_regprocedure" | "to_regtype" | "to_regnamespace" | "to_regrole"
-        | "to_regoper" | "to_regoperator" | "to_regcollation" => ("int64", true),
-        "has_table_privilege"
-        | "has_schema_privilege"
-        | "has_function_privilege"
-        | "has_column_privilege"
-        | "has_database_privilege"
-        | "has_sequence_privilege"
-        | "has_any_column_privilege"
-        | "pg_has_role"
-        | "pg_table_is_visible"
-        | "pg_function_is_visible"
-        | "pg_type_is_visible" => ("bool", first_arg_nullable),
-        "pg_is_in_recovery" => ("bool", false),
-        "pg_relation_size"
-        | "pg_total_relation_size"
-        | "pg_table_size"
-        | "pg_indexes_size"
-        | "pg_database_size"
-        | "txid_current" => ("int64", first_arg_nullable),
-        "pg_backend_pid" | "pg_trigger_depth" => ("int32", false),
-        _ => return None,
-    };
-    Some(TypeInfo::new(neutral, nullable))
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::types::{ScopeColumn, ScopeSource};

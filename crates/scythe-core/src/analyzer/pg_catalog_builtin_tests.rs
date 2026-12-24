@@ -105,3 +105,129 @@ fn user_declared_function_wins() {
     let q = analyze(&cat, &parse_query(src).unwrap()).unwrap();
     assert_eq!(q.columns[0].neutral_type, "int32");
 }
+
+fn analyzed(cat: &Catalog, body: &str) -> super::AnalyzedQuery {
+    let src = format!("-- @name Q\n-- @returns :many\n{body}");
+    analyze(cat, &parse_query(&src).unwrap()).unwrap_or_else(|err| panic!("{body}: {err}"))
+}
+
+fn param_types(sql: &str) -> Vec<String> {
+    let q = analyzed(&catalog(), sql);
+    q.params.iter().map(|p| p.neutral_type.clone()).collect()
+}
+
+#[test]
+fn information_schema_views_resolve_when_qualified() {
+    let cases = [
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+        "SELECT column_name, ordinal_position, data_type FROM information_schema.columns",
+        "SELECT constraint_name FROM information_schema.table_constraints",
+        "SELECT column_name FROM information_schema.key_column_usage",
+        "SELECT constraint_name FROM information_schema.constraint_column_usage",
+        "SELECT unique_constraint_name FROM information_schema.referential_constraints",
+        "SELECT check_clause FROM information_schema.check_constraints",
+        "SELECT schema_name FROM information_schema.schemata",
+        "SELECT view_definition FROM information_schema.views",
+        "SELECT trigger_name FROM information_schema.triggers",
+        "SELECT routine_name FROM information_schema.routines",
+        "SELECT parameter_name FROM information_schema.parameters",
+        "SELECT sequence_name FROM information_schema.sequences",
+        "SELECT domain_name FROM information_schema.domains",
+        "SELECT indexname FROM pg_indexes",
+        "SELECT enumlabel FROM pg_enum",
+    ];
+    for sql in cases {
+        analyzed(&catalog(), sql);
+    }
+    assert!(run("SELECT table_name FROM tables").is_err());
+}
+
+#[test]
+fn information_schema_column_types() {
+    let q = analyzed(
+        &catalog(),
+        "SELECT table_name, ordinal_position FROM information_schema.columns",
+    );
+    let types: Vec<_> = q
+        .columns
+        .iter()
+        .map(|c| (c.neutral_type.as_str(), c.nullable))
+        .collect();
+    assert_eq!(types, [("string", true), ("int32", true)]);
+}
+
+#[test]
+fn columns_can_be_qualified_by_the_catalog_relation_name() {
+    analyzed(&catalog(), "SELECT pg_trigger.tgname FROM pg_catalog.pg_trigger");
+}
+
+#[test]
+fn function_arguments_type_bare_placeholders() {
+    assert_eq!(param_types("SELECT sha256($1) AS d"), ["bytes"]);
+    assert_eq!(param_types("SELECT convert_to($1, $2) AS d"), ["string", "string"]);
+    assert_eq!(param_types("SELECT to_regclass($1) AS r"), ["string"]);
+    assert_eq!(param_types("SELECT pg_get_functiondef($1) AS d"), ["int64"]);
+    assert_eq!(
+        param_types("SELECT has_table_privilege($1, $2) AS h"),
+        ["string", "string"]
+    );
+}
+
+#[test]
+fn guard_parameters_are_typed() {
+    let sql = "INSERT INTO audit (id, name)
+SELECT 1, 'x'
+WHERE NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    WHERE p.proname = $1 AND sha256(convert_to(p.prosrc, 'UTF8')) = sha256(convert_to($2, 'UTF8'))
+      AND p.oid = to_regproc($3)
+)";
+    assert_eq!(param_types(sql), ["string", "string", "string"]);
+}
+
+#[test]
+fn object_identifier_values_keep_their_sql_type() {
+    let q = analyzed(&catalog(), "SELECT to_regclass('audit') AS a, 'audit'::regclass AS b");
+    let types: Vec<_> = q.columns.iter().map(|c| c.sql_type.as_str()).collect();
+    assert_eq!(types, ["regclass", "regclass"]);
+    let q = analyzed(&catalog(), "SELECT c.oid::bigint AS a FROM pg_class c");
+    assert_ne!(q.columns[0].sql_type, "oid");
+}
+
+#[test]
+fn a_user_table_shadows_only_the_unqualified_catalog_name() {
+    let cat = Catalog::from_ddl(&["CREATE TABLE pg_trigger (custom INT NOT NULL);"]).unwrap();
+    analyzed(&cat, "SELECT custom FROM pg_trigger");
+    analyzed(&cat, "SELECT tgname FROM pg_catalog.pg_trigger");
+}
+
+#[test]
+fn a_user_table_does_not_shadow_an_information_schema_view() {
+    let cat = Catalog::from_ddl(&["CREATE TABLE tables (custom INT NOT NULL);"]).unwrap();
+    analyzed(&cat, "SELECT table_name FROM information_schema.tables");
+}
+
+#[test]
+fn engines_without_the_postgresql_catalog_do_not_get_it() {
+    for engine in ["duckdb", "redshift"] {
+        let cat = catalog().with_engine(engine);
+        for sql in [
+            "SELECT tgname FROM pg_catalog.pg_trigger",
+            "SELECT to_regclass('a') AS r",
+        ] {
+            let src = format!("-- @name Q\n-- @returns :many\n{sql}");
+            assert!(analyze(&cat, &parse_query(&src).unwrap()).is_err(), "{engine}: {sql}");
+        }
+    }
+    analyzed(
+        &catalog().with_engine("cockroachdb"),
+        "SELECT tgname FROM pg_catalog.pg_trigger",
+    );
+}
+
+#[test]
+fn other_dialects_do_not_get_the_postgresql_catalog() {
+    let cat = Catalog::from_ddl_with_dialect(&["CREATE TABLE t (a INT);"], &crate::SqlDialect::MySQL).unwrap();
+    let src = "-- @name Q\n-- @returns :many\nSELECT relname FROM pg_class";
+    assert!(analyze(&cat, &parse_query(src).unwrap()).is_err());
+}

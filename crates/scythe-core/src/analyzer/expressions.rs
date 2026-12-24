@@ -4,7 +4,8 @@ use crate::catalog::{Function, FunctionArgumentMode, FunctionReturn};
 use crate::dialect::SqlDialect;
 
 use super::helpers::*;
-use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
+use super::system_functions::system_function;
+use super::type_conversion::{datatype_to_neutral, is_object_identifier_type, sql_type_to_neutral};
 use super::types::*;
 
 /// `make_interval(years, months, weeks, days, hours, mins, secs)`: every field
@@ -179,7 +180,13 @@ impl<'a> Analyzer<'a> {
                     ast::CastKind::TryCast | ast::CastKind::SafeCast => true,
                     ast::CastKind::Cast | ast::CastKind::DoubleColon => inner_ti.nullable,
                 };
-                TypeInfo::new(neutral, nullable).with_declared_type(data_type.to_string())
+                let mut cast = TypeInfo::new(neutral, nullable).with_declared_type(data_type.to_string());
+                // Keeps the identifier type visible to codegen, which rejects what its driver cannot read.
+                let target = data_type.to_string().to_lowercase();
+                if self.catalog.dialect() == SqlDialect::PostgreSQL && is_object_identifier_type(&target) {
+                    cast.sql_type = Some(target);
+                }
+                cast
             }
 
             Expr::Function(func) => self.infer_function_type(func, scope),
@@ -1148,16 +1155,33 @@ impl<'a> Analyzer<'a> {
             // A function the schema declares wins over a built-in of the same name.
             _ => self
                 .infer_catalog_function_type(func, scope)
-                .or_else(|| {
-                    (self.catalog.dialect() == SqlDialect::PostgreSQL)
-                        .then(|| pg_system_function_type(&func_name, first_arg_nullable))
-                        .flatten()
-                })
+                .or_else(|| self.infer_system_function_type(func, &func_name, first_arg_nullable))
                 .unwrap_or_else(|| {
                     let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
                     TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), ti.nullable)
                 }),
         }
+    }
+
+    /// The type of a PostgreSQL system function, typing its bare placeholder arguments.
+    fn infer_system_function_type(
+        &mut self,
+        func: &ast::Function,
+        name: &str,
+        first_arg_nullable: bool,
+    ) -> Option<TypeInfo> {
+        let function = self
+            .catalog
+            .has_postgresql_system_catalog()
+            .then(|| system_function(name))
+            .flatten()?;
+        self.register_function_arg_types(func, function.args);
+        let neutral = sql_type_to_neutral(function.returns, self.catalog).into_owned();
+        let mut ti = TypeInfo::new(neutral, function.nullability.is_nullable(first_arg_nullable));
+        if is_object_identifier_type(function.returns) {
+            ti.sql_type = Some(function.returns.to_string());
+        }
+        Some(ti)
     }
 
     fn infer_catalog_function_type(&mut self, func: &ast::Function, scope: &Scope) -> Option<TypeInfo> {

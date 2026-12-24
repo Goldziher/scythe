@@ -9,10 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- PostgreSQL system relations (`pg_trigger`, `pg_proc`, `pg_class`, `pg_namespace`, `pg_type`, `pg_attribute`,
-  `pg_index`, `pg_constraint`, `pg_extension`, `pg_policy`, `pg_roles`, `pg_am`) and system functions (`sha256`,
-  `convert_to`, `to_regclass`, `pg_get_*`, `has_*_privilege`, ...) resolve without schema stubs; `oid` and `reg*`
-  types map to `int64`. Relations and functions the schema declares still win (#418).
+- PostgreSQL system relations and functions resolve without schema stubs: the common `pg_catalog` tables and views,
+  the common `information_schema` views (qualified only), and system functions such as `sha256`, `convert_to`,
+  `to_regclass`, `pg_get_*` and `has_*_privilege`, whose bare `$n` arguments are typed. Relations and functions the
+  schema declares still win. DuckDB and Redshift are unaffected (#418).
+- `oid` and `reg*` types map to `int64`. As with system columns, selecting a value of an internal catalog type
+  (`oid`, `reg*`, `"char"`, `pg_node_tree`, `aclitem[]`, `oid[]`, `oidvector`, `int2vector`) is an error that names
+  the cast to add, unless the backend decodes it.
 
 ## [0.22.2] - 2026-12-18
 
