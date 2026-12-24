@@ -14,6 +14,8 @@ fn catalog() -> Catalog {
         "CREATE TYPE mood AS ENUM ('happy', 'sad');",
         "CREATE TYPE \"Shade\" AS ENUM ('light', 'dark');",
         "CREATE TABLE paints (shade \"Shade\" NOT NULL, tone mood NOT NULL);",
+        "CREATE FUNCTION tbl_fn(n INTEGER) RETURNS TABLE (id BIGINT, label TEXT) LANGUAGE sql AS 'SELECT 1, 2';",
+        "CREATE FUNCTION rec_fn(payload JSONB) RETURNS SETOF record LANGUAGE sql AS 'SELECT 1';",
         "CREATE DOMAIN positive AS INTEGER CHECK (VALUE > 0);",
     ])
     .unwrap()
@@ -160,12 +162,13 @@ fn crosstab_and_dblink_are_not_accepted_by_name() {
     }
 }
 
+/// PostgreSQL rejects a list that types only some of its columns; scythe must not guess a type.
 #[test]
 fn a_mixed_typed_and_untyped_alias_list_is_rejected() {
-    assert_eq!(
-        error_code("SELECT r.a FROM jsonb_to_recordset($1::jsonb) AS r(a INT, b);"),
-        ErrorCode::UnknownTable
-    );
+    let query =
+        parse_query("-- @name Q\n-- @returns :many\nSELECT r.a FROM jsonb_to_recordset($1::jsonb) AS r(a INT, b);")
+            .unwrap();
+    assert!(analyze(&catalog(), &query).is_err());
 }
 
 #[test]
@@ -208,16 +211,26 @@ fn definition_list_types_map_to_neutral_types() {
 }
 
 /// Alias lists that name more columns than the function exposes, or that carry
-/// no types, are the pre-existing behavior of these built-ins and stay as it was.
+/// no types, keep the 0.22.2 behavior of these built-ins.
 #[test]
 fn untyped_alias_lists_on_builtin_table_functions_are_left_alone() {
+    for alias in ["e(a, b, c)", "e(\"Key\", v)"] {
+        assert_eq!(
+            columns(&format!(
+                "SELECT e.key, e.value FROM docs d, jsonb_each(d.payload) AS {alias};"
+            )),
+            [("key".to_string(), "string".to_string(), false), col("value", "json")],
+            "{alias}"
+        );
+    }
+    assert_eq!(
+        columns("SELECT u.a, u.n FROM unnest($1::int[]) WITH ORDINALITY AS u(a, n);"),
+        [col("a", "int32"), ("n".to_string(), "int64".to_string(), false)]
+    );
     for body in [
-        "SELECT 1 FROM docs d, jsonb_each(d.payload) AS e(a, b, c);",
-        "SELECT 1 FROM docs d, jsonb_each(d.payload) AS e(\"Key\", v);",
         "SELECT 1 FROM docs d, jsonb_populate_recordset(NULL::t, d.payload) AS p(a, b, c);",
         "SELECT 1 FROM regexp_matches('a', '(a)') AS m(g, x, y);",
         "SELECT 1 FROM string_to_table('a,b', ',') AS s(x, y);",
-        "SELECT 1 FROM unnest($1::int[]) WITH ORDINALITY AS u(a, n);",
         "SELECT 1 FROM docs d, jsonb_array_elements(d.payload) WITH ORDINALITY AS e(v, n);",
     ] {
         let query = parse_query(&format!("-- @name Q\n-- @returns :many\n{body}")).unwrap();
@@ -239,5 +252,30 @@ fn a_user_enum_in_the_list_types_like_a_table_column() {
     assert_eq!(
         columns("SELECT r.c FROM jsonb_to_recordset($1::jsonb) AS r(c mood);")[0].1,
         tone[0].1
+    );
+}
+
+/// A catalog function keeps its declared columns, overload matching and parameter
+/// types: the typed alias list is a PostgreSQL feature for `record` returns only.
+#[test]
+fn a_declared_table_function_keeps_its_catalog_columns() {
+    assert_eq!(
+        columns("SELECT f.id, f.label FROM docs d, LATERAL tbl_fn(1) AS f(id BIGINT, label TEXT);"),
+        columns("SELECT f.id, f.label FROM docs d, LATERAL tbl_fn(1) AS f(id, label);")
+    );
+}
+
+#[test]
+fn a_declared_function_binds_a_bare_placeholder_at_its_declared_type() {
+    let q = analyzed("SELECT f.id FROM tbl_fn($1) AS f(id BIGINT, label TEXT);", ":many");
+    assert_eq!(q.params.len(), 1);
+    assert_eq!(q.params[0].neutral_type, "int32");
+}
+
+#[test]
+fn a_declared_function_still_rejects_the_wrong_arity() {
+    assert_eq!(
+        error_code("SELECT f.id FROM tbl_fn(1, 2) AS f(id BIGINT, label TEXT);"),
+        error_code("SELECT f.id FROM tbl_fn(1, 2) AS f(id, label);")
     );
 }

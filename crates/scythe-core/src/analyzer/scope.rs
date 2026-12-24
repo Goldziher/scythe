@@ -435,38 +435,41 @@ impl<'a> Analyzer<'a> {
                 let func_name = object_name_to_string(name).to_lowercase();
                 let is_catalog_function = self.catalog.get_functions(&func_name).is_some();
                 let column_definitions = self.column_definition_list_columns(&func_name, alias.as_ref(), args, &*scope);
-                let cols = match func_name.as_str() {
-                    _ if column_definitions.is_some() => column_definitions.clone().unwrap_or_default(),
-                    "generate_series" => {
-                        let result_type = self.generate_series_result_type(args, &*scope);
-                        vec![ScopeColumn::new("generate_series", result_type, false)]
+                let cols = if let Some(columns) = column_definitions.clone() {
+                    columns
+                } else {
+                    match func_name.as_str() {
+                        "generate_series" => {
+                            let result_type = self.generate_series_result_type(args, &*scope);
+                            vec![ScopeColumn::new("generate_series", result_type, false)]
+                        }
+                        // The element type isn't inspected here (unlike the
+                        // select-list `unnest(...)` arm in `expressions.rs`, which
+                        // does), so there is no type to give this column -- mark
+                        // it rather than leave a bare "unknown" that could reach
+                        // codegen unexplained if it's ever selected (#223).
+                        "unnest" => vec![ScopeColumn::new("unnest", UNRESOLVED_EXPR_MARKER, true)],
+                        "jsonb_array_elements" | "json_array_elements" => vec![ScopeColumn::new("value", "json", true)],
+                        "jsonb_array_elements_text" | "json_array_elements_text" => {
+                            vec![ScopeColumn::new("value", "string", true)]
+                        }
+                        "jsonb_path_query" | "jsonb_path_query_first" => {
+                            vec![ScopeColumn::new("jsonb_path_query", "json", true)]
+                        }
+                        "jsonb_path_exists" => vec![ScopeColumn::new("jsonb_path_exists", "bool", false)],
+                        "jsonb_each" | "json_each" => vec![
+                            ScopeColumn::new("key", "string", false),
+                            ScopeColumn::new("value", "json", true),
+                        ],
+                        "jsonb_each_text" | "json_each_text" => vec![
+                            ScopeColumn::new("key", "string", false),
+                            ScopeColumn::new("value", "string", true),
+                        ],
+                        "jsonb_object_keys" | "json_object_keys" => {
+                            vec![ScopeColumn::new("jsonb_object_keys", "string", false)]
+                        }
+                        _ => self.catalog_function_columns(&func_name, args, scope, alias.as_ref())?,
                     }
-                    // The element type isn't inspected here (unlike the
-                    // select-list `unnest(...)` arm in `expressions.rs`, which
-                    // does), so there is no type to give this column -- mark
-                    // it rather than leave a bare "unknown" that could reach
-                    // codegen unexplained if it's ever selected (#223).
-                    "unnest" => vec![ScopeColumn::new("unnest", UNRESOLVED_EXPR_MARKER, true)],
-                    "jsonb_array_elements" | "json_array_elements" => vec![ScopeColumn::new("value", "json", true)],
-                    "jsonb_array_elements_text" | "json_array_elements_text" => {
-                        vec![ScopeColumn::new("value", "string", true)]
-                    }
-                    "jsonb_path_query" | "jsonb_path_query_first" => {
-                        vec![ScopeColumn::new("jsonb_path_query", "json", true)]
-                    }
-                    "jsonb_path_exists" => vec![ScopeColumn::new("jsonb_path_exists", "bool", false)],
-                    "jsonb_each" | "json_each" => vec![
-                        ScopeColumn::new("key", "string", false),
-                        ScopeColumn::new("value", "json", true),
-                    ],
-                    "jsonb_each_text" | "json_each_text" => vec![
-                        ScopeColumn::new("key", "string", false),
-                        ScopeColumn::new("value", "string", true),
-                    ],
-                    "jsonb_object_keys" | "json_object_keys" => {
-                        vec![ScopeColumn::new("jsonb_object_keys", "string", false)]
-                    }
-                    _ => self.catalog_function_columns(&func_name, args, scope, alias.as_ref())?,
                 };
 
                 let cols = if let Some(a) = alias
@@ -602,8 +605,9 @@ impl<'a> Analyzer<'a> {
     /// The function returns an anonymous `record`, so the list is the only
     /// source of its columns. PostgreSQL fills a missing JSON key with NULL,
     /// hence every column is nullable. `None` unless every alias column
-    /// carries a type, which keeps plain column-rename lists untouched. Only
-    /// record-returning functions qualify, so a misspelled name still fails.
+    /// carries a type, which keeps plain column-rename lists untouched. Only the
+    /// built-in JSON record functions qualify: a function declared in the
+    /// schema keeps the catalog path and its declared columns and types.
     ///
     /// The call's placeholder arguments are bound here: `FROM` is not walked
     /// by parameter collection, so an unbound `$1::jsonb` would be rejected.
@@ -616,7 +620,7 @@ impl<'a> Analyzer<'a> {
     ) -> Option<Vec<ScopeColumn>> {
         let alias = alias?;
         let builtin = RECORD_RETURNING_FUNCTIONS.contains(&builtin_name(function_name));
-        if !builtin && self.catalog.get_functions(function_name).is_none() {
+        if !builtin {
             return None;
         }
         if alias.columns.is_empty() || alias.columns.iter().any(|column| column.data_type.is_none()) {
@@ -624,7 +628,7 @@ impl<'a> Analyzer<'a> {
         }
         for expr in function_arg_exprs(args) {
             let inferred = self.infer_expr_type(&expr, scope).neutral_type;
-            let neutral = if builtin && inferred == "unknown" {
+            let neutral = if inferred == "unknown" {
                 "json".to_string()
             } else {
                 inferred
