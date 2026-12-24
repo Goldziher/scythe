@@ -14,6 +14,8 @@ mod param_binding_tests;
 #[cfg(test)]
 mod param_nullability_tests;
 mod params;
+#[cfg(test)]
+mod pg_catalog_builtin_tests;
 mod placeholders;
 mod query_fingerprint;
 mod scope;

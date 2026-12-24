@@ -1145,10 +1145,18 @@ impl<'a> Analyzer<'a> {
                 TypeInfo::new("bool", false)
             }
 
-            _ => self.infer_catalog_function_type(func, scope).unwrap_or_else(|| {
-                let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
-                TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), ti.nullable)
-            }),
+            // A function the schema declares wins over a built-in of the same name.
+            _ => self
+                .infer_catalog_function_type(func, scope)
+                .or_else(|| {
+                    (self.catalog.dialect() == SqlDialect::PostgreSQL)
+                        .then(|| pg_system_function_type(&func_name, first_arg_nullable))
+                        .flatten()
+                })
+                .unwrap_or_else(|| {
+                    let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                    TypeInfo::new(format!("{UNKNOWN_FUNCTION_MARKER}{qualified_name}"), ti.nullable)
+                }),
         }
     }
 

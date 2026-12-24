@@ -136,6 +136,9 @@ pub fn sql_type_to_neutral(sql_type: &str, catalog: &Catalog) -> Cow<'static, st
         "boolean" | "bool" => Cow::Borrowed("bool"),
 
         "bytea" => Cow::Borrowed("bytes"),
+        // ~keep Object identifiers are unsigned 32-bit; int64 holds every value.
+        "oid" | "regclass" | "regproc" | "regprocedure" | "regoper" | "regoperator" | "regtype" | "regnamespace"
+        | "regrole" | "regcollation" | "xid" | "cid" => Cow::Borrowed("int64"),
         "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary" | "bfile" => Cow::Borrowed("bytes"),
 
         "uuid" | "uniqueidentifier" => Cow::Borrowed("uuid"),

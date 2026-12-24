@@ -3,6 +3,7 @@ mod dependencies;
 mod fingerprint;
 mod functions;
 mod identity;
+mod pg_catalog;
 mod schemas;
 mod search_path;
 pub(crate) mod type_normalizer;
@@ -515,7 +516,11 @@ impl Catalog {
     }
 
     pub fn get_table(&self, name: &str) -> Option<&Table> {
-        lookup_qualified(&self.tables, name, self.scope())
+        lookup_qualified(&self.tables, name, self.scope()).or_else(|| {
+            (self.dialect == SqlDialect::PostgreSQL)
+                .then(|| pg_catalog::builtin_relation(name))
+                .flatten()
+        })
     }
 
     pub fn get_enum(&self, name: &str) -> Option<&EnumType> {
