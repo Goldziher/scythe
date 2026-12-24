@@ -85,9 +85,9 @@ history_tables = ["public.pgmigrations"]
 ignore_objects = ["public.events_20*"]
 ```
 
-`--schema` replaces `schemas`; `--history-table` and `--ignore-object` add to their lists; `--grants` and `--ownership` can only turn an
-option on. An unknown key is an error. The
-settings are recorded in the plan, so `apply` does not read them. The shadow server is given by flag or environment,
+`--schema` replaces `schemas`; `--history-table` and `--ignore-object` add to their lists; `--grants` and `--ownership`
+can only turn an option on. An unknown key is an error.
+`schemas`, `grants` and `ownership` are recorded in the plan, so `apply` does not read them. The shadow server is given by flag or environment,
 and the `--allow-*` options of `apply` cannot be configured.
 
 ## Target database
@@ -158,7 +158,6 @@ jobs:
           --health-interval 5s
           --health-retries 10
     env:
-      DATABASE_URL: ${{ secrets.PLAN_DATABASE_URL }}
       SCYTHE_SHADOW_DATABASE_URL: postgres://postgres@localhost:5433/postgres
     steps:
       - uses: actions/checkout@v7
@@ -175,6 +174,8 @@ jobs:
             echo "The plan needs a review before it is applied." >&2
             exit 1
           }
+        env:
+          DATABASE_URL: ${{ secrets.PLAN_DATABASE_URL }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -191,7 +192,7 @@ jobs:
 - `plan` only reads the target, so give `PLAN_DATABASE_URL` a role that cannot write.
 - The schema files of the pull request run on the shadow server as a superuser, in a job that holds the target URL.
   Run this only for authors you trust; GitHub gives pull requests from forks no secrets.
-- For a drift check on a schedule, run `scythe plan` alone: it fails the job when anything is pending.
+- For a drift check on a schedule, run `scythe plan --format github` alone: it fails the job when anything is pending.
 - To deploy, apply the reviewed `plan.json` in a job that needs an approval, with the `--allow-*` options the review
   granted. `apply` refuses it when the database has changed since.
 
