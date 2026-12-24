@@ -170,7 +170,7 @@ message = "{op} {target} inside application SQL — privilege escalation risk; r
 matcher = "session_mutation"
 
 [rule.matcher_args]
-kinds = ["set_role", "set_session_authorization", "reset_role"]
+kinds = ["set_role", "set_session_authorization", "reset_role", "reset_session_authorization"]
 
 # objects. SC-SEC10 owns the escalating SECURITY DEFINER case at `error`;
 [[rule]]

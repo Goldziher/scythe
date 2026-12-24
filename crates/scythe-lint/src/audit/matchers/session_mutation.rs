@@ -6,14 +6,14 @@
 //! - `set_role` — `SET [SESSION|LOCAL] ROLE <name>` (or `SET ROLE NONE`).
 //! - `set_session_authorization` — `SET SESSION AUTHORIZATION <name | DEFAULT>`.
 //! - `reset_role` — `RESET ROLE` (returns to the session role).
-//!
-//! Note: sqlparser 0.62 does not parse `RESET SESSION AUTHORIZATION` — it
-//! errors at parse time, so that variant cannot be detected here.
+//! - `reset_session_authorization` — `RESET SESSION AUTHORIZATION`, also spelled
+//!   `RESET session_authorization` (returns to the authenticated user).
 //!
 //! Emits `MatcherHit` with bindings:
-//! - `op`     — `"SET ROLE"`, `"SET SESSION AUTHORIZATION"`, or `"RESET ROLE"`
+//! - `op`     — `"SET ROLE"`, `"SET SESSION AUTHORIZATION"`, `"RESET ROLE"`,
+//!   or `"RESET SESSION AUTHORIZATION"`
 //! - `target` — the role or user specified (or `"NONE"` for `SET ROLE NONE`
-//!   and `"to default"` for `RESET ROLE`, so the rendered sentence reads
+//!   and `"to default"` for the `RESET` forms, so the rendered sentence reads
 //!   naturally)
 //!
 //! CWE-269 (Improper Privilege Management).
@@ -31,7 +31,7 @@ pub fn match_session_mutation(ctx: &LintContext<'_>, args: &toml::Table) -> Vec<
 
     match ctx.stmt {
         Statement::Set(set) => match_set(set, &kinds),
-        Statement::Reset(reset) if kinds.iter().any(|k| k == "reset_role") => match_reset_role(&reset.reset),
+        Statement::Reset(reset) => match_reset(&reset.reset, &kinds),
         _ => Vec::new(),
     }
 }
@@ -56,17 +56,25 @@ fn match_set(set: &Set, kinds: &[String]) -> Vec<MatcherHit> {
     }
 }
 
-fn match_reset_role(reset: &Reset) -> Vec<MatcherHit> {
-    let Reset::ConfigurationParameter(name) = reset else {
+fn match_reset(reset: &Reset, kinds: &[String]) -> Vec<MatcherHit> {
+    let parameter = match reset {
+        Reset::SessionAuthorization => "session_authorization",
+        Reset::ConfigurationParameter(name) => name
+            .0
+            .last()
+            .and_then(|p| p.as_ident().map(|i| i.value.as_str()))
+            .unwrap_or_default(),
+        Reset::ALL => return Vec::new(),
+    };
+    let (kind, op) = if parameter.eq_ignore_ascii_case("role") {
+        ("reset_role", "RESET ROLE")
+    } else if parameter.eq_ignore_ascii_case("session_authorization") {
+        ("reset_session_authorization", "RESET SESSION AUTHORIZATION")
+    } else {
         return Vec::new();
     };
-    let parameter = name
-        .0
-        .last()
-        .and_then(|p| p.as_ident().map(|i| i.value.as_str()))
-        .unwrap_or_default();
-    if parameter.eq_ignore_ascii_case("role") {
-        vec![make_hit("RESET ROLE", "to default".to_string())]
+    if kinds.iter().any(|k| k == kind) {
+        vec![make_hit(op, "to default".to_string())]
     } else {
         Vec::new()
     }
@@ -206,6 +214,32 @@ mod tests {
         let args = make_args(&["set_role", "set_session_authorization"]);
         let hits = match_session_mutation(&ctx, &args);
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn fires_on_reset_session_authorization_when_kind_enabled() {
+        for sql in ["RESET SESSION AUTHORIZATION", "RESET session_authorization"] {
+            let (stmt, analyzed, catalog, annotations) = make_parts(sql);
+            let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+            let args = make_args(&["reset_session_authorization"]);
+            let hits = match_session_mutation(&ctx, &args);
+            assert_eq!(hits.len(), 1, "{sql}");
+            assert_eq!(
+                hits[0].bindings.get("op").map(|s| s.as_str()),
+                Some("RESET SESSION AUTHORIZATION")
+            );
+            assert_eq!(hits[0].bindings.get("target").map(|s| s.as_str()), Some("to default"));
+        }
+    }
+
+    #[test]
+    fn reset_session_authorization_silent_when_kind_omitted() {
+        for sql in ["RESET SESSION AUTHORIZATION", "RESET session_authorization"] {
+            let (stmt, analyzed, catalog, annotations) = make_parts(sql);
+            let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+            let args = make_args(&["set_role", "set_session_authorization", "reset_role"]);
+            assert!(match_session_mutation(&ctx, &args).is_empty(), "{sql}");
+        }
     }
 
     #[test]

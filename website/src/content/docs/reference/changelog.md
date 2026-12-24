@@ -9,6 +9,11 @@ For the latest changes, see the [CHANGELOG.md](https://github.com/Goldziher/scyt
 
 ## [Unreleased]
 
+### Fixed
+
+- A parameter in the `ON CONFLICT (columns) WHERE ...` predicate is now part of the generated signature; an unknown column there is an error.
+- SC-SEC11 now reports `RESET SESSION AUTHORIZATION`.
+
 ## [0.22.2] - 2026-12-18
 
 ### Added
