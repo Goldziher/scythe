@@ -302,3 +302,41 @@ fn schema_declared_record_function_takes_its_columns_from_the_definition_list() 
         assert_eq!(result.params.len(), 1, "{returns}");
     }
 }
+
+fn error(catalog: &Catalog, body: &str) -> String {
+    let query = parse_query(&format!("-- @name Q\n-- @returns :many\n{body}")).unwrap();
+    analyze(catalog, &query).expect_err(body).to_string()
+}
+
+#[test]
+fn a_star_select_over_a_definition_list_is_not_named_after_the_function() {
+    for body in [
+        "SELECT * FROM jsonb_to_recordset($1::jsonb) AS r(id BIGINT)",
+        "SELECT * FROM rec_fn($1::jsonb) AS r(id BIGINT)",
+    ] {
+        assert_eq!(analyzed(body, ":many").source_table, None, "{body}");
+    }
+}
+
+#[test]
+fn with_ordinality_and_a_definition_list_is_rejected_as_postgresql_does() {
+    let body = "SELECT * FROM jsonb_to_recordset($1::jsonb) WITH ORDINALITY AS r(id BIGINT)";
+    let message = error(&catalog(), body);
+    assert!(message.contains("WITH ORDINALITY"), "{message}");
+}
+
+#[test]
+fn a_declared_function_shadowing_a_built_in_keeps_its_declared_type() {
+    let catalog = Catalog::from_ddl(&[
+        "CREATE FUNCTION jsonb_to_record(a int) RETURNS TABLE (z text) LANGUAGE sql AS 'SELECT 1';",
+    ])
+    .unwrap();
+    let query = parse_query("-- @name Q\n-- @returns :many\nSELECT * FROM jsonb_to_record(1) AS f(q BIGINT)").unwrap();
+    let result = analyze(&catalog, &query).unwrap();
+    let columns: Vec<_> = result
+        .columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.neutral_type.as_str()))
+        .collect();
+    assert_eq!(columns, [("q", "string")]);
+}

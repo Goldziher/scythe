@@ -35,7 +35,7 @@ fn builtin_name(function_name: &str) -> &str {
 }
 
 /// Whether a table alias is a column definition list: every column carries a type.
-fn is_definition_list(alias: &ast::TableAlias) -> bool {
+pub(super) fn is_definition_list(alias: &ast::TableAlias) -> bool {
     !alias.columns.is_empty() && alias.columns.iter().all(|column| column.data_type.is_some())
 }
 
@@ -188,6 +188,19 @@ impl<'a> Analyzer<'a> {
         joins: &mut Vec<JoinOn<'q>>,
         nullable_from_join: bool,
     ) -> Result<(), ScytheError> {
+        if let TableFactor::Table {
+            with_ordinality, alias, ..
+        }
+        | TableFactor::Function {
+            with_ordinality, alias, ..
+        } = tf
+            && *with_ordinality
+            && alias.as_ref().is_some_and(is_definition_list)
+        {
+            return Err(ScytheError::type_mismatch(
+                "WITH ORDINALITY cannot be used with a column definition list",
+            ));
+        }
         match tf {
             TableFactor::Table { name, alias, args, .. } => {
                 let table_name = object_name_to_string(name).to_lowercase();
@@ -650,7 +663,9 @@ impl<'a> Analyzer<'a> {
         scope: &Scope,
     ) -> Option<Vec<ScopeColumn>> {
         let alias = alias?;
-        let builtin = RECORD_RETURNING_FUNCTIONS.contains(&builtin_name(function_name));
+        // A schema-declared function of the same name shadows the built-in.
+        let builtin = RECORD_RETURNING_FUNCTIONS.contains(&builtin_name(function_name))
+            && self.catalog.get_functions(function_name).is_none();
         if !builtin {
             return None;
         }
