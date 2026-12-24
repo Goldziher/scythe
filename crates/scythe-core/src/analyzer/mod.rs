@@ -19,6 +19,8 @@ mod query_fingerprint;
 mod scope;
 #[cfg(test)]
 mod set_returning_column_def_tests;
+#[cfg(test)]
+mod srf_catalog_regression_tests;
 mod statements;
 mod type_conversion;
 mod types;
