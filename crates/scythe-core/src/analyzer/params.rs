@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use ahash::AHashSet;
 use sqlparser::ast::{self, BinaryOperator, Expr, InTarget, WindowType};
 use sqlparser::tokenizer::Span;
 
@@ -963,6 +964,64 @@ impl<'a> Analyzer<'a> {
             }
             _ => {}
         }
+    }
+}
+
+/// The `$n` placeholders compared by an `AND`ed condition of the statement's
+/// own `WHERE`: with a NULL the condition is unknown for every row. Empty for
+/// a set operation, and for a query whose `WITH` writes data, which runs
+/// whether or not the `WHERE` matches.
+pub(super) fn filtering_placeholders(stmt: &ast::Statement) -> AHashSet<i64> {
+    let selection = match stmt {
+        ast::Statement::Query(query) => {
+            let writes = query.with.iter().flat_map(|with| &with.cte_tables).any(|cte| {
+                !matches!(
+                    cte.query.body.as_ref(),
+                    ast::SetExpr::Select(_) | ast::SetExpr::Values(_)
+                )
+            });
+            match query.body.as_ref() {
+                ast::SetExpr::Select(select) if !writes => select.selection.as_ref(),
+                _ => None,
+            }
+        }
+        ast::Statement::Update(update) => update.selection.as_ref(),
+        ast::Statement::Delete(delete) => delete.selection.as_ref(),
+        _ => None,
+    };
+    let mut positions = AHashSet::new();
+    let mut conditions: Vec<&Expr> = selection.into_iter().collect();
+    while let Some(condition) = conditions.pop() {
+        match condition {
+            Expr::Nested(inner) => conditions.push(inner),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => conditions.extend([left.as_ref(), right.as_ref()]),
+            Expr::BinaryOp {
+                left,
+                op:
+                    BinaryOperator::Eq
+                    | BinaryOperator::NotEq
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                right,
+            } => positions.extend([left, right].into_iter().filter_map(|side| numbered_placeholder(side))),
+            _ => {}
+        }
+    }
+    positions
+}
+
+// The number of a `$n` placeholder, possibly cast or parenthesized.
+fn numbered_placeholder(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => numbered_placeholder(inner),
+        Expr::Value(vws) => parse_placeholder(value_is_placeholder(vws)?),
+        _ => None,
     }
 }
 

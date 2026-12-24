@@ -1206,7 +1206,8 @@ impl<'a> Analyzer<'a> {
                 if declaration.mode == FunctionArgumentMode::Variadic {
                     neutral_type = array_element_type(&neutral_type).unwrap_or(&neutral_type).to_string();
                 }
-                self.register_param(position, declaration.name.clone(), Some(neutral_type), true, None);
+                let nullable = !self.filtering_params.contains(&position);
+                self.register_param(position, declaration.name.clone(), Some(neutral_type), nullable, None);
             }
         }
     }

@@ -4,6 +4,7 @@ use crate::dialect::SqlDialect;
 use crate::errors::{ErrorCode, ScytheError};
 
 use super::helpers::*;
+use super::params::filtering_placeholders;
 use super::placeholders::{expr_has_placeholder, expr_numbered_placeholders};
 use super::type_conversion::datatype_to_neutral;
 use super::types::*;
@@ -97,6 +98,7 @@ impl<'a> Analyzer<'a> {
         &mut self,
         stmt: &Statement,
     ) -> Result<(Vec<AnalyzedColumn>, Vec<ParamInfo>), ScytheError> {
+        self.filtering_params = filtering_placeholders(stmt);
         match stmt {
             Statement::Query(query) => {
                 let cols = self.analyze_query(query)?;

@@ -652,7 +652,7 @@ impl TypeInfo {
 use std::ops::Range;
 use std::rc::Rc;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::Expr;
 use sqlparser::tokenizer::Span;
 
@@ -723,6 +723,9 @@ pub(super) struct Analyzer<'a> {
     /// `NOT NULL` column, which no other use of the placeholder can make
     /// nullable.
     pub(super) requires_value: bool,
+    /// Placeholders whose NULL leaves the statement nothing to match, so
+    /// passing one to a schema function does not make it nullable.
+    pub(super) filtering_params: AHashSet<i64>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -745,6 +748,7 @@ impl<'a> Analyzer<'a> {
             param_type_overrides: AHashMap::new(),
             outer_scopes: Vec::new(),
             requires_value: false,
+            filtering_params: AHashSet::new(),
         }
     }
 
