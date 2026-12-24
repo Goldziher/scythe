@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use crate::error::InspectError;
 use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef};
+use crate::schema_diff::IgnoreObjects;
 
 use super::change::{Change, ChangeDetail, Diff, Operation, Sides};
 
@@ -31,6 +32,10 @@ pub struct DiffOptions {
     /// does not declare is left alone. `scythe_schema_migrations`, the default
     /// of `scythe migrate`, is always one.
     pub history_tables: Vec<String>,
+    /// Objects only the live database has and these globs match are left
+    /// alone, with everything on them: what another tool or the application
+    /// creates at run time, such as the partitions of a declared table.
+    pub ignore_objects: IgnoreObjects,
 }
 
 /// Compare `live` with `desired`.
@@ -59,6 +64,8 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
     access::compare(live, desired, options, &mut out);
     annotations::comments(live, desired, &mut out);
     keep_migration_history(live, desired, &options.history_tables, &mut out);
+    out.changes
+        .retain(|change| !ignored(live, desired, &options.ignore_objects, &change.object));
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();
@@ -95,6 +102,59 @@ fn keep_migration_history(live: &ObjectCatalog, desired: &ObjectCatalog, named: 
             && declares(live, &object.schema, &object.name)
             && !declares(desired, &object.schema, &object.name))
     });
+}
+
+/// Whether `object` is left alone: it, or the table it belongs to, matches
+/// `ignore` and is not in the desired state.
+pub(in crate::plan) fn ignored(
+    live: &ObjectCatalog,
+    desired: &ObjectCatalog,
+    ignore: &IgnoreObjects,
+    object: &ObjectRef,
+) -> bool {
+    if ignore.is_empty() {
+        return false;
+    }
+    let left_alone = |kind: ObjectKind, schema: &str, name: &str, member: &str| {
+        let qualified = if schema.is_empty() {
+            name.to_string()
+        } else {
+            format!("{schema}.{name}")
+        };
+        ignore.matches(&qualified) && !annotations::exists(desired, &object_ref(kind, schema, name, member))
+    };
+    let ObjectRef {
+        kind,
+        schema,
+        name,
+        member,
+    } = object;
+    let table = |name: &str| left_alone(ObjectKind::Table, schema, name, "");
+    match kind {
+        // A view's columns carry privileges and comments too.
+        ObjectKind::Table | ObjectKind::Column | ObjectKind::Constraint | ObjectKind::Policy | ObjectKind::Trigger => {
+            table(name) && !annotations::exists(desired, &object_ref(ObjectKind::View, schema, name, ""))
+        }
+        // A declared index or sequence is compared whatever it is on.
+        ObjectKind::Index => {
+            let index = live.indexes.iter().find(|i| i.schema == *schema && i.name == *name);
+            let on_ignored = index.is_some_and(|index| {
+                table(&index.table)
+                    && !annotations::exists(desired, &object_ref(ObjectKind::View, schema, &index.table, ""))
+            });
+            !annotations::exists(desired, object) && (on_ignored || left_alone(*kind, schema, name, ""))
+        }
+        ObjectKind::Sequence => {
+            let sequence = live.sequences.iter().find(|s| s.schema == *schema && s.name == *name);
+            let owner = sequence.and_then(|s| s.owned_by.as_ref());
+            !annotations::exists(desired, object)
+                && (owner.is_some_and(|by| left_alone(ObjectKind::Table, &by.schema, &by.table, ""))
+                    || left_alone(*kind, schema, name, ""))
+        }
+        ObjectKind::Schema | ObjectKind::Extension | ObjectKind::Type | ObjectKind::View | ObjectKind::Function => {
+            left_alone(*kind, schema, name, member)
+        }
+    }
 }
 
 // The two sides of every key either list has.

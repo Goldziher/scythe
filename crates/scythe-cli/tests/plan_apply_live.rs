@@ -310,6 +310,28 @@ fn history_tables_of_the_config_are_kept_along_with_those_of_the_flag() {
 }
 
 #[test]
+fn ignored_objects_of_the_config_and_the_flag_are_left_alone() {
+    let fixture = Fixture::new(
+        "ignore",
+        "CREATE TABLE runtime_a (id integer); CREATE TABLE queue_b (id integer)",
+    );
+    fixture.declare("CREATE TABLE t (id integer);\n");
+    fixture.configure("ignore_objects = [\"runtime_*\"]");
+
+    let planned = fixture.scythe(&["plan", "--ignore-object", "public.queue_*"]).code(2);
+    let invalid = fixture.scythe(&["plan", "--ignore-object", "["]).code(1);
+
+    fixture.drop_database();
+    let output = stdout(&planned);
+    assert!(
+        output.contains("CREATE TABLE") && !output.contains("DROP TABLE"),
+        "{output}"
+    );
+    let error = String::from_utf8_lossy(&invalid.get_output().stderr).into_owned();
+    assert!(error.contains("invalid glob"), "{error}");
+}
+
+#[test]
 fn format_github_annotates_flagged_steps_with_commands_off_around_the_statements() {
     let fixture = Fixture::new("github", "CREATE TABLE gone (id integer)");
     fixture.declare("CREATE TABLE t (id integer);\nCOMMENT ON TABLE t IS 'a\n::error::forged';\n");

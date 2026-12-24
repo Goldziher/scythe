@@ -882,6 +882,7 @@ schemas = ["public", "app"]  # default: every user schema
 grants = true                # also plan privileges
 ownership = false            # also plan owners
 history_tables = []          # migration history tables to leave alone
+ignore_objects = []          # globs of objects only the database has
 ```
 
 ### `[audit]`

@@ -121,7 +121,8 @@ The shadow database is created from `template0` and dropped afterwards. A plan r
 
 A file is cut at its first dbmate or goose `down` marker, and refused when its down section cannot be told apart
 from the schema. A migration history table the files do not declare is not dropped: `scythe_schema_migrations`, and
-those named with `--history-table`. The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
+those named with `--history-table`. Objects only the live database has that an `--ignore-object` glob
+matches are not planned either. The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
 meta-commands are not understood. Files that hold no statement, or leave a transaction open, are an error rather than
 an empty desired state. The shadow database is dropped also after a failure; a killed process leaves a
 `scythe_shadow_*` database behind.
@@ -241,3 +242,41 @@ and security steps need their `--allow-*` flag to be applied.
 `[plan]` in `scythe.toml` sets the compared schemas, grants, ownership and history tables; the allowances are flags only.
 `--format github` prints annotations for CI, and the guide has a
 [CI gate](/scythe/guide/plan-apply/#ci-gate) that reads the step flags from the JSON plan.
+
+## Qualification (stage 6)
+
+v1 was run against a large PostgreSQL 18 schema that relies on row-level security, `SECURITY DEFINER` functions and
+triggers, and compared with [pgschema](https://github.com/pgplex/pgschema) 1.13.3: creation in an empty database,
+incremental changes, and changes made by hand in the database.
+
+### Supported in v1
+
+Schemas and extensions; enum, domain, composite and range types; sequences; tables, partitioned ones and partitions
+included, with generated and identity columns; primary key, unique, check, foreign key and exclusion constraints;
+indexes; views and materialized views; functions and procedures with `SECURITY DEFINER` and `SET`; triggers; `ENABLE`
+and `FORCE ROW LEVEL SECURITY`; policies; comments; and, when asked for, owners and privileges.
+
+### Not supported in v1
+
+- Everything in the `unsupported` list of [catalog introspection](#catalog-introspection-stage-1): the plan stops with
+  exit code 2 and names the object.
+- The changes listed under [plan format](#plan-format-stage-3) that have no steps.
+- Online forms: an index is built without `CONCURRENTLY` and a constraint is validated as it is added. Such steps are
+  marked locking. pgschema writes `CREATE INDEX CONCURRENTLY`, and `NOT VALID` followed by `VALIDATE CONSTRAINT`.
+- Renames: a rename is a drop and a create.
+
+### Differences from pgschema
+
+| Change or feature                                | scythe                               | pgschema 1.13.3     |
+| ------------------------------------------------ | ------------------------------------ | ------------------- |
+| Retype a column that a policy uses               | Drops and creates the policies       | Apply fails         |
+| Change the arguments of a function policies call | Drops and creates the policies       | Apply fails         |
+| Owner changed in the database                    | Planned with `--ownership`           | Not reported        |
+| Table storage parameter changed in the database  | Planned                              | Not reported        |
+| New index or constraint on an existing table     | Locking statement                    | Online statements   |
+| Objects to leave alone                           | `--ignore-object`, live-only objects | `.pgschemaignore`   |
+| Scope                                            | Every user schema, or each `--schema` | One schema a run   |
+
+A database one tool built from the files shows no changes to the other, apart from privileges when scythe runs without
+`--grants` and function bodies that pgschema rewrote.
+

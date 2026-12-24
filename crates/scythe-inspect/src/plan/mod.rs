@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use crate::error::InspectError;
 use crate::objects::{IntrospectOptions, ObjectCatalog, introspect_side};
+use crate::schema_diff::IgnoreObjects;
 
 pub use apply::{ApplyError, ApplyOptions, Blocked, DEFAULT_LOCK_TIMEOUT, apply};
 pub use change::{Change, ChangeDetail, Diff, Operation, Sides};
@@ -36,6 +37,8 @@ pub struct CompareOptions {
     pub ownership: bool,
     /// See [`DiffOptions::history_tables`].
     pub history_tables: Vec<String>,
+    /// See [`DiffOptions::ignore_objects`].
+    pub ignore_objects: IgnoreObjects,
     /// Where to create the shadow database. There is no default: a comparison
     /// without one is refused.
     pub shadow: Option<ShadowServer>,
@@ -129,6 +132,7 @@ pub async fn compare_with_schema_files(
         grants: options.grants,
         schemas: options.schemas.clone(),
         history_tables: options.history_tables.clone(),
+        ignore_objects: options.ignore_objects.clone(),
     };
     let diff = diff(&live, &desired, &diff_options)?;
     Ok(Comparison { live, desired, diff })

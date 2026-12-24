@@ -115,12 +115,13 @@ impl Plan {
     /// Anything that cannot be planned is listed in [`Self::unsupported`] and
     /// leaves the plan without steps.
     pub fn new(comparison: &Comparison, options: &CompareOptions) -> Self {
+        let ignore = &options.ignore_objects;
         let options = PlanOptions {
             schemas: options.schemas.clone(),
             grants: options.grants,
             ownership: options.ownership,
         };
-        let (steps, unsupported) = super::emit::steps(comparison, &options);
+        let (steps, unsupported) = super::emit::steps(comparison, &options, ignore);
         Self {
             format_version: FORMAT_VERSION,
             server_major: comparison.live.server_major,

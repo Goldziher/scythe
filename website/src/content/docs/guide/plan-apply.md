@@ -56,6 +56,22 @@ The history table of `scythe migrate`, `scythe_schema_migrations`, is not planne
 
 Privileges are compared with `--grants` and owners with `--ownership`.
 
+## Objects created at run time
+
+A table the application creates later, such as a monthly partition of a declared table, or the tables of a job queue
+library, is in the database and not in the files, so it is planned as a drop. Leave such objects alone with
+`--ignore-object <GLOB>` (repeatable):
+
+```bash
+scythe plan --ignore-object 'public.events_20*' --ignore-object 'queue.*'
+```
+
+A glob matches `schema.name` or the bare name, ignoring case, as `[check] ignore_objects` does. It applies only to an
+object the files do not declare. An ignored table keeps its columns, constraints, indexes, triggers, policies and owned
+sequences. A change that would need an ignored object out of the way, such as retyping a column a policy of an ignored
+partition uses, cannot be planned. The fingerprint still covers ignored objects, so creating one between `plan` and
+`apply` makes `apply` refuse.
+
 ## Configuration
 
 What is compared can be set once in `scythe.toml`:
@@ -66,9 +82,10 @@ schemas = ["public", "app"]  # default: every user schema
 grants = true                # default: false
 ownership = false            # default: false
 history_tables = ["public.pgmigrations"]
+ignore_objects = ["public.events_20*"]
 ```
 
-`--schema` replaces `schemas`; `--history-table` adds to `history_tables`; `--grants` and `--ownership` can only turn an
+`--schema` replaces `schemas`; `--history-table` and `--ignore-object` add to their lists; `--grants` and `--ownership` can only turn an
 option on. An unknown key is an error. The
 settings are recorded in the plan, so `apply` does not read them. The shadow server is given by flag or environment,
 and the `--allow-*` options of `apply` cannot be configured.

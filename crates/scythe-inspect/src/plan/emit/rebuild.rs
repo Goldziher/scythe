@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::objects::{CompositeAttribute, ObjectKind, ObjectRef, TypeDefinition, ViewObject};
+use crate::objects::{
+    CompositeAttribute, ObjectCatalog, ObjectKind, ObjectRef, TableObject, TypeDefinition, ViewObject,
+};
 
 use super::super::change::{ChangeDetail, Operation, Sides};
 use super::super::diff::annotations::exists;
@@ -50,7 +52,7 @@ fn alterable_composite(live: &[CompositeAttribute], desired: &[CompositeAttribut
 
 // Whether the deparsed `expression` has `column` as an identifier, not inside a
 // string or a longer name.
-fn names(expression: &str, column: &str) -> bool {
+pub(super) fn names(expression: &str, column: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut rest = expression;
     while let Some(first) = rest.chars().next() {
@@ -84,6 +86,16 @@ fn names(expression: &str, column: &str) -> bool {
         rest = &rest[end..];
     }
     false
+}
+
+// Whether the partition's column has a default other than its parent's.
+fn own_default(catalog: &ObjectCatalog, partition: &TableObject, column: &str) -> bool {
+    let default = |table: &TableObject| table.columns.iter().find(|c| c.name == column)?.default.clone();
+    let parent = partition
+        .partition_of
+        .as_ref()
+        .and_then(|of| find_table(catalog, &of.parent.schema, &of.parent.name));
+    default(partition).is_some_and(|own| parent.and_then(default) != Some(own))
 }
 
 // The names relations and row types share within a schema.
@@ -125,6 +137,7 @@ impl Emitter<'_> {
     // so what they have of their own has to be put back.
     fn partition_defaults(&mut self) {
         let mut pending: Vec<ObjectRef> = self.rebuild.defaults.iter().cloned().collect();
+        let mut lost = Vec::new();
         while let Some(column) = pending.pop() {
             let children = self.live.tables.iter().filter(|table| {
                 table
@@ -134,10 +147,21 @@ impl Emitter<'_> {
             });
             for child in children {
                 let object = column_ref(&child.schema, &child.name, &column.member);
+                // A partition that goes takes its default with it. One that is
+                // ignored would lose a default of its own for good.
+                if find_table(self.desired, &child.schema, &child.name).is_none() {
+                    if self.ignored(&object) && own_default(self.live, child, &column.member) {
+                        lost.push(object);
+                    }
+                    continue;
+                }
                 if self.rebuild.defaults.insert(object.clone()) {
                     pending.push(object);
                 }
             }
+        }
+        for object in &lost {
+            self.would_drop_ignored(object);
         }
     }
 
@@ -191,6 +215,22 @@ impl Emitter<'_> {
                         .and_then(|t| t.partition_of.as_ref())
                         .is_some_and(|of| find_table(self.desired, &of.parent.schema, &of.parent.name).is_some());
                     if leaves_parent {
+                        self.rebuild.early.insert(object.clone());
+                        walk.queue.push(object.clone());
+                    }
+                    continue;
+                }
+                // Another function of the name, such as one with a further
+                // defaulted argument, can take over its calls, which then read
+                // the same. It goes first, after what calls it, so that the
+                // calls are bound again and are not ambiguous meanwhile.
+                (ChangeDetail::Function(_), Operation::Drop) => {
+                    let name_stays = self
+                        .desired
+                        .functions
+                        .iter()
+                        .any(|f| f.schema == object.schema && f.name == object.name);
+                    if name_stays {
                         self.rebuild.early.insert(object.clone());
                         walk.queue.push(object.clone());
                     }
@@ -331,6 +371,11 @@ impl Emitter<'_> {
     }
 
     fn clear_default(&mut self, column: &ObjectRef) {
+        // A dropped table takes its defaults with it.
+        let Some(kept) = find_table(self.desired, &column.schema, &column.name) else {
+            return;
+        };
+        let column_stays = kept.columns.iter().any(|c| c.name == column.member);
         let found = self
             .live
             .tables
@@ -340,7 +385,10 @@ impl Emitter<'_> {
             .find(|c| c.name == column.member);
         let Some(found) = found else { return };
         if found.generated.is_some() {
-            self.cannot("replacement of an object a generated column uses", column);
+            // A dropped generated column goes before what it calls.
+            if column_stays {
+                self.cannot("replacement of an object a generated column uses", column);
+            }
         } else {
             self.rebuild
                 .defaults

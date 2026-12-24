@@ -16,6 +16,18 @@ fn table_of(object: &ObjectRef) -> Option<ObjectRef> {
     .then(|| object_ref(ObjectKind::Table, &object.schema, &object.name, ""))
 }
 
+fn index_table(catalog: &ObjectCatalog, object: &ObjectRef) -> Option<ObjectRef> {
+    let index = (object.kind == ObjectKind::Index)
+        .then(|| {
+            catalog
+                .indexes
+                .iter()
+                .find(|i| i.schema == object.schema && i.name == object.name)
+        })
+        .flatten()?;
+    Some(object_ref(ObjectKind::Table, &index.schema, &index.table, ""))
+}
+
 #[derive(Default)]
 struct Nodes(BTreeMap<ObjectRef, Vec<usize>>);
 
@@ -56,7 +68,12 @@ fn edges(drafts: &[Draft], live: &ObjectCatalog, desired: &ObjectCatalog) -> BTr
         link(defines.resolve(&edge.referenced), defines.resolve(&edge.dependent));
     }
     for edge in &live.dependencies {
-        link(drops.resolve(&edge.dependent), drops.resolve(&edge.referenced));
+        // An index of a dropped table has no step of its own: it goes with the
+        // table.
+        let dependent = Some(drops.resolve(&edge.dependent))
+            .filter(|steps| !steps.is_empty())
+            .unwrap_or_else(|| index_table(live, &edge.dependent).map_or(&[][..], |table| drops.resolve(&table)));
+        link(dependent, drops.resolve(&edge.referenced));
         // Which column of a table uses a type or an extension is not read, so
         // every dropped column of it goes first.
         if edge.dependent.kind == ObjectKind::Table {

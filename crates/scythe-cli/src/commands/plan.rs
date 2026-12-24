@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use scythe_inspect::plan::{ApplyOptions, Plan, Step, apply};
-use scythe_inspect::{CompareOptions, ShadowServer, compare_with_schema_files};
+use scythe_inspect::{CompareOptions, IgnoreObjects, ShadowServer, compare_with_schema_files};
 use scythe_inspect::{ConfigError, parse_inspect_section};
 use sha2::{Digest, Sha256};
 
@@ -46,6 +46,7 @@ struct PlanSettings {
     grants: bool,
     ownership: bool,
     history_tables: Vec<String>,
+    ignore_objects: Vec<String>,
 }
 
 /// What a finished `plan` or `apply` tells the caller to exit with.
@@ -81,6 +82,7 @@ pub struct RunPlanOpts {
     pub grants: bool,
     pub ownership: bool,
     pub history_tables: Vec<String>,
+    pub ignore_objects: Vec<String>,
     pub format: PlanFormat,
     pub output: Option<PathBuf>,
 }
@@ -109,6 +111,8 @@ pub fn run_plan(opts: RunPlanOpts) -> Result<Outcome, BoxError> {
     };
     let url = target_url(opts.database_url.as_deref(), opts.config_path.as_deref())?;
     let settings = plan_settings(opts.config_path.as_deref().unwrap_or(DEFAULT_CONFIG))?;
+    let globs: Vec<String> = settings.ignore_objects.into_iter().chain(opts.ignore_objects).collect();
+    let ignore_objects = IgnoreObjects::new(&globs).map_err(|error| format!("invalid ignored object: {error}"))?;
     let shadow_url = opts
         .shadow_url
         .or_else(|| std::env::var(SHADOW_URL_VARIABLE).ok())
@@ -122,6 +126,7 @@ pub fn run_plan(opts: RunPlanOpts) -> Result<Outcome, BoxError> {
         grants: opts.grants || settings.grants,
         ownership: opts.ownership || settings.ownership,
         history_tables: settings.history_tables.into_iter().chain(opts.history_tables).collect(),
+        ignore_objects,
         shadow: Some(if opts.shadow_same_server {
             ShadowServer::SameServer(shadow_url)
         } else {
@@ -258,6 +263,7 @@ fn plan_settings(config_path: &str) -> Result<PlanSettings, BoxError> {
             "ownership" => settings.ownership = flag()?,
             "schemas" => settings.schemas = names()?,
             "history_tables" => settings.history_tables = names()?,
+            "ignore_objects" => settings.ignore_objects = names()?,
             _ => return Err(invalid(format!("unknown key `{key}`")).into()),
         }
     }

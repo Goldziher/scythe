@@ -266,9 +266,9 @@ enum Commands {
     /// Without SCHEMA_FILE arguments the files are the `schema` globs of a
     /// PostgreSQL [[sql]] block of the config.
     ///
-    /// `schemas`, `grants`, `ownership` and `history_tables` can also be set
-    /// under [plan] in the config; --schema replaces its list, --history-table
-    /// adds to it.
+    /// `schemas`, `grants`, `ownership`, `history_tables` and `ignore_objects`
+    /// can also be set under [plan] in the config; --schema replaces its list,
+    /// --history-table and --ignore-object add to theirs.
     ///
     /// The target URL is resolved in order: --database-url, $DATABASE_URL,
     /// $SCYTHE_DATABASE_URL, [inspect].database_url, then the libpq variables.
@@ -309,6 +309,11 @@ enum Commands {
         /// `schema.name`; repeat for several. `scythe_schema_migrations` always is
         #[arg(long = "history-table", value_name = "TABLE")]
         history_tables: Vec<String>,
+        /// Leave alone objects that only the database has and this glob matches,
+        /// by `name` or `schema.name`, with all that is on them; repeat for
+        /// several. For what is created at run time, such as partitions
+        #[arg(long = "ignore-object", value_name = "GLOB")]
+        ignore_objects: Vec<String>,
         /// What to print: the statements, the JSON plan, or the statements with
         /// GitHub Actions annotations
         #[arg(long, value_enum, default_value_t)]
@@ -718,6 +723,7 @@ fn main() {
             grants,
             ownership,
             history_tables,
+            ignore_objects,
             format,
             output,
         } => exit_with(commands::plan::run_plan(commands::plan::RunPlanOpts {
@@ -731,6 +737,7 @@ fn main() {
             grants,
             ownership,
             history_tables,
+            ignore_objects,
             format,
             output,
         })),
