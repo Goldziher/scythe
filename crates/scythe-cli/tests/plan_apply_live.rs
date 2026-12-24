@@ -231,3 +231,22 @@ fn a_failed_login_exits_1_without_printing_the_password() {
         assert!(!output.contains("s3cret-not-printed"), "{output}");
     }
 }
+
+#[test]
+fn plan_keeps_the_migration_history_table_it_is_told_about() {
+    let fixture = Fixture::new(
+        "history",
+        "CREATE SCHEMA ops; CREATE TABLE ops.versions (version text PRIMARY KEY); \
+         CREATE TABLE \"Applied\" (version text PRIMARY KEY)",
+    );
+    fixture.declare("CREATE SCHEMA ops;\n");
+
+    let clean = fixture
+        .scythe(&["plan", "--history-table", "ops.versions", "--history-table", "Applied"])
+        .code(0);
+    let dropped = fixture.scythe(&["plan"]).code(2);
+
+    fixture.drop_database();
+    assert_eq!(stdout(&clean), "No changes.\n");
+    assert!(stdout(&dropped).contains("DROP TABLE"), "{}", stdout(&dropped));
+}

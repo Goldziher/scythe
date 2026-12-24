@@ -119,8 +119,9 @@ memberships, databases or tablespaces, or runs `ALTER SYSTEM`, is therefore refu
 The shadow database is created from `template0` and dropped afterwards. A plan refuses two catalogs whose
 `server_major` differs.
 
-A file is cut at its first dbmate or goose `down` marker, and the history table of `scythe migrate` under its
-default name is not dropped. The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
+A file is cut at its first dbmate or goose `down` marker, and refused when its down section cannot be told apart
+from the schema. A migration history table the files do not declare is not dropped: `scythe_schema_migrations`, and
+those named with `--history-table`. The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
 meta-commands are not understood. Files that hold no statement, or leave a transaction open, are an error rather than
 an empty desired state. The shadow database is dropped also after a failure; a killed process leaves a
 `scythe_shadow_*` database behind.
@@ -223,8 +224,9 @@ A new table is committed together with its row-level security, policies and priv
 its owner and privileges: no step that can be run in a transaction is visible to others before those that protect it.
 Where a step cannot run in a transaction, it comes after the commit that protects its object.
 
-`scythe_inspect::plan::apply` runs a plan. A plan is trusted input: its session settings and steps run as written,
-with the rights of the connecting role. It refuses unsupported objects and steps that are not allowed, takes an
+`scythe_inspect::plan::apply` runs a plan. A plan is trusted input: its steps run as written, with the rights of the
+connecting role. It refuses unsupported objects, session settings other than the fixed ones and steps that are not
+allowed, takes an
 advisory lock, checks the server's major version, reads the live catalog again and refuses on a fingerprint mismatch.
 It sets `lock_timeout`, and runs the steps in one transaction except those PostgreSQL does not allow in one. A new
 enum value is committed before anything uses it. The lock keeps other applies out, not other sessions that change the

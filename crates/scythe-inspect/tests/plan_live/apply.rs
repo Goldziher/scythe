@@ -634,15 +634,13 @@ async fn should_report_the_failed_step_and_keep_only_what_could_not_share_the_tr
 #[tokio::test]
 async fn should_give_up_on_a_lock_and_on_another_apply() {
     let suite = suite().await;
-    let (target, client, mut plan) = planned(
+    let (target, client, plan) = planned(
         &suite,
         "plan_apply_locks",
         "CREATE TABLE t (id integer);",
         "CREATE TABLE t (id integer, v text);",
     )
     .await;
-    // A plan file must not be able to lift the timeout.
-    plan.session.push("SET lock_timeout = 0".to_string());
     let quick = ApplyOptions {
         lock_timeout: std::time::Duration::from_millis(500),
         ..ALLOW_ALL
@@ -707,5 +705,5 @@ async fn should_leave_down_sections_out_and_keep_the_migration_history() {
         .map(drop)
         .map_err(|error| error.to_string())
         .expect_err("must refuse");
-    assert!(refused.contains("node-pg-migrate down section"), "{refused}");
+    assert!(refused.contains("down marker"), "{refused}");
 }

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use scythe_core::SqlDialect;
-use scythe_core::migration::{SectionFormat, up_section, without_down_section};
+use scythe_core::migration::{unsafe_down_marker, without_down_section};
 use scythe_core::sql_split::{SqlStatementSpan, split_sql_statements};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, SimpleQueryMessage};
@@ -47,20 +47,16 @@ fn read_script(path: &Path) -> Result<Script, InspectError> {
     };
     let text = std::fs::read_to_string(path).map_err(|error| failed(error.to_string()))?;
     let dialect = SqlDialect::PostgreSQL;
-    let split = |sql: &str| split_sql_statements(sql, &dialect).map_err(|error| failed(error.to_string()));
-    // A down section would undo the schema: cut as the schema reader cuts it.
-    let sql = without_down_section(&text, &dialect);
-    let statements = split(&sql)?;
-    // node-pg-migrate markers look like comments, so which part to run is not
-    // guessed.
-    if let Ok(up) = up_section(&sql, SectionFormat::NodePgMigrate, &dialect)
-        && split(&up)?.len() != statements.len()
-    {
-        return Err(failed(
-            "the file has a node-pg-migrate down section, which would run too; give files that hold only up SQL"
-                .to_string(),
-        ));
+    // A down section would undo the schema, and the plan would drop what it
+    // drops.
+    if let Some(line) = unsafe_down_marker(&text, &dialect) {
+        return Err(failed(format!(
+            "line {line}: the down section after this down marker cannot be told apart from the schema; give files \
+             that hold only up SQL"
+        )));
     }
+    let sql = without_down_section(&text, &dialect);
+    let statements = split_sql_statements(&sql, &dialect).map_err(|error| failed(error.to_string()))?;
     for statement in &statements {
         if let Some(reason) = refusal(&statement.words) {
             return Err(InspectError::ShadowStatement {
@@ -433,6 +429,48 @@ async fn in_transaction(session: &Client) -> Result<bool, InspectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(sql: &str) -> Result<Vec<String>, InspectError> {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("schema.sql");
+        std::fs::write(&path, sql).expect("write schema file");
+        let script = read_script(&path)?;
+        Ok(script.statements.into_iter().map(|statement| statement.text).collect())
+    }
+
+    #[test]
+    fn should_refuse_a_file_whose_down_section_cannot_be_left_out() {
+        for sql in [
+            "CREATE TABLE t ();\n-- Down Migration\nDROP TABLE t;\n",
+            "CREATE TABLE a ();\n-- Up Migration\nCREATE TABLE t ();\n-- Down Migration\nDROP TABLE t;\n",
+            "-- Down Migration\nDROP TABLE t;\n-- Up Migration\nCREATE TABLE t ();\n",
+            "-- +goose Up\n-- +goose StatementBegin\nCREATE TABLE t ();\n-- +goose Down\nDROP TABLE t;\n",
+            "-- +goose Down\nDROP TABLE t;\n-- +goose Up\nCREATE TABLE t ();\n",
+            "-- migrate:down\nDROP TABLE t;\n-- migrate:up\nCREATE TABLE t ();\n",
+            "CREATE TABLE t ();\n-- migrate:down\nDROP TABLE t;\n",
+        ] {
+            let result = read(sql);
+            assert!(
+                matches!(&result, Err(InspectError::SchemaFile { reason, .. }) if reason.contains("down marker")),
+                "{sql:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_read_only_the_up_section_of_a_well_formed_migration() {
+        for sql in [
+            "-- +goose Up\nCREATE TABLE t ();\n-- +goose Down\nDROP TABLE t;\n",
+            "-- +goose Up\n-- +goose StatementBegin\nCREATE TABLE t ();\n-- +goose StatementEnd\n-- +goose Down\nDROP TABLE t;\n",
+            "-- migrate:up\nCREATE TABLE t ();\n-- migrate:down\nDROP TABLE t;\n",
+            "-- Up Migration\nCREATE TABLE t ();\n-- Down Migration\n-- nothing to undo\n",
+            "-- up migration notes\nCREATE TABLE t ();\n",
+        ] {
+            let statements = read(sql).expect(sql);
+            assert_eq!(statements.len(), 1, "{sql:?}: {statements:?}");
+            assert!(statements[0].contains("CREATE TABLE t"), "{sql:?}: {statements:?}");
+        }
+    }
 
     fn refused(sql: &str) -> bool {
         let statements = split_sql_statements(sql, &SqlDialect::PostgreSQL).expect("split");

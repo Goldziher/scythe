@@ -34,6 +34,8 @@ pub struct CompareOptions {
     pub grants: bool,
     /// Also compare owners.
     pub ownership: bool,
+    /// See [`DiffOptions::history_tables`].
+    pub history_tables: Vec<String>,
     /// Where to create the shadow database. There is no default: a comparison
     /// without one is refused.
     pub shadow: Option<ShadowServer>,
@@ -126,6 +128,7 @@ pub async fn compare_with_schema_files(
         ownership: options.ownership,
         grants: options.grants,
         schemas: options.schemas.clone(),
+        history_tables: options.history_tables.clone(),
     };
     let diff = diff(&live, &desired, &diff_options)?;
     Ok(Comparison { live, desired, diff })

@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scythe plan` prints the statements between a live PostgreSQL database and its schema files and saves them as JSON;
   `scythe apply` (`scythe_inspect::plan::apply`) runs a saved plan under an advisory lock and `lock_timeout`, after
   checking the server's major version and the fingerprint, with `--allow-destructive`, `--allow-locking` and
-  `--allow-security` gates. The plan file is trusted input. Exit codes: 0 done or no changes, 1 error, 2 changes
+  `--allow-security` gates. The plan file is trusted input. Migration history tables are not dropped:
+  `scythe_schema_migrations`, and those named with `--history-table`. Exit codes: 0 done or no changes, 1 error, 2 changes
   pending, an object that cannot be planned or a refused plan.
 
 ## [0.22.2] - 2026-12-18

@@ -240,6 +240,35 @@ pub fn without_down_section<'a>(sql: &'a str, dialect: &SqlDialect) -> Cow<'a, s
     strip_down_section(sql, LexOptions::for_dialect(dialect))
 }
 
+/// The 1-based line of a dbmate, goose or node-pg-migrate down marker that
+/// [`without_down_section`] does not safely leave out, for a reader that must
+/// neither run a down section nor silently drop part of the schema: SQL follows
+/// a marker the cut keeps (node-pg-migrate's, or one inside an unclosed goose
+/// `StatementBegin`), or the cut is made at a marker with no up marker before it.
+pub fn unsafe_down_marker(sql: &str, dialect: &SqlDialect) -> Option<usize> {
+    let options = LexOptions::for_dialect(dialect);
+    let text = without_byte_order_mark(sql);
+    let regions = sql_regions(&text, options);
+    let outside = outside_mask(text.len(), &regions);
+    let lines = lines(&text, &regions);
+    let cut = first_down_marker(&lines).unwrap_or(text.len());
+    let mut up = Vec::new();
+    for line in &lines {
+        match line.marker {
+            Some((format, Directive::Up)) => up.push(format),
+            Some((format, Directive::Down)) => {
+                let unsafe_cut = line.start == cut && !up.contains(&format);
+                let runs = line.end < cut && has_code(&text[line.end..cut], &outside[line.end..cut], cut - line.end);
+                if unsafe_cut || runs {
+                    return Some(line.number);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The up section of a single-file `format` migration, as the whole file with
 /// everything outside the section (the markers included) blanked: every such
 /// byte becomes a space and every `\n` stays. Byte offsets and line numbers of

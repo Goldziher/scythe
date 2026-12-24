@@ -301,6 +301,10 @@ enum Commands {
         /// Also plan owners
         #[arg(long)]
         ownership: bool,
+        /// History table of a migration tool to leave alone, as `name` or
+        /// `schema.name`; repeat for several. `scythe_schema_migrations` always is
+        #[arg(long = "history-table", value_name = "TABLE")]
+        history_tables: Vec<String>,
         /// What to print: the statements, or the JSON plan
         #[arg(long, value_enum, default_value_t)]
         format: commands::plan::PlanFormat,
@@ -708,6 +712,7 @@ fn main() {
             schemas,
             grants,
             ownership,
+            history_tables,
             format,
             output,
         } => exit_with(commands::plan::run_plan(commands::plan::RunPlanOpts {
@@ -720,6 +725,7 @@ fn main() {
             schemas,
             grants,
             ownership,
+            history_tables,
             format,
             output,
         })),

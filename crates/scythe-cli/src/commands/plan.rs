@@ -8,12 +8,12 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use scythe_inspect::config::parse_inspect_section;
 use scythe_inspect::plan::{ApplyOptions, Plan, apply};
 use scythe_inspect::{CompareOptions, ShadowServer, compare_with_schema_files};
+use scythe_inspect::{ConfigError, parse_inspect_section};
 
 use super::inspect::resolve_postgres_url;
-use super::migrate_run::{EngineKind, read_config, select_block};
+use super::migrate_run::{EngineKind, read_config, select_block, validate_table_name};
 use super::shared::{config_dir, resolve_schema_globs};
 
 // The config file read when `--config` is not given.
@@ -65,6 +65,7 @@ pub struct RunPlanOpts {
     pub schemas: Vec<String>,
     pub grants: bool,
     pub ownership: bool,
+    pub history_tables: Vec<String>,
     pub format: PlanFormat,
     pub output: Option<PathBuf>,
 }
@@ -79,6 +80,10 @@ pub struct RunApplyOpts {
 
 /// Plan the database towards the schema files, then print and save the plan.
 pub fn run_plan(opts: RunPlanOpts) -> Result<Outcome, BoxError> {
+    for table in &opts.history_tables {
+        // The same names as `migrate --table` takes.
+        validate_table_name(table).map_err(|error| error.replace("--table", "--history-table"))?;
+    }
     let schema_files = if opts.schema_files.is_empty() {
         configured_schema_files(
             opts.config_path.as_deref().unwrap_or(DEFAULT_CONFIG),
@@ -96,6 +101,7 @@ pub fn run_plan(opts: RunPlanOpts) -> Result<Outcome, BoxError> {
         schemas: opts.schemas,
         grants: opts.grants,
         ownership: opts.ownership,
+        history_tables: opts.history_tables,
         shadow: Some(if opts.shadow_same_server {
             ShadowServer::SameServer(shadow_url)
         } else {
@@ -149,7 +155,11 @@ fn target_url(database_url: Option<&str>, config_path: Option<&str>) -> Result<S
     let config_url = if Path::new(path).exists() {
         check_syntax(path)?;
         parse_inspect_section(Path::new(path))
-            .map_err(|error| format!("could not parse [inspect] config of '{path}': {error}"))?
+            .map_err(|error| match error {
+                // The message quotes the value it rejects, which may be a URL.
+                ConfigError::Toml { path, .. } => format!("invalid [inspect] or check settings in '{path}'"),
+                other => format!("could not parse [inspect] config of '{path}': {other}"),
+            })?
             .and_then(|inspect| inspect.database_url)
     } else if config_path.is_some() {
         // Another source would name a different database than the one meant.
@@ -179,7 +189,10 @@ fn check_syntax(path: &str) -> Result<(), BoxError> {
 // declare the whole database: the plan would drop what they leave out.
 fn configured_schema_files(config_path: &str, block: Option<&str>) -> Result<Vec<PathBuf>, BoxError> {
     check_syntax(config_path)?;
-    let config = read_config(config_path)?;
+    // The parser's message quotes the value it rejects, which may be a URL.
+    let config = read_config(config_path).map_err(|_| {
+        format!("invalid [[sql]] block in '{config_path}': each needs `name`, `engine` and `schema` of the right types")
+    })?;
     let block = select_block(&config, block)?;
     let name = &block.name;
     if EngineKind::from_name(&block.engine) != Some(EngineKind::Postgres) {

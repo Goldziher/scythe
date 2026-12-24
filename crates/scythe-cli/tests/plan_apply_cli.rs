@@ -135,3 +135,58 @@ fn a_config_syntax_error_does_not_print_the_line_it_is_on() {
     assert!(message.contains("line 2"), "{message}");
     assert!(!message.contains("s3cret-not-printed"), "{message}");
 }
+
+#[test]
+fn a_config_type_error_does_not_print_the_value_it_is_about() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("scythe.toml"),
+        "inspect = \"postgres://u:s3cret-not-printed@h/db\"\n\n[[sql]]\nname = \"main\"\nengine = \"postgresql\"\n\
+         schema = [\"schema.sql\"]\n",
+    )
+    .unwrap();
+
+    for args in [&["plan"][..], &["plan", "schema.sql"][..]] {
+        let assert = scythe(&dir, args).code(1);
+
+        let message = stderr(&assert);
+        assert!(message.contains("scythe.toml"), "{message}");
+        assert!(!message.contains("s3cret-not-printed"), "{message}");
+    }
+}
+
+#[test]
+fn a_config_type_error_in_a_block_does_not_print_the_value_it_is_about() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("scythe.toml"),
+        "[[sql]]\nname = \"main\"\nengine = \"postgresql\"\nschema = \"postgres://u:s3cret-not-printed@h/db\"\n",
+    )
+    .unwrap();
+
+    let assert = scythe(&dir, &["plan"]).code(1);
+
+    let message = stderr(&assert);
+    assert!(message.contains("scythe.toml"), "{message}");
+    assert!(!message.contains("s3cret-not-printed"), "{message}");
+}
+
+#[test]
+fn apply_refuses_with_exit_2_a_plan_with_other_session_settings() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("plan.json"),
+        "{\"format_version\":1,\"server_major\":17,\"options\":{\"schemas\":[],\"grants\":false,\"ownership\":false},\
+         \"fingerprint\":\"\",\"session\":[\"DROP TABLE t\"],\"steps\":[],\"unsupported\":[]}",
+    )
+    .unwrap();
+
+    let assert = scythe(
+        &dir,
+        &["apply", "plan.json", "--database-url", "postgres://localhost:1/db"],
+    )
+    .code(2);
+
+    let message = stderr(&assert);
+    assert!(message.contains("session settings"), "{message}");
+}

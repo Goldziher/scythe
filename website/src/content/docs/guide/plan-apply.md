@@ -18,7 +18,8 @@ scythe plan                         # exit 0: nothing left to do
 
 ## The plan file is trusted input
 
-`apply` runs the session settings and SQL of the file as written, with the rights of the connecting role. The
+`apply` runs the SQL of the file's steps as written, with the rights of the connecting role, and refuses a file whose
+session settings are not the ones `plan` records. The
 `destructive`, `locking` and `security` flags that decide which `--allow-*` options are needed come from the file too.
 The fingerprint shows that the database has not changed, not that the file is what `plan` wrote. Apply only a plan
 whose origin and content you trust, and keep it where only trusted people and jobs can change it.
@@ -45,11 +46,13 @@ input too: a shadow database is not a sandbox. The target's own server is refuse
 `scythe.toml` (`--name` when there are several). They have to declare the whole database, or the selected schemas
 (`--schema`): anything they leave out is planned as a drop. A block with `schema_external` or with a
 `migration_format` of `dbmate`, `goose` or `node-pg-migrate` is therefore refused; name files that declare the schema
-as arguments instead. A file is read up to its first dbmate or goose `down` marker, and a file with a
-node-pg-migrate down section is refused. `[check] ignore_objects` does not apply to plans.
+as arguments instead. A dbmate or goose file is read up to its `down` marker. A file is refused when its down section
+cannot be told apart from the schema: a node-pg-migrate down section, a `down` marker without an `up` marker before it,
+or one inside an unclosed goose `StatementBegin`. `[check] ignore_objects` does not apply to plans.
 
-The history table of `scythe migrate`, `scythe_schema_migrations`, is not planned as a drop. History tables with
-another name, and those of other tools, are: declare them in a schema file, or check the drops of a plan.
+The history table of `scythe migrate`, `scythe_schema_migrations`, is not planned as a drop. Name any other with
+`--history-table <name|schema.name>` (repeatable): a table of `scythe migrate apply --table`, or another tool's, such as
+`pgmigrations`. A name is matched as the database spells it. Without it such a table is a drop like any other.
 
 Privileges are compared with `--grants` and owners with `--ownership`.
 
@@ -72,11 +75,13 @@ steps.
 | locking        | Blocks writes for longer than a catalog update                          | `--allow-locking`     |
 | security       | Can widen access                                                        | `--allow-security`    |
 
-There is no rename detection: a renamed column is a drop and an add.
+Dropping an index or a constraint loses no data and needs no flag, so `apply` runs it as it is, a unique index
+included. There is no rename detection: a renamed column is a drop and an add.
 
 ## What apply does
 
-1. Refuses a plan with objects that cannot be planned, or a step that is not allowed, before connecting.
+1. Refuses a plan with objects that cannot be planned, other session settings, or a step that is not allowed, before
+   connecting.
 2. Sets `lock_timeout` (`--lock-timeout`, 10 seconds by default, `0` waits forever) and takes an advisory lock.
 3. Refuses when the server's major version differs or the live catalog no longer has the plan's fingerprint.
 4. Runs the steps PostgreSQL does not allow in a transaction with what uses them (new enum values), committing each.
