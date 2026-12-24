@@ -1299,6 +1299,78 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
     }
 
     #[test]
+    fn test_on_conflict_target_predicate_parameters_are_bound() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) \
+             ON CONFLICT (id) WHERE users.email = $3 DO UPDATE SET name = excluded.name WHERE users.id <> $4;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, &str, i64)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str(), p.position))
+            .collect();
+        assert_eq!(
+            params,
+            [
+                ("id_1", "int32", 1),
+                ("name", "string", 2),
+                ("email", "string", 3),
+                ("id_2", "int32", 4)
+            ]
+        );
+        assert!(query.sql.contains("ON CONFLICT (id) WHERE users.email = $3 DO UPDATE"));
+    }
+
+    #[test]
+    fn test_sqlite_on_conflict_target_predicate_positional_parameters_bind_in_source_order() {
+        use crate::parser::parse_query_with_dialect;
+
+        let catalog = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE t (a INTEGER NOT NULL, b TEXT NOT NULL);"],
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let query = parse_query_with_dialect(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO t (a, b) VALUES (?, ?) ON CONFLICT (a) WHERE b = ? DO UPDATE SET b = ?;",
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, i64)> = result.params.iter().map(|p| (p.name.as_str(), p.position)).collect();
+        assert_eq!(params, [("a", 1), ("b_1", 2), ("b_2", 3), ("b_3", 4)]);
+    }
+
+    #[test]
+    fn test_unknown_column_in_on_conflict_target_predicate_is_rejected() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE nope = $3 DO NOTHING;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    #[test]
+    fn test_optional_parameter_in_on_conflict_target_predicate_is_rejected() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n-- @optional email\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE email = $3 DO NOTHING;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
+    }
+
+    #[test]
     fn test_on_conflict_set_accepts_excluded_and_target_columns() {
         let catalog = make_catalog();
         let query = parse_query(

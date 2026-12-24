@@ -641,18 +641,28 @@ impl<'a> Analyzer<'a> {
             self.collect_row_count_params(source);
         }
 
-        let do_update = match &insert.on {
-            Some(ast::OnInsert::OnConflict(oc)) => match &oc.action {
-                ast::OnConflictAction::DoUpdate(do_update) => Some(do_update),
-                _ => None,
-            },
+        let on_conflict = match &insert.on {
+            Some(ast::OnInsert::OnConflict(on_conflict)) => Some(on_conflict),
             _ => None,
         };
-        let scope = if do_update.is_some() || insert.returning.is_some() {
+        let do_update = on_conflict.and_then(|oc| match &oc.action {
+            ast::OnConflictAction::DoUpdate(do_update) => Some(do_update),
+            _ => None,
+        });
+        let index_predicate = on_conflict.and_then(|oc| match &oc.conflict_target {
+            Some(ast::ConflictTarget::Columns { predicate, .. }) => predicate.as_ref(),
+            _ => None,
+        });
+        let scope = if do_update.is_some() || index_predicate.is_some() || insert.returning.is_some() {
             Some(self.scope_with_alias(&table_name, alias)?)
         } else {
             None
         };
+
+        // The partial-index predicate sees the target table only, not `excluded`.
+        if let (Some(predicate), Some(scope)) = (index_predicate, &scope) {
+            self.collect_params_from_where(predicate, scope);
+        }
 
         if let (Some(do_update), Some(scope)) = (do_update, &scope) {
             for assign in &do_update.assignments {
