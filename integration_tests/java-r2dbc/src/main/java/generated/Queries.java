@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=java-r2dbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=java-r2dbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
 package generated;
 
 import io.r2dbc.spi.ConnectionFactory;
@@ -35,6 +35,30 @@ public enum UserStatus {
         throw new IllegalArgumentException("Unknown UserStatus value: " + value);
     }
 }
+
+public record ListUserIdsByIdsRow(
+    int id
+) {}
+
+public record ListUserIdsByStatusesRow(
+    int id
+) {}
+
+public record EncodeBigintListRow(
+    @Nullable String encoded
+) {}
+
+public record EncodeTextListRow(
+    @Nullable String encoded
+) {}
+
+public record EncodeUuidListRow(
+    @Nullable String encoded
+) {}
+
+public record EncodeStatusListRow(
+    @Nullable String encoded
+) {}
 
 public record CreateOrderRow(
     int id,
@@ -219,6 +243,106 @@ public record GetUserOrdersAsJsonRow(
             stmt.bind(index, value);
         }
     }
+
+public static Flux<ListUserIdsByIdsRow> listUserIdsByIds(ConnectionFactory cf, @Nonnull java.util.List<Integer> ids) {
+    return Flux.usingWhen(
+        cf.create(),
+        conn -> {
+            var stmt = conn.createStatement("SELECT id FROM users WHERE id = ANY($1) ORDER BY id");
+            stmt.bind(0, ids.toArray(Integer[]::new));
+            return Flux.from(stmt.execute())
+                .flatMap(result -> result.map((row, meta) ->
+                    new ListUserIdsByIdsRow(
+                        row.get("id", Integer.class)
+                    )));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
+
+public static Flux<ListUserIdsByStatusesRow> listUserIdsByStatuses(ConnectionFactory cf, @Nonnull java.util.List<UserStatus> statuses) {
+    return Flux.usingWhen(
+        cf.create(),
+        conn -> {
+            var stmt = conn.createStatement("SELECT id FROM users WHERE status = ANY($1::text[]::user_status[]) ORDER BY id");
+            stmt.bind(0, statuses.stream().map(v -> v == null ? null : v.getValue()).toArray(String[]::new));
+            return Flux.from(stmt.execute())
+                .flatMap(result -> result.map((row, meta) ->
+                    new ListUserIdsByStatusesRow(
+                        row.get("id", Integer.class)
+                    )));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
+
+public static Mono<EncodeBigintListRow> encodeBigintList(ConnectionFactory cf, @Nonnull java.util.List<Long> p1) {
+    return Mono.usingWhen(
+        Mono.from(cf.create()),
+        conn -> {
+            var stmt = conn.createStatement("SELECT to_jsonb($1::bigint[])::text AS encoded");
+            stmt.bind(0, p1.toArray(Long[]::new));
+            return Mono.from(stmt.execute())
+                .flatMap(result -> Mono.from(result.map((row, meta) ->
+                    new EncodeBigintListRow(
+                        row.get("encoded", String.class)
+                    ))))
+                .switchIfEmpty(Mono.error(new java.util.NoSuchElementException("encodeBigintList: no rows returned")));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
+
+public static Mono<EncodeTextListRow> encodeTextList(ConnectionFactory cf, @Nonnull java.util.List<String> p1) {
+    return Mono.usingWhen(
+        Mono.from(cf.create()),
+        conn -> {
+            var stmt = conn.createStatement("SELECT to_jsonb($1::text[])::text AS encoded");
+            stmt.bind(0, p1.toArray(String[]::new));
+            return Mono.from(stmt.execute())
+                .flatMap(result -> Mono.from(result.map((row, meta) ->
+                    new EncodeTextListRow(
+                        row.get("encoded", String.class)
+                    ))))
+                .switchIfEmpty(Mono.error(new java.util.NoSuchElementException("encodeTextList: no rows returned")));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
+
+public static Mono<EncodeUuidListRow> encodeUuidList(ConnectionFactory cf, @Nonnull java.util.List<java.util.UUID> p1) {
+    return Mono.usingWhen(
+        Mono.from(cf.create()),
+        conn -> {
+            var stmt = conn.createStatement("SELECT to_jsonb($1::uuid[])::text AS encoded");
+            stmt.bind(0, p1.toArray(java.util.UUID[]::new));
+            return Mono.from(stmt.execute())
+                .flatMap(result -> Mono.from(result.map((row, meta) ->
+                    new EncodeUuidListRow(
+                        row.get("encoded", String.class)
+                    ))))
+                .switchIfEmpty(Mono.error(new java.util.NoSuchElementException("encodeUuidList: no rows returned")));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
+
+public static Mono<EncodeStatusListRow> encodeStatusList(ConnectionFactory cf, @Nonnull java.util.List<UserStatus> p1) {
+    return Mono.usingWhen(
+        Mono.from(cf.create()),
+        conn -> {
+            var stmt = conn.createStatement("SELECT to_jsonb($1::text[]::user_status[]::user_status[])::text AS encoded");
+            stmt.bind(0, p1.stream().map(v -> v == null ? null : v.getValue()).toArray(String[]::new));
+            return Mono.from(stmt.execute())
+                .flatMap(result -> Mono.from(result.map((row, meta) ->
+                    new EncodeStatusListRow(
+                        row.get("encoded", String.class)
+                    ))))
+                .switchIfEmpty(Mono.error(new java.util.NoSuchElementException("encodeStatusList: no rows returned")));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
 
 public static Mono<CreateOrderRow> createOrder(ConnectionFactory cf, int user_id, @Nonnull java.math.BigDecimal total, @Nullable String notes) {
     return Mono.usingWhen(

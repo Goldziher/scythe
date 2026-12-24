@@ -53,6 +53,7 @@ fun main() {
         testSearchUsers(conn)
         testGetUserProfileNullable(conn)
         testRoundTripUserAddress(conn)
+        testListParams(conn)
         testDeleteOrdersByUser(conn)
         testDeleteUser(conn)
     }
@@ -328,6 +329,39 @@ fun testGetUserProfileNullable(conn: java.sql.Connection) {
         // Fails if a nullable composite reader decodes SQL NULL as a non-null all-default object.
         if (nullProfile.address != null) {
             fail(name, "expected address null, got ${nullProfile.address}")
+            return
+        }
+        pass(name)
+    } catch (e: Exception) {
+        fail(name, e)
+    }
+}
+
+fun testListParams(conn: java.sql.Connection) {
+    val name = "ListParams"
+    try {
+        val userIds = listUserIdsByStatuses(conn, listOf(UserStatus.ACTIVE, UserStatus.BANNED)).map { it.id }
+        val byIds = listUserIdsByIds(conn, userIds).map { it.id }
+        if (userIds.isEmpty() || userIds != byIds) {
+            fail(name, "int[]/enum[] filter mismatch: $userIds vs $byIds")
+            return
+        }
+        if (listUserIdsByIds(conn, emptyList()).isNotEmpty()) {
+            fail(name, "empty list matched rows")
+            return
+        }
+        val bigints = encodeBigintList(conn, listOf(1L, -2L, Long.MAX_VALUE)).encoded
+        val texts = encodeTextList(conn, listOf("a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ")).encoded
+        val uuids = encodeUuidList(
+            conn, listOf(java.util.UUID.fromString("11111111-1111-1111-1111-111111111111"), java.util.UUID.fromString("22222222-2222-2222-2222-222222222222")),
+        ).encoded
+        val statuses = encodeStatusList(conn, listOf(UserStatus.ACTIVE, UserStatus.BANNED)).encoded
+        if (bigints != "[1, -2, 9223372036854775807]" ||
+            texts != "[\"a\\\"b\", \"c\\\\d\", \"e,f\", \"{g}\", \"NULL\", \"\", \" h \"]" ||
+            uuids != "[\"11111111-1111-1111-1111-111111111111\", \"22222222-2222-2222-2222-222222222222\"]" ||
+            statuses != "[\"active\", \"banned\"]"
+        ) {
+            fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
             return
         }
         pass(name)

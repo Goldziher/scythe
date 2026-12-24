@@ -11,6 +11,7 @@ use scythe_core::parser::QueryCommand;
 
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::parse_bool_option;
 
 /// Default embedded manifest TOML for rust-sqlx, used as fallback.
@@ -82,6 +83,34 @@ impl SqlxBackend {
     ///
     /// For these engines, row struct fields must use `String` (or `Option<String>`)
     /// instead of the generated Rust enum type.
+    /// The `query!` argument for `value`. The macros have no built-in mapping
+    /// for an enum, or for a list of one, so those name the Rust type.
+    fn macro_argument(&self, value: &str, neutral_type: &str, nullable: bool) -> String {
+        if let Some(name) = list_params::enum_element(neutral_type) {
+            let rust_type = enum_type_name(name, &self.manifest.naming);
+            if nullable {
+                format!("{value}.as_deref() as Option<&[{rust_type}]>")
+            } else {
+                format!("&{value}[..] as &[{rust_type}]")
+            }
+        } else if let Some(name) = neutral_type.strip_prefix("enum::") {
+            format!("{value} as &{}", enum_type_name(name, &self.manifest.naming))
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// [`Self::macro_argument`] for a `:batch` item, which owns its values: an
+    /// optional list is a `Vec` there, and the macros expect a slice.
+    fn batch_argument(&self, value: &str, param: &ResolvedParam) -> String {
+        let is_list = list_params::element_type(&param.neutral_type).is_some();
+        if is_list && param.nullable && list_params::enum_element(&param.neutral_type).is_none() {
+            format!("{value}.as_deref()")
+        } else {
+            self.macro_argument(value, &param.neutral_type, param.nullable)
+        }
+    }
+
     fn uses_inline_enums(&self) -> bool {
         matches!(self.engine.as_str(), "mysql" | "mariadb" | "sqlite" | "sqlite3")
     }
@@ -247,13 +276,7 @@ impl CodegenBackend for SqlxBackend {
             .iter()
             .map(|p| {
                 let param_name = to_snake_case(&p.name);
-                if p.neutral_type.starts_with("enum::") {
-                    let enum_name = p.neutral_type.strip_prefix("enum::").unwrap();
-                    let rust_type = enum_type_name(enum_name, &self.manifest.naming);
-                    format!(", {} as &{}", param_name, rust_type)
-                } else {
-                    format!(", {}", param_name)
-                }
+                format!(", {}", self.macro_argument(&param_name, &p.neutral_type, p.nullable))
             })
             .collect();
 
@@ -281,13 +304,8 @@ impl CodegenBackend for SqlxBackend {
                 let struct_bind_params: String = params
                     .iter()
                     .map(|p| {
-                        if p.neutral_type.starts_with("enum::") {
-                            let enum_name = p.neutral_type.strip_prefix("enum::").unwrap();
-                            let rust_type = enum_type_name(enum_name, &self.manifest.naming);
-                            format!(", item.{} as &{}", p.field_name, rust_type)
-                        } else {
-                            format!(", item.{}", p.field_name)
-                        }
+                        let value = format!("item.{}", p.field_name);
+                        format!(", {}", self.batch_argument(&value, p))
                     })
                     .collect();
 
@@ -306,7 +324,8 @@ impl CodegenBackend for SqlxBackend {
                 );
                 let _ = writeln!(out, "    let mut tx = pool.begin().await?;");
                 let _ = writeln!(out, "    for item in items {{");
-                let _ = writeln!(out, "        sqlx::query!(\"{}\", item)", sql);
+                let argument = self.batch_argument("item", param);
+                let _ = writeln!(out, "        sqlx::query!(\"{}\", {})", sql, argument);
                 let _ = writeln!(out, "            .execute(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");
                 let _ = writeln!(out, "    }}");
@@ -539,13 +558,7 @@ impl CodegenBackend for SqlxBackend {
             .iter()
             .map(|p| {
                 let pname = to_snake_case(&p.name);
-                if p.neutral_type.starts_with("enum::") {
-                    let enum_name = p.neutral_type.strip_prefix("enum::").unwrap();
-                    let rust_type = enum_type_name(enum_name, &self.manifest.naming);
-                    format!(", {pname} as &{rust_type}")
-                } else {
-                    format!(", {pname}")
-                }
+                format!(", {}", self.macro_argument(&pname, &p.neutral_type, p.nullable))
             })
             .collect();
 

@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=typescript-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:57af1d7acc85e6c7
+// scythe:provenance v=0.22.2 backend=typescript-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:57af1d7acc85e6c7
 export const UserStatusValues = {
 	Active: "active",
 	Inactive: "inactive",
@@ -38,6 +38,48 @@ export interface GetUserOrdersAsJsonRowPayload {
 	notes: string | null;
 	created_at: string;
 }
+
+/** Row type for ListUserIdsByIds queries. */
+export interface ListUserIdsByIdsRow {
+	id: number;
+}
+
+
+
+/** Row type for ListUserIdsByStatuses queries. */
+export interface ListUserIdsByStatusesRow {
+	id: number;
+}
+
+
+
+/** Row type for EncodeBigintList queries. */
+export interface EncodeBigintListRow {
+	encoded: string | null;
+}
+
+
+
+/** Row type for EncodeTextList queries. */
+export interface EncodeTextListRow {
+	encoded: string | null;
+}
+
+
+
+/** Row type for EncodeUuidList queries. */
+export interface EncodeUuidListRow {
+	encoded: string | null;
+}
+
+
+
+/** Row type for EncodeStatusList queries. */
+export interface EncodeStatusListRow {
+	encoded: string | null;
+}
+
+
 
 /** Row type for CreateOrder queries. */
 export interface CreateOrderRow {

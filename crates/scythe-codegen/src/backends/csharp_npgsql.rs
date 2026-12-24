@@ -10,9 +10,23 @@ use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/csharp-npgsql.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/csharp-npgsql.redshift.toml");
+
+/// The `text[]` value bound for a list of enums, read from `receiver`; the
+/// statement casts it to the enum array. `None` for any other parameter.
+fn enum_list_labels(param: &ResolvedParam, receiver: &str) -> Option<String> {
+    list_params::enum_element(&param.neutral_type)?;
+    let call = if param.nullable { "?." } else { "." };
+    let list = format!("{receiver}{call}Select(v => v.ToDbValue()){call}ToList()");
+    Some(if param.nullable {
+        format!("(object?){list} ?? DBNull.Value")
+    } else {
+        list
+    })
+}
 
 pub struct CsharpNpgsqlBackend {
     manifest: BackendManifest,
@@ -448,13 +462,17 @@ impl CodegenBackend for CsharpNpgsqlBackend {
             for (i, p) in params.iter().enumerate() {
                 let value_expr = if params.len() > 1 {
                     let field = to_pascal_case(&p.field_name);
-                    if p.neutral_type.starts_with("enum::") {
+                    if let Some(labels) = enum_list_labels(p, &format!("item.{field}")) {
+                        labels
+                    } else if p.neutral_type.starts_with("enum::") {
                         format!("item.{}.ToDbValue()", field)
                     } else if p.neutral_type.starts_with("composite::") {
                         format!("(object?)item.{}?.ToPgText() ?? DBNull.Value", field)
                     } else {
                         format!("item.{}", field)
                     }
+                } else if let Some(labels) = enum_list_labels(p, "item") {
+                    labels
                 } else if p.neutral_type.starts_with("enum::") {
                     "item.ToDbValue()".to_string()
                 } else if p.neutral_type.starts_with("composite::") {
@@ -507,7 +525,9 @@ impl CodegenBackend for CsharpNpgsqlBackend {
 
         let _ = writeln!(out, "    await using var cmd = new NpgsqlCommand(@\"{}\", conn);", sql);
         for (i, p) in params.iter().enumerate() {
-            let value_expr = if p.neutral_type.starts_with("enum::") {
+            let value_expr = if let Some(labels) = enum_list_labels(p, &p.field_name) {
+                labels
+            } else if p.neutral_type.starts_with("enum::") {
                 format!("{}.ToDbValue()", p.field_name)
             } else if p.neutral_type.starts_with("composite::") {
                 format!("(object?){}?.ToPgText() ?? DBNull.Value", p.field_name)
@@ -655,7 +675,9 @@ impl CodegenBackend for CsharpNpgsqlBackend {
         );
         let _ = writeln!(out, "    await using var cmd = new NpgsqlCommand(@\"{sql}\", conn);");
         for (i, p) in params.iter().enumerate() {
-            let value_expr = if p.neutral_type.starts_with("enum::") {
+            let value_expr = if let Some(labels) = enum_list_labels(p, &p.field_name) {
+                labels
+            } else if p.neutral_type.starts_with("enum::") {
                 format!("{}.ToDbValue()", p.field_name)
             } else if p.neutral_type.starts_with("composite::") {
                 format!("(object?){}?.ToPgText() ?? DBNull.Value", p.field_name)

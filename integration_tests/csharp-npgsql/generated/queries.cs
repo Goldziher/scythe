@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=csharp-npgsql engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=csharp-npgsql engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
 #nullable enable
 
 using Npgsql;
@@ -9,6 +9,96 @@ public enum UserStatus {
     Active,
     Inactive,
     Banned,
+}
+
+public record ListUserIdsByIdsRow(
+    int Id
+);
+
+public static async Task<List<ListUserIdsByIdsRow>> ListUserIdsByIds(NpgsqlConnection conn, List<int> ids) {
+    await using var cmd = new NpgsqlCommand(@"SELECT id FROM users WHERE id = ANY(@p1) ORDER BY id", conn);
+    cmd.Parameters.AddWithValue("p1", ids);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    var results = new List<ListUserIdsByIdsRow>();
+    while (await reader.ReadAsync()) {
+        results.Add(new ListUserIdsByIdsRow(
+            reader.GetInt32(0)
+        ));
+    }
+    return results;
+}
+
+public record ListUserIdsByStatusesRow(
+    int Id
+);
+
+public static async Task<List<ListUserIdsByStatusesRow>> ListUserIdsByStatuses(NpgsqlConnection conn, List<UserStatus> statuses) {
+    await using var cmd = new NpgsqlCommand(@"SELECT id FROM users WHERE status = ANY(@p1::text[]::user_status[]) ORDER BY id", conn);
+    cmd.Parameters.AddWithValue("p1", statuses.Select(v => v.ToDbValue()).ToList());
+    await using var reader = await cmd.ExecuteReaderAsync();
+    var results = new List<ListUserIdsByStatusesRow>();
+    while (await reader.ReadAsync()) {
+        results.Add(new ListUserIdsByStatusesRow(
+            reader.GetInt32(0)
+        ));
+    }
+    return results;
+}
+
+public record EncodeBigintListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeBigintListRow> EncodeBigintList(NpgsqlConnection conn, List<long> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::bigint[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeBigintList expected exactly one row but found none");
+    return new EncodeBigintListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record EncodeTextListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeTextListRow> EncodeTextList(NpgsqlConnection conn, List<string> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeTextList expected exactly one row but found none");
+    return new EncodeTextListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record EncodeUuidListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeUuidListRow> EncodeUuidList(NpgsqlConnection conn, List<Guid> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::uuid[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeUuidList expected exactly one row but found none");
+    return new EncodeUuidListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record EncodeStatusListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeStatusListRow> EncodeStatusList(NpgsqlConnection conn, List<UserStatus> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::user_status[]::user_status[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1.Select(v => v.ToDbValue()).ToList());
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeStatusList expected exactly one row but found none");
+    return new EncodeStatusListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
 }
 
 public record CreateOrderRow(

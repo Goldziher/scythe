@@ -16,6 +16,7 @@ use scythe_core::parser::QueryCommand;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
 use crate::backends::jvm_common::{self, box_primitive, java_array_element_type};
+use crate::backends::list_params;
 
 /// The Java collection type array parameters are declared with.
 const PARAM_LIST_TYPE: &str = "java.util.List";
@@ -316,7 +317,9 @@ fn r2dbc_cast_type(col: &ResolvedColumn, manifest: &BackendManifest) -> String {
 /// loop variable (`item`, or `item.fieldName()` off a generated batch-params record) instead of
 /// a parameter field.
 fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
-    if param.neutral_type.starts_with("enum::") {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        r2dbc_array_expr(receiver, element, param)
+    } else if param.neutral_type.starts_with("enum::") {
         format!("{receiver}.getValue()")
     } else if param.neutral_type.starts_with("composite::") {
         format!("{receiver}.toPgText()")
@@ -325,11 +328,50 @@ fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
     }
 }
 
+/// The Java array an R2DBC driver binds for a list: it has no codec for `List`.
+fn r2dbc_array_expr(receiver: &str, element: &str, param: &ResolvedParam) -> String {
+    let convert = if element.starts_with("enum::") {
+        Some("v.getValue()")
+    } else if element.starts_with("composite::") {
+        Some("v.toPgText()")
+    } else if element == "bytes" {
+        Some(r#""\\x" + java.util.HexFormat.of().formatHex(v)"#)
+    } else {
+        None
+    };
+    let array = match convert {
+        Some(call) => format!("{receiver}.stream().map(v -> v == null ? null : {call}).toArray(String[]::new)"),
+        None => format!(
+            "{receiver}.toArray({}[]::new)",
+            r2dbc_array_element_class(&param.lang_type)
+        ),
+    };
+    if param.nullable {
+        format!("{receiver} == null ? null : {array}")
+    } else {
+        array
+    }
+}
+
+/// The element class of the list type `lang_type`, without generic arguments.
+fn r2dbc_array_element_class(lang_type: &str) -> String {
+    let element = lang_type
+        .find('<')
+        .map_or(lang_type, |open| &lang_type[open + 1..lang_type.len() - 1]);
+    jvm_common::erase_generics(box_primitive(element)).to_string()
+}
+
 /// ~keep The `Class<?>` literal to hand `bindNull(index, Class<?>)` for a nullable, non-enum
 /// `param`. Reuses the same boxing rule `r2dbc_row_class` already applies to a read result --
 /// `Statement.bindNull` is generic in the same way `Row.get` is, so the boxed class is what the
 /// driver expects here too.
 fn r2dbc_bind_null_class(param: &ResolvedParam) -> String {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        if element.starts_with("enum::") || element.starts_with("composite::") || element == "bytes" {
+            return "String[].class".to_string();
+        }
+        return format!("{}[].class", r2dbc_array_element_class(&param.lang_type));
+    }
     if param.neutral_type.starts_with("composite::") {
         return "String.class".to_string();
     }

@@ -30,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve PostgreSQL's system catalog,
   functions, system columns or nested `json_agg` structs, CockroachDB no longer gets the system columns, and
   `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
+- List parameters work on PostgreSQL for `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `kotlin-exposed`,
+  `ruby-pg` and `php-pdo`, which failed at runtime for every element type (#438). Generated files gain a small array
+  encoder where the driver has none; every element is quoted and escaped.
+- Lists of enum values also work on `go-pgx`, `csharp-npgsql` and `rust-sqlx`. Their statements cast the placeholder
+  (`$1::text[]::mood[]`), except on `rust-sqlx`, which names the Rust type.
+- An enum or composite used only inside an array is declared in the generated file; before, the code referred to a type
+  it did not define.
+
 
 ## [0.22.2] - 2026-12-18
 

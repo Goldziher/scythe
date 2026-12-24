@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 
@@ -68,6 +69,7 @@ func main() {
 	testDeleteOrdersByUser(ctx, pool)
 	testGetUserProfile(ctx, pool)
 	testRoundTripUserAddress(ctx, pool)
+	testListParams(ctx, pool)
 	testDeleteUser(ctx, pool)
 
 	fmt.Printf("\nResults: %d passed, %d failed\n", passed, failed)
@@ -374,6 +376,73 @@ func testGetUserProfile(ctx context.Context, pool *pgxpool.Pool) {
 		return
 	}
 
+	pass(name)
+}
+
+func testListParams(ctx context.Context, pool *pgxpool.Pool) {
+	name := "ListParams"
+	statuses := []queries.UserStatus{queries.UserStatusActive, queries.UserStatusBanned}
+	byStatus, err := queries.ListUserIdsByStatuses(ctx, pool, statuses)
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	userIds := make([]int32, 0, len(byStatus))
+	for _, row := range byStatus {
+		userIds = append(userIds, row.Id)
+	}
+	byId, err := queries.ListUserIdsByIds(ctx, pool, userIds)
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	if !assertf(name, len(userIds) > 0 && len(byId) == len(userIds), "filter mismatch: %v vs %v", userIds, byId) {
+		return
+	}
+	none, err := queries.ListUserIdsByIds(ctx, pool, []int32{})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	if !assertf(name, len(none) == 0, "empty list matched %v", none) {
+		return
+	}
+	bigints, err := queries.EncodeBigintList(ctx, pool, []int64{1, -2, 9223372036854775807})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	texts, err := queries.EncodeTextList(ctx, pool, []string{`a"b`, `c\d`, "e,f", "{g}", "NULL", "", " h "})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	uuids, err := queries.EncodeUuidList(ctx, pool, []uuid.UUID{
+		uuid.MustParse("11111111-1111-1111-1111-111111111111"),
+		uuid.MustParse("22222222-2222-2222-2222-222222222222"),
+	})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	encodedStatuses, err := queries.EncodeStatusList(ctx, pool, statuses)
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	for _, check := range []struct {
+		got  *string
+		want string
+	}{
+		{bigints.Encoded, "[1, -2, 9223372036854775807]"},
+		{texts.Encoded, `["a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h "]`},
+		{uuids.Encoded, `["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]`},
+		{encodedStatuses.Encoded, `["active", "banned"]`},
+	} {
+		if !assertf(name, check.got != nil && *check.got == check.want, "want %s, got %v", check.want, check.got) {
+			return
+		}
+	}
 	pass(name)
 }
 

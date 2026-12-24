@@ -160,6 +160,36 @@ let rows = client
     assert_test!(round_tripped_null.address.is_none(), "RoundTripUserAddress null");
     pass!("RoundTripUserAddress");
 
+    let statuses = [UserStatus::Active, UserStatus::Banned];
+    let by_status = queries::list_user_ids_by_statuses(&client, &statuses).await?;
+    let user_ids: Vec<i32> = by_status.iter().map(|row| row.id).collect();
+    let by_id = queries::list_user_ids_by_ids(&client, &user_ids).await?;
+    assert_test!(
+        !user_ids.is_empty() && by_id.iter().map(|row| row.id).eq(user_ids.iter().copied()),
+        "ListParams filter"
+    );
+    assert_test!(queries::list_user_ids_by_ids(&client, &[]).await?.is_empty(), "ListParams empty list");
+    let bigints = queries::encode_bigint_list(&client, &[1, -2, i64::MAX]).await?;
+    assert_test!(bigints.encoded.as_deref() == Some("[1, -2, 9223372036854775807]"), "ListParams bigint[]");
+    let text_values: Vec<String> = ["a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h "].map(String::from).to_vec();
+    let texts = queries::encode_text_list(&client, &text_values).await?;
+    assert_test!(
+        texts.encoded.as_deref() == Some(r#"["a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h "]"#),
+        "ListParams text[]"
+    );
+    let uuid_values = [
+        uuid::Uuid::from_str("11111111-1111-1111-1111-111111111111")?,
+        uuid::Uuid::from_str("22222222-2222-2222-2222-222222222222")?,
+    ];
+    let uuids = queries::encode_uuid_list(&client, &uuid_values).await?;
+    assert_test!(
+        uuids.encoded.as_deref() == Some(r#"["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]"#),
+        "ListParams uuid[]"
+    );
+    let encoded_statuses = queries::encode_status_list(&client, &statuses).await?;
+    assert_test!(encoded_statuses.encoded.as_deref() == Some(r#"["active", "banned"]"#), "ListParams enum[]");
+    pass!("ListParams");
+
     let present_row = client
         .query_one(
             "INSERT INTO users (name, email, status, secondary_status, address) \

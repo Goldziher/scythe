@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=kotlin-jdbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=kotlin-jdbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
 package generated
 
 import java.math.BigDecimal
@@ -20,6 +20,171 @@ enum class UserStatus(val value: String) {
         fun fromValue(value: String): UserStatus =
             values().firstOrNull { it.value == value }
                 ?: throw IllegalArgumentException("Unknown UserStatus value: $value")
+    }
+}
+
+
+private fun <T> toPgArray(values: List<T>?, text: (T & Any) -> Any): String? =
+    values?.joinToString(",", "{", "}") { value ->
+        if (value == null) {
+            "NULL"
+        } else {
+            "\"" + text(value).toString().replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        }
+    }
+
+data class ListUserIdsByIdsRow(
+    val id: Int,
+)
+
+
+fun listUserIdsByIds(
+    conn: Connection,
+    ids: List<Int>,
+): List<ListUserIdsByIdsRow> {
+    conn.prepareStatement("SELECT id FROM users WHERE id = ANY(?) ORDER BY id").use { ps ->
+        ps.setObject(1, toPgArray(ids) { it }, java.sql.Types.OTHER)
+        ps.executeQuery().use { rs ->
+            val result = mutableListOf<ListUserIdsByIdsRow>()
+            while (rs.next()) {
+                result.add(
+                    ListUserIdsByIdsRow(
+                        id = rs.getInt("id"),
+                    ),
+                )
+            }
+            return result
+        }
+    }
+}
+
+
+data class ListUserIdsByStatusesRow(
+    val id: Int,
+)
+
+
+fun listUserIdsByStatuses(
+    conn: Connection,
+    statuses: List<UserStatus>,
+): List<ListUserIdsByStatusesRow> {
+    conn.prepareStatement("SELECT id FROM users WHERE status = ANY(?) ORDER BY id").use { ps ->
+        ps.setObject(1, toPgArray(statuses) { it.value }, java.sql.Types.OTHER)
+        ps.executeQuery().use { rs ->
+            val result = mutableListOf<ListUserIdsByStatusesRow>()
+            while (rs.next()) {
+                result.add(
+                    ListUserIdsByStatusesRow(
+                        id = rs.getInt("id"),
+                    ),
+                )
+            }
+            return result
+        }
+    }
+}
+
+
+data class EncodeBigintListRow(
+    val encoded: String?,
+)
+
+
+fun encodeBigintList(
+    conn: Connection,
+    p1: List<Long>,
+): EncodeBigintListRow {
+    conn.prepareStatement("SELECT to_jsonb(?::bigint[])::text AS encoded").use { ps ->
+        ps.setObject(1, toPgArray(p1) { it }, java.sql.Types.OTHER)
+        ps.executeQuery().use { rs ->
+            return if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeBigintListRow(
+                    encoded = encoded,
+                )
+            } else {
+                throw NoSuchElementException("encodeBigintList: no rows returned")
+            }
+        }
+    }
+}
+
+
+data class EncodeTextListRow(
+    val encoded: String?,
+)
+
+
+fun encodeTextList(
+    conn: Connection,
+    p1: List<String>,
+): EncodeTextListRow {
+    conn.prepareStatement("SELECT to_jsonb(?::text[])::text AS encoded").use { ps ->
+        ps.setObject(1, toPgArray(p1) { it }, java.sql.Types.OTHER)
+        ps.executeQuery().use { rs ->
+            return if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeTextListRow(
+                    encoded = encoded,
+                )
+            } else {
+                throw NoSuchElementException("encodeTextList: no rows returned")
+            }
+        }
+    }
+}
+
+
+data class EncodeUuidListRow(
+    val encoded: String?,
+)
+
+
+fun encodeUuidList(
+    conn: Connection,
+    p1: List<java.util.UUID>,
+): EncodeUuidListRow {
+    conn.prepareStatement("SELECT to_jsonb(?::uuid[])::text AS encoded").use { ps ->
+        ps.setObject(1, toPgArray(p1) { it }, java.sql.Types.OTHER)
+        ps.executeQuery().use { rs ->
+            return if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeUuidListRow(
+                    encoded = encoded,
+                )
+            } else {
+                throw NoSuchElementException("encodeUuidList: no rows returned")
+            }
+        }
+    }
+}
+
+
+data class EncodeStatusListRow(
+    val encoded: String?,
+)
+
+
+fun encodeStatusList(
+    conn: Connection,
+    p1: List<UserStatus>,
+): EncodeStatusListRow {
+    conn.prepareStatement("SELECT to_jsonb(?::user_status[])::text AS encoded").use { ps ->
+        ps.setObject(1, toPgArray(p1) { it.value }, java.sql.Types.OTHER)
+        ps.executeQuery().use { rs ->
+            return if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeStatusListRow(
+                    encoded = encoded,
+                )
+            } else {
+                throw NoSuchElementException("encodeStatusList: no rows returned")
+            }
+        }
     }
 }
 

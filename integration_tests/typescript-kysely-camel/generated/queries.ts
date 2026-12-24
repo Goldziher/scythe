@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=typescript-kysely engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:a57e49e335041301 options=opt1:304531517b9a94ef
+// scythe:provenance v=0.22.2 backend=typescript-kysely engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:583c64ec9fd30328 options=opt1:304531517b9a94ef
 // scythe: this file was generated with field_case = "camelCase".
 // Kysely does not remap rows -- register CamelCasePlugin on your Kysely
 // instance or every field below reads back undefined at runtime:
@@ -44,6 +44,106 @@ export interface GetUserOrdersAsJsonRowPayload {
 	weightKg: number | null;
 	notes: string | null;
 	createdAt: string;
+}
+
+/** Row type for ListUserIdsByIds queries. */
+export interface ListUserIdsByIdsRow {
+	id: number;
+}
+
+/** Fetch all ListUserIdsByIdsRow rows. */
+export async function listUserIdsByIds(
+	db: QueryExecutorProvider,
+	ids: ReadonlyArray<number>,
+): Promise<ListUserIdsByIdsRow[]> {
+	const result = await sql<ListUserIdsByIdsRow>`SELECT id FROM users WHERE id = ANY(${ids}) ORDER BY id`.execute(db);
+	return result.rows;
+}
+
+/** Row type for ListUserIdsByStatuses queries. */
+export interface ListUserIdsByStatusesRow {
+	id: number;
+}
+
+/** Fetch all ListUserIdsByStatusesRow rows. */
+export async function listUserIdsByStatuses(
+	db: QueryExecutorProvider,
+	statuses: ReadonlyArray<UserStatus>,
+): Promise<ListUserIdsByStatusesRow[]> {
+	const result = await sql<ListUserIdsByStatusesRow>`SELECT id FROM users WHERE status = ANY(${statuses}) ORDER BY id`.execute(db);
+	return result.rows;
+}
+
+/** Row type for EncodeBigintList queries. */
+export interface EncodeBigintListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeBigintListRow. */
+export async function encodeBigintList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<number>,
+): Promise<EncodeBigintListRow> {
+	const result = await sql<EncodeBigintListRow>`SELECT to_jsonb(${p1}::bigint[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeBigintList");
+	}
+	return row;
+}
+
+/** Row type for EncodeTextList queries. */
+export interface EncodeTextListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeTextListRow. */
+export async function encodeTextList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<string>,
+): Promise<EncodeTextListRow> {
+	const result = await sql<EncodeTextListRow>`SELECT to_jsonb(${p1}::text[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeTextList");
+	}
+	return row;
+}
+
+/** Row type for EncodeUuidList queries. */
+export interface EncodeUuidListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeUuidListRow. */
+export async function encodeUuidList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<string>,
+): Promise<EncodeUuidListRow> {
+	const result = await sql<EncodeUuidListRow>`SELECT to_jsonb(${p1}::uuid[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeUuidList");
+	}
+	return row;
+}
+
+/** Row type for EncodeStatusList queries. */
+export interface EncodeStatusListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeStatusListRow. */
+export async function encodeStatusList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<UserStatus>,
+): Promise<EncodeStatusListRow> {
+	const result = await sql<EncodeStatusListRow>`SELECT to_jsonb(${p1}::user_status[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeStatusList");
+	}
+	return row;
 }
 
 /** Row type for CreateOrder queries. */

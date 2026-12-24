@@ -255,6 +255,30 @@ def test_get_user_profile(conn)
   puts "PASS: GetUserProfile"
 end
 
+def test_list_params(conn)
+  user_ids = Queries.list_user_ids_by_statuses(conn, ["active", "banned"]).map(&:id)
+  assert_true(!user_ids.empty?, "list_user_ids_by_statuses returned no rows")
+  assert_equal(user_ids, Queries.list_user_ids_by_ids(conn, user_ids).map(&:id), "list_user_ids_by_ids")
+  assert_equal([], Queries.list_user_ids_by_ids(conn, []), "list_user_ids_by_ids empty list")
+  assert_equal(
+    "[1, -2, 9223372036854775807]",
+    Queries.encode_bigint_list(conn, [1, -2, 9_223_372_036_854_775_807]).encoded,
+    "bigint[] parameter"
+  )
+  assert_equal(
+    '["a\"b", "c\\\\d", "e,f", "{g}", "NULL", "", " h ", null]',
+    Queries.encode_text_list(conn, ['a"b', 'c\\d', "e,f", "{g}", "NULL", "", " h ", nil]).encoded,
+    "text[] parameter"
+  )
+  assert_equal(
+    '["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]',
+    Queries.encode_uuid_list(conn, ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]).encoded,
+    "uuid[] parameter"
+  )
+  assert_equal('["active", "banned"]', Queries.encode_status_list(conn, ["active", "banned"]).encoded, "enum[] parameter")
+  puts "PASS: ListParams"
+end
+
 def test_round_trip_user_address(conn)
   address = Queries::UserAddress.new(street: '12 "Main", Apt \\3', city: "", zip: "10115")
   present = Queries.round_trip_user_address(conn, address)
@@ -297,6 +321,7 @@ begin
   test_count_users_by_status(conn)
   test_get_user_profile(conn)
   test_round_trip_user_address(conn)
+  test_list_params(conn)
   test_delete_user(conn, user_id)
 
   puts "\nALL TESTS PASSED"

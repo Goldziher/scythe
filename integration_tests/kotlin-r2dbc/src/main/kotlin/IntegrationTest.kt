@@ -80,6 +80,7 @@ fun main() {
         testCountUsersByStatus(cf)
         testSearchUsers(cf)
         testRoundTripUserAddress(cf)
+        testListParams(cf)
         // ~keep Runs after every order-counting assertion and immediately before the delete that
         // cleans both orders up: it adds a second order, and `orders.user_id` has no ON DELETE
         // CASCADE, so it cannot run any later than this without stranding a row that DeleteUser
@@ -334,6 +335,39 @@ suspend fun testDeleteUser(cf: ConnectionFactory) {
             return
         } catch (expected: NoSuchElementException) {
             // expected: the user was deleted
+        }
+        pass(name)
+    } catch (e: Exception) {
+        fail(name, e)
+    }
+}
+
+suspend fun testListParams(cf: ConnectionFactory) {
+    val name = "ListParams"
+    try {
+        val userIds = listUserIdsByStatuses(cf, listOf(UserStatus.ACTIVE, UserStatus.BANNED)).toList().map { it.id }
+        val byIds = listUserIdsByIds(cf, userIds).toList().map { it.id }
+        if (userIds.isEmpty() || userIds != byIds) {
+            fail(name, "int[]/enum[] filter mismatch: $userIds vs $byIds")
+            return
+        }
+        if (listUserIdsByIds(cf, emptyList()).toList().isNotEmpty()) {
+            fail(name, "empty list matched rows")
+            return
+        }
+        val bigints = encodeBigintList(cf, listOf(1L, -2L, Long.MAX_VALUE)).encoded
+        val texts = encodeTextList(cf, listOf("a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ")).encoded
+        val uuids = encodeUuidList(
+            cf, listOf(java.util.UUID.fromString("11111111-1111-1111-1111-111111111111"), java.util.UUID.fromString("22222222-2222-2222-2222-222222222222")),
+        ).encoded
+        val statuses = encodeStatusList(cf, listOf(UserStatus.ACTIVE, UserStatus.BANNED)).encoded
+        if (bigints != "[1, -2, 9223372036854775807]" ||
+            texts != "[\"a\\\"b\", \"c\\\\d\", \"e,f\", \"{g}\", \"NULL\", \"\", \" h \"]" ||
+            uuids != "[\"11111111-1111-1111-1111-111111111111\", \"22222222-2222-2222-2222-222222222222\"]" ||
+            statuses != "[\"active\", \"banned\"]"
+        ) {
+            fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
+            return
         }
         pass(name)
     } catch (e: Exception) {

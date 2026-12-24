@@ -301,6 +301,36 @@ function test_get_user_profile(PDO $pdo): void
     echo "PASS: GetUserProfile\n";
 }
 
+function test_list_params(PDO $pdo): void
+{
+    $ids = static fn (iterable $rows): array => array_map(static fn ($row) => $row->id, [...$rows]);
+    $userIds = $ids(Queries::listUserIdsByStatuses($pdo, [UserStatus::ACTIVE, UserStatus::BANNED]));
+    assert_true($userIds !== [], "listUserIdsByStatuses returned no rows");
+    assert_equal($userIds, $ids(Queries::listUserIdsByIds($pdo, $userIds)), "listUserIdsByIds");
+    assert_equal([], $ids(Queries::listUserIdsByIds($pdo, [])), "listUserIdsByIds empty list");
+    assert_equal(
+        '[1, -2, 9223372036854775807]',
+        Queries::encodeBigintList($pdo, [1, -2, PHP_INT_MAX])->encoded,
+        "bigint[] parameter"
+    );
+    assert_equal(
+        '["a\"b", "c\\\\d", "e,f", "{g}", "NULL", "", " h ", null]',
+        Queries::encodeTextList($pdo, ['a"b', 'c\\d', 'e,f', '{g}', 'NULL', '', ' h ', null])->encoded,
+        "text[] parameter"
+    );
+    assert_equal(
+        '["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]',
+        Queries::encodeUuidList($pdo, ['11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222'])->encoded,
+        "uuid[] parameter"
+    );
+    assert_equal(
+        '["active", "banned"]',
+        Queries::encodeStatusList($pdo, [UserStatus::ACTIVE, UserStatus::BANNED])->encoded,
+        "enum[] parameter"
+    );
+    echo "PASS: ListParams\n";
+}
+
 function test_round_trip_user_address(PDO $pdo): void
 {
     $address = new UserAddress('12 "Main", Apt \\3', '', '10115');
@@ -399,6 +429,7 @@ try {
     test_get_orders_by_user($pdo, $user_id, $order_id);
     test_get_user_profile($pdo);
     test_round_trip_user_address($pdo);
+    test_list_params($pdo);
     test_nested_json($pdo);
     test_delete_user($pdo, $user_id);
     test_empty_nested_json($pdo);

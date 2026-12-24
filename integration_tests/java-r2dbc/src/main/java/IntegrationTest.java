@@ -86,6 +86,7 @@ public class IntegrationTest {
         testCountUsersByStatus(cf);
         testSearchUsers(cf);
         testRoundTripUserAddress(cf);
+        testListParams(cf);
         // ~keep Runs after every order-counting assertion and immediately before the delete that
         // cleans both orders up: it adds a second order, and `orders.user_id` has no ON DELETE
         // CASCADE, so it cannot run any later than this without stranding a row that DeleteUser
@@ -374,6 +375,38 @@ public class IntegrationTest {
                     throw expected;
                 }
                 // expected: the user was deleted
+            }
+            pass(name);
+        } catch (Exception e) {
+            fail(name, e);
+        }
+    }
+
+    private static void testListParams(ConnectionFactory cf) {
+        String name = "ListParams";
+        try {
+            var userIds = Queries.listUserIdsByStatuses(cf, java.util.List.of(UserStatus.ACTIVE, UserStatus.BANNED)).collectList().block()
+                .stream().map(Queries.ListUserIdsByStatusesRow::id).toList();
+            var byIds = Queries.listUserIdsByIds(cf, userIds).collectList().block()
+                .stream().map(Queries.ListUserIdsByIdsRow::id).toList();
+            if (userIds.isEmpty() || !userIds.equals(byIds)) {
+                fail(name, "int[]/enum[] filter mismatch: " + userIds + " vs " + byIds);
+                return;
+            }
+            if (!Queries.listUserIdsByIds(cf, java.util.List.of()).collectList().block().isEmpty()) {
+                fail(name, "empty list matched rows");
+                return;
+            }
+            var bigints = Queries.encodeBigintList(cf, java.util.List.of(1L, -2L, Long.MAX_VALUE)).block().encoded();
+            var texts = Queries.encodeTextList(cf, java.util.Arrays.asList("a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ", null)).block().encoded();
+            var uuids = Queries.encodeUuidList(cf, java.util.List.of(java.util.UUID.fromString("11111111-1111-1111-1111-111111111111"), java.util.UUID.fromString("22222222-2222-2222-2222-222222222222"))).block().encoded();
+            var statuses = Queries.encodeStatusList(cf, java.util.List.of(UserStatus.ACTIVE, UserStatus.BANNED)).block().encoded();
+            if (!"[1, -2, 9223372036854775807]".equals(bigints)
+                    || !"[\"a\\\"b\", \"c\\\\d\", \"e,f\", \"{g}\", \"NULL\", \"\", \" h \", null]".equals(texts)
+                    || !"[\"11111111-1111-1111-1111-111111111111\", \"22222222-2222-2222-2222-222222222222\"]".equals(uuids)
+                    || !"[\"active\", \"banned\"]".equals(statuses)) {
+                fail(name, "list did not round-trip: " + bigints + " " + texts + " " + uuids + " " + statuses);
+                return;
             }
             pass(name);
         } catch (Exception e) {

@@ -15,6 +15,7 @@ use scythe_core::parser::QueryCommand;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
 use crate::backends::jvm_common;
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/kotlin-r2dbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/kotlin-r2dbc.mysql.toml");
@@ -283,7 +284,9 @@ fn r2dbc_col_read_expr(col: &ResolvedColumn, manifest: &BackendManifest) -> Stri
 /// loop variable (`item`, or `item.fieldName` off a generated batch-params data class) instead of
 /// a parameter field.
 fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
-    if param.neutral_type.starts_with("enum::") {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        r2dbc_array_expr(receiver, element, param.nullable)
+    } else if param.neutral_type.starts_with("enum::") {
         format!("{receiver}.value")
     } else if param.neutral_type.starts_with("composite::") {
         format!("{receiver}.toPgText()")
@@ -292,10 +295,42 @@ fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
     }
 }
 
+/// The array an R2DBC driver binds for a list: it has no codec for `List`.
+fn r2dbc_array_expr(receiver: &str, element: &str, nullable: bool) -> String {
+    let call = if nullable { "?." } else { "." };
+    let convert = if element.starts_with("enum::") {
+        Some("it.value")
+    } else if element.starts_with("composite::") {
+        Some("it.toPgText()")
+    } else if element == "bytes" {
+        Some(r#""\\x" + it.joinToString("") { byte -> "%02x".format(byte) }"#)
+    } else {
+        None
+    };
+    match convert {
+        Some(convert) => format!("{receiver}{call}map {{ {convert} }}{call}toTypedArray()"),
+        None => format!("{receiver}{call}toTypedArray()"),
+    }
+}
+
 /// ~keep The `Class<*>` literal to hand `bindNull(index, Class<*>)` for a nullable, non-enum
 /// `param`. Same boxing rule `r2dbc_row_class` already applies to a read result --
 /// `Statement.bindNull` is generic the same way `Row.get` is.
 fn r2dbc_bind_null_class(param: &ResolvedParam) -> String {
+    if let Some(element) = list_params::element_type(&param.neutral_type) {
+        if element.starts_with("enum::") || element.starts_with("composite::") || element == "bytes" {
+            return "Array<String>::class.java".to_string();
+        }
+        // ~keep `Array<Int>::class.java` is `Integer[].class`, the boxed array the driver binds.
+        let element = param.lang_type.trim_end_matches('?');
+        let element = element
+            .find('<')
+            .map_or(element, |open| &element[open + 1..element.len() - 1]);
+        return format!(
+            "Array<{}>::class.java",
+            jvm_common::erase_generics(element.trim_end_matches('?'))
+        );
+    }
     if param.neutral_type.starts_with("composite::") {
         return "String::class.java".to_string();
     }

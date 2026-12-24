@@ -22,6 +22,7 @@ pub(crate) mod jvm_common;
 pub(crate) mod kotlin_exposed;
 pub(crate) mod kotlin_jdbc;
 pub(crate) mod kotlin_r2dbc;
+pub(crate) mod list_params;
 pub(crate) mod php_amphp;
 pub(crate) mod php_common;
 pub(crate) mod php_pdo;
@@ -717,7 +718,9 @@ pub(crate) fn rewrite_pg_typed_placeholders(
     rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |position| {
         let mut placeholder = formatter(position);
         let param = resolved_param_for_position(analyzed_params, resolved_params, position);
-        if cast_enums && let Some(enum_type) = param.neutral_type.strip_prefix("enum::") {
+        if cast_enums && let Some(cast) = list_params::pg_enum_array_cast(&param.neutral_type) {
+            placeholder.push_str(&cast);
+        } else if cast_enums && let Some(enum_type) = param.neutral_type.strip_prefix("enum::") {
             placeholder.push_str("::");
             placeholder.push_str(enum_type);
         } else if let Some(composite_type) = param.neutral_type.strip_prefix("composite::") {

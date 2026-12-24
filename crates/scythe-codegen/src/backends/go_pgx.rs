@@ -13,6 +13,7 @@ use scythe_core::parser::QueryCommand;
 use crate::GeneratedCode;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
 use crate::backends::go_common::go_file_header;
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/go-pgx.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/go-pgx.redshift.toml");
@@ -677,6 +678,9 @@ impl CodegenBackend for GoPgxBackend {
             super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
                 let placeholder = format!("${position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
+                if let Some(cast) = list_params::pg_enum_array_cast(&param.neutral_type) {
+                    return format!("{placeholder}{cast}");
+                }
                 param
                     .neutral_type
                     .strip_prefix("composite::")
@@ -982,6 +986,9 @@ impl CodegenBackend for GoPgxBackend {
             super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
                 let placeholder = format!("${position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
+                if let Some(cast) = list_params::pg_enum_array_cast(&param.neutral_type) {
+                    return format!("{placeholder}{cast}");
+                }
                 param
                     .neutral_type
                     .strip_prefix("composite::")

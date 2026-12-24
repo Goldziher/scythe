@@ -51,6 +51,7 @@ var bobId = 0
     testSearchUsers()
     testGetUserProfileNullable()
     testRoundTripUserAddress()
+    testListParams()
     testDeleteOrdersByUser()
     testDeleteUser()
 
@@ -147,6 +148,7 @@ var createdUserId = 0
         testCountUsersByStatus(cf)
         testSearchUsers(cf)
         testRoundTripUserAddress(cf)
+        testListParams(cf)
         // ~keep Runs after every order-counting assertion and immediately before the delete that
         // cleans both orders up: it adds a second order, and `orders.user_id` has no ON DELETE
         // CASCADE, so it cannot run any later than this without stranding a row that DeleteUser
@@ -396,6 +398,7 @@ var createdUserId = 0
         testSearchUsers(conn)
         testGetUserProfileNullable(conn)
         testRoundTripUserAddress(conn)
+        testListParams(conn)
         testDeleteOrdersByUser(conn)
         testDeleteUser(conn)
     }

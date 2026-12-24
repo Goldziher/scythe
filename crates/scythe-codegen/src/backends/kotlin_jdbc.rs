@@ -11,9 +11,11 @@ use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
 use crate::backends::jvm_common;
+use crate::backends::list_params;
 
 const DEFAULT_MANIFEST_PG: &str = include_str!("../../manifests/kotlin-jdbc.toml");
 const DEFAULT_MANIFEST_MYSQL: &str = include_str!("../../manifests/kotlin-jdbc.mysql.toml");
@@ -165,8 +167,22 @@ fn ps_setter(kotlin_type: &str) -> &str {
     }
 }
 
+/// Whether `engine` binds a list as the text of a PostgreSQL array.
+fn binds_pg_arrays(engine: &str) -> bool {
+    matches!(engine, "postgresql" | "postgres" | "pg")
+}
+
 fn jdbc_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiver: &str) -> String {
-    if param.neutral_type.starts_with("enum::") {
+    if binds_pg_arrays(engine)
+        && let Some(element) = list_params::element_type(&param.neutral_type)
+    {
+        format!(
+            "ps.setObject({}, toPgArray({}) {}, java.sql.Types.OTHER)",
+            index + 1,
+            receiver,
+            jvm_common::kotlin_pg_array_element_text(element)
+        )
+    } else if param.neutral_type.starts_with("enum::") {
         if engine == "postgresql" {
             format!("ps.setObject({}, {}.value, java.sql.Types.OTHER)", index + 1, receiver)
         } else {
@@ -559,6 +575,22 @@ impl CodegenBackend for KotlinJdbcBackend {
             super::apply_field_case_option(&mut self.manifest.naming, "kotlin-jdbc", value)?;
         }
         Ok(())
+    }
+
+    fn generate_support_defs(
+        &self,
+        _analyzed: &AnalyzedQuery,
+        _columns: &[ResolvedColumn],
+        params: &[ResolvedParam],
+    ) -> Result<Vec<NestedStructDef>, ScytheError> {
+        if !binds_pg_arrays(&self.engine) {
+            return Ok(Vec::new());
+        }
+        Ok(list_params::support_def(
+            params,
+            "toPgArray",
+            list_params::KOTLIN_PG_ARRAY_HELPER,
+        ))
     }
 
     fn supported_engines(&self) -> &[&str] {

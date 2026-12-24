@@ -1,5 +1,5 @@
 <?php
-// scythe:provenance v=0.22.2 backend=php-pdo engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=php-pdo engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
 
 declare(strict_types=1);
 
@@ -142,6 +142,98 @@ readonly class GetUserOrdersAsJsonRowPayload {
             weight_kg: $value['weight_kg'] !== null ? (float) $value['weight_kg'] : null,
             notes: $value['notes'] !== null ? (string) $value['notes'] : null,
             created_at: new \DateTimeImmutable($value['created_at']),
+        );
+    }
+}
+
+final class PgArrayLiteral {
+    public static function encode(?array $values): ?string {
+        if ($values === null) {
+            return null;
+        }
+        $elements = array_map(static function (mixed $value): string {
+            if ($value === null) {
+                return 'NULL';
+            }
+            if ($value instanceof \DateTimeInterface) {
+                $value = $value->format('Y-m-d H:i:s.uP');
+            } elseif (is_bool($value)) {
+                $value = $value ? 't' : 'f';
+            }
+            return '"' . addcslashes((string) $value, '"\\') . '"';
+        }, $values);
+        return '{' . implode(',', $elements) . '}';
+    }
+}
+
+readonly class ListUserIdsByIdsRow {
+    public function __construct(
+        public int $id,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            id: (int) $row['id'],
+        );
+    }
+}
+
+readonly class ListUserIdsByStatusesRow {
+    public function __construct(
+        public int $id,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            id: (int) $row['id'],
+        );
+    }
+}
+
+readonly class EncodeBigintListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeTextListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeUuidListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeStatusListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
         );
     }
 }
@@ -446,6 +538,96 @@ readonly class GetUserOrdersAsJsonRow {
 }
 
 final class Queries {
+
+    /**
+     * @param \PDO $pdo
+     * @param array<int> $ids
+     * @return \Generator<int, ListUserIdsByIdsRow, mixed, void>
+     */
+    public static function listUserIdsByIds(\PDO $pdo, array $ids): \Generator {
+        $stmt = $pdo->prepare('SELECT id FROM users WHERE id = ANY(:p1) ORDER BY id');
+        $stmt->execute(["p1" => PgArrayLiteral::encode($ids)]);
+        while ($row = $stmt->fetch(\PDO::FETCH_ASSOC)) {
+            yield ListUserIdsByIdsRow::fromRow($row);
+        }
+    }
+
+    /**
+     * @param \PDO $pdo
+     * @param array<UserStatus> $statuses
+     * @return \Generator<int, ListUserIdsByStatusesRow, mixed, void>
+     */
+    public static function listUserIdsByStatuses(\PDO $pdo, array $statuses): \Generator {
+        $stmt = $pdo->prepare('SELECT id FROM users WHERE status = ANY(:p1) ORDER BY id');
+        $stmt->execute(["p1" => PgArrayLiteral::encode(array_map(static fn ($v) => $v?->value, $statuses))]);
+        while ($row = $stmt->fetch(\PDO::FETCH_ASSOC)) {
+            yield ListUserIdsByStatusesRow::fromRow($row);
+        }
+    }
+
+    /**
+     * @param \PDO $pdo
+     * @param array<int> $p1
+     * @return EncodeBigintListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeBigintList(\PDO $pdo, array $p1): EncodeBigintListRow {
+        $stmt = $pdo->prepare('SELECT to_jsonb(:p1::bigint[])::text AS encoded');
+        $stmt->execute(["p1" => PgArrayLiteral::encode($p1)]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new RecordNotFoundException('encodeBigintList: no row found');
+        }
+        return EncodeBigintListRow::fromRow($row);
+    }
+
+    /**
+     * @param \PDO $pdo
+     * @param array<string> $p1
+     * @return EncodeTextListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeTextList(\PDO $pdo, array $p1): EncodeTextListRow {
+        $stmt = $pdo->prepare('SELECT to_jsonb(:p1::text[])::text AS encoded');
+        $stmt->execute(["p1" => PgArrayLiteral::encode($p1)]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new RecordNotFoundException('encodeTextList: no row found');
+        }
+        return EncodeTextListRow::fromRow($row);
+    }
+
+    /**
+     * @param \PDO $pdo
+     * @param array<string> $p1
+     * @return EncodeUuidListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeUuidList(\PDO $pdo, array $p1): EncodeUuidListRow {
+        $stmt = $pdo->prepare('SELECT to_jsonb(:p1::uuid[])::text AS encoded');
+        $stmt->execute(["p1" => PgArrayLiteral::encode($p1)]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new RecordNotFoundException('encodeUuidList: no row found');
+        }
+        return EncodeUuidListRow::fromRow($row);
+    }
+
+    /**
+     * @param \PDO $pdo
+     * @param array<UserStatus> $p1
+     * @return EncodeStatusListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeStatusList(\PDO $pdo, array $p1): EncodeStatusListRow {
+        $stmt = $pdo->prepare('SELECT to_jsonb(:p1::user_status[])::text AS encoded');
+        $stmt->execute(["p1" => PgArrayLiteral::encode(array_map(static fn ($v) => $v?->value, $p1))]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new RecordNotFoundException('encodeStatusList: no row found');
+        }
+        return EncodeStatusListRow::fromRow($row);
+    }
 
     /**
      * @param \PDO $pdo

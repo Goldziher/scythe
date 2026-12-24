@@ -57,6 +57,7 @@ public class IntegrationTest {
             testSearchUsers(conn);
             testGetUserProfileNullable(conn);
             testRoundTripUserAddress(conn);
+            testListParams(conn);
             testDeleteOrdersByUser(conn);
             testDeleteUser(conn);
         }
@@ -329,6 +330,38 @@ public class IntegrationTest {
             // Fails if a nullable composite reader decodes SQL NULL as a non-null all-default record.
             if (nullProfile.address() != null) {
                 fail(name, "expected address null, got " + nullProfile.address());
+                return;
+            }
+            pass(name);
+        } catch (Exception e) {
+            fail(name, e);
+        }
+    }
+
+    private static void testListParams(Connection conn) {
+        String name = "ListParams";
+        try {
+            var userIds = Queries.listUserIdsByStatuses(conn, java.util.List.of(UserStatus.ACTIVE, UserStatus.BANNED))
+                .stream().map(Queries.ListUserIdsByStatusesRow::id).toList();
+            var byIds = Queries.listUserIdsByIds(conn, userIds)
+                .stream().map(Queries.ListUserIdsByIdsRow::id).toList();
+            if (userIds.isEmpty() || !userIds.equals(byIds)) {
+                fail(name, "int[]/enum[] filter mismatch: " + userIds + " vs " + byIds);
+                return;
+            }
+            if (!Queries.listUserIdsByIds(conn, java.util.List.of()).isEmpty()) {
+                fail(name, "empty list matched rows");
+                return;
+            }
+            var bigints = Queries.encodeBigintList(conn, java.util.List.of(1L, -2L, Long.MAX_VALUE)).encoded();
+            var texts = Queries.encodeTextList(conn, java.util.Arrays.asList("a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ", null)).encoded();
+            var uuids = Queries.encodeUuidList(conn, java.util.List.of(java.util.UUID.fromString("11111111-1111-1111-1111-111111111111"), java.util.UUID.fromString("22222222-2222-2222-2222-222222222222"))).encoded();
+            var statuses = Queries.encodeStatusList(conn, java.util.List.of(UserStatus.ACTIVE, UserStatus.BANNED)).encoded();
+            if (!"[1, -2, 9223372036854775807]".equals(bigints)
+                    || !"[\"a\\\"b\", \"c\\\\d\", \"e,f\", \"{g}\", \"NULL\", \"\", \" h \", null]".equals(texts)
+                    || !"[\"11111111-1111-1111-1111-111111111111\", \"22222222-2222-2222-2222-222222222222\"]".equals(uuids)
+                    || !"[\"active\", \"banned\"]".equals(statuses)) {
+                fail(name, "list did not round-trip: " + bigints + " " + texts + " " + uuids + " " + statuses);
                 return;
             }
             pass(name);

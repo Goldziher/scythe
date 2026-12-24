@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# scythe:provenance v=0.22.2 backend=ruby-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+# scythe:provenance v=0.22.2 backend=ruby-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
 
 require "bigdecimal/util"
 require "json"
@@ -12,6 +12,66 @@ module Queries
     INACTIVE = "inactive"
     BANNED = "banned"
     ALL = [ACTIVE, INACTIVE, BANNED].freeze
+  end
+
+  ListUserIdsByIdsRow = Data.define(:id)
+
+
+  def self.list_user_ids_by_ids(conn, ids)
+    result = conn.exec_params("SELECT id FROM users WHERE id = ANY($1) ORDER BY id", [ids && PG::TextEncoder::Array.new.encode(ids)])
+    result.map do |row|
+      ListUserIdsByIdsRow.new(id: row["id"].to_i)
+    end
+  end
+
+  ListUserIdsByStatusesRow = Data.define(:id)
+
+
+  def self.list_user_ids_by_statuses(conn, statuses)
+    result = conn.exec_params("SELECT id FROM users WHERE status = ANY($1) ORDER BY id", [statuses && PG::TextEncoder::Array.new.encode(statuses)])
+    result.map do |row|
+      ListUserIdsByStatusesRow.new(id: row["id"].to_i)
+    end
+  end
+
+  EncodeBigintListRow = Data.define(:encoded)
+
+
+  def self.encode_bigint_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::bigint[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_bigint_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeBigintListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeTextListRow = Data.define(:encoded)
+
+
+  def self.encode_text_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::text[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_text_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeTextListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeUuidListRow = Data.define(:encoded)
+
+
+  def self.encode_uuid_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::uuid[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_uuid_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeUuidListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeStatusListRow = Data.define(:encoded)
+
+
+  def self.encode_status_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::user_status[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_status_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeStatusListRow.new(encoded: row["encoded"]&.then { |v| v })
   end
 
   CreateOrderRow = Data.define(:id, :user_id, :total, :notes, :created_at)

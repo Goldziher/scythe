@@ -93,13 +93,52 @@ pub(crate) fn add_pg_enum_casts(
     is_pg: bool,
 ) -> String {
     if !is_pg
-        || !params
-            .iter()
-            .any(|p| p.neutral_type.starts_with("enum::") || p.neutral_type.starts_with("composite::"))
+        || !params.iter().any(|p| {
+            p.neutral_type.starts_with("enum::")
+                || p.neutral_type.starts_with("composite::")
+                || super::list_params::enum_element(&p.neutral_type).is_some()
+                || r2dbc_text_array_cast(&p.neutral_type).is_some()
+        })
     {
         return sql.to_string();
     }
-    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| format!("${position}")).0
+    super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| {
+        let param = super::resolved_param_for_position(analyzed_params, params, position);
+        format!(
+            "${position}{}",
+            r2dbc_text_array_cast(&param.neutral_type).unwrap_or_default()
+        )
+    })
+    .0
+}
+
+/// The lambda the Kotlin `toPgArray` helper applies to each element of a list
+/// to get its text.
+pub(crate) fn kotlin_pg_array_element_text(element: &str) -> &'static str {
+    if element.starts_with("enum::") {
+        "{ it.value }"
+    } else if element.starts_with("composite::") {
+        "{ it.toPgText() }"
+    } else if element == "bytes" {
+        r#"{ it.joinToString("", "\\x") { byte -> "%02x".format(byte) } }"#
+    } else {
+        "{ it }"
+    }
+}
+
+/// The cast for a list an R2DBC statement binds as `String[]`, other than a list
+/// of enums, which [`super::rewrite_pg_typed_placeholders`] casts itself.
+///
+/// `bytea[]` is among them because r2dbc-postgresql does not escape the `\` of
+/// a `byte[][]` element, so the server stores the hex digits as the bytes.
+fn r2dbc_text_array_cast(neutral_type: &str) -> Option<String> {
+    let element = super::list_params::element_type(neutral_type)?;
+    let sql_type = match element.strip_prefix("composite::") {
+        Some(name) => name,
+        None if element == "bytes" => "bytea",
+        None => return None,
+    };
+    Some(format!("::text[]::{sql_type}[]"))
 }
 
 /// Strip generic arguments from a declared type, leaving something that can be

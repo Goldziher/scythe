@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=rust-sqlx engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:57af1d7acc85e6c7
+// scythe:provenance v=0.22.2 backend=rust-sqlx engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:57af1d7acc85e6c7
 #![allow(dead_code, unused_imports, clippy::needless_question_mark, clippy::redundant_closure)]
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::Type, serde::Serialize, serde::Deserialize)]
@@ -42,6 +42,36 @@ pub struct GetUserOrdersAsJsonRowPayload {
     pub weight_kg: Option<f64>,
     pub notes: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ListUserIdsByIdsRow {
+    pub id: i32,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ListUserIdsByStatusesRow {
+    pub id: i32,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EncodeBigintListRow {
+    pub encoded: Option<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EncodeTextListRow {
+    pub encoded: Option<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EncodeUuidListRow {
+    pub encoded: Option<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EncodeStatusListRow {
+    pub encoded: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

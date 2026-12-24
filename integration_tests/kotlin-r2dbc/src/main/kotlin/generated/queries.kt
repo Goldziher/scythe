@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=kotlin-r2dbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:861cdfc5df3ece62 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=kotlin-r2dbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
 package generated
 
 import io.r2dbc.spi.ConnectionFactory
@@ -29,6 +29,36 @@ enum class UserStatus(val value: String) {
                 ?: throw IllegalArgumentException("Unknown UserStatus value: $value")
     }
 }
+
+
+data class ListUserIdsByIdsRow(
+    val id: Int,
+)
+
+
+data class ListUserIdsByStatusesRow(
+    val id: Int,
+)
+
+
+data class EncodeBigintListRow(
+    val encoded: String?,
+)
+
+
+data class EncodeTextListRow(
+    val encoded: String?,
+)
+
+
+data class EncodeUuidListRow(
+    val encoded: String?,
+)
+
+
+data class EncodeStatusListRow(
+    val encoded: String?,
+)
 
 
 data class CreateOrderRow(
@@ -234,6 +264,162 @@ private fun bindNullable(stmt: Statement, index: Int, value: Any?, type: Class<*
         stmt.bind(index, value)
     }
 }
+
+fun listUserIdsByIds(
+    cf: ConnectionFactory,
+    ids: List<Int>,
+): Flow<ListUserIdsByIdsRow> =
+    Flux
+        .usingWhen(
+            cf.create(),
+            { conn ->
+                val stmt = conn.createStatement("SELECT id FROM users WHERE id = ANY(\$1) ORDER BY id")
+                stmt.bind(0, ids.toTypedArray())
+                Flux
+                    .from(stmt.execute())
+                    .flatMap { result ->
+                        result.map { row, _ ->
+                            ListUserIdsByIdsRow(
+                                id = row.get("id", Int::class.javaObjectType),
+                            )
+                        }
+                    }
+            },
+            { conn -> Mono.from(conn.close()) },
+        ).asFlow()
+
+
+fun listUserIdsByStatuses(
+    cf: ConnectionFactory,
+    statuses: List<UserStatus>,
+): Flow<ListUserIdsByStatusesRow> =
+    Flux
+        .usingWhen(
+            cf.create(),
+            { conn ->
+                val stmt = conn.createStatement("SELECT id FROM users WHERE status = ANY(\$1::text[]::user_status[]) ORDER BY id")
+                stmt.bind(0, statuses.map { it.value }.toTypedArray())
+                Flux
+                    .from(stmt.execute())
+                    .flatMap { result ->
+                        result.map { row, _ ->
+                            ListUserIdsByStatusesRow(
+                                id = row.get("id", Int::class.javaObjectType),
+                            )
+                        }
+                    }
+            },
+            { conn -> Mono.from(conn.close()) },
+        ).asFlow()
+
+
+suspend fun encodeBigintList(
+    cf: ConnectionFactory,
+    p1: List<Long>,
+): EncodeBigintListRow {
+    val conn = Mono.from(cf.create()).awaitFirst()
+    try {
+        val stmt = conn.createStatement("SELECT to_jsonb(\$1::bigint[])::text AS encoded")
+        stmt.bind(0, p1.toTypedArray())
+        return Mono
+            .from(stmt.execute())
+            .flatMap { result ->
+                Mono.from(
+                    result.map { row, _ ->
+                        EncodeBigintListRow(
+                            encoded = row.get("encoded", String::class.java),
+                        )
+                    },
+                )
+            }
+            .switchIfEmpty(Mono.error(java.util.NoSuchElementException("encodeBigintList: no rows returned")))
+            .awaitFirst()
+    } finally {
+        Mono.from(conn.close()).awaitFirstOrNull()
+    }
+}
+
+
+suspend fun encodeTextList(
+    cf: ConnectionFactory,
+    p1: List<String>,
+): EncodeTextListRow {
+    val conn = Mono.from(cf.create()).awaitFirst()
+    try {
+        val stmt = conn.createStatement("SELECT to_jsonb(\$1::text[])::text AS encoded")
+        stmt.bind(0, p1.toTypedArray())
+        return Mono
+            .from(stmt.execute())
+            .flatMap { result ->
+                Mono.from(
+                    result.map { row, _ ->
+                        EncodeTextListRow(
+                            encoded = row.get("encoded", String::class.java),
+                        )
+                    },
+                )
+            }
+            .switchIfEmpty(Mono.error(java.util.NoSuchElementException("encodeTextList: no rows returned")))
+            .awaitFirst()
+    } finally {
+        Mono.from(conn.close()).awaitFirstOrNull()
+    }
+}
+
+
+suspend fun encodeUuidList(
+    cf: ConnectionFactory,
+    p1: List<java.util.UUID>,
+): EncodeUuidListRow {
+    val conn = Mono.from(cf.create()).awaitFirst()
+    try {
+        val stmt = conn.createStatement("SELECT to_jsonb(\$1::uuid[])::text AS encoded")
+        stmt.bind(0, p1.toTypedArray())
+        return Mono
+            .from(stmt.execute())
+            .flatMap { result ->
+                Mono.from(
+                    result.map { row, _ ->
+                        EncodeUuidListRow(
+                            encoded = row.get("encoded", String::class.java),
+                        )
+                    },
+                )
+            }
+            .switchIfEmpty(Mono.error(java.util.NoSuchElementException("encodeUuidList: no rows returned")))
+            .awaitFirst()
+    } finally {
+        Mono.from(conn.close()).awaitFirstOrNull()
+    }
+}
+
+
+suspend fun encodeStatusList(
+    cf: ConnectionFactory,
+    p1: List<UserStatus>,
+): EncodeStatusListRow {
+    val conn = Mono.from(cf.create()).awaitFirst()
+    try {
+        val stmt = conn.createStatement("SELECT to_jsonb(\$1::text[]::user_status[]::user_status[])::text AS encoded")
+        stmt.bind(0, p1.map { it.value }.toTypedArray())
+        return Mono
+            .from(stmt.execute())
+            .flatMap { result ->
+                Mono.from(
+                    result.map { row, _ ->
+                        EncodeStatusListRow(
+                            encoded = row.get("encoded", String::class.java),
+                        )
+                    },
+                )
+            }
+            .switchIfEmpty(Mono.error(java.util.NoSuchElementException("encodeStatusList: no rows returned")))
+            .awaitFirst()
+    } finally {
+        Mono.from(conn.close()).awaitFirstOrNull()
+    }
+}
+
 
 suspend fun createOrder(
     cf: ConnectionFactory,
