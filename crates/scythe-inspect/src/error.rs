@@ -183,6 +183,13 @@ pub enum InspectError {
         declared: Vec<String>,
     },
 
+    /// A schema named for catalog introspection is not in the database.
+    #[error("cannot introspect schema `{schema}`: it does not exist in this database")]
+    IntrospectSchemaNotFound {
+        /// The schema as requested.
+        schema: String,
+    },
+
     /// A schema named for a snapshot is not in the database. Reported rather
     /// than skipped: a typo would otherwise write an empty snapshot that CI
     /// records as a successful run.

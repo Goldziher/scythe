@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scythe_inspect::introspect_objects` reads policies, `FORCE ROW LEVEL SECURITY`, functions (owner,
+  `SECURITY DEFINER`, `search_path`), triggers, extensions and, opt-in, grants from a live PostgreSQL into a sorted
+  model; groundwork for the desired-state plan of #414 (work in progress, no command uses it yet).
+
 ## [0.22.2] - 2026-12-18
 
 ### Added
