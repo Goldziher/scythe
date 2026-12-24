@@ -13,8 +13,8 @@ use std::borrow::Cow;
 use ahash::{AHashMap, AHashSet};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, AlterTypeOperation, AlterView, AlterViewOperation, ArrayElemTypeDef,
-    ColumnOption, DataType, DropBehavior, Expr, GeneratedAs, ObjectName, ObjectType, Query, SelectInto, SetExpr,
-    Statement, TableConstraint, UserDefinedTypeRepresentation,
+    ColumnOption, DataType, DropBehavior, Expr, GeneratedAs, ObjectName, ObjectType, PrimaryKeyConstraint, Query,
+    SelectInto, SetExpr, Statement, TableConstraint, UserDefinedTypeRepresentation,
 };
 use sqlparser::parser::Parser;
 
@@ -306,6 +306,11 @@ pub struct Table {
     /// from the default of a base table without moving the fingerprint of a
     /// catalog that has none.
     pub kind: RelationKind,
+    // Set when the replayed DDL leaves it open whether the `primary_key`
+    // columns still identify one row: a constraint was dropped (the catalog
+    // does not record which names the key), the key is deferrable, or another
+    // table inherits from this one.
+    primary_key_unproven: bool,
 }
 
 impl Table {
@@ -323,6 +328,7 @@ impl Table {
             raw_name,
             has_implicit_columns,
             kind: RelationKind::Table,
+            primary_key_unproven: false,
         }
     }
 
@@ -338,6 +344,7 @@ impl Table {
             } else {
                 RelationKind::View
             },
+            primary_key_unproven: false,
         }
     }
 }
@@ -516,6 +523,26 @@ impl Catalog {
 
     pub fn get_table(&self, name: &str) -> Option<&Table> {
         lookup_qualified(&self.tables, name, self.scope())
+    }
+
+    /// The columns that together identify at most one row of the base table
+    /// `name`: its primary key, when the DDL proves it still holds. `None`
+    /// for a view, for a table without one, and after DDL that may have
+    /// removed or weakened it.
+    pub fn unique_key(&self, name: &str) -> Option<Vec<&Column>> {
+        let table = self.get_table(name)?;
+        if table.kind != RelationKind::Table || table.primary_key_unproven {
+            return None;
+        }
+        let key: Vec<&Column> = table.columns.iter().filter(|column| column.primary_key).collect();
+        (!key.is_empty()).then_some(key)
+    }
+
+    fn mark_primary_key_unproven(&mut self, table_key: &str) {
+        let scope = Scope::new(self.search_path.as_deref(), self.dialect);
+        if let Some(table) = get_ddl_mut(&mut self.tables, table_key, scope) {
+            table.primary_key_unproven = true;
+        }
     }
 
     pub fn get_enum(&self, name: &str) -> Option<&EnumType> {
@@ -1574,13 +1601,27 @@ impl Catalog {
             return Ok(());
         }
 
+        for parent in ct.inherits.iter().flatten() {
+            self.mark_primary_key_unproven(&object_name_to_key(parent));
+        }
+        let deferrable_key = ct
+            .constraints
+            .iter()
+            .any(|c| matches!(c, TableConstraint::PrimaryKey(pk) if is_deferrable(pk)))
+            || ct
+                .columns
+                .iter()
+                .flat_map(|c| &c.options)
+                .any(|option| matches!(&option.option, ColumnOption::PrimaryKey(pk) if is_deferrable(pk)));
+
         self.forget_view(&table_name);
         self.domain_columns.remove(&table_name);
         if !domain_columns.is_empty() {
             self.domain_columns.insert(table_name.clone(), domain_columns);
         }
-        self.tables
-            .insert(table_name, Table::base(columns, raw_name, has_implicit_columns));
+        let mut table = Table::base(columns, raw_name, has_implicit_columns);
+        table.primary_key_unproven = deferrable_key;
+        self.tables.insert(table_name, table);
         Ok(())
     }
 
@@ -1706,6 +1747,9 @@ impl Catalog {
                         self.record_domain_column(&table_key, &col_lower, &data_type);
                     }
                 }
+                AlterTableOperation::DropConstraint { .. } | AlterTableOperation::DropPrimaryKey { .. } => {
+                    self.mark_primary_key_unproven(&table_key);
+                }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
                     let Some(table) = get_ddl_mut(
                         &mut self.tables,
@@ -1715,6 +1759,7 @@ impl Catalog {
                         return Err(ScytheError::unknown_table(&table_key));
                     };
                     if let TableConstraint::PrimaryKey(pk_constraint) = &constraint {
+                        table.primary_key_unproven |= is_deferrable(pk_constraint);
                         // SQLite supports neither `ADD CONSTRAINT` nor
                         // adding a primary key to an existing table, so
                         // this branch is unreachable against real SQLite.
@@ -2243,6 +2288,11 @@ fn pk_column_name(expr: &Expr) -> String {
         Expr::Identifier(ident) => ident_to_lower(ident),
         other => other.to_string().to_lowercase(),
     }
+}
+
+// A deferred key may hold duplicate values until the transaction commits.
+fn is_deferrable(key: &PrimaryKeyConstraint) -> bool {
+    key.characteristics.is_some_and(|c| c.deferrable == Some(true))
 }
 
 /// Whether the tokens at `index` are `DROP IDENTITY` of a column, i.e. they

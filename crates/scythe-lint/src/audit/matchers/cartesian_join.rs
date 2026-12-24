@@ -32,13 +32,20 @@
 //! (`FROM a JOIN b` in MySQL and SQLite), or an inner or outer join whose `ON`
 //! is a constant truth (`ON true`, `ON 1 = 1`). An `APPLY` whose right side
 //! references a preceding FROM item is correlated and silent, like `LATERAL`.
+//!
+//! No join is reported when one side provably yields at most one row. That
+//! includes a `SELECT` from one base table whose `WHERE` equates every primary
+//! key column with a parameter or literal, and calls to functions the schema
+//! declares to return a single value.
 
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, Join, JoinConstraint, JoinOperator, LimitClause, Query, Select, SelectItem,
-    SetExpr, TableFactor, TableWithJoins, Value, ValueWithSpan, Visit, Visitor,
+    BinaryOperator, DataType, Expr, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName,
+    Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins, Value, ValueWithSpan, Visit, Visitor,
 };
+
+use scythe_core::catalog::{Catalog, Column, FunctionReturn};
 
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
@@ -95,11 +102,43 @@ const SCALAR_FUNCTIONS: &[&str] = &[
     "current_date",
 ];
 
+// Set-returning built-ins that a schema may also declare a scalar function
+// under; the call may resolve to the built-in.
+const SET_RETURNING_BUILTINS: &[&str] = &[
+    "generate_series",
+    "generate_subscripts",
+    "unnest",
+    "regexp_matches",
+    "regexp_split_to_table",
+    "string_to_table",
+    "json_array_elements",
+    "json_array_elements_text",
+    "jsonb_array_elements",
+    "jsonb_array_elements_text",
+    "json_each",
+    "json_each_text",
+    "jsonb_each",
+    "jsonb_each_text",
+    "json_object_keys",
+    "jsonb_object_keys",
+    "json_populate_recordset",
+    "jsonb_populate_recordset",
+    "json_to_recordset",
+    "jsonb_to_recordset",
+    "jsonb_path_query",
+];
+
 // A name bound by a `WITH` clause, and whether its query is provably single-row.
 type CteScope = Vec<(String, bool)>;
 
 pub fn match_cartesian_join(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<MatcherHit> {
     let mut collector = SelectHits {
+        proof: Proof {
+            catalog: ctx.catalog,
+            // An `@optional` parameter turns its comparison into one that
+            // matches every row when the value is `NULL`.
+            keyed_by_parameters: ctx.annotations.optional_params.is_empty(),
+        },
         hits: Vec::new(),
         ctes: Vec::new(),
         frames: Vec::new(),
@@ -108,7 +147,8 @@ pub fn match_cartesian_join(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<M
     collector.hits
 }
 
-struct SelectHits {
+struct SelectHits<'a> {
+    proof: Proof<'a>,
     hits: Vec<MatcherHit>,
     // CTE names visible to the current `SELECT`; later entries shadow earlier ones.
     ctes: CteScope,
@@ -116,18 +156,13 @@ struct SelectHits {
     frames: Vec<usize>,
 }
 
-impl Visitor for SelectHits {
+impl Visitor for SelectHits<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        let added: CteScope = query
-            .with
-            .iter()
-            .flat_map(|with| &with.cte_tables)
-            .map(|cte| (cte.alias.name.value.to_lowercase(), query_is_single_row(&cte.query)))
-            .collect();
-        self.frames.push(added.len());
-        self.ctes.extend(added);
+        let outer = self.ctes.len();
+        self.proof.bind_ctes(query, &mut self.ctes);
+        self.frames.push(self.ctes.len() - outer);
         ControlFlow::Continue(())
     }
 
@@ -138,42 +173,211 @@ impl Visitor for SelectHits {
     }
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
-        self.hits.extend(select_hits(select, &self.ctes));
+        self.hits.extend(select_hits(select, &self.proof, &self.ctes));
         ControlFlow::Continue(())
     }
 }
 
-// Whether `factor` provably yields at most one row: a CTE resolved by name, or
-// a derived table whose query is single-row.
-fn is_single_row(factor: &TableFactor, ctes: &[(String, bool)]) -> bool {
-    match factor {
-        TableFactor::Table { name, args: None, .. } => match name.0.as_slice() {
-            [part] => part.as_ident().is_some_and(|ident| {
-                let wanted = ident.value.to_lowercase();
-                ctes.iter()
-                    .rev()
-                    .find(|(cte, _)| *cte == wanted)
-                    .is_some_and(|(_, single)| *single)
-            }),
+// What a query is proved single-row against.
+struct Proof<'a> {
+    catalog: &'a Catalog,
+    // Whether `column = $n` restricts to the rows holding one value.
+    keyed_by_parameters: bool,
+}
+
+impl Proof<'_> {
+    // Adds the names `query`'s `WITH` binds, each proved with the ones before
+    // it in scope.
+    fn bind_ctes(&self, query: &Query, ctes: &mut CteScope) {
+        for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+            let single = self.query_is_single_row(&cte.query, ctes);
+            ctes.push((cte.alias.name.value.to_lowercase(), single));
+        }
+    }
+
+    // Whether `factor` provably yields at most one row: a CTE resolved by
+    // name, or a derived table whose query is single-row.
+    fn is_single_row(&self, factor: &TableFactor, ctes: &[(String, bool)]) -> bool {
+        match factor {
+            TableFactor::Table { name, args: None, .. } => bound_cte(name, ctes).is_some_and(|(_, single)| *single),
+            TableFactor::Derived {
+                lateral: false,
+                subquery,
+                ..
+            } => self.query_is_single_row(subquery, ctes),
+            _ => false,
+        }
+    }
+
+    fn query_is_single_row(&self, query: &Query, ctes: &[(String, bool)]) -> bool {
+        if limit_is_one(query) {
+            return true;
+        }
+        let mut ctes = ctes.to_vec();
+        self.bind_ctes(query, &mut ctes);
+        match query.body.as_ref() {
+            SetExpr::Select(select) => self.select_is_single_row(select) || self.is_key_lookup(select, &ctes),
+            SetExpr::Values(values) => values.rows.len() == 1,
+            SetExpr::Query(inner) => self.query_is_single_row(inner, &ctes),
+            _ => false,
+        }
+    }
+
+    // A `SELECT` from one table whose `WHERE` requires every primary key
+    // column to equal a constant.
+    fn is_key_lookup(&self, select: &Select, ctes: &[(String, bool)]) -> bool {
+        let [TableWithJoins { relation, joins }] = select.from.as_slice() else {
+            return false;
+        };
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = relation
+        else {
+            return false;
+        };
+        let expands_rows = !joins.is_empty()
+            || !select.connect_by.is_empty()
+            || !select.lateral_views.is_empty()
+            || !is_ungrouped(select)
+            || alias.as_ref().is_some_and(|a| !a.columns.is_empty());
+        if expands_rows || bound_cte(name, ctes).is_some() {
+            return false;
+        }
+        let Some(table) = object_key(name) else {
+            return false;
+        };
+        let (Some(key), Some(selection)) = (self.catalog.unique_key(&table), &select.selection) else {
+            return false;
+        };
+        let projection = self.scan_projection(select);
+        if projection.unproven {
+            return false;
+        }
+        let qualifier = alias
+            .as_ref()
+            .map(|a| &a.name)
+            .or_else(|| name.0.last().and_then(|part| part.as_ident()));
+        let mut conjuncts = Vec::new();
+        split_conjuncts(selection, &mut conjuncts);
+        key.iter().all(|column| {
+            conjuncts.iter().any(|conjunct| {
+                let Expr::BinaryOp {
+                    left,
+                    op: BinaryOperator::Eq,
+                    right,
+                } = conjunct
+                else {
+                    return false;
+                };
+                [(left, right), (right, left)].into_iter().any(|(subject, value)| {
+                    names_column(subject, column, qualifier) && self.is_constant_for(value, column)
+                })
+            })
+        })
+    }
+
+    // Whether `value` is one value for the whole statement, compared with
+    // `column` without a conversion that maps several stored values onto it.
+    fn is_constant_for(&self, value: &Expr, column: &Column) -> bool {
+        match value {
+            Expr::Nested(inner) => self.is_constant_for(inner, column),
+            Expr::Cast { expr, data_type, .. } => {
+                cast_keeps_identity(data_type, &column.sql_type) && self.is_constant_for(expr, column)
+            }
+            Expr::TypedString(typed) => cast_keeps_identity(&typed.data_type, &column.sql_type),
+            Expr::Value(ValueWithSpan { value, .. }) => match value {
+                Value::Placeholder(_) => self.keyed_by_parameters,
+                Value::SingleQuotedString(_) => true,
+                // MySQL compares a string column with a number numerically,
+                // so many strings equal it.
+                Value::Number(..) => is_exact_numeric(&column.sql_type),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+// The CTE an unqualified relation name resolves to.
+fn bound_cte<'a>(name: &ObjectName, ctes: &'a [(String, bool)]) -> Option<&'a (String, bool)> {
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    let wanted = part.as_ident()?.value.to_lowercase();
+    ctes.iter().rev().find(|(cte, _)| *cte == wanted)
+}
+
+// The catalog's lower-cased, dot-separated key for `name`.
+fn object_key(name: &ObjectName) -> Option<String> {
+    let parts: Option<Vec<String>> = name
+        .0
+        .iter()
+        .map(|part| part.as_ident().map(|ident| ident.value.to_lowercase()))
+        .collect();
+    parts.map(|parts| parts.join("."))
+}
+
+fn split_conjuncts<'a>(expr: &'a Expr, conjuncts: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            split_conjuncts(left, conjuncts);
+            split_conjuncts(right, conjuncts);
+        }
+        Expr::Nested(inner) => split_conjuncts(inner, conjuncts),
+        other => conjuncts.push(other),
+    }
+}
+
+fn names_column(expr: &Expr, column: &Column, qualifier: Option<&Ident>) -> bool {
+    let is_column = |ident: &Ident| {
+        if ident.quote_style.is_some() {
+            ident.value == column.name
+        } else {
+            ident.value.to_lowercase() == column.name
+        }
+    };
+    match expr {
+        Expr::Nested(inner) => names_column(inner, column, qualifier),
+        Expr::Identifier(ident) => is_column(ident),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [table, ident] => qualifier.is_some_and(|q| q.value.eq_ignore_ascii_case(&table.value)) && is_column(ident),
             _ => false,
         },
-        TableFactor::Derived {
-            lateral: false,
-            subquery,
-            ..
-        } => query_is_single_row(subquery),
         _ => false,
     }
 }
 
-fn query_is_single_row(query: &Query) -> bool {
-    limit_is_one(query)
-        || match query.body.as_ref() {
-            SetExpr::Select(select) => select_is_single_row(select),
-            SetExpr::Values(values) => values.rows.len() == 1,
-            SetExpr::Query(inner) => query_is_single_row(inner),
-            _ => false,
+fn is_exact_numeric(sql_type: &str) -> bool {
+    let base = sql_type.split(['(', ' ']).next().unwrap_or(sql_type);
+    matches!(
+        base,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "numeric" | "decimal"
+    )
+}
+
+fn cast_keeps_identity(cast: &DataType, column_type: &str) -> bool {
+    match cast {
+        DataType::SmallInt(_)
+        | DataType::Int2(_)
+        | DataType::Int(_)
+        | DataType::Int4(_)
+        | DataType::Integer(_)
+        | DataType::BigInt(_)
+        | DataType::Int8(_)
+        | DataType::Numeric(_)
+        | DataType::Decimal(_) => is_exact_numeric(column_type),
+        DataType::Text | DataType::Varchar(_) | DataType::CharacterVarying(_) => {
+            column_type == "text" || column_type.starts_with("varchar") || column_type.starts_with("char")
         }
+        other => other.to_string().eq_ignore_ascii_case(column_type),
+    }
 }
 
 fn limit_is_one(query: &Query) -> bool {
@@ -188,43 +392,78 @@ fn limit_is_one(query: &Query) -> bool {
     }
 }
 
-// A `SELECT` with no `FROM`, or an aggregate `SELECT` with no `GROUP BY`,
-// whose select list calls only known scalar and aggregate functions.
-fn select_is_single_row(select: &Select) -> bool {
-    let mut scan = ProjectionScan::default();
-    for item in &select.projection {
-        if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
-            let _ = expr.visit(&mut scan);
-        } else {
-            scan.unproven = true;
+fn is_ungrouped(select: &Select) -> bool {
+    matches!(&select.group_by, GroupByExpr::Expressions(exprs, modifiers)
+        if exprs.is_empty() && modifiers.is_empty())
+}
+
+impl Proof<'_> {
+    // A `SELECT` with no `FROM`, or an aggregate `SELECT` with no `GROUP BY`,
+    // whose select list calls only functions known to return one value.
+    fn select_is_single_row(&self, select: &Select) -> bool {
+        // A wildcard expands to columns of the `FROM`, which the aggregate
+        // shape cannot have beside it.
+        if select
+            .projection
+            .iter()
+            .any(|item| !matches!(item, SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }))
+        {
+            return false;
         }
+        let scan = self.scan_projection(select);
+        !scan.unproven && is_ungrouped(select) && (select.from.is_empty() || scan.aggregate_found)
     }
-    if scan.unproven {
-        return false;
+
+    fn scan_projection(&self, select: &Select) -> ProjectionScan<'_> {
+        let mut scan = ProjectionScan {
+            catalog: self.catalog,
+            query_depth: 0,
+            aggregate_depth: 0,
+            aggregate_found: false,
+            unproven: false,
+        };
+        for item in &select.projection {
+            if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
+                let _ = expr.visit(&mut scan);
+            }
+        }
+        scan
     }
-    let ungrouped = matches!(&select.group_by, GroupByExpr::Expressions(exprs, modifiers)
-        if exprs.is_empty() && modifiers.is_empty());
-    ungrouped && (select.from.is_empty() || scan.aggregate_found)
 }
 
 // Walks a select list outside nested queries, noting aggregate calls and
 // anything that is not known to return one value per row.
-#[derive(Default)]
-struct ProjectionScan {
+struct ProjectionScan<'a> {
+    catalog: &'a Catalog,
     query_depth: usize,
     aggregate_depth: usize,
     aggregate_found: bool,
     unproven: bool,
 }
 
-impl ProjectionScan {
+impl ProjectionScan<'_> {
+    // Whether every overload the schema declares under `name` returns one value.
+    fn declared_scalar(&self, name: &ObjectName) -> bool {
+        let Some(key) = object_key(name) else {
+            return false;
+        };
+        let builtin = key.rsplit('.').next().unwrap_or(&key);
+        !SET_RETURNING_BUILTINS.contains(&builtin)
+            && self.catalog.get_functions(&key).is_some_and(|overloads| {
+                !overloads.is_empty()
+                    && overloads
+                        .iter()
+                        .all(|function| matches!(function.return_type(), FunctionReturn::Scalar { .. }))
+            })
+    }
+
     fn aggregate_call(expr: &Expr) -> bool {
         matches!(expr, Expr::Function(func) if func.over.is_none()
             && AGGREGATE_FUNCTIONS.contains(&func.name.to_string().to_lowercase().as_str()))
     }
 }
 
-impl Visitor for ProjectionScan {
+impl Visitor for ProjectionScan<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
@@ -245,8 +484,9 @@ impl Visitor for ProjectionScan {
             self.aggregate_found = true;
             self.aggregate_depth += 1;
         } else if let Expr::Function(func) = expr {
-            let scalar =
-                func.over.is_none() && SCALAR_FUNCTIONS.contains(&func.name.to_string().to_lowercase().as_str());
+            let scalar = func.over.is_none()
+                && (SCALAR_FUNCTIONS.contains(&func.name.to_string().to_lowercase().as_str())
+                    || self.declared_scalar(&func.name));
             self.unproven |= !scalar;
         }
         ControlFlow::Continue(())
@@ -264,7 +504,7 @@ impl Visitor for ProjectionScan {
 // unconstrained join.  A `LATERAL` item that references a preceding FROM
 // item is evaluated per outer row, so it never counts as a cartesian
 // product.
-fn select_hits(select: &Select, ctes: &[(String, bool)]) -> Vec<MatcherHit> {
+fn select_hits(select: &Select, proof: &Proof<'_>, ctes: &[(String, bool)]) -> Vec<MatcherHit> {
     let mut preceding: Vec<String> = Vec::new();
     let mut comma_cartesian = false;
     let mut join_hits = Vec::new();
@@ -272,12 +512,12 @@ fn select_hits(select: &Select, ctes: &[(String, bool)]) -> Vec<MatcherHit> {
     for (index, twj) in select.from.iter().enumerate() {
         if index > 0
             && !left_single
-            && !is_single_row(&twj.relation, ctes)
+            && !proof.is_single_row(&twj.relation, ctes)
             && !references_preceding(&twj.relation, &preceding)
         {
             comma_cartesian = true;
         }
-        left_single = scan_joins(twj, &mut preceding, &mut join_hits, ctes, left_single);
+        left_single = scan_joins(twj, &mut preceding, &mut join_hits, proof, ctes, left_single);
     }
     let mut hits = Vec::new();
     if comma_cartesian && select.selection.is_none() {
@@ -293,14 +533,15 @@ fn scan_joins(
     twj: &TableWithJoins,
     preceding: &mut Vec<String>,
     hits: &mut Vec<MatcherHit>,
+    proof: &Proof<'_>,
     ctes: &[(String, bool)],
     left_single: bool,
 ) -> bool {
-    scan_nested_group(&twj.relation, preceding, hits, ctes);
+    scan_nested_group(&twj.relation, preceding, hits, proof, ctes);
     collect_names(&twj.relation, preceding);
-    let mut left_single = left_single && is_single_row(&twj.relation, ctes);
+    let mut left_single = left_single && proof.is_single_row(&twj.relation, ctes);
     for join in &twj.joins {
-        let right_single = is_single_row(&join.relation, ctes);
+        let right_single = proof.is_single_row(&join.relation, ctes);
         if join_is_unconstrained(&join.join_operator)
             && !is_correlated_join(join, preceding)
             && !left_single
@@ -308,7 +549,7 @@ fn scan_joins(
         {
             hits.push(MatcherHit::with_binding("msg", MSG_UNCONSTRAINED_JOIN));
         }
-        scan_nested_group(&join.relation, preceding, hits, ctes);
+        scan_nested_group(&join.relation, preceding, hits, proof, ctes);
         collect_names(&join.relation, preceding);
         left_single = left_single && right_single;
     }
@@ -316,10 +557,16 @@ fn scan_joins(
 }
 
 // The group sees the names declared before it; its own names stay local to the scan.
-fn scan_nested_group(factor: &TableFactor, preceding: &[String], hits: &mut Vec<MatcherHit>, ctes: &[(String, bool)]) {
+fn scan_nested_group(
+    factor: &TableFactor,
+    preceding: &[String],
+    hits: &mut Vec<MatcherHit>,
+    proof: &Proof<'_>,
+    ctes: &[(String, bool)],
+) {
     if let TableFactor::NestedJoin { table_with_joins, .. } = factor {
         let mut inner = preceding.to_vec();
-        scan_joins(table_with_joins, &mut inner, hits, ctes, true);
+        scan_joins(table_with_joins, &mut inner, hits, proof, ctes, true);
     }
 }
 
@@ -525,7 +772,6 @@ fn numeric_literal(expr: &Expr) -> Option<&str> {
 mod tests {
     use super::*;
     use scythe_core::analyzer::AnalyzedQuery;
-    use scythe_core::catalog::Catalog;
     use scythe_core::dialect::SqlDialect;
     use scythe_core::parser::{Annotations, QueryCommand};
     use sqlparser::ast::Statement;
@@ -1003,6 +1249,109 @@ mod tests {
     fn cte_scope_ends_with_its_query() {
         let sql = "SELECT 1 FROM (WITH r AS (SELECT 1 AS x) SELECT x FROM r) AS d CROSS JOIN r";
         assert_eq!(msgs_with(&PostgreSqlDialect {}, sql), [MSG_UNCONSTRAINED_JOIN]);
+    }
+
+    const KEYED_SCHEMA: &[&str] = &[
+        "CREATE TABLE gadgets (id uuid PRIMARY KEY, label text NOT NULL, serial uuid, epoch bigint NOT NULL);",
+        "CREATE TABLE widgets (id uuid PRIMARY KEY, gadget_id uuid NOT NULL);",
+        "CREATE TABLE pairs (a integer, b integer, PRIMARY KEY (a, b));",
+        "CREATE TABLE codes (code text PRIMARY KEY);",
+        "CREATE TABLE dropped (id integer CONSTRAINT dropped_key PRIMARY KEY);",
+        "ALTER TABLE dropped DROP CONSTRAINT dropped_key;",
+        "CREATE TABLE late (id integer PRIMARY KEY DEFERRABLE);",
+        "CREATE TABLE base (id integer PRIMARY KEY);",
+        "CREATE TABLE derived_rows (extra integer) INHERITS (base);",
+        "CREATE VIEW gadget_view AS SELECT id FROM gadgets;",
+        "CREATE FUNCTION lock_gadget(p_id uuid) RETURNS void LANGUAGE sql AS 'select';",
+        "CREATE FUNCTION all_ids() RETURNS SETOF uuid LANGUAGE sql AS 'select id from gadgets';",
+        "CREATE FUNCTION rows_of() RETURNS TABLE (id uuid) LANGUAGE sql AS 'select id from gadgets';",
+        "CREATE FUNCTION many_out(OUT id uuid) RETURNS SETOF uuid LANGUAGE sql AS 'select id from gadgets';",
+        "CREATE FUNCTION mixed(p integer) RETURNS integer LANGUAGE sql AS 'select 1';",
+        "CREATE FUNCTION mixed(p text) RETURNS SETOF integer LANGUAGE sql AS 'select 1';",
+        "CREATE FUNCTION generate_series(p uuid) RETURNS uuid LANGUAGE sql AS 'select p';",
+    ];
+
+    fn keyed_messages(sql: &str, optional: &[&str]) -> Vec<String> {
+        let (stmt, analyzed, _, mut annotations) = make_ctx_parts(sql);
+        annotations.optional_params = optional.iter().map(|name| (*name).to_string()).collect();
+        let catalog = Catalog::from_ddl(KEYED_SCHEMA).unwrap();
+        let ctx = make_ctx(sql, &stmt, &analyzed, &catalog, &annotations);
+        match_cartesian_join(&ctx, &toml::Table::new())
+            .iter()
+            .filter_map(|hit| hit.bindings.get("msg").cloned())
+            .collect()
+    }
+
+    fn joined_to_widgets(cte: &str) -> String {
+        format!("WITH one AS ({cte}) SELECT w.id FROM widgets w CROSS JOIN one")
+    }
+
+    #[test]
+    fn primary_key_lookup_and_declared_scalar_function_are_single_row() {
+        for sql in [
+            "WITH lk AS MATERIALIZED (SELECT lock_gadget($1::uuid), $2::bigint AS e) SELECT g.id FROM gadgets g CROSS JOIN lk WHERE g.id = $1 AND g.epoch = lk.e".to_string(),
+            "WITH one AS (SELECT id FROM gadgets WHERE id = $1) SELECT w.id FROM widgets w CROSS JOIN one WHERE w.gadget_id = one.id".to_string(),
+            joined_to_widgets("SELECT * FROM gadgets g WHERE $1::uuid = g.id AND g.epoch > 0"),
+            joined_to_widgets("SELECT id FROM public.gadgets WHERE (id = '00000000-0000-0000-0000-000000000000') FOR UPDATE"),
+            joined_to_widgets("SELECT a FROM pairs WHERE a = $1 AND (b = 2 AND a > 0)"),
+            joined_to_widgets("SELECT code FROM codes WHERE code = 'x'::text"),
+            "SELECT w.id FROM widgets w CROSS JOIN (SELECT id FROM gadgets WHERE id = $1) AS one".to_string(),
+        ] {
+            assert_eq!(keyed_messages(&sql, &[]), Vec::<String>::new(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn lookup_that_may_match_many_rows_is_still_reported() {
+        for cte in [
+            "SELECT id FROM gadgets WHERE epoch = $1",
+            "SELECT id FROM gadgets WHERE id = $1 OR epoch = $2",
+            "SELECT id FROM gadgets WHERE id <> $1",
+            "SELECT id FROM gadgets WHERE id = ANY($1)",
+            "SELECT id FROM gadgets WHERE id IN ($1, $2)",
+            "SELECT id FROM gadgets WHERE id = id",
+            "SELECT id FROM gadgets WHERE id = serial",
+            "SELECT id FROM gadgets WHERE id = gen_random_uuid()",
+            "SELECT id FROM gadgets WHERE NOT (id = $1)",
+            "SELECT a FROM pairs WHERE a = 1",
+            "SELECT code FROM codes WHERE code = 0",
+            "SELECT code FROM codes WHERE code = $1::integer",
+            "SELECT id FROM dropped WHERE id = 1",
+            "SELECT id FROM late WHERE id = 1",
+            "SELECT id FROM base WHERE id = 1",
+            "SELECT id FROM gadget_view WHERE id = $1",
+            "SELECT g.id FROM gadgets g JOIN widgets x ON x.gadget_id = g.id WHERE g.id = $1",
+            "SELECT g.id FROM gadgets g, widgets x WHERE g.id = $1",
+            "SELECT g.id FROM gadgets g WHERE w.id = $1",
+            "SELECT id FROM gadgets AS g(label, id) WHERE id = $1",
+            "SELECT id, all_ids() FROM gadgets WHERE id = $1",
+            "SELECT unnest(ARRAY[1, 2]) FROM gadgets WHERE id = $1",
+            "SELECT count(*) FROM gadgets WHERE id = $1 GROUP BY ROLLUP (label)",
+            "SELECT all_ids()",
+            "SELECT rows_of()",
+            "SELECT many_out()",
+            "SELECT mixed($1)",
+            "SELECT generate_series($1)",
+            "SELECT undeclared($1)",
+        ] {
+            assert_eq!(keyed_messages(&joined_to_widgets(cte), &[]).len(), 1, "{cte}");
+        }
+    }
+
+    #[test]
+    fn optional_parameter_does_not_key_a_lookup() {
+        let sql = joined_to_widgets("SELECT id FROM gadgets WHERE id = $1");
+        assert_eq!(keyed_messages(&sql, &["id"]).len(), 1);
+    }
+
+    #[test]
+    fn cte_shadowing_a_keyed_table_is_not_the_table() {
+        for sql in [
+            "WITH gadgets AS (SELECT gadget_id AS id FROM widgets), one AS (SELECT id FROM gadgets WHERE id = $1) SELECT w.id FROM widgets w CROSS JOIN one",
+            "WITH one AS (WITH gadgets AS (SELECT gadget_id AS id FROM widgets) SELECT id FROM gadgets WHERE id = $1) SELECT w.id FROM widgets w CROSS JOIN one",
+        ] {
+            assert_eq!(keyed_messages(sql, &[]).len(), 1, "{sql}");
+        }
     }
 
     #[test]

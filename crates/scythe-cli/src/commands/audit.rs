@@ -1665,6 +1665,12 @@ pub(crate) fn run_security_rules_over_sql(
     }
 
     let empty_annotations = Annotations::default();
+    // Stands for a query with an `@optional` parameter, whose comparisons a
+    // rule must not read as restricting the rows.
+    let optional_annotations = Annotations {
+        optional_params: vec!["*".to_string()],
+        ..Annotations::default()
+    };
     let empty_analyzed = AnalyzedQuery::default();
     let audited = AuditedFile {
         path,
@@ -1710,9 +1716,14 @@ pub(crate) fn run_security_rules_over_sql(
             }
         };
 
+        let annotations = if declares_optional_parameter(sql, &starts, idx) {
+            &optional_annotations
+        } else {
+            &empty_annotations
+        };
         for (rule, severity) in *rules {
             let violations = rule.check_query(
-                &LintContext::new(rule_sql, stmt, &empty_analyzed, catalog, &empty_annotations, *dialect)
+                &LintContext::new(rule_sql, stmt, &empty_analyzed, catalog, annotations, *dialect)
                     .with_file(file.scope(idx)),
             );
             for violation in violations {
@@ -1748,6 +1759,25 @@ pub(crate) fn run_security_rules_over_sql(
 fn statement_source<'a>(sql: &'a str, starts: &[usize], idx: usize) -> &'a str {
     let end = starts.get(idx + 1).copied().unwrap_or(sql.len());
     sql.get(starts[idx]..end).unwrap_or(sql)
+}
+
+/// Whether statement `idx` is annotated `@optional`: in the comment lines above
+/// it, or inside it. The text up to the next statement ends with that
+/// statement's comment lines, which are not this one's.
+fn declares_optional_parameter(sql: &str, starts: &[usize], idx: usize) -> bool {
+    let is_comment_or_blank = |line: &&str| {
+        let line = line.trim_start();
+        line.is_empty() || line.starts_with("--")
+    };
+    let marks = |line: &str| line.contains("@optional");
+    let above = sql.get(..starts[idx]).unwrap_or_default();
+    let mut body: Vec<&str> = statement_source(sql, starts, idx).lines().collect();
+    if idx + 1 < starts.len() {
+        while body.last().is_some_and(is_comment_or_blank) {
+            body.pop();
+        }
+    }
+    above.lines().rev().take_while(is_comment_or_blank).any(marks) || body.into_iter().any(marks)
 }
 
 /// The per-file migration context: transaction state, search path and
