@@ -493,13 +493,55 @@ The snapshot reads in one `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` tran
 
 A default `scythe.toml` that cannot be parsed is set aside with a warning when `--config` is not given; an explicit `--config` that cannot be read is an error. A failed connection prints the host, port, database and user; the connection string, which may hold a password, is not printed.
 
+### plan
+
+Print the statements that bring a live PostgreSQL database to the state the schema files declare. See [Plan and apply](/scythe/guide/plan-apply/).
+
+```bash
+scythe plan [SCHEMA_FILE]... --shadow-url postgres://user@localhost:5433/postgres --output plan.json
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-c, --config <PATH>` | `scythe.toml` | Config whose `schema` globs and `[inspect].database_url` are used |
+| `--name <NAME>` | the only block | `[[sql]]` block to read; not with `SCHEMA_FILE` arguments |
+| `--database-url <URL>` | (from env) | Target database |
+| `--shadow-url <URL>` | `$SCYTHE_SHADOW_DATABASE_URL` | Server for the shadow database (required) |
+| `--shadow-same-server` | false | Allow the target's own server, with a dedicated unprivileged role; not with `--ownership` |
+| `--schema <SCHEMA>` | every user schema | Schema to compare; repeat for several |
+| `--grants` | false | Also plan privileges |
+| `--ownership` | false | Also plan owners |
+| `--format <FORMAT>` | `human` | Print the statements (`human`) or the JSON plan (`json`) |
+| `-o, --output <PATH>` | -- | Also write the JSON plan to a file, for `apply` |
+
+Exits 0 with no changes, 2 when changes are pending or an object cannot be planned, 1 on an error.
+
+### apply
+
+Run a plan of `scythe plan`. The plan file is trusted input: its SQL runs as written, with the rights of the connecting role.
+
+```bash
+scythe apply plan.json --allow-destructive
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--database-url <URL>` | (from env) | Target database |
+| `-c, --config <PATH>` | `scythe.toml` when it exists | Config read for `[inspect].database_url` |
+| `--allow-destructive` | false | Run the steps that lose data |
+| `--allow-locking` | false | Run the steps that block writes |
+| `--allow-security` | false | Run the steps that can widen access |
+| `--lock-timeout <SECONDS>` | 10 | Wait for a lock, another apply's included; 0 waits forever |
+
+Exits 0 when applied, 2 when the plan is refused (nothing was changed), 1 on an error.
+
 ### MySQL and MariaDB TLS
 
 `inspect`, `schema-diff` and `migrate` connect to MySQL and MariaDB with rustls. TLS is requested in the URL as `mysql_async` parses it: `?require_ssl=true` turns it on, `verify_ca=false` accepts an untrusted certificate chain and `verify_identity=false` skips the host name check (both default to checking). Without `require_ssl` the connection is plain text. A server that does not offer TLS fails a connection that asked for it.
 
 ### PostgreSQL TLS
 
-Every command that connects to PostgreSQL (`check --database-url`, `inspect`, `snapshot`, `migrate`) reads TLS settings from the connection string, a `postgres://` URL or a `host=... dbname=...` key/value string:
+Every command that connects to PostgreSQL (`check --database-url`, `inspect`, `snapshot`, `migrate`, `plan`, `apply`) reads TLS settings from the connection string, a `postgres://` URL or a `host=... dbname=...` key/value string:
 
 | `sslmode` | Behavior |
 |-----------|----------|
@@ -533,10 +575,10 @@ Differences from libpq:
 |------|---------|
 | 0 | Success |
 | 1 | Operational failure (unreadable config, parse error, I/O error), or a `scythe lint` / `scythe fmt --check` failure |
-| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; a stale file under `scythe snapshot --check`; applied-migration drift, an out-of-order file, `--audit` findings or a refused `baseline --from` from `scythe migrate` (a missing file, a gap or a duplicate name; an engine other than PostgreSQL exits 1) |
+| 2 | Error-severity finding from `scythe audit`, `scythe inspect`, or `scythe check`; a stale file under `scythe snapshot --check`; applied-migration drift, an out-of-order file, `--audit` findings or a refused `baseline --from` from `scythe migrate` (a missing file, a gap or a duplicate name; an engine other than PostgreSQL exits 1); pending changes or an unsupported object from `scythe plan`, or a plan refused by `scythe apply` |
 | 3 | `scythe migrate status --check` found a pending or changed file or a recorded version without a file |
 
-`--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `scythe snapshot` and `scythe migrate` have no such flag.
+`--exit-zero` collapses 2 to 0 for `check`, `lint`, `audit` and `inspect`; `scythe snapshot`, `scythe migrate`, `scythe plan` and `scythe apply` have no such flag.
 
 ## Examples
 

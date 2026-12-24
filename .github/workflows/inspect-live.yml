@@ -21,6 +21,9 @@ on:
       - "crates/scythe-cli/src/commands/inspect.rs"
       - "crates/scythe-cli/src/commands/snapshot.rs"
       - "crates/scythe-cli/src/commands/shared.rs"
+      - "crates/scythe-cli/src/commands/plan.rs"
+      - "crates/scythe-cli/src/main.rs"
+      - "crates/scythe-cli/tests/plan_apply_live.rs"
       - "crates/scythe-cli/tests/lint_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
@@ -39,6 +42,9 @@ on:
       - "crates/scythe-cli/src/commands/inspect.rs"
       - "crates/scythe-cli/src/commands/snapshot.rs"
       - "crates/scythe-cli/src/commands/shared.rs"
+      - "crates/scythe-cli/src/commands/plan.rs"
+      - "crates/scythe-cli/src/main.rs"
+      - "crates/scythe-cli/tests/plan_apply_live.rs"
       - "crates/scythe-cli/tests/lint_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
@@ -334,6 +340,20 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      # The separate server plan_apply_live.rs runs schema files on.
+      postgres-shadow:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: scythe
+          POSTGRES_PASSWORD: scythe
+          POSTGRES_DB: scythe_cli_shadow
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
       mysql:
         image: mysql:9.7
         env:
@@ -365,7 +385,8 @@ jobs:
       # migrate_runner_mysql_live.rs (the same runner against MySQL),
       # history_table_live.rs and schema_external_live.rs (`scythe check` drift
       # against a live schema; they seed fixed table names, hence the single
-      # test thread). They gate
+      # test thread) and plan_apply_live.rs (`scythe plan` and `scythe apply`,
+      # which needs the second server). They gate
       # on the `live-tests` feature plus $SCYTHE_TEST_DATABASE_URL (the MySQL
       # one on $SCYTHE_TEST_MYSQL_DATABASE_URL), so they compile away entirely wherever no
       # postgres service exists -- see `lint_integration.rs`'s
@@ -374,5 +395,6 @@ jobs:
       - name: Run scythe-cli live tests
         env:
           SCYTHE_TEST_DATABASE_URL: postgres://scythe:scythe@localhost:5432/scythe_cli_live_test
+          SCYTHE_TEST_SHADOW_DATABASE_URL: postgres://scythe:scythe@localhost:5433/scythe_cli_shadow
           SCYTHE_TEST_MYSQL_DATABASE_URL: mysql://root:scythe@127.0.0.1:3306/
-        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live -- --test-threads=1
+        run: cargo test -p scythe-cli --features live-tests --test lint_live --test check_mixed_engine_integration --test migrate_runner_live --test migrate_runner_mysql_live --test history_table_live --test schema_external_live --test plan_apply_live -- --test-threads=1

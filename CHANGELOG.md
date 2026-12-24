@@ -12,15 +12,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scythe_inspect::introspect_objects` reads a live PostgreSQL (12 and later) into a sorted `ObjectCatalog`: tables,
   constraints, indexes, types, sequences, views, functions, triggers, policies, row-level-security flags, extensions,
   owners, comments, column settings, opt-in privileges, the dependencies between them and the objects it cannot
-  describe. It is the groundwork for the desired-state plan of #414; no command uses it yet.
+  describe. It is the groundwork for the desired-state plan of #414.
 - `scythe_inspect::compare_with_schema_files` runs the schema files in a throwaway shadow database and returns how the
   live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
   database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
   unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
-  renamed. No command uses it yet.
+  renamed.
 - `scythe_inspect::plan::Plan` turns that comparison into a versioned JSON plan: ordered SQL statements, each
   classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
-  Changes it cannot make are reported as unsupported and leave the plan without steps. No command applies it yet.
+  Changes it cannot make are reported as unsupported and leave the plan without steps.
+- `scythe plan` prints the statements between a live PostgreSQL database and its schema files and saves them as JSON;
+  `scythe apply` (`scythe_inspect::plan::apply`) runs a saved plan under an advisory lock and `lock_timeout`, after
+  checking the server's major version and the fingerprint, with `--allow-destructive`, `--allow-locking` and
+  `--allow-security` gates. The plan file is trusted input. Exit codes: 0 done or no changes, 1 error, 2 changes
+  pending, an object that cannot be planned or a refused plan.
 
 ## [0.22.2] - 2026-12-18
 

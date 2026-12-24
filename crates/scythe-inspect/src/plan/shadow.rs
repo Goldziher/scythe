@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use scythe_core::SqlDialect;
+use scythe_core::migration::{SectionFormat, up_section, without_down_section};
 use scythe_core::sql_split::{SqlStatementSpan, split_sql_statements};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, SimpleQueryMessage};
@@ -45,8 +46,21 @@ fn read_script(path: &Path) -> Result<Script, InspectError> {
         reason,
     };
     let text = std::fs::read_to_string(path).map_err(|error| failed(error.to_string()))?;
-    let sql = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let statements = split_sql_statements(sql, &SqlDialect::PostgreSQL).map_err(|error| failed(error.to_string()))?;
+    let dialect = SqlDialect::PostgreSQL;
+    let split = |sql: &str| split_sql_statements(sql, &dialect).map_err(|error| failed(error.to_string()));
+    // A down section would undo the schema: cut as the schema reader cuts it.
+    let sql = without_down_section(&text, &dialect);
+    let statements = split(&sql)?;
+    // node-pg-migrate markers look like comments, so which part to run is not
+    // guessed.
+    if let Ok(up) = up_section(&sql, SectionFormat::NodePgMigrate, &dialect)
+        && split(&up)?.len() != statements.len()
+    {
+        return Err(failed(
+            "the file has a node-pg-migrate down section, which would run too; give files that hold only up SQL"
+                .to_string(),
+        ));
+    }
     for statement in &statements {
         if let Some(reason) = refusal(&statement.words) {
             return Err(InspectError::ShadowStatement {

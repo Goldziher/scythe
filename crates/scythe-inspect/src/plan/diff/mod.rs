@@ -53,10 +53,36 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
     behaviour::compare(live, desired, &mut out);
     access::compare(live, desired, options, &mut out);
     annotations::comments(live, desired, &mut out);
+    keep_migration_history(live, desired, &mut out);
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();
     Ok(out)
+}
+
+// The history table of `scythe migrate` (its default name), which the command
+// creates and no schema file declares.
+const MIGRATION_HISTORY: &str = "scythe_schema_migrations";
+
+// Dropping it would make every applied migration pending again.
+fn keep_migration_history(live: &ObjectCatalog, desired: &ObjectCatalog, out: &mut Diff) {
+    let declares = |catalog: &ObjectCatalog, schema: &str| {
+        catalog
+            .tables
+            .iter()
+            .any(|table| table.schema == schema && table.name == MIGRATION_HISTORY)
+    };
+    out.changes.retain(|change| {
+        let object = &change.object;
+        let part_of_a_table = matches!(
+            object.kind,
+            ObjectKind::Table | ObjectKind::Column | ObjectKind::Constraint | ObjectKind::Policy | ObjectKind::Trigger
+        );
+        !(part_of_a_table
+            && object.name == MIGRATION_HISTORY
+            && declares(live, &object.schema)
+            && !declares(desired, &object.schema))
+    });
 }
 
 // The two sides of every key either list has.

@@ -1,10 +1,10 @@
 ---
 title: Desired-state plan (design, v1 scope)
-description: The scope of the planned plan/apply mode that diffs the schema files against a live PostgreSQL database.
+description: The design of the plan/apply mode that diffs the schema files against a live PostgreSQL database.
 ---
 
-Design for [#414](https://github.com/Goldziher/scythe/issues/414). Nothing below is a command yet; this page fixes
-what the first release of the feature will and will not do. Only the introspection, comparison and plan libraries exist so far.
+Design for [#414](https://github.com/Goldziher/scythe/issues/414): what the first release of the feature will and
+will not do. [Plan and apply](/scythe/guide/plan-apply/) describes the commands.
 
 ## v1 scope
 
@@ -119,7 +119,8 @@ memberships, databases or tablespaces, or runs `ALTER SYSTEM`, is therefore refu
 The shadow database is created from `template0` and dropped afterwards. A plan refuses two catalogs whose
 `server_major` differs.
 
-The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
+A file is cut at its first dbmate or goose `down` marker, and the history table of `scythe migrate` under its
+default name is not dropped. The files run in the order given, on one session, one statement at a time, as `psql` would run them; psql
 meta-commands are not understood. Files that hold no statement, or leave a transaction open, are an error rather than
 an empty desired state. The shadow database is dropped also after a failure; a killed process leaves a
 `scythe_shadow_*` database behind.
@@ -220,11 +221,16 @@ A new table is committed together with its row-level security, policies and priv
 its owner and privileges: no step that can be run in a transaction is visible to others before those that protect it.
 Where a step cannot run in a transaction, it comes after the commit that protects its object.
 
-`apply` takes an advisory lock, reads the live catalog again and refuses on a fingerprint mismatch. It sets
-`lock_timeout`, and runs the steps in one transaction except those PostgreSQL does not allow in one. A new enum value
-is committed before anything uses it.
+`scythe_inspect::plan::apply` runs a plan. A plan is trusted input: its session settings and steps run as written,
+with the rights of the connecting role. It refuses unsupported objects and steps that are not allowed, takes an
+advisory lock, checks the server's major version, reads the live catalog again and refuses on a fingerprint mismatch.
+It sets `lock_timeout`, and runs the steps in one transaction except those PostgreSQL does not allow in one. A new
+enum value is committed before anything uses it. The lock keeps other applies out, not other sessions that change the
+schema between the check and the transaction.
 
-## CLI (stage 5)
+## CLI (stages 4 and 5)
 
 `scythe plan` and `scythe apply`. `plan` exits 0 with no changes, 1 on an error and 2 when changes are pending or an
-object is unsupported. Destructive, locking and security steps need their `--allow-*` flag to be applied.
+object is unsupported. `apply` exits 0 when done, 1 on an error and 2 when it refuses the plan. Destructive, locking
+and security steps need their `--allow-*` flag to be applied. Configuration of the comparison in `scythe.toml` and a
+CI gate recipe are stage 5.

@@ -1,0 +1,99 @@
+---
+title: Plan and apply (desired state)
+description: Diff the schema files against a live PostgreSQL database with scythe plan and run the reviewed plan with scythe apply.
+---
+
+`scythe plan` compares a PostgreSQL (12 and later) database with the state your schema files declare and prints the
+statements between them. `scythe apply` runs a saved plan. Unlike [`scythe migrate`](/scythe/guide/migrations/), which
+runs migration files you wrote, the statements are computed from the difference.
+
+```bash
+export DATABASE_URL=postgres://app@db.example.com/app
+export SCYTHE_SHADOW_DATABASE_URL=postgres://postgres@localhost:5433/postgres
+
+scythe plan --output plan.json      # exit 2: changes are pending; review the statements
+scythe apply plan.json --allow-locking
+scythe plan                         # exit 0: nothing left to do
+```
+
+## The plan file is trusted input
+
+`apply` runs the session settings and SQL of the file as written, with the rights of the connecting role. The
+`destructive`, `locking` and `security` flags that decide which `--allow-*` options are needed come from the file too.
+The fingerprint shows that the database has not changed, not that the file is what `plan` wrote. Apply only a plan
+whose origin and content you trust, and keep it where only trusted people and jobs can change it.
+
+## The shadow database
+
+The schema files run in a scratch database, created from `template0` and dropped afterwards, and that database is read
+with the same catalog reader as the target. It needs a server of the target's major version, given by `--shadow-url`
+or `$SCYTHE_SHADOW_DATABASE_URL`. Use a disposable one:
+
+```bash
+docker run --rm -d -p 127.0.0.1:5433:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine
+```
+
+The URL's role needs `CREATEDB`, and `CREATEROLE` when the target names roles the server lacks. The files are trusted
+input too: a shadow database is not a sandbox. The target's own server is refused unless you pass
+`--shadow-same-server` with a URL that logs in as a dedicated unprivileged role; see the
+[design](/scythe/reference/desired-state-plan/#where-the-schema-files-run). A killed `plan` leaves a
+`scythe_shadow_*` database behind.
+
+## Schema files
+
+`scythe plan` takes the files as arguments, or reads the `schema` globs of a PostgreSQL `[[sql]]` block of
+`scythe.toml` (`--name` when there are several). They have to declare the whole database, or the selected schemas
+(`--schema`): anything they leave out is planned as a drop. A block with `schema_external` or with a
+`migration_format` of `dbmate`, `goose` or `node-pg-migrate` is therefore refused; name files that declare the schema
+as arguments instead. A file is read up to its first dbmate or goose `down` marker, and a file with a
+node-pg-migrate down section is refused. `[check] ignore_objects` does not apply to plans.
+
+The history table of `scythe migrate`, `scythe_schema_migrations`, is not planned as a drop. History tables with
+another name, and those of other tools, are: declare them in a schema file, or check the drops of a plan.
+
+Privileges are compared with `--grants` and owners with `--ownership`.
+
+## Target database
+
+Both commands resolve the URL as `scythe migrate` does: `--database-url`, then `$DATABASE_URL`, then
+`$SCYTHE_DATABASE_URL`, then `[inspect].database_url`, then the libpq variables. TLS follows the URL's `sslmode`.
+Errors do not print connection strings. A password in an argument is visible to other local users, so prefer the
+environment.
+
+## Reviewing a plan
+
+`plan` prints each statement under a comment with its number and flags. `--output <PATH>` also saves the JSON plan, and
+`--format json` prints it instead of the statements. Objects that cannot be planned are listed and the plan has no
+steps.
+
+| Flag on a step | Meaning                                                                 | To apply it           |
+| -------------- | ----------------------------------------------------------------------- | --------------------- |
+| destructive    | Loses data                                                              | `--allow-destructive` |
+| locking        | Blocks writes for longer than a catalog update                          | `--allow-locking`     |
+| security       | Can widen access                                                        | `--allow-security`    |
+
+There is no rename detection: a renamed column is a drop and an add.
+
+## What apply does
+
+1. Refuses a plan with objects that cannot be planned, or a step that is not allowed, before connecting.
+2. Sets `lock_timeout` (`--lock-timeout`, 10 seconds by default, `0` waits forever) and takes an advisory lock.
+3. Refuses when the server's major version differs or the live catalog no longer has the plan's fingerprint.
+4. Runs the steps PostgreSQL does not allow in a transaction with what uses them (new enum values), committing each.
+5. Runs all other steps in one transaction.
+
+A failed step is reported by number. The transaction is rolled back; the enum values committed before it stay, so make
+a new plan. If the connection is lost during `COMMIT`, the outcome is unknown and a new plan shows it.
+
+The advisory lock keeps other `scythe apply` runs out, not other sessions: a schema change made by another tool after
+the fingerprint check is not detected. Values are not migrated, so a step that the data does not allow, such as
+`SET NOT NULL` on a column holding nulls, fails.
+
+## Exit codes
+
+| Command | 0                        | 1     | 2                                                       |
+| ------- | ------------------------ | ----- | ------------------------------------------------------- |
+| `plan`  | No changes               | Error | Changes are pending, or an object cannot be planned     |
+| `apply` | Applied, or nothing to do | Error | The plan was refused and nothing was changed            |
+
+A lock that could not be had and a failed step are errors (1). Usage errors of these two commands exit 1 as well.

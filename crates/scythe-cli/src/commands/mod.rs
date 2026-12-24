@@ -5,6 +5,7 @@ pub mod inspect;
 pub mod lint_cmd;
 pub mod migrate;
 pub mod migrate_run;
+pub mod plan;
 pub mod shared;
 pub mod snapshot;
 mod ts_modules;

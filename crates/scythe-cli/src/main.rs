@@ -254,6 +254,99 @@ enum Commands {
         #[arg(short, long, default_value = "scythe.toml")]
         config: String,
     },
+    /// Print the statements that bring a live PostgreSQL (12 and later)
+    /// database to the state the schema files declare. Exits 0 with no changes,
+    /// 2 when changes are pending or an object cannot be planned, 1 on an error.
+    ///
+    /// The schema files run in a throwaway database on the server of
+    /// --shadow-url, which has to have the target's major version. They are
+    /// trusted input: they run with the rights of that URL's role, and a shadow
+    /// database is not a sandbox. The target database is only read.
+    ///
+    /// Without SCHEMA_FILE arguments the files are the `schema` globs of a
+    /// PostgreSQL [[sql]] block of the config.
+    ///
+    /// The target URL is resolved in order: --database-url, $DATABASE_URL,
+    /// $SCYTHE_DATABASE_URL, [inspect].database_url, then the libpq variables.
+    /// A password given as an argument is visible to other local users; prefer
+    /// the environment.
+    Plan {
+        /// Schema files, run in the order given
+        #[arg(value_name = "SCHEMA_FILE")]
+        schema_files: Vec<std::path::PathBuf>,
+        /// Path to config file (default: scythe.toml)
+        #[arg(short, long)]
+        config: Option<String>,
+        /// Name of the [[sql]] block whose `schema` files declare the state
+        /// (required when the config has several blocks)
+        #[arg(long, conflicts_with = "schema_files")]
+        name: Option<String>,
+        /// Target database URL
+        #[arg(long)]
+        database_url: Option<String>,
+        /// Server to create the shadow database on. Falls back to
+        /// $SCYTHE_SHADOW_DATABASE_URL
+        #[arg(long)]
+        shadow_url: Option<String>,
+        /// Allow the shadow database on the target's own server. --shadow-url
+        /// must then log in as an unprivileged role made for this
+        #[arg(long, conflicts_with = "ownership")]
+        shadow_same_server: bool,
+        /// Schema to compare; repeat for several. Default: every user schema
+        #[arg(long = "schema", value_name = "SCHEMA")]
+        schemas: Vec<String>,
+        /// Also plan privileges
+        #[arg(long)]
+        grants: bool,
+        /// Also plan owners
+        #[arg(long)]
+        ownership: bool,
+        /// What to print: the statements, or the JSON plan
+        #[arg(long, value_enum, default_value_t)]
+        format: commands::plan::PlanFormat,
+        /// Also write the JSON plan to this file, for `scythe apply`
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<std::path::PathBuf>,
+    },
+    /// Run a JSON plan of `scythe plan` against a PostgreSQL database. Exits 0
+    /// when applied, 2 when the plan is refused (nothing was changed), 1 on an
+    /// error.
+    ///
+    /// The plan file is trusted input: the SQL in it runs as written, with the
+    /// rights of the connecting role, and its flags decide which --allow-* are
+    /// needed. Apply only a plan whose origin and content you trust.
+    ///
+    /// The plan is refused when the database has changed since it was made, when
+    /// the server's major version differs, when it lists objects that cannot be
+    /// planned, or when a destructive, locking or security step is not allowed.
+    /// An advisory lock keeps other applies out, not other sessions that change
+    /// the schema. All steps run in one transaction, except those PostgreSQL
+    /// does not allow in one (new enum values), which are committed first.
+    Apply {
+        /// The JSON plan
+        #[arg(value_name = "PLAN")]
+        plan: std::path::PathBuf,
+        /// Path to config file, read for [inspect].database_url (default:
+        /// scythe.toml when it exists)
+        #[arg(short, long)]
+        config: Option<String>,
+        /// Target database URL; resolved as for `scythe plan`
+        #[arg(long)]
+        database_url: Option<String>,
+        /// Run the steps that lose data
+        #[arg(long)]
+        allow_destructive: bool,
+        /// Run the steps that block writes for longer than a catalog update
+        #[arg(long)]
+        allow_locking: bool,
+        /// Run the steps that can widen access
+        #[arg(long)]
+        allow_security: bool,
+        /// Seconds a statement waits for a lock, another apply's included; 0
+        /// waits forever
+        #[arg(long, value_name = "SECONDS", default_value_t = scythe_inspect::plan::DEFAULT_LOCK_TIMEOUT.as_secs())]
+        lock_timeout: u64,
+    },
     /// Write a live PostgreSQL schema as a deterministic DDL file usable as
     /// `schema` input: for objects the migrations cannot rebuild (extensions,
     /// tables another tool creates at run time). Reads the catalog directly;
@@ -471,8 +564,33 @@ fn run_migrate_command(command: MigrateCommand) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+// Exit 2 of `plan` and `apply` means pending changes or a refused plan, so their
+// usage errors must not use it, as clap's do.
+fn parse_cli() -> Cli {
+    Cli::try_parse().unwrap_or_else(|error| {
+        let exit_code_two_is_taken = std::env::args()
+            .nth(1)
+            .is_some_and(|command| command == "plan" || command == "apply");
+        if exit_code_two_is_taken && error.use_stderr() {
+            let _ = error.print();
+            std::process::exit(1);
+        }
+        error.exit()
+    })
+}
+
+fn exit_with(
+    outcome: Result<commands::plan::Outcome, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let outcome = outcome?;
+    if outcome != commands::plan::Outcome::Clean {
+        std::process::exit(outcome.exit_code());
+    }
+    Ok(())
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = parse_cli();
 
     let result = match cli.command {
         Commands::Generate {
@@ -580,6 +698,50 @@ fn main() {
             dialect,
             config_path: config,
         }),
+        Commands::Plan {
+            schema_files,
+            config,
+            name,
+            database_url,
+            shadow_url,
+            shadow_same_server,
+            schemas,
+            grants,
+            ownership,
+            format,
+            output,
+        } => exit_with(commands::plan::run_plan(commands::plan::RunPlanOpts {
+            schema_files,
+            config_path: config,
+            block: name,
+            database_url,
+            shadow_url,
+            shadow_same_server,
+            schemas,
+            grants,
+            ownership,
+            format,
+            output,
+        })),
+        Commands::Apply {
+            plan,
+            config,
+            database_url,
+            allow_destructive,
+            allow_locking,
+            allow_security,
+            lock_timeout,
+        } => exit_with(commands::plan::run_apply(commands::plan::RunApplyOpts {
+            plan_path: plan,
+            config_path: config,
+            database_url,
+            options: scythe_inspect::plan::ApplyOptions {
+                allow_destructive,
+                allow_locking,
+                allow_security,
+                lock_timeout: std::time::Duration::from_secs(lock_timeout),
+            },
+        })),
         Commands::Snapshot {
             database_url,
             schemas,

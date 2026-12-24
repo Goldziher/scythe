@@ -192,7 +192,7 @@ pub async fn live_fingerprint(client: &Client, options: &PlanOptions) -> Result<
 
 // Names, comments and bodies come from the database, and a terminal obeys the
 // escape sequences in them.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
             if c.is_control() && c != '\n' && c != '\t' {
@@ -253,7 +253,7 @@ impl fmt::Display for Plan {
 
 // `alter column app.notes.body`; a line break in a name would start a new line
 // of SQL in the rendering.
-fn describe(step: &Step) -> String {
+pub(super) fn describe(step: &Step) -> String {
     let ObjectRef {
         kind,
         schema,

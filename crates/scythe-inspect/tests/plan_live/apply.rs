@@ -1,28 +1,19 @@
 //! Plans run against the live database: afterwards nothing is left to do.
 
 use scythe_inspect::CompareOptions;
-use scythe_inspect::plan::{Diff, Phase, Plan, live_fingerprint};
+use scythe_inspect::plan::{
+    ApplyError, ApplyOptions, Blocked, DEFAULT_LOCK_TIMEOUT, Diff, Phase, Plan, apply, live_fingerprint,
+};
 use tokio_postgres::Client;
 
 use super::{SCHEMA, compare, connect, defaults, everything, execute, suite, summary, url};
 
-// Run a plan the way `apply` will: the session settings, what has to be
-// committed on its own, then everything else in one transaction.
-async fn apply(client: &Client, plan: &Plan) {
-    for setting in &plan.session {
-        execute(client, setting).await;
-    }
-    let (ahead, rest): (Vec<_>, Vec<_>) = plan.steps.iter().partition(|step| !step.transactional);
-    for step in ahead {
-        execute(client, &step.sql).await;
-    }
-    execute(client, "BEGIN").await;
-    for step in rest {
-        execute(client, &step.sql).await;
-    }
-    execute(client, "COMMIT").await;
-    execute(client, "RESET ALL").await;
-}
+const ALLOW_ALL: ApplyOptions = ApplyOptions {
+    allow_destructive: true,
+    allow_locking: true,
+    allow_security: true,
+    lock_timeout: DEFAULT_LOCK_TIMEOUT,
+};
 
 // Plan the database behind `url` towards `sql`, run the plan and check that
 // nothing is left to do.
@@ -34,7 +25,8 @@ async fn converge(url: &str, client: &Client, sql: &str, options: &CompareOption
         live_fingerprint(client, &plan.options).await.expect("fingerprint"),
         plan.fingerprint
     );
-    apply(client, &plan).await;
+    let applied = apply(url, &plan, &ALLOW_ALL).await.expect("apply");
+    assert_eq!(applied, plan.steps.len());
     let after = compare(url, sql, options).await.expect("compare after apply");
     assert_eq!(summary(&after.diff), Vec::<String>::new(), "{plan}");
     assert_eq!(after.diff, Diff::default(), "{plan}");
@@ -448,4 +440,199 @@ ALTER TABLE t ENABLE ROW LEVEL SECURITY;
 CREATE POLICY p ON t USING (id IN (SELECT id FROM members));
 "#;
     round_trip("plan_edge_policies", OLD, NEW, &defaults()).await;
+}
+
+// The plan from `old` to `new`, in a fresh database holding `old`.
+async fn planned(suite: &super::Suite, name: &str, old: &str, new: &str) -> (String, Client, Plan) {
+    let (target, client) = suite.target(name, old).await;
+    let comparison = compare(&target, new, &defaults()).await.expect("compare");
+    let plan = Plan::new(&comparison, &defaults());
+    assert_eq!(plan.unsupported, [], "{plan}");
+    (target, client, plan)
+}
+
+async fn fingerprint_of(client: &Client, plan: &Plan) -> String {
+    live_fingerprint(client, &plan.options).await.expect("fingerprint")
+}
+
+#[tokio::test]
+async fn should_refuse_a_plan_without_changing_anything() {
+    let suite = suite().await;
+    let (target, client, plan) = planned(
+        &suite,
+        "plan_apply_refuse",
+        "CREATE TABLE t (id integer); CREATE TABLE gone (id integer);",
+        "CREATE TABLE t (id integer NOT NULL);",
+    )
+    .await;
+
+    let unallowed = apply(&target, &plan, &ApplyOptions::default()).await;
+    let mut other_major = plan.clone();
+    other_major.server_major += 1;
+    let major = apply(&target, &other_major, &ALLOW_ALL).await;
+    let mut unsupported = plan.clone();
+    unsupported
+        .unsupported
+        .push(scythe_inspect::objects::UnsupportedObject {
+            kind: "cast".to_string(),
+            schema: String::new(),
+            name: "c".to_string(),
+        });
+    let unplannable = apply(&target, &unsupported, &ALLOW_ALL).await;
+    let untouched = fingerprint_of(&client, &plan).await;
+    execute(&client, "CREATE TABLE drifted ()").await;
+    let drifted = apply(&target, &plan, &ALLOW_ALL).await;
+    let still_there: bool = client
+        .query_one("SELECT to_regclass('public.gone') IS NOT NULL", &[])
+        .await
+        .expect("table")
+        .get(0);
+
+    suite.drop("plan_apply_refuse", client).await;
+    let ids = |flag: fn(&scythe_inspect::plan::Step) -> bool| -> Vec<u32> {
+        plan.steps
+            .iter()
+            .filter(|step| flag(step))
+            .map(|step| step.id)
+            .collect()
+    };
+    let expected = Blocked {
+        destructive: ids(|step| step.destructive),
+        locking: ids(|step| step.locking),
+        security: ids(|step| step.security),
+    };
+    assert!(
+        !expected.destructive.is_empty() && !expected.locking.is_empty(),
+        "{plan}"
+    );
+    assert!(
+        matches!(&unallowed, Err(ApplyError::NotAllowed(blocked)) if *blocked == expected),
+        "{unallowed:?}"
+    );
+    assert!(matches!(major, Err(ApplyError::ServerMajor { .. })), "{major:?}");
+    assert!(
+        matches!(unplannable, Err(ApplyError::Unsupported(1))),
+        "{unplannable:?}"
+    );
+    assert!(matches!(drifted, Err(ApplyError::FingerprintMismatch)), "{drifted:?}");
+    assert_eq!(untouched, plan.fingerprint);
+    assert!(still_there);
+}
+
+#[tokio::test]
+async fn should_report_the_failed_step_and_keep_only_what_could_not_share_the_transaction() {
+    let suite = suite().await;
+    let (target, client, plan) = planned(
+        &suite,
+        "plan_apply_failure",
+        "CREATE TYPE e AS ENUM ('a'); CREATE TABLE t (v integer); INSERT INTO t VALUES (NULL);",
+        "CREATE TYPE e AS ENUM ('a', 'b'); CREATE TABLE t (v integer NOT NULL, w text);",
+    )
+    .await;
+
+    let failed = apply(&target, &plan, &ALLOW_ALL).await;
+    let row = client
+        .query_one(
+            "SELECT enum_range(NULL::e)::text, \
+             (SELECT count(*) FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'w')",
+            &[],
+        )
+        .await
+        .expect("state");
+    let (labels, added): (String, i64) = (row.get(0), row.get(1));
+
+    suite.drop("plan_apply_failure", client).await;
+    let not_null = plan
+        .steps
+        .iter()
+        .find(|step| step.sql.ends_with("SET NOT NULL"))
+        .expect("a SET NOT NULL step");
+    let message = failed.as_ref().map_err(ToString::to_string).expect_err("must fail");
+    assert!(
+        matches!(&failed, Err(ApplyError::Step { id, committed: 1, .. }) if *id == not_null.id),
+        "{failed:?}"
+    );
+    assert!(message.contains(&format!("step {} (", not_null.id)), "{message}");
+    assert!(message.contains("contains null values"), "{message}");
+    assert_eq!(labels, "{a,b}");
+    assert_eq!(added, 0, "{plan}");
+}
+
+#[tokio::test]
+async fn should_give_up_on_a_lock_and_on_another_apply() {
+    let suite = suite().await;
+    let (target, client, mut plan) = planned(
+        &suite,
+        "plan_apply_locks",
+        "CREATE TABLE t (id integer);",
+        "CREATE TABLE t (id integer, v text);",
+    )
+    .await;
+    // A plan file must not be able to lift the timeout.
+    plan.session.push("SET lock_timeout = 0".to_string());
+    let quick = ApplyOptions {
+        lock_timeout: std::time::Duration::from_millis(500),
+        ..ALLOW_ALL
+    };
+    let patient = std::time::Duration::from_secs(30);
+
+    // Lets the catalog be read, and no column be added.
+    execute(&client, "BEGIN; LOCK TABLE t IN ROW EXCLUSIVE MODE").await;
+    let locked = tokio::time::timeout(patient, apply(&target, &plan, &quick))
+        .await
+        .expect("lock_timeout");
+    execute(&client, "ROLLBACK").await;
+    execute(&client, "SELECT pg_advisory_lock(hashtextextended('scythe apply', 0))").await;
+    let busy = tokio::time::timeout(patient, apply(&target, &plan, &quick))
+        .await
+        .expect("lock_timeout");
+    execute(&client, "SELECT pg_advisory_unlock_all()").await;
+    let free = apply(&target, &plan, &quick).await;
+
+    suite.drop("plan_apply_locks", client).await;
+    let message = locked.map_err(|error| error.to_string()).expect_err("must time out");
+    assert!(message.contains("lock timeout"), "{message}");
+    assert!(matches!(busy, Err(ApplyError::Busy)), "{busy:?}");
+    assert!(matches!(free, Ok(1)), "{free:?}");
+}
+
+#[tokio::test]
+async fn should_run_one_statement_a_step() {
+    let suite = suite().await;
+    let (target, client, mut plan) = planned(&suite, "plan_apply_single", "", "CREATE TABLE t (id integer);").await;
+    plan.steps[0].sql.push_str("; COMMIT");
+
+    let failed = apply(&target, &plan, &ALLOW_ALL).await;
+    let untouched = fingerprint_of(&client, &plan).await;
+
+    suite.drop("plan_apply_single", client).await;
+    assert!(matches!(failed, Err(ApplyError::Step { id: 1, .. })), "{failed:?}");
+    assert_eq!(untouched, plan.fingerprint);
+}
+
+#[tokio::test]
+async fn should_leave_down_sections_out_and_keep_the_migration_history() {
+    const HISTORY: &str = "CREATE TABLE scythe_schema_migrations (version text PRIMARY KEY);";
+    const GOOSE: &str = "-- +goose Up\nCREATE TABLE t (id integer);\n-- +goose Down\nDROP TABLE t;\n";
+    let suite = suite().await;
+    let (target, client) = suite.target("plan_apply_sections", HISTORY).await;
+
+    let comparison = compare(&target, GOOSE, &everything()).await.expect("compare");
+    let plan = Plan::new(&comparison, &everything());
+    let node = compare(
+        &target,
+        "-- Up Migration\nCREATE TABLE t ();\n-- Down Migration\nDROP TABLE t;\n",
+        &defaults(),
+    )
+    .await;
+
+    suite.drop("plan_apply_sections", client).await;
+    let sql: Vec<&str> = plan.steps.iter().map(|step| step.sql.as_str()).collect();
+    assert!(sql.iter().any(|sql| sql.starts_with("CREATE TABLE")), "{plan}");
+    assert!(!sql.iter().any(|sql| sql.contains("DROP")), "{plan}");
+    let refused = node
+        .map(drop)
+        .map_err(|error| error.to_string())
+        .expect_err("must refuse");
+    assert!(refused.contains("node-pg-migrate down section"), "{refused}");
 }

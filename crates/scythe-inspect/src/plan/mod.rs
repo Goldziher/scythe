@@ -3,7 +3,9 @@
 //! The desired state is materialised by running the files in a throwaway
 //! shadow database, which is read with the same catalog reader as the live one.
 //! [`diff`] then compares the two [`ObjectCatalog`]s and needs no database.
+//! [`Plan`] turns a comparison into statements and [`apply`] runs them.
 
+mod apply;
 mod change;
 mod diff;
 mod emit;
@@ -16,6 +18,7 @@ use std::path::PathBuf;
 use crate::error::InspectError;
 use crate::objects::{IntrospectOptions, ObjectCatalog, introspect_side};
 
+pub use apply::{ApplyError, ApplyOptions, Blocked, DEFAULT_LOCK_TIMEOUT, apply};
 pub use change::{Change, ChangeDetail, Diff, Operation, Sides};
 pub use diff::{DiffOptions, diff};
 pub use format::{FORMAT_VERSION, Phase, Plan, PlanOptions, Step, fingerprint, live_fingerprint};
