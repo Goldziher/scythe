@@ -85,6 +85,14 @@ pub struct Step {
     pub transactional: bool,
 }
 
+impl Step {
+    /// The operation and object, such as `drop table app.notes`, on one line
+    /// and with control characters escaped.
+    pub fn summary(&self) -> String {
+        printable(&describe(self))
+    }
+}
+
 /// The statements that turn the live database into the desired state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {

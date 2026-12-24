@@ -871,6 +871,18 @@ api_schemas  = ["public", "api"]
 extra_rules  = ["./inspect-rules.toml"]
 ```
 
+### `[plan]`
+
+What [`scythe plan`](/scythe/guide/plan-apply/#configuration) compares. Its flags add to these settings, except
+`--schema`, which replaces `schemas`.
+
+```toml
+[plan]
+schemas = ["public", "app"]  # default: every user schema
+grants = true                # also plan privileges
+ownership = false            # also plan owners
+```
+
 ### `[audit]`
 
 Configures `scythe audit`'s user-defined rules and how it derives a migration file's transaction state.

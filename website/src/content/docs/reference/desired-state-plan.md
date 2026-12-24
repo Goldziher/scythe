@@ -234,5 +234,8 @@ schema between the check and the transaction.
 
 `scythe plan` and `scythe apply`. `plan` exits 0 with no changes, 1 on an error and 2 when changes are pending or an
 object is unsupported. `apply` exits 0 when done, 1 on an error and 2 when it refuses the plan. Destructive, locking
-and security steps need their `--allow-*` flag to be applied. Configuration of the comparison in `scythe.toml` and a
-CI gate recipe are stage 5.
+and security steps need their `--allow-*` flag to be applied.
+
+`[plan]` in `scythe.toml` sets the compared schemas, grants and ownership; the allowances are flags only.
+`--format github` prints annotations for CI, and the guide has a
+[CI gate](/scythe/guide/plan-apply/#ci-gate) that reads the step flags from the JSON plan.

@@ -266,6 +266,9 @@ enum Commands {
     /// Without SCHEMA_FILE arguments the files are the `schema` globs of a
     /// PostgreSQL [[sql]] block of the config.
     ///
+    /// `schemas`, `grants` and `ownership` can also be set under [plan] in the
+    /// config; --schema replaces its list.
+    ///
     /// The target URL is resolved in order: --database-url, $DATABASE_URL,
     /// $SCYTHE_DATABASE_URL, [inspect].database_url, then the libpq variables.
     /// A password given as an argument is visible to other local users; prefer
@@ -301,7 +304,8 @@ enum Commands {
         /// Also plan owners
         #[arg(long)]
         ownership: bool,
-        /// What to print: the statements, or the JSON plan
+        /// What to print: the statements, the JSON plan, or the statements with
+        /// GitHub Actions annotations
         #[arg(long, value_enum, default_value_t)]
         format: commands::plan::PlanFormat,
         /// Also write the JSON plan to this file, for `scythe apply`

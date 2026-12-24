@@ -2,15 +2,18 @@
 //!
 //! `plan` compares the database with the state the schema files declare and
 //! prints the statements between them; `apply` runs a saved plan. The target URL
-//! is resolved as for `scythe migrate`. Messages name no connection string, which
-//! may hold a password.
+//! is resolved as for `scythe migrate`, and what is compared can be set under
+//! `[plan]` in `scythe.toml`. Messages name no connection string, which may hold
+//! a password.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use scythe_inspect::config::parse_inspect_section;
-use scythe_inspect::plan::{ApplyOptions, Plan, apply};
+use scythe_inspect::plan::{ApplyOptions, Plan, Step, apply};
 use scythe_inspect::{CompareOptions, ShadowServer, compare_with_schema_files};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use super::inspect::resolve_postgres_url;
 use super::migrate_run::{EngineKind, read_config, select_block};
@@ -31,6 +34,19 @@ pub enum PlanFormat {
     Human,
     /// The JSON plan.
     Json,
+    /// The statements, then a GitHub Actions annotation for each step that
+    /// needs an `--allow-*` option and each object that cannot be planned.
+    Github,
+}
+
+// The `[plan]` table of `scythe.toml`. The `--allow-*` options of `apply` are
+// not in it on purpose: a committed file must not grant them for every run.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PlanSettings {
+    schemas: Vec<String>,
+    grants: bool,
+    ownership: bool,
 }
 
 /// What a finished `plan` or `apply` tells the caller to exit with.
@@ -88,14 +104,19 @@ pub fn run_plan(opts: RunPlanOpts) -> Result<Outcome, BoxError> {
         opts.schema_files
     };
     let url = target_url(opts.database_url.as_deref(), opts.config_path.as_deref())?;
+    let settings = plan_settings(opts.config_path.as_deref().unwrap_or(DEFAULT_CONFIG))?;
     let shadow_url = opts
         .shadow_url
         .or_else(|| std::env::var(SHADOW_URL_VARIABLE).ok())
         .ok_or_else(|| format!("no shadow database server: give --shadow-url or set ${SHADOW_URL_VARIABLE}"))?;
     let compare = CompareOptions {
-        schemas: opts.schemas,
-        grants: opts.grants,
-        ownership: opts.ownership,
+        schemas: if opts.schemas.is_empty() {
+            settings.schemas
+        } else {
+            opts.schemas
+        },
+        grants: opts.grants || settings.grants,
+        ownership: opts.ownership || settings.ownership,
         shadow: Some(if opts.shadow_same_server {
             ShadowServer::SameServer(shadow_url)
         } else {
@@ -111,6 +132,7 @@ pub fn run_plan(opts: RunPlanOpts) -> Result<Outcome, BoxError> {
     let printed = match opts.format {
         PlanFormat::Human => plan.to_string(),
         PlanFormat::Json => json,
+        PlanFormat::Github => github(&plan),
     };
     std::io::stdout().write_all(printed.as_bytes())?;
     Ok(if plan.is_empty() {
@@ -137,6 +159,81 @@ pub fn run_apply(opts: RunApplyOpts) -> Result<Outcome, BoxError> {
         Err(error) => return Err(error.into()),
     }
     Ok(Outcome::Clean)
+}
+
+// The statements hold text of the database and the schema files, in which a line
+// starting with `::` would be a workflow command, so commands are off while they
+// print. The token that turns them on again is a hash of that text, which the
+// text therefore cannot contain.
+fn github(plan: &Plan) -> String {
+    let statements = plan.to_string();
+    let token: String = Sha256::digest(statements.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut out = format!("::stop-commands::{token}\n{statements}::{token}::\n");
+    for object in &plan.unsupported {
+        let name = [object.schema.as_str(), object.name.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(".");
+        let message = format!("cannot plan {}: {name}", object.kind);
+        out += &annotation("error", "scythe plan", &message);
+    }
+    for step in &plan.steps {
+        let flags = step_flags(step);
+        if !flags.is_empty() {
+            let title = format!("scythe plan step {} is {}", step.id, flags.join(" and "));
+            out += &annotation("warning", &title, &step.summary());
+        }
+    }
+    out
+}
+
+fn step_flags(step: &Step) -> Vec<&'static str> {
+    [
+        (step.destructive, "destructive"),
+        (step.locking, "locking"),
+        (step.security, "security"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect()
+}
+
+// `title` is made of fixed words and numbers. `message` holds names from the
+// database: `%`, CR and LF are escaped as workflow command data has to be, and
+// other control characters so that a log viewer does not obey them.
+fn annotation(level: &str, title: &str, message: &str) -> String {
+    let mut data = String::with_capacity(message.len());
+    for c in message.chars() {
+        match c {
+            '%' => data.push_str("%25"),
+            '\r' => data.push_str("%0D"),
+            '\n' => data.push_str("%0A"),
+            c if c.is_control() => data.extend(c.escape_default()),
+            c => data.push(c),
+        }
+    }
+    format!("::{level} title={title}::{data}\n")
+}
+
+fn plan_settings(config_path: &str) -> Result<PlanSettings, BoxError> {
+    #[derive(Deserialize)]
+    struct ConfigFile {
+        #[serde(default)]
+        plan: PlanSettings,
+    }
+    if !Path::new(config_path).exists() {
+        return Ok(PlanSettings::default());
+    }
+    let text =
+        std::fs::read_to_string(config_path).map_err(|e| format!("failed to read config '{config_path}': {e}"))?;
+    // The message only, as in `check_syntax`: the quoted line may hold a password.
+    toml::from_str::<ConfigFile>(&text)
+        .map(|file| file.plan)
+        .map_err(|error| format!("invalid [plan] in config '{config_path}': {}", error.message()).into())
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -211,4 +308,19 @@ fn configured_schema_files(config_path: &str, block: Option<&str>) -> Result<Vec
         block.migration_format,
     )?;
     Ok(paths.into_iter().map(PathBuf::from).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::annotation;
+
+    #[test]
+    fn a_name_with_a_line_break_stays_one_annotation() {
+        let line = annotation("warning", "t", "drop table a%b\r\n::error::forged\u{1b}");
+
+        assert_eq!(
+            line,
+            "::warning title=t::drop table a%25b%0D%0A::error::forged\\u{1b}\n"
+        );
+    }
 }

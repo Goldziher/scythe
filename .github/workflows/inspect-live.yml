@@ -24,6 +24,8 @@ on:
       - "crates/scythe-cli/src/commands/plan.rs"
       - "crates/scythe-cli/src/main.rs"
       - "crates/scythe-cli/tests/plan_apply_live.rs"
+      # plan_apply_live.rs runs the CI gate script of this guide.
+      - "website/src/content/docs/guide/plan-apply.md"
       - "crates/scythe-cli/tests/lint_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"
@@ -45,6 +47,8 @@ on:
       - "crates/scythe-cli/src/commands/plan.rs"
       - "crates/scythe-cli/src/main.rs"
       - "crates/scythe-cli/tests/plan_apply_live.rs"
+      # plan_apply_live.rs runs the CI gate script of this guide.
+      - "website/src/content/docs/guide/plan-apply.md"
       - "crates/scythe-cli/tests/lint_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_live.rs"
       - "crates/scythe-cli/tests/migrate_runner_mysql_live.rs"

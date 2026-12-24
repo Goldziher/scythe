@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checking the server's major version and the fingerprint, with `--allow-destructive`, `--allow-locking` and
   `--allow-security` gates. The plan file is trusted input. Exit codes: 0 done or no changes, 1 error, 2 changes
   pending, an object that cannot be planned or a refused plan.
+- `[plan]` in `scythe.toml` sets the `schemas`, `grants` and `ownership` that `scythe plan` compares.
+  `scythe plan --format github` adds GitHub Actions annotations for flagged steps and unplannable objects, and the
+  plan and apply guide has a CI gate workflow.
 
 ## [0.22.2] - 2026-12-18
 

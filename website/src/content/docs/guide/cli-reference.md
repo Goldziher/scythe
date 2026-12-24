@@ -503,7 +503,7 @@ scythe plan [SCHEMA_FILE]... --shadow-url postgres://user@localhost:5433/postgre
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-c, --config <PATH>` | `scythe.toml` | Config whose `schema` globs and `[inspect].database_url` are used |
+| `-c, --config <PATH>` | `scythe.toml` | Config whose `schema` globs, `[plan]` and `[inspect].database_url` are used |
 | `--name <NAME>` | the only block | `[[sql]]` block to read; not with `SCHEMA_FILE` arguments |
 | `--database-url <URL>` | (from env) | Target database |
 | `--shadow-url <URL>` | `$SCYTHE_SHADOW_DATABASE_URL` | Server for the shadow database (required) |
@@ -511,7 +511,7 @@ scythe plan [SCHEMA_FILE]... --shadow-url postgres://user@localhost:5433/postgre
 | `--schema <SCHEMA>` | every user schema | Schema to compare; repeat for several |
 | `--grants` | false | Also plan privileges |
 | `--ownership` | false | Also plan owners |
-| `--format <FORMAT>` | `human` | Print the statements (`human`) or the JSON plan (`json`) |
+| `--format <FORMAT>` | `human` | Print the statements (`human`), the JSON plan (`json`) or the statements with GitHub Actions annotations (`github`) |
 | `-o, --output <PATH>` | -- | Also write the JSON plan to a file, for `apply` |
 
 Exits 0 with no changes, 2 when changes are pending or an object cannot be planned, 1 on an error.

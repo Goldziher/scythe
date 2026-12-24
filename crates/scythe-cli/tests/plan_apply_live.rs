@@ -99,6 +99,30 @@ impl Fixture {
             .assert()
     }
 
+    fn configure(&self, plan_section: &str) {
+        let path = self.dir.path().join("scythe.toml");
+        let config = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{config}\n[plan]\n{plan_section}\n")).unwrap();
+    }
+
+    // Runs `script` as a GitHub Actions `run` step does, with `scythe` on PATH.
+    fn bash(&self, script: &str) -> std::process::Output {
+        let binary = assert_cmd::cargo::cargo_bin("scythe");
+        let path = std::env::join_paths(
+            std::iter::once(binary.parent().unwrap().to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-e", "-c", script])
+            .current_dir(self.dir.path())
+            .env("PATH", path)
+            .env("DATABASE_URL", self.target())
+            .env("SCYTHE_SHADOW_DATABASE_URL", shadow_url())
+            .output()
+            .expect("bash")
+    }
+
     fn declare(&self, sql: &str) {
         fs::write(self.dir.path().join("schema.sql"), sql).unwrap();
     }
@@ -229,5 +253,108 @@ fn a_failed_login_exits_1_without_printing_the_password() {
         let output = stdout(&failed) + &stderr(&failed);
         assert!(output.contains("password authentication failed"), "{output}");
         assert!(!output.contains("s3cret-not-printed"), "{output}");
+    }
+}
+
+#[test]
+fn the_plan_section_of_the_config_sets_what_is_compared() {
+    let fixture = Fixture::new("config", "CREATE SCHEMA other; CREATE TABLE t (id integer)");
+    fixture.declare("CREATE SCHEMA other;\nCREATE TABLE t (id integer);\nCREATE TABLE other.added (id integer);\nGRANT SELECT ON t TO PUBLIC;\n");
+    fixture.configure("schemas = [\"public\"]\ngrants = true");
+
+    let configured = fixture.scythe(&["plan"]).code(2);
+    let flagged = fixture.scythe(&["plan", "--schema", "other"]).code(2);
+
+    fixture.drop_database();
+    let configured = stdout(&configured);
+    assert!(configured.contains("GRANT SELECT"), "{configured}");
+    assert!(!configured.contains("added"), "{configured}");
+    let flagged = stdout(&flagged);
+    assert!(flagged.contains("added"), "{flagged}");
+    assert!(!flagged.contains("GRANT SELECT"), "{flagged}");
+}
+
+#[test]
+fn format_github_annotates_flagged_steps_with_commands_off_around_the_statements() {
+    let fixture = Fixture::new("github", "CREATE TABLE gone (id integer)");
+    fixture.declare("CREATE TABLE t (id integer);\nCOMMENT ON TABLE t IS 'a\n::error::forged';\n");
+
+    let planned = fixture.scythe(&["plan", "--format", "github"]).code(2);
+
+    fixture.drop_database();
+    let output = stdout(&planned);
+    let token = output
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("::stop-commands::"))
+        .unwrap_or_else(|| panic!("{output}"));
+    let (statements, annotations) = output
+        .split_once(&format!("\n::{token}::\n"))
+        .unwrap_or_else(|| panic!("{output}"));
+    assert!(statements.contains("\n::error::forged"), "{output}");
+    assert!(
+        annotations.contains("is destructive::drop table public.gone\n"),
+        "{output}"
+    );
+    assert!(!annotations.contains("forged"), "{output}");
+}
+
+// The script of the guide's CI gate, so that the published recipe is what runs.
+fn gate_script() -> String {
+    let guide = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../website/src/content/docs/guide/plan-apply.md"
+    );
+    let guide = fs::read_to_string(guide).expect("guide").replace("\r\n", "\n");
+    let (_, after) = guide
+        .split_once("      - name: Plan and gate\n        run: |\n")
+        .expect("gate step");
+    let script: Vec<&str> = after
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with("          "))
+        .map(str::trim_start)
+        .collect();
+    script.join("\n")
+}
+
+#[test]
+fn the_ci_gate_of_the_guide_passes_only_plans_that_need_no_allowance() {
+    let script = gate_script();
+    let cases = [
+        ("unchanged", "CREATE TABLE t (id integer);\n", Some(0)),
+        ("additive", "CREATE TABLE t (id integer, v text);\n", Some(0)),
+        ("destructive", "CREATE TABLE t ();\n", Some(1)),
+        ("locking", "CREATE TABLE t (id integer NOT NULL);\n", Some(1)),
+        (
+            "security",
+            "CREATE TABLE t (id integer);\nALTER TABLE t ENABLE ROW LEVEL SECURITY;\n\
+             CREATE POLICY p ON t USING (true);\n",
+            Some(1),
+        ),
+        (
+            "unsupported",
+            "CREATE TABLE t (id integer);\n\
+             CREATE AGGREGATE total(integer) (SFUNC = int4pl, STYPE = integer);\n",
+            Some(1),
+        ),
+        ("broken", "CREATE TABLEX;\n", Some(1)),
+    ];
+    for (name, desired, expected) in cases {
+        let fixture = Fixture::new(&format!("ci_{name}"), "CREATE TABLE t (id integer)");
+        fixture.declare(desired);
+
+        let output = fixture.bash(&script);
+
+        fixture.drop_database();
+        // Exit 1 is also what a failed `plan` gives: tell the two apart.
+        let gated = String::from_utf8_lossy(&output.stderr).contains("The plan needs a review");
+        assert_eq!(gated, expected == Some(1) && name != "broken", "{name}");
+        assert_eq!(
+            output.status.code(),
+            expected,
+            "{name}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

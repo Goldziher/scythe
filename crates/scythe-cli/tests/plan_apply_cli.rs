@@ -135,3 +135,50 @@ fn a_config_syntax_error_does_not_print_the_line_it_is_on() {
     assert!(message.contains("line 2"), "{message}");
     assert!(!message.contains("s3cret-not-printed"), "{message}");
 }
+
+#[test]
+fn a_bad_plan_section_is_an_error_that_does_not_print_the_config() {
+    for (section, expected) in [
+        ("schema = [\"app\"]", "unknown field `schema`"),
+        ("grants = \"yes\"", "invalid type"),
+        ("allow_destructive = true", "unknown field `allow_destructive`"),
+    ] {
+        let dir = project("engine = \"postgresql\"\nschema = [\"schema.sql\"]\n");
+        let config = std::fs::read_to_string(dir.path().join("scythe.toml")).unwrap();
+        std::fs::write(
+            dir.path().join("scythe.toml"),
+            format!(
+                "{config}\n[inspect]\ndatabase_url = \"postgres://u:s3cret-not-printed@localhost/db\"\n\n[plan]\n{section}\n"
+            ),
+        )
+        .unwrap();
+
+        let assert = scythe(&dir, &["plan"]).code(1);
+
+        let message = stderr(&assert);
+        assert!(message.contains("invalid [plan]"), "{section}: {message}");
+        assert!(message.contains(expected), "{section}: {message}");
+        assert!(!message.contains("s3cret-not-printed"), "{section}: {message}");
+    }
+}
+
+#[test]
+fn ownership_from_the_config_is_refused_on_the_targets_own_server() {
+    let dir = project("engine = \"postgresql\"\nschema = [\"schema.sql\"]\n\n[plan]\nownership = true\n");
+
+    let assert = scythe(
+        &dir,
+        &[
+            "plan",
+            "--database-url",
+            "postgres://localhost:1/db",
+            "--shadow-url",
+            "postgres://localhost:1/db",
+            "--shadow-same-server",
+        ],
+    )
+    .code(1);
+
+    let message = stderr(&assert);
+    assert!(message.contains("owners cannot be compared"), "{message}");
+}

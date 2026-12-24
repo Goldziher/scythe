@@ -53,6 +53,21 @@ another name, and those of other tools, are: declare them in a schema file, or c
 
 Privileges are compared with `--grants` and owners with `--ownership`.
 
+## Configuration
+
+What is compared can be set once in `scythe.toml`:
+
+```toml
+[plan]
+schemas = ["public", "app"]  # default: every user schema
+grants = true                # default: false
+ownership = false            # default: false
+```
+
+`--schema` replaces the list; `--grants` and `--ownership` can only turn an option on. An unknown key is an error. The
+settings are recorded in the plan, so `apply` does not read them. The shadow server is given by flag or environment,
+and the `--allow-*` options of `apply` cannot be configured.
+
 ## Target database
 
 Both commands resolve the URL as `scythe migrate` does: `--database-url`, then `$DATABASE_URL`, then
@@ -64,7 +79,8 @@ environment.
 
 `plan` prints each statement under a comment with its number and flags. `--output <PATH>` also saves the JSON plan, and
 `--format json` prints it instead of the statements. Objects that cannot be planned are listed and the plan has no
-steps.
+steps. `--format github` prints the statements with workflow commands turned off, then a warning annotation for each
+flagged step and an error annotation for each object that cannot be planned.
 
 | Flag on a step | Meaning                                                                 | To apply it           |
 | -------------- | ----------------------------------------------------------------------- | --------------------- |
@@ -88,6 +104,72 @@ a new plan. If the connection is lost during `COMMIT`, the outcome is unknown an
 The advisory lock keeps other `scythe apply` runs out, not other sessions: a schema change made by another tool after
 the fingerprint check is not detected. Values are not migrated, so a step that the data does not allow, such as
 `SET NOT NULL` on a column holding nulls, fails.
+
+## CI gate
+
+This GitHub Actions workflow plans each pull request against a database and fails when the plan needs a review: it has
+a destructive, locking or security step, or an object that cannot be planned. `plan` itself exits 2 for any pending
+change, so the script reads the flags from the JSON plan with `jq`. It needs a scythe release newer than 0.22.2.
+
+```yaml
+name: Database plan
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    services:
+      # The shadow server: disposable, and of the target's major version.
+      shadow:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: ${{ secrets.PLAN_DATABASE_URL }}
+      SCYTHE_SHADOW_DATABASE_URL: postgres://postgres@localhost:5433/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Goldziher/scythe@v0
+      - name: Plan and gate
+        run: |
+          rm -f plan.json
+          status=0
+          scythe plan --format github --output plan.json || status=$?
+          # 0: no changes. 2: changes pending, or an object cannot be planned.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then exit "$status"; fi
+          jq -e '(.unsupported | length == 0) and all(.steps[]; (.destructive or .locking or .security) | not)' \
+            plan.json > /dev/null || {
+            echo "The plan needs a review before it is applied." >&2
+            exit 1
+          }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: plan
+          path: plan.json
+          if-no-files-found: ignore
+```
+
+- Remove a flag from the `jq` filter to let such steps pass.
+- Changes of privileges and owners are seen, and so gated, only with `grants` and `ownership` under
+  [`[plan]`](#configuration).
+- The job log and the artifact hold statements made from the target database, such as view and function bodies and
+  policies, also ones no pull request touches. Do not use the workflow as it is on a public repository.
+- `plan` only reads the target, so give `PLAN_DATABASE_URL` a role that cannot write.
+- The schema files of the pull request run on the shadow server as a superuser, in a job that holds the target URL.
+  Run this only for authors you trust; GitHub gives pull requests from forks no secrets.
+- For a drift check on a schedule, run `scythe plan` alone: it fails the job when anything is pending.
+- To deploy, apply the reviewed `plan.json` in a job that needs an approval, with the `--allow-*` options the review
+  granted. `apply` refuses it when the database has changed since.
 
 ## Exit codes
 
