@@ -212,7 +212,6 @@ enabled = true
 [tools.actionlint]
 enabled = true
 
-
 [per_file_ignores]
 # ~keep Throwaway database passwords in connection URLs for the local and CI database containers.
 ".github/workflows/**" = ["secrets/betterleaks.generic-credential-uri"]
