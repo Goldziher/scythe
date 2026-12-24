@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A column that does not exist is reported wherever it is written, not only as a bare column: `SELECT nope::bigint`,
   `upper(nope)`, `count(nope)` or `WHERE nope = 1` generated code before (#441). An ambiguous column inside such an
   expression is reported too.
+- `rust-sqlx` output compiles for a non-null column the database describes as nullable: a cast or other expression,
+  `count(*)`, a view column, a `UNION` column or a `@nonnull` column (#437). The column is selected `AS "name!"`, which
+  expands a `*` that covers one, and an `ORDER BY`, `DISTINCT ON` or `GROUP BY` that named it now gives its position.
+  Regenerated SQL changes for these queries.
+- `AnalyzedColumn` has new `inferred_not_null` and `shadows_input` fields. Code that builds the struct field by field
+  has to set them (`false`).
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
 - The CLI now tells the analyzer which `engine` a schema is for; before, every engine of the PostgreSQL dialect was
   analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve PostgreSQL's system catalog,

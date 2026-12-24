@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use sqlparser::ast::{self, JoinConstraint, JoinOperator, TableFactor};
 
-use crate::catalog::FunctionReturn;
+use crate::catalog::{FunctionReturn, RelationKind};
 use crate::errors::ScytheError;
 
 use super::expressions::{
@@ -236,6 +236,7 @@ impl<'a> Analyzer<'a> {
                                 c.nullable,
                                 c.quoted,
                             )
+                            .with_database_not_null(table.kind == RelationKind::Table && !c.nullable)
                         })
                         .collect()
                 } else if let Some(function_args) = args
@@ -615,6 +616,7 @@ impl<'a> Analyzer<'a> {
                         c.nullable,
                         c.quoted,
                     )
+                    .with_database_not_null(table.kind == RelationKind::Table && !c.nullable)
                 })
                 .collect();
             let bare = table_name

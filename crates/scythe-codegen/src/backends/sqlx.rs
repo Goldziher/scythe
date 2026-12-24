@@ -5,7 +5,9 @@ use scythe_backend::naming::{
 use std::fmt::Write;
 
 use scythe_core::SqlDialect;
-use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
+use scythe_core::analyzer::{
+    AnalyzedColumn, AnalyzedQuery, CompositeInfo, EnumInfo, ResultColumn, alias_result_columns,
+};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
@@ -239,8 +241,13 @@ impl CodegenBackend for SqlxBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql =
-            crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(&sql_raw, columns, &self.manifest));
+        let sql = crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(
+            &sql_raw,
+            self.sql_dialect(),
+            &analyzed.columns,
+            columns,
+            &self.manifest,
+        ));
 
         let bind_params: String = analyzed
             .params
@@ -530,6 +537,8 @@ impl CodegenBackend for SqlxBackend {
         )?;
         let sql = crate::sql_literal::escape_rust_string(&rewrite_sql_for_row_columns(
             &sql_raw,
+            self.sql_dialect(),
+            &analyzed.columns,
             parent_columns.iter().chain(child_columns.iter()),
             &self.manifest,
         ));
@@ -779,106 +788,71 @@ fn write_sqlx_rename_attr(out: &mut String, col: &ResolvedColumn) {
     }
 }
 
-/// Alias every row column that needs one, folding an identifier rename and
-/// an enum type override into a single `AS "..."` clause when a column
-/// needs both.
+/// Name every row column the way the `sqlx::query!`/`query_as!` macros have to
+/// read it, rewriting only the spans of the statement that name it.
 ///
-/// Shared by `generate_query_fn` and `generate_grouped_query_fn`: both read
-/// their row(s) through the untyped `sqlx::query!`/`query_as!` macros, and
 /// `output::quote_query_as` (sqlx-macros-core 0.9.0, `query/output.rs:202`)
 /// builds the record with `#out_ty { #ident: #var_name }`, where `#ident`
 /// comes straight from `output::parse_ident` on the driver-reported column
-/// name -- it never consults `#[sqlx(rename = "...")]` or `FromRow` at all,
-/// so that attribute is inert on this path regardless of which of the two
-/// functions is generating the query. Two independent things can make the
-/// raw name unusable:
+/// name -- it never consults `#[sqlx(rename = "...")]` or `FromRow`. So a
+/// column is renamed when:
 ///
-/// - **Identifier shape.** A column whose driver-reported name is not
-///   itself a valid Rust identifier (`"my col"`) makes `parse_ident`
-///   hard-error at compile time ("... is not a valid Rust identifier")
-///   before anything else is checked. A column whose name *is* a valid
-///   identifier but differs from this backend's own `field_name` (a case
-///   difference, or `sanitize_field_names` reshaping `"widgetId"` into
-///   `widget_id`) compiles, but against a struct-literal field that isn't
-///   there -- `parse_ident` does not know about `field_name`'s convention,
-///   it only validates shape.
-/// - **Enum decoding.** sqlx cannot infer a custom enum's Rust type without
-///   an explicit `: Type` override in the alias.
+/// - its name is not the struct's field name (`"my col"`, `"widgetId"`);
+/// - it is an enum, which sqlx decodes only with a `: Type` override;
+/// - it is non-null only by scythe's inference (a cast or other expression, a
+///   view column, a set operation, `@nonnull`). The database describes it as
+///   nullable, so sqlx would read an `Option`; `!` asserts otherwise.
 ///
-/// sqlx accepts only one alias clause per column, so a column needing both
-/// gets `AS "field_name: Type"` rather than two rewrite passes fighting
-/// over the same text.
+/// sqlx accepts one alias clause per column, so these combine into
+/// `AS "field_name!: Type"`.
 fn rewrite_sql_for_row_columns<'a>(
     sql: &str,
+    dialect: SqlDialect,
+    analyzed: &[AnalyzedColumn],
     columns: impl IntoIterator<Item = &'a ResolvedColumn>,
     manifest: &BackendManifest,
 ) -> String {
-    let mut result = sql.to_string();
-
-    for col in columns {
-        let type_override = col.neutral_type.strip_prefix("enum::").map(|enum_name| {
-            let rust_type = enum_type_name(enum_name, &manifest.naming);
-            if col.nullable {
-                format!("Option<{}>", rust_type)
-            } else {
-                rust_type
-            }
-        });
-
-        if col.field_name == col.name && type_override.is_none() {
-            continue;
-        }
-
-        let Some(from_pos) = result.to_uppercase().find(" FROM ") else {
-            continue;
-        };
-        let select_part = &result[..from_pos];
-        let rest = &result[from_pos..];
-
-        let alias_body = match &type_override {
-            Some(ty) => format!("{}: {}", col.field_name, ty),
-            None => col.field_name.clone(),
-        };
-        let alias = format!("\"{}\"", alias_body);
-
-        let quoted_name = format!("\"{}\"", col.name);
-        let new_select = if let Some(pos) = select_part.rfind(quoted_name.as_str()) {
-            let mut selected = select_part.to_string();
-            let replacement = format!("{} AS {}", quoted_name, alias);
-            selected.replace_range(pos..pos + quoted_name.len(), &replacement);
-            selected
-        } else {
-            let replacement = format!("{} AS {}", col.name, alias);
-            replace_column_in_select(select_part, &col.name, &replacement)
-        };
-        result = format!("{}{}", new_select, rest);
-    }
-
-    result
+    let resolved: Vec<&ResolvedColumn> = columns.into_iter().collect();
+    let outputs: Vec<ResultColumn<'_>> = analyzed
+        .iter()
+        .map(|column| ResultColumn {
+            name: &column.name,
+            alias: resolved
+                .iter()
+                .find(|resolved| resolved.name == column.name)
+                .and_then(|resolved| column_alias(resolved, column.inferred_not_null, manifest)),
+            shadows_input: column.shadows_input,
+        })
+        .collect();
+    alias_result_columns(sql, dialect, &outputs).unwrap_or_else(|| sql.to_string())
 }
 
-fn replace_column_in_select(select: &str, col_name: &str, replacement: &str) -> String {
-    let mut result = select.to_string();
-    let patterns = [format!(", {}", col_name), format!(" {}", col_name)];
-    for pattern in &patterns {
-        if let Some(pos) = result.rfind(pattern.as_str()) {
-            let after = pos + pattern.len();
-            let next_char = result[after..].chars().next();
-            if next_char.is_none() || matches!(next_char, Some(' ') | Some(',') | Some('\n')) {
-                let prefix = &result[..pos + pattern.len() - col_name.len()];
-                let suffix = &result[after..];
-                result = format!("{}{}{}", prefix, replacement, suffix);
-                break;
-            }
+/// The alias `column` needs, or `None` to leave it as written.
+fn column_alias(column: &ResolvedColumn, inferred_not_null: bool, manifest: &BackendManifest) -> Option<String> {
+    let enum_type = column
+        .neutral_type
+        .strip_prefix("enum::")
+        .map(|name| enum_type_name(name, &manifest.naming));
+    let assert_not_null = inferred_not_null && !column.nullable;
+    if column.field_name == column.name && enum_type.is_none() && !assert_not_null {
+        return None;
+    }
+    let mut alias = column.field_name.clone();
+    if assert_not_null {
+        alias.push('!');
+    }
+    if let Some(enum_type) = enum_type {
+        if column.nullable {
+            alias.push_str(&format!(": Option<{enum_type}>"));
+        } else {
+            alias.push_str(&format!(": {enum_type}"));
         }
     }
-    result
+    Some(alias)
 }
 
 #[cfg(test)]
 mod option_tests {
-    use scythe_core::analyzer::AnalyzedColumn;
-
     use super::*;
 
     #[test]

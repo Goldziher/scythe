@@ -18,6 +18,7 @@ mod params;
 mod pg_catalog_builtin_tests;
 mod placeholders;
 mod query_fingerprint;
+mod result_alias_rewrite;
 mod scope;
 #[cfg(test)]
 mod set_returning_column_def_tests;
@@ -35,6 +36,7 @@ pub use helpers::{neutral_to_sql_label, strip_nullable};
 pub use optional_rewrite::{rewrite_optional_params, rewrite_optional_params_pg};
 pub use options::{AnalyzeOptions, ArrayElements};
 pub use placeholders::numbered_placeholders;
+pub use result_alias_rewrite::{ResultColumn, alias_result_columns};
 pub use system_functions::{SystemFunction, SystemFunctionNullability, system_functions};
 pub use type_conversion::sql_type_to_neutral;
 pub use types::{
@@ -294,8 +296,10 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
     for col in &mut columns {
         if query.annotations.nullable_overrides.iter().any(|o| o == &col.name) {
             col.nullable = true;
+            col.inferred_not_null = false;
         }
         if query.annotations.nonnull_overrides.iter().any(|o| o == &col.name) {
+            col.inferred_not_null |= col.nullable;
             col.nullable = false;
         }
         if let Some(mapping) = query.annotations.json_mappings.iter().find(|m| m.column == col.name) {

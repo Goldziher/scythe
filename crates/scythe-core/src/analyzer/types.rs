@@ -248,6 +248,17 @@ pub struct AnalyzedColumn {
     /// serialized `AnalyzedQuery`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub source_relation: Option<String>,
+    /// Whether the column is non-null by scythe's inference only: an
+    /// expression, a view column, a set operation or a `@nonnull` override.
+    /// The database describes it as nullable, so a driver that reads
+    /// nullability from there (rust-sqlx) has to be told. Omitted from the
+    /// serialized form when `false`, which leaves those content hashes unchanged.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "std::ops::Not::not"))]
+    pub inferred_not_null: bool,
+    /// Whether a column of the query's `FROM` has this output column's name, so
+    /// that `GROUP BY name` means the input column.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "std::ops::Not::not"))]
+    pub shadows_input: bool,
     /// Whether this column's projected expression is, after stripping only
     /// parentheses/unary sign, a bare `?`/`$N` placeholder or a literal `NULL`
     /// with no `CAST`, comparison, `COALESCE`, or other typed context to
@@ -310,6 +321,8 @@ impl AnalyzedColumn {
             nullable_before_join: type_info.nullable_before_join,
             sql_type,
             source_relation: type_info.source_relation,
+            inferred_not_null: !type_info.nullable && !type_info.database_not_null,
+            shadows_input: false,
             untyped_literal: type_info.untyped_literal,
             quoted: false,
         }
@@ -409,6 +422,9 @@ pub(super) struct ScopeColumn {
     /// CTE), as opposed to the neutral type of a computed or synthetic value.
     /// An untyped quoted literal is validated only against a declared type.
     pub(super) declared: bool,
+    /// Whether the database itself reports this column `NOT NULL`: a table
+    /// column so declared, or a bare reference to one.
+    pub(super) database_not_null: bool,
 }
 
 impl ScopeColumn {
@@ -425,7 +441,13 @@ impl ScopeColumn {
             untyped_literal: false,
             quoted: false,
             declared: false,
+            database_not_null: false,
         }
+    }
+
+    pub(super) fn with_database_not_null(mut self, database_not_null: bool) -> Self {
+        self.database_not_null = database_not_null;
+        self
     }
 
     /// Build a scope column backed by a real catalog column, preserving its
@@ -445,6 +467,7 @@ impl ScopeColumn {
             untyped_literal: false,
             quoted,
             declared: true,
+            database_not_null: false,
         }
     }
 
@@ -471,6 +494,7 @@ impl ScopeColumn {
             untyped_literal: col.untyped_literal,
             quoted: col.quoted,
             declared: col.source_relation.is_some() && col.sql_type != col.neutral_type,
+            database_not_null: !col.nullable && !col.inferred_not_null,
         }
     }
 }
@@ -576,6 +600,9 @@ pub(super) struct TypeInfo {
     /// aggregate, `COALESCE`, ...), whose neutral type is only an estimate: a
     /// literal compared with it is never rejected.
     pub(super) declared_type: Option<String>,
+    /// See [`ScopeColumn::database_not_null`]. Cleared by every expression but
+    /// a bare column reference.
+    pub(super) database_not_null: bool,
 }
 
 impl TypeInfo {
@@ -590,6 +617,7 @@ impl TypeInfo {
             nullable_before_join: nullable,
             source_relation: None,
             untyped_literal: false,
+            database_not_null: false,
         }
     }
 
@@ -623,7 +651,14 @@ impl TypeInfo {
             source_relation: Some(source_table.to_string()),
             untyped_literal,
             declared_type: None,
+            database_not_null: false,
         }
+    }
+
+    /// This value with [`ScopeColumn::database_not_null`] of the column it reads.
+    pub(super) fn with_database_not_null(mut self, database_not_null: bool) -> Self {
+        self.database_not_null = database_not_null;
+        self
     }
 
     /// This value with `declared_type` as the type an untyped literal is read as.

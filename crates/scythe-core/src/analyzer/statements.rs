@@ -37,7 +37,8 @@ fn returning_wildcard_column(source: &ScopeSource, col: &ScopeColumn) -> Analyze
             source.nullable_from_join,
             &source.table_name,
             col.untyped_literal,
-        ),
+        )
+        .with_database_not_null(col.database_not_null),
     );
     column.quoted = col.quoted;
     column
@@ -321,6 +322,8 @@ impl<'a> Analyzer<'a> {
                                 sql_type,
                                 neutral_type: widened_type,
                                 nullable: lc.nullable || right_cols[i].nullable,
+                                // No set operation column has a constraint of its own.
+                                inferred_not_null: !(lc.nullable || right_cols[i].nullable),
                                 // ~keep Both arms untyped means nothing resolved this column --
                                 // survive the taint so `analyze()` still rejects it. Either
                                 // arm supplying a real type must clear it, or a NULL arm a
@@ -550,7 +553,8 @@ impl<'a> Analyzer<'a> {
                                     source.nullable_from_join,
                                     &source.table_name,
                                     col.untyped_literal,
-                                ),
+                                )
+                                .with_database_not_null(col.database_not_null),
                             );
                             column.quoted = col.quoted;
                             columns.push(column);
@@ -577,7 +581,8 @@ impl<'a> Analyzer<'a> {
                                         source.nullable_from_join,
                                         &source.table_name,
                                         col.untyped_literal,
-                                    ),
+                                    )
+                                    .with_database_not_null(col.database_not_null),
                                 );
                                 column.quoted = col.quoted;
                                 columns.push(column);
@@ -600,6 +605,12 @@ impl<'a> Analyzer<'a> {
 
         self.apply_type_overrides(&mut columns);
         self.reject_unresolved_output(&columns)?;
+        for column in &mut columns {
+            column.shadows_input = scope
+                .sources
+                .iter()
+                .any(|source| source.columns.iter().any(|input| input.name == column.name));
+        }
 
         // `SELECT u.id, p.id FROM users u JOIN posts p ...` is an ordinary
         // join projection, not a user error: both columns are renamed

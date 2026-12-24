@@ -45,7 +45,8 @@ fn find_column_in_sources(
                 source.nullable_from_join,
                 &source.table_name,
                 col.untyped_literal,
-            );
+            )
+            .with_database_not_null(col.database_not_null);
             Some(if col.declared {
                 type_info.with_declared_type(col.sql_type.clone())
             } else {
@@ -87,6 +88,15 @@ fn scope_claims_name(scope: &Scope, qualifier: Option<&str>) -> bool {
 
 impl<'a> Analyzer<'a> {
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
+        let mut ti = self.infer_expr_kind_type(expr, scope);
+        ti.database_not_null &= matches!(
+            expr,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Nested(_)
+        );
+        ti
+    }
+
+    fn infer_expr_kind_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
         match expr {
             Expr::Identifier(ident) => {
                 let col_name = if ident.quote_style.is_some() {
