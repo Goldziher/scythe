@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
+- The CLI now tells the analyzer which `engine` a schema is for; before, every engine of the PostgreSQL dialect was
+  analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve PostgreSQL's system catalog,
+  functions, system columns or nested `json_agg` structs, CockroachDB no longer gets the system columns, and
+  `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
 
 ## [0.22.2] - 2026-12-18
 
