@@ -24,6 +24,8 @@ jobs:
       id-token: write
     with:
       setup-rust: true
+      # Match the pin in mise.toml; the shared workflow defaults to an older release. ~keep
+      poly-version: "v0.38.0"
 
   toolchain:
     name: "Validate: Toolchain"
