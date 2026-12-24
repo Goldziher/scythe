@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A parameter that `INSERT ... VALUES` or an `UPDATE`/`DO UPDATE` assignment writes unchanged is named after that column, not after the column of an earlier expression that reads it (#436). Generated parameter names change for such queries.
 - A parameter passed to a schema function is no longer `Option` when an `AND`ed condition of the statement's own `WHERE` compares it, since a NULL would match no row (#435). Otherwise a function argument still accepts NULL. Affects PostgreSQL `$n` placeholders.
 - `scythe audit` no longer reports `SC-PARSE01` for a PostgreSQL trigger whose function takes arguments (`EXECUTE FUNCTION f('a', 1)`) (#434), and a schema with such a `CREATE CONSTRAINT TRIGGER` now loads. sqlparser reads the arguments as data types (apache/datafusion-sqlparser-rs#2446).
 - SC-SEC08 no longer reports a join whose side is a `SELECT` keyed by the whole primary key of one table, or a `SELECT` with no `FROM` that calls functions the schema declares to return a single value (#433). It still reports the join when the key comparison is not an `AND`ed equality with a parameter or literal, the query has an `@optional` parameter, the key is deferrable, a constraint of the table was dropped, or another table inherits from it.

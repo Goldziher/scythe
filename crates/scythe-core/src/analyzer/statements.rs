@@ -657,6 +657,7 @@ impl<'a> Analyzer<'a> {
         };
 
         if let (Some(do_update), Some(scope)) = (do_update, &scope) {
+            self.name_assigned_params(&do_update.assignments, scope, &table_name)?;
             for assign in &do_update.assignments {
                 for (target_table, column, value) in assigned_values(assign, scope, &table_name)? {
                     if let Some(col_type) = self.get_column_type(target_table, &column) {
@@ -681,6 +682,22 @@ impl<'a> Analyzer<'a> {
         Ok((columns, self.params.clone()))
     }
 
+    // Name the placeholders `assignments` write as is after their columns,
+    // before any expression that reads them can name them.
+    fn name_assigned_params(
+        &mut self,
+        assignments: &[ast::Assignment],
+        scope: &Scope,
+        table_name: &str,
+    ) -> Result<(), ScytheError> {
+        for assign in assignments {
+            for (_, column, value) in assigned_values(assign, scope, table_name)? {
+                self.name_written_param(value, &column);
+            }
+        }
+        Ok(())
+    }
+
     fn collect_insert_params(
         &mut self,
         table_name: &str,
@@ -692,6 +709,16 @@ impl<'a> Analyzer<'a> {
                 // A position with no known column falls back to inferring the
                 // expression's own type, so placeholders are never dropped silently.
                 let effective_cols = self.insert_target_columns(table_name, target_cols);
+
+                // A placeholder written as is names its parameter, even when
+                // an expression of another column reads it first.
+                for row in &values.rows {
+                    for (expr, column) in row.iter().zip(&effective_cols) {
+                        if let Some((col_name, ..)) = column {
+                            self.name_written_param(expr, col_name);
+                        }
+                    }
+                }
 
                 for row in &values.rows {
                     for (i, expr) in row.iter().enumerate() {
@@ -819,6 +846,7 @@ impl<'a> Analyzer<'a> {
 
         // Placeholders bind in source order: the target's joins, then SET, then WHERE.
         self.collect_join_condition_params(&target_joins, &scope, 0);
+        self.name_assigned_params(assignments, &scope, &table_name)?;
         for assign in assignments {
             for (target_table, column, value) in assigned_values(assign, &scope, &table_name)? {
                 if let Some(col_type) = self.get_column_type(target_table, &column) {

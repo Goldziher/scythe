@@ -796,6 +796,14 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Name the parameter `expr` writes unchanged into `column`. Binding it
+    /// (type, nullability) is left to the walk of the written value.
+    pub(super) fn name_written_param(&mut self, expr: &Expr, column: &str) {
+        if let Some(position) = self.bare_placeholder_position(expr) {
+            self.register_param(position, Some(column.to_string()), None, false, None);
+        }
+    }
+
     /// The position of `expr` when it is a placeholder, possibly parenthesized or cast.
     fn bare_placeholder_position(&mut self, expr: &Expr) -> Option<i64> {
         match expr {

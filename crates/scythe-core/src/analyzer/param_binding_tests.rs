@@ -2484,3 +2484,23 @@ fn a_delete_using_after_a_cte_binds_like_without_the_cte() {
     assert_eq!(neutral_types(&with_cte), vec!["string"; 2]);
     assert_eq!(columns, control_columns);
 }
+
+#[test]
+fn a_parameter_written_as_is_is_named_after_that_column() {
+    let catalog = Catalog::from_ddl(&[
+        "CREATE TABLE gadgets (id uuid PRIMARY KEY, label text NOT NULL, serial uuid, epoch bigint NOT NULL);",
+    ])
+    .unwrap();
+    for body in [
+        "INSERT INTO gadgets (id, label, epoch, serial) VALUES ($1, concat('g/', $2::uuid, '.json'), 1, $2::uuid)",
+        "INSERT INTO gadgets (id, label, epoch, serial) VALUES ($1, concat('g/', $2, '.json'), 1, $2)",
+        "UPDATE gadgets SET label = concat('g/', $2::uuid), serial = $2::uuid WHERE id = $1",
+        "INSERT INTO gadgets (id, label, epoch) VALUES ($1, 'l', 1) \
+         ON CONFLICT (id) DO UPDATE SET label = concat('g/', $2::uuid), serial = $2::uuid",
+    ] {
+        let source = format!("-- @name Q\n-- @returns :exec\n{body};");
+        let analyzed = analyze(&catalog, &parse_query(&source).unwrap()).unwrap_or_else(|e| panic!("{body}: {e}"));
+        let names: Vec<&str> = analyzed.params.iter().map(|param| param.name.as_str()).collect();
+        assert_eq!(names, ["id", "serial"], "{body}");
+    }
+}
