@@ -661,6 +661,8 @@ impl<'a> Analyzer<'a> {
                         self.report_invalid_column_literal(target_table, &column, value);
                         let nullable = self.is_column_nullable(target_table, &column);
                         self.collect_written_param(value, &col_type, &column, nullable);
+                        let sql_type = self.column_sql_type(target_table, &column);
+                        self.note_param_sql_type(value, sql_type.as_deref());
                     }
                 }
             }
@@ -696,6 +698,8 @@ impl<'a> Analyzer<'a> {
                         if let Some((col_name, col_type, nullable)) = effective_cols.get(i).and_then(|c| c.as_ref()) {
                             self.report_invalid_column_literal(table_name, col_name, expr);
                             self.collect_written_param(expr, col_type, col_name, *nullable);
+                            let sql_type = self.column_sql_type(table_name, col_name);
+                            self.note_param_sql_type(expr, sql_type.as_deref());
                         } else {
                             let ti = self.infer_expr_type(expr, &Scope { sources: Vec::new() });
                             let name = target_cols.get(i).cloned().or_else(|| expr_name(expr));
@@ -738,6 +742,8 @@ impl<'a> Analyzer<'a> {
                 }
                 for (expr, (col_name, col_type, nullable)) in targets {
                     self.collect_written_param(expr, col_type, col_name, *nullable);
+                    let sql_type = self.column_sql_type(table_name, col_name);
+                    self.note_param_sql_type(expr, sql_type.as_deref());
                 }
                 let _ = self.analyze_select(select)?;
             }
@@ -823,6 +829,8 @@ impl<'a> Analyzer<'a> {
                     self.report_invalid_column_literal(target_table, &column, value);
                     let nullable = self.is_column_nullable(target_table, &column);
                     self.collect_written_param(value, &col_type, &column, nullable);
+                    let sql_type = self.column_sql_type(target_table, &column);
+                    self.note_param_sql_type(value, sql_type.as_deref());
                 }
             }
         }

@@ -3,7 +3,8 @@
 //!
 //! The columns are those of PostgreSQL 19, with the type and `NOT NULL` flag `pg_attribute` reports
 //! (views report every column as nullable). `scythe-inspect`'s `system_catalog_live` test compares
-//! them with a running server; change them there first, never from memory.
+//! them with a running server. Do not edit `RELATIONS` by hand: its `regenerate_built_in_relations`
+//! test rewrites it.
 
 use std::sync::OnceLock;
 

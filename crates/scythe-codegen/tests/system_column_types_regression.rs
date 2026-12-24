@@ -158,3 +158,39 @@ fn readable_catalog_columns_generate_for_every_backend() {
         generated(&backend, select).unwrap_or_else(|err| panic!("{backend}: {err}"));
     }
 }
+
+#[test]
+fn an_internal_type_parameter_asks_for_a_cast() {
+    let cases = [
+        ("SELECT relname FROM pg_class WHERE oid = $1;", "$1::bigint::oid"),
+        ("SELECT pg_relation_size($1) AS size;", "$1::text::regclass"),
+        (
+            "SELECT proname FROM pg_proc WHERE oid = ANY($1);",
+            "$1::bigint[]::oid[]",
+        ),
+        ("SELECT relname FROM pg_class WHERE relkind = $1;", "$1::text"),
+    ];
+    for (select, cast) in cases {
+        let err = generated("rust-sqlx", select).expect_err(select);
+        assert_eq!(err.code, ErrorCode::UnresolvedType, "{select}: {err}");
+        assert!(err.message.ends_with(&format!("e.g. {cast}")), "{select}: {err}");
+        for backend in postgresql_backends() {
+            let fixed = select.replace("$1", cast);
+            generated(&backend, &fixed).unwrap_or_else(|err| panic!("{backend}: {fixed}: {err}"));
+        }
+    }
+}
+
+#[test]
+fn a_backend_that_decodes_oid_accepts_an_oid_parameter() {
+    for backend in DECODING_BACKENDS {
+        generated(backend, "SELECT relname FROM pg_class WHERE oid = $1;")
+            .unwrap_or_else(|err| panic!("{backend}: {err}"));
+    }
+}
+
+#[test]
+fn a_char_array_column_asks_for_a_cast() {
+    let err = generated("rust-sqlx", "SELECT proargmodes FROM pg_proc;").expect_err("proargmodes");
+    assert!(err.message.ends_with("e.g. proargmodes::text[]"), "{err}");
+}

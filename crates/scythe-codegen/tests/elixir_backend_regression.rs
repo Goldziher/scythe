@@ -139,6 +139,7 @@ fn one_param_query(param_neutral_type: &str) -> AnalyzedQuery {
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
     })
 }
@@ -215,6 +216,7 @@ fn many_param_query() -> AnalyzedQuery {
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
     })
 }
@@ -231,6 +233,7 @@ fn batch_query() -> AnalyzedQuery {
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
     })
 }
@@ -381,6 +384,7 @@ fn exqlite_query(command: QueryCommand) -> AnalyzedQuery {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             },
             AnalyzedParam {
                 name: "id".to_string(),
@@ -388,6 +392,7 @@ fn exqlite_query(command: QueryCommand) -> AnalyzedQuery {
                 nullable: false,
                 position: 2,
                 source_relation: None,
+                sql_type: None,
             },
         ];
     })

@@ -298,6 +298,7 @@ impl<'a> Analyzer<'a> {
                 self.next_nested_id = sub_analyzer.next_nested_id;
                 self.pending_nested.extend(sub_analyzer.pending_nested);
                 self.resolved_placeholders.extend(sub_analyzer.resolved_placeholders);
+                self.param_sql_types.extend(sub_analyzer.param_sql_types);
 
                 let alias_name = alias
                     .as_ref()
@@ -563,6 +564,13 @@ impl<'a> Analyzer<'a> {
             return Some(sql_type_to_neutral(&col.sql_type, self.catalog).into_owned());
         }
         None
+    }
+
+    /// The declared SQL type of a column.
+    pub(super) fn column_sql_type(&self, table_name: &str, col_name: &str) -> Option<String> {
+        let table = self.catalog.get_table(table_name)?;
+        let column = table.columns.iter().find(|c| c.name == col_name)?;
+        Some(column.sql_type.clone())
     }
 
     pub(super) fn is_column_nullable(&self, table_name: &str, col_name: &str) -> bool {

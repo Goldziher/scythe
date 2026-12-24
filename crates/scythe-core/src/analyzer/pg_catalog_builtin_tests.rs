@@ -231,3 +231,93 @@ fn other_dialects_do_not_get_the_postgresql_catalog() {
     let src = "-- @name Q\n-- @returns :many\nSELECT relname FROM pg_class";
     assert!(analyze(&cat, &parse_query(src).unwrap()).is_err());
 }
+
+#[test]
+fn every_system_function_argument_is_analyzed() {
+    for sql in [
+        "SELECT pg_get_serial_sequence('audit', a.nope) AS s FROM audit a",
+        "SELECT convert_to('x', a.nope) AS s FROM audit a",
+        "SELECT has_table_privilege('audit', a.nope) AS s FROM audit a",
+    ] {
+        let err = run(sql).expect_err(sql);
+        assert_eq!(err.code, crate::errors::ErrorCode::UnknownColumn, "{sql}");
+    }
+}
+
+#[test]
+fn a_strict_function_is_nullable_when_any_argument_is() {
+    let cat = Catalog::from_ddl(&["CREATE TABLE t (name TEXT NOT NULL, encoding TEXT, raw BYTEA NOT NULL);"]).unwrap();
+    let cases = [
+        ("SELECT convert_to(name, 'UTF8') AS v FROM t", false),
+        ("SELECT convert_to('x', encoding) AS v FROM t", true),
+        ("SELECT convert_from(raw, encoding) AS v FROM t", true),
+        ("SELECT convert_from(raw, 'UTF8') AS v FROM t", false),
+    ];
+    for (sql, nullable) in cases {
+        assert_eq!(analyzed(&cat, sql).columns[0].nullable, nullable, "{sql}");
+    }
+}
+
+#[test]
+fn current_schema_is_nullable() {
+    assert!(analyzed(&catalog(), "SELECT current_schema() AS s").columns[0].nullable);
+}
+
+#[test]
+fn an_ambiguous_argument_does_not_type_its_placeholder() {
+    let q = run("SELECT pg_size_pretty($1) AS s");
+    assert!(
+        q.as_ref().map_or(true, |q| q.params[0].neutral_type == "unknown"),
+        "{q:?}"
+    );
+    assert_eq!(param_types("SELECT pg_size_pretty($1::bigint) AS s"), ["int64"]);
+}
+
+fn param_sql_types(sql: &str) -> Vec<Option<String>> {
+    let cat = Catalog::from_ddl(&["CREATE TABLE t (id OID NOT NULL, kind TEXT NOT NULL, n INT NOT NULL);"]).unwrap();
+    analyzed(&cat, sql).params.into_iter().map(|p| p.sql_type).collect()
+}
+
+#[test]
+fn a_placeholder_the_server_types_as_an_internal_type_records_it() {
+    let cases = [
+        ("SELECT n FROM t WHERE id = $1", "oid"),
+        ("SELECT n FROM t WHERE $1 = id", "oid"),
+        ("SELECT n FROM t WHERE id IN ($1)", "oid"),
+        ("SELECT n FROM t WHERE id BETWEEN $1 AND 10", "oid"),
+        ("SELECT n FROM t WHERE id = ANY($1)", "oid[]"),
+        ("SELECT n FROM t WHERE id = coalesce($1, id)", "oid"),
+        ("UPDATE t SET id = $1", "oid"),
+        ("INSERT INTO t (id, kind, n) VALUES ($1, 'r', 1)", "oid"),
+        ("INSERT INTO t (id, kind, n) SELECT $1, 'r', 1", "oid"),
+        ("SELECT n FROM pg_class c, t WHERE c.relkind = $1", "\"char\""),
+        ("SELECT n FROM pg_class c, t WHERE c.oid = $1", "oid"),
+        ("SELECT pg_relation_size($1) AS s", "regclass"),
+        ("SELECT pg_get_functiondef($1) AS s", "oid"),
+        ("SELECT $1::regclass::text AS s", "regclass"),
+        ("SELECT n FROM t WHERE id = $1::oid", "oid"),
+    ];
+    for (sql, sql_type) in cases {
+        assert_eq!(param_sql_types(sql), [Some(sql_type.to_string())], "{sql}");
+    }
+}
+
+#[test]
+fn a_placeholder_cast_to_an_ordinary_type_records_nothing() {
+    for sql in [
+        "SELECT n FROM t WHERE id = $1::bigint::oid",
+        "SELECT pg_relation_size($1::text::regclass) AS s",
+        "SELECT n FROM t WHERE id = $1::bigint",
+        "SELECT n FROM t WHERE n = $1",
+        "SELECT sha256($1) AS s",
+    ] {
+        assert_eq!(param_sql_types(sql), [None], "{sql}");
+    }
+}
+
+#[test]
+fn a_declared_function_argument_records_its_internal_type() {
+    let cat = Catalog::from_ddl(&["CREATE FUNCTION f(r regclass) RETURNS INT LANGUAGE sql AS 'SELECT 1';"]).unwrap();
+    let q = analyzed(&cat, "SELECT f($1) AS v");
+    assert_eq!(q.params[0].sql_type.as_deref(), Some("regclass"));
+}

@@ -768,6 +768,7 @@ mod tests {
             nullable: true,
             position,
             source_relation: None,
+            sql_type: None,
         }
     }
 

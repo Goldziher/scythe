@@ -341,6 +341,12 @@ pub struct AnalyzedParam {
     /// serialized `AnalyzedQuery`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub source_relation: Option<String>,
+    /// The PostgreSQL type the server gives this parameter when it is one no driver binds as
+    /// `neutral_type` (`oid`, `regclass`, `"char"`, their arrays, ...), so codegen can ask for a
+    /// cast. `None` otherwise, and omitted from the serialized form then, which leaves existing
+    /// content hashes unchanged.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub sql_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -723,6 +729,9 @@ pub(super) struct Analyzer<'a> {
     /// `NOT NULL` column, which no other use of the placeholder can make
     /// nullable.
     pub(super) requires_value: bool,
+    /// The internal PostgreSQL type the server gives a parameter, by position. See
+    /// [`AnalyzedParam::sql_type`].
+    pub(super) param_sql_types: AHashMap<i64, String>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -745,6 +754,7 @@ impl<'a> Analyzer<'a> {
             param_type_overrides: AHashMap::new(),
             outer_scopes: Vec::new(),
             requires_value: false,
+            param_sql_types: AHashMap::new(),
         }
     }
 

@@ -10,11 +10,11 @@
 //! that fails when the row is read, so it is an error that asks for a cast.
 
 use scythe_backend::manifest::BackendManifest;
-use scythe_core::analyzer::AnalyzedColumn;
+use scythe_core::analyzer::{AnalyzedColumn, AnalyzedParam};
 use scythe_core::errors::{ErrorCode, ScytheError};
 
 /// The internal types and the cast that gives each a type every driver reads.
-const SYSTEM_TYPES: [(&str, &str); 21] = [
+const SYSTEM_TYPES: [(&str, &str); 22] = [
     ("oid", "::bigint"),
     ("xid", "::text::bigint"),
     ("xid8", "::text::bigint"),
@@ -30,6 +30,7 @@ const SYSTEM_TYPES: [(&str, &str); 21] = [
     ("regrole", "::bigint"),
     ("regcollation", "::bigint"),
     ("\"char\"", "::text"),
+    ("\"char\"[]", "::text[]"),
     ("pg_node_tree", "::text"),
     ("aclitem[]", "::text[]"),
     ("anyarray", "::text"),
@@ -76,10 +77,7 @@ pub(crate) fn reject_undecodable(column: &AnalyzedColumn, manifest: &BackendMani
         return Ok(());
     };
     let backend = manifest.backend.name.as_str();
-    let decoded = DECODED_BY
-        .iter()
-        .any(|(name, types)| *name == backend && types.contains(&sql_type));
-    if decoded {
+    if is_decoded(backend, sql_type) {
         return Ok(());
     }
     Err(ScytheError::new(
@@ -90,6 +88,45 @@ pub(crate) fn reject_undecodable(column: &AnalyzedColumn, manifest: &BackendMani
             name = column.name,
         ),
     ))
+}
+
+/// An error when the server types `param` as an internal type that the backend of `manifest`
+/// does not bind as its neutral type.
+pub(crate) fn reject_unbindable(param: &AnalyzedParam, manifest: &BackendManifest) -> Result<(), ScytheError> {
+    let Some(sql_type) = param.sql_type.as_deref() else {
+        return Ok(());
+    };
+    let backend = manifest.backend.name.as_str();
+    if is_decoded(backend, sql_type) {
+        return Ok(());
+    }
+    Err(ScytheError::new(
+        ErrorCode::UnresolvedType,
+        format!(
+            "parameter \"{name}\" has the PostgreSQL internal type {sql_type}, which the {backend} backend cannot \
+             bind: cast it in the query, e.g. {hint}",
+            name = param.name,
+            hint = parameter_cast(param.position, sql_type),
+        ),
+    ))
+}
+
+/// The cast that makes the server read parameter `position` as a type every driver binds.
+fn parameter_cast(position: i64, sql_type: &str) -> String {
+    let (element, array) = sql_type
+        .strip_suffix("[]")
+        .map_or((sql_type, ""), |element| (element, "[]"));
+    match element {
+        "\"char\"" => format!("${position}::text{array}"),
+        "oid" => format!("${position}::bigint{array}::oid{array}"),
+        _ => format!("${position}::text{array}::{sql_type}"),
+    }
+}
+
+fn is_decoded(backend: &str, sql_type: &str) -> bool {
+    DECODED_BY
+        .iter()
+        .any(|(name, types)| *name == backend && types.contains(&sql_type))
 }
 
 #[cfg(test)]

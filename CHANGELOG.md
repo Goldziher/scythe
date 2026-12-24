@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `oid` and `reg*` types map to `int64`. As with system columns, selecting a value of an internal catalog type
   (`oid`, `reg*`, `"char"`, `pg_node_tree`, `aclitem[]`, `oid[]`, `oidvector`, `int2vector`) is an error that names
   the cast to add, unless the backend decodes it.
+- A `$n` parameter that PostgreSQL types as `oid`, `reg*`, `"char"` or an array of one is likewise an error naming the
+  cast (`$1::bigint::oid`, `$1::text::regclass`), including for your own `oid` columns and system columns.
+- `AnalyzedParam` has a new `sql_type` field carrying that type. Code that builds the struct field by field has to set
+  it (`sql_type: None`).
+
+### Fixed
+
+- A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
 
 ## [0.22.2] - 2026-12-18
 

@@ -6,7 +6,7 @@
 
 #![cfg(feature = "live-tests")]
 
-use scythe_core::analyzer::{sql_type_to_neutral, system_functions};
+use scythe_core::analyzer::{SystemFunctionNullability, sql_type_to_neutral, system_functions};
 use scythe_core::catalog::{Catalog, system_relation_names};
 use tokio_postgres::{Client, NoTls};
 
@@ -15,6 +15,11 @@ const EXACT_SINCE: i32 = 18;
 
 /// Columns older servers report as `integer` where current ones use `smallint`.
 const NARROWED_COLUMNS: [&str; 4] = ["attinhcount", "attndims", "attstattarget", "coninhcount"];
+
+/// Where the generated relations start and end in `pg_catalog.rs`.
+const RELATIONS_START: &str = "const RELATIONS: &[(&str, &str)] = &[\n";
+const RELATIONS_END: &str = "];\n\nfn parse_columns";
+const LINE_WIDTH: usize = 100;
 
 async fn connect() -> (Client, i32) {
     let url = std::env::var("SCYTHE_TEST_DATABASE_URL").expect(
@@ -36,6 +41,30 @@ fn unqualified_type(server_type: &str) -> &str {
     server_type.strip_prefix("information_schema.").unwrap_or(server_type)
 }
 
+/// The `(name, type, nullable)` of each column of `relation`, in order.
+async fn server_columns(client: &Client, relation: &str) -> Vec<(String, String, bool)> {
+    let (schema, name) = relation.split_once('.').expect("qualified name");
+    let rows = client
+        .query(
+            "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull
+             FROM pg_catalog.pg_attribute a
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.attisdropped
+             ORDER BY a.attnum",
+            &[&schema, &name],
+        )
+        .await
+        .expect("read columns");
+    rows.iter()
+        .map(|row| {
+            let sql_type: String = row.get(1);
+            let not_null: bool = row.get(2);
+            (row.get(0), unqualified_type(&sql_type).to_string(), !not_null)
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn built_in_relations_match_the_server() {
     let (client, major) = connect().await;
@@ -44,27 +73,7 @@ async fn built_in_relations_match_the_server() {
     let mut compared = 0;
 
     for relation in system_relation_names() {
-        let (schema, name) = relation.split_once('.').expect("qualified name");
-        let rows = client
-            .query(
-                "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull
-                 FROM pg_catalog.pg_attribute a
-                 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                 WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.attisdropped
-                 ORDER BY a.attnum",
-                &[&schema, &name],
-            )
-            .await
-            .expect("read columns");
-        let server: Vec<(String, String, bool)> = rows
-            .iter()
-            .map(|row| {
-                let sql_type: String = row.get(1);
-                let not_null: bool = row.get(2);
-                (row.get(0), unqualified_type(&sql_type).to_string(), !not_null)
-            })
-            .collect();
+        let server = server_columns(&client, relation).await;
         assert!(!server.is_empty(), "{relation} does not exist on PostgreSQL {major}");
 
         let built_in = &catalog.get_table(relation).expect("listed relation").columns;
@@ -111,7 +120,8 @@ async fn built_in_function_signatures_match_the_server() {
                 "SELECT format_type(p.prorettype, NULL),
                         ARRAY(SELECT format_type(t.type, NULL)
                               FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS t(type, position)
-                              ORDER BY t.position)
+                              ORDER BY t.position),
+                        p.proisstrict
                  FROM pg_catalog.pg_proc p
                  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
                  WHERE n.nspname = 'pg_catalog' AND p.proname = $1::text",
@@ -123,18 +133,24 @@ async fn built_in_function_signatures_match_the_server() {
         if rows.is_empty() && major < EXACT_SINCE {
             continue;
         }
-        let matches = rows.iter().any(|row| {
+        let matching = rows.iter().find(|row| {
             let returns: String = row.get(0);
             let args: Vec<String> = row.get(1);
             returns == function.returns
                 && args.len() >= function.args.len()
                 && function.args.iter().zip(&args).all(|(ours, theirs)| {
-                    // `to_reg*` took `cstring` before PostgreSQL 14.
-                    let theirs = if theirs == "cstring" { "text" } else { theirs };
-                    *ours == "unknown" || sql_type_to_neutral(theirs, &catalog) == *ours
+                    // A `name` or (before PostgreSQL 14) `cstring` overload takes text.
+                    let text_like = *ours == "text" && sql_type_to_neutral(theirs, &catalog) == "string"
+                        || *ours == "text" && theirs == "cstring";
+                    *ours == "unknown" || theirs == ours || text_like
                 })
         });
-        if !matches {
+        if let Some(row) = matching {
+            let strict: bool = row.get(2);
+            if function.nullability == SystemFunctionNullability::Strict && !strict {
+                mismatches.push(format!("{} is not strict on the server", function.name));
+            }
+        } else {
             let server: Vec<(String, Vec<String>)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
             mismatches.push(format!(
                 "{}{:?} -> {}: server {server:?}",
@@ -144,4 +160,83 @@ async fn built_in_function_signatures_match_the_server() {
     }
 
     assert!(mismatches.is_empty(), "PostgreSQL {major}:\n{}", mismatches.join("\n"));
+}
+
+/// Every function declared never to return NULL, called where it could: with no schema on the
+/// search path and with a NULL argument.
+#[tokio::test]
+async fn functions_declared_never_null_return_a_value() {
+    let (client, _) = connect().await;
+    client
+        .batch_execute("SET search_path = ''")
+        .await
+        .expect("empty search path");
+    let mut checked = 0;
+
+    for function in system_functions() {
+        if function.nullability != SystemFunctionNullability::Never {
+            continue;
+        }
+        let call = match function.name {
+            "current_user" | "session_user" => function.name.to_string(),
+            name => format!("{name}({})", vec!["NULL"; function.args.len()].join(", ")),
+        };
+        let row = client
+            .query_one(&format!("SELECT {call} IS NULL"), &[])
+            .await
+            .unwrap_or_else(|err| panic!("{call}: {err}"));
+        assert!(!row.get::<_, bool>(0), "{call} returned NULL");
+        checked += 1;
+    }
+
+    assert!(checked > 0, "no function checked");
+}
+
+/// Rewrite the relation columns of `scythe-core`'s `pg_catalog.rs` from the server. Add a relation
+/// there with an empty column string, then run this against the newest PostgreSQL:
+///
+/// `cargo test -p scythe-inspect --features live-tests --test system_catalog_live -- --ignored`
+#[tokio::test]
+#[ignore = "writes a source file"]
+async fn regenerate_built_in_relations() {
+    let (client, major) = connect().await;
+    assert!(
+        major >= EXACT_SINCE,
+        "generate from PostgreSQL {EXACT_SINCE} or newer, not {major}"
+    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../scythe-core/src/catalog/pg_catalog.rs");
+    let source = std::fs::read_to_string(path).expect("read pg_catalog.rs");
+    let (head, rest) = source.split_once(RELATIONS_START).expect("start of RELATIONS");
+    let (_, tail) = rest.split_once(RELATIONS_END).expect("end of RELATIONS");
+
+    let mut relations = String::new();
+    for relation in system_relation_names() {
+        let columns = server_columns(&client, relation).await;
+        assert!(!columns.is_empty(), "{relation} does not exist");
+        let pieces: Vec<String> = columns
+            .iter()
+            .map(|(name, sql_type, nullable)| {
+                let marker = if *nullable { "?" } else { "" };
+                format!("{name} {}{marker}", sql_type.replace('"', "\\\""))
+            })
+            .collect();
+        let mut lines = vec![String::new()];
+        for (index, piece) in pieces.iter().enumerate() {
+            let piece = if index + 1 < pieces.len() {
+                format!("{piece}, ")
+            } else {
+                piece.clone()
+            };
+            if lines.last().is_some_and(|line| line.len() + piece.len() > LINE_WIDTH) {
+                lines.push(String::new());
+            }
+            lines.last_mut().expect("at least one line").push_str(&piece);
+        }
+        let spec = lines.join("\\\n         ");
+        relations.push_str(&format!(
+            "    (\n        \"{relation}\",\n        \"{spec}\",\n    ),\n"
+        ));
+    }
+
+    std::fs::write(path, format!("{head}{RELATIONS_START}{relations}{RELATIONS_END}{tail}")).expect("write");
 }

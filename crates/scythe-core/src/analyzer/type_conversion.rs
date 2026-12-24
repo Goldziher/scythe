@@ -240,6 +240,13 @@ pub(super) fn is_object_identifier_type(sql_type: &str) -> bool {
     )
 }
 
+/// Whether PostgreSQL types a parameter of `sql_type` as something no driver binds as its neutral
+/// type: an object identifier, `"char"`, or an array of either.
+pub(super) fn is_internal_param_type(sql_type: &str) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    element == "\"char\"" || is_object_identifier_type(element)
+}
+
 /// Resolve a width-bearing `BIT(n)` string (as produced by `normalize_data_type`,
 /// which preserves the width precisely because `strip_precision` cannot: the
 /// parens in a stringified `"bigint(20) unsigned"`-style suffix are not trailing,
