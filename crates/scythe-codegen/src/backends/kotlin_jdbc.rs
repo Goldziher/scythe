@@ -1047,6 +1047,7 @@ impl CodegenBackend for KotlinJdbcBackend {
         let _ = writeln!(out, "enum class {}(val value: String) {{", type_name);
         for (i, value) in enum_info.values.iter().enumerate() {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let sep = if i + 1 < enum_info.values.len() { "," } else { ";" };
             let _ = writeln!(out, "    {}(\"{}\"){}", variant, value, sep);
         }

@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=rust-tokio-postgres engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=rust-tokio-postgres engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 #![allow(dead_code, unused_imports, clippy::needless_question_mark, clippy::redundant_closure)]
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -230,6 +230,75 @@ pub async fn encode_status_list(
         .query_one(r#"SELECT to_jsonb($1::user_status[])::text AS encoded"#, &[&p1])
         .await?;
     Ok(EncodeStatusListRow::from_row(&row))
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodeNullableBigintListRow {
+    pub encoded: Option<String>,
+}
+
+impl EncodeNullableBigintListRow {
+    pub fn from_row(row: &tokio_postgres::Row) -> Self {
+        Self {
+            encoded: row.get("encoded"),
+        }
+    }
+}
+
+pub async fn encode_nullable_bigint_list(
+    client: &(impl tokio_postgres::GenericClient + Sync),
+    p1: &[Option<i64>],
+) -> Result<EncodeNullableBigintListRow, tokio_postgres::Error> {
+    let row = client
+        .query_one(r#"SELECT to_jsonb($1::bigint[])::text AS encoded"#, &[&p1])
+        .await?;
+    Ok(EncodeNullableBigintListRow::from_row(&row))
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodeNullableTextListRow {
+    pub encoded: Option<String>,
+}
+
+impl EncodeNullableTextListRow {
+    pub fn from_row(row: &tokio_postgres::Row) -> Self {
+        Self {
+            encoded: row.get("encoded"),
+        }
+    }
+}
+
+pub async fn encode_nullable_text_list(
+    client: &(impl tokio_postgres::GenericClient + Sync),
+    p1: &[Option<String>],
+) -> Result<EncodeNullableTextListRow, tokio_postgres::Error> {
+    let row = client
+        .query_one(r#"SELECT to_jsonb($1::text[])::text AS encoded"#, &[&p1])
+        .await?;
+    Ok(EncodeNullableTextListRow::from_row(&row))
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodeNullableStatusListRow {
+    pub encoded: Option<String>,
+}
+
+impl EncodeNullableStatusListRow {
+    pub fn from_row(row: &tokio_postgres::Row) -> Self {
+        Self {
+            encoded: row.get("encoded"),
+        }
+    }
+}
+
+pub async fn encode_nullable_status_list(
+    client: &(impl tokio_postgres::GenericClient + Sync),
+    p1: &[Option<UserStatus>],
+) -> Result<EncodeNullableStatusListRow, tokio_postgres::Error> {
+    let row = client
+        .query_one(r#"SELECT to_jsonb($1::user_status[])::text AS encoded"#, &[&p1])
+        .await?;
+    Ok(EncodeNullableStatusListRow::from_row(&row))
 }
 
 #[derive(Debug, Clone)]

@@ -201,6 +201,10 @@ assert.(texts.encoded == ~S(["a\"b", "c\\d", "e,f", "{g}", "NULL", "", " h ", nu
 assert.(uuids.encoded == ~S(["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]), "ListParams", "uuid[]: #{uuids.encoded}")
 {:ok, statuses} = Queries.encode_status_list(conn, ["active", "banned"])
 assert.(statuses.encoded == ~S(["active", "banned"]), "ListParams", "enum[]: #{statuses.encoded}")
+{:ok, nullable_statuses} = Queries.encode_nullable_status_list(conn, ["active", nil])
+{:ok, nullable_bigints} = Queries.encode_nullable_bigint_list(conn, [1, nil])
+nullables = nullable_statuses.encoded <> nullable_bigints.encoded
+assert.(nullables == ~S(["active", null][1, null]), "ListParams", "NULL elements: #{nullables}")
 pass.("ListParams", "ListParams")
 
 # Test: DeleteUser (delete orders first due to FK)

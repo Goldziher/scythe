@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=typescript-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:9545f1b3c5f904fe
+// scythe:provenance v=0.22.2 backend=typescript-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:9545f1b3c5f904fe
 import type { PoolClient } from "pg";
 import { z } from "zod";
 
@@ -171,6 +171,75 @@ export async function encodeStatusList(
 	const row = rows[0];
 	if (row === undefined) {
 		throw new Error("no row found for query: EncodeStatusList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableBigintList queries. */
+export const EncodeNullableBigintListRowSchema = z.object({
+	encoded: z.string().nullable(),
+});
+
+export type EncodeNullableBigintListRow = z.infer<typeof EncodeNullableBigintListRowSchema>;
+
+/** Fetch a single EncodeNullableBigintListRow. */
+export async function encodeNullableBigintList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<string | null>,
+): Promise<EncodeNullableBigintListRow> {
+	const { rows } = await client.query<EncodeNullableBigintListRow>(
+		`SELECT to_jsonb($1::bigint[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableBigintList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableTextList queries. */
+export const EncodeNullableTextListRowSchema = z.object({
+	encoded: z.string().nullable(),
+});
+
+export type EncodeNullableTextListRow = z.infer<typeof EncodeNullableTextListRowSchema>;
+
+/** Fetch a single EncodeNullableTextListRow. */
+export async function encodeNullableTextList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<string | null>,
+): Promise<EncodeNullableTextListRow> {
+	const { rows } = await client.query<EncodeNullableTextListRow>(
+		`SELECT to_jsonb($1::text[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableTextList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableStatusList queries. */
+export const EncodeNullableStatusListRowSchema = z.object({
+	encoded: z.string().nullable(),
+});
+
+export type EncodeNullableStatusListRow = z.infer<typeof EncodeNullableStatusListRowSchema>;
+
+/** Fetch a single EncodeNullableStatusListRow. */
+export async function encodeNullableStatusList(
+	client: Pick<PoolClient, "query">,
+	p1: ReadonlyArray<UserStatus | null>,
+): Promise<EncodeNullableStatusListRow> {
+	const { rows } = await client.query<EncodeNullableStatusListRow>(
+		`SELECT to_jsonb($1::user_status[])::text AS encoded`,
+		[p1],
+	);
+	const row = rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableStatusList");
 	}
 	return row;
 }

@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# scythe:provenance v=0.22.2 backend=ruby-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+# scythe:provenance v=0.22.2 backend=ruby-pg engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 
 require "bigdecimal/util"
 require "json"
@@ -72,6 +72,36 @@ module Queries
     raise RecordNotFound, "encode_status_list: no row found" if result.ntuples.zero?
     row = result[0]
     EncodeStatusListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeNullableBigintListRow = Data.define(:encoded)
+
+
+  def self.encode_nullable_bigint_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::bigint[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_nullable_bigint_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeNullableBigintListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeNullableTextListRow = Data.define(:encoded)
+
+
+  def self.encode_nullable_text_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::text[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_nullable_text_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeNullableTextListRow.new(encoded: row["encoded"]&.then { |v| v })
+  end
+
+  EncodeNullableStatusListRow = Data.define(:encoded)
+
+
+  def self.encode_nullable_status_list(conn, p1)
+    result = conn.exec_params("SELECT to_jsonb($1::user_status[])::text AS encoded", [p1 && PG::TextEncoder::Array.new.encode(p1)])
+    raise RecordNotFound, "encode_nullable_status_list: no row found" if result.ntuples.zero?
+    row = result[0]
+    EncodeNullableStatusListRow.new(encoded: row["encoded"]&.then { |v| v })
   end
 
   CreateOrderRow = Data.define(:id, :user_id, :total, :notes, :created_at)

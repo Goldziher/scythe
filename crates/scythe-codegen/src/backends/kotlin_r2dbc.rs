@@ -251,6 +251,18 @@ fn r2dbc_col_read_expr(col: &ResolvedColumn, manifest: &BackendManifest) -> Stri
         );
     }
     if let Some(element) = jvm_common::array_element_neutral_type(&col.neutral_type) {
+        // ~keep A two-dimensional column: the driver has no class for an array of lists.
+        let element = scythe_core::analyzer::strip_nullable(element).unwrap_or(element);
+        if let Some(inner) = jvm_common::array_element_neutral_type(element) {
+            let inner = scythe_core::analyzer::strip_nullable(inner).unwrap_or(inner);
+            let inner_type = resolve_type(inner, manifest, false)
+                .map(|t| t.into_owned())
+                .unwrap_or_else(|_| "Any".to_string());
+            return format!(
+                "row.get(\"{}\", Array<Array<{inner_type}>>::class.java).map {{ it.toList() }}",
+                col.name
+            );
+        }
         let element_type = resolve_type(element, manifest, false)
             .map(|t| t.into_owned())
             .unwrap_or_else(|_| "Any".to_string());
@@ -285,7 +297,7 @@ fn r2dbc_col_read_expr(col: &ResolvedColumn, manifest: &BackendManifest) -> Stri
 /// a parameter field.
 fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
     if let Some(element) = list_params::element_type(&param.neutral_type) {
-        r2dbc_array_expr(receiver, element, param.nullable)
+        r2dbc_array_expr(receiver, element, param)
     } else if param.neutral_type.starts_with("enum::") {
         format!("{receiver}.value")
     } else if param.neutral_type.starts_with("composite::") {
@@ -296,14 +308,23 @@ fn r2dbc_bind_expr_for(receiver: &str, param: &ResolvedParam) -> String {
 }
 
 /// The array an R2DBC driver binds for a list: it has no codec for `List`.
-fn r2dbc_array_expr(receiver: &str, element: &str, nullable: bool) -> String {
-    let call = if nullable { "?." } else { "." };
+fn r2dbc_array_expr(receiver: &str, element: &str, param: &ResolvedParam) -> String {
+    let call = if param.nullable { "?." } else { "." };
+    let nullable_elements = list_params::elements_nullable(&param.neutral_type);
     let convert = if element.starts_with("enum::") {
-        Some("it.value")
+        Some(if nullable_elements { "it?.value" } else { "it.value" })
     } else if element.starts_with("composite::") {
-        Some("it.toPgText()")
+        Some(if nullable_elements {
+            "it?.toPgText()"
+        } else {
+            "it.toPgText()"
+        })
     } else if element == "bytes" {
-        Some(r#""\\x" + it.joinToString("") { byte -> "%02x".format(byte) }"#)
+        Some(if nullable_elements {
+            r#"it?.let { bytes -> "\\x" + bytes.joinToString("") { byte -> "%02x".format(byte) } }"#
+        } else {
+            r#""\\x" + it.joinToString("") { byte -> "%02x".format(byte) }"#
+        })
     } else {
         None
     };
@@ -900,6 +921,7 @@ impl CodegenBackend for KotlinR2dbcBackend {
         let _ = writeln!(out, "enum class {}(val value: String) {{", type_name);
         for (i, value) in enum_info.values.iter().enumerate() {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let sep = if i + 1 < enum_info.values.len() { "," } else { ";" };
             let _ = writeln!(out, "    {}(\"{}\"){}", variant, value, sep);
         }

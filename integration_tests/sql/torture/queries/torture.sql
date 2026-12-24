@@ -21,3 +21,36 @@ RETURNING "widgetId", scheduled_at;
 -- @name DeleteWidget
 -- @returns :exec_rows
 DELETE FROM "torture_widgets" WHERE "widgetId" = $1;
+
+-- @name InsertLists
+-- @returns :exec
+INSERT INTO torture_lists (colors, moods, blobs, ints, bigints, floats, flags, words, ids, amounts, days, times, instants)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13);
+
+-- @name InsertOtherLists
+-- @returns :exec
+INSERT INTO torture_lists (matrix, spans, hosts) VALUES ($1, $2, $3);
+
+-- @name SelectLists
+-- @returns :many
+SELECT id, color, colors, moods, addresses, ints, words, matrix FROM torture_lists ORDER BY id;
+
+-- @name ListsByColor
+-- @returns :many
+SELECT id FROM torture_lists WHERE color = $1;
+
+-- @name ListsByColors
+-- @returns :many
+SELECT id FROM torture_lists WHERE color = ANY($1);
+
+-- @name ListsBySpans
+-- @returns :many
+SELECT id FROM torture_lists WHERE span = ANY($1);
+
+-- @name ListsByHosts
+-- @returns :many
+SELECT id FROM torture_lists WHERE host = ANY($1);
+
+-- @name InsertListsBatch
+-- @returns :batch
+INSERT INTO torture_lists (colors, ints, words) VALUES ($1, $2, $3);

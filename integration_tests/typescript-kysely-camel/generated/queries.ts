@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=typescript-kysely engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:583c64ec9fd30328 options=opt1:304531517b9a94ef
+// scythe:provenance v=0.22.2 backend=typescript-kysely engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:b8f7b752270e69e5 options=opt1:304531517b9a94ef
 // scythe: this file was generated with field_case = "camelCase".
 // Kysely does not remap rows -- register CamelCasePlugin on your Kysely
 // instance or every field below reads back undefined at runtime:
@@ -142,6 +142,60 @@ export async function encodeStatusList(
 	const row = result.rows[0];
 	if (row === undefined) {
 		throw new Error("no row found for query: EncodeStatusList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableBigintList queries. */
+export interface EncodeNullableBigintListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableBigintListRow. */
+export async function encodeNullableBigintList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<number | null>,
+): Promise<EncodeNullableBigintListRow> {
+	const result = await sql<EncodeNullableBigintListRow>`SELECT to_jsonb(${p1}::bigint[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableBigintList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableTextList queries. */
+export interface EncodeNullableTextListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableTextListRow. */
+export async function encodeNullableTextList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<string | null>,
+): Promise<EncodeNullableTextListRow> {
+	const result = await sql<EncodeNullableTextListRow>`SELECT to_jsonb(${p1}::text[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableTextList");
+	}
+	return row;
+}
+
+/** Row type for EncodeNullableStatusList queries. */
+export interface EncodeNullableStatusListRow {
+	encoded: string | null;
+}
+
+/** Fetch a single EncodeNullableStatusListRow. */
+export async function encodeNullableStatusList(
+	db: QueryExecutorProvider,
+	p1: ReadonlyArray<UserStatus | null>,
+): Promise<EncodeNullableStatusListRow> {
+	const result = await sql<EncodeNullableStatusListRow>`SELECT to_jsonb(${p1}::user_status[])::text AS encoded`.execute(db);
+	const row = result.rows[0];
+	if (row === undefined) {
+		throw new Error("no row found for query: EncodeNullableStatusList");
 	}
 	return row;
 }

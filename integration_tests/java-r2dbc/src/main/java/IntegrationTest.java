@@ -408,6 +408,12 @@ public class IntegrationTest {
                 fail(name, "list did not round-trip: " + bigints + " " + texts + " " + uuids + " " + statuses);
                 return;
             }
+            var nullables = Queries.encodeNullableStatusList(cf, java.util.Arrays.asList(UserStatus.ACTIVE, null)).block().encoded()
+                + Queries.encodeNullableBigintList(cf, java.util.Arrays.asList(1L, null)).block().encoded();
+            if (!"[\"active\", null][1, null]".equals(nullables)) {
+                fail(name, "NULL elements: " + nullables);
+                return;
+            }
             pass(name);
         } catch (Exception e) {
             fail(name, e);

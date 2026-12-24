@@ -1,5 +1,5 @@
 <?php
-// scythe:provenance v=0.22.2 backend=php-amphp engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=php-amphp engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 
 declare(strict_types=1);
 
@@ -207,6 +207,42 @@ readonly class EncodeUuidListRow {
 }
 
 readonly class EncodeStatusListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableBigintListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableTextListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableStatusListRow {
     public function __construct(
         public ?string $encoded,
     ) {}
@@ -597,6 +633,48 @@ final class Queries {
             return EncodeStatusListRow::fromRow($row);
         }
         throw new RecordNotFoundException('encodeStatusList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<?int> $p1
+     * @return EncodeNullableBigintListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableBigintList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeNullableBigintListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::bigint[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeNullableBigintListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeNullableBigintList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<?string> $p1
+     * @return EncodeNullableTextListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableTextList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeNullableTextListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::text[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeNullableTextListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeNullableTextList: no row found');
+    }
+
+    /**
+     * @param \Amp\Sql\SqlExecutor $pool
+     * @param array<?UserStatus> $p1
+     * @return EncodeNullableStatusListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableStatusList(\Amp\Sql\SqlExecutor $pool, array $p1): EncodeNullableStatusListRow {
+        $result = $pool->prepare('SELECT to_jsonb(?::user_status[])::text AS encoded')->execute([$p1]);
+        foreach ($result as $row) {
+            return EncodeNullableStatusListRow::fromRow($row);
+        }
+        throw new RecordNotFoundException('encodeNullableStatusList: no row found');
     }
 
     /**

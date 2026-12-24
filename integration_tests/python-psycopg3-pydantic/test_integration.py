@@ -28,6 +28,8 @@ from generated.queries import (
     get_user_by_id,
     list_active_users,
     encode_bigint_list,
+    encode_nullable_bigint_list,
+    encode_nullable_status_list,
     encode_status_list,
     encode_text_list,
     encode_uuid_list,
@@ -230,6 +232,10 @@ async def test_list_params(conn) -> None:
     assert uuids.encoded == '["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]', uuids.encoded
     encoded_statuses = await encode_status_list(conn, p1=statuses)
     assert encoded_statuses.encoded == '["active", "banned"]', encoded_statuses.encoded
+    nullable_statuses = await encode_nullable_status_list(conn, p1=[UserStatus.ACTIVE, None])
+    nullable_bigints = await encode_nullable_bigint_list(conn, p1=[1, None])
+    nullables = f"{nullable_statuses.encoded}{nullable_bigints.encoded}"
+    assert nullables == '["active", null][1, null]', nullables
     await conn.commit()
     print("PASS: ListParams")
 

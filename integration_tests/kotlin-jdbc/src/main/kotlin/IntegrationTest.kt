@@ -364,6 +364,12 @@ fun testListParams(conn: java.sql.Connection) {
             fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
             return
         }
+        val nullables = encodeNullableStatusList(conn, listOf(UserStatus.ACTIVE, null)).encoded +
+            encodeNullableBigintList(conn, listOf(1L, null)).encoded
+        if (nullables != "[\"active\", null][1, null]") {
+            fail(name, "NULL elements: $nullables")
+            return
+        }
         pass(name)
     } catch (e: Exception) {
         fail(name, e)

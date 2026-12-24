@@ -17,6 +17,8 @@ import {
 	deleteUser,
 	getUserProfile,
 	encodeBigintList,
+	encodeNullableBigintList,
+	encodeNullableStatusList,
 	encodeStatusList,
 	encodeTextList,
 	encodeUuidList,
@@ -453,6 +455,8 @@ async function main(): Promise<void> {
 				'["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]',
 			],
 			[await encodeStatusList(db, [...statuses]), '["active", "banned"]'],
+			[await encodeNullableStatusList(db, [statuses[0] ?? null, null]), '["active", null]'],
+			[await encodeNullableBigintList(db, [null]), "[null]"],
 		];
 		for (const [row, expected] of listCases) {
 			assert(row?.encoded === expected, "ListParams", `expected ${expected}, got ${row?.encoded}`);

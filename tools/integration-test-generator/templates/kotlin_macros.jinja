@@ -391,6 +391,12 @@ fun testListParams() {
             fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
             return
         }
+        val nullables = encodeNullableStatusList(listOf(UserStatus.ACTIVE, null)).encoded +
+            encodeNullableBigintList(listOf(1L, null)).encoded
+        if (nullables != "[\"active\", null][1, null]") {
+            fail(name, "NULL elements: $nullables")
+            return
+        }
         pass(name)
     } catch (e: Exception) {
         fail(name, e)
@@ -665,6 +671,12 @@ suspend fun testListParams(cf: ConnectionFactory) {
             statuses != "[\"active\", \"banned\"]"
         ) {
             fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
+            return
+        }
+        val nullables = encodeNullableStatusList(cf, listOf(UserStatus.ACTIVE, null)).encoded +
+            encodeNullableBigintList(cf, listOf(1L, null)).encoded
+        if (nullables != "[\"active\", null][1, null]") {
+            fail(name, "NULL elements: $nullables")
             return
         }
         pass(name)
@@ -1126,6 +1138,12 @@ fun testListParams(conn: java.sql.Connection) {
             statuses != "[\"active\", \"banned\"]"
         ) {
             fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
+            return
+        }
+        val nullables = encodeNullableStatusList(conn, listOf(UserStatus.ACTIVE, null)).encoded +
+            encodeNullableBigintList(conn, listOf(1L, null)).encoded
+        if (nullables != "[\"active\", null][1, null]") {
+            fail(name, "NULL elements: $nullables")
             return
         }
         pass(name)

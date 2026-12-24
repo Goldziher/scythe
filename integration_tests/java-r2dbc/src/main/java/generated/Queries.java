@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=java-r2dbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=java-r2dbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 package generated;
 
 import io.r2dbc.spi.ConnectionFactory;
@@ -57,6 +57,18 @@ public record EncodeUuidListRow(
 ) {}
 
 public record EncodeStatusListRow(
+    @Nullable String encoded
+) {}
+
+public record EncodeNullableBigintListRow(
+    @Nullable String encoded
+) {}
+
+public record EncodeNullableTextListRow(
+    @Nullable String encoded
+) {}
+
+public record EncodeNullableStatusListRow(
     @Nullable String encoded
 ) {}
 
@@ -339,6 +351,57 @@ public static Mono<EncodeStatusListRow> encodeStatusList(ConnectionFactory cf, @
                         row.get("encoded", String.class)
                     ))))
                 .switchIfEmpty(Mono.error(new java.util.NoSuchElementException("encodeStatusList: no rows returned")));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
+
+public static Mono<EncodeNullableBigintListRow> encodeNullableBigintList(ConnectionFactory cf, @Nonnull java.util.List<Long> p1) {
+    return Mono.usingWhen(
+        Mono.from(cf.create()),
+        conn -> {
+            var stmt = conn.createStatement("SELECT to_jsonb($1::bigint[])::text AS encoded");
+            stmt.bind(0, p1.toArray(Long[]::new));
+            return Mono.from(stmt.execute())
+                .flatMap(result -> Mono.from(result.map((row, meta) ->
+                    new EncodeNullableBigintListRow(
+                        row.get("encoded", String.class)
+                    ))))
+                .switchIfEmpty(Mono.error(new java.util.NoSuchElementException("encodeNullableBigintList: no rows returned")));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
+
+public static Mono<EncodeNullableTextListRow> encodeNullableTextList(ConnectionFactory cf, @Nonnull java.util.List<String> p1) {
+    return Mono.usingWhen(
+        Mono.from(cf.create()),
+        conn -> {
+            var stmt = conn.createStatement("SELECT to_jsonb($1::text[])::text AS encoded");
+            stmt.bind(0, p1.toArray(String[]::new));
+            return Mono.from(stmt.execute())
+                .flatMap(result -> Mono.from(result.map((row, meta) ->
+                    new EncodeNullableTextListRow(
+                        row.get("encoded", String.class)
+                    ))))
+                .switchIfEmpty(Mono.error(new java.util.NoSuchElementException("encodeNullableTextList: no rows returned")));
+        },
+        conn -> Mono.from(conn.close())
+    );
+}
+
+public static Mono<EncodeNullableStatusListRow> encodeNullableStatusList(ConnectionFactory cf, @Nonnull java.util.List<UserStatus> p1) {
+    return Mono.usingWhen(
+        Mono.from(cf.create()),
+        conn -> {
+            var stmt = conn.createStatement("SELECT to_jsonb($1::text[]::user_status[]::user_status[])::text AS encoded");
+            stmt.bind(0, p1.stream().map(v -> v == null ? null : v.getValue()).toArray(String[]::new));
+            return Mono.from(stmt.execute())
+                .flatMap(result -> Mono.from(result.map((row, meta) ->
+                    new EncodeNullableStatusListRow(
+                        row.get("encoded", String.class)
+                    ))))
+                .switchIfEmpty(Mono.error(new java.util.NoSuchElementException("encodeNullableStatusList: no rows returned")));
         },
         conn -> Mono.from(conn.close())
     );

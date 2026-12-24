@@ -1,4 +1,4 @@
-# scythe:provenance v=0.22.2 backend=elixir-ecto engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+# scythe:provenance v=0.22.2 backend=elixir-ecto engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 defmodule UserStatus do
   @moduledoc "Enum type for user_status."
 
@@ -61,6 +61,33 @@ end
 
 defmodule EncodeStatusListRow do
   @moduledoc "Row type for EncodeStatusList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeNullableBigintListRow do
+  @moduledoc "Row type for EncodeNullableBigintList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeNullableTextListRow do
+  @moduledoc "Row type for EncodeNullableTextList queries."
+
+  @type t :: %__MODULE__{
+    encoded: String.t() | nil
+  }
+  defstruct [:encoded]
+end
+
+defmodule EncodeNullableStatusListRow do
+  @moduledoc "Row type for EncodeNullableStatusList queries."
 
   @type t :: %__MODULE__{
     encoded: String.t() | nil
@@ -332,6 +359,39 @@ def encode_status_list(repo, p1) do
     {:ok, %{rows: [row | _]}} ->
       [encoded] = row
       {:ok, %EncodeStatusListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_nullable_bigint_list(Ecto.Repo.t(), list(integer() | nil)) :: {:ok, %EncodeNullableBigintListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_nullable_bigint_list(repo, p1) do
+  case Ecto.Adapters.SQL.query(repo, "SELECT to_jsonb($1::bigint[])::text AS encoded", [p1], []) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeNullableBigintListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_nullable_text_list(Ecto.Repo.t(), list(String.t() | nil)) :: {:ok, %EncodeNullableTextListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_nullable_text_list(repo, p1) do
+  case Ecto.Adapters.SQL.query(repo, "SELECT to_jsonb($1::text[])::text AS encoded", [p1], []) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeNullableTextListRow{encoded: encoded}}
+    {:ok, %{rows: []}} -> {:error, :not_found}
+    {:error, err} -> {:error, err}
+  end
+end
+
+@spec encode_nullable_status_list(Ecto.Repo.t(), list(UserStatus | nil)) :: {:ok, %EncodeNullableStatusListRow{}} | {:error, :not_found} | {:error, term()}
+def encode_nullable_status_list(repo, p1) do
+  case Ecto.Adapters.SQL.query(repo, "SELECT to_jsonb($1::user_status[])::text AS encoded", [p1], []) do
+    {:ok, %{rows: [row | _]}} ->
+      [encoded] = row
+      {:ok, %EncodeNullableStatusListRow{encoded: encoded}}
     {:ok, %{rows: []}} -> {:error, :not_found}
     {:error, err} -> {:error, err}
   end

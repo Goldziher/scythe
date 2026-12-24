@@ -443,6 +443,21 @@ func testListParams(ctx context.Context, pool *pgxpool.Pool) {
 			return
 		}
 	}
+	active, one := queries.UserStatusActive, int64(1)
+	nullableStatuses, err := queries.EncodeNullableStatusList(ctx, pool, []*queries.UserStatus{&active, nil})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	nullableBigints, err := queries.EncodeNullableBigintList(ctx, pool, []*int64{&one, nil})
+	if err != nil {
+		fail(name, err)
+		return
+	}
+	if !assertf(name, nullableStatuses.Encoded != nil && *nullableStatuses.Encoded == `["active", null]` &&
+		nullableBigints.Encoded != nil && *nullableBigints.Encoded == "[1, null]", "NULL elements were lost") {
+		return
+	}
 	pass(name)
 }
 

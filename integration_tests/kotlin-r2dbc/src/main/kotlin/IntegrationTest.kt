@@ -369,6 +369,12 @@ suspend fun testListParams(cf: ConnectionFactory) {
             fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
             return
         }
+        val nullables = encodeNullableStatusList(cf, listOf(UserStatus.ACTIVE, null)).encoded +
+            encodeNullableBigintList(cf, listOf(1L, null)).encoded
+        if (nullables != "[\"active\", null][1, null]") {
+            fail(name, "NULL elements: $nullables")
+            return
+        }
         pass(name)
     } catch (e: Exception) {
         fail(name, e)

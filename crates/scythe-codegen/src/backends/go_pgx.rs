@@ -678,14 +678,16 @@ impl CodegenBackend for GoPgxBackend {
             super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
                 let placeholder = format!("${position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
-                if let Some(cast) = list_params::pg_enum_array_cast(&param.neutral_type) {
-                    return format!("{placeholder}{cast}");
+                if let Some(name) = list_params::enum_element(&param.neutral_type) {
+                    let name = super::cast_type_name(&analyzed.params, position, name);
+                    return format!("{placeholder}{}", list_params::text_array_cast(name));
                 }
                 param
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             });
         let sql = crate::sql_literal::escape_go_interpreted_string(&rewritten_sql);
@@ -986,14 +988,16 @@ impl CodegenBackend for GoPgxBackend {
             super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
                 let placeholder = format!("${position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
-                if let Some(cast) = list_params::pg_enum_array_cast(&param.neutral_type) {
-                    return format!("{placeholder}{cast}");
+                if let Some(name) = list_params::enum_element(&param.neutral_type) {
+                    let name = super::cast_type_name(&analyzed.params, position, name);
+                    return format!("{placeholder}{}", list_params::text_array_cast(name));
                 }
                 param
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             });
         let sql = crate::sql_literal::escape_go_interpreted_string(&rewritten_sql);
@@ -1094,6 +1098,7 @@ impl CodegenBackend for GoPgxBackend {
         let _ = writeln!(out, "const (");
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_go_interpreted_string(value);
             let _ = writeln!(out, "\t{}{} {} = \"{}\"", type_name, variant, type_name, value);
         }
         let _ = write!(out, ")");

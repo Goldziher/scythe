@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=rust-sqlx engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:57af1d7acc85e6c7
+// scythe:provenance v=0.22.2 backend=rust-sqlx engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:57af1d7acc85e6c7
 #![allow(dead_code, unused_imports, clippy::needless_question_mark, clippy::redundant_closure)]
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::Type, serde::Serialize, serde::Deserialize)]
@@ -71,6 +71,21 @@ pub struct EncodeUuidListRow {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct EncodeStatusListRow {
+    pub encoded: Option<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EncodeNullableBigintListRow {
+    pub encoded: Option<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EncodeNullableTextListRow {
+    pub encoded: Option<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EncodeNullableStatusListRow {
     pub encoded: Option<String>,
 }
 

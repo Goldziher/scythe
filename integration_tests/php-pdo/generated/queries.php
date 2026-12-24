@@ -1,5 +1,5 @@
 <?php
-// scythe:provenance v=0.22.2 backend=php-pdo engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=php-pdo engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 
 declare(strict_types=1);
 
@@ -227,6 +227,42 @@ readonly class EncodeUuidListRow {
 }
 
 readonly class EncodeStatusListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableBigintListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableTextListRow {
+    public function __construct(
+        public ?string $encoded,
+    ) {}
+
+    public static function fromRow(array $row): self {
+        return new self(
+            encoded: $row['encoded'] !== null ? (string) $row['encoded'] : null,
+        );
+    }
+}
+
+readonly class EncodeNullableStatusListRow {
     public function __construct(
         public ?string $encoded,
     ) {}
@@ -627,6 +663,54 @@ final class Queries {
             throw new RecordNotFoundException('encodeStatusList: no row found');
         }
         return EncodeStatusListRow::fromRow($row);
+    }
+
+    /**
+     * @param \PDO $pdo
+     * @param array<?int> $p1
+     * @return EncodeNullableBigintListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableBigintList(\PDO $pdo, array $p1): EncodeNullableBigintListRow {
+        $stmt = $pdo->prepare('SELECT to_jsonb(:p1::bigint[])::text AS encoded');
+        $stmt->execute(["p1" => PgArrayLiteral::encode($p1)]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new RecordNotFoundException('encodeNullableBigintList: no row found');
+        }
+        return EncodeNullableBigintListRow::fromRow($row);
+    }
+
+    /**
+     * @param \PDO $pdo
+     * @param array<?string> $p1
+     * @return EncodeNullableTextListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableTextList(\PDO $pdo, array $p1): EncodeNullableTextListRow {
+        $stmt = $pdo->prepare('SELECT to_jsonb(:p1::text[])::text AS encoded');
+        $stmt->execute(["p1" => PgArrayLiteral::encode($p1)]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new RecordNotFoundException('encodeNullableTextList: no row found');
+        }
+        return EncodeNullableTextListRow::fromRow($row);
+    }
+
+    /**
+     * @param \PDO $pdo
+     * @param array<?UserStatus> $p1
+     * @return EncodeNullableStatusListRow
+     * @throws RecordNotFoundException
+     */
+    public static function encodeNullableStatusList(\PDO $pdo, array $p1): EncodeNullableStatusListRow {
+        $stmt = $pdo->prepare('SELECT to_jsonb(:p1::user_status[])::text AS encoded');
+        $stmt->execute(["p1" => PgArrayLiteral::encode(array_map(static fn ($v) => $v?->value, $p1))]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new RecordNotFoundException('encodeNullableStatusList: no row found');
+        }
+        return EncodeNullableStatusListRow::fromRow($row);
     }
 
     /**

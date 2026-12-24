@@ -356,13 +356,20 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
                 .or(p.neutral_type.as_ref())
                 .cloned()
                 .unwrap_or_else(|| "unknown".to_string());
+            let sql_type = analyzer.param_sql_types.get(&p.position).cloned().or_else(|| {
+                let inner = unwrap_neutral_containers(&neutral_type);
+                let name = inner
+                    .strip_prefix("enum::")
+                    .or_else(|| inner.strip_prefix("composite::"))?;
+                catalog.quoted_type_name(name)
+            });
             AnalyzedParam {
                 name,
                 neutral_type,
                 nullable: p.nullable,
                 position: p.position,
                 source_relation: p.source_relation.clone(),
-                sql_type: analyzer.param_sql_types.get(&p.position).cloned(),
+                sql_type,
             }
         })
         .collect();

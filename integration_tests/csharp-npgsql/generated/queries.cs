@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=csharp-npgsql engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=csharp-npgsql engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 #nullable enable
 
 using Npgsql;
@@ -97,6 +97,48 @@ public static async Task<EncodeStatusListRow> EncodeStatusList(NpgsqlConnection 
     await using var reader = await cmd.ExecuteReaderAsync();
     if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeStatusList expected exactly one row but found none");
     return new EncodeStatusListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record EncodeNullableBigintListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeNullableBigintListRow> EncodeNullableBigintList(NpgsqlConnection conn, List<long?> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::bigint[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeNullableBigintList expected exactly one row but found none");
+    return new EncodeNullableBigintListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record EncodeNullableTextListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeNullableTextListRow> EncodeNullableTextList(NpgsqlConnection conn, List<string?> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeNullableTextList expected exactly one row but found none");
+    return new EncodeNullableTextListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record EncodeNullableStatusListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeNullableStatusListRow> EncodeNullableStatusList(NpgsqlConnection conn, List<UserStatus?> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::user_status[]::user_status[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1.Select(v => v?.ToDbValue()).ToList());
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeNullableStatusList expected exactly one row but found none");
+    return new EncodeNullableStatusListRow(
         reader.IsDBNull(0) ? null : reader.GetString(0)
     );
 }

@@ -504,6 +504,7 @@ impl CodegenBackend for PythonAsyncpgBackend {
             let _ = writeln!(out);
             for value in &enum_info.values {
                 let variant = enum_variant_name(value, &self.manifest.naming);
+                let value = crate::sql_literal::escape_java_string(value);
                 let _ = writeln!(out, "    {} = \"{}\"", variant, value);
             }
         }

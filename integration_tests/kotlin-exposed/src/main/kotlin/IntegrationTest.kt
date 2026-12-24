@@ -453,6 +453,12 @@ fun testListParams() {
             fail(name, "list did not round-trip: $bigints $texts $uuids $statuses")
             return
         }
+        val nullables = encodeNullableStatusList(listOf(UserStatus.ACTIVE, null)).encoded +
+            encodeNullableBigintList(listOf(1L, null)).encoded
+        if (nullables != "[\"active\", null][1, null]") {
+            fail(name, "NULL elements: $nullables")
+            return
+        }
         pass(name)
     } catch (e: Exception) {
         fail(name, e)

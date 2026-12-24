@@ -834,6 +834,7 @@ impl CodegenBackend for TypescriptPostgresBackend {
         let _ = writeln!(out, "export enum {} {{", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = super::typescript_common::escape_ts_double_quoted_literal(value);
             let _ = writeln!(out, "\t{} = \"{}\",", variant, value);
         }
         let _ = write!(out, "}}");

@@ -364,13 +364,14 @@ impl CodegenBackend for ElixirEctoBackend {
         let _ = writeln!(out);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_elixir_double_quoted(value);
             let _ = writeln!(out, "  @spec {}() :: String.t()", to_snake_case(&variant));
             let _ = writeln!(out, "  def {}(), do: \"{}\"", to_snake_case(&variant), value);
         }
         let values_list = enum_info
             .values
             .iter()
-            .map(|v| format!("\"{}\"", v))
+            .map(|v| format!("\"{}\"", crate::sql_literal::escape_elixir_double_quoted(v)))
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(out, "  @spec values() :: [String.t()]");

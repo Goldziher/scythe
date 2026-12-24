@@ -276,6 +276,12 @@ def test_list_params(conn)
     "uuid[] parameter"
   )
   assert_equal('["active", "banned"]', Queries.encode_status_list(conn, ["active", "banned"]).encoded, "enum[] parameter")
+  assert_equal(
+    '["active", null][1, null]',
+    Queries.encode_nullable_status_list(conn, ["active", nil]).encoded +
+      Queries.encode_nullable_bigint_list(conn, [1, nil]).encoded,
+    "NULL elements"
+  )
   puts "PASS: ListParams"
 end
 

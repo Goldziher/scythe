@@ -605,6 +605,15 @@ pub(crate) fn resolved_param_for_position<'a>(
     &resolved[idx]
 }
 
+/// The name a cast has to use for the enum or composite `key` bound at `position`.
+pub(crate) fn cast_type_name<'a>(analyzed_params: &'a [AnalyzedParam], position: u32, key: &'a str) -> &'a str {
+    analyzed_params
+        .iter()
+        .find(|param| param.position == i64::from(position))
+        .and_then(|param| param.sql_type.as_deref())
+        .unwrap_or(key)
+}
+
 /// Fail when the bare `?` placeholders the code generators rewrite in
 /// `analyzed.sql` are not the positional parameters the analyzer numbered.
 ///
@@ -718,14 +727,18 @@ pub(crate) fn rewrite_pg_typed_placeholders(
     rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |position| {
         let mut placeholder = formatter(position);
         let param = resolved_param_for_position(analyzed_params, resolved_params, position);
-        if cast_enums && let Some(cast) = list_params::pg_enum_array_cast(&param.neutral_type) {
-            placeholder.push_str(&cast);
+        if cast_enums && let Some(name) = list_params::enum_element(&param.neutral_type) {
+            placeholder.push_str(&list_params::text_array_cast(cast_type_name(
+                analyzed_params,
+                position,
+                name,
+            )));
         } else if cast_enums && let Some(enum_type) = param.neutral_type.strip_prefix("enum::") {
             placeholder.push_str("::");
-            placeholder.push_str(enum_type);
+            placeholder.push_str(cast_type_name(analyzed_params, position, enum_type));
         } else if let Some(composite_type) = param.neutral_type.strip_prefix("composite::") {
             placeholder.push_str("::text::");
-            placeholder.push_str(composite_type);
+            placeholder.push_str(cast_type_name(analyzed_params, position, composite_type));
         }
         placeholder
     })

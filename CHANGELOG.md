@@ -32,7 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@optional` on a Redshift `LIMIT` or `OFFSET` is rejected.
 - List parameters work on PostgreSQL for `java-jdbc`, `java-r2dbc`, `kotlin-jdbc`, `kotlin-r2dbc`, `kotlin-exposed`,
   `ruby-pg` and `php-pdo`, which failed at runtime for every element type (#438). Generated files gain a small array
-  encoder where the driver has none; every element is quoted and escaped.
+  encoder where the driver has none; every element is quoted and escaped. The R2DBC backends cast a list of JSON,
+  network or interval values from `text[]`; `macaddr` lists and other element types they send as strings still need a
+  cast in the query.
+- Lists with NULL-accepting elements now compile on `java-r2dbc`, `kotlin-r2dbc`, `csharp-npgsql` and `rust-sqlx`.
+- `ruby-pg` sends time parameters with their fraction of a second.
+- An enum or composite declared with a quoted name (`"Color"`) is quoted in the casts the generated SQL adds.
+- Enum labels containing quotes or backslashes are escaped in the generated code.
+- `INT[][]` columns compile on `java-jdbc`, `java-r2dbc` and `kotlin-r2dbc`.
 - Lists of enum values also work on `go-pgx`, `csharp-npgsql` and `rust-sqlx`. Their statements cast the placeholder
   (`$1::text[]::mood[]`), except on `rust-sqlx`, which names the Rust type.
 - An enum or composite used only inside an array is declared in the generated file; before, the code referred to a type

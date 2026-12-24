@@ -97,17 +97,17 @@ pub(crate) fn add_pg_enum_casts(
             p.neutral_type.starts_with("enum::")
                 || p.neutral_type.starts_with("composite::")
                 || super::list_params::enum_element(&p.neutral_type).is_some()
-                || r2dbc_text_array_cast(&p.neutral_type).is_some()
+                || r2dbc_text_array_element(&p.neutral_type).is_some()
         })
     {
         return sql.to_string();
     }
     super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| {
         let param = super::resolved_param_for_position(analyzed_params, params, position);
-        format!(
-            "${position}{}",
-            r2dbc_text_array_cast(&param.neutral_type).unwrap_or_default()
-        )
+        let element = r2dbc_text_array_element(&param.neutral_type);
+        let cast = element
+            .map(|key| super::list_params::text_array_cast(super::cast_type_name(analyzed_params, position, key)));
+        format!("${position}{}", cast.unwrap_or_default())
     })
     .0
 }
@@ -126,19 +126,23 @@ pub(crate) fn kotlin_pg_array_element_text(element: &str) -> &'static str {
     }
 }
 
-/// The cast for a list an R2DBC statement binds as `String[]`, other than a list
-/// of enums, which [`super::rewrite_pg_typed_placeholders`] casts itself.
+/// The type a list an R2DBC statement binds as `String[]` has to be cast to,
+/// other than a list of enums, which [`super::rewrite_pg_typed_placeholders`]
+/// casts itself.
 ///
 /// `bytea[]` is among them because r2dbc-postgresql does not escape the `\` of
 /// a `byte[][]` element, so the server stores the hex digits as the bytes.
-fn r2dbc_text_array_cast(neutral_type: &str) -> Option<String> {
+/// JSON, network and interval values are Java strings, and the server has no
+/// operator or assignment from `text[]` to their arrays. `jsonb` is what a
+/// `json` column takes too.
+fn r2dbc_text_array_element(neutral_type: &str) -> Option<&str> {
     let element = super::list_params::element_type(neutral_type)?;
-    let sql_type = match element.strip_prefix("composite::") {
-        Some(name) => name,
-        None if element == "bytes" => "bytea",
-        None => return None,
-    };
-    Some(format!("::text[]::{sql_type}[]"))
+    match element {
+        "bytes" => Some("bytea"),
+        "json" => Some("jsonb"),
+        "inet" | "interval" => Some(element),
+        _ => element.strip_prefix("composite::"),
+    }
 }
 
 /// Strip generic arguments from a declared type, leaving something that can be
@@ -309,6 +313,9 @@ pub(crate) fn is_java_primitive(java_type: &str) -> bool {
 /// `@Nullable int`, which is neither boxed nor legal as a cast target.
 pub(crate) fn java_array_element_type(element_neutral: &str, manifest: &BackendManifest) -> String {
     let element = scythe_core::analyzer::strip_nullable(element_neutral).unwrap_or(element_neutral);
+    if let Some(inner) = array_element_neutral_type(element) {
+        return format!("java.util.List<{}>", java_array_element_type(inner, manifest));
+    }
     resolve_type(element, manifest, false)
         .map(|t| box_primitive(&t).to_string())
         .unwrap_or_else(|_| "Object".to_string())

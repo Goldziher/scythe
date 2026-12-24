@@ -94,6 +94,12 @@ fn ruby_coercion(neutral_type: &str, manifest: &BackendManifest) -> RubyCoercion
     }
 }
 
+/// Whether a neutral type is a Ruby `Time`, which `pg` sends through `to_s`,
+/// losing the fraction of a second.
+fn is_ruby_time(neutral_type: &str) -> bool {
+    matches!(neutral_type, "datetime" | "datetime_tz" | "time" | "time_tz")
+}
+
 /// The `exec_params` value for `param` read from `receiver`.
 ///
 /// `pg` sends a Ruby `Array` as its `inspect` text, so a list is encoded as a
@@ -103,12 +109,16 @@ fn ruby_bind_value(param: &ResolvedParam, receiver: &str) -> String {
     let Some(element) = list_params::element_type(&param.neutral_type) else {
         return if param.neutral_type.starts_with("composite::") {
             format!("{receiver}&.to_pg_text")
+        } else if is_ruby_time(&param.neutral_type) {
+            format!("{receiver}&.iso8601(6)")
         } else {
             receiver.to_string()
         };
     };
     let convert = if element.starts_with("composite::") {
         Some("v&.to_pg_text")
+    } else if is_ruby_time(element) {
+        Some("v&.iso8601(6)")
     } else if element == "json" {
         Some("v && JSON.generate(v)")
     } else if element == "bytes" {
@@ -303,7 +313,8 @@ impl CodegenBackend for RubyPgBackend {
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             });
         let sql = crate::sql_literal::escape_ruby_double_quoted(&rewritten_sql);
@@ -486,7 +497,8 @@ impl CodegenBackend for RubyPgBackend {
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             });
         let sql = crate::sql_literal::escape_ruby_double_quoted(&rewritten_sql);
@@ -588,6 +600,7 @@ impl CodegenBackend for RubyPgBackend {
         let _ = writeln!(out, "  module {}", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_ruby_double_quoted(value);
             let _ = writeln!(out, "    {} = \"{}\"", variant, value);
         }
         let all_values = enum_info

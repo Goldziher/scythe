@@ -27,10 +27,15 @@ pub(crate) fn enum_element(neutral_type: &str) -> Option<&str> {
     element_type(neutral_type)?.strip_prefix("enum::")
 }
 
-/// The cast a placeholder needs when its driver sends a list of enum labels as
-/// `text[]`, which the server does not compare or assign to an enum array.
-pub(crate) fn pg_enum_array_cast(neutral_type: &str) -> Option<String> {
-    enum_element(neutral_type).map(|name| format!("::text[]::{name}[]"))
+/// Whether the elements of a list parameter may be NULL.
+pub(crate) fn elements_nullable(neutral_type: &str) -> bool {
+    neutral_type.starts_with("array<nullable<")
+}
+
+/// The cast a placeholder needs when its driver sends a list as `text[]`, which
+/// the server does not compare or assign to an array of another type.
+pub(crate) fn text_array_cast(element: &str) -> String {
+    format!("::text[]::{element}[]")
 }
 
 /// The declaration of a generated encoder, when one of `params` is a list.
@@ -122,12 +127,9 @@ mod tests {
     }
 
     #[test]
-    fn only_a_list_of_enums_is_cast() {
-        assert_eq!(
-            pg_enum_array_cast("array<enum::mood>").as_deref(),
-            Some("::text[]::mood[]")
-        );
-        assert_eq!(pg_enum_array_cast("array<string>"), None);
-        assert_eq!(pg_enum_array_cast("enum::mood"), None);
+    fn text_array_cast_names_the_element_type() {
+        assert_eq!(text_array_cast("\"Mood\""), "::text[]::\"Mood\"[]");
+        assert!(elements_nullable("array<nullable<int32>>"));
+        assert!(!elements_nullable("array<int32>"));
     }
 }

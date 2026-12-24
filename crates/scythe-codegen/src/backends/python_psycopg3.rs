@@ -457,7 +457,8 @@ impl CodegenBackend for PythonPsycopg3Backend {
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             },
         ));
@@ -668,6 +669,7 @@ impl CodegenBackend for PythonPsycopg3Backend {
             let _ = writeln!(out);
             for value in &enum_info.values {
                 let variant = enum_variant_name(value, &self.manifest.naming);
+                let value = crate::sql_literal::escape_java_string(value);
                 let _ = writeln!(out, "    {} = \"{}\"", variant, value);
             }
         }

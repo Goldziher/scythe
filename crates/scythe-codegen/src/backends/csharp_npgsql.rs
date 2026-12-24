@@ -20,7 +20,12 @@ const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/csharp-npg
 fn enum_list_labels(param: &ResolvedParam, receiver: &str) -> Option<String> {
     list_params::enum_element(&param.neutral_type)?;
     let call = if param.nullable { "?." } else { "." };
-    let list = format!("{receiver}{call}Select(v => v.ToDbValue()){call}ToList()");
+    let element = if list_params::elements_nullable(&param.neutral_type) {
+        "v?"
+    } else {
+        "v"
+    };
+    let list = format!("{receiver}{call}Select(v => {element}.ToDbValue()){call}ToList()");
     Some(if param.nullable {
         format!("(object?){list} ?? DBNull.Value")
     } else {
@@ -355,6 +360,7 @@ impl CodegenBackend for CsharpNpgsqlBackend {
                 );
                 for value in &enum_info.values {
                     let variant = enum_variant_name(value, &self.manifest.naming);
+                    let value = crate::sql_literal::escape_java_string(value);
                     let _ = writeln!(out, "        {}.{} => \"{}\",", qualified_type, variant, value);
                 }
                 let _ = writeln!(

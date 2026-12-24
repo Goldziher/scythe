@@ -54,6 +54,7 @@ INTEGRATION = ROOT / "integration_tests"
 SCYTHE_BIN = os.environ.get("SCYTHE_BIN", str(ROOT / "target" / "release" / "scythe"))
 TORTURE_SCHEMA = INTEGRATION / "sql" / "torture" / "schema.sql"
 TORTURE_QUERIES = INTEGRATION / "sql" / "torture" / "queries" / "*.sql"
+TORTURE_LIST_QUERIES = INTEGRATION / "sql" / "torture" / "lists_composite_json.sql"
 EXPECTED_FAILURES_FILE = Path(__file__).resolve().parent / "torture-expected-failures.txt"
 
 
@@ -230,7 +231,7 @@ def find_pg_projects() -> list[dict]:
     return projects
 
 
-def patch_scythe_toml(path: Path) -> None:
+def patch_scythe_toml(path: Path, backend: str) -> None:
     """Point schema/queries at the torture fixture, in place, on the copy.
 
     Both substitutions are asserted, because a silent no-op here is the worst
@@ -247,18 +248,29 @@ def patch_scythe_toml(path: Path) -> None:
     out = []
     patched_schema = False
     patched_queries = False
+    patched_elements = False
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("schema = ["):
+        if stripped == "[scythe]":
+            # Nullable list elements are the harder shape to type, and the
+            # committed projects already build with non-null ones.
+            out.extend([line, 'array_elements = "nullable"'])
+            patched_elements = True
+        elif stripped.startswith("schema = ["):
             out.append(f'schema = ["{TORTURE_SCHEMA}"]')
             patched_schema = True
         elif stripped.startswith("queries = ["):
-            out.append(f'queries = ["{TORTURE_QUERIES}"]')
+            queries = [TORTURE_QUERIES]
+            if backend != "typescript-postgres":
+                queries.append(TORTURE_LIST_QUERIES)
+            out.append("queries = [{}]".format(", ".join(f'"{q}"' for q in queries)))
             patched_queries = True
         else:
             out.append(line)
-    if not patched_schema or not patched_queries:
+    if not patched_schema or not patched_queries or not patched_elements:
         missing = []
+        if not patched_elements:
+            missing.append("[scythe]")
         if not patched_schema:
             missing.append("schema = [")
         if not patched_queries:
@@ -378,7 +390,7 @@ def check_project(proj: dict, scratch: Path) -> tuple[str, str, str, str]:
     # "src" -- the same directory main.rs (a HARNESS_STUBS target) lives
     # in, so removing the directory would also remove the just-written
     # stub (or race with writing it, depending on order).
-    patch_scythe_toml(dst / "scythe.toml")
+    patch_scythe_toml(dst / "scythe.toml", proj["backend"])
     apply_harness_stub(proj, dst)
 
     ok, out = run([SCYTHE_BIN, "generate"], cwd=str(dst), timeout=60)

@@ -421,6 +421,7 @@ impl CatalogBuilder {
             tables: AHashMap::new(),
             enums: AHashMap::new(),
             composites: AHashMap::new(),
+            type_spellings: AHashMap::new(),
             domains: AHashMap::new(),
             functions: AHashMap::new(),
             dialect: self.dialect,

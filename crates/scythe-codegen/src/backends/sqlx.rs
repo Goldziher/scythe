@@ -72,6 +72,43 @@ impl SqlxBackend {
 }
 
 impl SqlxBackend {
+    /// The bind argument for `value`. The `query!` macros need the Rust type
+    /// named for an enum, and for a list whose elements are not a type they
+    /// know: an enum, a composite or an `Option`.
+    fn macro_argument(&self, value: &str, param: &ResolvedParam) -> String {
+        if Self::needs_list_cast(param) {
+            let slice = &param.borrowed_type;
+            if param.nullable {
+                format!("{value}.as_deref() as {slice}")
+            } else {
+                format!("&{value}[..] as {slice}")
+            }
+        } else if let Some(name) = param.neutral_type.strip_prefix("enum::") {
+            format!("{value} as &{}", enum_type_name(name, &self.manifest.naming))
+        } else {
+            value.to_string()
+        }
+    }
+
+    fn needs_list_cast(param: &ResolvedParam) -> bool {
+        list_params::element_type(&param.neutral_type).is_some_and(|element| {
+            element.starts_with("enum::")
+                || element.starts_with("composite::")
+                || list_params::elements_nullable(&param.neutral_type)
+        })
+    }
+
+    /// [`Self::macro_argument`] for a `:batch` item, which owns its values: an
+    /// optional list is a `Vec` there, and the macros expect a slice.
+    fn batch_argument(&self, value: &str, param: &ResolvedParam) -> String {
+        let is_list = list_params::element_type(&param.neutral_type).is_some();
+        if is_list && param.nullable && !Self::needs_list_cast(param) {
+            format!("{value}.as_deref()")
+        } else {
+            self.macro_argument(value, param)
+        }
+    }
+
     /// Return true if this engine uses inline ENUMs (not named custom types).
     ///
     /// MySQL, MariaDB, and SQLite represent ENUMs as plain strings at the wire
@@ -83,34 +120,6 @@ impl SqlxBackend {
     ///
     /// For these engines, row struct fields must use `String` (or `Option<String>`)
     /// instead of the generated Rust enum type.
-    /// The `query!` argument for `value`. The macros have no built-in mapping
-    /// for an enum, or for a list of one, so those name the Rust type.
-    fn macro_argument(&self, value: &str, neutral_type: &str, nullable: bool) -> String {
-        if let Some(name) = list_params::enum_element(neutral_type) {
-            let rust_type = enum_type_name(name, &self.manifest.naming);
-            if nullable {
-                format!("{value}.as_deref() as Option<&[{rust_type}]>")
-            } else {
-                format!("&{value}[..] as &[{rust_type}]")
-            }
-        } else if let Some(name) = neutral_type.strip_prefix("enum::") {
-            format!("{value} as &{}", enum_type_name(name, &self.manifest.naming))
-        } else {
-            value.to_string()
-        }
-    }
-
-    /// [`Self::macro_argument`] for a `:batch` item, which owns its values: an
-    /// optional list is a `Vec` there, and the macros expect a slice.
-    fn batch_argument(&self, value: &str, param: &ResolvedParam) -> String {
-        let is_list = list_params::element_type(&param.neutral_type).is_some();
-        if is_list && param.nullable && list_params::enum_element(&param.neutral_type).is_none() {
-            format!("{value}.as_deref()")
-        } else {
-            self.macro_argument(value, &param.neutral_type, param.nullable)
-        }
-    }
-
     fn uses_inline_enums(&self) -> bool {
         matches!(self.engine.as_str(), "mysql" | "mariadb" | "sqlite" | "sqlite3")
     }
@@ -274,9 +283,10 @@ impl CodegenBackend for SqlxBackend {
         let bind_params: String = analyzed
             .params
             .iter()
-            .map(|p| {
+            .zip(params)
+            .map(|(p, resolved)| {
                 let param_name = to_snake_case(&p.name);
-                format!(", {}", self.macro_argument(&param_name, &p.neutral_type, p.nullable))
+                format!(", {}", self.macro_argument(&param_name, resolved))
             })
             .collect();
 
@@ -556,9 +566,10 @@ impl CodegenBackend for SqlxBackend {
         let bind_params: String = analyzed
             .params
             .iter()
-            .map(|p| {
+            .zip(params)
+            .map(|(p, resolved)| {
                 let pname = to_snake_case(&p.name);
-                format!(", {}", self.macro_argument(&pname, &p.neutral_type, p.nullable))
+                format!(", {}", self.macro_argument(&pname, resolved))
             })
             .collect();
 
@@ -763,6 +774,7 @@ pub(crate) fn add_serde_to_enum(rendered: &str, enum_info: &EnumInfo, manifest: 
             Some(value) => {
                 let variant = enum_variant_name(value, &manifest.naming);
                 if variant != *value {
+                    let value = crate::sql_literal::escape_rust_string(value);
                     let _ = writeln!(out, "    #[serde(rename = \"{}\")]", value);
                 }
                 out.push_str(line);

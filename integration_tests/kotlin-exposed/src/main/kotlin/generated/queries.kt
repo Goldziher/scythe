@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=kotlin-exposed engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=kotlin-exposed engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 package generated
 
 import org.jetbrains.exposed.v1.core.dao.id.IntIdTable
@@ -182,6 +182,69 @@ fun encodeStatusList(p1: List<UserStatus>): EncodeStatusListRow =
                 null
             }
         } ?: throw NoSuchElementException("encodeStatusList: no rows returned")
+    }
+
+
+data class EncodeNullableBigintListRow(
+    val encoded: String?,
+)
+
+
+fun encodeNullableBigintList(p1: List<Long?>): EncodeNullableBigintListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::bigint[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgArrayColumnType to toPgArray(p1) { it }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeNullableBigintListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeNullableBigintList: no rows returned")
+    }
+
+
+data class EncodeNullableTextListRow(
+    val encoded: String?,
+)
+
+
+fun encodeNullableTextList(p1: List<String?>): EncodeNullableTextListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::text[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgArrayColumnType to toPgArray(p1) { it }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeNullableTextListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeNullableTextList: no rows returned")
+    }
+
+
+data class EncodeNullableStatusListRow(
+    val encoded: String?,
+)
+
+
+fun encodeNullableStatusList(p1: List<UserStatus?>): EncodeNullableStatusListRow =
+    transaction {
+        exec("SELECT to_jsonb(?::text[]::user_status[]::user_status[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgArrayColumnType to toPgArray(p1) { it.value }), explicitStatementType = StatementType.SELECT) { rs ->
+            if (rs.next()) {
+                val encodedValue = rs.getString("encoded")
+                val encoded = if (rs.wasNull()) null else encodedValue
+                EncodeNullableStatusListRow(
+                    encoded = encoded,
+                )
+            } else {
+                null
+            }
+        } ?: throw NoSuchElementException("encodeNullableStatusList: no rows returned")
     }
 
 

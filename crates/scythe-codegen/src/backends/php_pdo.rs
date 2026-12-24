@@ -377,7 +377,8 @@ impl CodegenBackend for PhpPdoBackend {
                         .neutral_type
                         .strip_prefix("composite::")
                         .map_or(placeholder.clone(), |sql_type| {
-                            format!("{placeholder}::text::{sql_type}")
+                            let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                            format!("{placeholder}::text::{name}")
                         })
                 } else {
                     placeholder
@@ -609,7 +610,8 @@ impl CodegenBackend for PhpPdoBackend {
                     .neutral_type
                     .strip_prefix("composite::")
                     .map_or(placeholder.clone(), |sql_type| {
-                        format!("{placeholder}::text::{sql_type}")
+                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                        format!("{placeholder}::text::{name}")
                     })
             },
         ));
@@ -715,6 +717,7 @@ impl CodegenBackend for PhpPdoBackend {
         let _ = writeln!(out, "enum {}: string {{", type_name);
         for value in &enum_info.values {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_kotlin_string(value);
             let _ = writeln!(out, "    case {} = \"{}\";", variant, value);
         }
         let _ = write!(out, "}}");

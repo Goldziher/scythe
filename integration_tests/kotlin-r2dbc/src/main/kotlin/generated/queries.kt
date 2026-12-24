@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=kotlin-r2dbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=kotlin-r2dbc engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
 package generated
 
 import io.r2dbc.spi.ConnectionFactory
@@ -57,6 +57,21 @@ data class EncodeUuidListRow(
 
 
 data class EncodeStatusListRow(
+    val encoded: String?,
+)
+
+
+data class EncodeNullableBigintListRow(
+    val encoded: String?,
+)
+
+
+data class EncodeNullableTextListRow(
+    val encoded: String?,
+)
+
+
+data class EncodeNullableStatusListRow(
     val encoded: String?,
 )
 
@@ -414,6 +429,87 @@ suspend fun encodeStatusList(
                 )
             }
             .switchIfEmpty(Mono.error(java.util.NoSuchElementException("encodeStatusList: no rows returned")))
+            .awaitFirst()
+    } finally {
+        Mono.from(conn.close()).awaitFirstOrNull()
+    }
+}
+
+
+suspend fun encodeNullableBigintList(
+    cf: ConnectionFactory,
+    p1: List<Long?>,
+): EncodeNullableBigintListRow {
+    val conn = Mono.from(cf.create()).awaitFirst()
+    try {
+        val stmt = conn.createStatement("SELECT to_jsonb(\$1::bigint[])::text AS encoded")
+        stmt.bind(0, p1.toTypedArray())
+        return Mono
+            .from(stmt.execute())
+            .flatMap { result ->
+                Mono.from(
+                    result.map { row, _ ->
+                        EncodeNullableBigintListRow(
+                            encoded = row.get("encoded", String::class.java),
+                        )
+                    },
+                )
+            }
+            .switchIfEmpty(Mono.error(java.util.NoSuchElementException("encodeNullableBigintList: no rows returned")))
+            .awaitFirst()
+    } finally {
+        Mono.from(conn.close()).awaitFirstOrNull()
+    }
+}
+
+
+suspend fun encodeNullableTextList(
+    cf: ConnectionFactory,
+    p1: List<String?>,
+): EncodeNullableTextListRow {
+    val conn = Mono.from(cf.create()).awaitFirst()
+    try {
+        val stmt = conn.createStatement("SELECT to_jsonb(\$1::text[])::text AS encoded")
+        stmt.bind(0, p1.toTypedArray())
+        return Mono
+            .from(stmt.execute())
+            .flatMap { result ->
+                Mono.from(
+                    result.map { row, _ ->
+                        EncodeNullableTextListRow(
+                            encoded = row.get("encoded", String::class.java),
+                        )
+                    },
+                )
+            }
+            .switchIfEmpty(Mono.error(java.util.NoSuchElementException("encodeNullableTextList: no rows returned")))
+            .awaitFirst()
+    } finally {
+        Mono.from(conn.close()).awaitFirstOrNull()
+    }
+}
+
+
+suspend fun encodeNullableStatusList(
+    cf: ConnectionFactory,
+    p1: List<UserStatus?>,
+): EncodeNullableStatusListRow {
+    val conn = Mono.from(cf.create()).awaitFirst()
+    try {
+        val stmt = conn.createStatement("SELECT to_jsonb(\$1::text[]::user_status[]::user_status[])::text AS encoded")
+        stmt.bind(0, p1.map { it?.value }.toTypedArray())
+        return Mono
+            .from(stmt.execute())
+            .flatMap { result ->
+                Mono.from(
+                    result.map { row, _ ->
+                        EncodeNullableStatusListRow(
+                            encoded = row.get("encoded", String::class.java),
+                        )
+                    },
+                )
+            }
+            .switchIfEmpty(Mono.error(java.util.NoSuchElementException("encodeNullableStatusList: no rows returned")))
             .awaitFirst()
     } finally {
         Mono.from(conn.close()).awaitFirstOrNull()

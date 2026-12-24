@@ -327,6 +327,12 @@ function test_list_params($pdo): void
         Queries::encodeStatusList($pdo, [UserStatus::ACTIVE, UserStatus::BANNED])->encoded,
         "enum[] parameter"
     );
+    assert_equal(
+        '["active", null][1, null]',
+        Queries::encodeNullableStatusList($pdo, [UserStatus::ACTIVE, null])->encoded
+            . Queries::encodeNullableBigintList($pdo, [1, null])->encoded,
+        "NULL elements"
+    );
     echo "PASS: ListParams\n";
 }
 

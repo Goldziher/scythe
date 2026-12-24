@@ -278,6 +278,15 @@ fn r2dbc_col_read_expr(col: &ResolvedColumn, manifest: &BackendManifest) -> Stri
         return format!("{}.fromText(row.get(\"{}\", String.class))", col.lang_type, col.name);
     }
     if let Some(element) = jvm_common::array_element_neutral_type(&col.neutral_type) {
+        // ~keep A two-dimensional column: `List<Integer>[]` is not a legal class literal.
+        let element = scythe_core::analyzer::strip_nullable(element).unwrap_or(element);
+        if let Some(inner) = jvm_common::array_element_neutral_type(element) {
+            let boxed = java_array_element_type(inner, manifest);
+            let get_expr = format!("row.get(\"{}\", {boxed}[][].class)", col.name);
+            return format!(
+                "{get_expr} == null ? null : java.util.Arrays.stream({get_expr}).map(java.util.Arrays::asList).toList()"
+            );
+        }
         let boxed_element = java_array_element_type(element, manifest);
         let get_expr = format!("row.get(\"{}\", {}[].class)", col.name, boxed_element);
         return format!("{get_expr} == null ? null : java.util.Arrays.asList({get_expr})");
@@ -353,11 +362,13 @@ fn r2dbc_array_expr(receiver: &str, element: &str, param: &ResolvedParam) -> Str
     }
 }
 
-/// The element class of the list type `lang_type`, without generic arguments.
+/// The element class of the list type `lang_type`, without the annotation of a
+/// NULL-accepting element or generic arguments.
 fn r2dbc_array_element_class(lang_type: &str) -> String {
     let element = lang_type
         .find('<')
         .map_or(lang_type, |open| &lang_type[open + 1..lang_type.len() - 1]);
+    let element = element.strip_prefix("@Nullable ").unwrap_or(element);
     jvm_common::erase_generics(box_primitive(element)).to_string()
 }
 
@@ -817,6 +828,7 @@ impl CodegenBackend for JavaR2dbcBackend {
         let _ = writeln!(out, "public enum {} {{", type_name);
         for (i, value) in enum_info.values.iter().enumerate() {
             let variant = enum_variant_name(value, &self.manifest.naming);
+            let value = crate::sql_literal::escape_java_string(value);
             let sep = if i + 1 < enum_info.values.len() { "," } else { ";" };
             let _ = writeln!(out, "    {}(\"{}\"){}", variant, value, sep);
         }

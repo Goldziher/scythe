@@ -188,6 +188,10 @@ let rows = client
     );
     let encoded_statuses = queries::encode_status_list(&client, &statuses).await?;
     assert_test!(encoded_statuses.encoded.as_deref() == Some(r#"["active", "banned"]"#), "ListParams enum[]");
+    let nullable_statuses = queries::encode_nullable_status_list(&client, &[Some(UserStatus::Active), None]).await?;
+    assert_test!(nullable_statuses.encoded.as_deref() == Some(r#"["active", null]"#), "ListParams NULL enum");
+    let nullable_bigints = queries::encode_nullable_bigint_list(&client, &[Some(1), None]).await?;
+    assert_test!(nullable_bigints.encoded.as_deref() == Some("[1, null]"), "ListParams NULL bigint");
     pass!("ListParams");
 
     let present_row = client

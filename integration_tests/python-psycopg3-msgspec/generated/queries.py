@@ -1,4 +1,4 @@
-# scythe:provenance v=0.22.2 backend=python-psycopg3 engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:27abefcfe595314a options=opt1:44be2db4ed87131f  # noqa: E501
+# scythe:provenance v=0.22.2 backend=python-psycopg3 engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:44be2db4ed87131f  # noqa: E501
 import datetime  # noqa: F401
 import decimal  # noqa: F401
 import uuid  # noqa: F401
@@ -299,6 +299,60 @@ async def encode_status_list(conn: AsyncConnection, *, p1: list[UserStatus]) -> 
     if row is None:
         raise ScytheNoRowsError("EncodeStatusList: no rows returned")
     return EncodeStatusListRow(encoded=row[0])
+
+
+class EncodeNullableBigintListRow(msgspec.Struct):
+    """Row type for EncodeNullableBigintList query."""
+
+    encoded: str | None
+
+
+async def encode_nullable_bigint_list(conn: AsyncConnection, *, p1: list[int | None]) -> EncodeNullableBigintListRow:
+    """Execute EncodeNullableBigintList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::bigint[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeNullableBigintList: no rows returned")
+    return EncodeNullableBigintListRow(encoded=row[0])
+
+
+class EncodeNullableTextListRow(msgspec.Struct):
+    """Row type for EncodeNullableTextList query."""
+
+    encoded: str | None
+
+
+async def encode_nullable_text_list(conn: AsyncConnection, *, p1: list[str | None]) -> EncodeNullableTextListRow:
+    """Execute EncodeNullableTextList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::text[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeNullableTextList: no rows returned")
+    return EncodeNullableTextListRow(encoded=row[0])
+
+
+class EncodeNullableStatusListRow(msgspec.Struct):
+    """Row type for EncodeNullableStatusList query."""
+
+    encoded: str | None
+
+
+async def encode_nullable_status_list(conn: AsyncConnection, *, p1: list[UserStatus | None]) -> EncodeNullableStatusListRow:
+    """Execute EncodeNullableStatusList query."""
+    cur = await conn.execute(
+        """SELECT to_jsonb(%(p1)s::user_status[])::text AS encoded""",
+        {"p1": p1},
+    )
+    row = await cur.fetchone()
+    if row is None:
+        raise ScytheNoRowsError("EncodeNullableStatusList: no rows returned")
+    return EncodeNullableStatusListRow(encoded=row[0])
 
 
 class CreateOrderRow(msgspec.Struct):
