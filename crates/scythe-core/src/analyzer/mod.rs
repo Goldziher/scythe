@@ -19,6 +19,8 @@ mod pg_catalog_builtin_tests;
 mod placeholders;
 mod query_fingerprint;
 mod scope;
+#[cfg(test)]
+mod srf_catalog_regression_tests;
 mod statements;
 mod type_conversion;
 mod types;
