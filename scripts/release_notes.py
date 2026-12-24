@@ -14,6 +14,8 @@ import re
 import sys
 from pathlib import Path
 
+# GitHub rejects release bodies longer than this.
+BODY_LIMIT = 125_000
 DEFAULT_CHANGELOG = Path(__file__).resolve().parent.parent / "CHANGELOG.md"
 
 
@@ -43,6 +45,10 @@ def main(argv: list[str]) -> int:
     if body is None:
         print(f"no CHANGELOG section for {argv[1]}", file=sys.stderr)
         return 1
+    if len(body) > BODY_LIMIT:
+        notice = f"\n\nTruncated; see CHANGELOG.md at {argv[1]} for the full notes."
+        # Cut at a line boundary; -1 leaves room for the newline print() adds.
+        body = body[: body.rfind("\n", 0, BODY_LIMIT - len(notice) - 1)] + notice
     print(body)
     return 0
 
