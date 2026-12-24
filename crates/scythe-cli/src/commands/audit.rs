@@ -21,7 +21,7 @@ use scythe_core::catalog::Catalog;
 use scythe_core::dialect::SqlDialect;
 use scythe_core::fragments::FragmentLibrary;
 use scythe_core::maintenance::{MaintenanceKind, classify_maintenance_statement};
-use scythe_core::parser::{Annotations, rewrite_postgres_row_locks};
+use scythe_core::parser::{Annotations, rewrite_postgres_row_locks, rewrite_postgres_trigger_arguments};
 use scythe_lint::audit::lock_table::{Rewrite, StatementLock};
 use scythe_lint::reporters::{Finding, Format};
 use scythe_lint::rules::parse::{UnanalysedStatement, UnparseableQuery};
@@ -1321,14 +1321,14 @@ fn parse_statements_lenient(dialect: &SqlDialect, sql: &str) -> LenientParse {
     use sqlparser::tokenizer::Token;
 
     let parser_dialect = dialect.to_sqlparser_dialect();
-    // The same PostgreSQL-only syntax `scythe generate` accepts (`FOR NO KEY
-    // UPDATE`, `FOR KEY SHARE`) is made readable here. The rewrite keeps the
+    // PostgreSQL syntax sqlparser does not know (`FOR NO KEY UPDATE`,
+    // `FOR KEY SHARE`, trigger arguments) is made readable here. The rewrites keep the
     // text's byte length and line breaks, so byte offsets found in it are valid
     // in `sql`. A column is a character count, though, and a multibyte
     // character inside a blanked comment shrinks to several spaces: line and
     // column locations are only valid in `parse_sql`.
     let parse_sql = match dialect {
-        SqlDialect::PostgreSQL => rewrite_postgres_row_locks(sql),
+        SqlDialect::PostgreSQL => rewrite_postgres_trigger_arguments(&rewrite_postgres_row_locks(sql)),
         _ => sql.to_string(),
     };
     let mut parser = match Parser::new(parser_dialect.as_ref()).try_with_sql(&parse_sql) {

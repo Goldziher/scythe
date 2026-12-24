@@ -975,9 +975,16 @@ impl Catalog {
     }
 
     /// True if `upper` (an already-uppercased, comment-stripped statement) is
-    /// a `CREATE TRIGGER` or `CREATE OR REPLACE TRIGGER` statement.
+    /// a `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER` statement.
     fn is_create_trigger(upper: &str) -> bool {
-        upper.starts_with("CREATE TRIGGER") || upper.starts_with("CREATE OR REPLACE TRIGGER")
+        [
+            "CREATE TRIGGER",
+            "CREATE OR REPLACE TRIGGER",
+            "CREATE CONSTRAINT TRIGGER",
+            "CREATE OR REPLACE CONSTRAINT TRIGGER",
+        ]
+        .iter()
+        .any(|header| upper.starts_with(header))
     }
 
     /// Remove psql client meta-command lines from a SQL string.

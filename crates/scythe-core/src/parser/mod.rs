@@ -1,4 +1,6 @@
+use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token as SqlToken, Tokenizer};
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
@@ -744,6 +746,88 @@ pub fn rewrite_postgres_row_locks(sql: &str) -> String {
     }
     result.push_str(&sql[last..]);
     result
+}
+
+/// Make `CREATE TRIGGER ... EXECUTE FUNCTION f('a', 1)` readable by sqlparser,
+/// which reads a trigger's arguments as the data types of a function
+/// declaration (apache/datafusion-sqlparser-rs#2446): the argument list is
+/// blanked out. The arguments are constants handed to the trigger at run time
+/// and name no object. A list PostgreSQL would reject is left for the parser.
+///
+/// Blanking keeps byte offsets and line breaks, as in
+/// [`rewrite_postgres_row_locks`].
+pub fn rewrite_postgres_trigger_arguments(sql: &str) -> String {
+    let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
+    let mut result = String::with_capacity(sql.len());
+    let mut last = 0;
+    for statement in tokens.split(|token| &sql[token.span.clone()] == ";") {
+        let Some(arguments) = trigger_arguments(sql, statement) else {
+            continue;
+        };
+        result.push_str(&sql[last..arguments.start]);
+        for c in sql[arguments.clone()].chars() {
+            if c.is_ascii_whitespace() {
+                result.push(c);
+            } else {
+                result.push_str(&" ".repeat(c.len_utf8()));
+            }
+        }
+        last = arguments.end;
+    }
+    result.push_str(&sql[last..]);
+    result
+}
+
+/// The byte range between the parentheses of the function call a
+/// `CREATE TRIGGER` statement executes, if it holds valid trigger arguments.
+fn trigger_arguments(sql: &str, statement: &[Token]) -> Option<std::ops::Range<usize>> {
+    let is = |index: usize, keyword: &str| statement.get(index).is_some_and(|t| t.is_keyword(sql, keyword));
+    if !is(0, "CREATE") {
+        return None;
+    }
+    let mut index = if is(1, "OR") && is(2, "REPLACE") { 3 } else { 1 };
+    if is(index, "CONSTRAINT") {
+        index += 1;
+    }
+    if !is(index, "TRIGGER") {
+        return None;
+    }
+    let execute =
+        (index..statement.len()).find(|&i| is(i, "EXECUTE") && (is(i + 1, "FUNCTION") || is(i + 1, "PROCEDURE")))?;
+    let symbol = |token: &Token, symbol: &str| &sql[token.span.clone()] == symbol;
+    let open = execute + statement[execute..].iter().position(|t| symbol(t, "("))?;
+    let close = open + statement[open..].iter().position(|t| symbol(t, ")"))?;
+    let range = statement[open].span.end..statement[close].span.start;
+    is_trigger_argument_list(&sql[range.clone()]).then_some(range)
+}
+
+/// Whether `list` is a non-empty, comma-separated list of what PostgreSQL's
+/// `TriggerFuncArg` accepts: a string, an unsigned number or a bare name.
+fn is_trigger_argument_list(list: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, list).tokenize() else {
+        return false;
+    };
+    let mut tokens = tokens
+        .into_iter()
+        .filter(|token| !matches!(token, SqlToken::Whitespace(_)));
+    loop {
+        let argument = matches!(
+            tokens.next(),
+            Some(
+                SqlToken::SingleQuotedString(_)
+                    | SqlToken::EscapedStringLiteral(_)
+                    | SqlToken::UnicodeStringLiteral(_)
+                    | SqlToken::DollarQuotedString(_)
+                    | SqlToken::Number(..)
+                    | SqlToken::Word(_)
+            )
+        );
+        match tokens.next() {
+            None => return argument,
+            Some(SqlToken::Comma) if argument => {}
+            Some(_) => return false,
+        }
+    }
 }
 
 /// A row-lock strength found after `FOR`.
@@ -2210,6 +2294,47 @@ SELECT id FROM users WHERE id = $1";
     fn test_row_lock_rewrite_preserves_line_breaks() {
         let sql = "SELECT 1 FOR NO\nKEY\nUPDATE";
         assert_eq!(rewrite_postgres_row_locks(sql), "SELECT 1 FOR   \n   \nUPDATE");
+    }
+
+    #[test]
+    fn test_trigger_arguments_are_blanked() {
+        let trigger = "CREATE TRIGGER t BEFORE UPDATE ON g FOR EACH ROW EXECUTE FUNCTION f";
+        for arguments in [
+            "'changed'",
+            "'a)b', 'it''s', E'x\\'y', $$z$$",
+            "1, 2.5, name",
+            "'\u{e9}' /* ) */,\n'b'",
+        ] {
+            let sql = format!("{trigger}({arguments});\nSELECT f('kept');");
+            let rewritten = rewrite_postgres_trigger_arguments(&sql);
+            assert_eq!(rewritten.len(), sql.len(), "{sql}");
+            assert_eq!(rewritten.lines().count(), sql.lines().count(), "{sql}");
+            assert!(rewritten.ends_with("SELECT f('kept');"), "{rewritten}");
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &rewritten)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for header in [
+            "CREATE OR REPLACE TRIGGER t BEFORE UPDATE ON g EXECUTE PROCEDURE s.\"F(\"",
+            "create constraint trigger t after update on g for each row execute function f",
+        ] {
+            let sql = format!("{header}('x')");
+            assert_eq!(rewrite_postgres_trigger_arguments(&sql), format!("{header}(   )"));
+        }
+    }
+
+    #[test]
+    fn test_invalid_trigger_arguments_and_other_statements_are_kept() {
+        for sql in [
+            "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(-1)",
+            "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(a.b)",
+            "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f('a',)",
+            "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f('a' 'b')",
+            "CREATE TRIGGER t BEFORE UPDATE ON g EXECUTE FUNCTION f(g('a'))",
+            "CREATE EVENT TRIGGER_X ON ddl_command_start EXECUTE FUNCTION f('a')",
+            "SELECT 'CREATE TRIGGER t EXECUTE FUNCTION f(''a'')'",
+        ] {
+            assert_eq!(rewrite_postgres_trigger_arguments(sql), sql);
+        }
     }
 
     #[test]
