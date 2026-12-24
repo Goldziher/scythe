@@ -4827,7 +4827,9 @@ fn test_weak_hash_clean() {
 fn test_weak_hash_fires() {
     // From: testing_data/lint/security/17_weak_hash_fires.json
     // "md5() applied to a password column should trigger SC-SEC06"
-    let schema_sql = &["CREATE TABLE users (id SERIAL PRIMARY KEY, username TEXT NOT NULL, password TEXT NOT NULL);"];
+    let schema_sql = &[
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, username TEXT NOT NULL, password TEXT NOT NULL, password_hash TEXT NOT NULL);",
+    ];
 
     let catalog = scythe_core::catalog::Catalog::from_ddl(schema_sql).unwrap();
     let registry = scythe_lint::default_registry();

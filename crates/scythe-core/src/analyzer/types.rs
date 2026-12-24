@@ -655,6 +655,7 @@ impl TypeInfo {
     }
 }
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -681,6 +682,11 @@ pub(super) struct Analyzer<'a> {
     /// reached from a walk that cannot return one. `analyze()` returns the first,
     /// ahead of any `type_errors`, with the code the nested analysis gave it.
     pub(super) nested_errors: Vec<ScytheError>,
+    /// The marker types of the column references that resolved to nothing or to
+    /// several columns. A cast, function or predicate gives its result a type of
+    /// its own, so the marker does not survive to the output column; `analyze()`
+    /// reads this list instead.
+    pub(super) column_errors: RefCell<Vec<String>>,
     /// Whether comparing two columns of incomparable types is a
     /// `type_errors` entry. Off while the `ON` predicates of a `FROM` list are
     /// walked for their placeholders (they were never type-checked, and legal
@@ -748,6 +754,7 @@ impl<'a> Analyzer<'a> {
             type_errors: Vec::new(),
             internal_errors: Vec::new(),
             nested_errors: Vec::new(),
+            column_errors: RefCell::default(),
             report_operator_mismatch: true,
             pending_nested: Vec::new(),
             next_nested_id: 0,

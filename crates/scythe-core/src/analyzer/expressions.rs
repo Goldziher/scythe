@@ -547,6 +547,9 @@ impl<'a> Analyzer<'a> {
         let fold_implicit_case = self.catalog.dialect() == SqlDialect::SQLite;
         for candidate in std::iter::once(scope).chain(self.outer_scopes.iter().rev()) {
             if let Some(found) = find_column_in_sources(col_name, qualifier, candidate, fold_implicit_case) {
+                if column_resolution_error(&found.neutral_type).is_some() {
+                    self.column_errors.borrow_mut().push(found.neutral_type.clone());
+                }
                 return found;
             }
             if scope_claims_name(candidate, qualifier) {
@@ -558,7 +561,19 @@ impl<'a> Analyzer<'a> {
         // cannot type). It is a user error either way, reported as PostgreSQL
         // does (`column "x" does not exist`), not as the generic #223 marker
         // "scythe could not determine a type for this expression".
-        TypeInfo::new(format!("{UNKNOWN_COLUMN_MARKER}{col_name}"), true)
+        let marker = format!("{UNKNOWN_COLUMN_MARKER}{col_name}");
+        // PostgreSQL reads a bare relation name that is no column as that
+        // relation's whole-row value (`to_jsonb(users)`).
+        let whole_row = qualifier.is_none()
+            && self.catalog.dialect() == SqlDialect::PostgreSQL
+            && std::iter::once(scope)
+                .chain(&self.outer_scopes)
+                .flat_map(|candidate| &candidate.sources)
+                .any(|source| source.alias == col_name);
+        if !whole_row {
+            self.column_errors.borrow_mut().push(marker.clone());
+        }
+        TypeInfo::new(marker, true)
     }
 
     pub(super) fn infer_function_type(&mut self, func: &ast::Function, scope: &Scope) -> TypeInfo {

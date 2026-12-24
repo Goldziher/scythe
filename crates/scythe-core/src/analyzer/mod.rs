@@ -27,6 +27,8 @@ mod statements;
 mod system_functions;
 mod type_conversion;
 mod types;
+#[cfg(test)]
+mod unknown_column_tests;
 mod variant_analysis;
 
 pub use helpers::{neutral_to_sql_label, strip_nullable};
@@ -52,8 +54,8 @@ use crate::errors::ScytheError;
 use crate::parser::{JSON_TYPED_PREFIX, Query, QueryCommand};
 
 use helpers::{
-    detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id, parse_placeholder,
-    reject_unresolved_params, reject_untyped_params, settle_void_columns,
+    column_resolution_error, detect_select_star_source, disambiguate_duplicate_names, find_nested_placeholder_id,
+    parse_placeholder, reject_unresolved_params, reject_untyped_params, settle_void_columns,
 };
 use optional_placement::check_optional_placement;
 use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
@@ -262,6 +264,15 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
 
     if let Some(err_msg) = analyzer.type_errors.first() {
         return Err(ScytheError::type_mismatch(err_msg.clone()));
+    }
+
+    if let Some(error) = analyzer
+        .column_errors
+        .borrow()
+        .iter()
+        .find_map(|marker| column_resolution_error(marker))
+    {
+        return Err(error);
     }
 
     reject_unbound_placeholders(

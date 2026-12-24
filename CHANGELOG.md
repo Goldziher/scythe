@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A column that does not exist is reported wherever it is written, not only as a bare column: `SELECT nope::bigint`,
+  `upper(nope)`, `count(nope)` or `WHERE nope = 1` generated code before (#441). An ambiguous column inside such an
+  expression is reported too.
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
 - The CLI now tells the analyzer which `engine` a schema is for; before, every engine of the PostgreSQL dialect was
   analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve PostgreSQL's system catalog,

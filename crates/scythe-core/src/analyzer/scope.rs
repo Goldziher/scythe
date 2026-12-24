@@ -359,6 +359,9 @@ impl<'a> Analyzer<'a> {
                 self.type_errors.extend(sub_analyzer.type_errors);
                 self.internal_errors.extend(sub_analyzer.internal_errors);
                 self.nested_errors.extend(sub_analyzer.nested_errors);
+                self.column_errors
+                    .get_mut()
+                    .extend(sub_analyzer.column_errors.into_inner());
                 self.next_nested_id = sub_analyzer.next_nested_id;
                 self.pending_nested.extend(sub_analyzer.pending_nested);
                 self.resolved_placeholders.extend(sub_analyzer.resolved_placeholders);
