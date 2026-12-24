@@ -2961,14 +2961,7 @@ fn build_query_results(
                     nested_enum_names.push(info.sql_name.clone());
                     return true;
                 }
-                analyzed
-                    .columns
-                    .iter()
-                    .any(|col| col.neutral_type.strip_prefix("enum::") == Some(info.sql_name.as_str()))
-                    || analyzed
-                        .params
-                        .iter()
-                        .any(|param| param.neutral_type.strip_prefix("enum::") == Some(info.sql_name.as_str()))
+                scythe_codegen::type_referenced_by_columns(analyzed, "enum::", &info.sql_name)
             })
             .cloned()
             .collect();
