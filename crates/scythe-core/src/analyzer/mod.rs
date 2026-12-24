@@ -17,6 +17,8 @@ mod params;
 mod placeholders;
 mod query_fingerprint;
 mod scope;
+#[cfg(test)]
+mod set_returning_column_def_tests;
 mod statements;
 mod type_conversion;
 mod types;

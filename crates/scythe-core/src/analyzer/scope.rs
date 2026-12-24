@@ -14,8 +14,19 @@ use super::helpers::{
     unresolved_type_error, widen_neutral_type,
 };
 use super::implicit_columns::implicit_columns_of;
-use super::type_conversion::sql_type_to_neutral;
+use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
 use super::types::*;
+
+/// Built-ins and extension functions that return an anonymous `record`, whose
+/// columns the caller names in a column definition list.
+const RECORD_RETURNING_FUNCTIONS: &[&str] = &[
+    "json_to_record",
+    "jsonb_to_record",
+    "json_to_recordset",
+    "jsonb_to_recordset",
+    "crosstab",
+    "dblink",
+];
 
 /// Remember a join's `ON` predicate with the sources it can see. `USING`,
 /// `NATURAL` and constraint-less joins carry no expression.
@@ -153,7 +164,12 @@ impl<'a> Analyzer<'a> {
                 });
 
                 let mut implicit_columns = Vec::new();
-                let scope_cols = if let Some(cte_cols) = self.ctes.get(&table_name) {
+                let scope_cols = if let Some(function_args) = args
+                    && let Some(columns) =
+                        self.column_definition_list_columns(&table_name, alias.as_ref(), &function_args.args, &*scope)
+                {
+                    columns
+                } else if let Some(cte_cols) = self.ctes.get(&table_name) {
                     cte_cols.clone()
                 } else if let Some(table) = self.catalog.get_table(&table_name) {
                     implicit_columns = implicit_columns_of(self.catalog, &table_name);
@@ -266,6 +282,22 @@ impl<'a> Analyzer<'a> {
                         ));
                     }
                 };
+
+                let mut scope_cols = scope_cols;
+                if args.is_some()
+                    && let Some(alias) = alias
+                    && alias.columns.iter().all(|column| column.data_type.is_none())
+                {
+                    if alias.columns.len() > scope_cols.len() {
+                        return Err(ScytheError::column_count_mismatch(
+                            alias.columns.len(),
+                            scope_cols.len(),
+                        ));
+                    }
+                    for (column, alias_column) in scope_cols.iter_mut().zip(&alias.columns) {
+                        column.name = alias_column.name.value.to_lowercase();
+                    }
+                }
 
                 scope.sources.push(
                     ScopeSource::new(alias_name, table_name, scope_cols, nullable_from_join)
@@ -414,7 +446,9 @@ impl<'a> Analyzer<'a> {
 
                 let func_name = object_name_to_string(name).to_lowercase();
                 let is_catalog_function = self.catalog.get_functions(&func_name).is_some();
+                let column_definitions = self.column_definition_list_columns(&func_name, alias.as_ref(), args, &*scope);
                 let cols = match func_name.as_str() {
+                    _ if column_definitions.is_some() => column_definitions.clone().unwrap_or_default(),
                     "generate_series" => {
                         let result_type = self.generate_series_result_type(args, &*scope);
                         vec![ScopeColumn::new("generate_series", result_type, false)]
@@ -449,6 +483,7 @@ impl<'a> Analyzer<'a> {
 
                 let cols = if let Some(a) = alias
                     && !is_catalog_function
+                    && column_definitions.is_none()
                 {
                     if !a.columns.is_empty() {
                         // An explicit column-alias list on a table function
@@ -572,6 +607,64 @@ impl<'a> Analyzer<'a> {
             return col.nullable;
         }
         false
+    }
+
+    /// Output columns of a set-returning function called with a column
+    /// definition list (`jsonb_to_recordset(x) AS r(id BIGINT, name TEXT)`).
+    /// The function returns an anonymous `record`, so the list is the only
+    /// source of its columns. PostgreSQL fills a missing JSON key with NULL,
+    /// hence every column is nullable. `None` unless every alias column
+    /// carries a type, which keeps plain column-rename lists untouched. Only
+    /// record-returning functions qualify, so a misspelled name still fails.
+    ///
+    /// The call's placeholder arguments are bound here: `FROM` is not walked
+    /// by parameter collection, so an unbound `$1::jsonb` would be rejected.
+    fn column_definition_list_columns(
+        &mut self,
+        function_name: &str,
+        alias: Option<&ast::TableAlias>,
+        args: &[ast::FunctionArg],
+        scope: &Scope,
+    ) -> Option<Vec<ScopeColumn>> {
+        let alias = alias?;
+        let bare_name = function_name.rsplit('.').next().unwrap_or(function_name);
+        if !RECORD_RETURNING_FUNCTIONS.contains(&bare_name) && self.catalog.get_functions(function_name).is_none() {
+            return None;
+        }
+        if alias.columns.is_empty() || alias.columns.iter().any(|column| column.data_type.is_none()) {
+            return None;
+        }
+        for expr in function_arg_exprs(args) {
+            let inferred = self.infer_expr_type(&expr, scope).neutral_type;
+            let neutral = if function_name.contains("json") && inferred == "unknown" {
+                "json".to_string()
+            } else {
+                inferred
+            };
+            self.register_unnest_array_placeholder(&expr, &neutral);
+        }
+        Some(
+            alias
+                .columns
+                .iter()
+                .filter_map(|column| {
+                    let data_type = column.data_type.as_ref()?;
+                    let quoted = column.name.quote_style.is_some();
+                    let name = if quoted {
+                        column.name.value.clone()
+                    } else {
+                        column.name.value.to_lowercase()
+                    };
+                    Some(ScopeColumn::from_catalog(
+                        name,
+                        data_type.to_string().to_lowercase(),
+                        datatype_to_neutral(data_type, self.catalog),
+                        true,
+                        quoted,
+                    ))
+                })
+                .collect(),
+        )
     }
 
     fn catalog_function_columns(
