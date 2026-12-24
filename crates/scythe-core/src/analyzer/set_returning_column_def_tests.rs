@@ -279,3 +279,26 @@ fn a_declared_function_still_rejects_the_wrong_arity() {
         error_code("SELECT f.id FROM tbl_fn(1, 2) AS f(id, label);")
     );
 }
+
+#[test]
+fn schema_declared_record_function_takes_its_columns_from_the_definition_list() {
+    for returns in ["record", "SETOF record"] {
+        let ddl = format!("CREATE FUNCTION rows_of(doc jsonb) RETURNS {returns} LANGUAGE sql AS 'SELECT 1';");
+        let catalog = Catalog::from_ddl(&[ddl.as_str()]).unwrap();
+        let query =
+            parse_query("-- @name Q\n-- @returns :many\nSELECT * FROM rows_of($1) AS r(id BIGINT, \"apiName\" TEXT)")
+                .unwrap();
+        let result = analyze(&catalog, &query).unwrap_or_else(|err| panic!("{returns}: {err}"));
+        let columns: Vec<_> = result
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.neutral_type.as_str(), c.nullable))
+            .collect();
+        assert_eq!(
+            columns,
+            [("id", "int64", true), ("apiName", "string", true)],
+            "{returns}"
+        );
+        assert_eq!(result.params.len(), 1, "{returns}");
+    }
+}

@@ -14,6 +14,8 @@ use super::helpers::{
     unresolved_type_error, widen_neutral_type,
 };
 use super::implicit_columns::implicit_columns_of;
+use crate::catalog::Catalog;
+
 use super::type_conversion::{datatype_to_neutral, sql_type_to_neutral};
 use super::types::*;
 
@@ -30,6 +32,35 @@ const RECORD_RETURNING_FUNCTIONS: &[&str] = &[
 /// `pg_catalog`-qualified call; any other schema names a user function.
 fn builtin_name(function_name: &str) -> &str {
     function_name.strip_prefix("pg_catalog.").unwrap_or(function_name)
+}
+
+/// Whether a table alias is a column definition list: every column carries a type.
+fn is_definition_list(alias: &ast::TableAlias) -> bool {
+    !alias.columns.is_empty() && alias.columns.iter().all(|column| column.data_type.is_some())
+}
+
+/// The output columns a column definition list names, all nullable. `None` for a plain alias.
+fn definition_list_columns(alias: &ast::TableAlias, catalog: &Catalog) -> Option<Vec<ScopeColumn>> {
+    if !is_definition_list(alias) {
+        return None;
+    }
+    let columns = alias.columns.iter().filter_map(|column| {
+        let data_type = column.data_type.as_ref()?;
+        let quoted = column.name.quote_style.is_some();
+        let name = if quoted {
+            column.name.value.clone()
+        } else {
+            column.name.value.to_lowercase()
+        };
+        Some(ScopeColumn::from_catalog(
+            name,
+            data_type.to_string().to_lowercase(),
+            datatype_to_neutral(data_type, catalog),
+            true,
+            quoted,
+        ))
+    });
+    Some(columns.collect())
 }
 
 /// Remember a join's `ON` predicate with the sources it can see. `USING`,
@@ -623,7 +654,7 @@ impl<'a> Analyzer<'a> {
         if !builtin {
             return None;
         }
-        if alias.columns.is_empty() || alias.columns.iter().any(|column| column.data_type.is_none()) {
+        if !is_definition_list(alias) {
             return None;
         }
         for expr in function_arg_exprs(args) {
@@ -635,28 +666,7 @@ impl<'a> Analyzer<'a> {
             };
             self.register_unnest_array_placeholder(&expr, &neutral);
         }
-        Some(
-            alias
-                .columns
-                .iter()
-                .filter_map(|column| {
-                    let data_type = column.data_type.as_ref()?;
-                    let quoted = column.name.quote_style.is_some();
-                    let name = if quoted {
-                        column.name.value.clone()
-                    } else {
-                        column.name.value.to_lowercase()
-                    };
-                    Some(ScopeColumn::from_catalog(
-                        name,
-                        data_type.to_string().to_lowercase(),
-                        datatype_to_neutral(data_type, self.catalog),
-                        true,
-                        quoted,
-                    ))
-                })
-                .collect(),
-        )
+        definition_list_columns(alias, self.catalog)
     }
 
     fn catalog_function_columns(
@@ -692,6 +702,14 @@ impl<'a> Analyzer<'a> {
             return Err(ScytheError::ambiguous_function(function_name));
         }
         self.register_catalog_function_params(best, &call_arguments);
+
+        // An anonymous `record` has no columns of its own: the caller's list is the only source.
+        if let FunctionReturn::Scalar { sql_type } | FunctionReturn::SetOf { sql_type } = best.function.return_type()
+            && sql_type.eq_ignore_ascii_case("record")
+            && let Some(columns) = alias.and_then(|alias| definition_list_columns(alias, self.catalog))
+        {
+            return Ok(columns);
+        }
 
         let bare_name = function_name.rsplit('.').next().unwrap_or(function_name);
         let mut columns = match best.function.return_type() {
