@@ -319,12 +319,17 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
                 | MigrationFormat::NodePgMigrate
                 | MigrationFormat::UpDown => Catalog::from_up_ddl_with_dialect(&schema_refs, &request.dialect),
             };
-            built.map_err(|error| {
+            let catalog = built.map_err(|error| {
                 format!(
                     "{} [{}] schema_source=parse engine `{}` failed to parse configured schema: {}",
                     request.command, request.config_name, request.engine, error
                 )
-            })?
+            })?;
+            if request.engine.eq_ignore_ascii_case("redshift") {
+                catalog.with_unenforced_primary_keys()
+            } else {
+                catalog
+            }
         }
         SchemaSource::Execute => {
             let paths = request

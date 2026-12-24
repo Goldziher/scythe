@@ -425,6 +425,7 @@ impl CatalogBuilder {
             functions: AHashMap::new(),
             dialect: self.dialect,
             engine: normalize_optional_engine(self.engine)?,
+            unenforced_primary_keys: false,
             search_path: normalize_search_path(self.search_path)?,
             dropped_schemas: AHashSet::new(),
             views: AHashMap::new(),

@@ -1339,6 +1339,22 @@ mod tests {
     }
 
     #[test]
+    fn unenforced_primary_key_does_not_key_a_lookup() {
+        let sql = joined_to_widgets("SELECT id FROM gadgets WHERE id = $1");
+        let (stmt, analyzed, _, annotations) = make_ctx_parts(&sql);
+        let redshift = Catalog::from_ddl(KEYED_SCHEMA).unwrap().with_unenforced_primary_keys();
+        let snowflake = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE gadgets (id integer PRIMARY KEY);"],
+            &SqlDialect::Snowflake,
+        )
+        .unwrap();
+        for catalog in [redshift, snowflake] {
+            let ctx = make_ctx(&sql, &stmt, &analyzed, &catalog, &annotations);
+            assert_eq!(match_cartesian_join(&ctx, &toml::Table::new()).len(), 1);
+        }
+    }
+
+    #[test]
     fn optional_parameter_does_not_key_a_lookup() {
         let sql = joined_to_widgets("SELECT id FROM gadgets WHERE id = $1");
         assert_eq!(keyed_messages(&sql, &["id"]).len(), 1);

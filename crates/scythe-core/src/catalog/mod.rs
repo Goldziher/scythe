@@ -73,6 +73,8 @@ pub struct Catalog {
     /// unit tests, and any embedder that never had an engine string)
     /// behaving exactly as it did before this field existed.
     engine: Option<String>,
+    // The engine declares primary keys without enforcing them (Redshift).
+    unenforced_primary_keys: bool,
     // The schemas unqualified names resolve through, in order: set by
     // [`CatalogBuilder::search_path`], or, while a schema file is replayed, by
     // its `SET search_path` statements.
@@ -415,6 +417,7 @@ impl Catalog {
             domains: AHashMap::new(),
             dialect: *dialect,
             engine: None,
+            unenforced_primary_keys: false,
             search_path: None,
             dropped_schemas: AHashSet::new(),
             views: AHashMap::new(),
@@ -511,6 +514,15 @@ impl Catalog {
         self
     }
 
+    /// Record that the engine does not enforce primary keys, so that
+    /// [`Self::unique_key`] proves none: Redshift, which shares PostgreSQL's
+    /// dialect. Snowflake needs no call.
+    #[must_use]
+    pub fn with_unenforced_primary_keys(mut self) -> Self {
+        self.unenforced_primary_keys = true;
+        self
+    }
+
     /// The configured engine name, or `None` when the caller never stated
     /// one. See the `engine` field.
     pub(crate) fn engine(&self) -> Option<&str> {
@@ -527,9 +539,12 @@ impl Catalog {
 
     /// The columns that together identify at most one row of the base table
     /// `name`: its primary key, when the DDL proves it still holds. `None`
-    /// for a view, for a table without one, and after DDL that may have
-    /// removed or weakened it.
+    /// for a view, for a table without one, after DDL that may have removed
+    /// or weakened it, and on an engine that does not enforce it.
     pub fn unique_key(&self, name: &str) -> Option<Vec<&Column>> {
+        if self.unenforced_primary_keys || self.dialect == SqlDialect::Snowflake {
+            return None;
+        }
         let table = self.get_table(name)?;
         if table.kind != RelationKind::Table || table.primary_key_unproven {
             return None;
