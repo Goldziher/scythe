@@ -102,6 +102,7 @@ pub fn run_lint(opts: RunLintOpts) -> Result<(), Box<dyn std::error::Error>> {
     let format = Format::parse_arg(&format)?;
 
     let has_config = Path::new(config_path).exists();
+    super::shared::report_unknown_lint_rule_ids("lint", config_path, false)?;
 
     let violations = if !files.is_empty() {
         let config_dialect = if has_config {
@@ -247,7 +248,6 @@ fn load_native_lint_context(config_path: &str) -> Result<Option<NativeLintContex
     .loaded
     .catalog;
 
-    super::shared::report_unknown_lint_rule_ids("lint", config.lint.as_ref(), &[], false)?;
     let mut registry = default_registry();
     if let Some(ref lint_config) = config.lint {
         registry.apply_config(lint_config);
@@ -643,7 +643,6 @@ fn lint_from_config(
     }
     let parse_severities = ParseSeverities::from_registry(&parse_rules);
 
-    super::shared::report_unknown_lint_rule_ids("lint", config.lint.as_ref(), &[], false)?;
     let mut registry = default_registry();
     if let Some(ref lint_config) = config.lint {
         registry.apply_config(lint_config);

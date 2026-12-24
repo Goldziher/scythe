@@ -1470,35 +1470,70 @@ impl ParseSeverities {
     }
 }
 
-/// Report the `[lint.rules]` ids of `lint` that name no rule on stderr, one line each, prefixed
-/// `scythe <command>: warning:`. With `strict` they are an error instead, so a mistyped id cannot
-/// leave a rule on without anyone noticing. `extra_known` are user-defined rule ids
-/// (`[[audit.rule]]`, `extra_rules`).
-pub(crate) fn report_unknown_lint_rule_ids(
-    command: &str,
-    lint: Option<&scythe_lint::types::LintConfig>,
-    extra_known: &[String],
-    strict: bool,
-) -> Result<(), String> {
-    let Some(lint) = lint else {
+/// Report the `[lint.rules]` ids of the config at `config_path` that name no rule on stderr, one
+/// warning line each, prefixed `scythe <command>: warning:`. With `strict` they are an error
+/// instead, so a mistyped id cannot leave a rule on without anyone noticing.
+///
+/// User-defined rule ids (`[[audit.rule]]` and the files of `[audit] extra_rules`) count as known,
+/// whatever the command. A missing or unparseable config reports nothing: the command reports that
+/// itself.
+pub(crate) fn report_unknown_lint_rule_ids(command: &str, config_path: &str, strict: bool) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
         return Ok(());
     };
-    let unknown = scythe_lint::unknown_rule_ids(lint, extra_known);
+    let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+        return Ok(());
+    };
+    let Some(Ok(lint)) = parsed
+        .get("lint")
+        .map(|lint| lint.clone().try_into::<scythe_lint::types::LintConfig>())
+    else {
+        return Ok(());
+    };
+    let user_ids = user_rule_ids(&parsed, config_path);
+    let unknown = scythe_lint::unknown_rule_ids(&lint, &user_ids);
     if unknown.is_empty() {
         return Ok(());
     }
     if strict {
         let lines: Vec<String> = unknown.iter().map(|u| format!("  {u}")).collect();
         return Err(format!(
-            "--strict: {} unknown id(s) in [lint.rules]:\n{}",
-            unknown.len(),
+            "--strict: nothing was written; unknown id(s) in [lint.rules]:\n{}",
             lines.join("\n")
         ));
     }
     for entry in &unknown {
-        eprintln!("scythe {command}: warning: {entry}");
+        eprintln!("scythe {command}: warning: [lint.rules] {entry}");
     }
     Ok(())
+}
+
+/// Ids of the user-defined audit rules in `parsed`: `[[audit.rule]]` and the files of
+/// `[audit] extra_rules`. An entry that does not load contributes nothing.
+fn user_rule_ids(parsed: &toml::Value, config_path: &str) -> Vec<String> {
+    let Some(audit) = parsed.get("audit") else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = audit
+        .get("rule")
+        .and_then(|rules| rules.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| rule.get("id").and_then(|id| id.as_str()).map(str::to_string))
+        .collect();
+    let base_dir = config_dir(config_path);
+    for rel_path in audit
+        .get("extra_rules")
+        .and_then(|extra| extra.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str())
+    {
+        if let Ok(specs) = scythe_lint::load_rules_from_file(&base_dir.join(rel_path)) {
+            ids.extend(specs.into_iter().map(|spec| spec.id));
+        }
+    }
+    ids
 }
 
 /// `ignore` plus scythe's own migration history table, which `scythe migrate`

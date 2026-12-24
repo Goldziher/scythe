@@ -977,7 +977,7 @@ fn run_generate_inner(
     // severity whichever command evaluates it.
     let analyze_options = config.scythe.analysis.options();
     let strict_engine = if strict || config.scythe.strict {
-        report_unknown_lint_rule_ids("generate", config.lint.as_ref(), &[], true)?;
+        report_unknown_lint_rule_ids("generate", config_path, true)?;
         Some(build_lint_engine(config.lint.as_ref()))
     } else {
         None
@@ -3368,7 +3368,7 @@ pub fn run_check(opts: RunCheckOpts) -> Result<(), Box<dyn std::error::Error>> {
     }
     let ignore_objects = config.check.ignore_objects()?;
 
-    report_unknown_lint_rule_ids("check", config.lint.as_ref(), &[], false)?;
+    report_unknown_lint_rule_ids("check", config_path, false)?;
     let engine = build_lint_engine(config.lint.as_ref());
 
     // The `SC-PRV*` rules are kept out of `default_registry` (they implement

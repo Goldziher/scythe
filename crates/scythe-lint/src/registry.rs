@@ -140,15 +140,15 @@ impl std::fmt::Display for UnknownRuleId {
         match &self.problem {
             UnknownRuleProblem::FixedSeverity(severity) => write!(
                 f,
-                "[lint.rules] \"{}\" has no effect: its severity is fixed ({severity}) and cannot be configured; \
+                "\"{}\" has no effect: its severity is fixed ({severity}) and cannot be configured; \
                  suppress a single finding with `-- @allow` instead",
                 self.id
             ),
             UnknownRuleProblem::Unknown { suggestion: Some(s) } => {
-                write!(f, "[lint.rules] unknown rule id \"{}\", did you mean \"{s}\"?", self.id)
+                write!(f, "unknown rule id \"{}\", did you mean \"{s}\"?", self.id)
             }
             UnknownRuleProblem::Unknown { suggestion: None } => {
-                write!(f, "[lint.rules] unknown rule id \"{}\"; the entry is ignored", self.id)
+                write!(f, "unknown rule id \"{}\"; the entry is ignored", self.id)
             }
         }
     }
@@ -198,7 +198,7 @@ fn closest(id: &str, candidates: &[&str]) -> Option<String> {
     let limit = (id.chars().count() / 3).max(2);
     candidates
         .iter()
-        .map(|candidate| (edit_distance(id, candidate), *candidate))
+        .map(|candidate| (edit_distance(&id.to_lowercase(), &candidate.to_lowercase()), *candidate))
         .filter(|(distance, _)| *distance <= limit)
         .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
         .map(|(_, candidate)| candidate.to_string())
@@ -775,6 +775,29 @@ mod tests {
                     }
                 ),
                 ("ZZZ-NOPE-NOPE", &UnknownRuleProblem::Unknown { suggestion: None }),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_rule_ids_suggests_case_insensitively_and_not_for_an_empty_id() {
+        let mut config = LintConfig::default();
+        config.rules.insert("sc-s01".to_string(), Severity::Off);
+        config.rules.insert(String::new(), Severity::Off);
+
+        let unknown = unknown_rule_ids(&config, &[]);
+
+        let summary: Vec<(&str, &UnknownRuleProblem)> = unknown.iter().map(|u| (u.id.as_str(), &u.problem)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("", &UnknownRuleProblem::Unknown { suggestion: None }),
+                (
+                    "sc-s01",
+                    &UnknownRuleProblem::Unknown {
+                        suggestion: Some("SC-S01".to_string())
+                    }
+                ),
             ]
         );
     }

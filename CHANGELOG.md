@@ -9,10 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A `[lint.rules]` entry that names no rule (a mistyped id, or `SC-ALLOW01` / `SC-ALLOW02`, whose severity
-  is fixed) was silently ignored. `scythe check`, `scythe lint` and `scythe audit` now warn on stderr,
-  naming the id and the closest known id; `scythe generate --strict` treats it as an error. Exit codes of
-  configs without such an entry are unchanged.
+- A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
+  `SC-ALLOW01` / `SC-ALLOW02`, whose severity is fixed, could not be switched off. `scythe check`,
+  `scythe lint` and `scythe audit` now warn once on stderr, naming the id and the closest known id.
+  The exit code of a config with such an entry is unchanged.
+
+### Changed
+
+- `scythe generate --strict` (and `strict = true` under `[scythe]`) exits 1 without writing anything when
+  `[lint.rules]` names an unknown rule id.
 
 ## [0.22.2] - 2026-12-18
 

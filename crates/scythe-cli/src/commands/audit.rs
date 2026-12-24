@@ -130,6 +130,8 @@ pub fn run_audit(opts: RunAuditOpts) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    report_unknown_lint_rule_ids("audit", &opts.config_path, false)?;
+
     let mut findings: Vec<Finding> = Vec::new();
 
     if opts.files.is_empty() {
@@ -468,13 +470,6 @@ fn load_registry(config: Option<&toml::Value>, config_path: &str) -> Result<Rule
             }
         }
     }
-    let user_ids: Vec<String> = user_specs.iter().map(|(spec, _)| spec.id.clone()).collect();
-    let lint_config = parsed
-        .get("lint")
-        .map(|lint| lint.clone().try_into::<scythe_lint::types::LintConfig>())
-        .transpose()
-        .map_err(|e| format!("invalid [lint] in '{config_path}': {e}"))?;
-    report_unknown_lint_rule_ids("audit", lint_config.as_ref(), &user_ids, false)?;
     if !user_specs.is_empty() {
         register_user_rules(&mut registry, &MatcherRegistry::canonical(), &user_specs)
             .map_err(|e: AuditConfigError| e.to_string())?;
@@ -826,9 +821,6 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             user_specs.push((spec, path_str.clone()));
         }
     }
-
-    let user_ids: Vec<String> = user_specs.iter().map(|(spec, _)| spec.id.clone()).collect();
-    report_unknown_lint_rule_ids("audit", config.lint.as_ref(), &user_ids, false)?;
 
     if !user_specs.is_empty() {
         register_user_rules(&mut registry, &matcher_registry, &user_specs)
