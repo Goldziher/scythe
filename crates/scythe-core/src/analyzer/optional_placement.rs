@@ -136,11 +136,19 @@ pub(super) fn check_optional_placement(
 }
 
 fn rejection(param: &AnalyzedParam, kind: &str) -> ScytheError {
+    let hint = if kind == SET_ASSIGNMENT {
+        format!(
+            "; to let the caller store NULL, use `-- @nullable {}` instead",
+            param.name
+        )
+    } else {
+        String::new()
+    };
     ScytheError::invalid_annotation(format!(
         "@optional cannot be applied to parameter '{}': `${}` is {kind}, where a NULL argument cannot be read as \
          \"skip this filter\" and would remove rows, invert a filter or change a value. `@optional` is accepted in a \
          WHERE or HAVING condition or an INNER JOIN ... ON of the top-level query, and in an EXISTS, IN or ANY \
-         subquery reached from there",
+         subquery reached from there{hint}",
         param.name, param.position
     ))
 }
@@ -788,6 +796,12 @@ mod tests {
             error.starts_with(&format!("{PREFIX}{kind}, where a NULL argument")),
             "{sql}: {error}"
         );
+    }
+
+    #[test]
+    fn a_rejected_set_assignment_points_at_nullable() {
+        let error = check("UPDATE posts SET tag = $1 WHERE id = 1").expect_err("SET");
+        assert!(error.ends_with("use `-- @nullable tag` instead"), "{error}");
     }
 
     #[test]
