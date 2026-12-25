@@ -115,6 +115,10 @@ pub(crate) fn reject_unbindable(param: &AnalyzedParam, manifest: &BackendManifes
     if param.neutral_type.contains("enum::") || param.neutral_type.contains("composite::") {
         return Ok(());
     }
+    // ~keep `json[]`, `cidr[]` and `macaddr[]` carry `sql_type` only to name a cast.
+    if !SYSTEM_TYPES.iter().any(|(name, _)| *name == sql_type) {
+        return Ok(());
+    }
     let backend = manifest.backend.name.as_str();
     if binds(backend, sql_type) {
         return Ok(());

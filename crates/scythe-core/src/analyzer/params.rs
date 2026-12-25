@@ -9,7 +9,7 @@ use crate::parser::JSON_TYPED_PREFIX;
 
 use super::helpers::*;
 use super::literal_input::input_error;
-use super::type_conversion::{datatype_to_neutral, is_internal_param_type};
+use super::type_conversion::{datatype_to_neutral, is_recorded_param_type};
 use super::types::*;
 
 // The sources a join predicate can see: the first `base` sources of `scope`
@@ -86,7 +86,7 @@ impl<'a> Analyzer<'a> {
             return;
         };
         if self.catalog.has_postgresql_system_catalog()
-            && is_internal_param_type(&sql_type)
+            && is_recorded_param_type(&sql_type)
             && let Expr::Value(vws) = strip_nesting(expr)
             && let Some(placeholder) = value_is_placeholder(vws)
             && let Some(position) = self.resolve_placeholder_position(placeholder, vws.span)

@@ -145,8 +145,10 @@ fn null_accepting_element_keeps_its_annotation_out_of_the_r2dbc_array_class() {
 fn r2dbc_casts_lists_it_can_only_send_as_text() {
     for (column, cast) in [
         ("JSONB", "jsonb"),
-        ("JSON", "jsonb"),
+        ("JSON", "json"),
         ("INET", "inet"),
+        ("CIDR", "cidr"),
+        ("MACADDR", "macaddr"),
         ("INTERVAL", "interval"),
     ] {
         let schema = format!("CREATE TABLE t (id INT PRIMARY KEY, v {column} NOT NULL);");
@@ -216,5 +218,37 @@ fn two_dimensional_java_array_boxes_the_inner_element() {
         let code = generated_from(schema, query, backend);
         assert!(!code.contains("List<int>"), "{backend}:\n{code}");
         assert!(!code.contains(">[].class"), "{backend}:\n{code}");
+    }
+}
+
+#[test]
+fn r2dbc_casts_to_the_declared_array_element_type() {
+    for (column, element) in [
+        ("JSON", "json"),
+        ("JSONB", "jsonb"),
+        ("MACADDR", "macaddr"),
+        ("CIDR", "cidr"),
+    ] {
+        let schema = format!("CREATE TABLE t (id INT PRIMARY KEY, v {column}[] NOT NULL);");
+        for query in [
+            "-- @name Put\n-- @returns :exec\nUPDATE t SET v = $1;".to_string(),
+            "-- @name Put\n-- @returns :exec\nINSERT INTO t (id, v) VALUES (1, $1);".to_string(),
+            format!("-- @name Put\n-- @returns :exec\nDELETE FROM t WHERE v = $1::{column}[];"),
+        ] {
+            for backend in ["java-r2dbc", "kotlin-r2dbc"] {
+                let code = generated_from(&schema, &query, backend).replace('\\', "");
+                let expected = format!("$1::text[]::{element}[]");
+                assert!(code.contains(&expected), "{backend} {column} {query}:\n{code}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_declared_array_element_type_does_not_refuse_other_backends() {
+    let schema = "CREATE TABLE t (id INT PRIMARY KEY, j JSON[] NOT NULL, m MACADDR[] NOT NULL);";
+    let query = "-- @name Put\n-- @returns :exec\nUPDATE t SET j = $1, m = $2;";
+    for backend in ["rust-sqlx", "python-asyncpg", "go-pgx", "typescript-pg"] {
+        generated_from(schema, query, backend);
     }
 }

@@ -62,7 +62,7 @@ use placeholders::{
     cast_placeholders, casts_in_analysis_order, reject_numbered_placeholders_as_identifiers,
     reject_unbound_placeholders, statement_placeholders,
 };
-use type_conversion::{datatype_to_neutral, is_internal_param_type};
+use type_conversion::{datatype_to_neutral, is_recorded_param_type};
 use types::Analyzer;
 
 /// The scalar neutral types a `-- @type` override may name. Container forms
@@ -187,7 +187,7 @@ fn apply_placeholder_casts(analyzer: &mut Analyzer<'_>, stmt: &Statement) {
             }
         }
         let target = data_type.to_string().to_lowercase();
-        if is_internal_param_type(&target) {
+        if is_recorded_param_type(&target) {
             analyzer.param_sql_types.insert(position, target);
         } else {
             analyzer.param_sql_types.remove(&position);

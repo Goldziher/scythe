@@ -105,8 +105,10 @@ pub(crate) fn add_pg_enum_casts(
     super::rewrite_pg_typed_placeholders(sql, analyzed_params, params, true, |position| {
         let param = super::resolved_param_for_position(analyzed_params, params, position);
         let element = r2dbc_text_array_element(&param.neutral_type);
-        let cast = element
-            .map(|key| super::list_params::text_array_cast(super::cast_type_name(analyzed_params, position, key)));
+        let cast = element.map(|key| {
+            let name = super::cast_type_name(analyzed_params, position, key);
+            super::list_params::text_array_cast(name.strip_suffix("[]").unwrap_or(name))
+        });
         format!("${position}{}", cast.unwrap_or_default())
     })
     .0
@@ -133,8 +135,9 @@ pub(crate) fn kotlin_pg_array_element_text(element: &str) -> &'static str {
 /// `bytea[]` is among them because r2dbc-postgresql does not escape the `\` of
 /// a `byte[][]` element, so the server stores the hex digits as the bytes.
 /// JSON, network and interval values are Java strings, and the server has no
-/// operator or assignment from `text[]` to their arrays. `jsonb` is what a
-/// `json` column takes too.
+/// operator or assignment from `text[]` to their arrays. The names returned
+/// here are the defaults: a declared `json[]`, `cidr[]` or `macaddr[]` is
+/// cast to as written.
 fn r2dbc_text_array_element(neutral_type: &str) -> Option<&str> {
     let element = super::list_params::element_type(neutral_type)?;
     match element {
