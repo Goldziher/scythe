@@ -10,8 +10,9 @@
 
 use std::time::{Duration, Instant};
 
+use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Opts};
+use mysql_async::{Conn, OkPacket, Opts};
 use tokio::sync::Mutex;
 
 use super::engine::{
@@ -32,10 +33,6 @@ const LOCK_NAME_HASH_LEN: usize = 32;
 const MAX_LOCK_WAIT_SECS: u64 = 31_536_000;
 
 const IMPLICIT_COMMIT_MODE: &str = "statement by statement: MySQL DDL commits implicitly";
-
-// Open transactions of this connection that hold changes.
-const OPEN_TRANSACTIONS_QUERY: &str =
-    "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = CONNECTION_ID()";
 
 /// A connection to the target database plus the history table it uses.
 pub struct Session {
@@ -83,18 +80,20 @@ impl Session {
         Ok(elapsed_millis(started.elapsed()))
     }
 
-    // A file that switched autocommit off or left a transaction with changes
-    // open would have the history row and every later file run inside it.
-    // `innodb_trx` lists the connection's own open transactions (a statement
-    // that changed nothing does not start one) but needs the PROCESS
-    // privilege, so an account without it only gets the autocommit check.
+    // A file that switched autocommit off or left a transaction open would have the history row
+    // and every later file run inside it. The server reports both with every reply. Its
+    // `innodb_trx` table does not: it is a cache up to 100ms old, and lists no transaction that
+    // has changed nothing yet.
     async fn ensure_autocommit(&self, file: &MigrationFile) -> Result<(), String> {
         let check_failed =
             |error: mysql_async::Error| format!("{}: failed to check the transaction state: {error}", file.version);
         let mut conn = self.conn.lock().await;
-        let autocommit: Option<i64> = conn.query_first("SELECT @@autocommit").await.map_err(check_failed)?;
-        let open: Option<i64> = conn.query_first(OPEN_TRANSACTIONS_QUERY).await.ok().flatten();
-        if autocommit == Some(1) && open.unwrap_or(0) == 0 {
+        conn.query_drop("DO 0").await.map_err(check_failed)?;
+        let status = conn.last_ok_packet().map(OkPacket::status_flags);
+        if status.is_some_and(|status| {
+            status.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+                && !status.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
+        }) {
             return Ok(());
         }
         let _ = conn.query_drop("ROLLBACK").await;
