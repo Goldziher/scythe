@@ -4,6 +4,7 @@ pub(crate) mod access;
 pub(crate) mod annotations;
 mod behaviour;
 pub(crate) mod deparse;
+mod dependents;
 mod relations;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,10 @@ pub struct DiffOptions {
 /// privileges `options` leaves uncompared. Objects are matched by name,
 /// functions by name and input argument types; nothing is detected as renamed.
 ///
+/// Replacing or recreating a table, view, type, function or column drops what
+/// depends on it. Each dependent the desired state keeps is then reported as
+/// created, with its row-level-security flags, comments, owner and privileges.
+///
 /// # Errors
 ///
 /// [`InspectError::ServerMajorMismatch`] when the catalogs come from different
@@ -49,14 +54,22 @@ pub fn diff(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions
     }
     let mut out = Diff::default();
     annotations::unsupported(live, desired, options, &mut out);
-    relations::compare(live, desired, options, &mut out);
-    behaviour::compare(live, desired, &mut out);
-    access::compare(live, desired, options, &mut out);
-    annotations::comments(live, desired, &mut out);
+    objects(live, desired, options, &mut out);
+    if let Some(remaining) = dependents::remaining(live, desired, &out.changes) {
+        out.changes.clear();
+        objects(&remaining, desired, options, &mut out);
+    }
     out.changes.sort();
     out.unsupported.sort();
     out.unsupported.dedup();
     Ok(out)
+}
+
+fn objects(live: &ObjectCatalog, desired: &ObjectCatalog, options: &DiffOptions, out: &mut Diff) {
+    relations::compare(live, desired, options, out);
+    behaviour::compare(live, desired, out);
+    access::compare(live, desired, options, out);
+    annotations::comments(live, desired, out);
 }
 
 // The two sides of every key either list has.

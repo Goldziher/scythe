@@ -526,10 +526,12 @@ message = "index `{schema_name}.{index_name}` on `{schema_name}.{table_name}` ({
 explanation = "pg_stat_user_indexes.idx_scan counts the scans of an index since the statistics were last reset. An index that stays at zero over a long window serves no query but still costs every write. Unique, primary-key, exclusion, replica-identity and constraint-backing indexes are skipped because they enforce something even when no query scans them, and so is an index that covers a foreign key unless another valid index covers it too (the same covering rule as SC-INS01: valid, not partial, btree or hash, with the foreign-key columns as its first key columns in any order): dropping the last cover would turn every delete on the referenced table into a sequential scan. Another index counts as the cover only if SC-INS15 does not report it itself, so when several unscanned indexes cover the same foreign key none of them is reported; SC-INS03 and SC-INS16 name the redundant ones among them. An index can also be reported here and by SC-INS16 (a prefix of another index that is itself unused); drop one, then run the check again before dropping the other. Statistics are kept per server: an index unused on the primary may serve reads on a replica, and a recent reset or crash makes a zero count meaningless, which is why a minimum window (`unused_index_min_stats_age_days`) and a minimum size (`unused_index_min_size_bytes`) apply. When statistics were never reset the window starts at the postmaster start time. An index a partition inherited from a partitioned parent's index is skipped, because PostgreSQL refuses to drop it on its own."
 remediation = "Confirm on every replica and across a full business cycle that the index is unused, then run `DROP INDEX CONCURRENTLY {qualified_index}`. Raise or lower the thresholds under `[inspect]` in scythe.toml."
 sql = """
-WITH unscanned AS (
+WITH sized AS MATERIALIZED (
     SELECT s.indexrelid, s.relid, s.schemaname, s.relname, s.indexrelname,
            x.indrelid, x.indkey, x.indnkeyatts,
-           (x.indpred IS NULL AND xam.amname IN ('btree', 'hash')) AS can_cover_fk
+           (x.indpred IS NULL AND xam.amname IN ('btree', 'hash')) AS can_cover_fk,
+           -- NULL once the index is dropped, so it is measured only here
+           pg_relation_size(s.indexrelid) AS index_bytes
     FROM pg_stat_user_indexes s
     JOIN pg_index x ON x.indexrelid = s.indexrelid
     JOIN pg_class xc ON xc.oid = x.indexrelid
@@ -541,12 +543,14 @@ WITH unscanned AS (
       AND NOT x.indisexclusion
       AND NOT x.indisreplident
       AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = s.indexrelid)
-      AND pg_relation_size(s.indexrelid) >= $1::bigint
+),
+unscanned AS (
+    SELECT * FROM sized WHERE index_bytes >= $1::bigint
 )
 SELECT u.schemaname AS schema_name,
        u.relname    AS table_name,
        u.indexrelname AS index_name,
-       pg_size_pretty(pg_relation_size(u.indexrelid)) AS index_size,
+       pg_size_pretty(u.index_bytes) AS index_size,
        to_char(COALESCE(d.stats_reset, pg_postmaster_start_time()), 'YYYY-MM-DD') AS stats_since,
        format('%I.%I', u.schemaname, u.indexrelname) AS qualified_index
 FROM unscanned u
@@ -917,16 +921,21 @@ message = "`{schema_name}.{table_name}` ({table_size}) has {dead_tuples} dead tu
 explanation = "pg_stat_user_tables.n_dead_tup counts row versions that no transaction can see any more but vacuum has not reclaimed. A high share means scans read pages that are mostly garbage and the table keeps growing. The figure is an estimate from statistics, which are per node and reset by `pg_stat_reset()` and crash recovery. Only tables above `table_bloat_min_size_bytes` whose dead share reaches `table_bloat_min_dead_percent` are reported, both set under `[inspect]`."
 remediation = "Run `VACUUM (VERBOSE, ANALYZE) {qualified_table}`, look for long-running transactions and abandoned replication slots that hold back the cleanup horizon, and tune the table's `autovacuum_vacuum_scale_factor`."
 sql = """
+WITH sized AS MATERIALIZED (
+    -- NULL once the table is dropped, so it is measured only here
+    SELECT *, pg_table_size(relid) AS table_bytes
+    FROM pg_stat_user_tables
+    WHERE n_dead_tup + n_live_tup > 0
+)
 SELECT s.schemaname AS schema_name,
        s.relname    AS table_name,
        s.n_live_tup::bigint AS live_tuples,
        s.n_dead_tup::bigint AS dead_tuples,
        round(100.0 * s.n_dead_tup / NULLIF(s.n_live_tup + s.n_dead_tup, 0), 1)::text AS dead_percent,
-       pg_size_pretty(pg_table_size(s.relid)) AS table_size,
+       pg_size_pretty(s.table_bytes) AS table_size,
        format('%I.%I', s.schemaname, s.relname) AS qualified_table
-FROM pg_stat_user_tables s
-WHERE s.n_dead_tup + s.n_live_tup > 0
-  AND pg_table_size(s.relid) >= $1::bigint
+FROM sized s
+WHERE s.table_bytes >= $1::bigint
   AND 100.0 * s.n_dead_tup / NULLIF(s.n_live_tup + s.n_dead_tup, 0) >= $2::bigint
   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = s.relid AND d.deptype = 'e')
 ORDER BY s.n_dead_tup DESC, s.schemaname, s.relname

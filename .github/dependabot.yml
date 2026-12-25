@@ -62,54 +62,11 @@ updates:
       # need a human to read a changelog.
       cargo-minor-and-patch:
         update-types: ["minor", "patch"]
-    ignore:
-      # tiberius 0.12 hard-pins the rustls 0.21 line, which transitively pins
-      # rustls-webpki 0.101.7 and makes its advisory permanently
-      # `security_update_not_possible`. It is not worth churning: tiberius
-      # reaches only two unpublished places -- crates/scythe-conformance
-      # (publish = false, behind the optional `mssql` feature) and
-      # integration_tests/rust-tiberius-mssql -- so no published scythe
-      # artifact carries the vulnerable path. Moving off it is tracked
-      # separately; a weekly PR that cannot succeed is pure noise.
-      - dependency-name: tiberius
-        update-types: ["version-update:semver-major"]
 
-  # Security updates are `event: dynamic` -- an advisory triggers them against
-  # whatever manifest contains the dependency, whether or not that path is
-  # configured above. integration_tests/rust-tiberius-mssql is a standalone
-  # cargo project with its own Cargo.lock, outside the root workspace, so the
-  # `/` entry's ignore list never reaches it.
-  #
-  # The result is a job that has failed every week since the advisory landed:
-  # the alert is on rustls-webpki, not on tiberius, so the tiberius rule above
-  # does not match it. tiberius 0.12 pins the rustls 0.21 line, which pins
-  # rustls-webpki 0.101.7; the earliest non-vulnerable release is 0.103.13.
-  # Dependabot reports `security_update_not_possible` -- there is no lockfile
-  # edit that resolves this, only moving off tiberius, which is tracked
-  # separately.
-  #
-  # An `ignore: rustls-webpki` entry here does NOT silence it, and was removed
-  # after being tried: Dependabot applies the rule (`Ignored versions: >= 0 -
-  # from .github/dependabot.yml`) and then fails the job with
-  # `all_versions_ignored`. That trades one red run for another, and the
-  # replacement error names the config instead of the advisory. The only thing
-  # that actually stops the weekly failure is dismissing the alert in the
-  # repository's Dependabot alerts view, which is a maintainer decision, not a
-  # config change -- nothing published carries the vulnerable path, since this
-  # project is generated test-harness code that never ships.
-  #
-  # That decision was taken on 2026-08-14: alerts #137, #138 and #139 are
-  # dismissed as `not_used`, matching #134-#136 against the root Cargo.lock.
-  # Do not re-open them expecting a fix; Dependabot's own log reports
-  # `security_update_not_possible` with an empty `conflicting-dependencies`
-  # list -- latest resolvable 0.101.7 against earliest fixed 0.103.13 -- which
-  # means the fixed version is unreachable, not merely unselected. A new alert
-  # will be filed for each new rustls-webpki advisory and will need the same
-  # decision until the move off tiberius lands.
-  #
-  # `open-pull-requests-limit: 0` still earns its place: it keeps ordinary
-  # version updates off a generated manifest (see the header). Drop this entry
-  # when the move off tiberius lands.
+  # integration_tests/rust-tiberius-mssql is a standalone cargo project with its
+  # own Cargo.lock, outside the root workspace. Its manifest is generated (see the
+  # header), so `open-pull-requests-limit: 0` keeps ordinary version updates off
+  # it; security alerts still apply.
   - package-ecosystem: cargo
     directory: "/integration_tests/rust-tiberius-mssql"
     schedule:
