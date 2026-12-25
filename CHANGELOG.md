@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A schema snapshot that is dropped before it finishes no longer leaves its transaction open on the connection.
 - `scythe plan` no longer replaces the same constraint, index, policy, trigger or view on every run when its condition
   nests a conjunction or disjunction inside the same one, as `BETWEEN` does.
 - `scythe plan` reads and creates the comment of a partitioned table.

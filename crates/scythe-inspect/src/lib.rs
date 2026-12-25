@@ -47,6 +47,7 @@ pub mod objects;
 pub mod plan;
 pub mod postgres;
 pub mod registry;
+mod rollback;
 pub mod schema_diff;
 pub mod snapshot;
 pub mod spec;

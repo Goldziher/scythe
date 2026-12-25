@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use tokio_postgres::{Client, Row};
 
-use crate::error::InspectError;
+use crate::{error::InspectError, rollback::RollbackOnDrop};
 
 use super::model::{
     Column, ColumnValue, Composite, CompositeField, Constraint, ConstraintKind, Dependency, Domain, DomainConstraint,
@@ -114,6 +114,7 @@ fn named(row: &Row) -> Named {
 /// Read every user-visible object of the database behind `client`, and how they
 /// depend on each other.
 pub(crate) async fn fetch(client: &Client) -> Result<Fetched, InspectError> {
+    let mut guard = RollbackOnDrop(Some(client));
     let read = async {
         client
             .batch_execute(BEGIN)
@@ -127,6 +128,7 @@ pub(crate) async fn fetch(client: &Client) -> Result<Fetched, InspectError> {
         .batch_execute(if read.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .await
         .map_err(|error| query_error("session", error));
+    guard.0 = None;
     let fetched = read?;
     end?;
     Ok(fetched)

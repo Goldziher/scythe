@@ -9,13 +9,10 @@ mod dependencies;
 mod relations;
 mod types;
 
-use std::future::Future;
-use std::pin::pin;
-use std::task::{Context, Waker};
-
 use tokio_postgres::{Client, Row};
 
 use crate::error::InspectError;
+use crate::rollback::RollbackOnDrop;
 use crate::snapshot::fetch::{BEGIN, USER_SCHEMA, not_extension_member};
 
 use super::{ExtensionObject, IntrospectOptions, ObjectCatalog, SchemaObject, Scope};
@@ -208,21 +205,6 @@ async fn read(client: &Client, options: &IntrospectOptions, scope: Scope) -> Res
         scope,
     };
     reader.catalog(options.grants).await
-}
-
-// Ends the read's transaction if the read is dropped before it has: the caller's
-// connection would otherwise stay in it.
-struct RollbackOnDrop<'a>(Option<&'a Client>);
-
-impl Drop for RollbackOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(client) = self.0 {
-            // `tokio_postgres` queues the statement on the first poll, behind
-            // whatever the dropped read had queued; the reply is not needed.
-            let rollback = pin!(client.batch_execute("ROLLBACK"));
-            let _ = rollback.poll(&mut Context::from_waker(Waker::noop()));
-        }
-    }
 }
 
 pub(super) async fn fetch(
