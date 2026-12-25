@@ -1,6 +1,8 @@
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token as SqlToken, Tokenizer};
+use sqlparser::ast::Statement;
+use sqlparser::dialect::{Dialect, PostgreSqlDialect};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Span, Token as SqlToken, TokenWithSpan, Tokenizer};
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
@@ -883,7 +885,10 @@ fn next_word(mask: &str, from: usize) -> Option<(usize, usize)> {
 /// Parse `sql` (already preprocessed for `dialect`) into its one statement.
 fn parse_single_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::ast::Statement, ScytheError> {
     let parser_dialect = dialect.to_sqlparser_dialect();
-    let statements = Parser::parse_sql(parser_dialect.as_ref(), sql)
+    let statements = Tokenizer::new(parser_dialect.as_ref(), sql)
+        .tokenize_with_location()
+        .map_err(ParserError::from)
+        .and_then(|tokens| parse_tokens(parser_dialect.as_ref(), tokens))
         .map_err(|e| ScytheError::syntax(format!("syntax error: {}", e)))?;
 
     if statements.len() == 1 {
@@ -896,6 +901,52 @@ fn parse_single_statement(sql: &str, dialect: &SqlDialect) -> Result<sqlparser::
         (Some(stmt), None) => Ok(stmt),
         _ => Err(ScytheError::syntax("expected exactly one SQL statement")),
     }
+}
+
+/// Parse `tokens` into statements.
+///
+/// sqlparser reads the `ON` of `INSERT ... SELECT x ON CONFLICT` as the alias of
+/// `x` when no clause separates them, although `ON` is reserved in every engine
+/// that has `ON CONFLICT`. Input it rejects is parsed once more with `LIMIT ALL`,
+/// which adds nothing to the syntax tree, ahead of each `ON CONFLICT`. The error
+/// reported is the one for the input as written.
+pub(crate) fn parse_tokens(dialect: &dyn Dialect, tokens: Vec<TokenWithSpan>) -> Result<Vec<Statement>, ParserError> {
+    let parse = |tokens| {
+        Parser::new(dialect)
+            .with_tokens_with_locations(tokens)
+            .parse_statements()
+    };
+    parse(tokens.clone()).or_else(|error| {
+        let separated = separate_on_conflict(tokens).ok_or_else(|| error.clone())?;
+        parse(separated).map_err(|_| error)
+    })
+}
+
+// `tokens` with `LIMIT ALL` ahead of each `ON CONFLICT`, or `None` without one.
+fn separate_on_conflict(tokens: Vec<TokenWithSpan>) -> Option<Vec<TokenWithSpan>> {
+    let is = |token: &TokenWithSpan, expected: Keyword| matches!(&token.token, SqlToken::Word(word) if word.keyword == expected);
+    let starts: Vec<usize> = (0..tokens.len())
+        .filter(|&index| is(&tokens[index], Keyword::ON))
+        .filter(|&index| {
+            tokens[index + 1..]
+                .iter()
+                .find(|token| !matches!(token.token, SqlToken::Whitespace(_)))
+                .is_some_and(|token| is(token, Keyword::CONFLICT))
+        })
+        .collect();
+    if starts.is_empty() {
+        return None;
+    }
+    let mut separated = Vec::with_capacity(tokens.len() + 2 * starts.len());
+    for (index, token) in tokens.into_iter().enumerate() {
+        if starts.contains(&index) {
+            for keyword in ["LIMIT", "ALL"] {
+                separated.push(TokenWithSpan::new(SqlToken::make_keyword(keyword), Span::empty()));
+            }
+        }
+        separated.push(token);
+    }
+    Some(separated)
 }
 
 /// Parse the SQL text of one query body, as [`parse_query_with_dialect`] does
@@ -1903,6 +1954,27 @@ SELECT id FROM users WHERE id = $1";
         let err = parse(input).expect_err("@row on :grouped must be rejected");
         assert_eq!(err.code, ErrorCode::InvalidAnnotation);
         assert!(err.message.contains("@row requires"), "got {}", err.message);
+    }
+
+    #[test]
+    fn test_on_conflict_after_a_select_source_without_from_is_not_an_alias() {
+        use sqlparser::ast::{OnInsert, SelectItem, SetExpr, Statement};
+
+        for dialect in [SqlDialect::PostgreSQL, SqlDialect::SQLite] {
+            let sql = "INSERT INTO t (a) SELECT 1 ON /* c */ CONFLICT (a) DO NOTHING RETURNING a";
+            let query = parse_query_with_dialect(&format!("-- @name Q\n-- @returns :one\n{sql}"), &dialect).unwrap();
+            let Statement::Insert(insert) = &query.stmt else {
+                panic!("{sql}: not an INSERT");
+            };
+            assert!(matches!(insert.on, Some(OnInsert::OnConflict(_))), "{sql}");
+            assert!(insert.returning.is_some(), "{sql}");
+            let source = insert.source.as_ref().expect("source");
+            assert!(source.limit_clause.is_none(), "{sql}");
+            let SetExpr::Select(select) = source.body.as_ref() else {
+                panic!("{sql}: not a SELECT source");
+            };
+            assert!(matches!(select.projection[..], [SelectItem::UnnamedExpr(_)]), "{sql}");
+        }
     }
 
     #[test]

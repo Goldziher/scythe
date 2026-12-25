@@ -58,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `INSERT ... SELECT <expr> ON CONFLICT` without a `FROM` clause is accepted, as PostgreSQL accepts it.
 - MySQL and MariaDB: `CAST(x AS SIGNED)` and `CAST(x AS UNSIGNED)` generate instead of failing (#461).
 - MySQL and MariaDB: a `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST`, `LEAST` or `UNION` that mixes signed and
   unsigned integers is `decimal` on MariaDB, and on MySQL `int64`, or `decimal` where one side is

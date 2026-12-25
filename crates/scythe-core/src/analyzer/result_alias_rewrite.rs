@@ -14,6 +14,7 @@ use super::helpers::{join_constraint, names_match, quoted_sql_name};
 use super::non_columns::date_part_keywords;
 
 use crate::dialect::SqlDialect;
+use crate::parser::parse_tokens;
 
 mod derived;
 
@@ -199,9 +200,19 @@ pub fn alias_result_columns(
     let Ok(tokens) = Tokenizer::new(parser_dialect.as_ref(), sql).tokenize_with_location() else {
         return Ok(None);
     };
-    let Ok(statement) = Parser::new(parser_dialect.as_ref())
-        .with_tokens_with_locations(tokens.clone())
-        .parse_statement()
+    // The whole text first: `parse_statement` alone stops short of the `RETURNING`
+    // of an `ON CONFLICT` that `parse_tokens` has to separate.
+    let Ok(statement) = parse_tokens(parser_dialect.as_ref(), tokens.clone())
+        .ok()
+        .and_then(|statements| statements.into_iter().next())
+        .map_or_else(
+            || {
+                Parser::new(parser_dialect.as_ref())
+                    .with_tokens_with_locations(tokens.clone())
+                    .parse_statement()
+            },
+            Ok,
+        )
     else {
         return Ok(None);
     };
@@ -983,6 +994,18 @@ mod tests {
         ] {
             assert_eq!(renamed(sql, &[("a", Some("a!"))]).as_deref(), Some(expected), "{sql}");
         }
+    }
+
+    #[test]
+    fn returning_is_renamed_after_an_on_conflict_that_follows_a_select_item() {
+        assert_eq!(
+            renamed(
+                "INSERT INTO t (x) SELECT $1 ON CONFLICT DO NOTHING RETURNING id::text",
+                &[("id", Some("id!"))]
+            )
+            .as_deref(),
+            Some("INSERT INTO t (x) SELECT $1 ON CONFLICT DO NOTHING RETURNING id::text AS \"id!\"")
+        );
     }
 
     #[test]

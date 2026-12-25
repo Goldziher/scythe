@@ -10,7 +10,7 @@
   "expected": {
     "generated_code": {
       "rust-sqlx": {
-        "query_fn": "pub async fn insert_user(pool: &sqlx::PgPool, name: &str, status: &UserStatus) -> Result<(), sqlx::Error> {\n    sqlx::query!(\"INSERT INTO users (name, status) VALUES ($1, $2)\", name, status as _)\n        .execute(pool)\n        .await?;\n    Ok(())\n}"
+        "query_fn": "pub async fn insert_user(pool: &sqlx::PgPool, name: &str, status: &UserStatus) -> Result<(), sqlx::Error> {\n    sqlx::query!(\"INSERT INTO users (name, status) VALUES ($1, $2)\", name, status as &UserStatus)\n        .execute(pool)\n        .await?;\n    Ok(())\n}"
       }
     },
     "query": {

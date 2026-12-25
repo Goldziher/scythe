@@ -331,7 +331,9 @@ fn a_written_column_is_found_whatever_its_case_where_the_engine_folds_it() {
             let query = parse_query_with_dialect(&format!("-- @name Q\n-- @returns :exec\n{body}"), &dialect)
                 .unwrap_or_else(|error| panic!("{engine}: {body}: {error}"));
             let analyzed = analyze(&catalog, &query).unwrap_or_else(|error| panic!("{engine}: {body}: {error}"));
-            assert_eq!(analyzed.params[0].neutral_type, "int32", "{engine}: {body}");
+            // SQLite stores every `int` in up to 8 bytes.
+            let expected = if engine == "sqlite" { "int64" } else { "int32" };
+            assert_eq!(analyzed.params[0].neutral_type, expected, "{engine}: {body}");
         }
     }
 }

@@ -286,14 +286,24 @@ fn r2dbc_casts_to_the_declared_array_element_type() {
         ("CIDR", "cidr"),
     ] {
         let schema = format!("CREATE TABLE t (id INT PRIMARY KEY, v {column}[] NOT NULL);");
-        for query in [
-            "-- @name Put\n-- @returns :exec\nUPDATE t SET v = $1;".to_string(),
-            "-- @name Put\n-- @returns :exec\nINSERT INTO t (id, v) VALUES (1, $1);".to_string(),
-            format!("-- @name Put\n-- @returns :exec\nDELETE FROM t WHERE v = $1::{column}[];"),
+        // A cast the query already writes is kept as written, not repeated.
+        for (query, cast_to) in [
+            (
+                "-- @name Put\n-- @returns :exec\nUPDATE t SET v = $1;".to_string(),
+                element,
+            ),
+            (
+                "-- @name Put\n-- @returns :exec\nINSERT INTO t (id, v) VALUES (1, $1);".to_string(),
+                element,
+            ),
+            (
+                format!("-- @name Put\n-- @returns :exec\nDELETE FROM t WHERE v = $1::{column}[];"),
+                column,
+            ),
         ] {
             for backend in ["java-r2dbc", "kotlin-r2dbc"] {
                 let code = generated_from(&schema, &query, backend).replace('\\', "");
-                let expected = format!("$1::text[]::{element}[]");
+                let expected = format!("$1::text[]::{cast_to}[]");
                 assert!(code.contains(&expected), "{backend} {column} {query}:\n{code}");
             }
         }
