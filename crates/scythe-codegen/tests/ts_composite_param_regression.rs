@@ -62,6 +62,7 @@ fn composite_param_query() -> AnalyzedQuery {
             nullable: true,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         query.composites = vec![address_composite()];
     })
@@ -214,6 +215,7 @@ fn typescript_postgres_binds_a_composite_field_in_a_multi_param_batch_item() {
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         },
         AnalyzedParam {
             name: "home_address".to_string(),
@@ -221,6 +223,7 @@ fn typescript_postgres_binds_a_composite_field_in_a_multi_param_batch_item() {
             nullable: true,
             position: 2,
             source_relation: None,
+            sql_type: None,
         },
     ];
     let result = generate_with_backend(&query, &*backend).expect("codegen must not fail on a composite param");

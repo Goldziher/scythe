@@ -1254,6 +1254,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1279,6 +1280,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1318,6 +1320,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1738,6 +1741,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1782,6 +1786,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -2343,6 +2348,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
         query.composites = vec![CompositeInfo {
@@ -3043,6 +3049,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 }],
             );
             let backend = get_backend(name, engine).unwrap();

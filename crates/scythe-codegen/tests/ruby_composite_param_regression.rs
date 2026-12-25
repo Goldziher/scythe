@@ -27,6 +27,7 @@ fn composite_param(name: &str, position: i64) -> AnalyzedParam {
         nullable: true,
         position,
         source_relation: None,
+        sql_type: None,
     }
 }
 
@@ -107,6 +108,7 @@ fn ruby_pg_encodes_composite_fields_in_multi_param_batches() {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             },
             composite_param("home_address", 2),
         ];

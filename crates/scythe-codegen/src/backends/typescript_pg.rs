@@ -2448,6 +2448,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 },
                 AnalyzedParam {
                     name: "email".to_string(),
@@ -2455,6 +2456,7 @@ mod tests {
                     nullable: false,
                     position: 2,
                     source_relation: None,
+                    sql_type: None,
                 },
             ],
         );
@@ -2492,6 +2494,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -2695,6 +2698,7 @@ mod tests {
                 nullable: true,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             },
             AnalyzedParam {
                 name: "id".to_string(),
@@ -2702,6 +2706,7 @@ mod tests {
                 nullable: false,
                 position: 2,
                 source_relation: None,
+                sql_type: None,
             },
         ];
         let result = crate::generate_with_backend(&query, &backend).unwrap();
@@ -2814,6 +2819,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 },
                 AnalyzedParam {
                     name: "email".to_string(),
@@ -2821,6 +2827,7 @@ mod tests {
                     nullable: false,
                     position: 2,
                     source_relation: None,
+                    sql_type: None,
                 },
             ],
         );
@@ -2898,6 +2905,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             },
             AnalyzedParam {
                 name: "others".to_string(),
@@ -2905,6 +2913,7 @@ mod tests {
                 nullable: true,
                 position: 2,
                 source_relation: None,
+                sql_type: None,
             },
         ];
 
@@ -2935,6 +2944,7 @@ mod tests {
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
 
         let result = crate::generate_with_backend(&query, &backend).unwrap();
@@ -3244,6 +3254,7 @@ export function registerScytheTypeParsers(parsers) {
                     nullable: false,
                     position: i64::try_from(index).unwrap() + 1,
                     source_relation: None,
+                    sql_type: None,
                 })
                 .collect();
         })
@@ -3427,6 +3438,7 @@ export function registerScytheTypeParsers(parsers) {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }];
             q.deprecated = None;
             q.source_table = None;
@@ -3451,6 +3463,7 @@ export function registerScytheTypeParsers(parsers) {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         )
     }

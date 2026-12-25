@@ -44,6 +44,7 @@ fn two_param_query(sql: &str, optional_params: Vec<String>) -> AnalyzedQuery {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             },
             AnalyzedParam {
                 name: "b".to_string(),
@@ -51,6 +52,7 @@ fn two_param_query(sql: &str, optional_params: Vec<String>) -> AnalyzedQuery {
                 nullable: false,
                 position: 2,
                 source_relation: None,
+                sql_type: None,
             },
         ];
         q.optional_params = optional_params;
@@ -70,6 +72,7 @@ fn one_param_query(sql: &str, optional_params: Vec<String>) -> AnalyzedQuery {
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
         q.optional_params = optional_params;
     })
