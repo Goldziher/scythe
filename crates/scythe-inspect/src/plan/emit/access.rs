@@ -468,7 +468,7 @@ impl Emitter<'_> {
     }
 }
 
-fn owner_of(catalog: &ObjectCatalog, object: &ObjectRef) -> Option<String> {
+pub(in crate::plan) fn owner_of(catalog: &ObjectCatalog, object: &ObjectRef) -> Option<String> {
     let ObjectRef { schema, name, .. } = object;
     let owner = match object.kind {
         ObjectKind::Schema => &catalog.schemas.iter().find(|s| s.name == *name)?.owner,

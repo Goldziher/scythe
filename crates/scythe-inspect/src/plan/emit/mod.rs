@@ -18,6 +18,8 @@ use super::diff::{DiffOptions, differences, object_ref};
 use super::format::{Phase, PlanOptions, SESSION, Step};
 use super::{Comparison, order};
 
+pub(super) use access::owner_of;
+
 // `statement` run under the settings the database gives the session, which
 // its data was written under, in place of those the plan's text needs.
 fn under_database_settings(statement: &str) -> String {

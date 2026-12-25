@@ -27,8 +27,9 @@ pub struct DiffOptions {
     /// installed outside them is never dropped.
     pub schemas: Vec<String>,
     /// History tables of migration tools, as `name` (in any schema) or
-    /// `schema.name`, spelled as the catalog has them. One the desired state
-    /// does not declare is left alone. `scythe_schema_migrations`, the default
+    /// `schema.name`, spelled as the catalog has them or as an unquoted
+    /// identifier that folds to it. One the desired state does not declare is
+    /// left alone. `scythe_schema_migrations`, the default
     /// of `scythe migrate`, is always one.
     pub history_tables: Vec<String>,
 }
@@ -86,11 +87,14 @@ const MIGRATION_HISTORY: &str = "scythe_schema_migrations";
 
 // Dropping one would make every applied migration pending again.
 fn keep_migration_history(live: &ObjectCatalog, desired: &ObjectCatalog, named: &[String], out: &mut Diff) {
+    // `migrate --table` folds the name to lower case, as an unquoted identifier
+    // is; another tool may have quoted it.
+    let spelled = |given: &str, found: &str| given == found || given.to_ascii_lowercase() == found;
     let is_history = |schema: &str, name: &str| {
         name == MIGRATION_HISTORY
             || named.iter().any(|table| match table.split_once('.') {
-                Some((of, table)) => of == schema && table == name,
-                None => table == name,
+                Some((of, table)) => spelled(of, schema) && spelled(table, name),
+                None => spelled(table, name),
             })
     };
     let declares = |catalog: &ObjectCatalog, schema: &str, name: &str| {

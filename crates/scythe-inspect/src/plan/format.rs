@@ -184,11 +184,16 @@ pub fn fingerprint(catalog: &ObjectCatalog) -> String {
 ///
 /// [`InspectError::Query`] when a catalog query fails.
 pub async fn live_fingerprint(client: &Client, options: &PlanOptions) -> Result<String, InspectError> {
+    Ok(fingerprint(&live_catalog(client, options).await?))
+}
+
+// The live side as a plan made with `options` reads it.
+pub(super) async fn live_catalog(client: &Client, options: &PlanOptions) -> Result<ObjectCatalog, InspectError> {
     let read = IntrospectOptions {
         schemas: options.schemas.clone(),
         grants: true,
     };
-    Ok(fingerprint(&introspect_side(client, &read).await?))
+    introspect_side(client, &read).await
 }
 
 // Names, comments and bodies come from the database, and a terminal obeys the
