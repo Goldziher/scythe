@@ -11,6 +11,7 @@ use crate::dialect::{SqlDialect, is_postgresql_engine};
 use crate::errors::{ErrorCode, ScytheError};
 use crate::parser::QueryCommand;
 
+use super::scope::is_definition_list;
 use super::types::{AnalyzedColumn, AnalyzedParam, Scope, TypeInfo};
 
 /// Whether the catalog describes PostgreSQL itself. The PostgreSQL dialect is
@@ -475,7 +476,9 @@ pub(super) fn detect_select_star_source(stmt: &Statement) -> Option<String> {
         if is_star
             && select.from.len() == 1
             && select.from[0].joins.is_empty()
-            && let TableFactor::Table { name, .. } = &select.from[0].relation
+            && let TableFactor::Table { name, args, alias, .. } = &select.from[0].relation
+            // A record function's columns come from this query's own list, so its rows are no shared model.
+            && !(args.is_some() && alias.as_ref().is_some_and(is_definition_list))
         {
             let table_name = object_name_to_string(name).to_lowercase();
             return Some(table_name);
