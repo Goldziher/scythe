@@ -121,7 +121,7 @@ class PackageReleaseTests(unittest.TestCase):
             for name in names:
                 self.assertNotIn("/", name, f"{name} is not flat at the archive root")
             member = tar.extractfile("scythe")
-            self.assertIsNotNone(member)
+            assert member is not None
             self.assertEqual(binary.read_bytes(), member.read())
 
     def test_refuses_to_ship_an_archive_missing_a_helper(self) -> None:

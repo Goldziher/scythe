@@ -9,11 +9,11 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@duckdb/node-api": "^2.0.1-r.1"
+		"@duckdb/node-api": "^2.0.1-r.2"
 	},
 	"devDependencies": {
 		"@types/node": "^26.6.12",
-		"tsx": "^4.23.15",
-		"typescript": "^7.0.2"
+		"tsx": "^4.23.16",
+		"typescript": "^7.1.2"
 	}
 }

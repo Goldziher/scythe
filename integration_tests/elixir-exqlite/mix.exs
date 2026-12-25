@@ -20,8 +20,8 @@ defmodule ScytheIntegrationTest.MixProject do
 
   defp deps do
     [
-      {:exqlite, "~> 0.43.0"},
-      {:decimal, "~> 3.2"}
+      {:exqlite, "~> 0.44.0"},
+      {:decimal, "~> 3.2 and >= 3.2.1"}
     ]
   end
 end

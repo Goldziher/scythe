@@ -14,7 +14,7 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Go module requirements in the generated go.mod. The `v` is captured inside currentValue because the go datasource reports versions v-prefixed; leaving it outside the group makes the replacement render `vv5.11.0`. The `go 1.25.7` toolchain floor above is a hand-maintained tracking value (see the template comment), not a dependency pin -- it still never matches, because this pattern requires a literal `v` that only require(...) entries have.",
+      "description": "Go module requirements in the generated go.mod. The `v` is captured inside currentValue because the go datasource reports versions v-prefixed; leaving it outside the group makes the replacement render `vv5.11.0`. The `go` directive is not a dependency pin and never matches, because this pattern requires a literal `v` that only require(...) entries have.",
       "fileMatch": ["/^tools/integration-test-generator/templates/go\\.mod\\.jinja$/"],
       "matchStrings": ["\\n  (?<depName>[\\w./-]+) (?<currentValue>v[\\w.+-]+)"],
       "datasourceTemplate": "go"

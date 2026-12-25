@@ -33,4 +33,4 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "duckdb", specifier = ">=1.1" }]
+requires-dist = [{ name = "duckdb", specifier = ">=2.0.1" }]

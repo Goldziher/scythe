@@ -9,12 +9,12 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"mssql": "^12.8.4"
+		"mssql": "^12.8.9"
 	},
 	"devDependencies": {
 		"@types/mssql": "^12.3.2",
 		"@types/node": "^26.6.12",
-		"tsx": "^4.23.15",
-		"typescript": "^7.0.2"
+		"tsx": "^4.23.16",
+		"typescript": "^7.1.2"
 	}
 }

@@ -2,7 +2,7 @@ module scythe-integration/go-godror-oracle
 
 go 1.27
 
-require github.com/godror/godror v0.52.0
+require github.com/godror/godror v0.54.0
 
 require (
 	github.com/VictoriaMetrics/easyproto v1.2.0 // indirect

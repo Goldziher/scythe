@@ -11,7 +11,8 @@ released fakesnow version.
 `snowflake-connector-python<5` is pinned because fakesnow 0.11.10 imports
 `snowflake.connector.converter`, which 5.0 removed, while its own metadata
 leaves the connector unbounded -- without the pin `uv run` resolves 5.x and the
-server dies at import. fakesnow has no 5.x-compatible release yet.
+server dies at import. Newer fakesnow supports 5.x, but this script patches
+fakesnow internals, so moving the pin means porting those patches.
 """
 
 import asyncio

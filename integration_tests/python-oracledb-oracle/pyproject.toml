@@ -3,5 +3,5 @@ name = "scythe-integration-oracledb"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
-  "oracledb>=2.0",
+  "oracledb>=26.2.0",
 ]
