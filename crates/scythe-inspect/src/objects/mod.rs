@@ -21,6 +21,7 @@ use tokio_postgres::Client;
 
 use crate::error::InspectError;
 
+pub(crate) use fetch::FORMATTING;
 pub use model::{
     ColumnObject, ColumnReference, CommentObject, CompositeAttribute, ConstraintObject, ConstraintType, DependencyEdge,
     DomainCheck, ExtensionObject, ExtensionState, FunctionObject, GeneratedColumn, GrantObject, GrantTarget, Grantee,

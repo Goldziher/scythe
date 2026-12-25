@@ -65,7 +65,7 @@ impl std::error::Error for UnterminatedRegion {}
 /// dollar-quoted body is never closed.
 pub fn split_sql_statements(sql: &str, dialect: &SqlDialect) -> Result<Vec<SqlStatementSpan>, UnterminatedRegion> {
     let options = LexOptions::for_dialect(dialect);
-    let line_starts = line_starts(sql);
+    let line_starts = line_starts(sql, options.cr_ends_line_comments);
     if let Some(offset) = unterminated_region_start(sql, options) {
         return Err(UnterminatedRegion {
             offset,
@@ -373,9 +373,19 @@ fn ends_untracked_construct(sql: &str, token: &Token) -> bool {
         .any(|word| token.is_keyword(sql, word))
 }
 
-fn line_starts(sql: &str) -> Vec<usize> {
+// Where each line starts. With `lone_cr`, a carriage return that no line feed
+// follows ends a line too.
+fn line_starts(sql: &str, lone_cr: bool) -> Vec<usize> {
+    let bytes = sql.as_bytes();
+    let ends_line = |index: usize| {
+        bytes[index] == b'\n' || (lone_cr && bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
+    };
     std::iter::once(0)
-        .chain(sql.match_indices('\n').map(|(index, _)| index + 1))
+        .chain(
+            (0..bytes.len())
+                .filter(|&index| ends_line(index))
+                .map(|index| index + 1),
+        )
         .collect()
 }
 
@@ -394,6 +404,15 @@ mod tests {
             .into_iter()
             .map(|statement| statement.text)
             .collect()
+    }
+
+    #[test]
+    fn ends_a_postgresql_line_comment_at_a_carriage_return() {
+        let sql = "-- note\rCREATE TABLE a ();\rCREATE TABLE b ();\r";
+        let statements = split_sql_statements(sql, &SqlDialect::PostgreSQL).unwrap();
+        let found: Vec<_> = statements.iter().map(|s| (s.text.as_str(), s.line)).collect();
+        assert_eq!(found, [("CREATE TABLE a ()", 2), ("CREATE TABLE b ()", 3)]);
+        assert_eq!(texts("-- note\rSELECT 1;", SqlDialect::MySQL), Vec::<String>::new());
     }
 
     #[test]

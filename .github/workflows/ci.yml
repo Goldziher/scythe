@@ -24,6 +24,8 @@ jobs:
       id-token: write
     with:
       setup-rust: true
+      # Match the pin in mise.toml; the shared workflow defaults to an older release. ~keep
+      poly-version: "v0.38.0"
 
   toolchain:
     name: "Validate: Toolchain"
@@ -242,10 +244,8 @@ jobs:
       #   --all-features            `tiberius` reaches the graph only through
       #                             scythe-conformance's optional `mssql`
       #                             feature. Without this, `cargo deny check`
-      #                             prints "advisories ok" while four RUSTSEC
-      #                             advisories in that chain are invisible to
-      #                             it -- a gate that passes because it cannot
-      #                             see what it is checking.
+      #                             cannot see that chain and passes without
+      #                             having checked it.
       #   -D advisory-not-detected  an ignore entry that no longer matches
       #                             anything is a warning by default, so
       #                             deny.toml's ignore list would decay into

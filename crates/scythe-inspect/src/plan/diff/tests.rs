@@ -689,7 +689,7 @@ fn should_match_function_grants_by_signature_and_column_grants_by_column() {
 
     assert_eq!(
         summary(&run(&side("a integer"), &side("b integer"))),
-        ["Recreate function app.f.integer"]
+        ["Create grant app.f.integer", "Recreate function app.f.integer"]
     );
     assert_eq!(summary(&run(&column_grant, &granted)), ["Create grant app.t.a"]);
 }

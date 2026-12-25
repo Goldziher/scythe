@@ -46,6 +46,8 @@ pub(crate) struct LexOptions {
     /// Whether `q'[...]'` alternative-quoting literals exist (Oracle): the
     /// delimiter after `q'` closes the literal only when followed by `'`.
     pub oracle_q_quotes: bool,
+    /// Whether a carriage return ends a line comment, as a line feed does.
+    pub cr_ends_line_comments: bool,
 }
 
 impl LexOptions {
@@ -61,6 +63,7 @@ impl LexOptions {
         backtick_identifiers: false,
         bracket_identifiers: false,
         oracle_q_quotes: false,
+        cr_ends_line_comments: false,
     };
 
     /// PostgreSQL's rules, also the ones used for PostgreSQL-only rewrites.
@@ -68,6 +71,7 @@ impl LexOptions {
         nested_comments: true,
         dollar_quotes: true,
         backslash_escapes: BackslashEscapes::EscapeStringsOnly,
+        cr_ends_line_comments: true,
         ..Self::STANDARD
     };
 
@@ -412,11 +416,11 @@ fn region_at(sql: &str, start: usize, options: LexOptions) -> Option<Region> {
         b'`' if options.backtick_identifiers => Some(Region::quoted(quoted_end(bytes, start, b'`', false))),
         b'[' if options.bracket_identifiers => Some(Region::quoted(quoted_end(bytes, start, b']', false))),
         b'-' if next_is(b'-') && dash_comment_opens(sql, start, options) => {
-            Some(Region::line_comment(line_comment_end(bytes, start)))
+            Some(Region::line_comment(line_comment_end(bytes, start, options)))
         }
-        b'#' if options.hash_comments => Some(Region::line_comment(line_comment_end(bytes, start))),
+        b'#' if options.hash_comments => Some(Region::line_comment(line_comment_end(bytes, start, options))),
         b'/' if next_is(b'/') && options.double_slash_comments => {
-            Some(Region::line_comment(line_comment_end(bytes, start)))
+            Some(Region::line_comment(line_comment_end(bytes, start, options)))
         }
         b'/' if next_is(b'*') => Some(Region::comment(block_comment_end(
             bytes,
@@ -523,10 +527,10 @@ fn quoted_end(bytes: &[u8], start: usize, close: u8, backslash_escapes: bool) ->
     (bytes.len(), false)
 }
 
-fn line_comment_end(bytes: &[u8], start: usize) -> usize {
+fn line_comment_end(bytes: &[u8], start: usize, options: LexOptions) -> usize {
     bytes[start..]
         .iter()
-        .position(|byte| *byte == b'\n')
+        .position(|byte| *byte == b'\n' || (options.cr_ends_line_comments && *byte == b'\r'))
         .map_or(bytes.len(), |offset| start + offset)
 }
 
