@@ -314,6 +314,8 @@ jobs:
             os: macos-26-intel
           - triple: x86_64-pc-windows-msvc
             os: windows-2022
+            # ~keep Fat LTO grows the MSVC binary instead of shrinking it.
+            lto: "off"
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -340,6 +342,8 @@ jobs:
           config-ref: ${{ github.sha }}
 
       - name: Build the release binary
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto || 'fat' }}
         run: |
           set -euo pipefail
           ulimit -n 4096 || true
