@@ -226,6 +226,10 @@ catch (InvalidOperationException)
 Assert(!deletedUserWasFound, "DeleteUser", "user should not exist after deletion");
 Pass("DeleteUser");
 
+{% if runtime_checks -%}
+{% include "runtime_checks.cs.jinja" %}
+
+{% endif -%}
 if (exitCode == 0)
 {
     Console.WriteLine("ALL TESTS PASSED");

@@ -36,7 +36,7 @@ use scythe_backend::types::resolve_type;
 use scythe_core::SqlDialect;
 use scythe_core::analyzer::AnalyzedParam;
 
-use crate::backend_trait::ResolvedParam;
+use crate::backend_trait::{ResolvedColumn, ResolvedParam};
 
 /// One bind the generated code makes: the zero-based placeholder index and the
 /// parameter whose value goes there.
@@ -110,6 +110,26 @@ pub(crate) fn add_pg_enum_casts(
         format!("${position}{}", cast.unwrap_or_default())
     })
     .0
+}
+
+/// The child row class of a Kotlin `:grouped` query. A self-join may select no
+/// column of its own for the child, and a `data class` needs at least one.
+pub(crate) fn kotlin_child_class(name: &str, columns: &[ResolvedColumn]) -> String {
+    if columns.is_empty() {
+        return format!("class {name}\n");
+    }
+    let fields: String = columns
+        .iter()
+        .map(|col| format!("    val {}: {},\n", col.field_name, col.full_type))
+        .collect();
+    format!("data class {name}(\n{fields})\n")
+}
+
+/// Whether a PostgreSQL parameter of this type is bound without a type, so the
+/// server takes the column's. The host type is a string, which r2dbc-postgresql
+/// sends as `varchar`, and there is no assignment from that to these.
+pub(crate) fn binds_untyped(neutral_type: &str) -> bool {
+    matches!(neutral_type, "json" | "inet" | "interval")
 }
 
 /// The lambda the Kotlin `toPgArray` helper applies to each element of a list

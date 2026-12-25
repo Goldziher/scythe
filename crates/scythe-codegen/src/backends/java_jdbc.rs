@@ -205,14 +205,15 @@ fn ps_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiver
             pg_array_element_text(element)
         )
     } else if param.neutral_type.starts_with("enum::") {
-        if engine == "postgresql" {
-            format!(
-                "ps.setObject({}, {}.getValue(), java.sql.Types.OTHER);",
-                index + 1,
-                receiver
-            )
+        let value = if param.nullable {
+            format!("{receiver} == null ? null : {receiver}.getValue()")
         } else {
-            format!("ps.setString({}, {}.getValue());", index + 1, receiver)
+            format!("{receiver}.getValue()")
+        };
+        if engine == "postgresql" {
+            format!("ps.setObject({}, {value}, java.sql.Types.OTHER);", index + 1)
+        } else {
+            format!("ps.setString({}, {value});", index + 1)
         }
     } else if param.neutral_type.starts_with("composite::") && engine == "postgresql" {
         format!(

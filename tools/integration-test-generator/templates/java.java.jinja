@@ -80,6 +80,11 @@ public class IntegrationTest {
         testCreateOrderWithNullNotes(cf);
         testDeleteOrdersByUser(cf);
         testDeleteUser(cf);
+{%- if runtime_checks %}
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, user, password)) {
+            testRuntimeChecks(cf, conn);
+        }
+{%- endif %}
 
 {%- endcall %}
 
@@ -105,6 +110,10 @@ public class IntegrationTest {
     }
 
     private static int createdUserId;
+
+{% if runtime_checks -%}
+{% include "runtime_checks.java.jinja" %}
+{% endif -%}
 
 {{- java.test_program("r2dbc-postgresql") }}
 }

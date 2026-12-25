@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"time"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -70,6 +72,7 @@ func main() {
 	testGetUserProfile(ctx, pool)
 	testRoundTripUserAddress(ctx, pool)
 	testListParams(ctx, pool)
+	testRuntimeChecks(ctx, pool)
 	testDeleteUser(ctx, pool)
 
 	fmt.Printf("\nResults: %d passed, %d failed\n", passed, failed)
@@ -503,4 +506,167 @@ func testDeleteUser(ctx context.Context, pool *pgxpool.Pool) {
 		return
 	}
 	pass(name)
+}
+
+// Runs every query of sql/pg_runtime, on its own tables.
+func testRuntimeChecks(ctx context.Context, pool *pgxpool.Pool) {
+	_, thisFile, _, _ := runtime.Caller(0)
+	schemaPath := filepath.Join(filepath.Dir(thisFile), "../sql/pg", "..", "pg_runtime", "schema.sql")
+	schema, err := os.ReadFile(schemaPath)
+	if err != nil {
+		fail("RuntimeSchema", err)
+		return
+	}
+	drop := "DROP TABLE IF EXISTS rt_docs; DROP TYPE IF EXISTS rt_mood; DROP TYPE IF EXISTS rt_point;"
+	if _, err := pool.Exec(ctx, drop+string(schema)); err != nil {
+		fail("RuntimeSchema", err)
+		return
+	}
+	// pgx caches type information per connection, so new types need new connections.
+	pool.Reset()
+
+	check := func(name string, run func(ctx context.Context) error) {
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := run(ctx); err != nil {
+			fail(name, err)
+			return
+		}
+		pass(name)
+	}
+	expect := func(got, want string) error {
+		if got != want {
+			return fmt.Errorf("expected %s, got %s", want, got)
+		}
+		return nil
+	}
+	total := func(ctx context.Context, name *string, score *int32, mood *queries.RtMood) (string, error) {
+		row, err := queries.CountDocsNamed(ctx, pool, name, score, mood)
+		return fmt.Sprint(row.Total), err
+	}
+
+	check("BatchScalar", func(ctx context.Context) error {
+		if err := queries.BatchInsertDocNamesBatch(ctx, pool, []string{"a", "b"}); err != nil {
+			return err
+		}
+		if err := queries.BatchInsertDocNamesBatch(ctx, pool, []string{}); err != nil {
+			return err
+		}
+		extra := json.RawMessage(`{"n": 1}`)
+		if err := queries.BatchInsertDocsBatch(ctx, pool, []queries.BatchInsertDocsBatchParams{
+			{Name: "c", Doc: json.RawMessage(`{"c": 1}`), Extra: &extra},
+			{Name: "d", Doc: json.RawMessage(`[]`)},
+		}); err != nil {
+			return err
+		}
+		if err := queries.BatchTouchDocsBatch(ctx, pool, 2); err != nil {
+			return err
+		}
+		got, err := total(ctx, nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		twice := int32(2)
+		touched, err := total(ctx, nil, &twice, nil)
+		if err != nil {
+			return err
+		}
+		return expect(got+" "+touched, "4 4")
+	})
+
+	check("JsonBind", func(ctx context.Context) error {
+		if _, err := queries.InsertDoc(ctx, pool, "nulls", json.RawMessage(`{}`), nil, nil, nil, nil, nil, nil, nil); err != nil {
+			return err
+		}
+		extra := json.RawMessage(`{"e": 1}`)
+		raw := json.RawMessage(`{"b":1,  "a":2}`)
+		tags := []json.RawMessage{json.RawMessage(`{"t": 1}`), json.RawMessage(`2`)}
+		mood := queries.RtMoodHappy
+		score := int32(7)
+		row, err := queries.InsertDoc(ctx, pool, "full", json.RawMessage(`{"d": 1}`), &extra, &raw, &tags, nil, &mood, &score, nil)
+		if err != nil {
+			return err
+		}
+		if row.Raw == nil {
+			return fmt.Errorf("raw is NULL")
+		}
+		// pgx marshals a json.RawMessage, which compacts it, so only the key order survives.
+		return expect(string(row.Doc)+string(*row.Raw), `{"d": 1}{"b":1,"a":2}`)
+	})
+
+	check("NullOptional", func(ctx context.Context) error {
+		name := "full"
+		mood := queries.RtMoodHappy
+		score := int32(7)
+		all, err := total(ctx, nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		one, err := total(ctx, &name, &score, &mood)
+		if err != nil {
+			return err
+		}
+		return expect(all+" "+one, "6 1")
+	})
+
+	check("JsonbList", func(ctx context.Context) error {
+		row, err := queries.EncodeJsonbList(ctx, pool, []json.RawMessage{json.RawMessage(`{"a": 1}`), json.RawMessage(`[2]`)})
+		if err != nil {
+			return err
+		}
+		return expect(*row.Encoded, `[{"a": 1}, [2]]`)
+	})
+
+	check("CompositeList", func(ctx context.Context) error {
+		x, label := int32(1), `a "b", \c`
+		point := queries.RtPoint{X: &x, Label: &label}
+		row, err := queries.EncodePointList(ctx, pool, []queries.RtPoint{point, {}})
+		if err != nil {
+			return err
+		}
+		nullable, err := queries.EncodeNullablePointList(ctx, pool, []*queries.RtPoint{nil, &point})
+		if err != nil {
+			return err
+		}
+		if err := queries.SetDocSpot(ctx, pool, &point, "full"); err != nil {
+			return err
+		}
+		if err := queries.SetDocSpot(ctx, pool, nil, "nulls"); err != nil {
+			return err
+		}
+		ids, err := queries.ListDocIdsBySpots(ctx, pool, []queries.RtPoint{point})
+		if err != nil {
+			return err
+		}
+		return expect(fmt.Sprintf("%s %s %d", *row.Encoded, *nullable.Encoded, len(ids)),
+			`[{"x": 1, "label": "a \"b\", \\c"}, {"x": null, "label": null}] [null, {"x": 1, "label": "a \"b\", \\c"}] 1`)
+	})
+
+	check("PrecastList", func(ctx context.Context) error {
+		row, err := queries.EncodePrecastMoodList(ctx, pool, []string{"happy", "sad"})
+		if err != nil {
+			return err
+		}
+		return expect(*row.Encoded, `["happy", "sad"]`)
+	})
+
+	check("GroupedSelfJoin", func(ctx context.Context) error {
+		parent, err := queries.InsertDoc(ctx, pool, "parent", json.RawMessage(`{}`), nil, nil, nil, nil, nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"kid1", "kid2"} {
+			if _, err := queries.InsertDoc(ctx, pool, name, json.RawMessage(`{}`), nil, nil, nil, nil, nil, nil, &parent.Id); err != nil {
+				return err
+			}
+		}
+		rows, err := queries.ListParentDocs(ctx, pool)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 {
+			return fmt.Errorf("expected 1 parent, got %d", len(rows))
+		}
+		return expect(fmt.Sprintf("%s %d", rows[0].Name, len(rows[0].Children)), "parent 2")
+	})
 }

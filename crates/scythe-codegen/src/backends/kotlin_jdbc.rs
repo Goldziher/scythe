@@ -183,10 +183,14 @@ fn jdbc_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiv
             jvm_common::kotlin_pg_array_element_text(element)
         )
     } else if param.neutral_type.starts_with("enum::") {
+        let call = if param.nullable { "?." } else { "." };
         if engine == "postgresql" {
-            format!("ps.setObject({}, {}.value, java.sql.Types.OTHER)", index + 1, receiver)
+            format!(
+                "ps.setObject({}, {receiver}{call}value, java.sql.Types.OTHER)",
+                index + 1
+            )
         } else {
-            format!("ps.setString({}, {}.value)", index + 1, receiver)
+            format!("ps.setString({}, {receiver}{call}value)", index + 1)
         }
     } else if param.neutral_type.starts_with("composite::") && engine == "postgresql" {
         format!("ps.setString({}, {}?.toPgText())", index + 1, receiver)
@@ -1208,11 +1212,7 @@ impl CodegenBackend for KotlinJdbcBackend {
     ) -> Result<String, ScytheError> {
         let mut out = String::new();
 
-        let _ = writeln!(out, "data class {}(", child_struct_name);
-        for col in child_columns {
-            let _ = writeln!(out, "    val {}: {},", col.field_name, col.full_type);
-        }
-        let _ = writeln!(out, ")");
+        out.push_str(&jvm_common::kotlin_child_class(child_struct_name, child_columns));
         let _ = writeln!(out);
 
         let _ = writeln!(out, "data class {}(", parent_struct_name);
@@ -1332,11 +1332,7 @@ impl CodegenBackend for KotlinJdbcBackend {
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
-        if ext {
-            let _ = writeln!(out, "    result");
-        } else {
-            let _ = writeln!(out, "    return result");
-        }
+        let _ = writeln!(out, "    return result");
         let _ = write!(out, "}}");
 
         Ok(out)

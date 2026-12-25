@@ -1,4 +1,4 @@
-// scythe:provenance v=0.22.2 backend=csharp-npgsql engine=postgresql schema=sch3:59e0edaa3ac94824 queries=q1:9ff53cc56b9a2723 options=opt1:cbf29ce484222325
+// scythe:provenance v=0.22.2 backend=csharp-npgsql engine=postgresql schema=sch3:3a8aa4a12a3f0ab7 queries=q1:ff5be7cf0b005711 options=opt1:cbf29ce484222325
 #nullable enable
 
 using Npgsql;
@@ -9,6 +9,11 @@ public enum UserStatus {
     Active,
     Inactive,
     Banned,
+}
+
+public enum RtMood {
+    Happy,
+    Sad,
 }
 
 public record ListUserIdsByIdsRow(
@@ -92,7 +97,7 @@ public record EncodeStatusListRow(
 );
 
 public static async Task<EncodeStatusListRow> EncodeStatusList(NpgsqlConnection conn, List<UserStatus> p1) {
-    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::user_status[]::user_status[])::text AS encoded", conn);
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::user_status[])::text AS encoded", conn);
     cmd.Parameters.AddWithValue("p1", p1.Select(v => v.ToDbValue()).ToList());
     await using var reader = await cmd.ExecuteReaderAsync();
     if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeStatusList expected exactly one row but found none");
@@ -134,7 +139,7 @@ public record EncodeNullableStatusListRow(
 );
 
 public static async Task<EncodeNullableStatusListRow> EncodeNullableStatusList(NpgsqlConnection conn, List<UserStatus?> p1) {
-    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::user_status[]::user_status[])::text AS encoded", conn);
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::user_status[])::text AS encoded", conn);
     cmd.Parameters.AddWithValue("p1", p1.Select(v => v?.ToDbValue()).ToList());
     await using var reader = await cmd.ExecuteReaderAsync();
     if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeNullableStatusList expected exactly one row but found none");
@@ -155,7 +160,7 @@ public static async Task<CreateOrderRow> CreateOrder(NpgsqlConnection conn, int 
     await using var cmd = new NpgsqlCommand(@"INSERT INTO orders (user_id, total, notes) VALUES (@p1, @p2, @p3) RETURNING id, user_id, total, notes, created_at", conn);
     cmd.Parameters.AddWithValue("p1", user_id);
     cmd.Parameters.AddWithValue("p2", total);
-    cmd.Parameters.AddWithValue("p3", notes);
+    cmd.Parameters.Add((object?)notes is { } bound3 ? new NpgsqlParameter("p3", bound3) : new NpgsqlParameter("p3", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
     await using var reader = await cmd.ExecuteReaderAsync();
     if (!await reader.ReadAsync()) throw new InvalidOperationException("CreateOrder expected exactly one row but found none");
     return new CreateOrderRow(
@@ -278,7 +283,7 @@ public record CreateUserRow(
 public static async Task<CreateUserRow> CreateUser(NpgsqlConnection conn, string name, string? email, UserStatus status) {
     await using var cmd = new NpgsqlCommand(@"INSERT INTO users (name, email, status) VALUES (@p1, @p2, @p3::user_status) RETURNING id, name, email, status, created_at", conn);
     cmd.Parameters.AddWithValue("p1", name);
-    cmd.Parameters.AddWithValue("p2", email);
+    cmd.Parameters.Add((object?)email is { } bound2 ? new NpgsqlParameter("p2", bound2) : new NpgsqlParameter("p2", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
     cmd.Parameters.AddWithValue("p3", status.ToDbValue());
     await using var reader = await cmd.ExecuteReaderAsync();
     if (!await reader.ReadAsync()) throw new InvalidOperationException("CreateUser expected exactly one row but found none");
@@ -293,7 +298,7 @@ public static async Task<CreateUserRow> CreateUser(NpgsqlConnection conn, string
 
 public static async Task UpdateUserEmail(NpgsqlConnection conn, string? email, int id) {
     await using var cmd = new NpgsqlCommand(@"UPDATE users SET email = @p1 WHERE id = @p2", conn);
-    cmd.Parameters.AddWithValue("p1", email);
+    cmd.Parameters.Add((object?)email is { } bound1 ? new NpgsqlParameter("p1", bound1) : new NpgsqlParameter("p1", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
     cmd.Parameters.AddWithValue("p2", id);
     await cmd.ExecuteNonQueryAsync();
 }
@@ -525,7 +530,7 @@ public record RoundTripUserAddressRow(
 
 public static async Task<RoundTripUserAddressRow> RoundTripUserAddress(NpgsqlConnection conn, UserAddress? address) {
     await using var cmd = new NpgsqlCommand(@"INSERT INTO users (name, status, address) VALUES ('Composite Parameter Round Trip', 'active', (@p1::text::user_address)) RETURNING address", conn);
-    cmd.Parameters.AddWithValue("p1", (object?)address?.ToPgText() ?? DBNull.Value);
+    cmd.Parameters.Add((object?)address?.ToPgText() is { } bound1 ? new NpgsqlParameter("p1", bound1) : new NpgsqlParameter("p1", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
     cmd.UnknownResultTypeList = new[] { true };
     await using var reader = await cmd.ExecuteReaderAsync();
     if (!await reader.ReadAsync()) throw new InvalidOperationException("RoundTripUserAddress expected exactly one row but found none");
@@ -575,6 +580,336 @@ public static async Task<GetUserOrdersAsJsonRow> GetUserOrdersAsJson(NpgsqlConne
     );
 }
 
+public static async Task BatchInsertDocNamesBatch(NpgsqlConnection conn, List<string> items) {
+    await using var tx = await conn.BeginTransactionAsync();
+    try {
+        foreach (var item in items) {
+            await using var cmd = new NpgsqlCommand(@"INSERT INTO rt_docs (name) VALUES (@p1)", conn, tx);
+            cmd.Parameters.AddWithValue("p1", item);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await tx.CommitAsync();
+    } catch {
+        await tx.RollbackAsync();
+        throw;
+    }
+}
+
+public record BatchInsertDocsBatchParams(
+    string Name,
+    string Doc,
+    string? Extra
+);
+
+public static async Task BatchInsertDocsBatch(NpgsqlConnection conn, List<BatchInsertDocsBatchParams> items) {
+    await using var tx = await conn.BeginTransactionAsync();
+    try {
+        foreach (var item in items) {
+            await using var cmd = new NpgsqlCommand(@"INSERT INTO rt_docs (name, doc, extra) VALUES (@p1, @p2, @p3)", conn, tx);
+            cmd.Parameters.AddWithValue("p1", item.Name);
+            cmd.Parameters.Add(new NpgsqlParameter("p2", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = item.Doc });
+            cmd.Parameters.Add(new NpgsqlParameter("p3", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = (object?)item.Extra ?? DBNull.Value });
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await tx.CommitAsync();
+    } catch {
+        await tx.RollbackAsync();
+        throw;
+    }
+}
+
+public static async Task BatchTouchDocsBatch(NpgsqlConnection conn, int count) {
+    await using var tx = await conn.BeginTransactionAsync();
+    try {
+        for (int i = 0; i < count; i++) {
+            await using var cmd = new NpgsqlCommand(@"UPDATE rt_docs SET score = COALESCE(score, 0) + 1", conn, tx);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await tx.CommitAsync();
+    } catch {
+        await tx.RollbackAsync();
+        throw;
+    }
+}
+
+public record InsertDocRow(
+    int Id,
+    string Name,
+    string Doc,
+    string? Extra,
+    string? Raw,
+    System.Net.IPAddress? Addr,
+    RtMood? Mood,
+    int? Score
+);
+
+public static async Task<InsertDocRow> InsertDoc(NpgsqlConnection conn, string name, string doc, string? extra, string? raw, List<string>? tags, System.Net.IPAddress? addr, RtMood? mood, int? score, int? parent_id) {
+    await using var cmd = new NpgsqlCommand(@"INSERT INTO rt_docs (name, doc, extra, raw, tags, addr, mood, score, parent_id) VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7::rt_mood, @p8, @p9) RETURNING id, name, doc, extra, raw, addr, mood, score", conn);
+    cmd.Parameters.AddWithValue("p1", name);
+    cmd.Parameters.Add(new NpgsqlParameter("p2", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = doc });
+    cmd.Parameters.Add(new NpgsqlParameter("p3", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = (object?)extra ?? DBNull.Value });
+    cmd.Parameters.Add(new NpgsqlParameter("p4", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = (object?)raw ?? DBNull.Value });
+    cmd.Parameters.Add(new NpgsqlParameter("p5", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Jsonb) { Value = (object?)tags ?? DBNull.Value });
+    cmd.Parameters.Add((object?)addr is { } bound6 ? new NpgsqlParameter("p6", bound6) : new NpgsqlParameter("p6", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
+    cmd.Parameters.Add((object?)mood?.ToDbValue() is { } bound7 ? new NpgsqlParameter("p7", bound7) : new NpgsqlParameter("p7", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
+    cmd.Parameters.Add((object?)score is { } bound8 ? new NpgsqlParameter("p8", bound8) : new NpgsqlParameter("p8", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
+    cmd.Parameters.Add((object?)parent_id is { } bound9 ? new NpgsqlParameter("p9", bound9) : new NpgsqlParameter("p9", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("InsertDoc expected exactly one row but found none");
+    return new InsertDocRow(
+        reader.GetInt32(0),
+        reader.GetString(1),
+        reader.GetString(2),
+        reader.IsDBNull(3) ? null : reader.GetString(3),
+        reader.IsDBNull(4) ? null : reader.GetString(4),
+        reader.IsDBNull(5) ? null : reader.GetFieldValue<System.Net.IPAddress>(5),
+        reader.IsDBNull(6) ? null : (Enum.TryParse<RtMood>(reader.GetString(6), true, out var enumVal6) ? enumVal6 : throw new InvalidOperationException($"Invalid enum value '{reader.GetString(6)}' for RtMood")),
+        reader.IsDBNull(7) ? null : reader.GetInt32(7)
+    );
+}
+
+public record CountDocsNamedRow(
+    long Total
+);
+
+public static async Task<CountDocsNamedRow> CountDocsNamed(NpgsqlConnection conn, string? name, int? score, RtMood? mood) {
+    await using var cmd = new NpgsqlCommand(@"SELECT COUNT(*) AS total FROM rt_docs WHERE (@p1::text IS NULL OR name = @p1) AND (@p2::integer IS NULL OR score = @p2) AND (@p3::rt_mood IS NULL OR mood = @p3::rt_mood)", conn);
+    cmd.Parameters.Add((object?)name is { } bound1 ? new NpgsqlParameter("p1", bound1) : new NpgsqlParameter("p1", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
+    cmd.Parameters.Add((object?)score is { } bound2 ? new NpgsqlParameter("p2", bound2) : new NpgsqlParameter("p2", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
+    cmd.Parameters.Add((object?)mood?.ToDbValue() is { } bound3 ? new NpgsqlParameter("p3", bound3) : new NpgsqlParameter("p3", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("CountDocsNamed expected exactly one row but found none");
+    return new CountDocsNamedRow(
+        reader.GetInt64(0)
+    );
+}
+
+public record EncodeJsonbListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeJsonbListRow> EncodeJsonbList(NpgsqlConnection conn, List<string> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::jsonb[])::text AS encoded", conn);
+    cmd.Parameters.Add(new NpgsqlParameter("p1", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Jsonb) { Value = p1 });
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeJsonbList expected exactly one row but found none");
+    return new EncodeJsonbListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record RtPoint(
+    int? X,
+    string? Label
+) {
+    /// <summary>
+    /// ~keep board #220: Npgsql has no binary decoder for this composite unless the
+    /// caller registers one with NpgsqlDataSourceBuilder.MapComposite&lt;RtPoint&gt;() --
+    /// this generated code cannot do that on the caller's behalf, so it parses the
+    /// driver's composite text form instead.
+    /// </summary>
+    public static RtPoint? FromText(string? text)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+        var f = ParseCompositeFields(text);
+        return new RtPoint(
+            f[0] is null ? null : int.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+            f[1] is null ? null : f[1]
+        );
+    }
+
+    public string ToPgText()
+    {
+        return "(" + string.Join(",", new[] { EncodeCompositeField(X), EncodeCompositeField(Label) }) + ")";
+    }
+
+    private static string EncodeCompositeField(object? value)
+    {
+        if (value is null) return string.Empty;
+        var raw = value is IFormattable formattable
+            ? formattable.ToString(null, System.Globalization.CultureInfo.InvariantCulture)
+            : value.ToString()!;
+        if (raw.Length > 0 && raw.IndexOfAny([',', '(', ')', '"', '\\']) < 0 && raw == raw.Trim()) return raw;
+        return "\"" + raw.Replace("\\", "\\\\").Replace("\"", "\"\"") + "\"";
+    }
+
+    /// <summary>
+    /// ~keep Splits a PostgreSQL composite's text form ("(a,b,c)") into its raw field tokens,
+    /// honoring its escaping rules: an empty unquoted field is SQL NULL (returned as null); a
+    /// field needing quoting (containing a comma, paren, quote, backslash, or leading/trailing
+    /// space, or the empty string) is wrapped in double quotes; every other field is unquoted
+    /// and taken literally. A nested composite's own "(x,y)" text form always contains parens,
+    /// so it always comes back quoted here, ready for that type's own FromText to parse
+    /// recursively.
+    ///
+    /// Inside a quoted field record_out writes a literal '"' as '""' and a literal '\' as '\\'.
+    /// Both spellings must be accepted: reading '""' as "closing quote, then a new field" both
+    /// truncates the value and desynchronizes every field after it. Verified against
+    /// PostgreSQL 16 -- ROW('he said "hi"', 'back\slash', NULL) renders as
+    /// ("he said ""hi""","back\\slash",).
+    /// </summary>
+    private static List<string?> ParseCompositeFields(string text)
+    {
+        var fields = new List<string?>();
+        var inner = text.Substring(1, text.Length - 2);
+        int i = 0;
+        int n = inner.Length;
+        while (true)
+        {
+            var field = new System.Text.StringBuilder();
+            bool isNull = false;
+            if (i < n && inner[i] == '"')
+            {
+                i++;
+                while (i < n)
+                {
+                    char c = inner[i];
+                    if (c == '\\' && i + 1 < n)
+                    {
+                        field.Append(inner[i + 1]);
+                        i += 2;
+                    }
+                    else if (c == '"' && i + 1 < n && inner[i + 1] == '"')
+                    {
+                        field.Append('"');
+                        i += 2;
+                    }
+                    else if (c == '"')
+                    {
+                        i++;
+                        break;
+                    }
+                    else
+                    {
+                        field.Append(c);
+                        i++;
+                    }
+                }
+            }
+            else
+            {
+                int start = i;
+                while (i < n && inner[i] != ',')
+                {
+                    i++;
+                }
+                field.Append(inner, start, i - start);
+                isNull = field.Length == 0;
+            }
+            fields.Add(isNull ? null : field.ToString());
+            if (i < n && inner[i] == ',')
+            {
+                i++;
+                continue;
+            }
+            break;
+        }
+        return fields;
+    }
+}
+
+public record EncodePointListRow(
+    string? Encoded
+);
+
+public static async Task<EncodePointListRow> EncodePointList(NpgsqlConnection conn, List<RtPoint> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::rt_point[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1.Select(v => v.ToPgText()).ToList());
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodePointList expected exactly one row but found none");
+    return new EncodePointListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record EncodeNullablePointListRow(
+    string? Encoded
+);
+
+public static async Task<EncodeNullablePointListRow> EncodeNullablePointList(NpgsqlConnection conn, List<RtPoint?> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::rt_point[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1.Select(v => v?.ToPgText()).ToList());
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodeNullablePointList expected exactly one row but found none");
+    return new EncodeNullablePointListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record EncodePrecastMoodListRow(
+    string? Encoded
+);
+
+public static async Task<EncodePrecastMoodListRow> EncodePrecastMoodList(NpgsqlConnection conn, List<string> p1) {
+    await using var cmd = new NpgsqlCommand(@"SELECT to_jsonb(@p1::text[]::rt_mood[])::text AS encoded", conn);
+    cmd.Parameters.AddWithValue("p1", p1);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    if (!await reader.ReadAsync()) throw new InvalidOperationException("EncodePrecastMoodList expected exactly one row but found none");
+    return new EncodePrecastMoodListRow(
+        reader.IsDBNull(0) ? null : reader.GetString(0)
+    );
+}
+
+public record ListDocIdsBySpotsRow(
+    int Id
+);
+
+public static async Task<List<ListDocIdsBySpotsRow>> ListDocIdsBySpots(NpgsqlConnection conn, List<RtPoint> spots) {
+    await using var cmd = new NpgsqlCommand(@"SELECT id FROM rt_docs WHERE spot = ANY(@p1::text[]::rt_point[]) ORDER BY id", conn);
+    cmd.Parameters.AddWithValue("p1", spots.Select(v => v.ToPgText()).ToList());
+    await using var reader = await cmd.ExecuteReaderAsync();
+    var results = new List<ListDocIdsBySpotsRow>();
+    while (await reader.ReadAsync()) {
+        results.Add(new ListDocIdsBySpotsRow(
+            reader.GetInt32(0)
+        ));
+    }
+    return results;
+}
+
+public static async Task SetDocSpot(NpgsqlConnection conn, RtPoint? spot, string name) {
+    await using var cmd = new NpgsqlCommand(@"UPDATE rt_docs SET spot = @p1::text::rt_point WHERE name = @p2", conn);
+    cmd.Parameters.Add((object?)spot?.ToPgText() is { } bound1 ? new NpgsqlParameter("p1", bound1) : new NpgsqlParameter("p1", NpgsqlTypes.NpgsqlDbType.Unknown) { Value = DBNull.Value });
+    cmd.Parameters.AddWithValue("p2", name);
+    await cmd.ExecuteNonQueryAsync();
+}
+
+public record ListParentDocsChildRow(
+);
+
+public record ListParentDocsRow(
+    int Id,
+    string Name,
+    List<ListParentDocsChildRow> Children
+);
+
+public static async Task<List<ListParentDocsRow>> ListParentDocs(NpgsqlConnection conn) {
+    await using var cmd = new NpgsqlCommand(@"SELECT p.id, p.name FROM rt_docs p JOIN rt_docs c ON c.parent_id = p.id ORDER BY p.id, c.id", conn);
+    await using var reader = await cmd.ExecuteReaderAsync();
+    var lookup = new Dictionary<int, ListParentDocsRow>();
+    var result = new List<ListParentDocsRow>();
+    while (await reader.ReadAsync()) {
+        var key = reader.GetInt32(0);
+        var child = new ListParentDocsChildRow(
+        );
+        if (lookup.TryGetValue(key, out var parent)) {
+            parent.Children.Add(child);
+        } else {
+            var newParent = new ListParentDocsRow(
+                reader.GetInt32(0),
+                reader.GetString(1),
+                new List<ListParentDocsChildRow> { child }
+            );
+            lookup[key] = newParent;
+            result.Add(newParent);
+        }
+    }
+    return result;
+}
+
 }
 
 public static class UserStatusExtensions {
@@ -582,6 +917,14 @@ public static class UserStatusExtensions {
         Queries.UserStatus.Active => "active",
         Queries.UserStatus.Inactive => "inactive",
         Queries.UserStatus.Banned => "banned",
+        _ => throw new ArgumentOutOfRangeException(nameof(value), value, null),
+    };
+}
+
+public static class RtMoodExtensions {
+    public static string ToDbValue(this Queries.RtMood value) => value switch {
+        Queries.RtMood.Happy => "happy",
+        Queries.RtMood.Sad => "sad",
         _ => throw new ArgumentOutOfRangeException(nameof(value), value, null),
     };
 }

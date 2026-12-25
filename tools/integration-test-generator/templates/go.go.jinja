@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+{%- if runtime_checks %}
+	"encoding/json"
+	"time"
+{%- endif %}
 	"fmt"
 	"os"
 	"path/filepath"
@@ -118,6 +122,9 @@ func main() {
 	testGetUserProfile(ctx, pool)
 	testRoundTripUserAddress(ctx, pool)
 	testListParams(ctx, pool)
+{%- if runtime_checks %}
+	testRuntimeChecks(ctx, pool)
+{%- endif %}
 {%- endif %}
 	testDeleteUser(ctx, pool)
 {%- elif driver == "database-sql" %}
@@ -1186,4 +1193,8 @@ func testDeleteUser(ctx context.Context, db *sql.DB) {
 	}
 	pass(name)
 }
+{%- endif %}
+{%- if runtime_checks %}
+
+{% include "runtime_checks.go.jinja" %}
 {%- endif %}

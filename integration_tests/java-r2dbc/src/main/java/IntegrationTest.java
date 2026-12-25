@@ -94,6 +94,9 @@ public class IntegrationTest {
         testCreateOrderWithNullNotes(cf);
         testDeleteOrdersByUser(cf);
         testDeleteUser(cf);
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, user, password)) {
+            testRuntimeChecks(cf, conn);
+        }
 
         System.out.println();
         System.out.println("Results: " + passed + " passed, " + failed + " failed");
@@ -125,6 +128,103 @@ public class IntegrationTest {
     }
 
     private static int createdUserId;
+
+    private interface Check {
+        void run() throws Exception;
+    }
+
+    private static void check(String name, Check check) {
+        try {
+            check.run();
+            pass(name);
+        } catch (Throwable e) {
+            fail(name, e.toString());
+        }
+    }
+
+    private static void expect(Object got, Object want) {
+        if (!java.util.Objects.equals(got, want)) {
+            throw new AssertionError("expected " + want + ", got " + got);
+        }
+    }
+
+    /** A statement left waiting on the server fails the check instead of hanging the run. */
+    private static <T> T await(reactor.core.publisher.Mono<T> mono) {
+        return mono.block(java.time.Duration.ofSeconds(20));
+    }
+
+    private static long total(ConnectionFactory cf, String name, Integer score, Queries.RtMood mood) {
+        return await(Queries.countDocsNamed(cf, name, score, mood)).total();
+    }
+
+    private static int insertPlain(ConnectionFactory cf, String name, Integer parent) {
+        return await(Queries.insertDoc(cf, name, "{}", null, null, null, null, null, null, parent)).id();
+    }
+
+    /** Every query of sql/pg_runtime, on its own tables. */
+    private static void testRuntimeChecks(ConnectionFactory cf, Connection conn) throws Exception {
+        try (var stmt = conn.createStatement()) {
+            stmt.execute("DROP TABLE IF EXISTS rt_docs; DROP TYPE IF EXISTS rt_mood; DROP TYPE IF EXISTS rt_point;");
+            stmt.execute(Files.readString(Path.of(System.getProperty("user.dir"))
+                .resolve("../sql/pg/../pg_runtime/schema.sql")
+                .normalize()));
+        }
+
+        check("BatchScalar", () -> {
+            await(Queries.batchInsertDocNamesBatch(cf, java.util.List.of("a", "b")));
+            await(Queries.batchInsertDocNamesBatch(cf, java.util.List.of()));
+            await(Queries.batchInsertDocsBatch(cf, java.util.List.of(
+                new Queries.BatchInsertDocsBatchParams("c", "{\"c\": 1}", "{\"n\": 1}"),
+                new Queries.BatchInsertDocsBatchParams("d", "[]", null))));
+            await(Queries.batchTouchDocsBatch(cf, 2));
+            await(Queries.batchTouchDocsBatch(cf, 0));
+            expect(total(cf, null, null, null), 4L);
+            expect(total(cf, null, 2, null), 4L);
+        });
+
+        check("JsonBind", () -> {
+            insertPlain(cf, "nulls", null);
+            var row = await(Queries.insertDoc(cf, "full", "{\"d\": 1}", "{\"e\": 1}", "{\"b\":1,  \"a\":2}",
+                java.util.List.of("{\"t\": 1}", "2"), "10.0.0.1", Queries.RtMood.HAPPY, 7, null));
+            expect(row.doc() + row.raw() + row.addr(), "{\"d\": 1}{\"b\":1,  \"a\":2}10.0.0.1");
+        });
+
+        check("NullOptional", () -> {
+            expect(total(cf, null, null, null), 6L);
+            expect(total(cf, "full", 7, Queries.RtMood.HAPPY), 1L);
+        });
+
+        check("JsonbList", () -> expect(
+            await(Queries.encodeJsonbList(cf, java.util.List.of("{\"a\": 1}", "[2]"))).encoded(),
+            "[{\"a\": 1}, [2]]"));
+
+        check("CompositeList", () -> {
+            var point = new Queries.RtPoint(1, "a \"b\", \\c");
+            var pointJson = "{\"x\": 1, \"label\": \"a \\\"b\\\", \\\\c\"}";
+            expect(await(Queries.encodePointList(cf, java.util.List.of(point))).encoded(), "[" + pointJson + "]");
+            expect(await(Queries.encodeNullablePointList(cf, java.util.Arrays.asList(null, point))).encoded(),
+                "[null, " + pointJson + "]");
+            await(Queries.setDocSpot(cf, point, "full"));
+            await(Queries.setDocSpot(cf, null, "nulls"));
+            expect(Queries.listDocIdsBySpots(cf, java.util.List.of(point)).collectList()
+                .block(java.time.Duration.ofSeconds(20)).size(), 1);
+        });
+
+        check("PrecastList", () -> expect(
+            await(Queries.encodePrecastMoodList(cf, java.util.List.of("happy", "sad"))).encoded(),
+            "[\"happy\", \"sad\"]"));
+
+        check("GroupedSelfJoin", () -> {
+            int parent = insertPlain(cf, "parent", null);
+            insertPlain(cf, "kid1", parent);
+            insertPlain(cf, "kid2", parent);
+            var rows = await(Queries.listParentDocs(cf));
+            expect(rows.size(), 1);
+            expect(rows.get(0).children().size(), 2);
+        });
+    }
+
+
 
     private static void testCreateUser(ConnectionFactory cf) {
         String name = "CreateUser";

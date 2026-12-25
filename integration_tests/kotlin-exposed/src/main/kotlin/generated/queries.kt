@@ -171,7 +171,7 @@ data class EncodeStatusListRow(
 
 fun encodeStatusList(p1: List<UserStatus>): EncodeStatusListRow =
     transaction {
-        exec("SELECT to_jsonb(?::text[]::user_status[]::user_status[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgArrayColumnType to toPgArray(p1) { it.value }), explicitStatementType = StatementType.SELECT) { rs ->
+        exec("SELECT to_jsonb(?::text[]::user_status[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgArrayColumnType to toPgArray(p1) { it.value }), explicitStatementType = StatementType.SELECT) { rs ->
             if (rs.next()) {
                 val encodedValue = rs.getString("encoded")
                 val encoded = if (rs.wasNull()) null else encodedValue
@@ -234,7 +234,7 @@ data class EncodeNullableStatusListRow(
 
 fun encodeNullableStatusList(p1: List<UserStatus?>): EncodeNullableStatusListRow =
     transaction {
-        exec("SELECT to_jsonb(?::text[]::user_status[]::user_status[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgArrayColumnType to toPgArray(p1) { it.value }), explicitStatementType = StatementType.SELECT) { rs ->
+        exec("SELECT to_jsonb(?::text[]::user_status[])::text AS encoded", listOf<Pair<IColumnType<*>, Any?>>(PgArrayColumnType to toPgArray(p1) { it.value }), explicitStatementType = StatementType.SELECT) { rs ->
             if (rs.next()) {
                 val encodedValue = rs.getString("encoded")
                 val encoded = if (rs.wasNull()) null else encodedValue

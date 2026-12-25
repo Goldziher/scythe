@@ -44,6 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`$1::text[]::mood[]`), except on `rust-sqlx`, which names the Rust type.
 - An enum or composite used only inside an array is declared in the generated file; before, the code referred to a type
   it did not define.
+- `java-r2dbc` and `kotlin-r2dbc` `:batch` functions no longer hang with the transaction left open, and do nothing for
+  an empty list or a `count` of zero.
+- `java-r2dbc` and `kotlin-r2dbc` bind `json`, `jsonb`, `inet` and `interval` parameters, and read a NULL enum column as
+  null instead of failing.
+- `csharp-npgsql` binds `null` parameters, nullable enums, `json` and `jsonb` values and lists of them, which failed to
+  compile or at runtime.
+- Lists of composite values work on `go-pgx` and `csharp-npgsql`.
+- `@optional` parameters are typed on `go-pgx` and `csharp-npgsql`, where PostgreSQL rejected the statement.
+- A cast the query already writes after a placeholder is no longer repeated (`::text[]::mood[]::mood[]`).
+- `:grouped` queries compile on `kotlin-r2dbc` and on `kotlin-jdbc` with `extension_functions`, and on the three Kotlin
+  backends also when the child row has no columns.
+- A NULL enum parameter no longer fails on `java-jdbc`, and compiles on `kotlin-jdbc`.
 - `scythe migrate` on SQLite frees its lock file at once, even while another thread of the process is starting a child
   process.
 

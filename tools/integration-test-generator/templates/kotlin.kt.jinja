@@ -156,10 +156,18 @@ var createdUserId = 0
         testCreateOrderWithNullNotes(cf)
         testDeleteOrdersByUser(cf)
         testDeleteUser(cf)
+{%- if runtime_checks %}
+        DriverManager.getConnection(jdbcUrl, user, password).use { conn ->
+            testRuntimeChecks(cf, conn)
+        }
+{%- endif %}
     }
 
 {%- endcall %}
 
+{% if runtime_checks -%}
+{% include "runtime_checks.kt.jinja" %}
+{% endif -%}
 fun runMigration(conn: java.sql.Connection) {
     val schemaPath = Path.of(System.getProperty("user.dir"))
         .resolve("{{ schema_dir }}/schema.sql")

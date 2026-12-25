@@ -54,3 +54,14 @@ SELECT id FROM torture_lists WHERE host = ANY($1);
 -- @name InsertListsBatch
 -- @returns :batch
 INSERT INTO torture_lists (colors, ints, words) VALUES ($1, $2, $3);
+
+-- A self-join that projects only the parent's columns, so the child row has none.
+-- @name ListPeerLists
+-- @returns :grouped
+-- @group_by torture_lists.id
+SELECT a.id, a.color FROM torture_lists a JOIN torture_lists b ON b.id <> a.id;
+
+-- @name ListsByOptionalColor
+-- @optional color
+-- @returns :many
+SELECT id FROM torture_lists WHERE color = $1;

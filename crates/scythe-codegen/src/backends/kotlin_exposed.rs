@@ -955,11 +955,7 @@ impl CodegenBackend for KotlinExposedBackend {
     ) -> Result<String, ScytheError> {
         let mut out = String::new();
 
-        let _ = writeln!(out, "data class {}(", child_struct_name);
-        for col in child_columns {
-            let _ = writeln!(out, "    val {}: {},", col.field_name, col.full_type);
-        }
-        let _ = writeln!(out, ")");
+        out.push_str(&jvm_common::kotlin_child_class(child_struct_name, child_columns));
         let _ = writeln!(out);
 
         let _ = writeln!(out, "data class {}(", parent_struct_name);

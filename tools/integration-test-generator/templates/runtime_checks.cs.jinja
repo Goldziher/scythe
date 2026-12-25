@@ -1,0 +1,86 @@
+// Every query of sql/pg_runtime, on its own tables.
+await using (var cmd = new NpgsqlCommand("DROP TABLE IF EXISTS rt_docs; DROP TYPE IF EXISTS rt_mood; DROP TYPE IF EXISTS rt_point;", conn))
+{
+    await cmd.ExecuteNonQueryAsync();
+}
+await using (var cmd = new NpgsqlCommand(await File.ReadAllTextAsync(Path.Combine(Directory.GetCurrentDirectory(), "{{ schema_dir }}", "..", "pg_runtime", "schema.sql")), conn))
+{
+    await cmd.ExecuteNonQueryAsync();
+}
+conn.ReloadTypes();
+
+async Task Check(string name, Func<Task> run)
+{
+    try
+    {
+        await run();
+        Pass(name);
+    }
+    catch (Exception e)
+    {
+        Assert(false, name, e.Message);
+    }
+}
+
+await Check("BatchScalar", async () =>
+{
+    await Queries.BatchInsertDocNamesBatch(conn, ["a", "b"]);
+    await Queries.BatchInsertDocNamesBatch(conn, []);
+    await Queries.BatchInsertDocsBatch(conn, [new("c", "{\"c\": 1}", "{\"n\": 1}"), new("d", "[]", null)]);
+    await Queries.BatchTouchDocsBatch(conn, 2);
+    var total = (await Queries.CountDocsNamed(conn, null, null, null)).Total;
+    var touched = (await Queries.CountDocsNamed(conn, null, 2, null)).Total;
+    Assert(total == 4 && touched == 4, "BatchScalar", $"expected 4 and 4 rows, got {total} and {touched}");
+});
+
+await Check("JsonBind", async () =>
+{
+    await Queries.InsertDoc(conn, "nulls", "{}", null, null, null, null, null, null, null);
+    var row = await Queries.InsertDoc(conn, "full", "{\"d\": 1}", "{\"e\": 1}", "{\"b\":1,  \"a\":2}", ["{\"t\": 1}", "2"], null, Queries.RtMood.Happy, 7, null);
+    Assert(row.Doc == "{\"d\": 1}" && row.Raw == "{\"b\":1,  \"a\":2}", "JsonBind", $"got {row.Doc} {row.Raw}");
+});
+
+await Check("NullOptional", async () =>
+{
+    var all = (await Queries.CountDocsNamed(conn, null, null, null)).Total;
+    var one = (await Queries.CountDocsNamed(conn, "full", 7, Queries.RtMood.Happy)).Total;
+    Assert(all == 6 && one == 1, "NullOptional", $"expected 6 and 1, got {all} and {one}");
+});
+
+await Check("JsonbList", async () =>
+{
+    var encoded = (await Queries.EncodeJsonbList(conn, ["{\"a\": 1}", "[2]"])).Encoded;
+    Assert(encoded == "[{\"a\": 1}, [2]]", "JsonbList", $"got {encoded}");
+});
+
+await Check("CompositeList", async () =>
+{
+    var point = new Queries.RtPoint(1, "a \"b\", \\c");
+    var pointJson = "{\"x\": 1, \"label\": \"a \\\"b\\\", \\\\c\"}";
+    var encoded = (await Queries.EncodePointList(conn, [point, new(null, null)])).Encoded;
+    Assert(encoded == "[" + pointJson + ", {\"x\": null, \"label\": null}]", "CompositeList", $"got {encoded}");
+    var nullable = (await Queries.EncodeNullablePointList(conn, [null, point])).Encoded;
+    Assert(nullable == $"[null, {pointJson}]", "CompositeList", $"got {nullable}");
+    await Queries.SetDocSpot(conn, point, "full");
+    await Queries.SetDocSpot(conn, null, "nulls");
+    var ids = await Queries.ListDocIdsBySpots(conn, [point]);
+    Assert(ids.Count == 1, "CompositeList", $"expected 1 row, got {ids.Count}");
+});
+
+await Check("PrecastList", async () =>
+{
+    var encoded = (await Queries.EncodePrecastMoodList(conn, ["happy", "sad"])).Encoded;
+    Assert(encoded == "[\"happy\", \"sad\"]", "PrecastList", $"got {encoded}");
+});
+
+await Check("GroupedSelfJoin", async () =>
+{
+    var parent = await Queries.InsertDoc(conn, "parent", "{}", null, null, null, null, null, null, null);
+    foreach (var name in new[] { "kid1", "kid2" })
+    {
+        await Queries.InsertDoc(conn, name, "{}", null, null, null, null, null, null, parent.Id);
+    }
+    var rows = await Queries.ListParentDocs(conn);
+    Assert(rows.Count == 1 && rows[0].Children.Count == 2, "GroupedSelfJoin", $"got {rows.Count} parents");
+});
+

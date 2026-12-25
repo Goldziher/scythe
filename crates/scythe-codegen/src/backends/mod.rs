@@ -724,7 +724,7 @@ pub(crate) fn rewrite_pg_typed_placeholders(
     cast_enums: bool,
     formatter: impl Fn(u32) -> String,
 ) -> (String, Vec<u32>) {
-    rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |position| {
+    rewrite_pg_casted_placeholders(sql, |position| {
         let mut placeholder = formatter(position);
         let param = resolved_param_for_position(analyzed_params, resolved_params, position);
         if cast_enums && let Some(name) = list_params::enum_element(&param.neutral_type) {
@@ -742,6 +742,121 @@ pub(crate) fn rewrite_pg_typed_placeholders(
         }
         placeholder
     })
+}
+
+/// Rewrite each `$N` to what `replacement` returns for it, a placeholder with
+/// the casts it needs, leaving out the casts the SQL already writes after that
+/// occurrence: `$1::mood[]` needs only the `::text[]` in front.
+pub(crate) fn rewrite_pg_casted_placeholders(sql: &str, replacement: impl Fn(u32) -> String) -> (String, Vec<u32>) {
+    let written = casts_after_placeholders(sql);
+    let occurrence = std::cell::Cell::new(0);
+    rewrite_placeholders_indexed(sql, SqlDialect::PostgreSQL, |position| {
+        let index = occurrence.replace(occurrence.get() + 1);
+        without_written_casts(replacement(position), written.get(index).map_or(&[], Vec::as_slice))
+    })
+}
+
+/// The casts written after each `$N` of `sql`, one entry per occurrence.
+fn casts_after_placeholders(sql: &str) -> Vec<Vec<String>> {
+    let mut casts = Vec::new();
+    let mut offset = 0;
+    for (kind, text) in tokenize_sql(sql, SqlDialect::PostgreSQL) {
+        if kind == SqlSpanKind::Code {
+            let chars: Vec<char> = text.chars().collect();
+            let mut byte = offset;
+            for (index, ch) in chars.iter().enumerate() {
+                byte += ch.len_utf8();
+                if is_dollar_placeholder_start(&chars, index) {
+                    casts.push(leading_casts(
+                        sql[byte..].trim_start_matches(|c: char| c.is_ascii_digit()),
+                    ));
+                }
+            }
+        }
+        offset += text.len();
+    }
+    casts
+}
+
+/// The type names of the `::type` casts `sql` starts with, unquoted ones in
+/// lower case and each followed by its `[]`.
+fn leading_casts(mut sql: &str) -> Vec<String> {
+    let mut casts = Vec::new();
+    while let Some(rest) = sql.trim_start().strip_prefix("::") {
+        let mut rest = rest.trim_start();
+        let mut name = String::new();
+        loop {
+            if let Some((quoted, after)) = rest.strip_prefix('"').and_then(|quoted| quoted.split_once('"')) {
+                name.push_str(quoted);
+                rest = after;
+            } else {
+                let end = rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                name.push_str(&rest[..end].to_ascii_lowercase());
+                rest = &rest[end..];
+            }
+            let Some(after) = rest.strip_prefix('.') else { break };
+            name.push('.');
+            rest = after;
+        }
+        while let Some(after) = rest.trim_start().strip_prefix("[]") {
+            name.push_str("[]");
+            rest = after;
+        }
+        casts.push(name);
+        sql = rest;
+    }
+    casts
+}
+
+/// Drop from the end of `replacement` the casts that `written` starts with.
+fn without_written_casts(replacement: String, written: &[String]) -> String {
+    let Some(start) = replacement.find("::") else {
+        return replacement;
+    };
+    let ours = leading_casts(&replacement[start..]);
+    let repeated = (1..=ours.len().min(written.len()))
+        .rev()
+        .find(|&count| ours[ours.len() - count..] == written[..count]);
+    let Some(repeated) = repeated else {
+        return replacement;
+    };
+    let mut kept = replacement[..start].to_string();
+    for cast in replacement[start + 2..].split("::").take(ours.len() - repeated) {
+        kept.push_str("::");
+        kept.push_str(cast);
+    }
+    kept
+}
+
+/// PostgreSQL [`clean_sql_oneline_with_optional_dialect`] that types the
+/// `IS NULL` test of an `@optional` parameter (#298).
+pub(crate) fn clean_sql_oneline_with_optional_pg(
+    sql: &str,
+    optional_params: &[String],
+    params: &[AnalyzedParam],
+) -> Result<String, ScytheError> {
+    let params: Vec<AnalyzedParam> = params
+        .iter()
+        .cloned()
+        .map(|mut param| {
+            // ~keep `sql_type` spells an enum or composite declared with a quoted name.
+            if let Some(name) = &param.sql_type {
+                for prefix in ["enum::", "composite::"] {
+                    if let Some(start) = param.neutral_type.find(prefix) {
+                        let end = param.neutral_type[start..]
+                            .find('>')
+                            .map_or(param.neutral_type.len(), |length| start + length);
+                        param.neutral_type.replace_range(start + prefix.len()..end, name);
+                    }
+                }
+            }
+            param
+        })
+        .collect();
+    let cleaned = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
+    rewrite_optional_params_pg(&cleaned, optional_params, &params)
 }
 
 /// Whether `text` (a `Code`-span substring, guaranteed free of strings and

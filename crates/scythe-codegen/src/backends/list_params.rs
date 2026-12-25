@@ -27,6 +27,11 @@ pub(crate) fn enum_element(neutral_type: &str) -> Option<&str> {
     element_type(neutral_type)?.strip_prefix("enum::")
 }
 
+/// The composite a list parameter holds, when it is a list of composite values.
+pub(crate) fn composite_element(neutral_type: &str) -> Option<&str> {
+    element_type(neutral_type)?.strip_prefix("composite::")
+}
+
 /// Whether the elements of a list parameter may be NULL.
 pub(crate) fn elements_nullable(neutral_type: &str) -> bool {
     neutral_type.starts_with("array<nullable<")

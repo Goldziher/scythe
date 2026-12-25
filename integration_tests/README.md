@@ -21,6 +21,9 @@ Both are generated output. Never hand-edit files under a backend's `generated/` 
 `scythe.toml`/dependency manifests for a backend that `build_backends()` owns — fix the
 generator or the jinja templates instead, then run `mise run generate:all` and commit the result.
 
+`csharp-npgsql`, `go-pgx`, `java-r2dbc` and `kotlin-r2dbc` also generate and run `sql/pg_runtime`, live checks for
+failures the shared queries do not reach. `RUNTIME_CHECK_BACKENDS` in the generator lists them.
+
 ## Coverage completeness is enforced, not audited
 
 `tools/integration-test-generator/tests/coverage_completeness.rs` (run by
