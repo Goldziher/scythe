@@ -49,6 +49,7 @@ use sqlparser::ast::{
 use scythe_core::catalog::{Catalog, Column, FunctionReturn};
 use scythe_core::dialect::SqlDialect;
 
+use crate::audit::file_context::StatementScope;
 use crate::audit::registry::MatcherHit;
 use crate::types::LintContext;
 
@@ -140,7 +141,8 @@ pub fn match_cartesian_join(ctx: &LintContext<'_>, _args: &toml::Table) -> Vec<M
             // An `@optional` parameter turns its comparison into one that
             // matches every row when the value is `NULL`.
             keyed_by_parameters: ctx.annotations.optional_params.is_empty(),
-            quoted_names_keep_case: ctx.dialect == SqlDialect::PostgreSQL,
+            dialect: ctx.dialect,
+            file: ctx.file,
         },
         hits: Vec::new(),
         ctes: Vec::new(),
@@ -210,8 +212,8 @@ struct Proof<'a> {
     catalog: &'a Catalog,
     // Whether `column = $n` restricts to the rows holding one value.
     keyed_by_parameters: bool,
-    // Whether a quoted CTE name differs from the same letters in another case.
-    quoted_names_keep_case: bool,
+    dialect: SqlDialect,
+    file: StatementScope<'a>,
 }
 
 impl Proof<'_> {
@@ -241,7 +243,8 @@ impl Proof<'_> {
     }
 
     fn cte_name(&self, ident: &Ident) -> String {
-        if self.quoted_names_keep_case && ident.quote_style.is_some() {
+        // PostgreSQL tells a quoted name from the same letters in another case.
+        if self.dialect == SqlDialect::PostgreSQL && ident.quote_style.is_some() {
             ident.value.clone()
         } else {
             ident.value.to_lowercase()
@@ -333,7 +336,10 @@ impl Proof<'_> {
             || !select.lateral_views.is_empty()
             || !is_ungrouped(select)
             || alias.as_ref().is_some_and(|a| !a.columns.is_empty());
-        if expands_rows || self.bound_cte(name, ctes).is_some() {
+        // A migration may run before the key exists, and a table this file created
+        // shadows the schema's.
+        let unknown_relation = self.file.in_schema_file() || self.file.table_created_earlier(name);
+        if expands_rows || unknown_relation || self.bound_cte(name, ctes).is_some() {
             return false;
         }
         let Some(table) = object_key(name) else {
@@ -352,6 +358,7 @@ impl Proof<'_> {
             .or_else(|| name.0.last().and_then(|part| part.as_ident()));
         let mut conjuncts = Vec::new();
         split_conjuncts(selection, &mut conjuncts);
+        let fold_case = matches!(self.dialect, SqlDialect::MySQL | SqlDialect::SQLite | SqlDialect::MsSql);
         key.iter().all(|column| {
             conjuncts.iter().any(|conjunct| {
                 let Expr::BinaryOp {
@@ -363,7 +370,7 @@ impl Proof<'_> {
                     return false;
                 };
                 [(left, right), (right, left)].into_iter().any(|(subject, value)| {
-                    names_column(subject, column, qualifier) && self.is_constant_for(value, column)
+                    names_column(subject, column, qualifier, fold_case) && self.is_constant_for(value, column)
                 })
             })
         })
@@ -380,7 +387,9 @@ impl Proof<'_> {
             Expr::TypedString(typed) => cast_keeps_identity(&typed.data_type, &column.sql_type),
             Expr::Value(ValueWithSpan { value, .. }) => match value {
                 Value::Placeholder(_) => self.keyed_by_parameters,
-                Value::SingleQuotedString(_) => true,
+                // MySQL compares a numeric column with a string as doubles, so
+                // several large keys can equal one string.
+                Value::SingleQuotedString(_) => self.dialect != SqlDialect::MySQL || !is_numeric(&column.sql_type),
                 // MySQL compares a string column with a number numerically,
                 // so many strings equal it.
                 Value::Number(..) => is_exact_numeric(&column.sql_type),
@@ -416,16 +425,18 @@ fn split_conjuncts<'a>(expr: &'a Expr, conjuncts: &mut Vec<&'a Expr>) {
     }
 }
 
-fn names_column(expr: &Expr, column: &Column, qualifier: Option<&Ident>) -> bool {
+fn names_column(expr: &Expr, column: &Column, qualifier: Option<&Ident>, fold_case: bool) -> bool {
     let is_column = |ident: &Ident| {
-        if ident.quote_style.is_some() {
+        if fold_case {
+            ident.value.eq_ignore_ascii_case(&column.name)
+        } else if ident.quote_style.is_some() {
             ident.value == column.name
         } else {
             ident.value.to_lowercase() == column.name
         }
     };
     match expr {
-        Expr::Nested(inner) => names_column(inner, column, qualifier),
+        Expr::Nested(inner) => names_column(inner, column, qualifier, fold_case),
         Expr::Identifier(ident) => is_column(ident),
         Expr::CompoundIdentifier(parts) => match parts.as_slice() {
             [table, ident] => qualifier.is_some_and(|q| q.value.eq_ignore_ascii_case(&table.value)) && is_column(ident),
@@ -441,6 +452,13 @@ fn is_exact_numeric(sql_type: &str) -> bool {
         base,
         "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "numeric" | "decimal"
     )
+}
+
+fn is_numeric(sql_type: &str) -> bool {
+    is_exact_numeric(sql_type)
+        || ["float", "double", "real", "bool", "bit"]
+            .iter()
+            .any(|prefix| sql_type.starts_with(prefix))
 }
 
 fn cast_keeps_identity(cast: &DataType, column_type: &str) -> bool {
@@ -527,19 +545,34 @@ struct ProjectionScan<'a> {
 }
 
 impl ProjectionScan<'_> {
-    // Whether every overload the schema declares under `name` returns one value.
+    // Whether every overload the schema declares under `name` returns one value. An unqualified
+    // name may resolve in any schema of the server's search path, so all of them count.
     fn declared_scalar(&self, name: &ObjectName) -> bool {
         let Some(key) = object_key(name) else {
             return false;
         };
         let builtin = key.rsplit('.').next().unwrap_or(&key);
-        !SET_RETURNING_BUILTINS.contains(&builtin)
-            && self.catalog.get_functions(&key).is_some_and(|overloads| {
-                !overloads.is_empty()
-                    && overloads
-                        .iter()
-                        .all(|function| matches!(function.return_type(), FunctionReturn::Scalar { .. }))
-            })
+        !SET_RETURNING_BUILTINS.contains(&builtin) && {
+            let mut candidates = self
+                .catalog
+                .functions_iter()
+                .filter(|(declared, _)| {
+                    *declared == &key || (!key.contains('.') && declared.rsplit('.').next() == Some(key.as_str()))
+                })
+                .flat_map(|(_, overloads)| overloads)
+                .peekable();
+            if candidates.peek().is_some() {
+                candidates.all(|function| matches!(function.return_type(), FunctionReturn::Scalar { .. }))
+            } else {
+                // A `public.` name may be registered bare.
+                self.catalog.get_functions(&key).is_some_and(|overloads| {
+                    !overloads.is_empty()
+                        && overloads
+                            .iter()
+                            .all(|function| matches!(function.return_type(), FunctionReturn::Scalar { .. }))
+                })
+            }
+        }
     }
 
     fn aggregate_call(expr: &Expr) -> bool {
@@ -636,7 +669,8 @@ fn scan_joins(
         }
         scan_nested_group(&join.relation, preceding, hits, proof, ctes);
         collect_names(&join.relation, preceding);
-        left_single = left_single && right_single;
+        // A `FULL JOIN` keeps the unmatched row of each side, which is two rows.
+        left_single = left_single && right_single && !matches!(join.join_operator, JoinOperator::FullOuter(_));
     }
     left_single
 }
@@ -1451,6 +1485,47 @@ mod tests {
         for catalog in [redshift, snowflake] {
             let ctx = make_ctx(&sql, &stmt, &analyzed, &catalog, &annotations);
             assert_eq!(match_cartesian_join(&ctx, &toml::Table::new()).len(), 1);
+        }
+    }
+
+    fn hits_on(schema: &str, dialect: SqlDialect, sql: &str) -> usize {
+        let (stmt, analyzed, _, annotations) = make_ctx_parts(sql);
+        let catalog = Catalog::from_ddl_with_dialect(&[schema], &dialect).unwrap();
+        let ctx = LintContext::new(sql, &stmt, &analyzed, &catalog, &annotations, dialect);
+        match_cartesian_join(&ctx, &toml::Table::new()).len()
+    }
+
+    #[test]
+    fn a_full_join_of_single_rows_is_not_a_single_row() {
+        let sql = "WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y) \
+                   SELECT 1 FROM a FULL JOIN b ON FALSE CROSS JOIN widgets";
+        assert_eq!(
+            hits_on("CREATE TABLE widgets (id int);", SqlDialect::PostgreSQL, sql),
+            1
+        );
+    }
+
+    #[test]
+    fn a_set_returning_overload_in_another_schema_is_not_scalar() {
+        let sql = "WITH one AS (SELECT pick()) SELECT w.id FROM widgets w CROSS JOIN one";
+        let scalar = "CREATE TABLE widgets (id int); \
+                      CREATE FUNCTION public.pick() RETURNS int LANGUAGE sql AS 'SELECT 1';";
+        let set = format!("{scalar} CREATE FUNCTION app.pick() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1';");
+        assert_eq!(hits_on(scalar, SqlDialect::PostgreSQL, sql), 0);
+        assert_eq!(hits_on(&set, SqlDialect::PostgreSQL, sql), 1);
+    }
+
+    #[test]
+    fn mysql_keys_match_in_any_case_and_not_through_a_string_for_a_number() {
+        let schema = "CREATE TABLE gadgets (`userId` bigint PRIMARY KEY); CREATE TABLE codes (code varchar(8) PRIMARY KEY); \
+                      CREATE TABLE widgets (id int);";
+        for (lookup, hits) in [
+            ("SELECT userId FROM gadgets WHERE userid = 1", 0),
+            ("SELECT userId FROM gadgets WHERE userId = '9007199254740993'", 1),
+            ("SELECT code FROM codes WHERE CODE = 'a'", 0),
+        ] {
+            let sql = format!("SELECT w.id FROM widgets w CROSS JOIN ({lookup}) AS one");
+            assert_eq!(hits_on(schema, SqlDialect::MySQL, &sql), hits, "{lookup}");
         }
     }
 

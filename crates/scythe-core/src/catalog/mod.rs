@@ -323,6 +323,8 @@ pub struct Table {
     // does not record which names the key), the key is deferrable, or another
     // table inherits from this one.
     primary_key_unproven: bool,
+    // The key of the table this is a partition of, whose dropped key drops this one's.
+    partition_parent: Option<String>,
 }
 
 impl Table {
@@ -341,6 +343,7 @@ impl Table {
             has_implicit_columns,
             kind: RelationKind::Table,
             primary_key_unproven: false,
+            partition_parent: None,
         }
     }
 
@@ -357,6 +360,7 @@ impl Table {
                 RelationKind::View
             },
             primary_key_unproven: false,
+            partition_parent: None,
         }
     }
 }
@@ -617,11 +621,31 @@ impl Catalog {
             return None;
         }
         let table = self.get_table(name)?;
-        if table.kind != RelationKind::Table || table.primary_key_unproven {
+        if table.kind != RelationKind::Table || self.primary_key_unproven(table) {
             return None;
         }
         let key: Vec<&Column> = table.columns.iter().filter(|column| column.primary_key).collect();
         (!key.is_empty()).then_some(key)
+    }
+
+    // Whether the key of `table`, or of a table it is a partition of, may not hold. A parent
+    // that is gone proves nothing.
+    fn primary_key_unproven(&self, table: &Table) -> bool {
+        let mut current = table;
+        // The bound ends a cycle that only invalid DDL can declare.
+        for _ in 0..=self.tables.len() {
+            if current.primary_key_unproven {
+                return true;
+            }
+            match &current.partition_parent {
+                None => return false,
+                Some(parent) => match self.tables.get(parent) {
+                    Some(parent) => current = parent,
+                    None => return true,
+                },
+            }
+        }
+        true
     }
 
     fn mark_primary_key_unproven(&mut self, table_key: &str) {
@@ -1727,12 +1751,10 @@ impl Catalog {
         for parent in ct.inherits.iter().flatten() {
             self.mark_primary_key_unproven(&object_name_to_key(parent));
         }
-        // A partition has its parent's key, so it is no better proven.
-        let parent_key_unproven = ct
-            .partition_of
-            .as_ref()
-            .and_then(|parent| self.get_table(&object_name_to_key(parent)))
-            .is_some_and(|parent| parent.primary_key_unproven);
+        let partition_parent = ct.partition_of.as_ref().map(|parent| {
+            let key = object_name_to_key(parent);
+            resolve_key(&self.tables, &key, self.scope()).unwrap_or(key)
+        });
         let deferrable_key = ct
             .constraints
             .iter()
@@ -1753,7 +1775,8 @@ impl Catalog {
             self.domain_columns.insert(table_name.clone(), domain_columns);
         }
         let mut table = Table::base(columns, raw_name, has_implicit_columns);
-        table.primary_key_unproven = deferrable_key || parent_key_unproven;
+        table.primary_key_unproven = deferrable_key;
+        table.partition_parent = partition_parent;
         self.tables.insert(table_name, table);
         Ok(())
     }
@@ -1888,6 +1911,10 @@ impl Catalog {
                 AlterTableOperation::DropConstraint { .. } | AlterTableOperation::DropPrimaryKey { .. } => {
                     self.mark_primary_key_unproven(&table_key);
                 }
+                // MySQL and MariaDB name the primary key's index `PRIMARY`.
+                AlterTableOperation::DropIndex { name } if name.value.eq_ignore_ascii_case("primary") => {
+                    self.mark_primary_key_unproven(&table_key);
+                }
                 AlterTableOperation::Inherit { parent } => {
                     self.mark_primary_key_unproven(&object_name_to_key(&parent));
                 }
@@ -2004,6 +2031,11 @@ impl Catalog {
         }
         if let Some(spellings) = self.column_spellings.remove(&old_key) {
             self.column_spellings.insert(new_key.clone(), spellings);
+        }
+        for partition in self.tables.values_mut() {
+            if partition.partition_parent.as_deref() == Some(old_key.as_str()) {
+                partition.partition_parent = Some(new_key.clone());
+            }
         }
         self.tables.insert(new_key, table);
         Ok(())
@@ -5276,6 +5308,33 @@ ALTER TABLE ONLY public.orders
             let catalog = Catalog::from_ddl(&[ddl]).unwrap_or_else(|e| panic!("{ddl}: {e}"));
             assert!(catalog.get_table("x").is_none(), "{ddl}");
         }
+    }
+
+    #[test]
+    fn dropping_a_key_leaves_it_unproven_on_partitions_and_through_drop_index() {
+        for (dialect, ddl, table) in [
+            (
+                SqlDialect::PostgreSQL,
+                "CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                 CREATE TABLE c PARTITION OF p DEFAULT PARTITION BY RANGE (id);
+                 CREATE TABLE g PARTITION OF c DEFAULT;
+                 ALTER TABLE p RENAME TO q;
+                 ALTER TABLE q DROP CONSTRAINT p_pkey;",
+                "g",
+            ),
+            (
+                SqlDialect::MySQL,
+                "CREATE TABLE t (id int PRIMARY KEY); ALTER TABLE t DROP INDEX `PRIMARY`;",
+                "t",
+            ),
+        ] {
+            let catalog = Catalog::from_ddl_with_dialect(&[ddl], &dialect).unwrap_or_else(|e| panic!("{ddl}: {e}"));
+            assert!(catalog.unique_key(table).is_none(), "{ddl}");
+        }
+        let kept = Catalog::from_ddl(&["CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                                        CREATE TABLE c PARTITION OF p DEFAULT;"])
+        .unwrap();
+        assert!(kept.unique_key("c").is_some());
     }
 
     #[test]

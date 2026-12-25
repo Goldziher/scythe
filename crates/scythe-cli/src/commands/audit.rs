@@ -861,8 +861,9 @@ fn audit_from_config(config_path: &str, ignore_suppressions: bool) -> Result<Vec
             parse_severities,
             file_options: file_options.clone(),
         };
+        let schema_run = run.for_schema_file();
         for (path, content) in schema_files.iter().zip(schema_contents.iter()) {
-            findings.extend(run_security_rules_over_sql(path, content, &run, &|line| line));
+            findings.extend(run_security_rules_over_sql(path, content, &schema_run, &|line| line));
         }
 
         let BlockSources { query_files, sources } = load_block_sources(
@@ -933,6 +934,7 @@ pub(crate) fn audit_explicit_files(
     // block that supplies the schema names.
     let unenforced_keys = engine == "redshift" || sql_dialect == SqlDialect::Snowflake;
     let mut catalogs = BTreeMap::new();
+    let mut schema_paths = HashSet::new();
     for (path, index) in files.iter().zip(&selected) {
         let Some(index) = *index else {
             continue;
@@ -942,7 +944,9 @@ pub(crate) fn audit_explicit_files(
             eprintln!("{}", dialect_mismatch_warning(path, &schema, engine));
         }
         if let Entry::Vacant(slot) = catalogs.entry(index) {
-            let mut catalog = schema.load(base_dir)?.loaded.catalog;
+            let resolved = schema.load(base_dir)?;
+            schema_paths.extend(resolved.files.iter().map(|file| canonical_path(file)));
+            let mut catalog = resolved.loaded.catalog;
             if unenforced_keys {
                 catalog = catalog.with_unenforced_primary_keys();
             }
@@ -973,7 +977,11 @@ pub(crate) fn audit_explicit_files(
         let catalog = selection
             .and_then(|index| catalogs.get(&index))
             .unwrap_or(&empty_catalog);
-        findings.extend(audit_query_file(&library, &file, &run.with_catalog(catalog))?);
+        let mut run = run.with_catalog(catalog);
+        if schema_paths.contains(&canonical_path(path)) {
+            run = run.for_schema_file();
+        }
+        findings.extend(audit_query_file(&library, &file, &run)?);
     }
     Ok(findings)
 }
@@ -1192,6 +1200,14 @@ pub(crate) struct AuditRun<'a> {
 }
 
 impl<'a> AuditRun<'a> {
+    /// The same run over a file of the schema.
+    fn for_schema_file(&self) -> Self {
+        Self {
+            file_options: self.file_options.clone().for_schema_file(),
+            ..self.clone()
+        }
+    }
+
     /// The same run audited against `catalog`.
     fn with_catalog(&self, catalog: &'a Catalog) -> Self {
         Self {

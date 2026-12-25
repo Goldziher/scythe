@@ -166,6 +166,9 @@ pub struct FileOptions {
     /// parser rejected); the sections a runner marker opens are found in any
     /// dialect.
     pub dialect: SqlDialect,
+    /// The file is part of the schema, so its statements run while the schema
+    /// is still being built and the finished catalog may not describe what they see.
+    pub schema_file: bool,
 }
 
 impl FileOptions {
@@ -186,6 +189,14 @@ impl FileOptions {
     /// These options for a file of `dialect`.
     pub fn for_dialect(self, dialect: SqlDialect) -> Self {
         Self { dialect, ..self }
+    }
+
+    /// These options for a file of the schema ([`FileOptions::schema_file`]).
+    pub fn for_schema_file(self) -> Self {
+        Self {
+            schema_file: true,
+            ..self
+        }
     }
 }
 
@@ -248,6 +259,7 @@ pub struct FileContext {
     lock_timeout_reports: OnceLock<HashMap<(usize, Option<TransactionId>), usize>>,
     /// The `[audit.migration]` settings the file is audited with.
     migration: MigrationSettings,
+    schema_file: bool,
 }
 
 static NO_FILE: FileContext = FileContext {
@@ -256,6 +268,7 @@ static NO_FILE: FileContext = FileContext {
     suppressions: None,
     lock_timeout_reports: OnceLock::new(),
     migration: MigrationSettings::new(),
+    schema_file: false,
 };
 
 impl FileContext {
@@ -323,6 +336,7 @@ impl FileContext {
             suppressions: None,
             lock_timeout_reports: OnceLock::new(),
             migration: options.migration,
+            schema_file: options.schema_file,
         }
     }
 
@@ -638,6 +652,11 @@ impl<'a> StatementScope<'a> {
     /// the first dbmate or goose marker of the file. Nothing in it is checked.
     pub fn is_inert(&self) -> bool {
         self.state().is_some_and(|state| state.inert)
+    }
+
+    /// Whether the statement's file is part of the schema ([`FileOptions::schema_file`]).
+    pub fn in_schema_file(&self) -> bool {
+        self.file.schema_file
     }
 
     /// Whether a table or materialized view named `name` was created earlier in

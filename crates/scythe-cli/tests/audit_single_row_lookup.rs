@@ -39,7 +39,11 @@ fn sec08_lines(queries: &str) -> Vec<String> {
 }
 
 fn sec08_lines_over(dir: &std::path::Path, schema: &str, queries: &str) -> Vec<String> {
-    std::fs::write(dir.join("scythe.toml"), CONFIG).expect("write config");
+    sec08_lines_with(dir, CONFIG, schema, queries)
+}
+
+fn sec08_lines_with(dir: &std::path::Path, config: &str, schema: &str, queries: &str) -> Vec<String> {
+    std::fs::write(dir.join("scythe.toml"), config).expect("write config");
     std::fs::write(dir.join("schema.sql"), schema).expect("write schema");
     std::fs::write(dir.join("q.sql"), queries).expect("write queries");
     let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
@@ -80,6 +84,46 @@ fn an_engine_without_enforced_keys_is_reported_in_file_mode() {
         assert!(configured.contains("q.sql:3:1"), "{dialect}: {configured}");
         assert!(configured.contains("[SC-SEC08]"), "{dialect}: {configured}");
     }
+}
+
+// A configured Redshift block says by itself that keys are not enforced.
+#[test]
+fn a_configured_redshift_engine_does_not_enforce_keys() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = CONFIG.replace("\"postgresql\"", "\"redshift\"");
+    assert_eq!(sec08_lines_with(dir.path(), &config, SCHEMA, KEYED), ["3"]);
+}
+
+// A migration may join before a later one adds the key, or over a temporary table.
+#[test]
+fn a_schema_file_proves_nothing_by_a_key() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let lookup = "SELECT w.id FROM widgets w CROSS JOIN (SELECT id FROM gadgets WHERE id = \
+                  '00000000-0000-0000-0000-000000000000') AS one;";
+    let schema = format!("{SCHEMA}{lookup}\n");
+    std::fs::write(dir.path().join("scythe.toml"), CONFIG).expect("write config");
+    std::fs::write(dir.path().join("schema.sql"), schema).expect("write schema");
+    std::fs::write(dir.path().join("q.sql"), KEYED).expect("write queries");
+    for args in [&[][..], &["schema.sql"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_scythe"))
+            .args(["audit", "--format", "gcc"])
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("run scythe audit");
+        let report = String::from_utf8(output.stdout).expect("utf-8 report");
+        let found = report
+            .lines()
+            .any(|line| line.contains("schema.sql:3:1") && line.contains("[SC-SEC08]"));
+        assert!(found, "{args:?}: {report}");
+        assert!(!report.contains("q.sql:"), "{args:?}: {report}");
+    }
+}
+
+#[test]
+fn a_temporary_table_of_the_file_hides_the_keyed_table() {
+    let shadowed = format!("CREATE TEMPORARY TABLE gadgets (id uuid);\n{KEYED}");
+    assert_eq!(sec08_lines(&shadowed), ["4"]);
 }
 
 #[test]
@@ -130,19 +174,22 @@ SELECT * FROM later CROSS JOIN gadgets;
 
 #[test]
 fn a_partition_of_a_table_that_lost_its_key_proves_nothing() {
-    for (drop, expected) in [
-        ("ALTER TABLE parts DROP CONSTRAINT parts_pkey;", vec!["3"]),
-        ("", vec![]),
-    ] {
+    let drop_key = "ALTER TABLE parts DROP CONSTRAINT parts_pkey;";
+    for (before, after, expected) in [(drop_key, "", vec!["3"]), ("", drop_key, vec!["3"]), ("", "", vec![])] {
         let dir = tempfile::tempdir().expect("temp dir");
         let schema = format!(
             "CREATE TABLE parts (id uuid PRIMARY KEY) PARTITION BY RANGE (id);
-{drop}
+{before}
 CREATE TABLE gadgets PARTITION OF parts DEFAULT;
+{after}
 CREATE TABLE widgets (id uuid PRIMARY KEY, gadget_id uuid NOT NULL);
 "
         );
-        assert_eq!(sec08_lines_over(dir.path(), &schema, KEYED), expected, "{drop}");
+        assert_eq!(
+            sec08_lines_over(dir.path(), &schema, KEYED),
+            expected,
+            "{before}|{after}"
+        );
     }
 }
 
