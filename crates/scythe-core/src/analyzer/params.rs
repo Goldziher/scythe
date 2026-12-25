@@ -106,6 +106,27 @@ impl<'a> Analyzer<'a> {
         self.register_param_with_evidence(position, name, neutral_type, nullable, source_relation, None);
     }
 
+    /// Name and type the `LIKE` subjects that no other use of the placeholder did.
+    pub(super) fn apply_like_subject_fallbacks(&mut self) {
+        for (position, name) in std::mem::take(&mut self.like_subjects) {
+            // Derived tables can each contribute an entry for one position, and only
+            // the first survives deduplication, so it takes what the others know.
+            let uses: Vec<&ParamInfo> = self.params.iter().filter(|param| param.position == position).collect();
+            let known_name = uses.iter().find_map(|param| param.name.clone());
+            let (neutral_type, evidence) = uses
+                .iter()
+                .find_map(|param| Some((param.neutral_type.clone()?, param.literal_evidence.clone())))
+                .unwrap_or_else(|| ("string".to_string(), None));
+            if let Some(param) = self.params.iter_mut().find(|param| param.position == position) {
+                param.name.get_or_insert(known_name.unwrap_or(name));
+                if param.neutral_type.is_none() {
+                    param.neutral_type = Some(neutral_type);
+                    param.literal_evidence = evidence;
+                }
+            }
+        }
+    }
+
     /// Register a parameter whose type was taken from a literal and from
     /// nothing else (see `WeakParam`).
     pub(super) fn register_literal_typed_param(
@@ -338,9 +359,11 @@ impl<'a> Analyzer<'a> {
                 self.collect_named_param(pattern, Some("string"), name.as_deref(), false);
                 // Only a placeholder that is itself the operand is text: one
                 // inside a function call (`substr(email, $1)`) is typed by the call.
-                if self.bare_placeholder_position(col_expr).is_some() {
+                if let Some(position) = self.bare_placeholder_position(col_expr) {
                     let name = column_name_of(pattern).unwrap_or_else(|| "subject".to_string());
-                    self.collect_param_from_expr_with_type(col_expr, "string", &name);
+                    // A cast on the operand types it here; `string` is deferred.
+                    self.collect_named_param(col_expr, None, None, false);
+                    self.like_subjects.push((position, name));
                 }
                 self.collect_params_from_where(col_expr, scope);
             }

@@ -280,6 +280,8 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
         return Err(ScytheError::type_mismatch(err_msg.clone()));
     }
 
+    analyzer.apply_like_subject_fallbacks();
+
     reject_unbound_placeholders(
         &query.name,
         &placeholders,
@@ -1417,6 +1419,37 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
                 .map(|p| (p.neutral_type.as_str(), p.position))
                 .collect();
             assert_eq!(params, [("int32", 1), ("string", 2), ("string", 3)], "{predicate}");
+        }
+    }
+
+    #[test]
+    fn test_like_subject_type_yields_to_other_evidence() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE blobs (id INT NOT NULL, data BYTEA NOT NULL);"]).unwrap();
+        for (predicate, expected) in [
+            ("$1 LIKE data AND data = $1", ("data", "bytes")),
+            ("$1 LIKE '%x' AND data = $1", ("data", "bytes")),
+            ("$1 LIKE data", ("data", "string")),
+            (
+                "EXISTS (SELECT 1 FROM (SELECT 1 FROM blobs WHERE $1 LIKE 'a%') a, \
+                 (SELECT 1 FROM blobs WHERE data = $1) b)",
+                ("data", "bytes"),
+            ),
+            (
+                "EXISTS (SELECT 1 FROM (SELECT 1 FROM blobs WHERE $1 LIKE 'a%') s)",
+                ("subject", "string"),
+            ),
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :many\nSELECT id FROM blobs WHERE {predicate};"
+            ))
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, [expected], "{predicate}");
         }
     }
 

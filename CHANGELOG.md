@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `ON CONFLICT ... WHERE` predicate must now be parseable: `ISNULL` there is a syntax error, so write
   `IS NULL`.
 - A placeholder on the left of `LIKE` or `ILIKE` in a predicate (`$1 ILIKE email`) is bound instead of
-  reported as unbound.
+  reported as unbound. It is typed as text only when nothing else in the statement types it.
 - A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
   `SC-ALLOW01` / `SC-ALLOW02`, whose severity is fixed, could not be switched off. `scythe check`,
   `scythe lint` and `scythe audit` now warn once on stderr, naming the id and the closest known id.

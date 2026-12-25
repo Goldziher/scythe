@@ -738,6 +738,10 @@ pub(super) struct Analyzer<'a> {
     /// The internal PostgreSQL type the server gives a parameter, by position. See
     /// [`AnalyzedParam::sql_type`].
     pub(super) param_sql_types: AHashMap<i64, String>,
+    /// Position and name of each placeholder that is the left operand of a
+    /// `LIKE`. It is text only if nothing else types it, so these are applied
+    /// after the whole statement is walked.
+    pub(super) like_subjects: Vec<(i64, String)>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -761,6 +765,7 @@ impl<'a> Analyzer<'a> {
             outer_scopes: Vec::new(),
             requires_value: false,
             param_sql_types: AHashMap::new(),
+            like_subjects: Vec::new(),
         }
     }
 
