@@ -89,7 +89,11 @@ fn holders(catalog: &ObjectCatalog) -> BTreeMap<Key, Holder> {
 // applies the plan owns what it creates.
 fn owners(live: &BTreeMap<Key, Holder>, desired: &BTreeMap<Key, Holder>, out: &mut Diff) {
     for (key, new) in desired.iter().filter(|(_, new)| new.own_owner) {
-        let old = live.get(key).map(|old| old.owner.clone());
+        // An object that is dropped and created again has no owner to keep.
+        let old = live
+            .get(key)
+            .map(|old| old.owner.clone())
+            .filter(|owner| !owner.is_empty());
         if old.as_ref() != Some(&new.owner) {
             out.changes.push(Change {
                 object: key.clone(),
@@ -104,7 +108,7 @@ fn owners(live: &BTreeMap<Key, Holder>, desired: &BTreeMap<Key, Holder>, out: &m
 }
 
 // The object a privilege is on.
-fn grant_holder(grant: &GrantObject) -> Key {
+pub(super) fn grant_holder(grant: &GrantObject) -> Key {
     let kind = match grant.target {
         GrantTarget::Schema => ObjectKind::Schema,
         GrantTarget::Table | GrantTarget::ForeignTable => ObjectKind::Table,

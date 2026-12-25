@@ -17,7 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
   database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
   unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
-  renamed. No command uses it yet.
+  renamed. Definitions that only the server's deparser tells apart count as equal, and what depends on a replaced
+  object is reported as created again. Schema files are trusted input. No command uses it yet.
+
+### Fixed
+
+- Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
+  was read as one comment.
 
 ## [0.22.2] - 2026-12-18
 
