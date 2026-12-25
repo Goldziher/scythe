@@ -17,13 +17,17 @@ const POSTGRESQL_ONLY: [(&str, &str); 3] = [
 ];
 
 fn scythe(command: &str, engine: &str, backend: &str, extra: &str, select: &str) -> Output {
+    scythe_with_schema(command, engine, backend, extra, SCHEMA, select)
+}
+
+fn scythe_with_schema(command: &str, engine: &str, backend: &str, extra: &str, schema: &str, select: &str) -> Output {
     let dir = TempDir::new().expect("temp dir");
     let config = format!(
         "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"{engine}\"\nschema = [\"schema.sql\"]\n\
          queries = [\"queries.sql\"]\n{extra}\n[[sql.gen]]\nbackend = \"{backend}\"\noutput = \"gen\"\n"
     );
     fs::write(dir.path().join("scythe.toml"), config).expect("write config");
-    fs::write(dir.path().join("schema.sql"), SCHEMA).expect("write schema");
+    fs::write(dir.path().join("schema.sql"), schema).expect("write schema");
     fs::write(
         dir.path().join("queries.sql"),
         format!("-- @name Q\n-- @returns :many\n{select}\n"),
@@ -71,4 +75,18 @@ fn redshift_and_duckdb_have_no_postgresql_catalog_functions_or_system_columns() 
             }
         }
     }
+}
+
+#[test]
+fn a_view_over_the_postgresql_catalog_does_not_resolve_for_redshift() {
+    let schema = "CREATE TABLE docs (id INTEGER NOT NULL);\nCREATE VIEW guards AS SELECT tgname FROM pg_trigger;\n";
+    let select = "SELECT tgname FROM guards;";
+
+    let control = scythe_with_schema("generate", "postgresql", "python-psycopg3", "", schema, select);
+    assert!(control.status.success(), "{}", text(&control));
+
+    let output = scythe_with_schema("generate", "redshift", "python-psycopg3", "", schema, select);
+    let text = text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("tgname") || text.contains("pg_trigger"), "{text}");
 }
