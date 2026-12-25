@@ -189,8 +189,8 @@ fn a_redshift_lateral_reference_repeats_the_expression() {
 fn a_wildcard_with_repeated_names_is_expanded_from_each_source() {
     assert_eq!(
         generated_sql("postgresql", &PLAIN_SCHEMA, "SELECT * FROM v a, v b").unwrap(),
-        "SELECT \"a\".\"id\" AS \"id_1!\", \"a\".\"name\" AS \"name_1!\", \"b\".\"id\" AS \"id_2!\", \
-         \"b\".\"name\" AS \"name_2!\" FROM v a, v b"
+        "SELECT a.\"id\" AS \"id_1!\", a.\"name\" AS \"name_1!\", b.\"id\" AS \"id_2!\", \
+         b.\"name\" AS \"name_2!\" FROM v a, v b"
     );
 }
 

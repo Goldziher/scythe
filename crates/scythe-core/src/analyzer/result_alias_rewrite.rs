@@ -14,6 +14,8 @@ use super::non_columns::date_part_keywords;
 
 use crate::dialect::SqlDialect;
 
+mod derived;
+
 /// One output column of the statement, in result order.
 #[derive(Debug, Clone)]
 pub struct ResultColumn<'a> {
@@ -93,6 +95,10 @@ const LIST_TERMINATORS: &[&str] = &[
 /// `WHERE`, a later item with `lateral_aliases`) repeats its expression. A
 /// wildcard that covers a renamed column is expanded.
 ///
+/// Where a wildcard reads a CTE or subquery, a column there that the database
+/// has no name for (`a + 1`), or names like another, is given the analyzed name
+/// inside that relation.
+///
 /// Returns `Ok(None)` when no column is renamed, or when the statement's result
 /// list cannot be matched to `columns`; the caller then keeps `sql` as is.
 ///
@@ -106,9 +112,6 @@ pub fn alias_result_columns(
     lateral_aliases: bool,
     columns: &[ResultColumn<'_>],
 ) -> Result<Option<String>, String> {
-    if columns.iter().all(|column| column.alias.is_none()) {
-        return Ok(None);
-    }
     let parser_dialect = dialect.to_sqlparser_dialect();
     let Ok(tokens) = Tokenizer::new(parser_dialect.as_ref(), sql).tokenize_with_location() else {
         return Ok(None);
@@ -133,7 +136,21 @@ pub fn alias_result_columns(
             .collect(),
         columns,
     };
-    match rewrite.apply(&statement) {
+    let derived = derived::name_columns(dialect, &statement, columns);
+    let mut columns = columns.to_vec();
+    for (index, source_name) in &derived.sources {
+        let column = &mut columns[*index];
+        column.source_name = source_name;
+        column.alias.get_or_insert_with(|| column.name.to_string());
+    }
+    if derived.aliases.is_empty() && columns.iter().all(|column| column.alias.is_none()) {
+        return Ok(None);
+    }
+    let rewrite = Rewrite {
+        columns: &columns,
+        ..rewrite
+    };
+    match rewrite.apply(&statement, &derived.aliases) {
         Ok(out) => Ok(Some(out)),
         Err(Stop::Unmatched) => Ok(None),
         Err(Stop::Reference(name)) => Err(name),
@@ -167,8 +184,11 @@ enum Stop {
 type Expressions = Vec<Option<Range<usize>>>;
 
 impl Rewrite<'_> {
-    fn apply(&self, statement: &Statement) -> Result<String, Stop> {
+    fn apply(&self, statement: &Statement, inner: &[derived::InnerAlias]) -> Result<String, Stop> {
         let mut edits = Vec::new();
+        for alias in inner {
+            edits.push(self.inner_alias(alias)?);
+        }
         match statement {
             Statement::Query(query) => {
                 self.query(query, &mut edits)?;
@@ -185,6 +205,28 @@ impl Rewrite<'_> {
             _ => return Err(Stop::Unmatched),
         }
         Ok(splice(self.sql, 0..self.sql.len(), &edits))
+    }
+
+    /// The edit that names an item of a CTE or subquery.
+    fn inner_alias(&self, alias: &derived::InnerAlias) -> Result<Edit, Stop> {
+        let name = quoted(self.dialect, &alias.name);
+        if let Some(written) = alias.written_alias {
+            return Ok((self.offset(written.start)?..self.offset(written.end)?, name));
+        }
+        // The parser's span for an expression can leave out its closing
+        // parentheses and casts, so the item's end is found in the tokens.
+        let first = self
+            .tokens
+            .iter()
+            .position(|t| t.span.start == alias.list_start)
+            .ok_or(Stop::Unmatched)?;
+        let items = self.items(self.skip_modifiers(first + 1));
+        let item = items
+            .get(alias.item)
+            .filter(|item| !item.is_empty())
+            .ok_or(Stop::Unmatched)?;
+        let end = self.range(&self.tokens[item.end - 1])?.end;
+        Ok((end..end, format!(" AS {name}")))
     }
 
     fn offset(&self, location: Location) -> Result<usize, Stop> {
@@ -248,7 +290,8 @@ impl Rewrite<'_> {
 
     fn select(&self, select: &ast::Select, edits: &mut Vec<Edit>) -> Result<Expressions, Stop> {
         let after = self.token_after(select.select_token.0.span.start)?;
-        let expressions = self.result_list(self.skip_modifiers(after), &select.projection, edits)?;
+        let sources = derived::from_items(select);
+        let expressions = self.result_list(self.skip_modifiers(after), &select.projection, &sources, edits)?;
         if let Some(Distinct::On(exprs)) = &select.distinct {
             for expr in exprs {
                 self.position_reference(expr, false, &expressions, edits)?;
@@ -363,7 +406,7 @@ impl Rewrite<'_> {
                 _ => {}
             }
         }
-        self.result_list(start.ok_or(Stop::Unmatched)?, items, edits)
+        self.result_list(start.ok_or(Stop::Unmatched)?, items, &[], edits)
     }
 
     fn token_after(&self, location: Location) -> Result<usize, Stop> {
@@ -453,7 +496,13 @@ impl Rewrite<'_> {
         }
     }
 
-    fn result_list(&self, start: usize, projection: &[SelectItem], edits: &mut Vec<Edit>) -> Result<Expressions, Stop> {
+    fn result_list(
+        &self,
+        start: usize,
+        projection: &[SelectItem],
+        sources: &[derived::FromItem<'_>],
+        edits: &mut Vec<Edit>,
+    ) -> Result<Expressions, Stop> {
         let items = self.items(start);
         if items.len() != projection.len() || items.iter().any(Range::is_empty) {
             return Err(Stop::Unmatched);
@@ -487,7 +536,7 @@ impl Rewrite<'_> {
                         1 => None,
                         _ => Some(&self.sql[first.start..last.start]),
                     };
-                    let list: Vec<String> = expanded.iter().map(|c| self.expanded(written, c)).collect();
+                    let list: Vec<String> = expanded.iter().map(|c| self.expanded(written, sources, c)).collect();
                     edits.push((first.start..last.end, list.join(", ")));
                 }
                 expressions.resize(column + count, None);
@@ -526,27 +575,39 @@ impl Rewrite<'_> {
     }
 
     /// A column of an expanded wildcard. `written` is the wildcard's own
-    /// qualifier; a bare `*` needs the source's alias where two share a name.
-    fn expanded(&self, written: Option<&str>, column: &ResultColumn<'_>) -> String {
-        // SQLite reads a double-quoted name that no column has as a string
-        // literal, so a wrong name has to be quoted as only an identifier can be.
-        let quote = match self.dialect {
-            SqlDialect::MySQL | SqlDialect::SQLite => '`',
-            _ => '"',
-        };
-        let name = column.source_name.replace(quote, &format!("{quote}{quote}"));
+    /// qualifier; a bare `*` needs the source's alias, as the statement spells
+    /// it, where two share a name.
+    fn expanded(&self, written: Option<&str>, sources: &[derived::FromItem<'_>], column: &ResultColumn<'_>) -> String {
+        let name = quoted(self.dialect, column.source_name);
         let qualifier = match (written, column.wildcard) {
             (Some(written), _) => written.to_string(),
             (None, Some((_, source))) if column.source_name != column.name => {
-                source.split('.').map(|part| format!("{quote}{part}{quote}.")).collect()
+                let spelled = derived::find(sources, source).map(|item| item.spelled.clone());
+                let folded = || {
+                    let parts: Vec<String> = source.split('.').map(|part| quoted(self.dialect, part)).collect();
+                    parts.join(".")
+                };
+                format!("{}.", spelled.unwrap_or_else(folded))
             }
             _ => String::new(),
         };
         match &column.alias {
-            Some(alias) => format!("{qualifier}{quote}{name}{quote} AS \"{alias}\""),
-            None => format!("{qualifier}{quote}{name}{quote}"),
+            Some(alias) => format!("{qualifier}{name} AS \"{alias}\""),
+            None => format!("{qualifier}{name}"),
         }
     }
+}
+
+/// `name` as a quoted identifier. SQLite reads a double-quoted name that no
+/// column has as a string literal, so a wrong name has to be quoted as only an
+/// identifier can be.
+fn quoted(dialect: SqlDialect, name: &str) -> String {
+    let quote = match dialect {
+        SqlDialect::MySQL | SqlDialect::SQLite => '`',
+        _ => '"',
+    };
+    let name = name.replace(quote, &format!("{quote}{quote}"));
+    format!("{quote}{name}{quote}")
 }
 
 /// The text of `range` with the edits that fall inside it applied.
@@ -610,6 +671,109 @@ fn is_keyword(word: &Word, keyword: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn over_derived(sql: &str, dialect: SqlDialect, names: &[&str]) -> Option<String> {
+        let columns: Vec<ResultColumn> = names
+            .iter()
+            .map(|name| ResultColumn {
+                name,
+                alias: None,
+                shadows_input: false,
+                source_name: name,
+                wildcard: None,
+            })
+            .collect();
+        alias_result_columns(sql, dialect, false, &columns).unwrap()
+    }
+
+    #[test]
+    fn a_wildcard_over_a_derived_relation_names_its_unnamed_columns() {
+        for (sql, names, expected) in [
+            (
+                "WITH c AS (SELECT a || 'x', upper(a) FROM t) SELECT * FROM c",
+                ["a", "upper"],
+                Some("WITH c AS (SELECT a || 'x' AS \"a\", upper(a) FROM t) SELECT * FROM c"),
+            ),
+            (
+                "SELECT s.* FROM (SELECT id + 1, (id) FROM t) AS s ORDER BY s.id",
+                ["id_1", "id_2"],
+                Some(
+                    "SELECT s.\"id_1\", s.\"id\" AS \"id_2\" FROM (SELECT id + 1 AS \"id_1\", (id) FROM t) AS s ORDER BY s.id",
+                ),
+            ),
+            (
+                "WITH c AS (SELECT count(*)::int, 1 FROM t), d AS (SELECT * FROM c) SELECT * FROM d",
+                ["count", "unknown"],
+                Some(
+                    "WITH c AS (SELECT count(*)::int, 1 AS \"unknown\" FROM t), d AS (SELECT * FROM c) SELECT * FROM d",
+                ),
+            ),
+            (
+                "WITH \"C\" AS (SELECT 1, a FROM t) SELECT * FROM \"C\"",
+                ["unknown", "a"],
+                Some("WITH \"C\" AS (SELECT 1 AS \"unknown\", a FROM t) SELECT * FROM \"C\""),
+            ),
+            ("WITH c(x) AS (SELECT 1) SELECT * FROM c", ["x", "y"], None),
+            ("SELECT * FROM (SELECT id, a FROM t) s", ["id", "a"], None),
+        ] {
+            let rewritten = over_derived(sql, SqlDialect::PostgreSQL, &names);
+            assert_eq!(rewritten.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_relation_read_twice_is_named_once() {
+        let column = |name, source_name, source| ResultColumn {
+            name,
+            alias: Some(name.to_string()),
+            shadows_input: false,
+            source_name,
+            wildcard: Some((0, source)),
+        };
+        let columns = [column("unknown_1", "unknown", "a"), column("unknown_2", "unknown", "b")];
+        let sql = "WITH c AS (SELECT 1) SELECT * FROM c a, c b";
+        assert_eq!(
+            alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns),
+            Ok(Some(
+                "WITH c AS (SELECT 1 AS \"unknown\") SELECT a.\"unknown\" AS \"unknown_1\", \
+                 b.\"unknown\" AS \"unknown_2\" FROM c a, c b"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn mysql_names_no_expression_of_a_derived_relation() {
+        assert_eq!(
+            over_derived(
+                "SELECT * FROM (SELECT upper(a) FROM t) s",
+                SqlDialect::MySQL,
+                &["upper"]
+            )
+            .as_deref(),
+            Some("SELECT * FROM (SELECT upper(a) AS `upper` FROM t) s")
+        );
+    }
+
+    #[test]
+    fn a_bare_wildcard_qualifies_with_the_source_as_the_statement_spells_it() {
+        let column = |name, source_name, source| ResultColumn {
+            name,
+            alias: Some(name.to_string()),
+            shadows_input: false,
+            source_name,
+            wildcard: Some((0, source)),
+        };
+        let columns = [column("id_1", "id", "mixedcase"), column("id_2", "id", "u")];
+        let sql = "SELECT * FROM \"MixedCase\" JOIN t AS \"U\" ON true";
+        assert_eq!(
+            alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns),
+            Ok(Some(
+                "SELECT \"MixedCase\".\"id\" AS \"id_1\", \"U\".\"id\" AS \"id_2\" FROM \"MixedCase\" JOIN t AS \"U\" ON true"
+                    .to_string()
+            ))
+        );
+    }
 
     fn renamed(sql: &str, columns: &[(&str, Option<&str>)]) -> Option<String> {
         let columns: Vec<ResultColumn> = columns
@@ -706,7 +870,7 @@ mod tests {
             ),
             (
                 "SELECT *, b.* FROM a, b",
-                "SELECT \"a\".\"id\" AS \"id_1\", \"x\" AS \"x!\", b.\"id\" AS \"id_2\" FROM a, b",
+                "SELECT a.\"id\" AS \"id_1\", \"x\" AS \"x!\", b.\"id\" AS \"id_2\" FROM a, b",
             ),
         ] {
             let rewritten = alias_result_columns(sql, SqlDialect::PostgreSQL, false, &columns);

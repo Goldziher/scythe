@@ -426,6 +426,13 @@ impl CodegenBackend for SqlxBackend {
 
         if matches!(analyzed.command, QueryCommand::Batch) {
             let batch_fn_name = format!("{}_batch", func_name);
+            // `query!` has no `execute` for a statement that returns columns; the rows
+            // are fetched and dropped.
+            let run = if unchecked || analyzed.columns.is_empty() {
+                "execute"
+            } else {
+                "fetch_all"
+            };
 
             if params.len() > 1 {
                 let params_struct_name = format!("{}BatchParams", struct_name);
@@ -443,6 +450,9 @@ impl CodegenBackend for SqlxBackend {
                     batch_fn_name, pool_type, params_struct_name
                 );
                 let _ = writeln!(out, "    let mut tx = pool.begin().await?;");
+                for declaration in &declarations {
+                    let _ = writeln!(out, "{declaration}");
+                }
                 let _ = writeln!(out, "    for item in items {{");
 
                 let struct_bind_params: String = params
@@ -454,7 +464,7 @@ impl CodegenBackend for SqlxBackend {
                     .collect();
 
                 let _ = writeln!(out, "        sqlx::query!(\"{}\"{})", sql, struct_bind_params);
-                let _ = writeln!(out, "            .execute(&mut *tx)");
+                let _ = writeln!(out, "            .{run}(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "    tx.commit().await?;");
@@ -467,10 +477,13 @@ impl CodegenBackend for SqlxBackend {
                     batch_fn_name, pool_type, param.full_type
                 );
                 let _ = writeln!(out, "    let mut tx = pool.begin().await?;");
+                for declaration in &declarations {
+                    let _ = writeln!(out, "{declaration}");
+                }
                 let _ = writeln!(out, "    for item in items {{");
                 let argument = self.batch_argument("item", param);
                 let _ = writeln!(out, "        sqlx::query!(\"{}\", {})", sql, argument);
-                let _ = writeln!(out, "            .execute(&mut *tx)");
+                let _ = writeln!(out, "            .{run}(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "    tx.commit().await?;");
@@ -482,9 +495,12 @@ impl CodegenBackend for SqlxBackend {
                     batch_fn_name, pool_type
                 );
                 let _ = writeln!(out, "    let mut tx = pool.begin().await?;");
+                for declaration in &declarations {
+                    let _ = writeln!(out, "{declaration}");
+                }
                 let _ = writeln!(out, "    for _ in 0..count {{");
                 let _ = writeln!(out, "        sqlx::query!(\"{}\")", sql);
-                let _ = writeln!(out, "            .execute(&mut *tx)");
+                let _ = writeln!(out, "            .{run}(&mut *tx)");
                 let _ = writeln!(out, "            .await?;");
                 let _ = writeln!(out, "    }}");
                 let _ = writeln!(out, "    tx.commit().await?;");

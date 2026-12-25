@@ -86,7 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A NULL enum parameter no longer fails on `java-jdbc`, and compiles on `kotlin-jdbc`.
 - `scythe migrate` on SQLite frees its lock file at once, even while another thread of the process is starting a child
   process.
-
+- A composite type is declared once per file, ahead of the models and rows that use it, also when a `SELECT *` model
+  and another query reach it (#455). Generated files that declare composites change order.
+- `rust-sqlx`: `:batch` queries with `RETURNING` compile; the rows are fetched and dropped (#455).
+- `rust-sqlx`: a wildcard over a CTE or subquery column that the database has no name for (`a + 1`) compiles, as does a
+  bare `*` whose source is a quoted mixed-case table or alias (#455). The embedded SQL names such columns in the CTE or
+  subquery, and qualifies an expanded wildcard with the table or alias as written.
 
 ## [0.22.2] - 2026-12-18
 
