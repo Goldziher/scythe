@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A parameter in the index predicate of `INSERT ... ON CONFLICT (columns) WHERE ...` is now part of the
   generated signature; it was silently omitted while the SQL still referred to it. The predicate is now
-  analyzed, so an unknown column in it is an error, as is `@optional` on a parameter used there.
+  analyzed, so an unknown column or a subquery in it is an error, as is `@optional` on a parameter used there.
 - SC-SEC11 now reports `RESET SESSION AUTHORIZATION`. A custom rule using the `session_mutation` matcher
   opts in with the `reset_session_authorization` kind.
 - SC-SEC11 now reports the assignment spellings `SET role = ...` and `SET session_authorization = ...`.

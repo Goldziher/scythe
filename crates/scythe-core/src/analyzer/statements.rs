@@ -26,30 +26,49 @@ fn union_internal_type(left: &AnalyzedColumn, right: &AnalyzedColumn) -> Option<
     shared_internal_type(&arms)
 }
 
-/// The column references of an expression. A subquery's own references resolve
-/// against its own `FROM`, so they are left out.
+/// The column references of a predicate that may hold no subquery; the walk
+/// breaks at the first one.
 #[derive(Default)]
 struct ColumnReferences {
     found: Vec<Expr>,
-    subquery_depth: usize,
+    /// Identifiers inside the expression that name something other than a
+    /// column: a composite field or a function's named argument. Matched by
+    /// address, because a column may share the name.
+    other_names: Vec<*const Expr>,
 }
 
 impl Visitor for ColumnReferences {
     type Break = ();
 
     fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.subquery_depth += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.subquery_depth -= 1;
-        ControlFlow::Continue(())
+        ControlFlow::Break(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if self.subquery_depth == 0 && matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            self.found.push(expr.clone());
+        match expr {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                if !self.other_names.contains(&std::ptr::from_ref(expr)) {
+                    self.found.push(expr.clone());
+                }
+            }
+            Expr::CompoundFieldAccess { access_chain, .. } => {
+                for access in access_chain {
+                    if let ast::AccessExpr::Dot(field) = access {
+                        self.other_names.push(std::ptr::from_ref(field));
+                    }
+                }
+            }
+            Expr::Function(ast::Function {
+                args: ast::FunctionArguments::List(list),
+                ..
+            }) => {
+                for arg in &list.args {
+                    if let ast::FunctionArg::ExprNamed { name, .. } = arg {
+                        self.other_names.push(std::ptr::from_ref(name));
+                    }
+                }
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -703,8 +722,10 @@ impl<'a> Analyzer<'a> {
 
         // The partial-index predicate sees the target table only, not `excluded`.
         if let (Some(predicate), Some(scope)) = (index_predicate, &scope) {
-            self.collect_params_from_where(predicate, scope);
-            self.reject_unknown_predicate_columns(predicate, scope)?;
+            self.check_index_predicate_references(predicate, scope)?;
+            // Also takes each `$N` in a position the predicate walk does not
+            // reach (`substring(x FROM $1::int)`) from its own cast.
+            self.analyze_projected_expr(predicate, scope);
         }
 
         if let (Some(do_update), Some(scope)) = (do_update, &scope) {
@@ -944,12 +965,16 @@ impl<'a> Analyzer<'a> {
         Ok(())
     }
 
-    /// Reject a column reference of a predicate that does not resolve. Binding
-    /// parameters does not surface it: `nope IS NOT NULL` is a `bool` whatever
-    /// `nope` is.
-    fn reject_unknown_predicate_columns(&mut self, predicate: &Expr, scope: &Scope) -> Result<(), ScytheError> {
+    /// Reject a subquery, which no database accepts in an index predicate, and
+    /// a column reference that does not resolve. Binding parameters does not
+    /// surface the latter: `nope IS NOT NULL` is a `bool` whatever `nope` is.
+    fn check_index_predicate_references(&mut self, predicate: &Expr, scope: &Scope) -> Result<(), ScytheError> {
         let mut columns = ColumnReferences::default();
-        let _ = predicate.visit(&mut columns);
+        if predicate.visit(&mut columns).is_break() {
+            return Err(ScytheError::syntax(
+                "an ON CONFLICT index predicate cannot contain a subquery",
+            ));
+        }
         columns
             .found
             .iter()

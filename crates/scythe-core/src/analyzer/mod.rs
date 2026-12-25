@@ -1463,6 +1463,72 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
     }
 
     #[test]
+    fn test_subquery_in_on_conflict_target_predicate_is_rejected() {
+        let catalog = make_catalog();
+        for predicate in [
+            "EXISTS (SELECT 1 FROM posts p WHERE nope = 1)",
+            "id IN (SELECT user_id FROM posts)",
+            "id = (SELECT 1)",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            let error = analyze(&catalog, &query).unwrap_err();
+            assert_eq!(
+                error.code,
+                crate::errors::ErrorCode::SyntaxError,
+                "{predicate}: {error}"
+            );
+            assert!(error.message.contains("subquery"), "{predicate}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_non_column_names_in_on_conflict_target_predicate_are_accepted() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TYPE address AS (zip TEXT);",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, addr address, city TEXT, born DATE);",
+        ])
+        .unwrap();
+        for predicate in [
+            "(addr).zip = 'a'",
+            "(users.addr).zip = city",
+            "born < make_date(year => 2000, month => 1, day => 1)",
+            "born < current_date AND name <> current_user",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            analyze(&catalog, &query).unwrap_or_else(|error| panic!("{predicate}: {error}"));
+        }
+    }
+
+    #[test]
+    fn test_cast_parameters_anywhere_in_on_conflict_target_predicate_are_bound() {
+        let catalog = make_catalog();
+        for predicate in [
+            "substring(email FROM CAST($3 AS int)) = 'x'",
+            "substring(email FROM 1 FOR $3::int) = 'x'",
+            "trim(BOTH $3::text FROM email) = 'x'",
+            "overlay(email PLACING $3::text FROM 1) = 'x'",
+            "email COLLATE \"C\" = $3::text COLLATE \"C\"",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|error| panic!("{predicate}: {error}"));
+            let positions: Vec<i64> = result.params.iter().map(|p| p.position).collect();
+            assert_eq!(positions, [1, 2, 3], "{predicate}");
+        }
+    }
+
+    #[test]
     fn test_on_conflict_set_accepts_excluded_and_target_columns() {
         let catalog = make_catalog();
         let query = parse_query(
