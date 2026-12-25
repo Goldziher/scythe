@@ -5,7 +5,9 @@ use crate::dialect::SqlDialect;
 
 use super::helpers::*;
 use super::system_functions::system_function;
-use super::type_conversion::{datatype_to_neutral, is_object_identifier_type, sql_type_to_neutral};
+use super::type_conversion::{
+    datatype_to_neutral, internal_value_type, is_object_identifier_type, sql_type_to_neutral,
+};
 use super::types::*;
 
 /// `make_interval(years, months, weeks, days, hours, mins, secs)`: every field
@@ -182,9 +184,8 @@ impl<'a> Analyzer<'a> {
                 };
                 let mut cast = TypeInfo::new(neutral, nullable).with_declared_type(data_type.to_string());
                 // Keeps the identifier type visible to codegen, which rejects what its driver cannot read.
-                let target = data_type.to_string().to_lowercase();
-                if self.catalog.dialect() == SqlDialect::PostgreSQL && is_object_identifier_type(&target) {
-                    cast.sql_type = Some(target);
+                if self.catalog.dialect() == SqlDialect::PostgreSQL {
+                    cast.sql_type = internal_value_type(&data_type.to_string());
                 }
                 cast
             }
@@ -351,6 +352,7 @@ impl<'a> Analyzer<'a> {
 
                 let mut result_type = "unknown".to_string();
                 let mut any_nullable = false;
+                let mut arm_types = Vec::with_capacity(conditions.len() + 1);
 
                 for case_when in conditions {
                     let _ = self.infer_expr_type(&case_when.condition, scope);
@@ -384,6 +386,7 @@ impl<'a> Analyzer<'a> {
                     if ti.nullable && !guarded {
                         any_nullable = true;
                     }
+                    arm_types.push(ti);
                 }
 
                 if let Some(else_expr) = else_result {
@@ -392,11 +395,12 @@ impl<'a> Analyzer<'a> {
                     if ti.nullable {
                         any_nullable = true;
                     }
+                    arm_types.push(ti);
                 } else {
                     any_nullable = true;
                 }
 
-                TypeInfo::new(result_type, any_nullable)
+                TypeInfo::new(result_type, any_nullable).with_sql_type(shared_internal_type(&arm_types))
             }
 
             Expr::Subquery(query) => {
@@ -416,7 +420,8 @@ impl<'a> Analyzer<'a> {
                     } else {
                         true
                     };
-                    return TypeInfo::new(first.neutral_type.clone(), nullable);
+                    return TypeInfo::new(first.neutral_type.clone(), nullable)
+                        .with_sql_type(internal_value_type(&first.sql_type));
                 }
                 // The inner query failed to analyze (its error is recorded and
                 // returned by `analyze()`) or produced no columns -- either way
@@ -438,7 +443,8 @@ impl<'a> Analyzer<'a> {
             Expr::Array(arr) => {
                 if let Some(first) = arr.elem.first() {
                     let ti = self.infer_expr_type(first, scope);
-                    TypeInfo::new(format!("array<{}>", ti.neutral_type), false)
+                    let sql_type = array_of_internal(&ti);
+                    TypeInfo::new(format!("array<{}>", ti.neutral_type), false).with_sql_type(sql_type)
                 } else {
                     TypeInfo::new("array<unknown>", false)
                 }
@@ -601,11 +607,8 @@ impl<'a> Analyzer<'a> {
                     .as_ref()
                     .map(|ti| ti.neutral_type.clone())
                     .unwrap_or_else(|| "unknown".to_string());
-                if is_window {
-                    TypeInfo::new(base_type, first_arg_nullable)
-                } else {
-                    TypeInfo::new(base_type, true)
-                }
+                let nullable = !is_window || first_arg_nullable;
+                TypeInfo::new(base_type, nullable).with_sql_type(first_arg_ti.as_ref().and_then(internal_type_of))
             }
             "string_agg" | "array_agg" => {
                 let base_type = if func_name == "string_agg" {
@@ -617,7 +620,11 @@ impl<'a> Analyzer<'a> {
                         .unwrap_or_else(|| "unknown".to_string());
                     format!("array<{}>", inner)
                 };
-                TypeInfo::new(base_type, true)
+                let sql_type = match func_name.as_str() {
+                    "array_agg" => first_arg_ti.as_ref().and_then(array_of_internal),
+                    _ => None,
+                };
+                TypeInfo::new(base_type, true).with_sql_type(sql_type)
             }
             "bool_and" | "bool_or" | "every" => TypeInfo::new("bool", true),
             // ~keep `jsonb_agg` is `json_agg` with a different storage type, not a
@@ -703,12 +710,13 @@ impl<'a> Analyzer<'a> {
                     }
                 }
 
-                TypeInfo::new(result_type, !any_non_nullable)
+                TypeInfo::new(result_type, !any_non_nullable).with_sql_type(shared_internal_type(&arg_types))
             }
 
             "nullif" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
-                TypeInfo::new(ti.neutral_type, true)
+                let sql_type = internal_type_of(&ti);
+                TypeInfo::new(ti.neutral_type, true).with_sql_type(sql_type)
             }
 
             // The explicit `ROW(a, b, ...)` row-constructor syntax parses as
@@ -784,6 +792,7 @@ impl<'a> Analyzer<'a> {
                 // result -- the same reasoning as COALESCE.
                 let mut any_proven_non_null = false;
                 let mut any_nullable_arg = false;
+                let mut arg_types = Vec::with_capacity(args.len());
                 for arg in &args {
                     let ti = self.infer_expr_type(arg, scope);
                     // Widen across every argument instead of taking only
@@ -794,6 +803,7 @@ impl<'a> Analyzer<'a> {
                     } else {
                         any_proven_non_null = true;
                     }
+                    arg_types.push(ti);
                 }
                 let nullable = if self.catalog.dialect() == SqlDialect::MySQL {
                     // MySQL: NULL if any argument is NULL.
@@ -801,7 +811,7 @@ impl<'a> Analyzer<'a> {
                 } else {
                     !any_proven_non_null
                 };
-                TypeInfo::new(result_type, nullable)
+                TypeInfo::new(result_type, nullable).with_sql_type(shared_internal_type(&arg_types))
             }
 
             "now" | "current_timestamp" | "statement_timestamp" | "transaction_timestamp" | "clock_timestamp" => {
@@ -911,6 +921,7 @@ impl<'a> Analyzer<'a> {
             }
             "lag" | "lead" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
+                let sql_type = internal_type_of(&ti);
                 // A three-argument LAG/LEAD returns the third argument (the
                 // default) instead of NULL at partition boundaries, so the
                 // result is non-null only when both the tracked expression
@@ -932,11 +943,12 @@ impl<'a> Analyzer<'a> {
                         true
                     }
                 };
-                TypeInfo::new(ti.neutral_type, nullable)
+                TypeInfo::new(ti.neutral_type, nullable).with_sql_type(sql_type)
             }
             "first_value" | "last_value" | "nth_value" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
-                TypeInfo::new(ti.neutral_type, true)
+                let sql_type = internal_type_of(&ti);
+                TypeInfo::new(ti.neutral_type, true).with_sql_type(sql_type)
             }
 
             // ~keep The `json_build_*` family is `proisstrict = f` in `pg_proc`:
@@ -1200,11 +1212,12 @@ impl<'a> Analyzer<'a> {
 
         // The caller inferred the first argument already.
         let mut any_nullable = first_arg.map_or(!args.is_empty(), |ti| ti.nullable);
-        let mut unresolved = first_arg.and_then(|ti| column_resolution_error(&ti.neutral_type).map(|_| ti.clone()));
+        let is_unresolved = |ti: &TypeInfo| unresolved_type_error(&ti.neutral_type, "", "").is_some();
+        let mut unresolved = first_arg.filter(|ti| is_unresolved(ti)).cloned();
         for arg in args.iter().skip(1) {
             let ti = self.infer_expr_type(arg, scope);
             any_nullable |= ti.nullable;
-            if unresolved.is_none() && column_resolution_error(&ti.neutral_type).is_some() {
+            if unresolved.is_none() && is_unresolved(&ti) {
                 unresolved = Some(ti);
             }
         }
@@ -1253,7 +1266,8 @@ impl<'a> Analyzer<'a> {
             FunctionReturn::Scalar { sql_type } | FunctionReturn::SetOf { sql_type } => TypeInfo::new(
                 catalog_function_return_neutral(&function_name, sql_type, self.catalog),
                 true,
-            ),
+            )
+            .with_sql_type(internal_value_type(sql_type)),
             FunctionReturn::Table { .. } => TypeInfo::new(UNRESOLVED_EXPR_MARKER, true),
         })
     }
@@ -1803,6 +1817,24 @@ pub(super) fn match_catalog_function<'a>(
 
 pub(super) fn array_element_type(neutral_type: &str) -> Option<&str> {
     neutral_type.strip_prefix("array<")?.strip_suffix('>')
+}
+
+fn internal_type_of(ti: &TypeInfo) -> Option<String> {
+    ti.sql_type.as_deref().and_then(internal_value_type)
+}
+
+/// The type of an array of `element`, when `element` has an internal type that is not one.
+fn array_of_internal(element: &TypeInfo) -> Option<String> {
+    internal_type_of(element)
+        .filter(|sql_type| !sql_type.ends_with("[]"))
+        .map(|sql_type| format!("{sql_type}[]"))
+}
+
+/// The internal type of a result taken from one of `arms`: PostgreSQL resolves an object
+/// identifier over the other numeric types, and rejects `"char"` or `pg_node_tree` beside a type
+/// it has to give way to.
+pub(super) fn shared_internal_type<'a>(arms: impl IntoIterator<Item = &'a TypeInfo>) -> Option<String> {
+    arms.into_iter().find_map(internal_type_of)
 }
 
 fn sql_array_element_type(sql_type: &str) -> Option<&str> {

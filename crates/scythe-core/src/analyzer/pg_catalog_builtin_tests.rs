@@ -321,3 +321,108 @@ fn a_declared_function_argument_records_its_internal_type() {
     let q = analyzed(&cat, "SELECT f($1) AS v");
     assert_eq!(q.params[0].sql_type.as_deref(), Some("regclass"));
 }
+
+fn internal_catalog() -> Catalog {
+    Catalog::from_ddl(&[
+        "CREATE TABLE t (id OID NOT NULL, rel REGCLASS NOT NULL, kind TEXT NOT NULL, n INT NOT NULL, big BIGINT NOT NULL);",
+        "CREATE FUNCTION f() RETURNS oid LANGUAGE sql AS 'SELECT 1';",
+    ])
+    .unwrap()
+}
+
+fn column_sql_type(sql: &str) -> String {
+    analyzed(&internal_catalog(), sql).columns[0].sql_type.clone()
+}
+
+#[test]
+fn a_cast_to_an_internal_type_keeps_it_on_the_result() {
+    let cases = [
+        ("SELECT '{1}'::oid[] AS v", "oid[]"),
+        ("SELECT '{t}'::regclass[] AS v", "regclass[]"),
+        ("SELECT '1'::xid AS v", "xid"),
+        ("SELECT '{1}'::cid[] AS v", "cid[]"),
+        ("SELECT kind::\"char\" AS v FROM t", "\"char\""),
+        ("SELECT 'oid'::pg_catalog.regtype AS v", "regtype"),
+        ("SELECT '{1}'::bigint[] AS v", "array<int64>"),
+        ("SELECT id::bigint AS v FROM t", "int64"),
+    ];
+    for (sql, sql_type) in cases {
+        assert_eq!(column_sql_type(sql), sql_type, "{sql}");
+    }
+}
+
+#[test]
+fn an_internal_type_survives_the_expressions_that_return_it() {
+    let cases = [
+        ("SELECT coalesce(to_regclass('t'), to_regclass('t')) AS v", "regclass"),
+        ("SELECT coalesce(id, 0) AS v FROM t", "oid"),
+        (
+            "SELECT CASE WHEN n > 0 THEN to_regclass('t') END AS v FROM t",
+            "regclass",
+        ),
+        ("SELECT CASE WHEN n > 0 THEN 0 ELSE id END AS v FROM t", "oid"),
+        ("SELECT (SELECT to_regclass('t')) AS v", "regclass"),
+        ("SELECT f() AS v", "oid"),
+        ("SELECT nullif(id, 1) AS v FROM t", "oid"),
+        ("SELECT greatest(id, 1) AS v FROM t", "oid"),
+        ("SELECT max(id) AS v FROM t", "oid"),
+        ("SELECT lag(id) OVER (ORDER BY n) AS v FROM t", "oid"),
+        ("SELECT first_value(id) OVER (ORDER BY n) AS v FROM t", "oid"),
+        ("SELECT array_agg(id) AS v FROM t", "oid[]"),
+        ("SELECT ARRAY[rel] AS v FROM t", "regclass[]"),
+        ("SELECT 0 AS v UNION SELECT id FROM t", "oid"),
+        ("SELECT coalesce(id::bigint, 0) AS v FROM t", "int64"),
+        ("SELECT coalesce(c.relkind, 'r') AS v FROM pg_class c", "\"char\""),
+    ];
+    for (sql, sql_type) in cases {
+        assert_eq!(column_sql_type(sql), sql_type, "{sql}");
+    }
+}
+
+#[test]
+fn an_unresolved_call_inside_a_system_function_is_reported() {
+    for sql in [
+        "SELECT convert_to('x', no_such_encoding()) AS v",
+        "SELECT convert_to(no_such_encoding(), 'UTF8') AS v",
+    ] {
+        let err = run(sql).expect_err(sql);
+        assert!(err.to_string().contains("no_such_encoding"), "{sql}: {err}");
+    }
+}
+
+/// Measured with `PREPARE` on PostgreSQL 18: the first use of a parameter types it.
+#[test]
+fn a_later_cast_does_not_retype_a_parameter() {
+    let cases = [
+        ("SELECT $1::bigint AS a, $1::oid::bigint AS b", None),
+        ("SELECT $1::oid::bigint AS a, $1::bigint AS b", Some("oid")),
+        ("SELECT n FROM t WHERE id = $1 AND big = $1::int8", Some("oid")),
+        ("SELECT n FROM t WHERE $1::oid IS NULL OR id = $1", Some("oid")),
+        ("SELECT n FROM t WHERE n = $1 AND id = $1::int::oid", None),
+        ("UPDATE t SET big = $1::bigint WHERE id = $1", Some("oid")),
+    ];
+    for (sql, sql_type) in cases {
+        let q = analyzed(&internal_catalog(), sql);
+        assert_eq!(q.params[0].sql_type.as_deref(), sql_type, "{sql}");
+    }
+}
+
+#[test]
+fn a_bare_view_name_parameter_is_text() {
+    assert_eq!(param_types("SELECT pg_get_viewdef($1) AS d"), ["string"]);
+    assert_eq!(param_types("SELECT pg_get_viewdef($1::oid) AS d"), ["int64"]);
+}
+
+#[test]
+fn catalog_base_tables_have_system_columns_and_views_do_not() {
+    let q = run("SELECT tableoid, xmin, ctid FROM pg_catalog.pg_class");
+    assert!(q.is_ok(), "{q:?}");
+    for sql in [
+        "SELECT tableoid FROM pg_tables",
+        "SELECT tableoid FROM pg_roles",
+        "SELECT tableoid FROM information_schema.tables",
+    ] {
+        let err = run(sql).expect_err(sql);
+        assert!(err.to_string().contains("tableoid"), "{sql}: {err}");
+    }
+}

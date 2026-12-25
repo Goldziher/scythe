@@ -12,6 +12,9 @@ use ahash::AHashMap;
 
 use super::{Column, Table};
 
+/// The relations of `pg_catalog` in [`RELATIONS`] that are views.
+const VIEWS: [&str; 4] = ["pg_indexes", "pg_roles", "pg_tables", "pg_views"];
+
 // `name type` pairs as `format_type` prints them; a trailing `?` marks a nullable column.
 const RELATIONS: &[(&str, &str)] = &[
     (
@@ -337,7 +340,12 @@ fn relations() -> &'static AHashMap<&'static str, Table> {
             .iter()
             .map(|(key, spec)| {
                 let name = key.split_once('.').map_or(*key, |(_, name)| name);
-                (*key, Table::base(parse_columns(spec), name.to_string(), false))
+                // A base table has the system columns (`tableoid`, `xmin`, ...); a view has none.
+                let has_system_columns = !key.starts_with("information_schema.") && !VIEWS.contains(&name);
+                (
+                    *key,
+                    Table::base(parse_columns(spec), name.to_string(), has_system_columns),
+                )
             })
             .collect()
     })
