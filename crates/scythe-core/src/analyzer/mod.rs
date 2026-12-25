@@ -65,7 +65,8 @@ use optional_placement::check_optional_placement;
 use optional_rewrite::{check_optional_params, engine_accepts_null_limit, names_at, reject_unsupported_dialect};
 use param_annotations::resolve_optional_positions;
 use placeholders::{
-    cast_placeholders, reject_numbered_placeholders_as_identifiers, reject_unbound_placeholders, statement_placeholders,
+    cast_placeholders, casts_in_analysis_order, reject_numbered_placeholders_as_identifiers,
+    reject_unbound_placeholders, statement_placeholders,
 };
 use type_conversion::{datatype_to_neutral, is_internal_param_type};
 use types::Analyzer;
@@ -169,13 +170,28 @@ fn param_type_overrides(
     Ok(overrides)
 }
 
-/// A cast on a placeholder is what the server types it by, whatever it is compared with: it
-/// records an internal target type and withdraws one recorded for an ordinary target.
+/// The server types a parameter at its first use. When that use is a cast, the cast records an
+/// internal target type or withdraws one recorded for an ordinary target; a later cast only
+/// converts the value. An earlier bare use that typed the parameter is kept.
 fn apply_placeholder_casts(analyzer: &mut Analyzer<'_>, stmt: &Statement) {
     if !analyzer.catalog.has_postgresql_system_catalog() {
         return;
     }
-    for (position, data_type) in cast_placeholders(stmt) {
+    let (casts, uncast_first) = casts_in_analysis_order(stmt);
+    let mut applied = AHashSet::new();
+    for (position, data_type) in casts {
+        if !applied.insert(position) {
+            continue;
+        }
+        if uncast_first.contains(&position) {
+            let neutral = datatype_to_neutral(&data_type, analyzer.catalog);
+            let typed_otherwise = analyzer.params.iter().any(|param| {
+                param.position == position && param.neutral_type.as_deref().is_some_and(|other| other != neutral)
+            });
+            if typed_otherwise || analyzer.param_sql_types.contains_key(&position) {
+                continue;
+            }
+        }
         let target = data_type.to_string().to_lowercase();
         if is_internal_param_type(&target) {
             analyzer.param_sql_types.insert(position, target);

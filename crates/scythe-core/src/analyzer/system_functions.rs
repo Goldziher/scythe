@@ -77,7 +77,7 @@ const SYSTEM_FUNCTIONS: &[SystemFunction] = &[
     function("pg_get_triggerdef", &["oid", "boolean"], "text", Nullable),
     function("pg_get_indexdef", &["oid", "integer", "boolean"], "text", Nullable),
     function("pg_get_constraintdef", &["oid", "boolean"], "text", Nullable),
-    function("pg_get_viewdef", &["unknown"], "text", Nullable),
+    function("pg_get_viewdef", &["text"], "text", Nullable),
     function("pg_get_expr", &["unknown", "oid", "boolean"], "text", Nullable),
     function("pg_get_userbyid", &["oid"], "name", Strict),
     function("pg_get_serial_sequence", &["text", "text"], "text", Nullable),
