@@ -250,7 +250,8 @@ pub fn without_down_section<'a>(sql: &'a str, dialect: &SqlDialect) -> Cow<'a, s
 /// [`without_down_section`] does not safely leave out, for a reader that must
 /// neither run a down section nor silently drop part of the schema: SQL follows
 /// a marker the cut keeps (node-pg-migrate's, or one inside an unclosed goose
-/// `StatementBegin`), or the cut is made at a marker with no up marker before it.
+/// `StatementBegin`), the cut is made at a marker with no up marker before it,
+/// or a dbmate or goose up marker follows the cut, which drops what it opens.
 pub fn unsafe_down_marker(sql: &str, dialect: &SqlDialect) -> Option<usize> {
     let options = LexOptions::for_dialect(dialect);
     let text = without_byte_order_mark(sql);
@@ -258,9 +259,14 @@ pub fn unsafe_down_marker(sql: &str, dialect: &SqlDialect) -> Option<usize> {
     let outside = outside_mask(text.len(), &regions);
     let lines = lines(&text, &regions, options);
     let cut = first_down_marker(&lines).unwrap_or(text.len());
+    let cut_line = lines.iter().find(|line| line.start == cut).map(|line| line.number);
     let mut up = Vec::new();
     for line in &lines {
         match line.marker {
+            // node-pg-migrate's loose pattern also matches ordinary comments.
+            Some((format, Directive::Up)) if line.start > cut && format != SectionFormat::NodePgMigrate => {
+                return cut_line;
+            }
             Some((format, Directive::Up)) => up.push(format),
             Some((format, Directive::Down)) => {
                 let unsafe_cut = line.start == cut && !up.contains(&format);
@@ -532,6 +538,20 @@ mod tests {
         ];
         for input in cases {
             assert_eq!(strip_down_section(input, POSTGRES), input, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn should_report_a_down_marker_before_a_later_up_marker() {
+        for (up, down) in [("-- +goose Up", "-- +goose Down"), ("-- migrate:up", "-- migrate:down")] {
+            let sql = format!("{up}\nCREATE TABLE a (i int);\n{down}\nDROP TABLE a;\n{up}\nCREATE TABLE b (i int);\n");
+            assert_eq!(unsafe_down_marker(&sql, &SqlDialect::PostgreSQL), Some(3), "{sql}");
+            let ordinary = format!("{up}\nCREATE TABLE a (i int);\n{down}\nDROP TABLE a;\n");
+            assert_eq!(
+                unsafe_down_marker(&ordinary, &SqlDialect::PostgreSQL),
+                None,
+                "{ordinary}"
+            );
         }
     }
 
