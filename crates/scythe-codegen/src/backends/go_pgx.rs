@@ -709,8 +709,12 @@ impl CodegenBackend for GoPgxBackend {
         params: &[ResolvedParam],
     ) -> Result<String, ScytheError> {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql =
-            super::clean_sql_oneline_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?;
+        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            scythe_core::SqlDialect::PostgreSQL,
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         let rewritten_sql = go_pgx_sql(&cleaned_sql, &analyzed.params, params);
         let sql = crate::sql_literal::escape_go_interpreted_string(&rewritten_sql);
 
@@ -1000,8 +1004,12 @@ impl CodegenBackend for GoPgxBackend {
         let key_column = request.key_column;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let cleaned_sql =
-            super::clean_sql_oneline_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?;
+        let cleaned_sql = super::clean_sql_oneline_with_optional_dialect(
+            &analyzed.sql,
+            scythe_core::SqlDialect::PostgreSQL,
+            &analyzed.optional_params,
+            &analyzed.params,
+        )?;
         let rewritten_sql = go_pgx_sql(&cleaned_sql, &analyzed.params, params);
         let sql = crate::sql_literal::escape_go_interpreted_string(&rewritten_sql);
 

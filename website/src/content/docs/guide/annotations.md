@@ -97,6 +97,10 @@ supported on mysql: its rewrite needs numbered $N placeholders, which this engin
 them is wrapped; a cast written on the placeholder stays inside the predicate and is reused by the
 `IS NULL` test.
 
+On PostgreSQL-family engines except DuckDB the `IS NULL` test is given a cast to the parameter's type
+where the query wrote none (`($1::text IS NULL OR status = $1)`), since the server cannot infer it
+from that test. The tables here leave these casts out.
+
 | Placement | Rewritten form |
 |-----------|----------------|
 | `col = $1`, `<>`, `!=`, `>`, `<`, `>=`, `<=`, `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE` (either operand order) | `($1 IS NULL OR col = $1)` |

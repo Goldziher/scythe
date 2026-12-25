@@ -471,6 +471,21 @@ fn pg_cast_suffix(neutral_type: &str) -> Option<String> {
         let element = if element == "json_array" { "json" } else { element };
         return pg_cast_suffix(element).map(|element| format!("{element}[]"));
     }
+    if let Some(element) = neutral_type
+        .strip_prefix("range<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        let range = match element {
+            "int32" => "int4range",
+            "int64" => "int8range",
+            "decimal" => "numrange",
+            "date" => "daterange",
+            "datetime" => "tsrange",
+            "datetime_tz" => "tstzrange",
+            _ => return None,
+        };
+        return Some(range.to_string());
+    }
     match neutral_type {
         "json" => Some("jsonb".to_string()),
         "json_array" => Some("jsonb[]".to_string()),

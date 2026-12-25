@@ -55,7 +55,7 @@ const NUMBERED: &[NumberedBackend] = &[
     NumberedBackend {
         backend: "rust-sqlx",
         engine: "postgresql",
-        sql: "WHERE ($1 IS NULL OR status = $1)",
+        sql: "WHERE ($1::text IS NULL OR status = $1)",
         bind: "status = $1)\", status)",
     },
     NumberedBackend {
@@ -79,19 +79,19 @@ const NUMBERED: &[NumberedBackend] = &[
     NumberedBackend {
         backend: "java-r2dbc",
         engine: "postgresql",
-        sql: "WHERE ($1 IS NULL OR status = $1)",
+        sql: "WHERE ($1::text IS NULL OR status = $1)",
         bind: "bindNullable(stmt, ",
     },
     NumberedBackend {
         backend: "kotlin-r2dbc",
         engine: "postgresql",
-        sql: "WHERE (\\$1 IS NULL OR status = \\$1)",
+        sql: "WHERE (\\$1::text IS NULL OR status = \\$1)",
         bind: "bindNullable(stmt, ",
     },
     NumberedBackend {
         backend: "python-asyncpg",
         engine: "postgresql",
-        sql: "WHERE ($1 IS NULL OR status = $1)",
+        sql: "WHERE ($1::text IS NULL OR status = $1)",
         bind: "\"\"\",\n        status,\n    )",
     },
     NumberedBackend {
@@ -266,7 +266,7 @@ fn a_backend_that_binds_every_occurrence_accepts_optional() {
         let query_fn = generate(&analyzed, backend_name, "postgresql")
             .unwrap_or_else(|error| panic!("{backend_name} must accept @optional on postgresql: {error}"));
         assert!(
-            query_fn.contains("WHERE (? IS NULL OR status = ?)"),
+            query_fn.contains("WHERE (?::text IS NULL OR status = ?)"),
             "{backend_name}: {query_fn}"
         );
     }

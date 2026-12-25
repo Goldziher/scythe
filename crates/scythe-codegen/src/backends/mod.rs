@@ -277,17 +277,6 @@ pub(crate) fn clean_sql_with_optional_dialect(
     rewrite_optional_params(&cleaned, dialect, optional_params, params)
 }
 
-/// PostgreSQL [`clean_sql_with_optional_dialect`]: types the placeholder it
-/// introduces so `IS NULL` does not leave it untyped (#298).
-pub(crate) fn clean_sql_with_optional_pg(
-    sql: &str,
-    optional_params: &[String],
-    params: &[AnalyzedParam],
-) -> Result<String, ScytheError> {
-    let cleaned = clean_sql_dialect(sql, SqlDialect::PostgreSQL);
-    rewrite_optional_params_pg(&cleaned, optional_params, params)
-}
-
 /// [`clean_sql_with_optional_dialect`] with the lines joined by spaces, for
 /// languages that embed SQL inline.
 pub(crate) fn clean_sql_oneline_with_optional_dialect(
@@ -830,14 +819,23 @@ fn without_written_casts(replacement: String, written: &[String]) -> String {
     kept
 }
 
-/// PostgreSQL [`clean_sql_oneline_with_optional_dialect`] that types the
-/// `IS NULL` test of an `@optional` parameter (#298).
-pub(crate) fn clean_sql_oneline_with_optional_pg(
-    sql: &str,
-    optional_params: &[String],
-    params: &[AnalyzedParam],
-) -> Result<String, ScytheError> {
-    let params: Vec<AnalyzedParam> = params
+/// `analyzed` with the `@optional` rewrite applied and the placeholder of each
+/// `IS NULL` test typed, or `None` where there is nothing to type. PostgreSQL
+/// cannot infer the type from that test and rejects the statement (#298). The
+/// result has no optional parameters left, so no backend rewrites it again.
+pub(crate) fn with_typed_optional_placeholders(
+    analyzed: &AnalyzedQuery,
+    backend: &dyn CodegenBackend,
+) -> Result<Option<AnalyzedQuery>, ScytheError> {
+    // ~keep DuckDB reads the PostgreSQL dialect, but infers these types and has no `jsonb`.
+    if analyzed.optional_params.is_empty()
+        || backend.sql_dialect() != SqlDialect::PostgreSQL
+        || backend.manifest().backend.engine == "duckdb"
+    {
+        return Ok(None);
+    }
+    let params: Vec<AnalyzedParam> = analyzed
+        .params
         .iter()
         .cloned()
         .map(|mut param| {
@@ -852,11 +850,18 @@ pub(crate) fn clean_sql_oneline_with_optional_pg(
                     }
                 }
             }
+            // ~keep The guard names a composite itself, alone or in an array, as a
+            // driver that binds it natively needs, which is how an enum is cast.
+            // Backends that send its text form add `::text` in front when they
+            // rewrite the placeholders.
+            param.neutral_type = param.neutral_type.replace("composite::", "enum::");
             param
         })
         .collect();
-    let cleaned = clean_sql_oneline_dialect(sql, SqlDialect::PostgreSQL);
-    rewrite_optional_params_pg(&cleaned, optional_params, &params)
+    let mut typed = analyzed.clone();
+    typed.sql = rewrite_optional_params_pg(&analyzed.sql, &analyzed.optional_params, &params)?;
+    typed.optional_params.clear();
+    Ok(Some(typed))
 }
 
 /// Whether `text` (a `Code`-span substring, guaranteed free of strings and
@@ -1589,10 +1594,6 @@ mod tests {
                 "{dialect:?}"
             );
         }
-        assert_eq!(
-            clean_sql_with_optional_pg(sql, &optional, &params).unwrap(),
-            "SELECT * FROM users WHERE ($1::text IS NULL OR status = $1)"
-        );
     }
 
     /// MySQL has no `$N` placeholders, so the rewrite refuses it rather than

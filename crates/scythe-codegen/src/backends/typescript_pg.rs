@@ -791,7 +791,12 @@ impl CodegenBackend for TypescriptPgBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let variant = ts_variant_query(
             analyzed,
-            &super::clean_sql_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                scythe_core::SqlDialect::PostgreSQL,
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             true,
             ("client", TS_CLIENT_TYPE),
@@ -1166,8 +1171,9 @@ impl CodegenBackend for TypescriptPgBackend {
         }
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            scythe_core::SqlDialect::PostgreSQL,
             &analyzed.optional_params,
             &analyzed.params,
         )?);
@@ -1482,7 +1488,12 @@ impl TypescriptPgBackend {
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
         let variant = ts_variant_query(
             analyzed,
-            &super::clean_sql_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?,
+            &super::clean_sql_with_optional_dialect(
+                &analyzed.sql,
+                scythe_core::SqlDialect::PostgreSQL,
+                &analyzed.optional_params,
+                &analyzed.params,
+            )?,
             self.sql_dialect(),
             false,
             ("client", CLIENT_TYPE),
@@ -1711,8 +1722,9 @@ impl TypescriptPgBackend {
         const CLIENT_TYPE: &str = JS_CLIENT_TYPE;
 
         let func_name = fn_name(&analyzed.name, &self.manifest.naming);
-        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_pg(
+        let sql = escape_ts_template_literal(&super::clean_sql_with_optional_dialect(
             &analyzed.sql,
+            scythe_core::SqlDialect::PostgreSQL,
             &analyzed.optional_params,
             &analyzed.params,
         )?);

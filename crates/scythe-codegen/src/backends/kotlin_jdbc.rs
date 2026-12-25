@@ -192,6 +192,8 @@ fn jdbc_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiv
         } else {
             format!("ps.setString({}, {receiver}{call}value)", index + 1)
         }
+    } else if binds_pg_arrays(engine) && jvm_common::binds_as_untyped_text(&param.neutral_type) {
+        format!("ps.setObject({}, {receiver}, java.sql.Types.OTHER)", index + 1)
     } else if param.neutral_type.starts_with("composite::") && engine == "postgresql" {
         format!("ps.setString({}, {}?.toPgText())", index + 1, receiver)
     } else {

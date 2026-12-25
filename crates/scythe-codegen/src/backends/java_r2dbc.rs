@@ -911,11 +911,7 @@ impl CodegenBackend for JavaR2dbcBackend {
         let field_types: Vec<String> = composite
             .fields
             .iter()
-            .map(|f| {
-                resolve_type(&f.neutral_type, &self.manifest, f.nullable)
-                    .map(|t| t.into_owned())
-                    .unwrap_or_else(|_| "Object".to_string())
-            })
+            .map(|field| jvm_common::java_composite_field_type(field, &self.manifest))
             .collect();
         let params = composite
             .fields

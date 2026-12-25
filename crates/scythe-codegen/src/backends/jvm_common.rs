@@ -34,7 +34,7 @@ use scythe_backend::manifest::BackendManifest;
 use scythe_backend::types::resolve_type;
 
 use scythe_core::SqlDialect;
-use scythe_core::analyzer::AnalyzedParam;
+use scythe_core::analyzer::{AnalyzedParam, CompositeFieldInfo};
 
 use crate::backend_trait::{ResolvedColumn, ResolvedParam};
 
@@ -309,6 +309,27 @@ pub(crate) fn box_primitive(java_type: &str) -> &str {
         "char" => "Character",
         _ => java_type,
     }
+}
+
+/// Whether `neutral_type` is a string to the JVM but not to PostgreSQL, which
+/// rejects it bound as `varchar`: it has to be sent untyped (`Types.OTHER`).
+pub(crate) fn binds_as_untyped_text(neutral_type: &str) -> bool {
+    matches!(neutral_type, "json" | "inet" | "interval")
+}
+
+/// The Java type of a composite's record component. A nullable one is boxed: a
+/// primitive cannot hold the SQL NULL that `fromText` reads.
+pub(crate) fn java_composite_field_type(field: &CompositeFieldInfo, manifest: &BackendManifest) -> String {
+    let resolve = |nullable| {
+        resolve_type(&field.neutral_type, manifest, nullable)
+            .map_or_else(|_| "Object".to_string(), |resolved| resolved.into_owned())
+    };
+    let declared = resolve(field.nullable);
+    if !field.nullable {
+        return declared;
+    }
+    let base = resolve(false);
+    declared.replacen(&base, box_primitive(&base), 1)
 }
 
 /// Check whether a Java type is a primitive (not a reference type).

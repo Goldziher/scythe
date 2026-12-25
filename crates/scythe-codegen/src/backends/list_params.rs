@@ -88,7 +88,7 @@ pub(crate) const KOTLIN_PG_ARRAY_HELPER: &str = r#"private fun <T> toPgArray(val
 
 /// Exposed binds a `String` as `character varying`; `Types.OTHER` leaves it
 /// untyped. See [`JAVA_PG_ARRAY_HELPER`] for the literal.
-pub(crate) const EXPOSED_PG_ARRAY_COLUMN_TYPE: &str = r#"private object PgArrayColumnType : ColumnType<String>() {
+pub(crate) const EXPOSED_PG_OTHER_COLUMN_TYPE: &str = r#"private object PgOtherColumnType : ColumnType<String>() {
     override fun sqlType(): String = "text"
 
     override fun valueFromDB(value: Any): String = value.toString()

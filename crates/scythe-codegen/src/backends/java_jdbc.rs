@@ -215,6 +215,8 @@ fn ps_bind_param_for(param: &ResolvedParam, index: usize, engine: &str, receiver
         } else {
             format!("ps.setString({}, {value});", index + 1)
         }
+    } else if binds_pg_arrays(engine) && jvm_common::binds_as_untyped_text(&param.neutral_type) {
+        format!("ps.setObject({}, {receiver}, java.sql.Types.OTHER);", index + 1)
     } else if param.neutral_type.starts_with("composite::") && engine == "postgresql" {
         format!(
             "ps.setString({}, {} == null ? null : {}.toPgText());",
@@ -1024,11 +1026,7 @@ impl CodegenBackend for JavaJdbcBackend {
         let field_types: Vec<String> = composite
             .fields
             .iter()
-            .map(|f| {
-                resolve_type(&f.neutral_type, &self.manifest, f.nullable)
-                    .map(|t| t.into_owned())
-                    .unwrap_or_else(|_| "Object".to_string())
-            })
+            .map(|field| jvm_common::java_composite_field_type(field, &self.manifest))
             .collect();
         let base_field_types: Vec<String> = composite
             .fields

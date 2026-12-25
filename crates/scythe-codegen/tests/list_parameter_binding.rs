@@ -54,7 +54,7 @@ fn enum_list_is_bound_as_labels() {
         &[
             ("java-jdbc", "toPgArray(p1, v -> v.getValue()), java.sql.Types.OTHER"),
             ("kotlin-jdbc", "toPgArray(p1) { it.value }, java.sql.Types.OTHER"),
-            ("kotlin-exposed", "PgArrayColumnType to toPgArray(p1) { it.value }"),
+            ("kotlin-exposed", "PgOtherColumnType to toPgArray(p1) { it.value }"),
             (
                 "java-r2dbc",
                 "map(v -> v == null ? null : v.getValue()).toArray(String[]::new)",

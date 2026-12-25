@@ -352,11 +352,17 @@ fn write_exposed_nullable_preamble(
 
 /// Get the Exposed column type class for use in `exec()` parameter binding.
 fn exposed_param_column_type(param: &ResolvedParam) -> &str {
-    if list_params::element_type(&param.neutral_type).is_some() {
-        "PgArrayColumnType"
+    if binds_as_other(param) {
+        "PgOtherColumnType"
     } else {
         exposed_column_type_class(&param.lang_type)
     }
+}
+
+/// Whether the value goes to the server untyped, for it to read as the type
+/// the statement expects: a list or a string type other than `text`.
+fn binds_as_other(param: &ResolvedParam) -> bool {
+    list_params::element_type(&param.neutral_type).is_some() || jvm_common::binds_as_untyped_text(&param.neutral_type)
 }
 
 fn exposed_column_type_class(kotlin_type: &str) -> &str {
@@ -438,11 +444,12 @@ impl CodegenBackend for KotlinExposedBackend {
         params: &[ResolvedParam],
     ) -> Result<Vec<NestedStructDef>, ScytheError> {
         let mut defs = list_params::support_def(params, "toPgArray", list_params::KOTLIN_PG_ARRAY_HELPER);
-        defs.extend(list_params::support_def(
-            params,
-            "PgArrayColumnType",
-            list_params::EXPOSED_PG_ARRAY_COLUMN_TYPE,
-        ));
+        if params.iter().any(binds_as_other) {
+            defs.push(NestedStructDef {
+                name: "PgOtherColumnType".to_string(),
+                code: list_params::EXPOSED_PG_OTHER_COLUMN_TYPE.to_string(),
+            });
+        }
         Ok(defs)
     }
 
@@ -482,11 +489,11 @@ impl CodegenBackend for KotlinExposedBackend {
     }
 
     fn file_header_for_results(&self, generated: &[GeneratedCode]) -> String {
-        let binds_arrays = generated
+        let binds_other = generated
             .iter()
             .flat_map(|code| &code.support_defs)
-            .any(|def| def.name == "PgArrayColumnType");
-        if !binds_arrays {
+            .any(|def| def.name == "PgOtherColumnType");
+        if !binds_other {
             return self.file_header();
         }
         format!(
@@ -1113,7 +1120,7 @@ mod tests {
         // The fixture binds lists, so its header carries the array column type's imports.
         let lists = crate::GeneratedCode {
             support_defs: vec![crate::NestedStructDef {
-                name: "PgArrayColumnType".to_string(),
+                name: "PgOtherColumnType".to_string(),
                 code: String::new(),
             }],
             ..Default::default()

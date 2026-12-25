@@ -92,6 +92,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rust-sqlx`: a wildcard over a CTE or subquery column that the database has no name for (`a + 1`) compiles, as does a
   bare `*` whose source is a quoted mixed-case table or alias (#455). The embedded SQL names such columns in the CTE or
   subquery, and qualifies an expanded wildcard with the table or alias as written.
+- `@optional` placeholders are typed on every backend for PostgreSQL-family engines except DuckDB, not only
+  `typescript-pg`, `go-pgx` and `csharp-npgsql`, so the server no longer rejects the statement (#454). Composite,
+  composite array and range parameters are typed too.
+- `java-jdbc` and `java-r2dbc` declare nullable composite record components as boxed types, so a NULL field no longer
+  throws `NullPointerException` (#454).
+- `java-jdbc`, `kotlin-jdbc` and `kotlin-exposed` bind `json`, `jsonb`, `inet` and `interval` parameters on PostgreSQL,
+  which rejected them as `character varying` (#454). `kotlin-exposed` files declare `PgOtherColumnType` for these and
+  for lists.
 
 ## [0.22.2] - 2026-12-18
 

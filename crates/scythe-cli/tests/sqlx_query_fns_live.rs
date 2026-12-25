@@ -220,6 +220,8 @@ CREATE TABLE users (
 );
 CREATE TABLE posts (id INT PRIMARY KEY, user_id INT NOT NULL REFERENCES users (id), title TEXT NOT NULL, note TEXT);
 CREATE TABLE \"order\" (id INT PRIMARY KEY);
+CREATE TABLE \"MixedCase\" (id INT PRIMARY KEY, \"Label\" TEXT);
+INSERT INTO \"MixedCase\" VALUES (1, 'one');
 INSERT INTO users VALUES
     (1, 'ann', 'happy', NULL, '{happy,sad}', ROW('1 Main', 'Oslo'), NULL),
     (2, 'bob', 'sad', 'happy', '{}', ROW('2 Side', 'Rome'), ROW('3 Work', 'Bern'));
@@ -290,6 +292,46 @@ FROM users u JOIN posts p ON p.user_id = u.id ORDER BY u.id;
 -- @name BothIds
 -- @returns :one
 SELECT u.id, p.id FROM users u JOIN posts p ON p.user_id = u.id;
+
+-- @name FilterUsers
+-- @returns :many
+-- @optional name
+-- @optional second_mood
+-- @optional work
+-- @optional ids
+SELECT id FROM users WHERE name = $1 AND second_mood = $2 AND work = $3 AND id = ANY($4) ORDER BY id;
+
+-- @name EveryUser
+-- @returns :many
+SELECT * FROM users ORDER BY id;
+
+-- @name HomeOnly
+-- @returns :many
+SELECT home FROM users ORDER BY id;
+
+-- @name AddPosts
+-- @returns :batch
+INSERT INTO posts (id, user_id, title) VALUES ($1, $2, $3) RETURNING id, title;
+
+-- @name CopyMoods
+-- @returns :batch
+UPDATE users SET second_mood = mood WHERE id = $1 RETURNING mood, second_mood, home;
+
+-- @name CteUnnamed
+-- @returns :many
+WITH shouting AS (SELECT upper(name), id + 1, id FROM users) SELECT * FROM shouting ORDER BY id;
+
+-- @name SubqueryUnnamed
+-- @returns :many
+SELECT s.* FROM (SELECT upper(name), id FROM users) s ORDER BY s.id;
+
+-- @name MixedCaseStar
+-- @returns :many
+SELECT * FROM \"MixedCase\" JOIN posts ON posts.id = \"MixedCase\".id + 9;
+
+-- @name MixedCaseAliasStar
+-- @returns :many
+SELECT * FROM users \"U\" JOIN posts ON posts.user_id = \"U\".id;
 ";
 
 const PG_MAIN: &str = r#"
@@ -350,6 +392,18 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(order_join(&pool).await?.is_empty());
     let ids = both_ids(&pool).await?;
     assert_eq!((ids.id_1, ids.id_2), (1, 10));
+
+    assert_eq!(filter_users(&pool, None, None, None, None).await?.len(), 3);
+    assert_eq!(filter_users(&pool, Some("bob"), Some(&Mood::Happy), None, Some(&[2])).await?.len(), 1);
+    assert_eq!(every_user(&pool).await?.len(), 3);
+    assert_eq!(home_only(&pool).await?.len(), 3);
+    add_posts_batch(&pool, &[AddPostsRowBatchParams { id: 11, user_id: 2, title: "more".into() }]).await?;
+    copy_moods_batch(&pool, &[1, 2]).await?;
+    assert_eq!(get_user(&pool, 2).await?.second_mood, Some(Mood::Sad));
+    assert_eq!(cte_unnamed(&pool).await?.len(), 3);
+    assert_eq!(subquery_unnamed(&pool).await?.len(), 3);
+    assert_eq!(mixed_case_star(&pool).await?.len(), 1);
+    assert_eq!(mixed_case_alias_star(&pool).await?.len(), 2);
     Ok(())
 }
 "#;
@@ -390,6 +444,14 @@ SELECT u.id, u.name, p.title FROM users u LEFT JOIN posts p ON p.user_id = u.id 
 -- @name UserAndPost
 -- @returns :many
 SELECT u.*, p.* FROM users u JOIN posts p ON p.user_id = u.id;
+
+-- @name CteUnnamed
+-- @returns :many
+WITH shouting AS (SELECT upper(name), concat(name, '?'), id FROM users) SELECT * FROM shouting ORDER BY id;
+
+-- @name SubqueryUnnamed
+-- @returns :many
+SELECT * FROM (SELECT concat(name, '!'), lower(name) FROM users) s;
 ";
 
 const MYSQL_MAIN: &str = r#"
@@ -411,6 +473,8 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!((posts[1].id, posts[1].title.as_deref()), (2, None));
     let both = user_and_post(&pool).await?;
     assert_eq!((both[0].id_1, both[0].id_2, both[0].mood.as_str()), (1, 10, "happy"));
+    assert_eq!(cte_unnamed(&pool).await?.len(), 2);
+    assert_eq!(subquery_unnamed(&pool).await?.len(), 2);
     Ok(())
 }
 "#;
@@ -443,6 +507,14 @@ SELECT u.id, u.name, p.title FROM users u LEFT JOIN posts p ON p.user_id = u.id 
 -- @name UserAndPost
 -- @returns :many
 SELECT u.*, p.* FROM users u JOIN posts p ON p.user_id = u.id;
+
+-- @name CteUnnamed
+-- @returns :many
+WITH shouting AS (SELECT upper(name), id + 1, id FROM users) SELECT * FROM shouting ORDER BY id;
+
+-- @name SubqueryUnnamed
+-- @returns :many
+SELECT s.* FROM (SELECT upper(name), id * 2 FROM users) s;
 ";
 
 const SQLITE_MAIN: &str = r#"
@@ -461,6 +533,8 @@ async fn main() -> Result<(), sqlx::Error> {
     let both = user_and_post(&pool).await?;
     assert_eq!((both[0].id_1, both[0].id_2, both[0].note.as_deref()), (1, 10, None));
     unnamed(&pool, 1).await?;
+    assert_eq!(cte_unnamed(&pool).await?.len(), 2);
+    assert_eq!(subquery_unnamed(&pool).await?.len(), 2);
     Ok(())
 }
 "#;

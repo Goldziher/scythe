@@ -76,8 +76,12 @@ fn bind_parameter(index: usize, param: &ResolvedParam, receiver: &str) -> String
 /// The statement, with `@pN` placeholders and the casts for the values Npgsql
 /// sends as text.
 fn npgsql_sql(analyzed: &AnalyzedQuery, params: &[ResolvedParam]) -> Result<String, ScytheError> {
-    let cleaned =
-        super::clean_sql_oneline_with_optional_pg(&analyzed.sql, &analyzed.optional_params, &analyzed.params)?;
+    let cleaned = super::clean_sql_oneline_with_optional_dialect(
+        &analyzed.sql,
+        scythe_core::SqlDialect::PostgreSQL,
+        &analyzed.optional_params,
+        &analyzed.params,
+    )?;
     let (sql, _) = super::rewrite_pg_typed_placeholders(&cleaned, &analyzed.params, params, true, |position| {
         let param = super::resolved_param_for_position(&analyzed.params, params, position);
         let cast = list_params::composite_element(&param.neutral_type).map(|composite| {
