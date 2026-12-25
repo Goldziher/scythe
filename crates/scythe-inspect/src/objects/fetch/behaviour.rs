@@ -21,8 +21,12 @@ fn grantee(role: Option<String>) -> Grantee {
 
 // `pg_get_functiondef` prints the `SET` clauses in the order they were set, so
 // two equal functions could differ. A value may span lines: a clause ends where
-// its quotes are balanced.
-fn sort_settings(definition: &str) -> String {
+// its quotes are balanced. A body may hold such lines too, so only the
+// `settings` clauses of the header are sorted.
+fn sort_settings(definition: &str, settings: usize) -> String {
+    if settings == 0 {
+        return definition.to_string();
+    }
     let unbalanced = |text: &str| text.matches('\'').count() % 2 == 1;
     let lines: Vec<&str> = definition.split('\n').collect();
     let mut quoted = false;
@@ -36,7 +40,7 @@ fn sort_settings(definition: &str) -> String {
     };
     let mut clauses: Vec<String> = Vec::new();
     let mut end = start;
-    while end < lines.len() && lines[end].starts_with(" SET ") {
+    while clauses.len() < settings && end < lines.len() && lines[end].starts_with(" SET ") {
         let mut clause = lines[end].to_string();
         end += 1;
         while unbalanced(&clause) && end < lines.len() {
@@ -97,6 +101,7 @@ impl Reader<'_> {
             .map(|row| {
                 let mut config: Vec<String> = row.get("config");
                 config.sort();
+                let settings = config.len();
                 Ok(FunctionObject {
                     schema: row.get("schema"),
                     name: row.get("name"),
@@ -112,7 +117,7 @@ impl Reader<'_> {
                     language: row.get("language"),
                     security_definer: row.get("security_definer"),
                     config,
-                    definition: sort_settings(deparsed(row, "functions", "definition")?.trim()),
+                    definition: sort_settings(deparsed(row, "functions", "definition")?.trim(), settings),
                 })
             })
             .collect()
@@ -271,9 +276,25 @@ mod tests {
         let definition = "CREATE FUNCTION f()\n SET work_mem TO '4MB'\n SET app.note TO 'two\n SET lines'\n\
                           AS $$\n SET b TO 1\n SET a TO 2\n$$";
         assert_eq!(
-            sort_settings(definition),
+            sort_settings(definition, 2),
             "CREATE FUNCTION f()\n SET app.note TO 'two\n SET lines'\n SET work_mem TO '4MB'\n\
              AS $$\n SET b TO 1\n SET a TO 2\n$$"
         );
+    }
+
+    #[test]
+    fn should_leave_the_body_of_a_function_without_settings_alone() {
+        let definition = "CREATE FUNCTION f()\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n \
+                          SET LOCAL app.mode = 'second';\n SET LOCAL app.mode = 'first';\nEND $function$";
+        assert_eq!(sort_settings(definition, 0), definition);
+    }
+
+    #[test]
+    fn should_sort_no_more_clauses_than_the_function_has_settings() {
+        let definition = "CREATE FUNCTION f()\n SET work_mem TO '4MB'\nBEGIN ATOMIC\n UPDATE t\n SET b = 1,\n a = 2;\n\
+                          END";
+        assert_eq!(sort_settings(definition, 1), definition);
+        let adjacent = "CREATE FUNCTION f()\n SET work_mem TO '4MB'\n SET a = 1";
+        assert_eq!(sort_settings(adjacent, 1), adjacent);
     }
 }
