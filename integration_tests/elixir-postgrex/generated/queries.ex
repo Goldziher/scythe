@@ -573,7 +573,7 @@ end
 @spec round_trip_user_address(Postgrex.conn(), UserAddress | nil) :: {:ok, %RoundTripUserAddressRow{}} | {:error, :not_found} | {:error, term()}
 def round_trip_user_address(conn, address) do
   case Postgrex.query(conn, "INSERT INTO users (name, status, address)
-VALUES ('Composite Parameter Round Trip', 'active', ($1))
+VALUES ('Composite Parameter Round Trip', 'active', ($1::user_address))
 RETURNING address", [if(is_nil(address), do: nil, else: UserAddress.to_tuple(address))]) do
     {:ok, %{rows: [row | _]}} ->
       [address] = row

@@ -2,6 +2,7 @@
 //! them, for code generators whose driver reads type information from the
 //! column name (sqlx's `AS "name!: Type"` overrides).
 
+use std::cell::RefCell;
 use std::ops::{ControlFlow, Range};
 
 use ahash::AHashSet;
@@ -30,9 +31,33 @@ pub struct ResultColumn<'a> {
     /// The name the database gives the column, which is `name` unless another
     /// column shares it.
     pub source_name: &'a str,
+    /// The alias for an expression the database does not name `source_name`, such as `a || b`,
+    /// where `alias` is `None`.
+    pub unnamed_alias: Option<String>,
     /// The position of the wildcard item that covers the column, and the alias
     /// of the source it reads; `None` when unknown or written out.
     pub wildcard: Option<(usize, &'a str)>,
+}
+
+/// Whether the database names the result of the unaliased `expr` as the analyzer does. PostgreSQL
+/// names columns, calls and `CASE`; MySQL and SQLite name anything but a column by its text.
+fn database_names(dialect: SqlDialect, expr: &Expr) -> bool {
+    let postgres = dialect == SqlDialect::PostgreSQL;
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::CompoundFieldAccess { .. } => true,
+        Expr::Nested(inner) => database_names(dialect, inner),
+        // A cast of anything else is named after the type.
+        Expr::Cast { expr: inner, .. } => postgres && database_names(dialect, inner),
+        Expr::Function(_) => postgres,
+        // An `ELSE` column lends the `CASE` its name.
+        Expr::Case { else_result, .. } => {
+            postgres
+                && !else_result
+                    .as_deref()
+                    .is_some_and(|other| database_names(dialect, other))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `sql` contains a `LEFT`, `RIGHT` or `FULL` join.
@@ -135,6 +160,7 @@ pub fn alias_result_columns(
             .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
             .collect(),
         columns,
+        unnamed: RefCell::default(),
     };
     let derived = derived::name_columns(dialect, &statement, columns);
     let mut columns = columns.to_vec();
@@ -143,7 +169,11 @@ pub fn alias_result_columns(
         column.source_name = source_name;
         column.alias.get_or_insert_with(|| column.name.to_string());
     }
-    if derived.aliases.is_empty() && columns.iter().all(|column| column.alias.is_none()) {
+    if derived.aliases.is_empty()
+        && columns
+            .iter()
+            .all(|column| column.alias.is_none() && column.unnamed_alias.is_none())
+    {
         return Ok(None);
     }
     let rewrite = Rewrite {
@@ -166,6 +196,8 @@ struct Rewrite<'a> {
     tokens: Vec<TokenWithSpan>,
     line_starts: Vec<usize>,
     columns: &'a [ResultColumn<'a>],
+    /// The columns the database names otherwise, which no reference in the statement can mean.
+    unnamed: RefCell<AHashSet<usize>>,
 }
 
 /// A replacement of a byte range of the statement.
@@ -322,7 +354,7 @@ impl Rewrite<'_> {
             .iter()
             .take(limit)
             .position(|column| names_match(self.dialect, column.name, &reference))
-            .filter(|&index| self.columns[index].alias.is_some())
+            .filter(|&index| self.columns[index].alias.is_some() && !self.unnamed.borrow().contains(&index))
     }
 
     /// Handle a term of `ORDER BY`, `DISTINCT ON` or `GROUP BY`, which names an
@@ -558,7 +590,15 @@ impl Rewrite<'_> {
                 _ => last.end,
             };
             expressions.push(Some(first.start..expression_end));
-            if let Some(alias) = &self.columns.get(column).ok_or(Stop::Unmatched)?.alias {
+            let result = self.columns.get(column).ok_or(Stop::Unmatched)?;
+            let mut alias = result.alias.as_ref();
+            if let SelectItem::UnnamedExpr(expr) = item
+                && !database_names(self.dialect, expr)
+            {
+                self.unnamed.borrow_mut().insert(column);
+                alias = alias.or(result.unnamed_alias.as_ref());
+            }
+            if let Some(alias) = alias {
                 let quoted = format!("\"{alias}\"");
                 match item {
                     SelectItem::ExprWithAlias { .. } => edits.push((last, quoted)),
@@ -676,10 +716,12 @@ mod tests {
         let columns: Vec<ResultColumn> = names
             .iter()
             .map(|name| ResultColumn {
+                unnamed_alias: None,
                 name,
                 alias: None,
                 shadows_input: false,
                 source_name: name,
+
                 wildcard: None,
             })
             .collect();
@@ -724,6 +766,7 @@ mod tests {
     #[test]
     fn a_relation_read_twice_is_named_once() {
         let column = |name, source_name, source| ResultColumn {
+            unnamed_alias: None,
             name,
             alias: Some(name.to_string()),
             shadows_input: false,
@@ -758,6 +801,7 @@ mod tests {
     #[test]
     fn a_bare_wildcard_qualifies_with_the_source_as_the_statement_spells_it() {
         let column = |name, source_name, source| ResultColumn {
+            unnamed_alias: None,
             name,
             alias: Some(name.to_string()),
             shadows_input: false,
@@ -779,10 +823,12 @@ mod tests {
         let columns: Vec<ResultColumn> = columns
             .iter()
             .map(|(name, alias)| ResultColumn {
+                unnamed_alias: None,
                 name,
                 alias: alias.map(str::to_string),
                 shadows_input: matches!(*name, "id" | "x" | "y"),
                 source_name: name,
+
                 wildcard: None,
             })
             .collect();
@@ -852,6 +898,7 @@ mod tests {
     #[test]
     fn each_of_several_wildcards_is_expanded_from_its_own_columns() {
         let column = |name, alias: &str, source_name, item, source| ResultColumn {
+            unnamed_alias: None,
             name,
             alias: Some(alias.to_string()),
             shadows_input: name == source_name,
@@ -882,10 +929,12 @@ mod tests {
     fn sqlite_wildcard_columns_cannot_be_read_as_string_literals() {
         // The analyzer's name for `upper(name)` is not SQLite's, and `"upper"` would select that text.
         let columns = [ResultColumn {
+            unnamed_alias: None,
             name: "upper",
             alias: Some("upper!: String".to_string()),
             shadows_input: true,
             source_name: "upper",
+
             wildcard: None,
         }];
         let rewritten = alias_result_columns("SELECT * FROM s", SqlDialect::SQLite, false, &columns);

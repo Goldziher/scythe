@@ -22,6 +22,10 @@ SELECT home FROM people;
 ";
 
 fn generate(backend: &str, layout: &str) -> String {
+    generate_from(SCHEMA, QUERIES, backend, layout)
+}
+
+fn generate_from(schema: &str, queries: &str, backend: &str, layout: &str) -> String {
     let project = TempDir::new().expect("tempdir");
     let config = format!(
         "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"postgresql\"\n\
@@ -30,8 +34,8 @@ fn generate(backend: &str, layout: &str) -> String {
     );
     for (name, contents) in [
         ("scythe.toml", config.as_str()),
-        ("schema.sql", SCHEMA),
-        ("queries.sql", QUERIES),
+        ("schema.sql", schema),
+        ("queries.sql", queries),
     ] {
         fs::write(project.path().join(name), contents).expect("write");
     }
@@ -84,4 +88,28 @@ fn python_declares_a_composite_before_the_model_that_names_it() {
 fn a_per_file_layout_declares_a_composite_once() {
     let generated = generate("typescript-pg", "output_layout = \"per_file\"\n");
     assert_eq!(generated.matches("interface Address {").count(), 1, "{generated}");
+}
+
+/// One query of the table reaches no composite its model does not, the other reaches one more.
+#[test]
+fn queries_of_a_table_that_reach_different_composites_share_its_model() {
+    let schema = "\
+CREATE TYPE pt AS (x INT);
+CREATE TYPE other AS (y INT);
+CREATE TABLE t (id INT PRIMARY KEY, o other);
+CREATE TABLE u (id INT PRIMARY KEY, t_id INT NOT NULL, spot pt NOT NULL);
+";
+    let queries = "\
+-- @name AllU
+-- @returns :many
+SELECT * FROM u;
+
+-- @name Filtered
+-- @returns :many
+SELECT * FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.id = u.t_id AND t.o = $1);
+";
+    for backend in ["rust-sqlx", "go-pgx", "typescript-pg", "python-asyncpg"] {
+        let generated = generate_from(schema, queries, backend, "");
+        assert!(generated.contains("Other"), "{backend}:\n{generated}");
+    }
 }

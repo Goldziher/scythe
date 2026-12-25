@@ -208,6 +208,23 @@ pub fn sql_type_to_neutral(sql_type: &str, catalog: &Catalog) -> Cow<'static, st
     }
 }
 
+/// Whether `sql_type` is `citext`, an array of it or a domain over either. A text argument compares
+/// case-sensitively with such a column, so codegen has to cast it.
+pub(super) fn is_citext_type(sql_type: &str, catalog: &Catalog) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    if let Some(base) = catalog.get_domain_base_type(element) {
+        return is_citext_type(base, catalog);
+    }
+    is_citext_name(element)
+}
+
+/// Whether `sql_type` names `citext` itself, or an array of it.
+pub(super) fn is_citext_name(sql_type: &str) -> bool {
+    let element = sql_type.strip_suffix("[]").unwrap_or(sql_type);
+    let name = element.rsplit('.').next().unwrap_or(element);
+    name.trim_matches('"').eq_ignore_ascii_case("citext")
+}
+
 /// The types only PostgreSQL's system catalogs and `information_schema` use. Looked up after the
 /// schema's own domains, enums and composites.
 fn postgres_catalog_type_to_neutral(sql_type: &str) -> Option<&'static str> {

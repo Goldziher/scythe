@@ -11,6 +11,7 @@ use scythe_core::parser::QueryCommand;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::GroupedQueryFn;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::{
     TsFieldCase, TsRowShape, TsRowType, escape_ts_template_literal, generate_grouped_interface_structs,
     generate_js_grouped_typedef_structs, generate_js_typedef, generate_js_typedef_row_struct, generate_jsdoc_fn_header,
@@ -20,6 +21,7 @@ use crate::backends::typescript_common::{
     js_fn_signature_line, js_type_cast, parse_bool_option, ts_index_access, ts_member_access, ts_property_key,
     ts_row_not_found_throw,
 };
+use crate::backends::typescript_pg::ts_encode_composite_helper;
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/typescript-postgres.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/typescript-postgres.redshift.toml");
@@ -247,6 +249,17 @@ fn batch_item_sql_single(sql: &str, param: &ResolvedParam, composites: &[Composi
 /// composite; every other type keeps the plain `${access_expr}`
 /// substitution every param used before #179.
 fn pg_bind_expr(access_expr: &str, neutral_type: &str, composites: &[CompositeInfo]) -> String {
+    if let Some(sql_name) = list_params::composite_element(neutral_type) {
+        // ~keep postgres.js cannot serialize objects, so a list goes as `text[]`.
+        let encode = format!(
+            "encode{}",
+            scythe_backend::naming::to_pascal_case(&scythe_backend::naming::sanitize_for_identifier(sql_name))
+        );
+        return format!(
+            "${{{access_expr} === null ? null : {access_expr}.map({encode})}}{}",
+            list_params::text_array_cast(sql_name)
+        );
+    }
     match neutral_type.strip_prefix("composite::") {
         Some(sql_name) => pg_composite_bind_expr(access_expr, sql_name, composites),
         None if neutral_type == "json" => format!("${{sql.json({access_expr})}}"),
@@ -385,6 +398,27 @@ impl CodegenBackend for TypescriptPostgresBackend {
 
     fn supported_engines(&self) -> &[&str] {
         &["postgresql", "redshift"]
+    }
+
+    fn generate_support_defs(
+        &self,
+        analyzed: &AnalyzedQuery,
+        _columns: &[ResolvedColumn],
+        _params: &[ResolvedParam],
+    ) -> Result<Vec<crate::NestedStructDef>, ScytheError> {
+        Ok(analyzed
+            .params
+            .iter()
+            .filter_map(|param| list_params::composite_element(&param.neutral_type))
+            .filter_map(|sql_name| analyzed.composites.iter().find(|c| c.sql_name == sql_name))
+            .map(|composite| crate::NestedStructDef {
+                name: format!(
+                    "encode{}",
+                    composite_type_name(&composite.sql_name, &self.manifest.naming)
+                ),
+                code: ts_encode_composite_helper(composite, &self.manifest.naming),
+            })
+            .collect())
     }
 
     fn file_header(&self) -> String {

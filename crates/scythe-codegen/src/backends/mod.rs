@@ -64,6 +64,7 @@ use scythe_backend::naming::NamingConfig;
 use scythe_core::SqlDialect;
 use scythe_core::analyzer::{AnalyzedParam, AnalyzedQuery};
 use scythe_core::errors::{ErrorCode, ScytheError};
+use scythe_core::parser::JSON_TYPED_PREFIX;
 use scythe_core::sql_scan::{SqlSpanKind, continues_word_char, tokenize_sql};
 use scythe_core::variants::validate_spec;
 
@@ -733,6 +734,19 @@ pub(crate) fn rewrite_pg_typed_placeholders(
     })
 }
 
+/// [`rewrite_pg_casted_placeholders`] where `dialect` is PostgreSQL, a plain rewrite elsewhere.
+pub(crate) fn rewrite_casted_placeholders(
+    sql: &str,
+    dialect: SqlDialect,
+    replacement: impl Fn(u32) -> String,
+) -> (String, Vec<u32>) {
+    if dialect == SqlDialect::PostgreSQL {
+        rewrite_pg_casted_placeholders(sql, replacement)
+    } else {
+        rewrite_placeholders_indexed(sql, dialect, replacement)
+    }
+}
+
 /// Rewrite each `$N` to what `replacement` returns for it, a placeholder with
 /// the casts it needs, leaving out the casts the SQL already writes after that
 /// occurrence: `$1::mood[]` needs only the `::text[]` in front.
@@ -819,6 +833,45 @@ fn without_written_casts(replacement: String, written: &[String]) -> String {
     kept
 }
 
+/// `analyzed` with each placeholder of a composite, or a list of one, cast to its type, or `None`
+/// where there is none. `column = $1` compares records, so the server would type `$1` as `record`,
+/// which no driver can send. Backends that send text add `::text` in front.
+pub(crate) fn with_typed_composite_placeholders(
+    analyzed: &AnalyzedQuery,
+    backend: &dyn CodegenBackend,
+) -> Option<AnalyzedQuery> {
+    let cast = |param: &AnalyzedParam| {
+        let position = u32::try_from(param.position).ok()?;
+        if let Some(element) = list_params::composite_element(&param.neutral_type) {
+            return Some(format!("{}[]", cast_type_name(&analyzed.params, position, element)));
+        }
+        let name = param.neutral_type.strip_prefix("composite::")?;
+        Some(cast_type_name(&analyzed.params, position, name).to_string())
+    };
+    // ~keep postgres.js writes these casts into its own bind expressions.
+    if matches!(backend.name(), "typescript-postgres" | "javascript-postgres")
+        || backend.sql_dialect() != SqlDialect::PostgreSQL
+        || !analyzed.params.iter().any(|param| cast(param).is_some())
+    {
+        return None;
+    }
+    let written = casts_after_placeholders(&analyzed.sql);
+    let occurrence = std::cell::Cell::new(0);
+    let (sql, _) = rewrite_placeholders_indexed(&analyzed.sql, SqlDialect::PostgreSQL, |position| {
+        let index = occurrence.replace(occurrence.get() + 1);
+        analyzed
+            .params
+            .iter()
+            .find(|param| param.position == i64::from(position))
+            .and_then(cast)
+            .filter(|_| written.get(index).is_none_or(Vec::is_empty))
+            .map_or_else(|| format!("${position}"), |name| format!("${position}::{name}"))
+    });
+    let mut typed = analyzed.clone();
+    typed.sql = sql;
+    Some(typed)
+}
+
 /// `analyzed` with the `@optional` rewrite applied and the placeholder of each
 /// `IS NULL` test typed, or `None` where there is nothing to type. PostgreSQL
 /// cannot infer the type from that test and rejects the statement (#298). The
@@ -839,6 +892,12 @@ pub(crate) fn with_typed_optional_placeholders(
         .iter()
         .cloned()
         .map(|mut param| {
+            // ~keep Redshift has no `jsonb` (or `json`) type to cast to.
+            if backend.manifest().backend.engine == "redshift"
+                && (param.neutral_type == "json" || param.neutral_type.starts_with(JSON_TYPED_PREFIX))
+            {
+                param.neutral_type = "string".to_string();
+            }
             // ~keep `sql_type` spells an enum or composite declared with a quoted name.
             if let Some(name) = &param.sql_type {
                 for prefix in ["enum::", "composite::"] {
@@ -850,11 +909,13 @@ pub(crate) fn with_typed_optional_placeholders(
                     }
                 }
             }
-            // ~keep The guard names a composite itself, alone or in an array, as a
-            // driver that binds it natively needs, which is how an enum is cast.
-            // Backends that send its text form add `::text` in front when they
-            // rewrite the placeholders.
-            param.neutral_type = param.neutral_type.replace("composite::", "enum::");
+            // ~keep The guard names a composite array as a driver that binds it natively
+            // needs, which is how an enum is cast. A scalar composite is tested as text.
+            // Backends that send its text form add `::text` in front when they rewrite
+            // the placeholders.
+            if !param.neutral_type.starts_with("composite::") {
+                param.neutral_type = param.neutral_type.replace("composite::", "enum::");
+            }
             param
         })
         .collect();

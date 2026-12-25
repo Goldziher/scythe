@@ -1936,7 +1936,9 @@ fn check_file_level_type_name_collisions(
                 )?;
             }
         } else if let Some(ref table_name) = analyzed.source_table {
-            if let Some(ref body) = result.code.model_struct {
+            // ~keep `model_struct` also ends with the composites this query reaches, which are
+            // checked by their own names below.
+            if let Some(body) = result.code.table_model() {
                 let name = scythe_codegen::model_struct_name(table_name, naming);
                 record_type_declaration(
                     &mut declared,

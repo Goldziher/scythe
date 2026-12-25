@@ -98,8 +98,12 @@ pub(crate) fn reject_unbindable(param: &AnalyzedParam, manifest: &BackendManifes
     let Some(sql_type) = param.sql_type.as_deref() else {
         return Ok(());
     };
-    // ~keep An enum or composite carries `sql_type` only to spell a quoted name.
-    if param.neutral_type.contains("enum::") || param.neutral_type.contains("composite::") {
+    // ~keep An enum or composite carries `sql_type` only to spell a quoted name, and an `@optional`
+    // `citext` parameter is bound as the text the rewrite casts.
+    if param.neutral_type.contains("enum::")
+        || param.neutral_type.contains("composite::")
+        || sql_type.to_ascii_lowercase().contains("citext")
+    {
         return Ok(());
     }
     let backend = manifest.backend.name.as_str();

@@ -1,5 +1,7 @@
 use scythe_backend::manifest::BackendManifest;
-use scythe_backend::naming::{composite_type_name, enum_type_name, enum_variant_name, fn_name, to_snake_case};
+use scythe_backend::naming::{
+    NamingConfig, composite_type_name, enum_type_name, enum_variant_name, fn_name, to_snake_case,
+};
 use std::fmt::Write;
 
 use scythe_core::analyzer::{AnalyzedQuery, CompositeFieldInfo, CompositeInfo, EnumInfo};
@@ -7,9 +9,18 @@ use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 
-fn postgrex_param_expr(param: &ResolvedParam, raw: &str) -> String {
-    if param.neutral_type.starts_with("composite::") {
+fn postgrex_param_expr(param: &ResolvedParam, raw: &str, naming: &NamingConfig) -> String {
+    if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+        let name = composite_type_name(composite, naming);
+        let values = format!("Enum.map({raw}, &(&1 && {name}.to_tuple(&1)))");
+        if param.nullable {
+            format!("if(is_nil({raw}), do: nil, else: {values})")
+        } else {
+            values
+        }
+    } else if param.neutral_type.starts_with("composite::") {
         format!(
             "if(is_nil({raw}), do: nil, else: {param_type}.to_tuple({raw}))",
             param_type = param.lang_type
@@ -169,7 +180,7 @@ impl CodegenBackend for ElixirEctoBackend {
                 "[{}]",
                 params
                     .iter()
-                    .map(|p| postgrex_param_expr(p, &p.field_name))
+                    .map(|p| postgrex_param_expr(p, &p.field_name, &self.manifest.naming))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -223,7 +234,9 @@ impl CodegenBackend for ElixirEctoBackend {
                     let item_args = params
                         .iter()
                         .enumerate()
-                        .map(|(index, param)| postgrex_param_expr(param, &format!("elem(item, {index})")))
+                        .map(|(index, param)| {
+                            postgrex_param_expr(param, &format!("elem(item, {index})"), &self.manifest.naming)
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let _ = writeln!(
@@ -232,7 +245,7 @@ impl CodegenBackend for ElixirEctoBackend {
                         sql, item_args
                     );
                 } else if params.len() == 1 {
-                    let item = postgrex_param_expr(&params[0], "item");
+                    let item = postgrex_param_expr(&params[0], "item", &self.manifest.naming);
                     let _ = writeln!(
                         out,
                         "      case Ecto.Adapters.SQL.query(repo, \"{}\", [{}], []) do",
@@ -558,7 +571,7 @@ impl CodegenBackend for ElixirEctoBackend {
                 "[{}]",
                 params
                     .iter()
-                    .map(|p| postgrex_param_expr(p, &p.field_name))
+                    .map(|p| postgrex_param_expr(p, &p.field_name, &self.manifest.naming))
                     .collect::<Vec<_>>()
                     .join(", ")
             )

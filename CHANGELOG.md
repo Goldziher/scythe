@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PostgreSQL composite parameters compared with `=` or `= ANY(...)` are cast to their type, and lists are converted
+  element by element; several drivers failed at runtime before. A composite whose fields are all NULL no longer
+  disables its `@optional` filter.
+- `@optional` on a `citext` column stays case-insensitive.
+- MySQL and MariaDB integer arithmetic and literals are typed `int64` and integer `/` as `decimal`, as the server
+  returns them, so `rust-sqlx` output compiles. Generated field types change for such columns.
+- `rust-sqlx`: unnamed nullable expressions get a column alias, `SELECT *` is followed through nested derived tables
+  and schema-qualified tables, and `ORDER BY` on a column behind an unnamed expression is no longer rewritten.
+- `python-asyncpg` and `python-psycopg3` import the range type they annotate.
+- PHP backends bind a null enum for `@optional`, and JVM backends bind range parameters.
+- `redshift`: `@optional` JSON parameters are no longer cast to `jsonb`.
+- Queries of one table that reach different composite types no longer fail with a duplicate declaration.
+- `scythe migrate` on MySQL and MariaDB refuses a file that leaves an empty transaction open and no longer refuses
+  one that committed just before the check. The `PROCESS` privilege is no longer used.
 - `rust-sqlx` query functions compile and run for column shapes that failed before (#443): SQLite expression
   columns, nullable and MySQL enum columns and parameters, PostgreSQL enum arrays, composites and nested-JSON
   columns, composite parameters, preserved-side columns of an outer join, select lists with several wildcards or

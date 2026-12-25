@@ -100,7 +100,20 @@ fn scope_claims_name(scope: &Scope, qualifier: Option<&str>) -> bool {
     })
 }
 
+fn is_integer(neutral_type: &str) -> bool {
+    matches!(neutral_type, "int16" | "int32" | "int64")
+}
+
 impl<'a> Analyzer<'a> {
+    /// MySQL computes and returns integer expressions as `BIGINT`, whatever the operands' width.
+    /// MariaDB returns `INT` for some, which an `int64` still holds.
+    fn widen_mysql_integer(&self, mut ti: TypeInfo) -> TypeInfo {
+        if self.catalog.dialect() == SqlDialect::MySQL && is_integer(&ti.neutral_type) {
+            ti.neutral_type = "int64".to_string();
+        }
+        ti
+    }
+
     pub(super) fn infer_expr_type(&mut self, expr: &Expr, scope: &Scope) -> TypeInfo {
         let mut ti = self.infer_expr_kind_type(expr, scope);
         ti.database_not_null &= matches!(
@@ -150,7 +163,8 @@ impl<'a> Analyzer<'a> {
                     // see #122. `literal_number_neutral_type` decides
                     // between int64/decimal/float64 from the literal's raw
                     // text.
-                    TypeInfo::new(literal_number_neutral_type(text), false)
+                    let literal = TypeInfo::new(literal_number_neutral_type(text), false);
+                    self.widen_mysql_integer(literal)
                 } else if value_is_string(vws) {
                     // A string literal is non-nullable everywhere except
                     // Oracle's `''`, which the engine stores as NULL --
@@ -229,11 +243,22 @@ impl<'a> Analyzer<'a> {
                     BinaryOperator::Plus
                     | BinaryOperator::Minus
                     | BinaryOperator::Multiply
-                    | BinaryOperator::Divide
                     | BinaryOperator::Modulo => {
                         // Widen to the wider operand type instead of always
                         // taking the left one -- see #121.
-                        widen_type_info(&left_ti, &right_ti)
+                        let widened = widen_type_info(&left_ti, &right_ti);
+                        self.widen_mysql_integer(widened)
+                    }
+                    BinaryOperator::Divide => {
+                        let mut widened = widen_type_info(&left_ti, &right_ti);
+                        if self.catalog.dialect() == SqlDialect::MySQL && is_integer(&widened.neutral_type) {
+                            widened.neutral_type = "decimal".to_string();
+                        }
+                        widened
+                    }
+                    BinaryOperator::MyIntegerDivide => {
+                        let widened = widen_type_info(&left_ti, &right_ti);
+                        self.widen_mysql_integer(widened)
                     }
                     BinaryOperator::Eq
                     | BinaryOperator::NotEq
@@ -277,7 +302,8 @@ impl<'a> Analyzer<'a> {
                 let ti = self.infer_expr_type(inner, scope);
                 match op {
                     UnaryOperator::Not => TypeInfo::new("bool", ti.nullable),
-                    UnaryOperator::Minus | UnaryOperator::Plus => ti,
+                    UnaryOperator::Minus => self.widen_mysql_integer(ti),
+                    UnaryOperator::Plus => ti,
                     // Square root, absolute value, factorial and the like
                     // change the type, so the operand's declared type no
                     // longer describes the result.
@@ -816,7 +842,7 @@ impl<'a> Analyzer<'a> {
                 TypeInfo::new("int32", first_arg_nullable)
             }
 
-            "abs" | "sign" => first_arg_ti.unwrap_or_else(TypeInfo::unknown),
+            "abs" | "sign" => self.widen_mysql_integer(first_arg_ti.unwrap_or_else(TypeInfo::unknown)),
             "ceil" | "ceiling" | "floor" => {
                 let ti = first_arg_ti.unwrap_or_else(TypeInfo::unknown);
                 TypeInfo::new(ti.neutral_type, ti.nullable)

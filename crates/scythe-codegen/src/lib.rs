@@ -425,6 +425,8 @@ pub fn generate_with_backend_and_overrides_and_nested_composites(
     backends::reject_unsupported_variants(analyzed, backend)?;
     let typed = backends::with_typed_optional_placeholders(analyzed, backend)?;
     let analyzed = typed.as_ref().unwrap_or(analyzed);
+    let composites = backends::with_typed_composite_placeholders(analyzed, backend);
+    let analyzed = composites.as_ref().unwrap_or(analyzed);
 
     let manifest = backend.manifest();
     let source_table = analyzed.source_table.as_deref().unwrap_or("");

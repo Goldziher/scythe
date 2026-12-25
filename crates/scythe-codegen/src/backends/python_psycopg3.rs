@@ -10,20 +10,29 @@ use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use crate::GeneratedCode;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, GroupedQueryFn, ResolvedColumn, ResolvedParam};
 
 fn psycopg_param_expr(param: &ResolvedParam, raw: &str) -> String {
-    if param.neutral_type.starts_with("composite::") {
+    if list_params::composite_element(&param.neutral_type).is_some() {
+        let values = format!("[None if v is None else v._to_pg_text() for v in {raw}]");
+        if param.nullable {
+            format!("None if {raw} is None else {values}")
+        } else {
+            values
+        }
+    } else if param.neutral_type.starts_with("composite::") {
         format!("None if {raw} is None else {raw}._to_pg_text()")
     } else {
         raw.to_string()
     }
 }
 
+use super::list_params;
 use super::python_common::{
     PythonRowType, generate_grouped_fold_positional, generate_grouped_structs_py, no_rows_exception_def,
-    type_support_imports, write_missing_row_guard,
+    type_support_imports, with_range_import, write_missing_row_guard,
 };
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/python-psycopg3.toml");
@@ -372,6 +381,15 @@ impl CodegenBackend for PythonPsycopg3Backend {
         format!("{header}{}", no_rows_exception_def())
     }
 
+    fn file_header_for_results(&self, generated: &[GeneratedCode]) -> String {
+        with_range_import(
+            self.file_header(),
+            generated,
+            "psycopg.types.range",
+            "from psycopg import AsyncConnection  # noqa: F401",
+        )
+    }
+
     fn generate_struct_decl(
         &self,
         struct_name: &str,
@@ -446,13 +464,15 @@ impl CodegenBackend for PythonPsycopg3Backend {
         } else {
             crate::sql_literal::double_percent_for_percent_paramstyle(&sql_clean)
         };
-        let sql = crate::sql_literal::escape_python_triple_double(&super::rewrite_placeholders(
-            &percent_doubled,
-            self.sql_dialect(),
-            |position| {
+        let sql = crate::sql_literal::escape_python_triple_double(
+            &super::rewrite_casted_placeholders(&percent_doubled, self.sql_dialect(), |position| {
                 let field_name = name_map.get(&position).map_or("?", |name| name.as_str());
                 let placeholder = format!("%({field_name})s");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
+                if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+                    let name = super::cast_type_name(&analyzed.params, position, composite);
+                    return format!("{placeholder}{}", list_params::text_array_cast(name));
+                }
                 param
                     .neutral_type
                     .strip_prefix("composite::")
@@ -460,8 +480,9 @@ impl CodegenBackend for PythonPsycopg3Backend {
                         let name = super::cast_type_name(&analyzed.params, position, sql_type);
                         format!("{placeholder}::text::{name}")
                     })
-            },
-        ));
+            })
+            .0,
+        );
 
         match &analyzed.command {
             QueryCommand::One | QueryCommand::Opt => {

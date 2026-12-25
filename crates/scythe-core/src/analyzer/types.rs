@@ -374,7 +374,8 @@ pub struct AnalyzedParam {
     /// The PostgreSQL type the server gives this parameter when it is one no driver binds as
     /// `neutral_type` (`oid`, `regclass`, `"char"`, their arrays, ...), so codegen can ask for a
     /// cast. For an enum or composite declared with a quoted name, it is that name as a cast has
-    /// to spell it. `None` otherwise, and omitted from the serialized form then, which leaves
+    /// to spell it. For an `@optional` parameter compared with `citext` it is that type, which the
+    /// rewrite casts to. `None` otherwise, and omitted from the serialized form then, which leaves
     /// existing content hashes unchanged.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub sql_type: Option<String>,

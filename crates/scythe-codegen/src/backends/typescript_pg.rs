@@ -11,6 +11,7 @@ use crate::NestedStructDef;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::GroupedQueryFn;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::{
     TsFieldCase, TsRowShape, TsRowType, escape_ts_template_literal, generate_grouped_interface_structs,
     generate_js_grouped_typedef_structs, generate_js_typedef, generate_js_typedef_row_struct, generate_jsdoc_fn_header,
@@ -107,7 +108,10 @@ fn ts_parse_composite_fields_helper(name: &str) -> String {
     )
 }
 
-fn ts_encode_composite_helper(composite: &CompositeInfo, naming: &scythe_backend::naming::NamingConfig) -> String {
+pub(super) fn ts_encode_composite_helper(
+    composite: &CompositeInfo,
+    naming: &scythe_backend::naming::NamingConfig,
+) -> String {
     let fields = composite
         .fields
         .iter()
@@ -824,6 +828,14 @@ impl CodegenBackend for TypescriptPgBackend {
                     format!("{member} === null ? null : JSON.stringify({member})")
                 } else {
                     format!("JSON.stringify({member})")
+                };
+            }
+            if let Some(composite) = list_params::composite_element(neutral_type) {
+                let encode = format!("encode{}", composite_type_name(composite, &self.manifest.naming));
+                return if param.nullable {
+                    format!("{member} === null ? null : {member}.map({encode})")
+                } else {
+                    format!("{member}.map({encode})")
                 };
             }
             neutral_type

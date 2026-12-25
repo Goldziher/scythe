@@ -52,7 +52,8 @@ fn php_param_value(param: &ResolvedParam, raw: &str) -> String {
     } else if param.neutral_type.starts_with("composite::") {
         format!("{raw}?->toPgText()")
     } else if param.neutral_type.starts_with("enum::") {
-        format!("{raw}->value")
+        let access = if param.nullable { "?->" } else { "->" };
+        format!("{raw}{access}value")
     } else {
         raw.to_string()
     }
@@ -366,13 +367,15 @@ impl CodegenBackend for PhpPdoBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
-            &cleaned_sql,
-            self.sql_dialect(),
-            |position| {
+        let sql = crate::sql_literal::escape_php_single_quoted(
+            &super::rewrite_casted_placeholders(&cleaned_sql, self.sql_dialect(), |position| {
                 let placeholder = format!(":p{position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
                 if self.manifest.backend.engine == "postgresql" {
+                    if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+                        let name = super::cast_type_name(&analyzed.params, position, composite);
+                        return format!("{placeholder}{}", list_params::text_array_cast(name));
+                    }
                     param
                         .neutral_type
                         .strip_prefix("composite::")
@@ -383,8 +386,9 @@ impl CodegenBackend for PhpPdoBackend {
                 } else {
                     placeholder
                 }
-            },
-        ));
+            })
+            .0,
+        );
         let mut out = String::new();
 
         if matches!(analyzed.command, QueryCommand::Batch) {
@@ -600,12 +604,14 @@ impl CodegenBackend for PhpPdoBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let sql = crate::sql_literal::escape_php_single_quoted(&super::rewrite_placeholders(
-            &cleaned_sql,
-            self.sql_dialect(),
-            |position| {
+        let sql = crate::sql_literal::escape_php_single_quoted(
+            &super::rewrite_casted_placeholders(&cleaned_sql, self.sql_dialect(), |position| {
                 let placeholder = format!(":p{position}");
                 let param = super::resolved_param_for_position(&analyzed.params, params, position);
+                if let Some(composite) = list_params::composite_element(&param.neutral_type) {
+                    let name = super::cast_type_name(&analyzed.params, position, composite);
+                    return format!("{placeholder}{}", list_params::text_array_cast(name));
+                }
                 param
                     .neutral_type
                     .strip_prefix("composite::")
@@ -613,8 +619,9 @@ impl CodegenBackend for PhpPdoBackend {
                         let name = super::cast_type_name(&analyzed.params, position, sql_type);
                         format!("{placeholder}::text::{name}")
                     })
-            },
-        ));
+            })
+            .0,
+        );
         let mut out = String::new();
 
         let param_list = params

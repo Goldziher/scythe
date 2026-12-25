@@ -12,6 +12,7 @@ use crate::GeneratedCode;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::GroupedQueryFn;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
+use crate::backends::list_params;
 use crate::backends::typescript_common::{
     TsFieldCase, TsRowType, escape_ts_template_literal, generate_grouped_interface_structs,
     generate_ts_grouped_fold_body, generate_ts_interface_row_struct,
@@ -370,11 +371,21 @@ fn kysely_param_expr(
     member: String,
     naming: &scythe_backend::naming::NamingConfig,
 ) -> String {
-    analyzed
+    let neutral_type = analyzed
         .params
         .iter()
         .find(|candidate| candidate.name == param.name)
-        .and_then(|candidate| candidate.neutral_type.strip_prefix("composite::"))
+        .map(|candidate| candidate.neutral_type.as_str());
+    if let Some(composite) = neutral_type.and_then(list_params::composite_element) {
+        let encode = format!("encode{}", composite_type_name(composite, naming));
+        return if param.nullable {
+            format!("{member} === null ? null : {member}.map({encode})")
+        } else {
+            format!("{member}.map({encode})")
+        };
+    }
+    neutral_type
+        .and_then(|neutral_type| neutral_type.strip_prefix("composite::"))
         .map_or(member.clone(), |sql_name| {
             format!("encode{}({member})", composite_type_name(sql_name, naming))
         })

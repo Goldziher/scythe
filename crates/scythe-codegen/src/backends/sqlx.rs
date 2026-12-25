@@ -286,12 +286,15 @@ impl SqlxBackend {
         let outputs: Vec<ResultColumn<'_>> = analyzed
             .columns
             .iter()
-            .map(|column| ResultColumn {
+            .map(|column| (column, resolved.iter().find(|resolved| resolved.name == column.name)))
+            .map(|(column, resolved)| ResultColumn {
                 name: &column.name,
-                alias: resolved
-                    .iter()
-                    .find(|resolved| resolved.name == column.name)
-                    .and_then(|resolved| self.column_alias(resolved, column, outer_join, &mut declarations)),
+                alias: resolved.and_then(|resolved| self.column_alias(resolved, column, outer_join, &mut declarations)),
+                // ~keep The suffix also keeps the alias from naming an input column.
+                unnamed_alias: resolved.map(|resolved| {
+                    let nullability = if resolved.nullable { '?' } else { '!' };
+                    format!("{}{nullability}", resolved.field_name)
+                }),
                 shadows_input: column.shadows_input,
                 source_name: column.origin.renamed_from.as_deref().unwrap_or(&column.name),
                 wildcard: column

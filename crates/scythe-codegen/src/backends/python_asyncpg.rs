@@ -8,18 +8,29 @@ use scythe_core::analyzer::{AnalyzedQuery, CompositeInfo, EnumInfo};
 use scythe_core::errors::{ErrorCode, ScytheError};
 use scythe_core::parser::QueryCommand;
 
+use crate::GeneratedCode;
 use crate::backend_options::reject_unknown_options;
 use crate::backend_trait::{CodegenBackend, ResolvedColumn, ResolvedParam};
 
 fn asyncpg_param_expr(param: &ResolvedParam, raw: &str) -> String {
-    if param.neutral_type.starts_with("composite::") {
+    if list_params::composite_element(&param.neutral_type).is_some() {
+        let values = format!("[None if v is None else v._to_record() for v in {raw}]");
+        if param.nullable {
+            format!("None if {raw} is None else {values}")
+        } else {
+            values
+        }
+    } else if param.neutral_type.starts_with("composite::") {
         format!("None if {raw} is None else {raw}._to_record()")
     } else {
         raw.to_string()
     }
 }
 
-use super::python_common::{PythonRowType, no_rows_exception_def, type_support_imports, write_missing_row_guard};
+use super::list_params;
+use super::python_common::{
+    PythonRowType, no_rows_exception_def, type_support_imports, with_range_import, write_missing_row_guard,
+};
 
 const DEFAULT_MANIFEST_TOML: &str = include_str!("../../manifests/python-asyncpg.toml");
 const DEFAULT_MANIFEST_REDSHIFT: &str = include_str!("../../manifests/python-asyncpg.redshift.toml");
@@ -172,6 +183,15 @@ impl CodegenBackend for PythonAsyncpgBackend {
             )
         };
         format!("{header}{}", no_rows_exception_def())
+    }
+
+    fn file_header_for_results(&self, generated: &[GeneratedCode]) -> String {
+        with_range_import(
+            self.file_header(),
+            generated,
+            "asyncpg",
+            "from asyncpg import Connection  # noqa: F401",
+        )
     }
 
     fn generate_struct_decl(

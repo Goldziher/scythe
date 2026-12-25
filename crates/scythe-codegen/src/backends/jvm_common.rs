@@ -129,7 +129,7 @@ pub(crate) fn kotlin_child_class(name: &str, columns: &[ResolvedColumn]) -> Stri
 /// server takes the column's. The host type is a string, which r2dbc-postgresql
 /// sends as `varchar`, and there is no assignment from that to these.
 pub(crate) fn binds_untyped(neutral_type: &str) -> bool {
-    matches!(neutral_type, "json" | "inet" | "interval")
+    matches!(neutral_type, "json" | "inet" | "interval") || neutral_type.starts_with("range<")
 }
 
 /// The lambda the Kotlin `toPgArray` helper applies to each element of a list
@@ -314,7 +314,7 @@ pub(crate) fn box_primitive(java_type: &str) -> &str {
 /// Whether `neutral_type` is a string to the JVM but not to PostgreSQL, which
 /// rejects it bound as `varchar`: it has to be sent untyped (`Types.OTHER`).
 pub(crate) fn binds_as_untyped_text(neutral_type: &str) -> bool {
-    matches!(neutral_type, "json" | "inet" | "interval")
+    matches!(neutral_type, "json" | "inet" | "interval") || neutral_type.starts_with("range<")
 }
 
 /// The Java type of a composite's record component. A nullable one is boxed: a

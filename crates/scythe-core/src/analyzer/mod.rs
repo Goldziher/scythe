@@ -4,6 +4,8 @@ mod implicit_columns;
 #[cfg(test)]
 mod literal_coercion_tests;
 mod literal_input;
+#[cfg(test)]
+mod mysql_integer_result_tests;
 mod naming;
 mod non_columns;
 mod optional_placement;
@@ -425,6 +427,13 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
     for param in &mut params {
         if optional_positions.contains(&param.position) {
             param.nullable = true;
+        } else if param
+            .sql_type
+            .as_deref()
+            .is_some_and(|name| type_conversion::is_citext_type(name, catalog))
+        {
+            // ~keep Only the `@optional` rewrite casts a `citext` parameter.
+            param.sql_type = None;
         }
     }
 

@@ -190,6 +190,7 @@ fn config(engine: &str) -> String {
     format!(
         "[scythe]\nversion = \"1\"\n\n[[sql]]\nname = \"main\"\nengine = \"{engine}\"\n\
          schema = [\"schema.sql\"]\nqueries = [\"queries.sql\"]\n\n\
+         [[sql.type_overrides]]\ndb_type = \"citext\"\ntype = \"string\"\n\n\
          [[sql.gen]]\nbackend = \"rust-sqlx\"\noutput = \"gen\"\n"
     )
 }
@@ -207,6 +208,10 @@ fn check_shapes(server: Server, engine: &str, schema: &str, queries: &str, main:
 }
 
 const PG_SCHEMA: &str = "\
+CREATE EXTENSION citext;
+CREATE TYPE pt AS (x INT);
+CREATE TABLE spots (id INT PRIMARY KEY, email citext NOT NULL, note TEXT, spot pt NOT NULL);
+INSERT INTO spots VALUES (1, 'Ann@Example.com', NULL, ROW(NULL)), (2, 'bob@example.com', 'b', ROW(2));
 CREATE TYPE mood AS ENUM ('happy', 'sad');
 CREATE TYPE address AS (street TEXT, city TEXT);
 CREATE TABLE users (
@@ -325,6 +330,37 @@ WITH shouting AS (SELECT upper(name), id + 1, id FROM users) SELECT * FROM shout
 -- @returns :many
 SELECT s.* FROM (SELECT upper(name), id FROM users) s ORDER BY s.id;
 
+-- @name ByEmail
+-- @returns :many
+-- @optional email
+SELECT id FROM spots WHERE email = $1 ORDER BY id;
+
+-- @name BySpot
+-- @returns :many
+-- @optional spot
+SELECT id FROM spots WHERE spot = $1 ORDER BY id;
+
+-- @name BySpots
+-- @returns :many
+-- @param $1 spots
+SELECT id FROM spots WHERE spot = ANY($1) ORDER BY id;
+
+-- @name Unnamed
+-- @returns :many
+SELECT note || 'x', CASE WHEN id > 1 THEN id END FROM spots ORDER BY id;
+
+-- @name Negated
+-- @returns :many
+SELECT -id FROM spots ORDER BY id;
+
+-- @name NestedDerived
+-- @returns :many
+SELECT * FROM (SELECT * FROM (SELECT id + 1 FROM spots) a) b ORDER BY 1;
+
+-- @name SchemaQualified
+-- @returns :many
+SELECT * FROM public.\"MixedCase\" JOIN public.posts ON true;
+
 -- @name MixedCaseStar
 -- @returns :many
 SELECT * FROM \"MixedCase\" JOIN posts ON posts.id = \"MixedCase\".id + 9;
@@ -404,6 +440,18 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(subquery_unnamed(&pool).await?.len(), 3);
     assert_eq!(mixed_case_star(&pool).await?.len(), 1);
     assert_eq!(mixed_case_alias_star(&pool).await?.len(), 2);
+
+    assert_eq!(by_email(&pool, Some("ann@example.com")).await?.len(), 1);
+    assert_eq!(by_email(&pool, None).await?.len(), 2);
+    let all_null = Pt { x: None };
+    assert_eq!(by_spot(&pool, Some(&all_null)).await?.len(), 1);
+    assert_eq!(by_spot(&pool, None).await?.len(), 2);
+    assert_eq!(by_spots(&pool, &[Pt { x: Some(2) }]).await?.len(), 1);
+    let shapes = unnamed(&pool).await?;
+    assert_eq!((shapes[0].note.as_deref(), shapes[1].note.as_deref()), (None, Some("bx")));
+    assert_eq!(negated(&pool).await?.iter().map(|row| row.id).collect::<Vec<_>>(), [-1, -2]);
+    assert_eq!(nested_derived(&pool).await?.len(), 2);
+    assert!(!schema_qualified(&pool).await?.is_empty());
     Ok(())
 }
 "#;
@@ -452,6 +500,16 @@ WITH shouting AS (SELECT upper(name), concat(name, '?'), id FROM users) SELECT *
 -- @name SubqueryUnnamed
 -- @returns :many
 SELECT * FROM (SELECT concat(name, '!'), lower(name) FROM users) s;
+
+-- @name Arithmetic
+-- @returns :many
+SELECT id + 1 AS a, id - 1 AS b, id * 2 AS c, id % 2 AS d, id DIV 2 AS e, -id AS f, id / 2 AS g,
+    abs(id) AS h, coalesce(id, 0) AS i, greatest(id, 1) AS j, CASE WHEN id > 0 THEN id ELSE 0 END AS k, 1 AS l
+FROM users ORDER BY id;
+
+-- @name UnnamedNullable
+-- @returns :many
+SELECT concat(second_mood, 'x') FROM users ORDER BY id;
 ";
 
 const MYSQL_MAIN: &str = r#"
@@ -475,6 +533,10 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!((both[0].id_1, both[0].id_2, both[0].mood.as_str()), (1, 10, "happy"));
     assert_eq!(cte_unnamed(&pool).await?.len(), 2);
     assert_eq!(subquery_unnamed(&pool).await?.len(), 2);
+    let sums = arithmetic(&pool).await?;
+    assert_eq!((sums[1].a, sums[1].f, sums[1].h, sums[1].l), (3, -2, 2, 1));
+    assert_eq!(sums[1].g.to_string(), "1.0000");
+    assert_eq!(unnamed_nullable(&pool).await?.len(), 2);
     Ok(())
 }
 "#;

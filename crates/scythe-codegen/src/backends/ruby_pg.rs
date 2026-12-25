@@ -305,18 +305,17 @@ impl CodegenBackend for RubyPgBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let (rewritten_sql, _) =
-            super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
-                let placeholder = format!("${position}");
-                let param = super::resolved_param_for_position(&analyzed.params, params, position);
-                param
-                    .neutral_type
-                    .strip_prefix("composite::")
-                    .map_or(placeholder.clone(), |sql_type| {
-                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
-                        format!("{placeholder}::text::{name}")
-                    })
-            });
+        let (rewritten_sql, _) = super::rewrite_pg_casted_placeholders(&cleaned_sql, |position| {
+            let placeholder = format!("${position}");
+            let param = super::resolved_param_for_position(&analyzed.params, params, position);
+            param
+                .neutral_type
+                .strip_prefix("composite::")
+                .map_or(placeholder.clone(), |sql_type| {
+                    let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                    format!("{placeholder}::text::{name}")
+                })
+        });
         let sql = crate::sql_literal::escape_ruby_double_quoted(&rewritten_sql);
         let mut out = String::new();
 
@@ -489,18 +488,17 @@ impl CodegenBackend for RubyPgBackend {
             &analyzed.optional_params,
             &analyzed.params,
         )?;
-        let (rewritten_sql, _) =
-            super::rewrite_placeholders_indexed(&cleaned_sql, scythe_core::SqlDialect::PostgreSQL, |position| {
-                let placeholder = format!("${position}");
-                let param = super::resolved_param_for_position(&analyzed.params, params, position);
-                param
-                    .neutral_type
-                    .strip_prefix("composite::")
-                    .map_or(placeholder.clone(), |sql_type| {
-                        let name = super::cast_type_name(&analyzed.params, position, sql_type);
-                        format!("{placeholder}::text::{name}")
-                    })
-            });
+        let (rewritten_sql, _) = super::rewrite_pg_casted_placeholders(&cleaned_sql, |position| {
+            let placeholder = format!("${position}");
+            let param = super::resolved_param_for_position(&analyzed.params, params, position);
+            param
+                .neutral_type
+                .strip_prefix("composite::")
+                .map_or(placeholder.clone(), |sql_type| {
+                    let name = super::cast_type_name(&analyzed.params, position, sql_type);
+                    format!("{placeholder}::text::{name}")
+                })
+        });
         let sql = crate::sql_literal::escape_ruby_double_quoted(&rewritten_sql);
 
         let param_list = params

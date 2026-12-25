@@ -70,8 +70,12 @@ fn push_factor<'q>(factor: &'q TableFactor, items: &mut Vec<FromItem<'q>>) {
 /// The one item `source` names.
 pub(super) fn find<'a, 'q>(items: &'a [FromItem<'q>], source: &str) -> Option<&'a FromItem<'q>> {
     let key = source.to_lowercase();
-    let mut matching = items.iter().filter(|item| item.key == key);
-    matching.next().filter(|_| matching.next().is_none())
+    let only = |matches: &dyn Fn(&str) -> bool| {
+        let mut matching = items.iter().filter(|item| matches(&item.key));
+        matching.next().filter(|_| matching.next().is_none())
+    };
+    // ~keep `public.t` is read as `t` where no other source has that name.
+    only(&|item| item == key).or_else(|| only(&|item| item.rsplit('.').next() == Some(key.as_str())))
 }
 
 type Ctes<'q> = AHashMap<String, &'q ast::Cte>;
@@ -152,7 +156,8 @@ fn name_source(
 ) {
     // Each step follows a `SELECT *` into what it reads; the bound ends a recursive CTE.
     let mut factor = factor;
-    for _ in 0..=ctes.len() {
+    let mut ctes_read = 0;
+    while ctes_read <= ctes.len() {
         let query = match factor {
             TableFactor::Derived { subquery, alias, .. } => {
                 if alias.as_ref().is_some_and(|alias| !alias.columns.is_empty()) {
@@ -170,6 +175,7 @@ fn name_source(
                 if !cte.alias.columns.is_empty() {
                     return;
                 }
+                ctes_read += 1;
                 cte.query.as_ref()
             }
             _ => return,

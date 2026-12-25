@@ -64,7 +64,7 @@ fn every_postgresql_backend_types_the_optional_placeholder() {
         for cast in [
             "::text IS NULL",
             "::mood IS NULL",
-            "::addr IS NULL",
+            "::addr::text IS NULL",
             "::int4range IS NULL",
             "::addr[] IS NULL",
         ] {
