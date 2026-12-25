@@ -4,7 +4,7 @@ use sqlparser::tokenizer::{Token as SqlToken, Tokenizer};
 
 use crate::dialect::SqlDialect;
 use crate::errors::ScytheError;
-use crate::sql_scan::{LexOptions, SqlSpanKind, Token, TokenKind, code_mask, code_tokens, is_word_byte, tokenize_sql};
+use crate::sql_scan::{LexOptions, SqlSpanKind, Token, code_mask, code_tokens, is_word_byte, tokenize_sql};
 use crate::variants::{self, VariantSpec};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -705,7 +705,7 @@ pub fn parse_query_with_dialect(query_sql: &str, dialect: &SqlDialect) -> Result
 /// equivalent form it can, for the parser only. The caller keeps the original
 /// SQL for codegen + runtime, where Postgres validates it.
 fn preprocess_postgres_sql(sql: &str) -> String {
-    rewrite_postgres_row_locks(&strip_conflict_target_where(sql))
+    rewrite_postgres_row_locks(sql)
 }
 
 /// Make the PostgreSQL-only row-lock strengths `FOR NO KEY UPDATE` and
@@ -977,70 +977,14 @@ pub fn codegen_sql(sql: &str, dialect: &SqlDialect) -> String {
 /// code runs (see [`codegen_sql`]) alongside the statement.
 ///
 /// The text handed to sqlparser is not always the codegen text: PostgreSQL's
-/// `ON CONFLICT (cols) WHERE ...` and MSSQL's `OUTPUT` clause are lifted out
-/// for the parser and stay in the codegen text.
+/// row-lock strengths and MSSQL's `OUTPUT` clause are rewritten for the parser
+/// and stay in the codegen text.
 pub fn parse_sql_statement(
     sql: &str,
     dialect: &SqlDialect,
 ) -> Result<(String, sqlparser::ast::Statement), ScytheError> {
     let stmt = parse_statement(sql, dialect)?;
     Ok((codegen_sql(sql, dialect), stmt))
-}
-
-/// Strip the `WHERE …` predicate that PostgreSQL allows between
-/// `ON CONFLICT (cols)` and `DO …` (the index-inference form for partial
-/// unique indexes). sqlparser-rs through 0.61 does not parse this construct;
-/// we lift it out for the parser and let the caller keep the original SQL
-/// for codegen + runtime, where Postgres validates it.
-fn strip_conflict_target_where(sql: &str) -> String {
-    let tokens = code_tokens(sql, LexOptions::POSTGRESQL);
-    let is_symbol =
-        |token: &Token, symbol: char| token.kind == TokenKind::Symbol && sql[token.span.clone()].starts_with(symbol);
-    let mut result = String::with_capacity(sql.len());
-    let mut last = 0;
-    let mut index = 0;
-    while index + 2 < tokens.len() {
-        let opens_target = tokens[index].is_keyword(sql, "ON")
-            && tokens[index + 1].is_keyword(sql, "CONFLICT")
-            && is_symbol(&tokens[index + 2], '(');
-        if !opens_target {
-            index += 1;
-            continue;
-        }
-        let mut depth = 0i32;
-        let mut close = None;
-        for (offset, token) in tokens[index + 2..].iter().enumerate() {
-            if is_symbol(token, '(') {
-                depth += 1;
-            } else if is_symbol(token, ')') {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(index + 2 + offset);
-                    break;
-                }
-            }
-        }
-        let Some(close) = close else {
-            return sql.to_string();
-        };
-        let where_index = close + 1;
-        if tokens
-            .get(where_index)
-            .is_some_and(|token| token.is_keyword(sql, "WHERE"))
-            && let Some(do_offset) = tokens[where_index + 1..]
-                .iter()
-                .position(|token| token.is_keyword(sql, "DO"))
-        {
-            let do_index = where_index + 1 + do_offset;
-            result.push_str(&sql[last..tokens[where_index].span.start]);
-            last = tokens[do_index].span.start;
-            index = do_index;
-            continue;
-        }
-        index = where_index;
-    }
-    result.push_str(&sql[last..]);
-    result
 }
 
 /// Locate a whitespace-separated keyword in an uppercase haystack. Returns the
@@ -1962,68 +1906,40 @@ SELECT id FROM users WHERE id = $1";
     }
 
     #[test]
-    fn test_preprocess_postgres_strips_partial_index_where() {
-        let sql = "INSERT INTO billing_events (project_id, stripe_event_id) \
-                   VALUES ($1, $2) \
-                   ON CONFLICT (stripe_event_id) WHERE stripe_event_id IS NOT NULL DO NOTHING";
-        let cleaned = preprocess_postgres_sql(sql);
-        assert!(
-            !cleaned.to_uppercase().contains("WHERE STRIPE_EVENT_ID IS NOT NULL"),
-            "WHERE clause must be stripped between ON CONFLICT cols and DO; got: {cleaned}"
-        );
-        assert!(
-            cleaned
-                .to_uppercase()
-                .contains("ON CONFLICT (STRIPE_EVENT_ID) DO NOTHING")
-        );
-        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, &cleaned)
-            .expect("cleaned SQL should parse");
-    }
+    fn test_on_conflict_target_predicate_is_parsed_and_kept_in_the_sql() {
+        use sqlparser::ast::{ConflictTarget, OnConflict, OnInsert, Statement};
 
-    #[test]
-    fn test_preprocess_postgres_no_op_when_no_partial_clause() {
-        let sql = "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO UPDATE SET a = EXCLUDED.a";
-        assert_eq!(preprocess_postgres_sql(sql), sql);
-    }
-
-    #[test]
-    fn test_preprocess_postgres_leaves_on_conflict_on_constraint_alone() {
-        let sql = "INSERT INTO t (a) VALUES ($1) ON CONFLICT ON CONSTRAINT t_a_uidx DO NOTHING";
-        assert_eq!(preprocess_postgres_sql(sql), sql);
-    }
-
-    #[test]
-    fn test_preprocess_postgres_handles_compound_index_cols() {
-        let sql = "INSERT INTO t (a, b) VALUES ($1, $2) \
-                   ON CONFLICT (a, b) WHERE a IS NOT NULL AND b > 0 DO UPDATE SET b = EXCLUDED.b";
-        let cleaned = preprocess_postgres_sql(sql);
-        assert!(cleaned.to_uppercase().contains("ON CONFLICT (A, B) DO UPDATE"));
-        assert!(!cleaned.to_uppercase().contains("WHERE A IS NOT NULL"));
-    }
-
-    #[test]
-    fn test_preprocess_postgres_preserves_unrelated_where() {
-        let sql = "DELETE FROM t WHERE id = $1";
-        assert_eq!(preprocess_postgres_sql(sql), sql);
-    }
-
-    #[test]
-    fn test_preprocess_postgres_ignores_text_inside_line_comments() {
-        let sql = "-- inline doc: `ON CONFLICT (col) WHERE …` is the partial form\n\
-                   INSERT INTO t (a) VALUES ($1) \
-                   ON CONFLICT (a) WHERE a IS NOT NULL DO NOTHING";
-        let cleaned = preprocess_postgres_sql(sql);
-        assert!(
-            cleaned.contains("-- inline doc"),
-            "comment must survive the pass; got: {cleaned}"
-        );
-        assert!(cleaned.contains("ON CONFLICT (a) DO NOTHING"));
-    }
-
-    #[test]
-    fn test_preprocess_postgres_ignores_text_inside_string_literals() {
-        let sql = "SELECT 'ON CONFLICT (a) WHERE a IS NOT NULL DO NOTHING' AS s";
-        assert_eq!(preprocess_postgres_sql(sql), sql);
+        let predicates = [
+            "a IS NOT NULL",
+            "a IS NOT NULL AND b > 0",
+            "a <> \"do\"",
+            "a <> $$ DO $$",
+            "do$x IS NULL",
+            "lower(a) = 'x'",
+            "a::text <> ''",
+            "a IN ('x', 'y')",
+        ];
+        for dialect in [SqlDialect::PostgreSQL, SqlDialect::SQLite] {
+            for predicate in predicates {
+                if dialect == SqlDialect::SQLite && (predicate.contains("$$") || predicate.contains("::")) {
+                    continue;
+                }
+                let sql = format!("INSERT INTO t (a) VALUES (1) ON /* c */ CONFLICT (a) WHERE {predicate} DO NOTHING");
+                let (codegen, stmt) = parse_sql_statement(&sql, &dialect).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert_eq!(codegen, sql);
+                let Statement::Insert(insert) = stmt else {
+                    panic!("{sql}: not an INSERT");
+                };
+                let Some(OnInsert::OnConflict(OnConflict {
+                    conflict_target: Some(ConflictTarget::Columns { predicate, .. }),
+                    ..
+                })) = insert.on
+                else {
+                    panic!("{sql}: no conflict target columns");
+                };
+                assert!(predicate.is_some(), "{sql}");
+            }
+        }
     }
 
     #[test]
@@ -2388,31 +2304,6 @@ SELECT id FROM users WHERE id = $1";
     }
 
     #[test]
-    fn test_conflict_target_where_ignores_quoted_identifiers() {
-        let cases = [
-            (
-                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT ("where") WHERE a IS NOT NULL DO NOTHING"#,
-                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT ("where") DO NOTHING"#,
-            ),
-            (
-                r#"INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE a <> "do" DO NOTHING"#,
-                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
-            ),
-            (
-                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE a <> $$ DO $$ DO NOTHING",
-                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
-            ),
-            (
-                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) WHERE do$x IS NULL DO NOTHING",
-                "INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO NOTHING",
-            ),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(strip_conflict_target_where(input), expected, "{input}");
-        }
-    }
-
-    #[test]
     fn test_oracle_placeholders_ignore_comments_and_quoted_identifiers() {
         let cases = [
             (
@@ -2481,22 +2372,5 @@ SELECT id FROM users WHERE id = $1";
             preprocess_mssql_sql(sql),
             "-- Stra\u{df}e \u{131}\nINSERT INTO t (a)\nVALUES ($1) RETURNING id"
         );
-    }
-
-    #[test]
-    fn test_conflict_target_where_tolerates_whitespace_and_comments_between_words() {
-        let cases = [
-            (
-                "INSERT INTO t (a) VALUES ($1) ON\n  CONFLICT (a) WHERE a > 0 DO NOTHING",
-                "INSERT INTO t (a) VALUES ($1) ON\n  CONFLICT (a) DO NOTHING",
-            ),
-            (
-                "INSERT INTO t (a) VALUES ($1) ON /* c */ CONFLICT\t(a) WHERE a > 0 DO NOTHING",
-                "INSERT INTO t (a) VALUES ($1) ON /* c */ CONFLICT\t(a) DO NOTHING",
-            ),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(strip_conflict_target_where(input), expected, "{input}");
-        }
     }
 }

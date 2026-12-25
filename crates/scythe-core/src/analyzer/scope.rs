@@ -406,6 +406,7 @@ impl<'a> Analyzer<'a> {
                 self.pending_nested.extend(sub_analyzer.pending_nested);
                 self.resolved_placeholders.extend(sub_analyzer.resolved_placeholders);
                 self.param_sql_types.extend(sub_analyzer.param_sql_types);
+                self.like_subjects.extend(sub_analyzer.like_subjects);
 
                 let alias_name = alias
                     .as_ref()

@@ -1,4 +1,6 @@
-use sqlparser::ast::{self, Expr, ObjectName, SelectItem, SetExpr, Statement};
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{self, Expr, ObjectName, Query, SelectItem, SetExpr, Statement, Visit, Visitor};
 
 use crate::catalog::Catalog;
 use crate::dialect::SqlDialect;
@@ -24,6 +26,54 @@ fn union_internal_type(left: &AnalyzedColumn, right: &AnalyzedColumn) -> Option<
         TypeInfo::new(column.neutral_type.clone(), column.nullable).with_sql_type(Some(column.sql_type.clone()))
     });
     shared_internal_type(&arms)
+}
+
+/// The column references of a predicate that may hold no subquery; the walk
+/// breaks at the first one.
+#[derive(Default)]
+struct ColumnReferences {
+    found: Vec<Expr>,
+    /// Identifiers inside the expression that name something other than a
+    /// column: a composite field or a function's named argument. Matched by
+    /// address, because a column may share the name.
+    other_names: Vec<*const Expr>,
+}
+
+impl Visitor for ColumnReferences {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                if !self.other_names.contains(&std::ptr::from_ref(expr)) {
+                    self.found.push(expr.clone());
+                }
+            }
+            Expr::CompoundFieldAccess { access_chain, .. } => {
+                for access in access_chain {
+                    if let ast::AccessExpr::Dot(field) = access {
+                        self.other_names.push(std::ptr::from_ref(field));
+                    }
+                }
+            }
+            Expr::Function(ast::Function {
+                args: ast::FunctionArguments::List(list),
+                ..
+            }) => {
+                for arg in &list.args {
+                    if let ast::FunctionArg::ExprNamed { name, .. } = arg {
+                        self.other_names.push(std::ptr::from_ref(name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 fn names_whole_row_source(expr: &Expr, scope: &Scope) -> bool {
@@ -802,14 +852,19 @@ impl<'a> Analyzer<'a> {
             .map(quoted_sql_name)
             .collect();
 
-        let do_update = match &insert.on {
-            Some(ast::OnInsert::OnConflict(oc)) => match &oc.action {
-                ast::OnConflictAction::DoUpdate(do_update) => Some(do_update),
-                _ => None,
-            },
+        let on_conflict = match &insert.on {
+            Some(ast::OnInsert::OnConflict(on_conflict)) => Some(on_conflict),
             _ => None,
         };
-        let scope = if do_update.is_some() || insert.returning.is_some() {
+        let do_update = on_conflict.and_then(|oc| match &oc.action {
+            ast::OnConflictAction::DoUpdate(do_update) => Some(do_update),
+            _ => None,
+        });
+        let index_predicate = on_conflict.and_then(|oc| match &oc.conflict_target {
+            Some(ast::ConflictTarget::Columns { predicate, .. }) => predicate.as_ref(),
+            _ => None,
+        });
+        let scope = if do_update.is_some() || index_predicate.is_some() || insert.returning.is_some() {
             Some(self.scope_with_alias(&table_name, alias)?)
         } else {
             None
@@ -827,6 +882,14 @@ impl<'a> Analyzer<'a> {
         if let Some(ref source) = insert.source {
             self.collect_insert_params(&table_name, &target_cols, &source.body)?;
             self.collect_row_count_params(source);
+        }
+
+        // The partial-index predicate sees the target table only, not `excluded`.
+        if let (Some(predicate), Some(scope)) = (index_predicate, &scope) {
+            self.check_index_predicate_references(predicate, scope)?;
+            // Also takes each `$N` in a position the predicate walk does not
+            // reach (`substring(x FROM $1::int)`) from its own cast.
+            self.analyze_projected_expr(predicate, scope);
         }
 
         if let (Some(do_update), Some(scope)) = (do_update, &scope) {
@@ -1113,20 +1176,38 @@ impl<'a> Analyzer<'a> {
                 Expr::Identifier(_) | Expr::CompoundIdentifier(_) => scope,
                 _ => continue,
             };
-            let value_type = self.infer_expr_type(&assign.value, value_scope);
-            let Some(error) = column_resolution_error(&value_type.neutral_type) else {
-                continue;
-            };
-            // A column wins over a relation name, so the whole-row reading
-            // applies only to a name that is no column at all.
-            let whole_row = error.code == ErrorCode::UnknownColumn
-                && self.catalog.dialect() == SqlDialect::PostgreSQL
-                && names_whole_row_source(&assign.value, value_scope);
-            if !whole_row {
-                return Err(error);
-            }
+            self.reject_unresolved_column(&assign.value, value_scope)?;
         }
         Ok(())
+    }
+
+    /// Reject a subquery, which no database accepts in an index predicate, and
+    /// a column reference that does not resolve. Binding parameters does not
+    /// surface the latter: `nope IS NOT NULL` is a `bool` whatever `nope` is.
+    fn check_index_predicate_references(&mut self, predicate: &Expr, scope: &Scope) -> Result<(), ScytheError> {
+        let mut columns = ColumnReferences::default();
+        if predicate.visit(&mut columns).is_break() {
+            return Err(ScytheError::syntax(
+                "an ON CONFLICT index predicate cannot contain a subquery",
+            ));
+        }
+        columns
+            .found
+            .iter()
+            .try_for_each(|column| self.reject_unresolved_column(column, scope))
+    }
+
+    fn reject_unresolved_column(&mut self, column: &Expr, scope: &Scope) -> Result<(), ScytheError> {
+        let column_type = self.infer_expr_type(column, scope);
+        let Some(error) = column_resolution_error(&column_type.neutral_type) else {
+            return Ok(());
+        };
+        // A column wins over a relation name, so the whole-row reading
+        // applies only to a name that is no column at all.
+        let whole_row = error.code == ErrorCode::UnknownColumn
+            && self.catalog.dialect() == SqlDialect::PostgreSQL
+            && names_whole_row_source(column, scope);
+        if whole_row { Ok(()) } else { Err(error) }
     }
 
     pub(super) fn analyze_delete(

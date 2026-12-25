@@ -299,6 +299,8 @@ fn analyze_single(catalog: &Catalog, query: &Query, options: &AnalyzeOptions) ->
         return Err(error);
     }
 
+    analyzer.apply_like_subject_fallbacks();
+
     reject_unbound_placeholders(
         &query.name,
         &placeholders,
@@ -1376,6 +1378,242 @@ UPDATE users SET name = LOWER(CONCAT($1, '_suffix')) WHERE id = $2;",
             let error = analyze(&catalog, &query).unwrap_err();
             assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn, "{sql}");
             assert!(error.message.contains("nope"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_on_conflict_target_predicate_parameters_are_bound() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) \
+             ON CONFLICT (id) WHERE users.email = $3 DO UPDATE SET name = excluded.name WHERE users.id <> $4;",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, &str, i64)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str(), p.position))
+            .collect();
+        assert_eq!(
+            params,
+            [
+                ("id_1", "int32", 1),
+                ("name", "string", 2),
+                ("email", "string", 3),
+                ("id_2", "int32", 4)
+            ]
+        );
+        assert!(query.sql.contains("ON CONFLICT (id) WHERE users.email = $3 DO UPDATE"));
+    }
+
+    #[test]
+    fn test_sqlite_on_conflict_target_predicate_positional_parameters_bind_in_source_order() {
+        use crate::parser::parse_query_with_dialect;
+
+        let catalog = Catalog::from_ddl_with_dialect(
+            &["CREATE TABLE t (a INTEGER NOT NULL, b TEXT NOT NULL);"],
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let query = parse_query_with_dialect(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO t (a, b) VALUES (?, ?) ON CONFLICT (a) WHERE b = ? DO UPDATE SET b = ?;",
+            &SqlDialect::SQLite,
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, i64)> = result.params.iter().map(|p| (p.name.as_str(), p.position)).collect();
+        assert_eq!(params, [("a", 1), ("b_1", 2), ("b_2", 3), ("b_3", 4)]);
+    }
+
+    #[test]
+    fn test_unknown_column_in_on_conflict_target_predicate_is_rejected() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE nope = $3 DO NOTHING;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    #[test]
+    fn test_like_left_operand_parameters_are_bound() {
+        let catalog = make_catalog();
+        for predicate in ["CAST($3 AS TEXT) LIKE email", "$3 ILIKE email", "($3) NOT LIKE email"] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+            let params: Vec<(&str, i64)> = result
+                .params
+                .iter()
+                .map(|p| (p.neutral_type.as_str(), p.position))
+                .collect();
+            assert_eq!(params, [("int32", 1), ("string", 2), ("string", 3)], "{predicate}");
+        }
+    }
+
+    #[test]
+    fn test_like_subject_type_yields_to_other_evidence() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE blobs (id INT NOT NULL, data BYTEA NOT NULL);"]).unwrap();
+        for (predicate, expected) in [
+            ("$1 LIKE data AND data = $1", ("data", "bytes")),
+            ("$1 LIKE '%x' AND data = $1", ("data", "bytes")),
+            ("$1 LIKE data", ("data", "string")),
+            (
+                "EXISTS (SELECT 1 FROM (SELECT 1 FROM blobs WHERE $1 LIKE 'a%') a, \
+                 (SELECT 1 FROM blobs WHERE data = $1) b)",
+                ("data", "bytes"),
+            ),
+            (
+                "EXISTS (SELECT 1 FROM (SELECT 1 FROM blobs WHERE $1 LIKE 'a%') s)",
+                ("subject", "string"),
+            ),
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :many\nSELECT id FROM blobs WHERE {predicate};"
+            ))
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap();
+            let params: Vec<(&str, &str)> = result
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.neutral_type.as_str()))
+                .collect();
+            assert_eq!(params, [expected], "{predicate}");
+        }
+    }
+
+    #[test]
+    fn test_like_subject_keeps_nullability_of_other_derived_table_uses() {
+        let catalog = Catalog::from_ddl(&["CREATE TABLE blobs (id INT NOT NULL, data BYTEA NOT NULL);"]).unwrap();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :many\nSELECT id FROM blobs WHERE EXISTS (SELECT 1 FROM \
+             (SELECT 1 FROM blobs WHERE $1 LIKE 'a%') a, \
+             (SELECT 1 FROM blobs WHERE $1 IS NULL OR data = $1) b);",
+        )
+        .unwrap();
+        let result = analyze(&catalog, &query).unwrap();
+        let params: Vec<(&str, &str, bool)> = result
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.neutral_type.as_str(), p.nullable))
+            .collect();
+        assert_eq!(params, [("data", "bytes", true)]);
+    }
+
+    #[test]
+    fn test_unknown_column_in_placeholder_free_on_conflict_target_predicate_is_rejected() {
+        let catalog = make_catalog();
+        for predicate in [
+            "nope IS NOT NULL",
+            "nope = 1",
+            "email IS NOT NULL AND lower(nope) = 'a'",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            let error = analyze(&catalog, &query).unwrap_err();
+            assert_eq!(error.code, crate::errors::ErrorCode::UnknownColumn, "{predicate}");
+        }
+    }
+
+    #[test]
+    fn test_known_columns_in_on_conflict_target_predicate_are_accepted() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) \
+             ON CONFLICT (id) WHERE users.email IS NOT NULL AND id > 0 AND users IS NOT NULL DO NOTHING;",
+        )
+        .unwrap();
+        analyze(&catalog, &query).unwrap();
+    }
+
+    #[test]
+    fn test_optional_parameter_in_on_conflict_target_predicate_is_rejected() {
+        let catalog = make_catalog();
+        let query = parse_query(
+            "-- @name Q\n-- @returns :exec\n-- @optional email\n\
+             INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE email = $3 DO NOTHING;",
+        )
+        .unwrap();
+        let error = analyze(&catalog, &query).unwrap_err();
+        assert_eq!(error.code, crate::errors::ErrorCode::InvalidAnnotation);
+    }
+
+    #[test]
+    fn test_subquery_in_on_conflict_target_predicate_is_rejected() {
+        let catalog = make_catalog();
+        for predicate in [
+            "EXISTS (SELECT 1 FROM posts p WHERE nope = 1)",
+            "id IN (SELECT user_id FROM posts)",
+            "id = (SELECT 1)",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            let error = analyze(&catalog, &query).unwrap_err();
+            assert_eq!(
+                error.code,
+                crate::errors::ErrorCode::SyntaxError,
+                "{predicate}: {error}"
+            );
+            assert!(error.message.contains("subquery"), "{predicate}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_non_column_names_in_on_conflict_target_predicate_are_accepted() {
+        let catalog = Catalog::from_ddl(&[
+            "CREATE TYPE address AS (zip TEXT);",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, addr address, city TEXT, born DATE);",
+        ])
+        .unwrap();
+        for predicate in [
+            "(addr).zip = 'a'",
+            "(users.addr).zip = city",
+            "born < make_date(year => 2000, month => 1, day => 1)",
+            "born < current_date AND name <> current_user",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            analyze(&catalog, &query).unwrap_or_else(|error| panic!("{predicate}: {error}"));
+        }
+    }
+
+    #[test]
+    fn test_cast_parameters_anywhere_in_on_conflict_target_predicate_are_bound() {
+        let catalog = make_catalog();
+        for predicate in [
+            "substring(email FROM CAST($3 AS int)) = 'x'",
+            "substring(email FROM 1 FOR $3::int) = 'x'",
+            "trim(BOTH $3::text FROM email) = 'x'",
+            "overlay(email PLACING $3::text FROM 1) = 'x'",
+            "email COLLATE \"C\" = $3::text COLLATE \"C\"",
+        ] {
+            let query = parse_query(&format!(
+                "-- @name Q\n-- @returns :exec\n\
+                 INSERT INTO users (id, name) VALUES ($1, $2) ON CONFLICT (id) WHERE {predicate} DO NOTHING;"
+            ))
+            .unwrap();
+            let result = analyze(&catalog, &query).unwrap_or_else(|error| panic!("{predicate}: {error}"));
+            let positions: Vec<i64> = result.params.iter().map(|p| p.position).collect();
+            assert_eq!(positions, [1, 2, 3], "{predicate}");
         }
     }
 
