@@ -273,23 +273,35 @@ async fn should_let_a_parent_take_back_what_an_ignored_partition_only_inherited(
 
 #[tokio::test]
 async fn should_keep_the_storage_and_compression_of_an_ignored_partition_over_a_retype() {
-    const SETTINGS: &str = "SELECT attstorage::text || attcompression::text FROM pg_attribute \
-                            WHERE attrelid = 'p_rt'::regclass AND attname = 'v'";
+    const SETTINGS: &str = "SELECT attstorage::text || coalesce(to_jsonb(a) ->> 'attcompression', '') \
+                            FROM pg_attribute a WHERE attrelid = 'p_rt'::regclass AND attname = 'v'";
     let parent = |v: &str| format!("CREATE TABLE p (k int, v {v}) PARTITION BY LIST (k);");
     let live = format!(
         "{} CREATE TABLE p_rt PARTITION OF p FOR VALUES IN (1);
-         ALTER TABLE p_rt ALTER COLUMN v SET STORAGE EXTERNAL;
-         ALTER TABLE p_rt ALTER COLUMN v SET COMPRESSION pglz;",
+         ALTER TABLE p_rt ALTER COLUMN v SET STORAGE EXTERNAL;",
         parent("varchar(8)")
     );
     let suite = suite().await;
     let (target, client) = suite.target("plan_apply_partition_storage", &live).await;
+    // Column compression is new in PostgreSQL 14.
+    let version: i32 = client
+        .query_one("SELECT current_setting('server_version_num')::int4", &[])
+        .await
+        .expect("version")
+        .get(0);
+    let compressed = version >= 140_000;
+    if compressed {
+        client
+            .batch_execute("ALTER TABLE p_rt ALTER COLUMN v SET COMPRESSION pglz")
+            .await
+            .expect("test setup: compression");
+    }
 
     converge(&target, &client, &parent("text"), &ignoring(&["p_rt"])).await;
     let after: String = client.query_one(SETTINGS, &[]).await.expect("settings").get(0);
 
     suite.drop("plan_apply_partition_storage", client).await;
-    assert_eq!(after, "ep");
+    assert_eq!(after, if compressed { "ep" } else { "e" });
 }
 
 #[tokio::test]
