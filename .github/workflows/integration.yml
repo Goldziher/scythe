@@ -1418,7 +1418,7 @@ jobs:
       - name: Test go-gosnowflake
         working-directory: integration_tests/go-gosnowflake
         env:
-          SNOWFLAKE_URL: fake:snow@127.0.0.1:64616/testdb/public?account=fakesnow&protocol=http&insecureMode=true
+          SNOWFLAKE_URL: fake:snow@127.0.0.1:64616/testdb/public?account=fakesnow&protocol=http&disableOCSPChecks=true
         # `go mod tidy` first, as every other Go step does. The generated go.mod
         # carries direct dependencies only, and Go 1.17+ module-graph pruning
         # needs the indirect set resolved before a build; without this, gosnowflake
