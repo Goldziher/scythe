@@ -85,13 +85,19 @@ function parseUserAddressFields(text: string): (string | null)[] {
 
 export function encodeUserAddress(value: UserAddress | null): string | null {
 	if (value === null) return null;
-	const encode = (field: unknown): string => {
+	const text = (field: unknown, length?: number): string => {
+		if (!(field instanceof Date)) return String(field);
+		if (length === undefined) return field.toISOString();
+		// `timestamp` and `date` hold the local wall clock, as the driver reads and binds them.
+		return new Date(field.getTime() - field.getTimezoneOffset() * 60000).toISOString().slice(0, length);
+	};
+	const encode = (field: unknown, length?: number): string => {
 		if (field === null || field === undefined) return "";
-		const text = String(field);
-		if (text === "" || /[(),\"\\\s]/.test(text)) {
-			return `"${text.replaceAll("\\", "\\\\").replaceAll('\"', '\"\"')}"`;
+		const raw = text(field, length);
+		if (raw === "" || /[(),\"\\\s]/.test(raw)) {
+			return `"${raw.replaceAll("\\", "\\\\").replaceAll('\"', '\"\"')}"`;
 		}
-		return text;
+		return raw;
 	};
 	return `(${encode(value.street)},${encode(value.city)},${encode(value.zip)})`;
 }

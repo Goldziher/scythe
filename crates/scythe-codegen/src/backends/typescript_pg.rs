@@ -153,7 +153,7 @@ pub(super) fn ts_encode_composite_helper(
                 "/**\n * @param {{{name} | null}} value\n * @returns {{string | null}}\n */\n\
 export function encode{name}(value) {{"
             ),
-            "/** @type {unknown} */ field, /** @type {number=} */ length",
+            "/** @type {unknown} */ field, /** @type {number | undefined} */ length = undefined",
         )
     } else {
         (
