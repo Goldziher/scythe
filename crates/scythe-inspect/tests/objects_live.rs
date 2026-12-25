@@ -1430,6 +1430,27 @@ async fn should_read_comments_on_every_kind_of_object() {
     );
 }
 
+// A partitioned table depends internally on itself, through its partition key.
+#[tokio::test]
+async fn should_read_the_comment_of_a_partitioned_table() {
+    let _lock = suite_lock().await;
+    fixture(
+        "obj_pcom",
+        "CREATE TABLE log (at date) PARTITION BY RANGE (at);
+         COMMENT ON TABLE log IS 'partitioned';",
+    )
+    .await;
+    let catalog = read(&["obj_pcom"], false).await;
+    drop_schemas(&["obj_pcom"]).await;
+
+    let found: Vec<_> = catalog
+        .comments
+        .iter()
+        .map(|c| (c.object.kind, c.object.name.as_str(), c.text.as_str()))
+        .collect();
+    assert_eq!(found, vec![(ObjectKind::Table, "log", "partitioned")]);
+}
+
 #[tokio::test]
 async fn should_read_column_statistics_storage_and_compression() {
     let _lock = suite_lock().await;
