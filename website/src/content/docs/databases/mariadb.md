@@ -104,10 +104,10 @@ In result columns, `rust-sqlx`, `go-database-sql`, the Java and Kotlin JDBC and 
 the signed type, so values above its range cannot be passed. `typescript-mysql2` and `typescript-kysely` type
 them `number`, which is exact only up to 2^53.
 
+A `COALESCE`, `CASE`, `IF` or `UNION` that mixes signed and unsigned integers is `decimal`.
+
 A column written or declared with capitals is aliased to the lowercase name the generated code reads. `SELECT *`
 over a view is not: list its columns, or name them in lowercase in the view.
-
-A `COALESCE`, `CASE`, `IF` or `UNION` that mixes signed and unsigned integers is `decimal`.
 
 ## Placeholder syntax
 
