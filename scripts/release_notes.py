@@ -48,7 +48,9 @@ def main(argv: list[str]) -> int:
     if len(body) > BODY_LIMIT:
         notice = f"\n\nTruncated; see CHANGELOG.md at {argv[1]} for the full notes."
         # Cut at a line boundary; -1 leaves room for the newline print() adds.
-        body = body[: body.rfind("\n", 0, BODY_LIMIT - len(notice) - 1)] + notice
+        budget = BODY_LIMIT - len(notice) - 1
+        end = body.rfind("\n", 0, budget)
+        body = body[: budget if end == -1 else end] + notice
     print(body)
     return 0
 

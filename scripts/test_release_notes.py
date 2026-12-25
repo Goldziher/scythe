@@ -58,6 +58,13 @@ class ReleaseNotesTest(unittest.TestCase):
         self.assertLessEqual(len(result.stdout), 125_000)
         self.assertIn("- entry\n\nTruncated; see CHANGELOG.md", result.stdout)
 
+    def test_an_oversized_line_is_cut_at_the_limit(self) -> None:
+        self.changelog.write_text("## [2.0.0]\n\n" + "x" * 130_000, encoding="utf-8")
+        result = run("v2.0.0", str(self.changelog))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLessEqual(len(result.stdout), 125_000)
+        self.assertIn("x\n\nTruncated; see CHANGELOG.md", result.stdout)
+
     def test_a_missing_section_exits_1_with_no_output(self) -> None:
         result = run("v9.9.9", str(self.changelog))
         self.assertEqual(result.returncode, 1)
