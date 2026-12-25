@@ -319,11 +319,13 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             let built = match request.migration_format {
-                MigrationFormat::Plain => Catalog::from_ddl_with_dialect(&schema_refs, &request.dialect),
+                MigrationFormat::Plain => Catalog::from_ddl_for_engine(&schema_refs, &request.dialect, request.engine),
                 MigrationFormat::Dbmate
                 | MigrationFormat::Goose
                 | MigrationFormat::NodePgMigrate
-                | MigrationFormat::UpDown => Catalog::from_up_ddl_with_dialect(&schema_refs, &request.dialect),
+                | MigrationFormat::UpDown => {
+                    Catalog::from_up_ddl_for_engine(&schema_refs, &request.dialect, request.engine)
+                }
             };
             built.map_err(|error| {
                 format!(
@@ -355,8 +357,9 @@ fn load_catalog(request: CatalogLoadRequest<'_>) -> Result<LoadedCatalog, Box<dy
         }
     };
 
+    // Without it the analyzer takes every engine of the PostgreSQL dialect for PostgreSQL itself.
     Ok(LoadedCatalog {
-        catalog,
+        catalog: catalog.with_engine(request.engine),
         schema_contents,
     })
 }

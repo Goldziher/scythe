@@ -1593,6 +1593,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }];
             q.deprecated = None;
             q.source_table = None;

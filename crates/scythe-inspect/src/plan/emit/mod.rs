@@ -14,9 +14,30 @@ use std::collections::BTreeSet;
 use crate::objects::{ObjectCatalog, ObjectKind, ObjectRef, UnsupportedObject};
 
 use super::change::{Change, ChangeDetail, Operation};
-use super::diff::{DiffOptions, in_place, object_ref};
-use super::format::{Phase, PlanOptions, Step};
+use super::diff::{DiffOptions, differences, object_ref};
+use super::format::{Phase, PlanOptions, SESSION, Step};
 use super::{Comparison, order};
+
+// `statement` run under the settings the database gives the session, which
+// its data was written under, in place of those the plan's text needs.
+fn under_database_settings(statement: &str) -> String {
+    const CONVERSION: [&str; 3] = ["timezone", "datestyle", "intervalstyle"];
+    let mut body = String::from(" BEGIN ");
+    for name in CONVERSION {
+        body.push_str(&format!("SET LOCAL {name} TO DEFAULT; "));
+    }
+    body.push_str(&format!("{statement}; "));
+    for setting in SESSION {
+        let restored = setting
+            .strip_prefix("SET ")
+            .filter(|rest| CONVERSION.iter().any(|name| rest.starts_with(name)));
+        if let Some(restored) = restored {
+            body.push_str(&format!("SET LOCAL {restored}; "));
+        }
+    }
+    body.push_str("END ");
+    format!("DO {}", sql::dollar_quoted(&body))
+}
 
 /// What a statement does to its object, which decides how it is ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,10 +278,9 @@ pub(super) fn steps(
     if !diff.unsupported.is_empty() {
         return (Vec::new(), diff.unsupported.clone());
     }
-    // `diff` lists as created all that depends on a replaced object. What of it
-    // really is dropped is found below, and gets its live owner and privileges
-    // back.
-    let changes = in_place(live, desired, compared).changes;
+    // Compared again under the plan's options, which may differ from those the
+    // comparison was made with. What a change takes along is found below.
+    let changes = differences(live, desired, compared).changes;
     let mut emitter = Emitter {
         live,
         desired,

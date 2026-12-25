@@ -1450,6 +1450,7 @@ mod tests {
                     nullable: false,
                     position: 1,
                     source_relation: None,
+                    sql_type: None,
                 },
                 AnalyzedParam {
                     name: "email".to_string(),
@@ -1457,6 +1458,7 @@ mod tests {
                     nullable: false,
                     position: 2,
                     source_relation: None,
+                    sql_type: None,
                 },
             ],
         );
@@ -1498,6 +1500,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
 
@@ -1632,6 +1635,7 @@ mod tests {
                 nullable: false,
                 position: 1,
                 source_relation: None,
+                sql_type: None,
             }],
         );
         let result = crate::generate_with_backend(&query, &backend).unwrap();

@@ -25,9 +25,9 @@ pub(crate) use fetch::FORMATTING;
 pub use model::{
     ColumnObject, ColumnReference, CommentObject, CompositeAttribute, ConstraintObject, ConstraintType, DependencyEdge,
     DomainCheck, ExtensionObject, ExtensionState, FunctionObject, GeneratedColumn, GrantObject, GrantTarget, Grantee,
-    IdentityColumn, IndexObject, ObjectCatalog, ObjectKind, ObjectRef, PartitionOf, PolicyCommand, PolicyObject,
-    QualifiedName, RoutineKind, SchemaObject, SequenceObject, SequenceSettings, TableObject, TableSecurity,
-    TriggerObject, TriggerState, TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
+    IdentityColumn, IndexObject, ObjectCatalog, ObjectKind, ObjectRef, OutsidePartition, PartitionOf, PolicyCommand,
+    PolicyObject, QualifiedName, RoutineKind, SchemaObject, SequenceObject, SequenceSettings, TableObject,
+    TableSecurity, TriggerObject, TriggerState, TypeDefinition, TypeObject, UnsupportedObject, ViewObject,
 };
 
 /// What to read.

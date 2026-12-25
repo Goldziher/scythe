@@ -148,10 +148,10 @@ impl Reader<'_> {
             self.check_schemas_exist().await?;
         }
         let (tables, table_security) = self.tables().await?;
-        let (grants_list, owner_revocations) = if grants {
+        let privileges = if grants {
             self.grants().await?
         } else {
-            (Vec::new(), Vec::new())
+            behaviour::Grants::default()
         };
         Ok(ObjectCatalog {
             server_major: self.version / 10_000,
@@ -167,8 +167,10 @@ impl Reader<'_> {
             functions: self.functions().await?,
             triggers: self.triggers().await?,
             policies: self.policies().await?,
-            grants: grants_list,
-            owner_revocations,
+            grants: privileges.grants,
+            owner_revocations: privileges.revocations,
+            delegated_grants: privileges.delegated,
+            outside_partitions: self.outside_partitions().await?,
             extension_state: self.extension_state().await?,
             comments: self.comments().await?,
             dependencies: self.dependencies().await?,

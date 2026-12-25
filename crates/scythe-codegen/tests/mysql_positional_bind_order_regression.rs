@@ -71,6 +71,7 @@ fn generation_rejects_an_analyzed_query_whose_parameter_count_disagrees_with_its
             nullable: false,
             position: 1,
             source_relation: None,
+            sql_type: None,
         }];
     });
     let backend = get_backend("python-aiomysql", "mysql").unwrap();
