@@ -27,13 +27,8 @@ const MAKE_INTERVAL_SIGNATURE: &[(Option<&str>, &str)] = &[
 /// sources of `scope`: its type, an ambiguity marker when an unqualified name
 /// matches several sources, or `None` when no source has it. A source matches
 /// by a declared column or, failing that, by one of its implicit columns (see
-/// [`source_column`]).
-fn find_column_in_sources(
-    col_name: &str,
-    qualifier: Option<&str>,
-    scope: &Scope,
-    fold_implicit_case: bool,
-) -> Option<TypeInfo> {
+/// [`source_column`]). `fold_case` compares column names whatever their case.
+fn find_column_in_sources(col_name: &str, qualifier: Option<&str>, scope: &Scope, fold_case: bool) -> Option<TypeInfo> {
     let mut matches = scope
         .sources
         .iter()
@@ -42,7 +37,7 @@ fn find_column_in_sources(
             None => !source.qualified_only,
         })
         .filter_map(|source| {
-            let col = source_column(source, col_name, fold_implicit_case)?;
+            let col = source_column(source, col_name, fold_case)?;
             let type_info = TypeInfo::from_scope_column(
                 col.sql_type.clone(),
                 col.neutral_type.clone(),
@@ -65,7 +60,11 @@ fn find_column_in_sources(
         return Some(found);
     }
     for (source, other) in matches {
-        if !source.merged.iter().any(|merged| merged == col_name) {
+        if !source
+            .merged
+            .iter()
+            .any(|merged| same_name(merged, col_name, fold_case))
+        {
             return Some(TypeInfo::new(format!("{AMBIGUOUS_COLUMN_MARKER}{col_name}"), false));
         }
         // A merged column takes the side that cannot be null-extended.
@@ -78,18 +77,24 @@ fn find_column_in_sources(
 
 /// The column `name` of `source`. A declared column wins over an implicit one
 /// of the same name (`rowid` of a table that declares a `rowid` column is that
-/// column). `fold_implicit_case` matches the implicit names case-insensitively,
-/// as SQLite does even for a quoted identifier.
-fn source_column<'s>(source: &'s ScopeSource, name: &str, fold_implicit_case: bool) -> Option<&'s ScopeColumn> {
-    source.columns.iter().find(|c| c.name == name).or_else(|| {
-        source.implicit_columns.iter().find(|c| {
-            if fold_implicit_case {
-                c.name.eq_ignore_ascii_case(name)
-            } else {
-                c.name == name
-            }
+/// column), and an exact spelling over one that differs in case.
+fn source_column<'s>(source: &'s ScopeSource, name: &str, fold_case: bool) -> Option<&'s ScopeColumn> {
+    [&source.columns, &source.implicit_columns]
+        .into_iter()
+        .find_map(|columns| {
+            columns
+                .iter()
+                .find(|c| c.name == name)
+                .or_else(|| columns.iter().find(|c| same_name(&c.name, name, fold_case)))
         })
-    })
+}
+
+pub(super) fn same_name(name: &str, reference: &str, fold_case: bool) -> bool {
+    if fold_case {
+        name.eq_ignore_ascii_case(reference)
+    } else {
+        name == reference
+    }
 }
 
 /// Whether `scope` settles a name its columns do not have, so the search must
@@ -886,6 +891,14 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Whether the engine matches column names whatever their case, quoted or not.
+    pub(super) fn folds_column_case(&self) -> bool {
+        matches!(
+            self.catalog.dialect(),
+            SqlDialect::MySQL | SqlDialect::SQLite | SqlDialect::MsSql
+        ) || self.catalog.engine() == Some("duckdb")
+    }
+
     /// Resolve a column against `scope`, then against the enclosing queries'
     /// scopes (innermost first) when `scope` does not have it, so a local
     /// column always wins over an outer one. Within a scope each source is
@@ -893,9 +906,9 @@ impl<'a> Analyzer<'a> {
     /// name that one source declares and another provides implicitly is
     /// ambiguous.
     pub(super) fn resolve_column_in_scope(&self, col_name: &str, qualifier: Option<&str>, scope: &Scope) -> TypeInfo {
-        let fold_implicit_case = self.catalog.dialect() == SqlDialect::SQLite;
+        let fold_case = self.folds_column_case();
         for candidate in std::iter::once(scope).chain(self.outer_scopes.iter().rev()) {
-            if let Some(found) = find_column_in_sources(col_name, qualifier, candidate, fold_implicit_case) {
+            if let Some(found) = find_column_in_sources(col_name, qualifier, candidate, fold_case) {
                 if column_resolution_error(&found.neutral_type).is_some() {
                     self.column_errors.borrow_mut().push(found.neutral_type.clone());
                 }

@@ -1038,6 +1038,18 @@ impl<'a> Analyzer<'a> {
         let mut joins = Vec::new();
         if let Some(ast::UpdateTableFromKind::BeforeSet(tables) | ast::UpdateTableFromKind::AfterSet(tables)) = from {
             let from_scope = self.build_from_scope(tables)?;
+            // SQL Server reads a target that `FROM` lists again as that instance,
+            // so its bare column names are not ambiguous.
+            if self.catalog.dialect() == SqlDialect::MsSql
+                && let Some(target) = scope.sources.first_mut()
+                && from_scope
+                    .scope
+                    .sources
+                    .iter()
+                    .any(|source| source.table_name.eq_ignore_ascii_case(&target.table_name))
+            {
+                target.qualified_only = true;
+            }
             scope.sources.extend(from_scope.scope.sources);
             joins = from_scope.joins;
         }

@@ -266,3 +266,47 @@ fn columns_of_a_function_in_from_are_not_reported() {
         ),
     ]);
 }
+
+#[test]
+fn a_column_is_found_whatever_its_case_where_the_engine_folds_it() {
+    let queries = [
+        "SELECT count(*) FROM users WHERE deletedAt IS NULL",
+        "SELECT upper(NAME) AS n FROM users",
+        "SELECT upper(deletedat) AS d FROM users u JOIN orders o USING (userid) WHERE userId > 0",
+        "SELECT upper(deletedat) AS d FROM users NATURAL JOIN orders WHERE USERID > 0",
+    ];
+    for engine in ["mysql", "sqlite", "mssql", "duckdb"] {
+        let dialect = SqlDialect::from_str(engine).expect("dialect");
+        let quote = if engine == "mysql" { '`' } else { '"' };
+        let ddl = format!(
+            "CREATE TABLE users ({quote}userId{quote} int NOT NULL, {quote}deletedAt{quote} text, Name text); \
+             CREATE TABLE orders (userid int NOT NULL);"
+        );
+        let catalog = Catalog::from_ddl_with_dialect(&[ddl.as_str()], &dialect)
+            .expect("schema")
+            .with_engine(engine);
+        for body in queries {
+            // SQL Server has no `USING` or `NATURAL` join.
+            if engine == "mssql" && (body.contains("USING") || body.contains("NATURAL")) {
+                continue;
+            }
+            let query = parse_query_with_dialect(&format!("-- @name Q\n-- @returns :many\n{body}"), &dialect)
+                .unwrap_or_else(|error| panic!("{engine}: {body}: {error}"));
+            analyze(&catalog, &query).unwrap_or_else(|error| panic!("{engine}: {body}: {error}"));
+        }
+    }
+}
+
+#[test]
+fn an_mssql_update_target_repeated_in_from_is_not_ambiguous() {
+    assert_accepted(&[
+        (
+            "mssql",
+            "UPDATE t SET name = 'x' FROM t JOIN u ON u.id = t.id WHERE created IS NULL",
+        ),
+        (
+            "mssql",
+            "UPDATE t SET name = 'x' FROM t AS a JOIN u ON u.id = a.id WHERE created IS NULL",
+        ),
+    ]);
+}

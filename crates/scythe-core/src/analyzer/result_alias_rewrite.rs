@@ -445,6 +445,8 @@ impl Rewrite<'_> {
             {
                 let range = self.offset(ident.span.start)?..self.offset(ident.span.end)?;
                 edits.push((range, (index + 1).to_string()));
+                // A second edit of the same range would splice into the shortened text.
+                return Ok(());
             }
             let reference = quoted_sql_name(ident);
             let server_names = self.server_names.borrow();
@@ -854,6 +856,30 @@ mod tests {
         ] {
             let rewritten = over_derived(sql, SqlDialect::PostgreSQL, &names);
             assert_eq!(rewritten.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_both_the_column_and_the_server_name_is_replaced_once() {
+        let column = |name, alias: Option<&str>| ResultColumn {
+            unnamed_alias: None,
+            name,
+            alias: alias.map(str::to_string),
+            shadows_input: false,
+            source_name: name,
+            wildcard: None,
+        };
+        for (function, name) in [("count(*)", "count"), ("upper(x)", "upper")] {
+            let alias = format!("{name}!");
+            let columns = [column("user_id", None), column(name, Some(&alias))];
+            let sql = format!("SELECT user_id, {function} FROM orders GROUP BY user_id ORDER BY {name}");
+            let expected = format!("SELECT user_id, {function} AS \"{alias}\" FROM orders GROUP BY user_id ORDER BY 2");
+            for (suffix, sql) in [("", sql.clone()), (" DESC", format!("{sql} DESC"))] {
+                assert_eq!(
+                    alias_result_columns(&sql, SqlDialect::PostgreSQL, false, false, &columns),
+                    Ok(Some(format!("{expected}{suffix}"))),
+                );
+            }
         }
     }
 

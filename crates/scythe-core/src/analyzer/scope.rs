@@ -8,6 +8,7 @@ use crate::errors::ScytheError;
 
 use super::expressions::{
     array_element_type, catalog_call_arguments_from_args, catalog_function_return_neutral, match_catalog_function,
+    same_name,
 };
 use super::helpers::{
     UNRESOLVED_EXPR_MARKER, function_arg_exprs, join_constraint, object_name_to_string, table_factor_name,
@@ -73,7 +74,7 @@ fn record_join_on<'q>(joins: &mut Vec<JoinOn<'q>>, operator: &'q JoinOperator, s
 
 /// Record on the sources at `joined_from` and later the columns the join's
 /// `USING` or `NATURAL` merges with those of the sources before them.
-fn mark_merged_columns(sources: &mut [ScopeSource], joined_from: usize, operator: &JoinOperator) {
+fn mark_merged_columns(sources: &mut [ScopeSource], joined_from: usize, operator: &JoinOperator, fold_case: bool) {
     let (before, joined) = sources.split_at_mut(joined_from);
     for source in joined {
         match join_constraint(operator) {
@@ -82,9 +83,12 @@ fn mark_merged_columns(sources: &mut [ScopeSource], joined_from: usize, operator
                 .extend(names.iter().map(|name| object_name_to_string(name).to_lowercase())),
             Some(JoinConstraint::Natural) => {
                 let common = source.columns.iter().filter(|column| {
-                    before
-                        .iter()
-                        .any(|other| other.columns.iter().any(|c| c.name == column.name))
+                    before.iter().any(|other| {
+                        other
+                            .columns
+                            .iter()
+                            .any(|c| same_name(&c.name, &column.name, fold_case))
+                    })
                 });
                 source.merged = common.map(|column| column.name.clone()).collect();
             }
@@ -199,10 +203,12 @@ impl<'a> Analyzer<'a> {
             let nullable_from_join = join_nullability(&mut scope.sources, &join.join_operator, false);
             let joined_from = scope.sources.len();
             self.add_table_factor_to_scope(&join.relation, scope, recorded, nullable_from_join)?;
+            let fold_case = self.folds_column_case();
             mark_merged_columns(
                 &mut scope.sources[group_start..],
                 joined_from - group_start,
                 &join.join_operator,
+                fold_case,
             );
             record_join_on(recorded, &join.join_operator, group_start..scope.sources.len());
         }
@@ -425,10 +431,12 @@ impl<'a> Analyzer<'a> {
                     let join_nullable = join_nullability(&mut scope.sources, &join.join_operator, nullable_from_join);
                     let joined_from = scope.sources.len();
                     self.add_table_factor_to_scope(&join.relation, scope, joins, join_nullable)?;
+                    let fold_case = self.folds_column_case();
                     mark_merged_columns(
                         &mut scope.sources[group_start..],
                         joined_from - group_start,
                         &join.join_operator,
+                        fold_case,
                     );
                     record_join_on(joins, &join.join_operator, group_start..scope.sources.len());
                 }
