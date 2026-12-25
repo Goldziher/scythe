@@ -665,6 +665,15 @@ impl<'a> StatementScope<'a> {
         self.file.table_created_before(name, self.index)
     }
 
+    /// Whether an earlier temporary table or view of the file takes the name `name`.
+    pub fn shadowed_earlier(&self, name: &ObjectName) -> bool {
+        ObjectKey::from_object_name(name).is_some_and(|key| {
+            self.file
+                .state(self.index)
+                .is_some_and(|state| self.file.facts.shadows_relation(&state.at(self.index), &key))
+        })
+    }
+
     /// Whether a domain with constraints named `name` was created earlier in
     /// the file ([`FileContext::constrained_domain_created_before`]).
     pub fn constrained_domain_created_earlier(&self, name: &ObjectName) -> bool {

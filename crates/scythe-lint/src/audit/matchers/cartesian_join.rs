@@ -336,9 +336,10 @@ impl Proof<'_> {
             || !select.lateral_views.is_empty()
             || !is_ungrouped(select)
             || alias.as_ref().is_some_and(|a| !a.columns.is_empty());
-        // A migration may run before the key exists, and a table this file created
+        // A migration may run before the key exists, and a relation this file created
         // shadows the schema's.
-        let unknown_relation = self.file.in_schema_file() || self.file.table_created_earlier(name);
+        let unknown_relation =
+            self.file.in_schema_file() || self.file.table_created_earlier(name) || self.file.shadowed_earlier(name);
         if expands_rows || unknown_relation || self.bound_cte(name, ctes).is_some() {
             return false;
         }
@@ -1513,6 +1514,24 @@ mod tests {
         let set = format!("{scalar} CREATE FUNCTION app.pick() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1';");
         assert_eq!(hits_on(scalar, SqlDialect::PostgreSQL, sql), 0);
         assert_eq!(hits_on(&set, SqlDialect::PostgreSQL, sql), 1);
+    }
+
+    #[test]
+    fn a_temporary_table_or_view_of_the_file_shadows_the_keyed_table() {
+        use crate::audit::file_context::MigrationTransaction;
+        use crate::audit::matchers::test_support::run_last_with_catalog;
+
+        let schema = "CREATE TABLE gadgets (id uuid PRIMARY KEY); CREATE TABLE widgets (id int);";
+        let query = "WITH one AS (SELECT id FROM gadgets WHERE id = $1) SELECT w.id FROM widgets w CROSS JOIN one;";
+        for (created, hits) in [
+            ("CREATE TEMP TABLE other (id uuid);", 0),
+            ("CREATE TEMP TABLE IF NOT EXISTS gadgets (id uuid);", 1),
+            ("CREATE TEMP VIEW gadgets AS SELECT id FROM widgets;", 1),
+        ] {
+            let sql = format!("{created}\n{query}");
+            let found = run_last_with_catalog(match_cartesian_join, &sql, &[schema], MigrationTransaction::Disabled);
+            assert_eq!(found.len(), hits, "{created}");
+        }
     }
 
     #[test]

@@ -1279,6 +1279,19 @@ impl Catalog {
             Statement::AlterView(alter) => self.process_alter_view(alter, dialect),
             Statement::CreateFunction(function) => self.process_create_function(function),
             Statement::Query(query) => self.process_select_into(*query, dialect),
+            // MySQL and MariaDB name the primary key's index `PRIMARY`.
+            Statement::Drop {
+                object_type: ObjectType::Index,
+                names,
+                table: Some(table),
+                ..
+            } if names
+                .iter()
+                .any(|name| object_name_to_key(name).eq_ignore_ascii_case("primary")) =>
+            {
+                self.mark_primary_key_unproven(&object_name_to_key(&table));
+                Ok(())
+            }
             Statement::Drop {
                 object_type,
                 if_exists,
@@ -1917,6 +1930,25 @@ impl Catalog {
                 }
                 AlterTableOperation::Inherit { parent } => {
                     self.mark_primary_key_unproven(&object_name_to_key(&parent));
+                }
+                AlterTableOperation::AttachPartitionOf { partition, .. } => {
+                    let parent = resolve_key(&self.tables, &table_key, self.scope()).unwrap_or(table_key.clone());
+                    let scope = Scope::new(self.search_path.as_deref(), self.dialect);
+                    if let Some(table) = get_ddl_mut(&mut self.tables, &object_name_to_key(&partition), scope) {
+                        table.partition_parent = Some(parent);
+                    }
+                }
+                // A key dropped from the parent stays dropped on the detached partition.
+                AlterTableOperation::DetachPartitionOf { partition, .. } => {
+                    let key = object_name_to_key(&partition);
+                    let unproven = self
+                        .get_table(&key)
+                        .is_some_and(|table| self.primary_key_unproven(table));
+                    let scope = Scope::new(self.search_path.as_deref(), self.dialect);
+                    if let Some(table) = get_ddl_mut(&mut self.tables, &key, scope) {
+                        table.primary_key_unproven |= unproven;
+                        table.partition_parent = None;
+                    }
                 }
                 AlterTableOperation::AddConstraint { constraint, .. } => {
                     let Some(table) = get_ddl_mut(
@@ -5326,6 +5358,27 @@ ALTER TABLE ONLY public.orders
                 SqlDialect::MySQL,
                 "CREATE TABLE t (id int PRIMARY KEY); ALTER TABLE t DROP INDEX `PRIMARY`;",
                 "t",
+            ),
+            (
+                SqlDialect::MySQL,
+                "CREATE TABLE t (id int PRIMARY KEY); DROP INDEX `PRIMARY` ON t;",
+                "t",
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                 CREATE TABLE c (id int PRIMARY KEY);
+                 ALTER TABLE ONLY p ATTACH PARTITION c DEFAULT;
+                 ALTER TABLE p DROP CONSTRAINT p_pkey;",
+                "c",
+            ),
+            (
+                SqlDialect::PostgreSQL,
+                "CREATE TABLE p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                 CREATE TABLE c PARTITION OF p DEFAULT;
+                 ALTER TABLE p DROP CONSTRAINT p_pkey;
+                 ALTER TABLE p DETACH PARTITION c;",
+                "c",
             ),
         ] {
             let catalog = Catalog::from_ddl_with_dialect(&[ddl], &dialect).unwrap_or_else(|e| panic!("{ddl}: {e}"));
