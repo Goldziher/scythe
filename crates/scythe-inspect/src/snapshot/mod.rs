@@ -56,7 +56,7 @@
 //! leaves its settings as they were. `scythe snapshot` connects with the TLS
 //! settings of its connection string, as `scythe inspect` does.
 
-mod fetch;
+pub(crate) mod fetch;
 mod model;
 mod order;
 mod render;

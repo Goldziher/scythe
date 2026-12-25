@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `scythe_inspect::introspect_objects` reads a live PostgreSQL (12 and later) into a sorted `ObjectCatalog`: tables,
+  constraints, indexes, types, sequences, views, functions, triggers, policies, row-level-security flags, extensions,
+  owners, comments, column settings, opt-in privileges, the dependencies between them and the objects it cannot
+  describe. It is the groundwork for the desired-state plan of #414.
+- `scythe_inspect::compare_with_schema_files` runs the schema files in a throwaway shadow database and returns how the
+  live database differs from it, object by object; `scythe_inspect::plan::diff` compares two catalogs without a
+  database. The schema files run on a separate server unless the target's own is opted in to with a dedicated
+  unprivileged role. Objects the comparison cannot plan are reported as unsupported, and nothing is detected as
+  renamed. Definitions that only the server's deparser tells apart count as equal. Only what differs is reported: a
+  dependent that a replacement would take along is not listed as created again. Schema files are trusted input.
+- `scythe_inspect::plan::Plan` turns that comparison into a versioned JSON plan: ordered SQL statements, each
+  classified as destructive, locking or security relevant, a fingerprint of the live catalog and a readable rendering.
+  Changes it cannot make are reported as unsupported and leave the plan without steps, a revoke of a grant another
+  role made and a drop that would take partitions of unselected schemas among them. Column type conversions that read
+  `TimeZone`, `DateStyle` or `IntervalStyle`, and new columns whose default calls a function or is a value such as
+  `CURRENT_DATE`, run under the database's settings.
+- `scythe plan` prints the statements between a live PostgreSQL database and its schema files and saves them as JSON;
+  `scythe apply` (`scythe_inspect::plan::apply`) runs a saved plan under an advisory lock and `lock_timeout`, after
+  checking the server's major version and the fingerprint, with `--allow-destructive`, `--allow-locking` and
+  `--allow-security` gates. A revoke the connecting role could not carry out refuses the plan. The plan file is
+  trusted input. Migration history tables are not dropped:
+  `scythe_schema_migrations`, and those named with `--history-table`. Exit codes: 0 done or no changes, 1 error, 2 changes
+  pending, an object that cannot be planned or a refused plan.
+- `[plan]` in `scythe.toml` sets the `schemas`, `grants`, `ownership` and `history_tables` of `scythe plan`.
+  `scythe plan --format github` adds GitHub Actions annotations for flagged steps and unplannable objects, and the
+  plan and apply guide has a CI gate workflow.
+- `scythe plan --ignore-object <GLOB>` and `[plan] ignore_objects` leave alone objects only the database has, such as
+  partitions created at run time. A change that would have to drop one of them cannot be planned.
 - PostgreSQL system relations and functions resolve without schema stubs: the common `pg_catalog` tables and views,
   the common `information_schema` views (qualified only), and system functions such as `sha256`, `convert_to`,
   `to_regclass`, `pg_get_*` and `has_*_privilege`, whose bare `$n` arguments are typed. Relations and functions the
@@ -116,6 +144,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A parameter passed to a schema function is no longer `Option` when an `AND`ed condition of the statement's own `WHERE` compares it, since a NULL would match no row (#435). Otherwise a function argument still accepts NULL, also in a query that returns a row without a match: an ungrouped aggregate, `HAVING` or grouping sets. Affects PostgreSQL `$n` placeholders.
 - `scythe audit` no longer reports `SC-PARSE01` for a PostgreSQL trigger whose function takes arguments (`EXECUTE FUNCTION f('a', 1)`) (#434), and a schema with such a `CREATE CONSTRAINT TRIGGER` now loads. sqlparser reads the arguments as data types (apache/datafusion-sqlparser-rs#2446).
 - SC-SEC08 no longer reports a join whose side is a `SELECT` keyed by the whole primary key of one table, or a `SELECT` with no `FROM` that calls functions the schema declares to return a single value (#433). It still reports the join when the key comparison is not an `AND`ed equality with a parameter or literal, the query has an `@optional` parameter, the key is deferrable, a constraint, key column or MySQL `PRIMARY` index of the table or of a partitioned parent was dropped, another table inherits from it, the audited file is a schema or migration file or creates a table, temporary table or view of that name, MySQL compares a numeric key with a string literal, a called function has a set-returning overload, the side is a `FULL JOIN`, an `ORDER BY` may return a set, or the engine is Redshift or Snowflake, which do not enforce keys.
+- A schema snapshot that is dropped before it finishes no longer leaves its transaction open on the connection.
+- `scythe plan` no longer replaces the same constraint, index, policy, trigger or view on every run when its condition
+  nests a conjunction or disjunction inside the same one, as `BETWEEN` does.
+- `scythe plan` reads and creates the comment of a partitioned table.
+- `scythe plan` rebuilds the policies, views, constraints and defaults that call a function which another of the same
+  name replaces, such as one with a further defaulted argument, and drops the checks of a dropped domain that call it
+  first; `scythe apply` failed on such a plan.
+- `scythe plan` no longer alters the columns of a partition it is about to drop.
+- `scythe plan` sets a partition's own default after its parent's, which overwrote it when the parent's default waited
+  for a new function.
+- Splitting PostgreSQL SQL ends a `--` comment at a carriage return, as the server does. A file with CR line endings
+  was read as one comment. A migration marker after a lone carriage return is found the same way, so a down
+  section in such a file is left out rather than run.
+- `scythe inspect` no longer fails the unused-index (SC-INS15) or table-bloat (SC-INS25) check as a whole when an index
+  or table is dropped while it runs.
 - A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
   `SC-ALLOW01` / `SC-ALLOW02`, whose severity is fixed, could not be switched off. `scythe check`,
   `scythe lint` and `scythe audit` now warn once on stderr, naming the id and the closest known id.

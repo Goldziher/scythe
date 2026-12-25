@@ -111,6 +111,12 @@ impl fmt::Display for MigrationFormat {
 }
 
 impl MigrationFormat {
+    /// Whether a file holds more than its up migration, so that it cannot be
+    /// run as written.
+    pub(crate) fn has_sections(self) -> bool {
+        self.section_format().is_some()
+    }
+
     // The single-file section layout to extract the up section of, if any.
     fn section_format(self) -> Option<SectionFormat> {
         match self {

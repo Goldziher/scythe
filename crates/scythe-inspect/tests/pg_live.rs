@@ -163,11 +163,10 @@ async fn ensure_auth_stubs(client: &tokio_postgres::Client) {
     client
         .batch_execute(
             "
-        SELECT pg_advisory_lock(73510001);
+        SELECT pg_advisory_xact_lock(73510001);
         CREATE SCHEMA IF NOT EXISTS auth;
         CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$;
         CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT '{}'::jsonb $$;
-        SELECT pg_advisory_unlock(73510001);
         ",
         )
         .await
@@ -182,13 +181,12 @@ async fn ensure_role(client: &tokio_postgres::Client, name: &str) {
     client
         .batch_execute(&format!(
             "
-        SELECT pg_advisory_lock(73510002);
+        SELECT pg_advisory_xact_lock(73510002);
         DO $$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{name}') THEN
                 CREATE ROLE {name} NOLOGIN;
             END IF;
         END $$;
-        SELECT pg_advisory_unlock(73510002);
         "
         ))
         .await
@@ -2788,6 +2786,8 @@ async fn sc_ins12_ignores_hash_partitioned_tables() {
 
 #[tokio::test]
 async fn api_role_reach_follows_role_membership() {
+    // `authenticated`, not `anon`: another test switches `anon` to NOINHERIT for
+    // the whole cluster while it runs.
     let client = raw_client().await;
     ensure_api_roles(&client).await;
     ensure_role(&client, "sc_member_reader").await;
@@ -2798,7 +2798,7 @@ async fn api_role_reach_follows_role_membership() {
         DROP SCHEMA IF EXISTS sc_member CASCADE;
         DROP SERVER IF EXISTS sc_member_srv CASCADE;
         DROP FOREIGN DATA WRAPPER IF EXISTS sc_member_fdw CASCADE;
-        GRANT sc_member_reader TO anon;
+        GRANT sc_member_reader TO authenticated;
         CREATE SCHEMA sc_member;
         CREATE TABLE sc_member.exposed (id bigint PRIMARY KEY, email text);
         GRANT SELECT ON sc_member.exposed TO sc_member_reader;
@@ -2835,7 +2835,7 @@ async fn api_role_reach_follows_role_membership() {
         let mut failures = Vec::new();
         if hits(&findings, rule, reached).len() != 1 {
             failures.push(format!(
-                "{rule} must report {reached}, which `anon` reads through a role it inherits"
+                "{rule} must report {reached}, which `authenticated` reads through a role it inherits"
             ));
         }
         if !hits(&findings, rule, unreached).is_empty() {
@@ -2855,7 +2855,7 @@ async fn api_role_reach_follows_role_membership() {
             "DROP SCHEMA sc_member CASCADE;
              DROP SERVER sc_member_srv CASCADE;
              DROP FOREIGN DATA WRAPPER sc_member_fdw CASCADE;
-             REVOKE sc_member_reader FROM anon;
+             REVOKE sc_member_reader FROM authenticated;
              DROP ROLE sc_member_reader;
              DROP ROLE sc_member_isolated",
         )
@@ -2867,7 +2867,7 @@ async fn api_role_reach_follows_role_membership() {
     assert_eq!(
         reached[0].severity,
         Severity::Error,
-        "a policy for a role `anon` is a member of is reachable through the API"
+        "a policy for a role `authenticated` is a member of is reachable through the API"
     );
     assert_eq!(unreached.len(), 1);
     assert_eq!(unreached[0].severity, Severity::Warn);

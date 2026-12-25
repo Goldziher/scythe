@@ -44,7 +44,8 @@ use super::shared::{
 };
 pub use adopt::HistorySource;
 use adopt::match_history;
-use engine::{Engine, EngineKind, foreign_history_unsupported};
+pub(crate) use engine::EngineKind;
+use engine::{Engine, foreign_history_unsupported};
 use plan::{
     MigrationFile, MigrationState, Plan, Prepared, baseline_targets, build_plan, load_migrations, prepare, render_plan,
     render_plan_json, short_checksum,
@@ -162,20 +163,20 @@ impl Outcome {
 }
 
 #[derive(Deserialize)]
-struct MigrateConfig {
+pub(crate) struct MigrateConfig {
     #[serde(default)]
     sql: Vec<MigrateSqlBlock>,
 }
 
 #[derive(Deserialize)]
-struct MigrateSqlBlock {
-    name: String,
-    engine: String,
-    schema: Vec<String>,
+pub(crate) struct MigrateSqlBlock {
+    pub(crate) name: String,
+    pub(crate) engine: String,
+    pub(crate) schema: Vec<String>,
     #[serde(default)]
-    schema_external: Vec<String>,
+    pub(crate) schema_external: Vec<String>,
     #[serde(default)]
-    migration_format: MigrationFormat,
+    pub(crate) migration_format: MigrationFormat,
 }
 
 struct Project {
@@ -231,13 +232,13 @@ fn load_project(opts: &RunMigrateOpts) -> Result<Project, BoxError> {
     })
 }
 
-fn read_config(config_path: &str) -> Result<MigrateConfig, String> {
+pub(crate) fn read_config(config_path: &str) -> Result<MigrateConfig, String> {
     let text = std::fs::read_to_string(config_path)
         .map_err(|error| format!("failed to read config '{config_path}': {error}"))?;
     toml::from_str(&text).map_err(|error| format!("failed to parse config '{config_path}': {error}"))
 }
 
-fn select_block<'a>(config: &'a MigrateConfig, name: Option<&str>) -> Result<&'a MigrateSqlBlock, String> {
+pub(crate) fn select_block<'a>(config: &'a MigrateConfig, name: Option<&str>) -> Result<&'a MigrateSqlBlock, String> {
     let names = || {
         config
             .sql
@@ -284,7 +285,7 @@ fn require_history_engine(engine: EngineKind, source: &HistorySource) -> Result<
 
 // Accept `name` or `schema.name` made of plain identifier characters, since
 // the value is spliced into SQL.
-fn validate_table_name(table: &str) -> Result<(), String> {
+pub(crate) fn validate_table_name(table: &str) -> Result<(), String> {
     let is_identifier = |part: &str| {
         let mut chars = part.chars();
         chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')

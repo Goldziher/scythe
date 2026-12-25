@@ -245,20 +245,41 @@ pub async fn connect(
     connect_with_env(connection, |name| std::env::var(name).ok(), on_connection_error).await
 }
 
+/// [`connect`] to `database` on the server `connection` names, in place of the
+/// database it names.
+pub(crate) async fn connect_database(
+    connection: &str,
+    database: &str,
+    on_connection_error: impl FnOnce(tokio_postgres::Error) + Send + 'static,
+) -> Result<Client, PgConnectError> {
+    let get = |name: &str| std::env::var(name).ok();
+    let mut target = parse_connection_with_env(connection, get)?;
+    target.config.dbname(database);
+    connect_target(&target, &get, on_connection_error).await
+}
+
 async fn connect_with_env(
     connection: &str,
     get: impl Fn(&str) -> Option<String>,
     on_connection_error: impl FnOnce(tokio_postgres::Error) + Send + 'static,
 ) -> Result<Client, PgConnectError> {
     let target = parse_connection_with_env(connection, &get)?;
+    connect_target(&target, &get, on_connection_error).await
+}
+
+async fn connect_target(
+    target: &ConnectionTarget,
+    get: &impl Fn(&str) -> Option<String>,
+    on_connection_error: impl FnOnce(tokio_postgres::Error) + Send + 'static,
+) -> Result<Client, PgConnectError> {
     let mut on_error = Some(on_connection_error);
-    if connects_in_plain_text(&target) {
+    if connects_in_plain_text(target) {
         return connect_plain(&target.config, &mut on_error).await;
     }
     match target.ssl_mode {
-        SslMode::Allow => connect_allow(&target, &get, &mut on_error).await,
-        SslMode::Prefer => connect_prefer(&target, &get, &mut on_error).await,
-        _ => connect_tls(&target, &get, &mut on_error, &TlsHandshake::default()).await,
+        SslMode::Allow => connect_allow(target, get, &mut on_error).await,
+        SslMode::Prefer => connect_prefer(target, get, &mut on_error).await,
+        _ => connect_tls(target, get, &mut on_error, &TlsHandshake::default()).await,
     }
 }
 
