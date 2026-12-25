@@ -17,7 +17,8 @@ pub use audit::{
 };
 pub use engine::{LintEngine, LintReport, QueryViolation};
 pub use registry::{
-    RuleRegistry, audit_parse_registry, default_registry, drift_registry, parse_registry, provenance_registry,
+    RuleRegistry, UnknownRuleId, UnknownRuleProblem, audit_parse_registry, default_registry, drift_registry,
+    parse_registry, provenance_registry, unknown_rule_ids,
 };
 pub use reporters::{Finding, Format, emit as emit_findings, extract_cwe};
 pub use rule::LintRule;
