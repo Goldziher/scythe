@@ -44,6 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes for these queries.
 - `AnalyzedColumn` has new `inferred_not_null` and `shadows_input` fields. Code that builds the struct field by field
   has to set them (`false`).
+- A parameter that `INSERT ... VALUES` or an `UPDATE`/`DO UPDATE` assignment writes unchanged is named after that column, not after the column of an earlier expression that reads it (#436). Generated parameter names change for such queries.
+- A parameter passed to a schema function is no longer `Option` when an `AND`ed condition of the statement's own `WHERE` compares it, since a NULL would match no row (#435). Otherwise a function argument still accepts NULL. Affects PostgreSQL `$n` placeholders.
+- `scythe audit` no longer reports `SC-PARSE01` for a PostgreSQL trigger whose function takes arguments (`EXECUTE FUNCTION f('a', 1)`) (#434), and a schema with such a `CREATE CONSTRAINT TRIGGER` now loads. sqlparser reads the arguments as data types (apache/datafusion-sqlparser-rs#2446).
+- SC-SEC08 no longer reports a join whose side is a `SELECT` keyed by the whole primary key of one table, or a `SELECT` with no `FROM` that calls functions the schema declares to return a single value (#433). It still reports the join when the key comparison is not an `AND`ed equality with a parameter or literal, the query has an `@optional` parameter, the key is deferrable, a constraint or key column of the table was dropped, another table inherits from it, an `ORDER BY` may return a set, or the engine is Redshift or Snowflake, which do not enforce keys.
+- A `[lint.rules]` entry that names no rule was silently ignored: a mistyped id left its rule on, and
+  `SC-ALLOW01` / `SC-ALLOW02`, whose severity is fixed, could not be switched off. `scythe check`,
+  `scythe lint` and `scythe audit` now warn once on stderr, naming the id and the closest known id.
+  The exit code of a config with such an entry is unchanged. An
+  `[audit] extra_rules` file that does not load is named beside the unknown ids.
 - A placeholder under nested casts inside `= ANY(...)` (`$1::bigint[]::oid[]`) is bound instead of reported as unbound.
 - The CLI now tells the analyzer which `engine` a schema is for, views in the schema included; before, every engine of
   the PostgreSQL dialect was analyzed as PostgreSQL itself. Redshift and DuckDB queries no longer resolve
@@ -55,6 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SC-SEC08 no longer reports a join whose side is a `SELECT` keyed by the whole primary key of one table, or a `SELECT` with no `FROM` that calls functions the schema declares to return a single value (#433). It still reports the join when the key comparison is not an `AND`ed equality with a parameter or literal, the query has an `@optional` parameter, the key is deferrable, a constraint or key column of the table was dropped, another table inherits from it, an `ORDER BY` may return a set, or the engine is Redshift or Snowflake, which do not enforce keys.
 - A rejected `@optional` in a `SET` assignment now names `@nullable` as the annotation to use.
 - A set-returning function called with a column definition list (`jsonb_to_recordset($1::jsonb) AS r(id BIGINT, name TEXT)`, and `json_to_recordset`, `jsonb_to_record`, `json_to_record`) is analyzed with the list as its output columns, in `FROM`, `LATERAL` joins, CTEs and `INSERT ... SELECT`, instead of failing with `UNKNOWN_TABLE` or `UNKNOWN_FUNCTION` (#413). Columns are nullable, as a missing JSON key yields NULL. Only these built-ins (bare or `pg_catalog.`-qualified) qualify; functions declared in the schema keep their declared columns and types, and a misspelled or otherwise qualified name still fails. A declared function that returns `record` or `SETOF record` has no columns of its own, so it takes them from the list too instead of failing with `UNRESOLVED_TYPE`.
+
+### Changed
+
+- `scythe generate --strict` (and `strict = true` under `[scythe]`) exits 1 without writing anything when
+  `[lint.rules]` names an unknown rule id.
 
 ## [0.22.2] - 2026-12-18
 
